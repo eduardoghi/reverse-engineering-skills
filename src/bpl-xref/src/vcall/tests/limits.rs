@@ -238,3 +238,44 @@ fn a_limit_that_hides_a_linked_frame_leaves_no_answer() {
         assert!(json.contains(&format!("\"quota\": \"{by:?}\"")), "{json}");
     }
 }
+
+/// A quota that stops a call of a flow that a limit cut counts it for both, and the JSON names the
+/// quota of the call and not the limit.
+#[test]
+fn a_quota_and_a_limit_of_one_call_are_both_told() {
+    let by = CfgResource::RecoveryRounds;
+    let mut app = App::new();
+    let finally = app.package.method();
+    app.package.export("@System@@HandleFinally$qqrv", finally);
+    let [site, _] = passing(&mut app, finally, Some(by));
+    let file = app.package.build();
+    // The text of a site is paid for each time that it is asked. This quota gives the flow all that
+    // it takes from a whole run, and it does not pay for the text of this many copies.
+    let copies = vec![site; 1 << 16];
+    let short = || {
+        Budget::new(crate::Limits {
+            work: 8 << 20,
+            ..enough().limits()
+        })
+    };
+    let told = |cause| Cut {
+        sites: 1,
+        lowest: Some((Va(site.into()), cause)),
+        quotas: vec![(cause, 1)],
+    };
+    let limit = Exhaustion::Cfg(by);
+    let quota = Exhaustion::Cfg(CfgResource::ParentWork);
+    let options = VcallOptions::default();
+    let run = ask_within(&[&file], &[site], &options, &mut short());
+    assert_eq!(run.report.incomplete, Cut::default());
+    assert_eq!(run.report.limited, told(limit));
+    let run = ask_within(&[&file], &copies, &options, &mut short());
+    assert_eq!(run.report.incomplete, told(quota));
+    assert_eq!(run.report.limited, told(limit));
+    let named = |cause| format!("\"quota\": \"{}\"", crate::case::exhaustion_text(cause));
+    let json = written_within(&file, &[site], true, &mut short());
+    assert!(json.contains(&named(limit)), "{json}");
+    let json = written_within(&file, &copies, true, &mut short());
+    assert_eq!(json.matches(&named(quota)).count(), copies.len());
+    assert!(!json.contains(&named(limit)));
+}
