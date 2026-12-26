@@ -43,20 +43,22 @@
 //!   another way, such as `push ebp; pop eax` or a read through ESP.
 //! - `kept` and `kept_under_abi` come from the dataflow of the body, every call of it under
 //!   `ConservativeEffects`, which [`read_body`] runs and an analysis of the flow itself runs on
-//!   the program it already decoded (`with_proof`). The facts are the same either way. A register is kept when every normal `ret` that
-//!   some path reaches holds its entry value, `kept` when that value rests on no hypothesis and
-//!   `kept_under_abi` when it rests only on `AbiAssumed`, the convention for the calls of the
-//!   body. Any other hypothesis, such as `NoAlias` for a store through an unknown pointer,
-//!   proves nothing. A body that writes none of the four, nor ESP but by its calls and returns,
-//!   and has no exception handler needs no dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof needs a normal `ret`, no jump to another function, no other exit
-//!   and every register access described, which no instruction that gives the control to other
-//!   code has ([`Instruction::hands_over`]), and a register it proves kept is not in
-//!   `unrestored`, as a restore from another register shows. A body whose dataflow is not
-//!   exact proves no register kept. A quota that stops the dataflow refuses the body
-//!   (`BodyRefusal::Exhausted`), as one that stops its reading does, since with more budget the
-//!   facts could differ. The whole body is refused, the `pops` that the reading alone gives
-//!   included. The dataflow of the proof has the ceilings of a flow of its own, so a function
-//!   pays them besides those of its own analysis.
+//!   the program it already decoded (`with_proof`). The facts are the same either way. A
+//!   register is kept when every normal `ret` that some path reaches holds its entry value,
+//!   `kept` when that value rests on no hypothesis and `kept_under_abi` when it rests only on
+//!   `AbiAssumed`, the convention for the calls of the body. Any other hypothesis, such as
+//!   `NoAlias` for a store through an unknown pointer, proves nothing. A body that writes none
+//!   of the four, nor ESP but by its calls and returns, and has no exception handler needs no
+//!   dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof
+//!   needs a normal `ret`, no jump to another function, no other exit and every register access
+//!   described, which no instruction that gives the control to other code has
+//!   ([`Instruction::hands_over`]), and a register it proves kept is not in `unrestored`, as a
+//!   restore from another register shows. A body whose dataflow is not exact proves no register
+//!   kept. A quota that stops the dataflow refuses the body (`BodyRefusal::Exhausted`), as one
+//!   that stops its reading does, since with more budget the facts could differ. The whole body
+//!   is refused, the `pops` that the reading alone gives included. The dataflow of the proof
+//!   has the ceilings of a flow of its own, so a function pays them besides those of its own
+//!   analysis.
 
 use crate::PeView;
 use crate::cfg::{

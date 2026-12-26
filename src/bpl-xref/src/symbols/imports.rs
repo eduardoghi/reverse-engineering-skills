@@ -200,7 +200,6 @@ impl<'a> ImportTable<'a> {
         (first, last)
     }
 
-    /// Records that the searches of the slots go through.
     /// Whether the image imports `name` from `module`, whose case does not matter. Work is the
     /// bytes compared of each module name and one unit more, two searches among the imports for
     /// each module of that name, one unit per import of it and the bytes of each import name as
@@ -243,6 +242,7 @@ impl<'a> ImportTable<'a> {
         Ok(false)
     }
 
+    /// Records that the searches of the slots go through.
     pub(crate) fn slot_records(&self) -> usize {
         self.by_slot.len()
     }

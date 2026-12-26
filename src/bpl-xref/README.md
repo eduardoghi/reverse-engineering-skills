@@ -523,70 +523,70 @@ convention. Without a source the effect is the one of `ConservativeEffects`, whi
 EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
 and may not return.
 
-- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact
-  depends on another routine. Its normal `ret N` give the bytes removed when they agree and
-  the body has no tail and no other exit, such as a far return. The `ret` of a finally body
-  goes to the pushed continuation and is left out. That count rests on where those `ret`   find
-  ESP (`abi::ReturnStack`), which the dataflow of the body shows. It carries nothing when   ESP
-  is back where the call left it, `AbiBodyUnderAbi` when that needs the convention for the
-  calls of the body, as in a frame that ends with `mov esp, ebp`, and `AbiAssumed` when the
-  body makes calls and changes ESP only by amounts that its instructions tell, so only its
-  calls may have moved it. That holds if the routines called and the body itself follow the
-  convention, also when a loop or two paths that meet left ESP unknown before a call. A body
-  without calls gives no count when the dataflow does not show where its `ret` find ESP, even
-  if each instruction tells its amount, as in a loop that reserves a large frame page by page.
-  One that moves ESP by a value, such as `sub esp, eax` with no frame to restore   it, gives no
-  count, and its name gives none either, since it may reserve a block of the   stack for its
-  caller, as `StackAlloc` of the `Grids` unit does. One that leaves ESP at another known place
-  contradicts the table   and the name too. The body proves `NoReturn` only when it has no
-  `ret`, tail, unresolved call or   other exit. A callee-saved register it writes while it
-  cannot give the entry value back   (no load or `pop` writes it, or nothing in the body reads
-  it) is destroyed. The body may   write it on some paths only, so its old value stays possible
-  after the call. A read and a   reload prove no restore. The dataflow of the body, every call
-  of it under   `ConservativeEffects`, proves a register kept when every normal `ret` it
-  reaches holds the   entry value, restored from the stack or from another register, with no
-  hypothesis   (`BodyProven`) or only with the convention for its calls (`BodyProvenUnderAbi`).
-  Any other   hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the
-  stack   unknown a save that crosses a call is not proven. A body that writes none of the
-  four, nor   ESP but by its calls and returns, and has no exception handler keeps them without
-  the dataflow, under the convention when it   makes calls. This dataflow has the ceilings of a
-  flow of its own, apart from those of   the analysis of the function, so a function whose body
-  needs it may pay both. A body with   an instruction that gives the control to other code
-  (Local dataflow) proves no register   kept. A quota   that stops it refuses the whole body,
-  the bytes removed included, and the callers take   the default effect with that quota as its
-  cause.
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends
+  on another routine. Its normal `ret N` give the bytes removed when they agree and the body has
+  no tail and no other exit, such as a far return. The `ret` of a finally body goes to the
+  pushed continuation and is left out. That count rests on where those `ret` find ESP
+  (`abi::ReturnStack`), which the dataflow of the body shows. It carries nothing when ESP is
+  back where the call left it, `AbiBodyUnderAbi` when that needs the convention for the calls of
+  the body, as in a frame that ends with `mov esp, ebp`, and `AbiAssumed` when the body makes
+  calls and changes ESP only by amounts that its instructions tell, so only its calls may have
+  moved it. That holds if the routines called and the body itself follow the convention, also
+  when a loop or two paths that meet left ESP unknown before a call. A body without calls gives
+  no count when the dataflow does not show where its `ret` find ESP, even if each instruction
+  tells its amount, as in a loop that reserves a large frame page by page. One that moves ESP by
+  a value, such as `sub esp, eax` with no frame to restore it, gives no count, and its name
+  gives none either, since it may reserve a block of the stack for its caller, as `StackAlloc`
+  of the `Grids` unit does. One that leaves ESP at another known place contradicts the table and
+  the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  other exit. A callee-saved register it writes while it cannot give the entry value back (no
+  load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
+  on some paths only, so its old value stays possible after the call. A read and a reload prove
+  no restore. The dataflow of the body, every call of it under `ConservativeEffects`, proves a
+  register kept when every normal `ret` it reaches holds the entry value, restored from the
+  stack or from another register, with no hypothesis (`BodyProven`) or only with the convention
+  for its calls (`BodyProvenUnderAbi`). Any other hypothesis, such as `NoAlias`, proves nothing,
+  and since those calls leave the stack unknown a save that crosses a call is not proven. A body
+  that writes none of the four, nor ESP but by its calls and returns, and has no exception
+  handler keeps them without the dataflow, under the convention when it makes calls. This
+  dataflow has the ceilings of a flow of its own, apart from those of the analysis of the
+  function, so a function whose body needs it may pay both. A body with an instruction that
+  gives the control to other code (Local dataflow) proves no register kept. A quota that stops
+  it refuses the whole body, the bytes removed included, and the callers take the default effect
+  with that quota as its cause.
 - A body that uses the EBP it receives works in the frame of its caller
-  (`CallSummary::caller_frame`), so it may write any position there and keep the address of
-  one. A use is the received value in an address, a copy, a store or a result that depends on
-  it, on some path from the entry. A write that may not happen, such as `cmovcc ebp, eax`,
-  leaves the   received value there. A `push ebp`, a `pushad`, an `enter` of up to one level, a
-  write that does not depend on it, such as `xor ebp, ebp`, and a use of BP alone are none. An
-  `enter` of more levels reads the frame of the caller. After `push ebp; mov ebp, esp` or
-  `enter` the received value is in the frame of the body, and a read of `[ebp]` is a use while
-  EBP still is that frame, though not the one that a `pop ebp` or a `leave` does.
+  (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
+  A use is the received value in an address, a copy, a store or a result that depends on it, on
+  some path from the entry. A write that may not happen, such as `cmovcc ebp, eax`, leaves the
+  received value there. A `push ebp`, a `pushad`, an `enter` of up to one level, a write that
+  does not depend on it, such as `xor ebp, ebp`, and a use of BP alone are none. An `enter` of
+  more levels reads the frame of the caller. After `push ebp; mov ebp, esp` or `enter` the
+  received value is in the frame of the body, and a read of `[ebp]` is a use while EBP still is
+  that frame, though not the one that a `pop ebp` or a `leave` does.
 - These bodies are taken to keep the frame of their caller under the convention, which the
   answers list as `AbiAssumed`. One that is not read, and one that only leaves the EBP it
-  received to a routine that it calls or jumps to, as the `StartExe` of the Delphi runtime
-  does. One that copies the received EBP through the stack, by `push ebp; pop eax`, by a
-  `push ebp` that is an argument, or by a read of the saved one that is not `[ebp]`, such as
-  `[esp+4]` or one through a copy of the frame pointer. One that saves EBP under other
-  registers before `mov ebp, esp`. One that sets EBP, restores it by `pop ebp` and only then
-  uses it. One that receives the address of a local of its caller in ESI, EDI or EBX, and so
-  may write that local. One that has no frame and calls or jumps to a routine that reads
-  `[ebp]`, as one that only loads EAX before the jump. The body of a routine that ends by a
-  jump   gives no count, so there the caller loses the positions of its stack unless a name or
-  the   table gives one.
+  received to a routine that it calls or jumps to, as the `StartExe` of the Delphi runtime does.
+  One that copies the received EBP through the stack, by `push ebp; pop eax`, by a `push ebp`
+  that is an argument, or by a read of the saved one that is not `[ebp]`, such as `[esp+4]` or
+  one through a copy of the frame pointer. One that saves EBP under other registers before
+  `mov ebp, esp`. One that sets EBP, restores it by `pop ebp` and only then uses it. One that
+  sets the frame by `lea ebp, [esp]`, or sets it again by `lea ebp, [ebp]` or by an operation on
+  EBP such as `and ebp, -4`, before it reads `[ebp]`. No real routine that does so was found.
+  One that receives the address of a local of its caller in ESI, EDI or EBX, and so may write
+  that local. One that has no frame and calls or jumps to a routine that reads `[ebp]`, as one
+  that only loads EAX before the jump. The body of a routine that ends by a jump gives no count,
+  so there the caller loses the positions of its stack unless a name or the table gives one.
 - A routine may write the words above its own return address, which are its arguments and the
   stack of its caller. The caller takes them as kept under the convention (`AbiAssumed`), also
   when the body shows the write.
 - The constructor of a record has the name form of the one of a class and takes no flag in DL,
   so with two parameters or more it removes 4 bytes less than the name of the other says. When
-  the two readings of a name differ, its count is used only if the image shows that the owner
-  is a class, by an import of its VMT (`@Unit@TClass@`) from the same module or, for a routine
-  of the image, by its export, since only a class has a VMT. So the constructor of a class has
-  no count when nothing of the image names that VMT, as when only the constructor of an
-  ancestor   is called. The constructor of a helper of a record takes no flag either and its
-  owner has a   VMT, so its count is wrong in an image that imports that VMT.
+  the two readings of a name differ, its count is used only if the image shows that the owner is
+  a class, by an import of its VMT (`@Unit@TClass@`) from the same module or, for a routine of
+  the image, by its export, since only a class has a VMT. So the constructor of a class has no
+  count when nothing of the image names that VMT, as when only the constructor of an ancestor is
+  called. The constructor of a helper of a record takes no flag either and its owner has a VMT,
+  so its count is wrong in an image that imports that VMT.
 - A routine that reserves its outgoing arguments by an amount from a table, and leaves them to
   the routine that it calls, moves ESP by a value too. The `SetFloatProp` of the `TypInfo`
   unit does, and brings ESP back, but the body does not show it. So its count is unknown,
