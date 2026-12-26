@@ -383,8 +383,8 @@ fn an_event_lists_the_hypotheses_of_what_it_tells() {
     for at in [2, 3] {
         assert_eq!(of(&events[at], is_write), HypothesisSet::of(abi));
     }
-    // An address from ESP, with the offset of EBP beside it.
-    assert_eq!(of(&events[5], is_exit), HypothesisSet::of(rtl).with(abi));
+    // An address from ESP, whatever EBP holds.
+    assert_eq!(of(&events[5], is_exit), HypothesisSet::of(rtl));
     assert_eq!(of(&events[5], is_stack), HypothesisSet::of(rtl));
 }
 
@@ -542,10 +542,7 @@ const LOADED: Source = Source {
 /// What leaves, by which way, and what the dataflow knows of it.
 #[test]
 fn an_address_leaves_in_memory_in_other_state_and_in_a_call() {
-    let exact = |offset| Received::Exact {
-        offset,
-        frame: Some(-4),
-    };
+    let exact = Received::Exact;
     let lea: &[u8] = &[0x8d, 0x45, 0xf8]; // lea eax, [ebp-8]
     for (name, bytes, expected) in [
         (
@@ -677,11 +674,36 @@ fn an_address_leaves_in_memory_in_other_state_and_in_a_call() {
     assert_eq!(events[3][2].kind, call);
     // EBP is no longer known, and the address still is.
     let events = framed(&[lea, &[0x89, 0xdd], &[0x50]], vec![]);
-    let unknown = Received::Exact {
-        offset: -12,
-        frame: None,
-    };
+    let unknown = Received::Exact(-12);
     assert_eq!(exits(&events[2]), [(Way::Memory, from(&[EAX]), unknown)]);
+}
+
+/// Every offset that EBP holds before some operation, and any offset past four of them.
+#[test]
+fn the_places_of_ebp_are_told() {
+    let of = |code: &[&[u8]]| {
+        let open: [&[u8]; 3] = [&[0x55], &[0x89, 0xe5], &[0x90]];
+        let sample = sample(&[&[&open, code].concat()], &[vec![]], vec![]);
+        read(&sample, &mut Unmetered).expect("unmetered")
+    };
+    let has = |events: &Events, offsets: &[i32]| {
+        let all = offsets.iter().map(|&offset| events.frame_at(offset));
+        all.collect::<Vec<_>>()
+    };
+    let up: &[u8] = &[0x8d, 0x6d, 4]; // lea ebp, [ebp+4]
+    let nop: &[u8] = &[0x90];
+    let clear: &[u8] = &[0x31, 0xed]; // xor ebp, ebp
+    assert_eq!(has(&of(&[]), &[-4, 0, -8]), [true, false, false]);
+    assert_eq!(has(&of(&[clear, nop]), &[-4, 0]), [true, false]);
+    let offsets = [-4, 0, 4, 8, 12, -100];
+    assert_eq!(
+        has(&of(&[up, up, up, nop]), &offsets),
+        [true, true, true, true, false, false]
+    );
+    // The last one that comes back is the first.
+    let back: &[u8] = &[0x8d, 0x6d, 0xf4]; // lea ebp, [ebp-12]
+    assert!(!of(&[up, up, up, back, nop]).frame_at(12));
+    assert_eq!(has(&of(&[up, up, up, up, nop]), &offsets), [true; 6]);
 }
 
 /// A value that the dataflow proves to be no address, under a hypothesis, tells which.

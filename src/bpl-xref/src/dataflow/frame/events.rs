@@ -100,8 +100,8 @@ pub(crate) struct Source {
 /// What the dataflow knows of a value that leaves the general registers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Received {
-    /// The address at the offset, with the exact offset in EBP at the point.
-    Exact { offset: i32, frame: Option<i32> },
+    /// The address at the offset.
+    Exact(i32),
     /// Any address of the frame, or none.
     Anywhere,
     /// No address of the frame, under the hypotheses of the event.
@@ -175,7 +175,7 @@ pub(crate) enum EventKind {
     /// The four instructions with which the compiler takes a record out of `fs:[0]`, `pop edx`,
     /// `pop ecx`, `pop ecx` and `mov fs:[eax], edx`, with ESP at this offset before them. They
     /// have no [`EventKind::Exit`], and any other write there has one. This tells only their
-    /// form, and what they pop may be another copy of `fs:[0]` that the function kept.
+    /// form. Whether they start at the link of a record is for the exposure to say.
     Close { at: Option<i32> },
 }
 
@@ -196,6 +196,34 @@ pub(crate) struct Events {
     ends: Vec<u32>,
     /// A reached block writes a segment register.
     segments: bool,
+    frames: Frames,
+}
+
+/// Most offsets of EBP that are listed.
+const FRAMES: usize = 4;
+
+/// The offsets that EBP holds somewhere in the reached blocks.
+#[derive(Clone, Copy, Debug, Default)]
+struct Frames {
+    offsets: [i32; FRAMES],
+    /// Above [`FRAMES`] when there are more, and then any offset may be one.
+    len: usize,
+}
+
+impl Frames {
+    fn have(&self, offset: i32) -> bool {
+        let listed = self.offsets.get(..self.len);
+        listed.is_none_or(|listed| listed.contains(&offset))
+    }
+
+    fn add(&mut self, offset: i32) {
+        if !self.have(offset) {
+            if let Some(free) = self.offsets.get_mut(self.len) {
+                *free = offset;
+            }
+            self.len += 1;
+        }
+    }
 }
 
 impl Events {
@@ -210,6 +238,13 @@ impl Events {
     /// one of `fs:`, and the one of `fs:` elsewhere, so nothing holds of its frame.
     pub(crate) fn segments_change(&self) -> bool {
         self.segments
+    }
+
+    /// Whether EBP holds the address at `offset` at some point where the dataflow knows it, or
+    /// may, since it holds more of them than are listed. That address is the one that a nested
+    /// routine uses the whole frame through.
+    pub(crate) fn frame_at(&self, offset: i32) -> bool {
+        self.frames.have(offset)
     }
 
     pub(crate) fn heap_bytes(&self) -> u64 {
@@ -329,6 +364,7 @@ pub(crate) fn read(
         all: Vec::with_capacity(room),
         ends: Vec::with_capacity(program.blocks.len()),
         segments: false,
+        frames: Frames::default(),
     };
     meter.charge(search_work(keys.len()) + Ranks::table_work(keys))?;
     let mut ranks = Ranks::of(keys);
@@ -362,6 +398,9 @@ pub(crate) fn read(
             for at in first..ops.len() {
                 let (op, site, note) = (&ops[at], program.sites[at], notes[at]);
                 events.segments |= note.segment();
+                if let Some(offset) = exact(state.reg(EBP)) {
+                    events.frames.add(offset);
+                }
                 reader.op = at as u32;
                 reader.open(&state, &ops[at..], site, frames, &mut cx)?;
                 reader.closing = closes(&state, &ops[first..=at], sets);
@@ -615,20 +654,12 @@ impl Reader<'_> {
     }
 
     /// `value`, which comes from `source`, leaves by `way`. `copied` when it leaves as it is.
-    fn exit(&mut self, state: &State, way: Way, source: Source, value: Value, copied: bool) {
+    fn exit(&mut self, way: Way, source: Source, value: Value, copied: bool) {
         if source == Source::default() || self.opening.is_some() || self.closing {
             return;
         }
         let (received, hypotheses) = match exact(value) {
-            Some(offset) if copied => {
-                let ebp = state.reg(EBP);
-                let frame = exact(ebp);
-                let hypotheses = match frame {
-                    Some(_) => value.hypotheses().union(ebp.hypotheses()),
-                    None => value.hypotheses(),
-                };
-                (Received::Exact { offset, frame }, hypotheses)
-            }
+            Some(offset) if copied => (Received::Exact(offset), value.hypotheses()),
             _ if value.may_be_frame() => (Received::Anywhere, HypothesisSet::EMPTY),
             _ if value.hypotheses().is_empty() => return,
             _ => (Received::NotFrame, value.hypotheses()),
@@ -665,7 +696,7 @@ impl Reader<'_> {
             Src::Imm(_) | Src::Unknown => return Ok(()),
         };
         let value = transfer::read(state, src, site, cx)?;
-        self.exit(state, way, source, value, true);
+        self.exit(way, source, value, true);
         Ok(())
     }
 
@@ -750,7 +781,6 @@ impl Reader<'_> {
                         ..Source::default()
                     };
                     self.exit(
-                        state,
                         Way::Memory,
                         source,
                         Value::top_f(HypothesisSet::EMPTY),
@@ -925,7 +955,7 @@ impl Reader<'_> {
         };
         let copied = note.string() && store.is_some_and(|mem| mem.size == 4);
         if let Some(value) = value {
-            self.exit(state, way, source, value, copied);
+            self.exit(way, source, value, copied);
         }
         Ok(())
     }
@@ -978,7 +1008,7 @@ impl Reader<'_> {
 }
 
 /// The registers in the order in which `pushad` pushes them.
-pub(super) const PUSHED: [Gpr; GPRS] = [EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI];
+pub(crate) const PUSHED: [Gpr; GPRS] = [EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI];
 
 /// Whether `ops`, those of the block up to this one, end with the four that close a record.
 fn closes(state: &State, ops: &[Op], sets: &Sets) -> bool {

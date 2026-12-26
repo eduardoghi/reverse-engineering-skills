@@ -240,7 +240,7 @@ impl Step<'_> {
             };
             let held = (0..GPRS).any(|reg| source.regs & 1 << reg != 0 && self.marks[reg]);
             let right = match received {
-                Received::Exact { offset, .. } => self.entry(offset) == value,
+                Received::Exact(offset) => self.entry(offset) == value,
                 Received::Anywhere => true,
                 Received::NotFrame => false,
             };
@@ -327,10 +327,8 @@ impl Step<'_> {
             }
             EventKind::Exit { way, source, value } => {
                 let whole = match value {
-                    Received::Exact { offset, frame } => {
+                    Received::Exact(offset) => {
                         seen.exact += 1;
-                        let ebp = self.before[usize::from(EBP)];
-                        same(esp(frame, ebp), "another EBP")?;
                         Some(self.entry(offset))
                     }
                     Received::Anywhere => {

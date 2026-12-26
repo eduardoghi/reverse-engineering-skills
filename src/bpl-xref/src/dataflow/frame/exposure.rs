@@ -6,14 +6,22 @@
 //! nothing.
 //!
 //! An exact address reaches from its offset up to the saved EBP. It reaches everything above it
-//! when the frame has no saved EBP or the address is above that, and the whole frame when it is
-//! the frame pointer itself, which nested routines receive, or when a record that the flow knows
-//! keeps an address of the frame in the reach. An address that nothing places reaches the whole
-//! frame.
+//! when the frame has no saved EBP or the address is above that. It reaches the whole frame when
+//! EBP holds it at some point, since nested routines receive that, or when a record that opens
+//! at a known place keeps an address of the frame in the reach. An address that nothing places
+//! reaches the whole frame.
 //!
-//! Nobody knows whether a record that opens with an unknown ESP is in the reach of an address
-//! that left. It is below the address as long as the function did not give the space of that
-//! address back ([`super::space`]), and exposes the whole frame otherwise.
+//! The saved EBP is where the entry block first saves it, and ends nothing when the function
+//! writes something else over it. That no block that left goes past that place, not even after
+//! the function gave its space back, is a part of what the answers with a spared position rest on
+//! ([`Exposed::spared`]). So is that no other address is one that a nested routine receives, and the
+//! hypotheses of what EBP holds are not listed for that.
+//!
+//! A record that opens with an unknown ESP is out of the reach of the addresses that left, and
+//! what closes one with an unknown ESP pops its link. Both are a part of what every answer about
+//! the stack rests on after that ([`Exposed::lost`]). With a known ESP, what has the form of a
+//! closing and starts where no record of the function opens may put any address in `fs:[0]`, and
+//! the whole frame is exposed.
 //!
 //! # The fixed point
 //!
@@ -22,7 +30,7 @@
 
 use super::classes::{Class, Classes, Code, Step};
 use super::events::{Event, EventKind, Received, Source, Spot, Way};
-use super::space::Space;
+use super::space::{self, Space};
 use crate::cfg::{search_work, sort_work};
 use crate::dataflow::domain::GPRS;
 use crate::dataflow::hypotheses::HypothesisSet;
@@ -45,6 +53,10 @@ pub(crate) struct Exposed {
     pub hypotheses: HypothesisSet,
     /// The whole frame, the positions that nobody asked too.
     pub all: bool,
+    /// The function pushed, called, closed a record or started a handler with an unknown ESP, so
+    /// what is said of the frame, the classes included, rests on where the stack is then
+    /// ([`super::space`]).
+    pub lost: bool,
 }
 
 impl Exposed {
@@ -63,6 +75,7 @@ impl Exposed {
             spared: self.spared | other.spared,
             hypotheses: self.hypotheses.union(other.hypotheses),
             all: self.all || other.all,
+            lost: self.lost || other.lost,
         }
     }
 }
@@ -70,8 +83,7 @@ impl Exposed {
 /// What an exit gives away, by the classes of what it comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Left {
-    /// This offset, with the exact one in EBP.
-    At(i32, Option<i32>),
+    At(i32),
     Anywhere,
 }
 
@@ -96,7 +108,7 @@ fn left(
     match value {
         Received::NotFrame => None,
         _ if kept => None,
-        Received::Exact { offset, frame } => Some(Left::At(offset, frame)),
+        Received::Exact(offset) => Some(Left::At(offset)),
         Received::Anywhere => (class != Class::Foreign).then_some(Left::Anywhere),
     }
 }
@@ -106,14 +118,12 @@ pub(crate) struct Pass<'a> {
     code: Code<'a>,
     space: &'a Space,
     classes: &'a Classes,
-    /// Where the records with a known place keep an address of the frame, sorted.
+    /// The known places of the records, and where those keep an address of the frame, sorted.
+    records: Vec<i32>,
     links: Vec<i32>,
     /// Where the entry block first saves the EBP that the function received, if the function
-    /// writes nothing else over it. Every path has it there.
+    /// writes nothing else over it.
     saved: Option<i32>,
-    /// The lowest exact address that leaves. Only for a function with a lost record. One that
-    /// nothing places exposes the whole frame by itself.
-    lowest: Option<i64>,
 }
 
 impl<'a> Pass<'a> {
@@ -129,9 +139,9 @@ impl<'a> Pass<'a> {
             code,
             space,
             classes,
+            records: Vec::new(),
             links: Vec::new(),
             saved: None,
-            lowest: None,
         };
         let (mut known, mut events) = (0, 0);
         for block in code.reached() {
@@ -156,14 +166,16 @@ impl<'a> Pass<'a> {
                 }
             }
         }
-        meter.charge(events + 2 * known as u64 + sort_work(2 * known))?;
-        meter.hold(pass.held() + (2 * known * size_of::<i32>()) as u64)?;
+        meter.charge(events + 3 * known as u64 + sort_work(known) + sort_work(2 * known))?;
+        meter.hold(pass.held() + (3 * known * size_of::<i32>()) as u64)?;
+        pass.records.reserve_exact(known);
         pass.links.reserve_exact(2 * known);
         for event in code.reached().flat_map(|block| code.events.of(block)) {
             spend(1);
             match event.kind {
                 // The link, and the EBP that the record keeps above the handler.
                 EventKind::Open { at: Some(at), .. } => {
+                    pass.records.push(at);
                     pass.links.extend([at, at.wrapping_add(8)]);
                 }
                 EventKind::Write {
@@ -175,22 +187,8 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
+        pass.records.sort_unstable();
         pass.links.sort_unstable();
-        if space.lost().is_some() {
-            meter.charge(classes.size().work)?;
-            let mut lowest = None::<i64>;
-            for block in code.reached() {
-                classes.walk(code, block, |step| {
-                    for event in step.events {
-                        if let Some(Left::At(offset, _)) = exit(event, step) {
-                            let at = i64::from(offset);
-                            lowest = Some(lowest.map_or(at, |lowest| lowest.min(at)));
-                        }
-                    }
-                });
-            }
-            pass.lowest = lowest;
-        }
         Ok(pass)
     }
 
@@ -198,19 +196,26 @@ impl<'a> Pass<'a> {
         self.code.events.heap_bytes()
             + self.space.heap_bytes()
             + self.classes.heap_bytes()
-            + (self.links.capacity() * size_of::<i32>()) as u64
+            + ((self.records.capacity() + self.links.capacity()) * size_of::<i32>()) as u64
+    }
+
+    /// Whether some record of the function opens at `offset`.
+    fn opens_at(&self, offset: i32) -> bool {
+        let first = self.records.partition_point(|&record| {
+            spend(1);
+            record < offset
+        });
+        self.records.get(first) == Some(&offset)
     }
 
     /// The offsets that the address at `offset` reaches, `None` for the whole frame.
-    fn reach(&self, offset: i32, frame: Option<i32>) -> Option<std::ops::Range<i64>> {
-        if frame == Some(offset) {
+    fn reach(&self, offset: i32) -> Option<std::ops::Range<i64>> {
+        if self.code.events.frame_at(offset) {
             return None;
         }
         let from = i64::from(offset);
-        let end = match frame {
-            Some(frame) if self.saved == Some(frame) && offset < frame => i64::from(frame),
-            _ => i64::MAX,
-        };
+        let saved = self.saved.filter(|&saved| offset < saved);
+        let end = saved.map_or(i64::MAX, i64::from);
         let first = self.links.partition_point(|&link| {
             spend(1);
             i64::from(link) + 4 <= from
@@ -222,16 +227,19 @@ impl<'a> Pass<'a> {
         Some(from..end)
     }
 
-    /// Adds what the events of `step` give away to `exposed`, for the sorted `positions`, and
-    /// moves `given`, the offset below which the function gave space back.
-    fn follow(
-        &self,
-        exposed: &mut Exposed,
-        given: &mut i64,
-        positions: &[i32],
-        step: &Step<'_, Class>,
-    ) {
-        for (at, event) in step.events.iter().enumerate() {
+    /// Adds what the events of `step` give away to `exposed`, for the sorted `positions`.
+    fn follow(&self, exposed: &mut Exposed, positions: &[i32], step: &Step<'_, Class>) {
+        for event in step.events {
+            exposed.lost |= matches!(
+                event.kind,
+                EventKind::Call { esp: None, .. }
+                    | EventKind::Close { at: None }
+                    | EventKind::Write {
+                        spot: Spot::Through { .. },
+                        pushed: true,
+                        ..
+                    }
+            );
             match event.kind {
                 // The class of what it reads is that of the place.
                 EventKind::Read {
@@ -245,7 +253,7 @@ impl<'a> Pass<'a> {
                     let reach = match exit(event, step) {
                         None => continue,
                         Some(Left::Anywhere) => None,
-                        Some(Left::At(offset, frame)) => self.reach(offset, frame),
+                        Some(Left::At(offset)) => self.reach(offset),
                     };
                     let Some(reach) = reach else {
                         exposed.whole();
@@ -268,16 +276,9 @@ impl<'a> Pass<'a> {
                 | EventKind::Call {
                     caller_frame: true, ..
                 } => exposed.whole(),
-                EventKind::Open { at: None, .. }
-                    if self.lowest.is_some_and(|lowest| lowest < *given) =>
-                {
-                    exposed.whole();
-                }
+                EventKind::Close { at: Some(at) } if !self.opens_at(at) => exposed.whole(),
                 // The place of a record rests on nothing but the pushes that open it.
-                EventKind::Stack { .. } => {
-                    exposed.assume(event.hypotheses);
-                    *given = self.space.after(self.code, *given, &step.rest[at..]);
-                }
+                EventKind::Stack { .. } => exposed.assume(event.hypotheses),
                 _ => {}
             }
         }
@@ -296,8 +297,7 @@ impl<'a> Pass<'a> {
         let blocks = program.blocks.len();
         let size = self.classes.size();
         let search = search_work(self.links.len()) + 2 * search_work(positions.len());
-        // [`Space::after`] costs at most seven units.
-        meter.charge(size.work + size.exits * search + 7 * size.moves)?;
+        meter.charge(size.work + size.exits * search)?;
         let bytes = blocks * (2 * size_of::<Exposed>() + size_of::<bool>() + size_of::<u32>());
         meter.hold(self.held() + bytes as u64)?;
         // What each block adds.
@@ -305,9 +305,8 @@ impl<'a> Pass<'a> {
         let mut queue = Vec::with_capacity(blocks);
         let mut queued = vec![false; blocks];
         for block in self.code.reached() {
-            let mut given = self.space.entry(block);
             self.classes.walk(self.code, block, |step| {
-                self.follow(&mut added[block], &mut given, positions, step);
+                self.follow(&mut added[block], positions, step);
             });
             queue.push(block as u32);
             queued[block] = true;
@@ -325,6 +324,7 @@ impl<'a> Pass<'a> {
                 if succ.exceptional {
                     // The RTL and the protected code did anything before it.
                     exit.whole();
+                    exit.lost = true;
                 }
                 let target = succ.target as usize;
                 let joined = entry[target].join(&exit);
@@ -352,7 +352,10 @@ impl<'a> Pass<'a> {
         let mut exposed = exposure.entry[block];
         let mut given = self.space.entry(block);
         self.classes.walk(self.code, block, |step| {
-            self.follow(&mut exposed, &mut given, positions, step);
+            self.follow(&mut exposed, positions, step);
+            for event in step.events {
+                given = space::after(given, event);
+            }
             see(step, &exposed, given);
         });
     }

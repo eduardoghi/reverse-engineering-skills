@@ -10,6 +10,15 @@
 //! of the values. [`space`] says what the function gave back of its stack, [`classes`] which
 //! registers may hold an address of the frame that did not leave, and [`exposure`] which
 //! positions the addresses that left may reach.
+//!
+//! # What every answer supposes
+//!
+//! Three things may hold an address of the frame that the function did not put there: a register
+//! or an argument that it receives, EBP too, memory out of the frame, and a position of the
+//! frame that it has not written since it took the space, or whose space it does not have. Such
+//! an address reaches the frame only when it comes from one that the function gave away in this
+//! activation. The other case is an old address, which another activation or a callee left behind
+//! and which happens to fall in the same place. No answer lists this.
 
 pub(super) mod classes;
 pub(super) mod events;

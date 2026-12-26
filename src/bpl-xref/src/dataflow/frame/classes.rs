@@ -17,10 +17,10 @@
 //!
 //! A register has one class at the entry of each block. A stack position that the function reads
 //! at a known offset has one class for the whole function, the greatest of what the function
-//! writes there and, where a record that opens at an unknown place may be, of what that keeps.
-//! Every rule of an operation is monotone, so the least classes are one, whatever the order of
-//! the visits. They are the classes that each constant reaches in a graph with one node per
-//! register and block, per position and per union of two values.
+//! writes there. What a push at an unknown place or a callee keeps in the stack is in no such
+//! position ([`super::space`]). Every rule of an operation is monotone, so the least classes are
+//! one, whatever the order of the visits. They are the classes that each constant reaches in a
+//! graph with one node per register and block, per position and per union of two values.
 //!
 //! # Cost
 //!
@@ -159,9 +159,7 @@ fn load<V: Values>(
 /// One operation of a walk, with what its registers hold before and after it.
 pub(crate) struct Step<'a, Of> {
     pub op: u32,
-    /// The events of the operation, and those of the block from the first of them on.
     pub events: &'a [Event],
-    pub rest: &'a [Event],
     pub before: [Of; GPRS],
     /// What the operation reads from the memory.
     pub loaded: Of,
@@ -188,7 +186,6 @@ pub(crate) fn walk<V: Values>(
         see(&Step {
             op,
             events,
-            rest,
             before: regs,
             loaded,
             after,
@@ -407,9 +404,8 @@ fn step_work(op: &Op) -> u64 {
 pub(super) struct Size {
     /// Most work of a walk over all of them.
     pub work: u64,
+    /// The exits, and what closes a record.
     pub exits: u64,
-    /// Moves of ESP.
-    pub moves: u64,
     /// Dwords of the reads at a known offset, each as often as it is read.
     reads: usize,
 }
@@ -441,8 +437,7 @@ fn measure(code: Code<'_>, meter: &mut dyn Meter) -> Result<Size, Exhaustion> {
                         }
                     }
                 }
-                EventKind::Exit { .. } => size.exits += 1,
-                EventKind::Stack { .. } => size.moves += 1,
+                EventKind::Exit { .. } | EventKind::Close { .. } => size.exits += 1,
                 _ => {}
             }
         }
@@ -742,21 +737,9 @@ pub(crate) fn classes(
     graph.build(code, shared);
     debug_assert_eq!((graph.nodes, graph.count), (nodes, count));
     // A node rises at most twice, and each time its edges are visited.
-    meter.charge(search_work(read.len()) + (2 * (nodes + count) + read.len()) as u64)?;
+    meter.charge(2 * (nodes + count) as u64)?;
     let mut classes = vec![Class::Foreign; nodes];
     let mut raised = Vec::with_capacity(2 * nodes);
-    // A record that opens at an unknown place may be wherever the function gave space back.
-    let lost = space.lost().map_or(0, |given| {
-        read.partition_point(|&cell| {
-            spend(1);
-            4 * i64::from(cell) < given
-        })
-    });
-    for cell in 0..lost {
-        spend(1);
-        classes[graph.cell(cell)] = Class::Own;
-        raised.push(graph.cell(cell) as u32);
-    }
     for (node, class) in CONSTANTS.into_iter().enumerate() {
         classes[node] = class;
         raised.push(node as u32);
