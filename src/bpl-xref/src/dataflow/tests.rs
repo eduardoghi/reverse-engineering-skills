@@ -16,6 +16,7 @@ mod lattice;
 mod order;
 mod origins;
 mod points;
+mod reach;
 mod reference;
 mod stores;
 mod transfers;

@@ -417,7 +417,7 @@ pub(crate) fn iterate(
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
         ebps.clear();
-        let (exit, havoc_base) = {
+        let exit = {
             let mut pay = |units| {
                 charge(&mut *meter, &mut counts.work, units)?;
                 counts.positions += units;
@@ -430,8 +430,7 @@ pub(crate) fn iterate(
                 pay: &mut pay,
                 ranks: ranks.as_ref(),
             };
-            let exit = program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps)?;
-            (exit, entry[at].needs_return)
+            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps)?
         };
         exit_esp[at] = exit.reg(ESP);
         if let Some(ranks) = &mut ranks {
@@ -445,8 +444,8 @@ pub(crate) fn iterate(
             }
         }
         for succ in program.succs(block) {
-            // A handler may run from any point of the block, so it is reached
-            // only if the entry of the block is.
+            // The block ends with the instruction that opens the frame, so a
+            // handler runs only after the whole block.
             let havoc;
             let incoming = if succ.exceptional {
                 let ebp = succ.ebp_at.and_then(|op| {
@@ -454,7 +453,7 @@ pub(crate) fn iterate(
                         .find(|(at, _)| *at == op)
                         .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
                 });
-                havoc = State::havoc(havoc_base, ebp, keys);
+                havoc = State::havoc(exit.needs_return, ebp, keys);
                 &havoc
             } else {
                 &exit

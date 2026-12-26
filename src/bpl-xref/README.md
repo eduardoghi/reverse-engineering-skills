@@ -1971,7 +1971,9 @@ callee leaves the stack arguments it does not remove as they were.
 unknown keeps its hypotheses and takes those of the
 operands that made it so, so every transfer is monotone with the hypotheses
 compared as sets. A call that may not return adds none; it marks the points
-reached only if it returns, whose reach depends on `Returns`. The result is
+reached only if it returns, whose reach depends on `Returns`. A handler is
+reached only after the instruction that opens its frame, so a call before it
+marks the handler too. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans or traps, and whose final

@@ -1871,3 +1871,67 @@ fn a_pointer_that_a_helper_moves_back_in_a_saved_register_is_a_frame_address() {
         assert!(frame, "{name} {answer:?}");
     }
 }
+
+/// The functions of [`a_call_before_a_frame_marks_its_handler`], a frame after a call. Each has
+/// its name, its image, its entry, the opening, the start of the handler body and the code after
+/// the frame, and whether there is a call.
+fn frames_after_calls() -> Vec<(String, Vec<u8>, [u32; 4], bool)> {
+    use exception_images::{Code, Mode, Rtl, Terminal, except, finally, image, nop};
+    // Not called, jmp eax, which nothing follows, and mov eax, 1; ret.
+    let targets = [
+        None,
+        Some(&[0xff, 0xe0][..]),
+        Some(&[0xb8, 1, 0, 0, 0, 0xc3]),
+    ];
+    let mut images = Vec::new();
+    for form in 0..12 {
+        let (target, apart, catches) = (targets[form / 4], form & 1 != 0, form & 2 != 0);
+        let mut code = Code::new(Mode::Signature);
+        // push ebp; mov ebp, esp; mov ebx, 1
+        let mut pc = code.at(CALLER, &[0x55, 0x8b, 0xec, 0xbb, 1, 0, 0, 0]);
+        if let Some(target) = target {
+            code.at(LEAF, target);
+            pc = code.call(pc, LEAF);
+        }
+        if apart {
+            // test eax, eax; je to the next instruction
+            pc = code.at(pc, &[0x85, 0xc0, 0x74, 0x00]);
+        }
+        let layout = if catches {
+            except(&mut code, pc, Rtl::HandleAnyException, nop, nop)
+        } else {
+            finally(&mut code, pc, Terminal::Ret, nop)
+        };
+        // nop; pop ebp; ret
+        code.at(layout.cont, &[0x90, 0x5d, 0xc3]);
+        images.push((
+            format!("{target:x?}, own block {apart}, except {catches}"),
+            image(&code, None),
+            [CALLER, pc, layout.body, layout.cont],
+            target.is_some(),
+        ));
+    }
+    images
+}
+
+/// A handler runs only after its frame is open, so a call before the opening, in the same block
+/// or in one before it, may keep the handler from being reached, whatever the target. Without a
+/// call no point of the function depends on one.
+#[test]
+fn a_call_before_a_frame_marks_its_handler() {
+    for (name, data, points, called) in frames_after_calls() {
+        let queries = points.map(|at| reg(CALLER, Point::Before(va(at)), EBX));
+        for (at, answer) in full(&data, &queries).iter().enumerate() {
+            let Evidence::Proven { reach, .. } = answer.evidence() else {
+                panic!("{name}, {at} {answer:?}");
+            };
+            let marked = HypothesisSet::of(Hypothesis::Returns);
+            let expected = if called && at > 0 {
+                marked
+            } else {
+                HypothesisSet::EMPTY
+            };
+            assert_eq!(reach, expected, "{name}, {at}");
+        }
+    }
+}

@@ -69,8 +69,9 @@ impl State {
         }
     }
 
-    /// The state over `keys` that an exception handler receives from a block
-    /// whose entry has the reach mark `needs_return`. The RTL gives control
+    /// The state over `keys` that an exception handler receives from the block
+    /// that ends with the opening of its frame, whose exit has the reach mark
+    /// `needs_return`. The RTL gives control
     /// with every register undefined, the frame pointer included unless `ebp`
     /// gives it, every position unknown and the escape on.
     pub fn havoc(needs_return: bool, ebp: Option<Value>, keys: &Keys) -> State {

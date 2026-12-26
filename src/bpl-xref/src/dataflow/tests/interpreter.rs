@@ -119,7 +119,7 @@ fn checked(update: impl FnOnce(&mut Checked)) {
     });
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -424,7 +424,7 @@ pub(super) fn build(
     Sample { program, code }
 }
 
-fn random_sample(random: &mut Random) -> Sample {
+pub(super) fn random_sample(random: &mut Random) -> Sample {
     let (blocks, succs, summaries) = random_blocks(random);
     build(&blocks, &succs, summaries)
 }
