@@ -226,9 +226,28 @@ fn an_address_copied_through_the_carry_is_the_known_limit() {
     assert_eq!(state.reg(ECX), Value::constant(1));
 }
 
-/// XMM registers, the address of an operand of the FPU, the rights of the protection keys and
-/// the address of a profiling block may hold a frame address, and the decoder does not list
-/// that the instructions that save them read them.
+/// The same limit through the status word of the FPU, 16 bits at a time.
+#[test]
+fn an_address_copied_through_the_status_word_is_the_known_limit() {
+    let keys = [-28, -24];
+    let none = callee(Preservation::Assumed, HypothesisSet::EMPTY);
+    let mut state = State::entry();
+    let code: [&[u8]; 6] = [
+        &[0x83, 0xec, 0x1c],       // sub esp, 28
+        &[0x31, 0xc0],             // xor eax, eax
+        &[0x8d, 0x0c, 0x24],       // lea ecx, [esp]
+        &[0x89, 0x4c, 0x24, 0x04], // mov [esp+4], ecx
+        &[0xd9, 0x24, 0x24],       // fldenv [esp]
+        &[0xdf, 0xe0],             // fnstsw ax
+    ];
+    run(&mut state, &code, none, &keys);
+    assert!(state.slot(1, &keys).may_be_frame());
+    assert!(!state.reg(EAX).may_be_frame());
+}
+
+/// XMM registers, MXCSR, the address of an operand of the FPU, the rights of the protection
+/// keys and the address of a profiling block may hold a frame address or a part of one, and the
+/// decoder does not list that the instructions that save them read them.
 #[test]
 fn the_saved_state_of_the_processor_may_hold_a_frame_address() {
     let keys = [-600, -8, -4];
@@ -242,6 +261,8 @@ fn the_saved_state_of_the_processor_may_hold_a_frame_address() {
         &[0x66, 0xd9, 0x33],
         &[0xdd, 0x33], // fnsave [ebx], 108 and 94 bytes
         &[0x66, 0xdd, 0x33],
+        &[0x0f, 0xae, 0x1b],       // stmxcsr [ebx]
+        &[0xc5, 0xf8, 0xae, 0x1b], // vstmxcsr [ebx]
     ] {
         let mut state = State::entry();
         state.regs[usize::from(EBX)] = Value::constant(0x40_2000);
@@ -283,7 +304,8 @@ fn unknown(word: bool) -> Kind {
 }
 
 /// Without its feature a processor runs `rdsspd` as no operation, and `tzcnt` and `lzcnt` as
-/// `bsf` and `bsr`, which keep the destination when the source is zero.
+/// `bsf` and `bsr`, which keep the destination when the source is zero. An old processor may
+/// keep the high half of the register of `sldt`.
 #[test]
 fn an_instruction_that_may_keep_its_destination_joins_the_old_value() {
     let none = callee(Preservation::Assumed, HypothesisSet::EMPTY);
@@ -297,6 +319,7 @@ fn an_instruction_that_may_keep_its_destination_joins_the_old_value() {
         &[0x66, 0x0f, 0xbc, 0xc8],       // bsf cx, ax
         &[0x0f, 0xbd, 0xc8],             // bsr ecx, eax
         &[0x66, 0x0f, 0xbd, 0xc8],       // bsr cx, ax
+        &[0x0f, 0x00, 0xc1],             // sldt ecx
     ] {
         let after = |old: Value| {
             let mut state = State::entry();
@@ -391,5 +414,47 @@ fn what_a_call_gives_back_lists_the_evidence_of_the_count() {
                 "{bytes}"
             );
         }
+    }
+}
+
+/// Whether a position is still above ESP rests on the hypotheses of ESP, which its value does
+/// not list. The next `push` or `call`, which would write there, makes it list them.
+#[test]
+fn a_push_or_a_call_after_a_measured_count_marks_the_positions_that_stay() {
+    let keys = [-16, -12, -8, -4];
+    let call: &[u8] = &[0xe8, 0, 0, 0, 0];
+    let summary = callee(Preservation::BodyProven, MEASURED);
+    let mut state = State::entry();
+    let code: [&[u8]; 9] = [
+        &[0x55],          // push ebp
+        &[0x89, 0xe5],    // mov ebp, esp
+        &[0x83, 0xec, 8], // sub esp, 8
+        &[0x31, 0xc0],    // xor eax, eax
+        &[0x31, 0xc9],    // xor ecx, ecx
+        &[0x31, 0xd2],    // xor edx, edx
+        call,
+        &[0xc7, 0x45, 0xf8, 2, 0, 0, 0], // mov dword [ebp-8], 2
+        &[0xc7, 0x45, 0xfc, 3, 0, 0, 0], // mov dword [ebp-4], 3
+    ];
+    run(&mut state, &code, summary, &keys);
+    // add esp, 4
+    run(&mut state, &[&[0x83, 0xc4, 4]], summary, &keys);
+    assert_eq!(state.slot(2, &keys), Value::constant(3));
+    for next in [&[0x6a, 0][..], call] {
+        let mut after = state.clone();
+        // push 0, or a callee that removes nothing on proof of its body
+        run(
+            &mut after,
+            &[next],
+            callee(Preservation::BodyProven, HypothesisSet::EMPTY),
+            &keys,
+        );
+        assert!(
+            after
+                .slot(2, &keys)
+                .hypotheses()
+                .contains(Hypothesis::RtlMeasured),
+            "{next:02x?}"
+        );
     }
 }

@@ -1887,15 +1887,22 @@ An instruction that gives the control to other code and goes on after it makes
 every register and position `TopF` and the escape on, since the decoder does
 not list what that code changes (`Instruction::hands_over`). These are the
 privileged ones, `bound`, `getsec`, `enclu`, `vmfunc` and the ones of VIA
-PadLock.
+PadLock. The ones that the decoder gives as calls (`syscall`, `sysenter`,
+`vmcall`, `vmmcall`, `vmgexit`, `tdcall`, `vmlaunch`, `vmresume` and `vmrun`,
+the last three privileged) count as a call of an unknown target instead, so
+what they leave lists `AbiAssumed`.
 
 What an instruction does also follows the manual where the decoder says less
 or one processor does more. `fxsave`, `xsave`, `xsavec`, `xsaveopt`,
-`fnstenv`, `rdpkru` and `slwpcb` give state that another instruction loaded,
-which may be a frame address. `rdsspd`, `tzcnt` and `lzcnt` may keep their
-destination, since a processor without them runs the same bytes as no
-operation, `bsf` and `bsr`. A `bswap` of 16 bits, whose result is undefined,
-makes the whole register unknown.
+`fnstenv`, `stmxcsr`, `vstmxcsr`, `rdpkru` and `slwpcb` give state that
+another instruction loaded, which may be a frame address or a part of one.
+`rdsspd`, `tzcnt` and `lzcnt` may keep their destination, since a processor
+without them runs the same bytes as no operation, `bsf` and `bsr`. So may
+`sldt`, whose high half is undefined in a 32-bit register on the processors
+before the Pentium Pro. A `bswap` of 16 bits, whose result is undefined, makes
+the whole register unknown. `bndmov` to memory counts as no operation, as on
+the current processors, which have no MPX. On one where MPX is on it writes 8
+bytes that the engine does not see.
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
@@ -1930,21 +1937,27 @@ After an escape a store through an unknown pointer may reach any position,
 a load from memory and the result of a call may give a frame address, and a
 load through such a value keeps only its site. Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
-the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
+the incoming arguments under `NoAlias`. Positions left below ESP become unknown. Which ones those are
+rests on the hypotheses of ESP, and the value of a position that stays does
+not list them. If the real ESP is above it, only the system writes there on
+its own, for an exception or an asynchronous call, since the next `push` or
+`call` makes every position list the hypotheses of ESP. An exception handler
 starts with every register and position `TopF` and the escape on. The finally
 body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
-One known limit lets the engine state a wrong value without a hypothesis
+One kind of copy lets the engine state a wrong value without a hypothesis
 that says so, and a command that shows its values repeats it. The engine
-follows a frame address through registers, memory and arithmetic, never
-through the flags. A register that takes the bits of one only from the flags,
-or from the way that a branch on them went, is no frame address for it. With
-ECX a frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated
-32 times copy it to EAX, and `setc`, `lahf`, `pushfd` or a `jc` around an
-`or eax, 1` can do the same. Only code that copies an address a few bits at a
-time does this. Then, while the frame has not escaped, a write through that
+follows a frame address through registers, memory and arithmetic. It does not
+follow one copied in parts through a state smaller than the address, such as
+the flags, the way that a branch went, or the status and control words of the
+x87. A register that takes the bits of one only from such a state is no frame
+address for it. With ECX a frame address and EAX zero, `add ecx, ecx` and
+`adc eax, eax` repeated 32 times copy it to EAX, and `setc`, `lahf`, `pushfd`
+or a `jc` around an `or eax, 1` can do the same. `fldenv` and `fnstsw ax`
+copy up to 16 bits at a time. Only code that copies an address in parts does
+this. Then, while the frame has not escaped, a write through that
 register keeps the locals that it changes, a load through it is called no
 frame address even where the local holds one, and storing the register or
 giving it to a callee does not make the frame escape.

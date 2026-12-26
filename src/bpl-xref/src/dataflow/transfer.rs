@@ -534,24 +534,35 @@ fn bit_offset(instruction: &Instruction) -> u8 {
 }
 
 /// Whether the instruction stores or gives a register the state of the
-/// processor that another one loaded, such as XMM registers or the address of
-/// an operand of the FPU, which the decoder does not list as a read. That
-/// state may hold a frame address.
+/// processor that another one loaded, such as XMM registers, MXCSR or the
+/// address of an operand of the FPU, which the decoder does not list as a
+/// read. That state may hold a frame address, or a part of one. `fnstsw` and
+/// `fnstcw` are left out, as the known limit of the README tells.
 fn reads_unlisted_state(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
         mnemonic,
-        M::Fxsave | M::Xsave | M::Xsavec | M::Xsaveopt | M::Fnstenv | M::Rdpkru | M::Slwpcb
+        M::Fxsave
+            | M::Xsave
+            | M::Xsavec
+            | M::Xsaveopt
+            | M::Fnstenv
+            | M::Stmxcsr
+            | M::Vstmxcsr
+            | M::Rdpkru
+            | M::Slwpcb
     )
 }
 
-/// Whether a processor without the feature of the instruction runs its bytes
-/// and may keep the destination, which the decoder lists as written.
-/// `rdsspd` does nothing without shadow stacks, and `tzcnt` and `lzcnt` run as
-/// `bsf` and `bsr`, which write nothing when the source is zero.
+/// Whether a processor may keep the destination, or a part of it, which the
+/// decoder lists as written. One without the feature of the instruction runs
+/// `rdsspd` as no operation, and `tzcnt` and `lzcnt` as `bsf` and `bsr`, which
+/// write nothing when the source is zero. The manual leaves the high half that
+/// `sldt` gives a 32-bit register undefined on the processors before the
+/// Pentium Pro.
 fn may_keep_destination(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
-    matches!(mnemonic, M::Rdsspd | M::Tzcnt | M::Lzcnt)
+    matches!(mnemonic, M::Rdsspd | M::Tzcnt | M::Lzcnt | M::Sldt)
 }
 
 fn generic(instruction: &Instruction) -> Op {
