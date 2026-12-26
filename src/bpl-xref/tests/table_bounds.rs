@@ -203,6 +203,63 @@ fn a_mask_gives_the_table_only_when_every_value_it_admits_may_reach_it() {
     }
 }
 
+#[test]
+fn an_instruction_that_hands_the_control_over_between_the_bound_and_the_jump_refuses_the_table() {
+    // By the access that the decoder lists, `ebp` stays as it was in all.
+    let handing = [
+        ("hlt", "f4"),
+        ("out dx, al", "ee"),
+        ("out 0x80, al", "e680"),
+        ("cli", "fa"),
+        ("invd", "0f08"),
+        ("mov cr3, ecx", "0f22d9"),
+        ("bound ecx, [ebx]", "620b"),
+        ("getsec", "0f37"),
+        ("enclu", "0f01d7"),
+        ("vmfunc", "0f01d4"),
+        ("montmul", "f30fa6c0"),
+        ("rep xsha1", "f30fa6c8"),
+        ("rep xsha256", "f30fa6d0"),
+        ("rep xsha512, the other encoding", "f30fa6d8"),
+        ("rep xsha512", "f30fa6e0"),
+        ("rep ccs_hash", "f30fa6e8"),
+        ("the undocumented f3 0f a6 f0", "f30fa6f0"),
+        ("the undocumented f3 0f a6 f8", "f30fa6f8"),
+        ("xstore", "0fa7c0"),
+        ("rep xstore, the other encoding", "f30fa7f8"),
+        ("rep xcryptecb", "f30fa7c8"),
+        ("rep xcryptcbc", "f30fa7d0"),
+        ("rep xcryptctr", "f30fa7d8"),
+        ("rep xcryptcfb", "f30fa7e0"),
+        ("rep xcryptofb", "f30fa7e8"),
+        ("rep ccs_encrypt", "f30fa7f0"),
+    ];
+    let bounded = |between: &str| {
+        // cmp ebp, 7; ja END; `between`; mov eax, ebp; jmp [eax*4 + TABLE].
+        let after = in_a_flow_and_in_bytes(8, |code| {
+            code.raw("83fd07").short(JA, END).raw(between);
+            code.raw("8bc5").dispatch()
+        });
+        // The same with `between` right after the comparison.
+        let before = in_a_flow_and_in_bytes(8, |code| {
+            code.raw("83fd07").raw(between).short(JA, END);
+            code.raw("8bc5").dispatch()
+        });
+        // mov ebp, ecx; and ebp, 7; `between`; mov eax, ebp; jmp.
+        let masked = in_a_flow_and_in_bytes(8, |code| {
+            code.raw("8be9 83e507").raw(between).raw("8bc5").dispatch()
+        });
+        (after, before, masked)
+    };
+    let table = (Some(8), Some(8));
+    assert_eq!(bounded("90"), (table, table, (Some(8), None)));
+    assert_eq!(bounded("0f31").0, table, "rdtsc");
+    let none = (None, None);
+    for (text, between) in handing {
+        assert_eq!(bounded(between), (none, none, none), "{text}");
+    }
+}
+
 /// Checks that neither `div` nor `idiv`, written between `before` and
 /// `mov eax, ecx; and eax, 7`, lets the mask give the table.
 fn check_divisions(before: &str, divisions: [&str; 2]) {

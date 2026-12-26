@@ -744,7 +744,7 @@ impl Builder<'_, '_, '_> {
                         };
                         continue;
                     }
-                    if instruction.flow != FlowControl::Next {
+                    if instruction.flow != FlowControl::Next || instruction.hands_over() {
                         return self
                             .stopped(true, resolution, previous, needed, remaining, decoder);
                     }
@@ -847,6 +847,7 @@ impl Builder<'_, '_, '_> {
                         }));
                     }
                     if instruction.flow != FlowControl::Next
+                        || instruction.hands_over()
                         || instruction.access.modified_flags() != 0
                         || writes_selector(&instruction, needed, narrow)
                     {
@@ -1477,7 +1478,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                     };
                     continue;
                 }
-                if instruction.flow != FlowControl::Next {
+                if instruction.flow != FlowControl::Next || instruction.hands_over() {
                     return Err(stopped(true, needed));
                 }
                 if !writes_selector(instruction, needed, narrow) {
@@ -1562,6 +1563,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                     };
                 }
                 if instruction.flow != FlowControl::Next
+                    || instruction.hands_over()
                     || instruction.access.modified_flags() != 0
                     || writes_selector(instruction, needed, narrow)
                 {

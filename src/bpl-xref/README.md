@@ -1271,8 +1271,13 @@ farther from the jump keeps out of reach, as in
 after the table. With relocations they are read only when they are relocated too,
 as the entries of another table that follows. The flow then takes the code that
 they reach for code of the function. It may give a wrong owner, and drop a true
-site inside the bytes that it decodes there. A `div`, `idiv` or `bound` between
-the comparison and the jump may trap on more values, and it is not read either.
+site inside the bytes that it decodes there. A `div` or `idiv` between the
+comparison and the jump may trap on more values, and it is not read either.
+
+An instruction between the bound and the jump that gives the control to other code
+refuses the table, since that code may go on there with another selector. These are
+the privileged ones (`hlt`, `in`, `out` and the like), `bound`, `getsec`, `enclu`,
+`vmfunc` and the ones of VIA PadLock.
 
 A mask caps the selector, but a test before it may leave some of its values
 out, and the table then has fewer than `2^k` entries. So the chain goes on
