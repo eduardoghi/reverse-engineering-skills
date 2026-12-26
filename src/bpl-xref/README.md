@@ -2389,7 +2389,9 @@ privileged ones, `bound`, `getsec`, `enclu`, `vmfunc` and the ones of VIA
 PadLock. The ones that the decoder gives as calls (`syscall`, `sysenter`,
 `vmcall`, `vmmcall`, `vmgexit`, `tdcall`, `vmlaunch`, `vmresume` and `vmrun`,
 the last three privileged) count as a call of an unknown target instead, so
-what they leave lists `AbiAssumed`.
+what they leave lists `AbiAssumed`. A write to a segment register other than
+CS has the same effect as the first ones, since no address says any longer
+which memory it reaches. The flow does not treat it so.
 
 What an instruction does also follows the manual where the decoder says less
 or one processor does more. `fxsave`, `xsave`, `xsavec`, `xsaveopt`,
@@ -2436,7 +2438,15 @@ also with `n` zero, since a callee that removes more reads bytes that no
 position covers.
 After an escape a store through an unknown pointer may reach any position,
 a load from memory and the result of a call may give a frame address, and a
-load through such a value keeps only its site. Before an escape a store
+load through such a value keeps only its site. A load through `fs:` is such a
+value too, before any escape, since the block of the thread holds the limits
+of the stack, the last exception record and its own address. Only a load that
+stays in the four bytes at `fs:[2Ch]`, the pointer to the thread variables,
+at an offset proven without a hypothesis, is as any other load from memory. A
+store through `fs:` at a proven offset below 1000h stays in that block and
+changes no position. Any other store through `fs:`, and every access through
+`gs:`, whose segment is flat on a 64-bit Windows, may reach any position.
+Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
 the incoming arguments under `NoAlias`. Positions left below ESP become unknown. Which ones those are
 rests on the hypotheses of ESP, and the value of a position that stays does
@@ -2467,6 +2477,15 @@ this. Then, while the frame has not escaped, a write through that
 register keeps the locals that it changes, a load through it is called no
 frame address even where the local holds one, and storing the register or
 giving it to a callee does not make the frame escape.
+
+The engine also supposes where a frame address can come from. Until the frame
+escapes, what the function receives, in EBP, in another register or in an
+argument, and what it loads from other memory than the block of the thread is
+no frame address. That is false when a caller passes an address below its own
+stack pointer, when an earlier call left the address of a local that was in
+the same place, and when a limit of the stack or the address of the block of
+the thread comes from a register or from memory. The engine then keeps a
+local that a write changes, and lists no hypothesis for it.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of

@@ -10,6 +10,7 @@ use super::super::solve::xorshift;
 use super::super::state::{MAX_KEYS, State};
 use super::super::transfer::{self, Op, Place};
 use crate::Va;
+use crate::semantics::ops;
 use crate::x86::{GprMask, decode_bytes};
 
 pub(super) fn op(bytes: &[u8]) -> Op {
@@ -274,6 +275,20 @@ pub(super) fn catalog() -> Vec<Vec<u8>> {
         vec![0xdf, 0xe0],                      // fnstsw ax
         vec![0x64, 0x8b, 0x05, 0, 0, 0, 0],    // mov eax, fs:[0]
         vec![0x64, 0x89, 0x20],                // mov fs:[eax], esp
+        vec![0x64, 0xa1, 0x2c, 0, 0, 0],       // mov eax, fs:[2Ch]
+        vec![0x64, 0x8b, 0x03],                // mov eax, fs:[ebx]
+        vec![0x64, 0x8b, 0x43, 0x2c],          // mov eax, fs:[ebx+2Ch]
+        vec![0x64, 0x0f, 0xb7, 0x43, 0x2c],    // movzx eax, word fs:[ebx+2Ch]
+        vec![0x67, 0x64, 0xa1, 0x04, 0x00],    // mov eax, fs:[4], 16 bits
+        vec![0x67, 0x64, 0xa3, 0x04, 0x00],    // mov fs:[4], eax, 16 bits
+        vec![0x64, 0x89, 0x83, 0, 0x10, 0, 0], // mov fs:[ebx+1000h], eax
+        vec![0x64, 0xff, 0x33],                // push dword fs:[ebx]
+        vec![0x64, 0x03, 0x03],                // add eax, fs:[ebx]
+        vec![0x64, 0xad],                      // lodsd fs:
+        vec![0x65, 0x8b, 0x03],                // mov eax, gs:[ebx]
+        vec![0x65, 0x89, 0x03],                // mov gs:[ebx], eax
+        vec![0x07],                            // pop es
+        vec![0x8e, 0xd8],                      // mov ds, eax
         vec![0x39, 0xd8],                      // cmp eax, ebx
         vec![0x85, 0xc0],                      // test eax, eax
         vec![0x90],                            // nop
@@ -1256,7 +1271,7 @@ fn a_bit_offset_in_a_register_moves_the_access() {
         // bts fs:[0], edx
         (
             &[0x64, 0x0f, 0xab, 0x15, 0, 0, 0, 0],
-            (0, (Place::Segment, none)),
+            (0, (Place::Thread(None), none)),
         ),
     ] {
         assert_eq!(written(bytes), wanted, "{bytes:02x?}");
@@ -1492,7 +1507,7 @@ fn registers_outside_the_general_ones_give_any_value() {
 
 /// A `push` of any segment register gives a value that may be a frame address
 /// to a slot of 32 bits, which it does not fill, and a `pop` of one reads the
-/// slot and writes no memory.
+/// slot and writes no memory, in the operation that the flow reads.
 #[test]
 fn a_segment_register_fills_only_a_slot_of_a_word() {
     let push = |delta, src| transfer::Op::Push { delta, src };
@@ -1510,7 +1525,8 @@ fn a_segment_register_fills_only_a_slot_of_a_word() {
     assert_eq!(op(&[0x9c]), push(-4, None));
     for code in [&[0x07][..], &[0x17], &[0x1f], &[0x0f, 0xa1], &[0x0f, 0xa9]] {
         for (bytes, size) in [(code.to_vec(), 4), ([&[0x66], code].concat(), 2)] {
-            let found = op(&bytes);
+            let instruction = decode_bytes(&bytes, Va(0x40_1000)).unwrap();
+            let found = ops::lower(&instruction, || 0);
             assert!(
                 matches!(
                     found,

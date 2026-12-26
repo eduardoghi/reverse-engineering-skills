@@ -7,7 +7,7 @@ use super::super::domain::{
 use super::super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::state::{Keys, State, overwritten};
-use super::super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Src, UnOp, View};
+use super::super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Segment, Src, UnOp, View};
 
 /// The dword at ESP plus `disp`.
 fn stack(disp: i32, size: u8) -> Mem {
@@ -17,7 +17,7 @@ fn stack(disp: i32, size: u8) -> Mem {
         scale: 1,
         size,
         bit: NO_REG,
-        segment: false,
+        segment: Segment::Flat,
         prefixed: false,
         disp: disp as u32,
     }
@@ -61,7 +61,8 @@ fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
             }
         }
         Place::AnyFrame
-            if mem.index == NO_REG
+            if mem.segment == Segment::Flat
+                && mem.index == NO_REG
                 && mem.bit == NO_REG
                 && mem.base < 8
                 && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. }) =>
@@ -84,14 +85,26 @@ fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
         }
         // While the escape is off the value is not a frame address, if the
         // hypotheses of the memory hold.
-        Place::Other | Place::Segment => Value::new(
-            Kind::Origin {
-                site,
-                kind: OriginKind::Load,
-                frame: state.escaped,
-            },
-            hypotheses.union(state.memory),
-        ),
+        Place::Other | Place::Thread(_) => {
+            // Only the four bytes at 2Ch of the block of the thread are as other memory.
+            let variables = match (place, mem.size) {
+                (Place::Thread(None), _) | (Place::Thread(_), 0) => false,
+                (Place::Thread(Some(at)), size) => {
+                    hypotheses.is_empty()
+                        && (0x2c..0x30).contains(&u64::from(at))
+                        && u64::from(at) + u64::from(size) <= 0x30
+                }
+                _ => true,
+            };
+            Value::new(
+                Kind::Origin {
+                    site,
+                    kind: OriginKind::Load,
+                    frame: state.escaped || !variables,
+                },
+                hypotheses.union(state.memory),
+            )
+        }
     }
 }
 
@@ -110,7 +123,12 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
         state.memory = state.memory.union(new.hypotheses()).union(hypotheses);
     };
     match place {
-        Place::Segment => untracked(state),
+        Place::Thread(Some(at))
+            if mem.size != 0 && u64::from(at) + u64::from(mem.size) <= 0x1000 =>
+        {
+            state.assume_all_reference(keys, hypotheses, hypotheses);
+            untracked(state);
+        }
         Place::Frame(offset) if mem.size != 0 => {
             let size = i32::from(mem.size);
             let low = keys.partition_point(|&key| key <= offset.saturating_sub(4));
@@ -157,7 +175,7 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
         // The incoming arguments list `NoAlias` as when a pointer outside
         // the frame cannot reach them, so the result only rises with the
         // state.
-        Place::Frame(_) | Place::AnyFrame => {
+        Place::Frame(_) | Place::AnyFrame | Place::Thread(_) => {
             smash(state, new, hypotheses, cx);
             untracked(state);
         }

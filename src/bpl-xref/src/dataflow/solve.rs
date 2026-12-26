@@ -39,7 +39,7 @@ use super::domain::{Arena, EBP, ESP, GPRS, Kind, Sets, VALUE_HEIGHT, Value};
 use super::effects::CallSummary;
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::state::{Keys, MAX_KEYS, State, search_work};
-use super::transfer::{self, Cx, NO_REG, Op, Place, Ranks, apply, known_esp};
+use super::transfer::{self, Cx, NO_REG, Op, Place, Ranks, Segment, apply, known_esp};
 use crate::cfg::{CfgBudget, WorkKind};
 use crate::locate::Exhaustion;
 
@@ -530,7 +530,7 @@ fn find_keys(
             transfer::memory_operands(op, |mem| {
                 if matches!(mem.base, ESP | EBP)
                     && mem.index == NO_REG
-                    && !mem.segment
+                    && mem.segment == Segment::Flat
                     && let (Place::Frame(offset), hypotheses) =
                         transfer::place(&state, mem, cx.arena.sets())
                     && !hypotheses.contains(Hypothesis::EbpHandler)

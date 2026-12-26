@@ -288,8 +288,22 @@ fn instruction(random: &mut Random) -> Vec<u8> {
             random.imm32().to_le_bytes().to_vec(),
         ]
         .concat(),
-        45 => vec![0x64, 0x89, 0x05 | (s << 3), 0, 0, 0, 0],
-        46 => vec![0x64, 0x8b, 0x05 | (d << 3), 0, 0, 0, 0],
+        // The block of the thread, at a fixed offset or from a register, and `gs:`.
+        45 | 46 => {
+            let store = random.coin(2);
+            let (opcode, reg) = if store { (0x89, s) } else { (0x8b, d) };
+            let offset = [0u8, 0, 4, 8, 0x18, 0x2c, 0x2c, 0x30][random.below(8) as usize];
+            match random.below(4) {
+                0 => [vec![0x65, opcode], memory(reg, random.reg(), disp)].concat(),
+                1 => [vec![0x64, opcode], memory(reg, random.reg(), offset as i8)].concat(),
+                // Past the block, where the stack of the machine is.
+                2 if random.coin(8) => {
+                    let to = (0x5a3c_0000 + 4 * random.below(1024) as u32).wrapping_sub(THREAD);
+                    [&[0x64, opcode, 0x05 | (reg << 3)], &to.to_le_bytes()[..]].concat()
+                }
+                _ => vec![0x64, opcode, 0x05 | (reg << 3), offset, 0, 0, 0],
+            }
+        }
         // The frame and its locals, the forms most code has.
         47 => match random.below(4) {
             0 => vec![0x89, 0x45 | (s << 3), (disp - 8) as u8],
@@ -498,6 +512,9 @@ struct Byte {
     own: bool,
 }
 
+/// The address of the block of the thread.
+const THREAD: u32 = 0x7ffd_e000;
+
 /// A concrete machine. `frame[r]` tells whether register `r` holds a value
 /// derived from the stack pointer of the function. Each byte of memory has
 /// the same mark for its value, and another for whether the address it was
@@ -674,14 +691,17 @@ impl Machine {
 
     fn address(&self, instruction: &Instruction) -> u32 {
         let memory = Self::mem_operand(instruction);
-        if memory.segment == Register::FS {
-            return 0x7ffd_e000u32.wrapping_add(memory.displacement);
-        }
+        let start = if memory.segment == Register::FS {
+            THREAD
+        } else {
+            0
+        };
         let part = |register: Register| match register {
             Register::None => 0,
             register => self.get(register).0,
         };
-        part(memory.base)
+        start
+            .wrapping_add(part(memory.base))
             .wrapping_add(part(memory.index).wrapping_mul(u32::from(memory.scale)))
             .wrapping_add(memory.displacement)
     }
@@ -709,7 +729,11 @@ impl Machine {
             OperandKind::Memory(_) => {
                 let address = self.address(instruction);
                 let size = Self::size(instruction);
-                self.load(address, size, random)
+                let (value, frame) = self.load(address, size, random);
+                // The block of the thread has addresses of the stack.
+                let thread = Self::mem_operand(instruction).segment == Register::FS;
+                let variables = address.wrapping_sub(THREAD + 0x2c) < 4;
+                (value, frame || (thread && !variables && random.coin(2)))
             }
             kind => panic!("operand {kind:?}"),
         }

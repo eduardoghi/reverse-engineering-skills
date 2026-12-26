@@ -133,7 +133,7 @@ fn count(census: &mut Census, state: &State, op: &transfer::Op, cx: &Cx<'_>) {
                 census.frame_accesses += 1;
                 census.outside_keys += 1;
             }
-            Place::Other | Place::Segment => {}
+            Place::Other | Place::Thread(_) => {}
         }
     });
 }
