@@ -1,0 +1,279 @@
+//! What the flows of the functions say of the registers of their calls.
+//!
+//! The list of a function is only lent ([`Analysis::traces`]), so what the
+//! answers need of it is copied here, with the types that it gives.
+//!
+//! [`Analysis::traces`]: crate::analysis::Analysis::traces
+
+use super::Assumptions;
+use super::trace::span;
+use crate::abi::Target;
+use crate::cfg::search_work;
+use crate::dataflow::{Definitions, EAX, HypothesisSet, Origin, Reaching};
+use crate::images::ImageVa;
+use crate::locate::Exhaustion;
+use crate::types::{
+    Declaration, MissingSet, ObjectReader, Source, Sources, Type, TypeAnswer, TypeEvidence,
+};
+use crate::values::{AskedValue, DefEvidence, DefinitionQuery, Refusal, TraceReader, Traced};
+use crate::{Budget, Error, Result, Va};
+
+/// What a fact of the flow rests on.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Rests {
+    pub assumed: Assumptions,
+    pub reach: HypothesisSet,
+}
+
+impl Rests {
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            assumed: self.assumed.union(other.assumed),
+            reach: self.reach.union(other.reach),
+        }
+    }
+
+    /// What of it `accepted` does not have.
+    pub fn refused(self, accepted: Assumptions) -> Assumptions {
+        let reach = Assumptions {
+            values: self.reach,
+            ..Assumptions::NONE
+        };
+        self.assumed.union(reach).without(accepted)
+    }
+}
+
+/// What the flow says of a register right before its call.
+#[derive(Clone, Copy)]
+pub(super) enum Register {
+    Defined {
+        definitions: Definitions,
+        rests: Rests,
+        /// `None` without a type.
+        typed: Option<Typed>,
+        /// Positions in [`Flows::left`], one for each definition.
+        left: (u32, u32),
+    },
+    Stopped(Exhaustion),
+    /// The flow does not prove it, for what the evidence says.
+    Unproven(DefEvidence),
+}
+
+/// What the type of a register is worth. What the type is comes with each
+/// definition.
+#[derive(Clone, Copy)]
+pub(super) struct Typed {
+    pub rests: Rests,
+    /// What it lacks to be a proof, `None` when it is one.
+    pub missing: Option<MissingSet>,
+}
+
+/// What a definition of a register leaves in it.
+pub(super) struct Left {
+    /// The register that it loads through, with the offset.
+    pub load: Option<(Reaching, i32)>,
+    /// With what says so. Only a register that has a type has them.
+    pub typed: Option<(Type, Sources)>,
+}
+
+#[derive(Default)]
+pub(super) struct Flows<'a> {
+    /// In the order of the queries.
+    registers: Vec<(DefinitionQuery, Register)>,
+    left: Vec<Left>,
+    /// What each function with a source in what it receives declares of it, by
+    /// address.
+    declarations: Vec<(Va, Declaration<'a>)>,
+}
+
+impl<'a> Flows<'a> {
+    /// What was read for `query`, one of those asked.
+    pub fn register(&self, query: &DefinitionQuery, budget: &mut Budget) -> Result<Register> {
+        budget.work(search_work(self.registers.len()))?;
+        let at = self
+            .registers
+            .binary_search_by_key(query, |&(asked, _)| asked);
+        let at = at.map_err(|_| Error::Malformed("a register without an answer"))?;
+        Ok(self.registers[at].1)
+    }
+
+    pub fn left(&self, left: (u32, u32)) -> &[Left] {
+        &self.left[span(left)]
+    }
+
+    pub fn declaration(&self, function: Va) -> Option<&Declaration<'a>> {
+        let at = self
+            .declarations
+            .binary_search_by_key(&function, |&(start, _)| start);
+        at.ok().map(|at| &self.declarations[at].1)
+    }
+}
+
+pub(super) struct FlowReader<'r, 'w, 's, 'a> {
+    objects: &'r mut ObjectReader<'w, 's, 'a>,
+    pub flows: Flows<'a>,
+}
+
+impl<'r, 'w, 's, 'a> FlowReader<'r, 'w, 's, 'a> {
+    /// For `queries`, whose answers it makes room for.
+    pub fn new(
+        objects: &'r mut ObjectReader<'w, 's, 'a>,
+        queries: usize,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let mut flows = Flows::default();
+        budget.allocate(&mut flows.registers, queries)?;
+        Ok(Self { objects, flows })
+    }
+}
+
+impl TraceReader for FlowReader<'_, '_, '_, '_> {
+    fn wants(&mut self, target: Target, budget: &mut Budget) -> Result<bool> {
+        self.objects.wants(0, target, budget)
+    }
+
+    fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()> {
+        let Traced {
+            function, queries, ..
+        } = traced;
+        budget.work(queries.len() as u64)?;
+        let trace = match traced.list {
+            Ok(trace) => trace,
+            Err(refusal) => {
+                let register = match refusal {
+                    Refusal::Degraded(cause) => Register::Unproven(DefEvidence::Degraded(cause)),
+                    Refusal::NotAnalyzed(why) => Register::Unproven(DefEvidence::NotAnalyzed(why)),
+                    Refusal::Incomplete(cause) => Register::Stopped(cause),
+                };
+                let each = queries.iter().map(|&query| (query, register));
+                self.flows.registers.extend(each);
+                return Ok(());
+            }
+        };
+        let objects = self.objects.read(0, trace, budget)?;
+        let mut received = false;
+        for (at, (query, asked)) in queries.iter().zip(trace.asked()).enumerate() {
+            let register = match asked {
+                Err(why) => Register::Unproven(DefEvidence::NotAnalyzed(*why)),
+                Ok(asked) => {
+                    // Of the two registers of a call, only the one that it
+                    // reads through needs a type. EAX is that one when it is
+                    // alone.
+                    let other = |at: usize| queries.get(at).map(|other| other.point);
+                    let alone = other(at + 1) != Some(query.point)
+                        && at.checked_sub(1).and_then(other) != Some(query.point);
+                    let typed = if query.reg != EAX || alone {
+                        typed(objects.get(at))
+                    } else {
+                        None
+                    };
+                    let left = &mut self.flows.left;
+                    let first = left.len() as u32;
+                    for &site in asked.read.sites() {
+                        let load = match trace.origins()[trace.position(site, budget)?].1 {
+                            Origin::Load { base, disp } => Some((base, disp)),
+                            _ => None,
+                        };
+                        let found = match typed {
+                            Some(_) => objects.left(trace, site, budget)?.and_then(|left| {
+                                let (found, _) = left.hint()?;
+                                Some(*found)
+                            }),
+                            None => None,
+                        };
+                        let typed = match found {
+                            Some(found) => Some((found, objects.sources(trace, site, budget)?)),
+                            None => None,
+                        };
+                        if let Some((_, sources)) = &typed {
+                            let from_caller = |&(_, source)| source == Source::Received;
+                            received |= sources.found.iter().any(from_caller);
+                        }
+                        budget.push(left, Left { load, typed })?;
+                    }
+                    defined(asked, typed, (first, left.len() as u32))
+                }
+            };
+            self.flows.registers.push((*query, register));
+        }
+        if received {
+            let code = ImageVa {
+                image: 0,
+                va: function,
+            };
+            let declared = self.objects.declaration(code, budget)?;
+            budget.push(&mut self.flows.declarations, (function, declared))?;
+        }
+        Ok(())
+    }
+}
+
+fn defined(asked: &AskedValue, typed: Option<Typed>, left: (u32, u32)) -> Register {
+    Register::Defined {
+        definitions: asked.read.from,
+        rests: Rests {
+            assumed: Assumptions {
+                values: asked.read.values,
+                program: asked.program,
+            },
+            reach: asked.reach,
+        },
+        typed,
+        left,
+    }
+}
+
+/// What the type of `answer` is worth, `None` when it has none.
+fn typed(answer: &TypeAnswer) -> Option<Typed> {
+    let (basis, missing) = match answer.evidence() {
+        TypeEvidence::Proven(basis) => (basis, None),
+        TypeEvidence::Candidate { missing, basis } => (basis, Some(missing)),
+        _ => return None,
+    };
+    Some(Typed {
+        rests: Rests {
+            assumed: Assumptions {
+                values: basis.values,
+                program: basis.program,
+            },
+            reach: basis.reach,
+        },
+        missing,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataflow::Hypothesis;
+    use crate::program::{ProgramSet, Supposition};
+
+    /// What the definitions suppose of the program is of the register, with or
+    /// without a type.
+    #[test]
+    fn a_register_rests_on_all_that_its_definitions_do() {
+        let values = HypothesisSet::of(Hypothesis::AbiAssumed);
+        let reach = HypothesisSet::of(Hypothesis::Returns);
+        let program = ProgramSet::of(Supposition::GivenModules);
+        let asked = AskedValue {
+            read: Reaching {
+                from: Definitions::Unknown,
+                values,
+            },
+            reach,
+            program,
+        };
+        let Register::Defined { rests, .. } = defined(&asked, None, (0, 0)) else {
+            panic!()
+        };
+        assert_eq!(rests.assumed, Assumptions { values, program });
+        assert_eq!(rests.reach, reach);
+        let refused = rests.refused(Assumptions::NONE);
+        assert_eq!(refused.values, values.union(reach));
+        assert_eq!(refused.program, program);
+        assert!(rests.refused(Assumptions::ALL).is_empty());
+        for both in [rests.union(Rests::default()), Rests::default().union(rests)] {
+            assert_eq!((both.assumed, both.reach), (rests.assumed, reach));
+        }
+    }
+}

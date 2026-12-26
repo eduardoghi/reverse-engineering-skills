@@ -7,6 +7,8 @@ use crate::class_images::{Class, Interface, Package, Vmt, put32};
 use crate::dataflow::DEFINITIONS;
 use crate::symbols::Relocations;
 
+mod typed;
+
 /// An answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Seen {
@@ -117,6 +119,31 @@ const RET: Code<'static> = Bytes(&[0xc3]);
 /// `call [ecx]`, of which nothing is known.
 const UNKNOWN_CALL: Code<'static> = Bytes(&[0xff, 0x11]);
 
+/// Adds a function to `package` and returns its start and the last site.
+fn put(package: &mut Package, pieces: &[Code<'_>]) -> (u32, u32) {
+    package.align();
+    let start = package.here();
+    let mut site = start;
+    for &piece in pieces {
+        match piece {
+            Bytes(bytes) => {
+                package.put(bytes);
+            }
+            Address(opcode, va) => {
+                package.put(&[opcode]);
+                package.pointer(va);
+            }
+            Call(target) => {
+                package.put(&[0xe8]);
+                let after = package.here() + 4;
+                package.dword(target.wrapping_sub(after));
+            }
+            Site(bytes) => site = package.put(bytes),
+        }
+    }
+    (start, site)
+}
+
 impl App {
     fn new() -> Self {
         let mut package = Package::new("app.bpl");
@@ -146,28 +173,8 @@ impl App {
 
     /// Adds an exported function and returns its start and the last site.
     fn function(&mut self, pieces: &[Code<'_>]) -> (u32, u32) {
-        let package = &mut self.package;
-        package.align();
-        let start = package.here();
-        let mut site = start;
-        for &piece in pieces {
-            match piece {
-                Bytes(bytes) => {
-                    package.put(bytes);
-                }
-                Address(opcode, va) => {
-                    package.put(&[opcode]);
-                    package.pointer(va);
-                }
-                Call(target) => {
-                    package.put(&[0xe8]);
-                    let after = package.here() + 4;
-                    package.dword(target.wrapping_sub(after));
-                }
-                Site(bytes) => site = package.put(bytes),
-            }
-        }
-        package.export(&format!("@App@F{start:x}$qqrv"), start);
+        let (start, site) = put(&mut self.package, pieces);
+        self.package.export(&format!("@App@F{start:x}$qqrv"), start);
         (start, site)
     }
 
@@ -1610,38 +1617,93 @@ fn a_slot_without_a_relocation_has_no_proven_target() {
     }
 }
 
-/// Of two known classes, only the slot of one that has a method there counts.
+/// Of two known classes, only the slot of one that has a method there counts,
+/// whichever the code loads first and whichever comes first in the file.
 #[test]
 fn a_slot_past_the_end_of_one_table_needs_no_relocation() {
-    for (left, missing) in [
-        (false, vec!["slot"]),
-        (true, vec!["slot", "slot-relocation"]),
-    ] {
+    for turn in 0..8 {
+        let [left, long_first, loads_long_first] = [1, 2, 4].map(|bit| turn & bit != 0);
         let mut app = App::new();
-        let method = app.methods[0];
-        let methods = [method; 12];
-        let long = app.package.class(Class {
-            name: b"TLong",
-            methods: &methods,
-            ..Class::default()
-        });
-        // test eax, eax; mov edx, long; je over the next one
+        let methods = [app.methods[0]; 12];
+        let mut class = |long: bool| {
+            let (name, methods) = match long {
+                true => (&b"TLong"[..], &methods[..]),
+                false => (&b"TShort"[..], &methods[..2]),
+            };
+            let class = Class {
+                name,
+                methods,
+                ..Class::default()
+            };
+            app.package.class(class).vmt
+        };
+        let classes = [class(long_first), class(!long_first)];
+        let long = classes[usize::from(!long_first)];
+        let [one_way, other] = match loads_long_first == long_first {
+            true => classes,
+            false => [classes[1], classes[0]],
+        };
+        // test eax, eax; mov edx, one; je over the next one
         let code = [
             Bytes(&[0x85, 0xc0]),
-            Address(0xba, long.vmt),
+            Address(0xba, one_way),
             Bytes(&[0x74, 5]),
-            Address(0xba, app.leaf.vmt),
+            Address(0xba, other),
             Site(&[0xff, 0x52, 0x28]),
             RET,
         ];
         let (_, site) = app.function(&code);
         if left {
-            app.package.leave_unrelocated(long.vmt + 0x28);
+            app.package.leave_unrelocated(long + 0x28);
         }
         let file = app.package.build();
         let seen = one(&[&file], site, &VcallOptions::default());
-        assert_eq!((seen.level, seen.missing), ("candidate", missing));
-        assert_eq!(seen.rows.len(), 1);
+        let missing = match left {
+            false => vec!["slot"],
+            true => vec!["slot", "slot-relocation"],
+        };
+        assert_eq!((seen.level, seen.missing), ("candidate", missing), "{turn}");
+        let row = (0, app.methods[0].into(), long.into());
+        assert_eq!(seen.rows, [row], "{turn}");
+    }
+}
+
+/// Of two known classes with the slot, one that does not follow the image is
+/// enough to leave the target without a proof, by either order of the code.
+#[test]
+fn a_slot_of_either_known_class_needs_a_relocation() {
+    for turn in 0..8 {
+        let [base_left, leaf_left, leaf_first] = [1, 2, 4].map(|bit| turn & bit != 0);
+        let mut app = App::new();
+        let (base, leaf) = (app.base.vmt, app.leaf.vmt);
+        let [one_way, other] = if leaf_first {
+            [leaf, base]
+        } else {
+            [base, leaf]
+        };
+        // test eax, eax; mov edx, one; je over the next one
+        let code = [
+            Bytes(&[0x85, 0xc0]),
+            Address(0xba, one_way),
+            Bytes(&[0x74, 5]),
+            Address(0xba, other),
+            BY_EDX,
+            RET,
+        ];
+        let (_, site) = app.function(&code);
+        for (vmt, left) in [(base, base_left), (leaf, leaf_left)] {
+            if left {
+                app.package.leave_unrelocated(vmt + 4);
+            }
+        }
+        let file = app.package.build();
+        let seen = one(&[&file], site, &VcallOptions::default());
+        let (level, missing) = match base_left || leaf_left {
+            false => ("proven", vec![]),
+            true => ("candidate", vec!["slot-relocation"]),
+        };
+        assert_eq!((seen.level, seen.missing), (level, missing), "{turn}");
+        assert_eq!(seen.rows.len(), 2, "{turn}");
     }
 }
 
@@ -2095,6 +2157,7 @@ fn the_order_of_the_known_rows_has_its_memory() {
     let before = budget.used().memory_bytes;
     lists::read(
         &classes,
+        None,
         &Trace::default(),
         &[],
         Assumptions::ALL,

@@ -12,8 +12,8 @@
 
 use std::io::{self, Write};
 
-use super::lists::{Lists, Row};
-use super::trace::{Alternative, Form, Function, Trace};
+use super::lists::{List, Lists, Row, Tables};
+use super::trace::{Alternative, Form, Function, Trace, Typing};
 use super::{Answer, Level};
 use crate::case::{exhaustion_text, gap_text};
 use crate::dataflow::Hypothesis;
@@ -21,7 +21,7 @@ use crate::images::ImageVa;
 use crate::slots::Path;
 use crate::strings::safe_bytes;
 use crate::symbols::ImportTarget;
-use crate::{Budget, ClassEntry, Error};
+use crate::{Budget, Error};
 
 /// What follows the kind of a table whose end no known structure gives.
 const NO_END: &str = ", end of the table unknown";
@@ -81,7 +81,12 @@ pub(super) fn site_bytes(
     at: usize,
     budget: &mut Budget,
 ) -> Result<u64, Error> {
-    let bytes = measured(budget, |out| object(out, traced, lists, at))?;
+    let bytes = measured(budget, |out| {
+        object(out, traced, lists, at)?;
+        let facts = traced.sites[at].1.facts.iter();
+        let alternatives = facts.flat_map(|facts| traced.alternatives(facts));
+        outside(out, lists, alternatives.filter_map(|one| one.tables))
+    })?;
     Ok(bytes + LISTED)
 }
 
@@ -92,7 +97,7 @@ pub(super) fn module_bytes(lists: &Lists<'_, '_>, budget: &mut Budget) -> Result
     })
 }
 
-/// What `rows`, a list, costs in one answer. A site with more than one list
+/// What `list` costs in one answer. A site with more than one list
 /// joins the lines of an address in its text, which only makes it shorter.
 ///
 /// It also pays for the order of the text. A row takes 45 bytes or more in the
@@ -100,10 +105,14 @@ pub(super) fn module_bytes(lists: &Lists<'_, '_>, budget: &mut Budget) -> Result
 /// for each, fewer than that in any number of rows that fits in the memory.
 pub(super) fn list_bytes(
     lists: &Lists<'_, '_>,
-    rows: &[Row<'_, '_>],
+    list: &List,
     budget: &mut Budget,
 ) -> Result<u64, Error> {
+    let rows = lists.rows(list);
     let short = measured(budget, |out| {
+        if list.tables.is_known() {
+            without_slot(out, lists, list)?;
+        }
         addresses(out, &by_address(rows.iter(), lists), lists)
     })?;
     let long = measured(budget, |out| lines(out, rows, lists))?;
@@ -142,12 +151,17 @@ pub(super) fn write<W: Write>(
     writeln!(out, "]")
 }
 
-/// Every list of a call with its rows, the rows of all of them together.
+/// The rows of all the lists of a call, each one once.
 fn rows<'t, 's, 'a>(
     lists: &'t Lists<'s, 'a>,
     answer: &'t Answer<'_>,
 ) -> impl Iterator<Item = &'t Row<'s, 'a>> + Clone {
-    answer.lists.iter().flat_map(|list| lists.rows(list))
+    let each = answer.lists.iter().enumerate();
+    each.flat_map(move |(at, list)| {
+        let before = &answer.lists[..at];
+        let rows = lists.rows(list).iter();
+        rows.filter(move |row| !before.iter().any(|list| lists.repeats(list, row)))
+    })
 }
 
 fn table(row: &Row<'_, '_>, lists: &Lists<'_, '_>) -> String {
@@ -182,8 +196,62 @@ fn import(row: &Row<'_, '_>) -> Option<String> {
     })
 }
 
-fn class<'s>(one: &Alternative, lists: &Lists<'s, '_>) -> Option<&'s ClassEntry> {
-    one.class.map(|class| lists.class(class))
+/// The class whose table a way gives.
+struct Known<'t> {
+    name: &'t [u8],
+    /// Its module, `None` when its image has no name.
+    module: Option<&'t [u8]>,
+    /// Whether the table is of no class below it.
+    exact: bool,
+    /// Whether an image has it.
+    given: bool,
+}
+
+fn known<'t>(one: &Alternative, lists: &Lists<'t, 't>) -> Option<Known<'t>> {
+    let of = |class, exact| Known {
+        name: &lists.class(class).name,
+        module: lists.module(lists.table(class).image),
+        exact,
+        given: true,
+    };
+    let import = |class, exact| {
+        let class = lists.import(class)?;
+        Some(Known {
+            name: last_name(class.symbol),
+            module: Some(class.module),
+            exact,
+            given: false,
+        })
+    };
+    match one.tables? {
+        Tables::Any | Tables::AnyVmt => None,
+        Tables::Vmt(class) => Some(of(class, true)),
+        Tables::Below(class) => Some(of(class, false)),
+        Tables::BelowImport(class) => import(class, false),
+        Tables::Import(class) => import(class, true),
+    }
+}
+
+/// The name of the class of `symbol`, which has `@` around each part.
+fn last_name(symbol: &[u8]) -> &[u8] {
+    let parts = symbol.strip_suffix(b"@").unwrap_or(symbol);
+    parts.rsplit(|&byte| byte == b'@').next().unwrap_or(parts)
+}
+
+/// The words for the table of `known`, after `maybe` when it is not proven.
+fn described(known: &Known<'_>, typing: Typing) -> String {
+    let mut text = safe_bytes(known.name);
+    if typing == Typing::Maybe {
+        text.insert_str(0, "maybe ");
+    }
+    if let Some(module) = known.module.filter(|_| !known.given) {
+        text.push_str(&format!(" of {}", safe_bytes(module)));
+    }
+    text.push_str(match known.exact {
+        true => ", exactly",
+        false => " or a class below it",
+    });
+    text
 }
 
 /// `rows` with those of one address of one image together, in the order that
@@ -291,21 +359,34 @@ fn text<W: Write>(
     for step in traced.steps(facts.steps) {
         writeln!(out, "    {step}")?;
     }
-    for one in traced.alternatives(facts) {
-        match one.form {
-            Form::Object => writeln!(
+    let mut alternatives = traced.alternatives(facts).iter().peekable();
+    while let Some(one) = alternatives.next() {
+        let known = known(one, lists);
+        let known = known.map(|known| described(&known, facts.typing));
+        match (one.form, known) {
+            (Form::Object, Some(known)) => writeln!(out, "    object: {known}")?,
+            (Form::ClassReference | Form::ClassTable, Some(known)) => {
+                writeln!(out, "    class: {known}")?;
+            }
+            (Form::Object | Form::ClassReference, None) if facts.typing != Typing::Unknown => {
+                writeln!(out, "    nil, so no call comes from here")?;
+            }
+            (Form::Object, None) => writeln!(
                 out,
                 "    object: no static type, VMT slots and interface table slots alike"
             )?,
-            Form::ClassReference => writeln!(
+            (Form::ClassReference, None) => writeln!(
                 out,
                 "    class: handed over in eax, as in a call of a virtual class method"
             )?,
-            Form::ClassTable => {
-                let class = class(one, lists).map_or(&[][..], |class| &class.name);
-                writeln!(out, "    class: {}, exactly", safe_bytes(class))?;
-            }
             _ => writeln!(out, "    register: not loaded as the table of an object")?,
+        }
+        // What one instruction gives can be of more than one class.
+        if alternatives
+            .peek()
+            .is_some_and(|next| next.steps == one.steps)
+        {
+            continue;
         }
         for step in traced.steps(one.steps) {
             writeln!(out, "      {step}")?;
@@ -326,10 +407,11 @@ fn text<W: Write>(
     write!(
         out,
         "    {} at offset {}: {}, {}",
-        if answer.level.has_targets() {
-            "targets"
-        } else {
-            "candidates"
+        match (answer.level.has_targets(), facts.typing, &answer.lists[..]) {
+            (true, ..) => "targets",
+            (false, Typing::Unknown, _) => "candidates",
+            (false, _, [_]) => "candidates of that class",
+            (false, ..) => "candidates of those classes",
         },
         hexadecimal(facts.offset),
         counted(rows.chunk_by(same_address).count(), "address", "addresses"),
@@ -354,7 +436,56 @@ fn text<W: Write>(
         write!(out, "; {tables} no such slot")?;
     }
     writeln!(out)?;
+    if facts.typing != Typing::Unknown {
+        outside(out, lists, answer.lists.iter().map(|list| list.tables))?;
+        if let Some(list) = answer.lists.iter().find(|list| list.lacking > 0) {
+            without_slot(out, lists, list)?;
+        }
+    }
     addresses(out, &rows, lists)
+}
+
+/// Writes a line for each class of `tables` whose module was not given. The
+/// list has no method of it, and may still have those of the ones below it.
+fn outside<W: Write>(
+    out: &mut W,
+    lists: &Lists<'_, '_>,
+    tables: impl Iterator<Item = Tables>,
+) -> io::Result<()> {
+    for tables in tables {
+        let (Tables::BelowImport(class) | Tables::Import(class)) = tables else {
+            continue;
+        };
+        if let Some(class) = lists.import(class) {
+            writeln!(
+                out,
+                "      {} is of {}, which was not given, so its own method is not listed",
+                safe_bytes(last_name(class.symbol)),
+                safe_bytes(class.module)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes which class is the first of `list` without the slot.
+fn without_slot<W: Write>(out: &mut W, lists: &Lists<'_, '_>, list: &List) -> io::Result<()> {
+    let Some(class) = list.first_lacking else {
+        return Ok(());
+    };
+    let table = lists.table(class);
+    writeln!(
+        out,
+        "      the table of {} at 0x{:08x} ({}) {} the slot",
+        safe_bytes(&lists.class(class).name),
+        table.va.0,
+        lists.module(table.image).map_or("?".into(), safe_bytes),
+        if list.offset < 0 {
+            "starts after"
+        } else {
+            "ends before"
+        }
+    )
 }
 
 fn not_given<W: Write>(out: &mut W, lists: &Lists<'_, '_>) -> io::Result<()> {
@@ -578,30 +709,41 @@ fn object<W: Write>(
     let shown = alternatives.clone().filter(|_| apart);
     key(out, "alternatives")?;
     array(out, shown.clone(), |out, one| {
+        let known = known(one, lists);
         write!(out, "{{")?;
         typed(
             out,
             ["\"kind\": ", ", \"type\": ", ", \"exact\": "],
-            class(one, lists),
+            known.as_ref(),
         )?;
         write!(out, ", \"assumptions\": ")?;
         strings(out, one.origin.names())?;
         write!(out, ", \"steps\": ")?;
         strings(out, traced.steps(one.steps))?;
+        write!(out, ", \"module\": ")?;
+        match known.and_then(|known| known.module) {
+            None => write!(out, "null")?,
+            Some(module) => quoted_name(out, module)?,
+        }
         write!(out, "}}")
     })?;
     let mut shown = shown;
     let keys = ["kind", "type", "exact"].map(|name| format!(",\n  \"{name}\": "));
     let [kind, class_name, exact] = keys.each_ref().map(String::as_str);
     match (shown.next(), shown.next()) {
-        (Some(one), None) => typed(out, [kind, class_name, exact], class(one, lists))?,
-        _ if facts.form == Form::ClassTable => {
+        (Some(one), None) => {
+            typed(out, [kind, class_name, exact], known(one, lists).as_ref())?;
+        }
+        _ if facts.form == Form::ClassTable || facts.typing != Typing::Unknown => {
             write!(out, "{kind}\"class\"{class_name}null{exact}false")?;
         }
         _ => typed(out, [kind, class_name, exact], None)?,
     }
     let steps = traced.steps(facts.steps).filter(|_| paid);
-    let steps = steps.chain(alternatives.flat_map(|one| traced.steps(one.steps)));
+    let mut last = None;
+    // The alternatives of one instruction share its steps.
+    let own = alternatives.filter(|one| last.replace(one.steps) != Some(one.steps));
+    let steps = steps.chain(own.flat_map(|one| traced.steps(one.steps)));
     key(out, "steps")?;
     strings(out, steps)?;
     let targets = answer.level.has_targets();
@@ -630,12 +772,12 @@ fn object<W: Write>(
 fn typed<W: Write>(
     out: &mut W,
     [kind, name, exact]: [&str; 3],
-    class: Option<&ClassEntry>,
+    class: Option<&Known<'_>>,
 ) -> io::Result<()> {
     let Some(class) = class else {
         return write!(out, "{kind}null{name}null{exact}false");
     };
     write!(out, "{kind}\"class\"{name}")?;
-    quoted_name(out, &class.name)?;
-    write!(out, "{exact}true")
+    quoted_name(out, class.name)?;
+    write!(out, "{exact}{}", class.exact)
 }

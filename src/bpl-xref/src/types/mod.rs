@@ -4,7 +4,7 @@
 //! A [`Type`] is a set of alternatives, one of which holds for the value. A
 //! [`TypeAnswer`] is a type with what it rests on, or the reason why there is
 //! none, and [`TypeAnswer::join`] is the answer for a value that comes from
-//! one of two places. No command uses them yet.
+//! one of two places. `vcall` lists by them the methods that a call can reach.
 //!
 //! The join is a plain union. An alternative that another one covers goes
 //! only when the type is read ([`Type::reduced`]), so that the limit of
@@ -204,4 +204,10 @@ impl std::fmt::Debug for Type {
         }
         set.finish()
     }
+}
+
+/// Whether an access at `offset` from `nil` may reach memory in use. The first
+/// and the last pages of the address space never are.
+pub(crate) fn may_reach_through_nil(offset: i32) -> bool {
+    offset.unsigned_abs() >= fields::NIL_REACH as u32
 }

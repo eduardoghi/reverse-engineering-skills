@@ -1,26 +1,32 @@
 //! How the register that a call reads its target through got its value.
 //!
-//! The flow of the function gives the definitions of the register and, for
-//! each one that loads it, those of the register that it is loaded through
-//! ([`Analysis::definitions_and_loads`]). They give the [`Form`] of the call.
+//! The flow of the function gives the definitions of the register and what
+//! each of them comes from ([`Analysis::traces`]). They give the [`Form`] of
+//! the call, and the class of the object when something declares it
+//! ([`crate::types`]).
 //!
 //! Each function is asked once, with all of its sites
 //! ([`VcallOptions::lot`]).
 
 use std::ops::Range;
 
+use super::flows::{FlowReader, Flows, Left, Register as Held, Rests, Typed};
+use super::lists::Tables;
 use super::{Assumptions, Lacks, Missing, VcallOptions, analysis_quota, unless_spent};
-use crate::analysis::{Analysis, AnalysisError, Loads};
+use crate::analysis::{Analysis, AnalysisError};
 use crate::case::{degrade_text, weakness_text};
-use crate::cfg::search_work;
+use crate::cfg::{RelocationIndex, search_work};
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt};
 use crate::classes::{ClassId, ClassWorld};
-use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet};
+use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet, Reaching};
 use crate::images::ImageVa;
 use crate::locate::{Coverage, Exhaustion, Symbol};
 use crate::strings::safe_bytes;
 use crate::symbols::ImportTarget;
-use crate::values::{DefEvidence, DefinitionAnswer, DefinitionQuery, Load, NotAnalyzed, Point};
+use crate::types::{
+    Alt, Class, Declaration, ObjectReader, Source, Sources, Type, may_reach_through_nil,
+};
+use crate::values::{DefEvidence, DefinitionQuery, NotAnalyzed, Point};
 use crate::x86::{
     BranchKind, DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register,
     format_instruction,
@@ -68,14 +74,25 @@ impl Form {
     }
 }
 
+/// What the type of the object says of the table that a call reads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Typing {
+    #[default]
+    Unknown,
+    /// It may be wrong, since something is missing to prove it.
+    Maybe,
+    Proven,
+}
+
 /// One way in which the register got its value.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Alternative {
     pub form: Form,
-    /// For [`Form::ClassTable`].
-    pub class: Option<ClassId>,
-    /// Whether the address in the slot of that class stays right wherever the
-    /// image is loaded, `true` without a class.
+    /// What the table is of. With a [`Typing`], `None` for a way that no
+    /// execution gets to the call by.
+    pub tables: Option<Tables>,
+    /// Whether the address in the slot stays right wherever the image is loaded,
+    /// when the table is of one class exactly, and `true` for any other.
     pub slot_follows: bool,
     /// What the definitions of the register with the object suppose.
     pub origin: Assumptions,
@@ -101,11 +118,12 @@ pub(super) struct Facts {
     /// The start whose flow answers. It speaks only of the executions that
     /// come from there.
     pub function: Option<Function>,
-    /// What the form of the call supposes, all of it accepted.
+    pub typing: Typing,
+    /// What the form of the call and the type suppose, all of it accepted.
     pub assumed: Assumptions,
-    /// `Returns` when some of the answer is reached only past a call that may
-    /// not return. It is no supposition of an answer about the executions that
-    /// reach the call.
+    /// `Returns` when the call, or what the frame gave to it, is reached only
+    /// past a call that may not return. It is no supposition of an answer about
+    /// the executions that reach the call.
     pub reach: HypothesisSet,
     pub lacks: Lacks,
     /// Steps of the call itself, before those of its alternatives.
@@ -134,7 +152,7 @@ pub(super) struct Trace {
     pub functions: u64,
 }
 
-fn span(range: (u32, u32)) -> Range<usize> {
+pub(super) fn span(range: (u32, u32)) -> Range<usize> {
     range.0 as usize..range.1 as usize
 }
 
@@ -232,70 +250,6 @@ impl Call {
     }
 }
 
-/// What an answer of the flow is worth to the call.
-enum Reading<T> {
-    Proven(T, Rests),
-    Stopped(Exhaustion),
-    /// The flow does not prove it, for what the evidence says.
-    Unproven(DefEvidence),
-}
-
-/// What a fact of the flow rests on.
-#[derive(Clone, Copy, Default)]
-struct Rests {
-    assumed: Assumptions,
-    reach: HypothesisSet,
-}
-
-impl Rests {
-    fn union(self, other: Self) -> Self {
-        Self {
-            assumed: self.assumed.union(other.assumed),
-            reach: self.reach.union(other.reach),
-        }
-    }
-
-    /// What of it `accepted` does not have.
-    fn refused(self, accepted: Assumptions) -> Assumptions {
-        let reach = Assumptions {
-            values: self.reach,
-            ..Assumptions::NONE
-        };
-        self.assumed.union(reach).without(accepted)
-    }
-}
-
-fn definitions(answer: &DefinitionAnswer) -> Reading<Definitions> {
-    match answer.evidence() {
-        DefEvidence::Proven {
-            values,
-            reach,
-            program,
-        } => {
-            let rests = Rests {
-                assumed: Assumptions { values, program },
-                reach,
-            };
-            match answer.assert_under(values, program) {
-                Some(&found) => Reading::Proven(found, rests),
-                None => Reading::Unproven(answer.evidence()),
-            }
-        }
-        DefEvidence::Incomplete(cause) => Reading::Stopped(cause),
-        evidence @ (DefEvidence::Degraded(_) | DefEvidence::NotAnalyzed(_)) => {
-            Reading::Unproven(evidence)
-        }
-    }
-}
-
-fn sites_of(found: &Definitions) -> &[DefSite] {
-    match found {
-        Definitions::One(site) => std::slice::from_ref(site),
-        Definitions::Few(sites) => sites.as_slice(),
-        Definitions::Unknown => &[],
-    }
-}
-
 /// A site whose flow is asked.
 struct Asked {
     at: usize,
@@ -310,18 +264,23 @@ struct Asked {
 /// its address.
 type KnownTables = Vec<(ClassId, DefSite)>;
 
-struct Tracer<'t, 'a> {
+struct Tracer<'t, 'w, 's, 'a> {
     trace: Trace,
-    classes: &'t ClassWorld<'t, 'a>,
+    classes: &'w ClassWorld<'s, 'a>,
+    /// `None` when a quota ended before the lots.
+    objects: Option<&'t mut ObjectReader<'w, 's, 'a>>,
     options: &'t VcallOptions,
     decoder: Decoder<'a>,
+    /// Those of the images asked about besides the first, by their positions.
+    relocations: Vec<(usize, RelocationIndex)>,
 }
 
 /// Traces `sites`, distinct, in ascending order and of the first image of
 /// `classes`. With `stop`, a quota that ended before them, none is asked.
-pub(super) fn trace<'a>(
+pub(super) fn trace<'w, 's, 'a>(
     analysis: &mut Analysis<'a, '_>,
-    classes: &ClassWorld<'_, 'a>,
+    classes: &'w ClassWorld<'s, 'a>,
+    objects: Option<&mut ObjectReader<'w, 's, 'a>>,
     sites: &[Va],
     options: &VcallOptions,
     mut stop: Option<Exhaustion>,
@@ -338,8 +297,10 @@ pub(super) fn trace<'a>(
     let mut tracer = Tracer {
         trace: Trace::default(),
         classes,
+        objects,
         options,
         decoder: decoder.map_err(|_| Error::Malformed("vcall requires 32-bit x86 code"))?,
+        relocations: Vec::new(),
     };
     let answers = &mut tracer.trace.sites;
     let room = analysis.budget().allocate(answers, sites.len());
@@ -424,7 +385,7 @@ fn turns(analysis: &mut Analysis<'_, '_>, sites: &[Va]) -> Result<Vec<Turn>, Err
     Ok(turns)
 }
 
-impl<'a> Tracer<'_, 'a> {
+impl<'a> Tracer<'_, '_, '_, 'a> {
     /// Answers the sites of `lot`, or leaves them incomplete once `stop` has a
     /// quota that stands for the rest of the session.
     fn lot(
@@ -553,20 +514,17 @@ impl<'a> Tracer<'_, 'a> {
                 reg,
             })
         }));
-        let (registers, loads) = analysis.definitions_and_loads(&queries)?;
-        let refusal = registers.first_refusal.map(|(_, cause)| cause);
-        stop = stop.or(refusal.filter(|cause| cause.spent()));
-        for (one, answers) in asked.iter().zip(registers.answers.as_chunks::<2>().0) {
-            // Each definition of the two registers is looked for among the
-            // loads twice.
-            let looks = 4 * DEFINITIONS as u64 * search_work(loads.as_slice().len());
-            analysis.budget().work(looks + 1)?;
-            let evidence = Evidenced {
-                base: &answers[0],
-                eax: &answers[1],
-                loads: &loads,
-            };
-            let facts = self.form(analysis, one, &evidence)?;
+        let Some(objects) = self.objects.as_deref_mut() else {
+            return Err(Error::Malformed("a lot after the quota ended").into());
+        };
+        let mut reader = FlowReader::new(objects, queries.len(), analysis.budget())?;
+        analysis.traces(&queries, &mut reader)?;
+        let flows = reader.flows;
+        for (one, asked) in asked.iter().zip(queries.as_chunks::<2>().0) {
+            analysis.budget().work(1)?;
+            let base = flows.register(&asked[0], analysis.budget())?;
+            let eax = flows.register(&asked[1], analysis.budget())?;
+            let facts = self.form(analysis, one, (base, eax), &flows)?;
             if let Some(cause) = facts.stopped.filter(|cause| cause.spent()) {
                 stop.get_or_insert(cause);
             }
@@ -690,12 +648,14 @@ impl<'a> Tracer<'_, 'a> {
         Ok(None)
     }
 
-    /// The form of the call `one`, from what the flow says of its registers.
+    /// The form of the call `one`, from what the flow says of the register that
+    /// it reads through and of EAX.
     fn form(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         one: &Asked,
-        evidence: &Evidenced<'_>,
+        (base, eax): (Held, Held),
+        flows: &Flows<'a>,
     ) -> Result<Facts, AnalysisError> {
         let mut facts = Facts {
             function: Some(Function {
@@ -704,11 +664,16 @@ impl<'a> Tracer<'_, 'a> {
             }),
             ..Facts::unknown(one.call.offset)
         };
-        let base = one.call.base;
-        let (found, rests) = match definitions(evidence.base) {
-            Reading::Stopped(cause) => return Ok(facts.stop(cause)),
-            Reading::Proven(found, rests) => (found, rests),
-            Reading::Unproven(evidence) => {
+        let reg = one.call.base;
+        let (found, rests, typed, left) = match base {
+            Held::Stopped(cause) => return Ok(facts.stop(cause)),
+            Held::Defined {
+                definitions,
+                rests,
+                typed,
+                left,
+            } => (definitions, rests, typed, flows.left(left)),
+            Held::Unproven(evidence) => {
                 facts.lacks = facts.lacks.with(Missing::ExactFlow);
                 if let Some(step) = unproven(one.function, evidence) {
                     facts.steps = self.steps(&[step], analysis.budget())?;
@@ -716,7 +681,7 @@ impl<'a> Tracer<'_, 'a> {
                 return Ok(facts);
             }
         };
-        let known = match self.known_tables(analysis, sites_of(&found))? {
+        let known = match self.known_tables(analysis, found.sites())? {
             Ok(known) => known,
             Err(cause) => return Ok(facts.stop(cause)),
         };
@@ -726,46 +691,58 @@ impl<'a> Tracer<'_, 'a> {
                 for known in known.chunk_by(|one, next| one.0 == next.0) {
                     let mut texts = Vec::with_capacity(known.len());
                     for &(_, definition) in known {
-                        texts.push(self.definition(analysis, base, definition)?);
+                        texts.push(self.definition(analysis, reg, definition)?);
                     }
                     let class = known[0].0;
-                    let slot = self.classes.vmt(class).va.0;
-                    let slot = Va(slot.wrapping_add_signed(one.call.offset.into()));
-                    let slot_follows = match analysis.follows_image(slot)? {
+                    let slot_follows = match self.slot_follows(analysis, class, one.call.offset)? {
                         Ok(follows) => follows,
                         Err(cause) => return Ok(facts.stop(cause)),
                     };
+                    let steps = self.steps(&texts, analysis.budget())?;
                     let one = Alternative {
                         form: Form::ClassTable,
-                        class: Some(class),
+                        tables: Some(Tables::Vmt(class)),
                         slot_follows,
                         origin: Assumptions::NONE,
-                        steps: self.steps(&texts, analysis.budget())?,
+                        steps,
                     };
                     self.alternative(&mut facts, one, analysis.budget())?;
                 }
             }
             return Ok(facts);
         }
-        let (eax, eax_rests) = match definitions(evidence.eax) {
-            Reading::Stopped(cause) => return Ok(facts.stop(cause)),
-            Reading::Proven(eax, rests) => (eax, rests),
-            Reading::Unproven(_) => (Definitions::Unknown, Rests::default()),
+        let (eax, eax_rests, eax_left) = match eax {
+            Held::Stopped(cause) => return Ok(facts.stop(cause)),
+            Held::Defined {
+                definitions,
+                rests,
+                left,
+                ..
+            } => (definitions, rests, flows.left(left)),
+            Held::Unproven(_) => (Definitions::Unknown, Rests::default(), &[][..]),
         };
         // EAX with the same single definition has the value of the register.
-        let handed = base == EAX || (found.single().is_some() && found.single() == eax.single());
+        let handed = reg == EAX || (found.single().is_some() && found.single() == eax.single());
 
-        if let Some(more) = method_pointer(one, &found, &eax, evidence.loads) {
+        if let Some(more) = method_pointer(one, &found, eax_left) {
             if self.accept(&mut facts, rests.union(eax_rests).union(more)) {
                 facts.form = Form::MethodPointer;
                 facts.lacks = facts.lacks.with(Missing::PointerValue);
                 let step = format!(
                     "the call goes to the code at [{0}{1}], with the object at [{0}{2}], as an event does",
-                    name(base),
+                    name(reg),
                     signed(one.call.offset),
                     signed(one.call.offset.wrapping_add(4)),
                 );
-                self.add(&mut facts, Form::MethodPointer, &[step], analysis)?;
+                let steps = self.steps(&[step], analysis.budget())?;
+                let one = Alternative {
+                    form: Form::MethodPointer,
+                    tables: None,
+                    slot_follows: true,
+                    origin: Assumptions::NONE,
+                    steps,
+                };
+                self.alternative(&mut facts, one, analysis.budget())?;
             }
             return Ok(facts);
         }
@@ -782,38 +759,102 @@ impl<'a> Tracer<'_, 'a> {
             facts.lacks = facts.lacks.with(Missing::BaseDefinition);
             let step = format!(
                 "{} has more than {DEFINITIONS} definitions at the call",
-                name(base)
+                name(reg)
             );
             facts.steps = self.steps(&[step], analysis.budget())?;
             return Ok(facts);
         }
-        let mut form = None;
-        for &definition in sites_of(&found) {
-            let of = match self.define(
-                analysis,
-                one,
-                definition,
-                handed,
-                evidence.loads,
-                &mut facts,
-            )? {
-                Ok(of) => of,
-                Err(cause) => return Ok(facts.stop(cause)),
+        let mut ways = Vec::with_capacity(left.len());
+        for (&definition, left) in found.sites().iter().zip(left) {
+            let object = self.object(analysis, definition, left)?;
+            let form = match definition {
+                _ if object.is_some() => Form::Object,
+                DefSite::HandlerEntry(..) => Form::Unknown,
+                _ if handed => Form::ClassReference,
+                _ => Form::Pointer,
             };
-            form = Some(match form {
-                None => of,
-                Some(form) if form == of => form,
-                Some(_) => Form::Mixed,
+            ways.push(Way {
+                form,
+                definition,
+                object,
+                typed: left.typed.as_ref(),
             });
         }
-        facts.form = form.unwrap_or(Form::Unknown);
-        facts.lacks = facts.lacks.with(match facts.form {
-            Form::Object => Missing::ObjectType,
-            Form::ClassReference => Missing::ClassValue,
-            Form::Pointer => Missing::PointerValue,
-            _ => Missing::BaseDefinition,
-        });
+        facts.form = match &ways[..] {
+            [] => Form::Unknown,
+            [first, others @ ..] if others.iter().all(|way| way.form == first.form) => first.form,
+            _ => Form::Mixed,
+        };
+        match typed.filter(|typed| self.accept_type(&mut facts, typed, &ways)) {
+            Some(Typed { missing: None, .. }) => facts.typing = Typing::Proven,
+            Some(Typed {
+                missing: Some(missing),
+                ..
+            }) => {
+                facts.typing = Typing::Maybe;
+                facts.lacks = facts.lacks.with_type(missing);
+            }
+            None => {
+                facts.lacks = facts.lacks.with(match facts.form {
+                    Form::Object => Missing::ObjectType,
+                    Form::ClassReference => Missing::ClassValue,
+                    Form::Pointer => Missing::PointerValue,
+                    _ => Missing::BaseDefinition,
+                });
+            }
+        }
+        let declaration = flows.declaration(one.function);
+        for way in &ways {
+            if let Err(cause) = self.define(analysis, reg, way, declaration, &mut facts)? {
+                return Ok(facts.stop(cause));
+            }
+        }
         Ok(facts)
+    }
+
+    /// Notes in `facts` what the type of the register rests on, when every
+    /// alternative of it is a table that the call can read and all of that is
+    /// accepted. A type is used whole or not at all.
+    fn accept_type(&self, facts: &mut Facts, typed: &Typed, ways: &[Way<'_>]) -> bool {
+        if !matches!(facts.form, Form::Object | Form::ClassReference) {
+            return false;
+        }
+        let table = |way: &Way<'_>| {
+            way.typed.is_some_and(|(found, _)| {
+                let tables = found.alts().iter().all(|alt| tables(alt).is_some());
+                tables && !(found.nil() && may_reach_through_nil(facts.offset))
+            })
+        };
+        if !ways.iter().all(table) {
+            return false;
+        }
+        let refused = typed.rests.refused(self.options.accepted);
+        if refused.is_empty() {
+            facts.assumed = facts.assumed.union(typed.rests.assumed);
+            facts.reach = facts.reach.union(typed.rests.reach);
+        } else {
+            facts.lacks = facts.lacks.refusing(refused);
+        }
+        refused.is_empty()
+    }
+
+    /// The register of the object whose table `definition` loads, with what
+    /// the flow says of it there.
+    fn object(
+        &mut self,
+        analysis: &mut Analysis<'a, '_>,
+        definition: DefSite,
+        left: &Left,
+    ) -> Result<Option<Object>, AnalysisError> {
+        let (DefSite::Operation(site, _), Some((read, 0))) = (definition, left.load) else {
+            return Ok(None);
+        };
+        let Some(ins) = self.decode(site, analysis.budget())? else {
+            return Ok(None);
+        };
+        // An address through ESP or EBP is of the frame.
+        let from = ins.operands().iter().find_map(|from| field(from.kind));
+        Ok(from.map(|(reg, _)| Object { reg, site, read }))
     }
 
     /// Notes in `facts` what the answer rests on, when all of it is accepted.
@@ -838,28 +879,6 @@ impl<'a> Tracer<'_, 'a> {
         Ok((start, position(self.trace.steps.len())?))
     }
 
-    /// Adds an alternative of `form`, which `texts` describe.
-    fn add(
-        &mut self,
-        facts: &mut Facts,
-        form: Form,
-        texts: &[String],
-        analysis: &mut Analysis<'a, '_>,
-    ) -> Result<(), Error> {
-        let steps = self.steps(texts, analysis.budget())?;
-        self.alternative(
-            facts,
-            Alternative {
-                form,
-                class: None,
-                slot_follows: true,
-                origin: Assumptions::NONE,
-                steps,
-            },
-            analysis.budget(),
-        )
-    }
-
     fn alternative(
         &mut self,
         facts: &mut Facts,
@@ -875,66 +894,178 @@ impl<'a> Tracer<'_, 'a> {
         Ok(())
     }
 
-    /// Adds what `definition` gives to the register of the call `one`, and
-    /// returns its form. `handed` says that the call hands the same value over
-    /// in EAX.
+    /// Adds the alternatives of `way`, by which `reg` got its value. All of
+    /// them have the same steps.
     fn define(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
-        one: &Asked,
-        definition: DefSite,
-        handed: bool,
-        loads: &Loads,
+        reg: Gpr,
+        way: &Way<'_>,
+        declaration: Option<&Declaration<'_>>,
         facts: &mut Facts,
-    ) -> Result<Result<Form, Exhaustion>, AnalysisError> {
-        let base = one.call.base;
-        if let Some(load) = loaded(one, definition, loads).filter(|load| load.offset == 0) {
-            let object = load.base;
-            let mut texts = Vec::with_capacity(4);
-            texts.push(format!(
-                "{} is loaded from [{}] at 0x{:08x}",
-                name(base),
-                name(object),
-                load.site.0
-            ));
-            let mut origin = Assumptions::NONE;
-            match definitions(&load.answer) {
-                Reading::Stopped(cause) => return Ok(Err(cause)),
-                Reading::Proven(found, rests) => {
-                    let refused = rests.refused(self.options.accepted);
-                    if refused.is_empty() {
-                        origin = rests.assumed;
-                        facts.reach = facts.reach.union(rests.reach);
-                        self.describe(analysis, object, &found, origin, &mut texts)?;
-                    } else {
-                        texts.push(format!(
-                            "what {} holds there rests on {}, which was refused",
-                            name(object),
-                            joined(refused.names())
-                        ));
+    ) -> Result<Result<(), Exhaustion>, AnalysisError> {
+        let typed = way.typed.filter(|_| facts.typing != Typing::Unknown);
+        let origins = Origins {
+            sources: typed.map(|(_, sources)| sources),
+            declaration,
+        };
+        let mut texts = Vec::with_capacity(4);
+        let mut origin = Assumptions::NONE;
+        let told = match &way.object {
+            None => {
+                let text = self.definition(analysis, reg, way.definition)?;
+                let source = self.source(analysis, &origins, way.definition)?;
+                texts.push(text + &source);
+                std::slice::from_ref(&way.definition)
+            }
+            Some(object) => {
+                texts.push(format!(
+                    "{} is loaded from [{}] at 0x{:08x}",
+                    name(reg),
+                    name(object.reg),
+                    object.site.0
+                ));
+                let rests = Rests {
+                    assumed: Assumptions {
+                        values: object.read.values,
+                        ..Assumptions::NONE
+                    },
+                    ..Rests::default()
+                };
+                let refused = rests.refused(self.options.accepted);
+                if refused.is_empty() {
+                    origin = rests.assumed;
+                    self.describe(analysis, object, origin, &origins, &mut texts)?;
+                } else {
+                    texts.push(format!(
+                        "what {} holds there rests on {}, which was refused",
+                        name(object.reg),
+                        joined(refused.names())
+                    ));
+                }
+                object.read.sites()
+            }
+        };
+        for &(site, _) in origins.sources.map_or(&[][..], |sources| &sources.found) {
+            let (DefSite::Entry(reg) | DefSite::HandlerEntry(_, reg) | DefSite::Operation(_, reg)) =
+                site;
+            if !told.contains(&site) {
+                let text = self.definition(analysis, reg, site)?;
+                texts.push(text + &self.source(analysis, &origins, site)?);
+            }
+        }
+        if origins.sources.is_some_and(|sources| sources.more) {
+            texts.push("the type comes from other places too".to_owned());
+        }
+        let steps = self.steps(&texts, analysis.budget())?;
+        let mut one = Alternative {
+            form: way.form,
+            tables: None,
+            slot_follows: true,
+            origin,
+            steps,
+        };
+        let found = typed.map(|(found, _)| found.reduced(self.classes));
+        let alts = found.as_ref().map_or(&[][..], Type::alts);
+        for alt in alts {
+            one.tables = tables(alt);
+            one.slot_follows = match one.tables {
+                Some(Tables::Vmt(class)) => {
+                    match self.slot_follows(analysis, class, facts.offset)? {
+                        Ok(follows) => follows,
+                        Err(cause) => return Ok(Err(cause)),
                     }
                 }
-                Reading::Unproven(_) => {}
-            }
-            let steps = self.steps(&texts, analysis.budget())?;
-            let one = Alternative {
-                form: Form::Object,
-                class: None,
-                slot_follows: true,
-                origin,
-                steps,
+                _ => true,
             };
             self.alternative(facts, one, analysis.budget())?;
-            return Ok(Ok(Form::Object));
         }
-        let text = self.definition(analysis, base, definition)?;
-        let form = match definition {
-            DefSite::HandlerEntry(..) => Form::Unknown,
-            _ if handed => Form::ClassReference,
-            _ => Form::Pointer,
+        if alts.is_empty() {
+            self.alternative(facts, one, analysis.budget())?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Whether the address in the slot of `class` at `offset` stays right
+    /// wherever its image is loaded ([`Analysis::follows_image`]).
+    fn slot_follows(
+        &mut self,
+        analysis: &mut Analysis<'a, '_>,
+        class: ClassId,
+        offset: i32,
+    ) -> Result<Result<bool, Exhaustion>, Error> {
+        let ImageVa { image, va } = self.classes.vmt(class);
+        let slot = Va(va.0.wrapping_add_signed(offset.into()));
+        if image == 0 {
+            return analysis.follows_image(slot);
+        }
+        let budget = analysis.budget();
+        let view = self.classes.set().images()[image].view();
+        let at = match self.relocations.iter().position(|(of, _)| *of == image) {
+            Some(at) => at,
+            None => {
+                budget.reserve(RelocationIndex::reserve_bound(view))?;
+                let index = RelocationIndex::build(view, budget)?;
+                budget.push(&mut self.relocations, (image, index))?;
+                self.relocations.len() - 1
+            }
         };
-        self.add(facts, form, &[text], analysis)?;
-        Ok(Ok(form))
+        let (_, relocations) = &self.relocations[at];
+        budget.work(search_work(relocations.len()))?;
+        let slot = view.va_to_rva(slot);
+        Ok(Ok(
+            slot.is_some_and(|slot| relocations.follows_image(slot.0))
+        ))
+    }
+
+    /// How `site` says of what class its value is, to be put after the words for
+    /// it. Empty when it does not.
+    fn source(
+        &self,
+        analysis: &mut Analysis<'a, '_>,
+        origins: &Origins<'_>,
+        site: DefSite,
+    ) -> Result<String, AnalysisError> {
+        let found = origins.sources.and_then(|sources| {
+            let mut found = sources.found.iter();
+            found.find(|&&(source, _)| source == site)
+        });
+        Ok(match found {
+            None => String::new(),
+            Some((_, Source::Received)) => {
+                let text = origins
+                    .declaration
+                    .map_or(String::new(), |one| self.declared(one));
+                analysis.budget().work(text.len() as u64)?;
+                text
+            }
+            Some((_, Source::Reference)) => ", the reference of a class".to_owned(),
+            Some((_, Source::Field)) => ", a published field".to_owned(),
+            Some((_, Source::Constructor)) => ", a constructor".to_owned(),
+            Some((_, Source::Cast)) => ", the cast of as".to_owned(),
+        })
+    }
+
+    /// Where the class of what a function receives is declared.
+    fn declared(&self, declaration: &Declaration<'_>) -> String {
+        let &Declaration {
+            record,
+            name,
+            others,
+        } = declaration;
+        let mut text = String::new();
+        if let Some((class, method)) = record {
+            let class = safe_bytes(&self.classes.entry(class).name);
+            text = format!(", by the RTTI of {class}.{}", safe_bytes(method));
+        }
+        if let Some(name) = name {
+            let before = if record.is_some() { " or" } else { "," };
+            text.push_str(&format!("{before} by the name {}", safe_bytes(name)));
+            if others > 0 {
+                text.push_str(&format!(" and {others} more"));
+            }
+        }
+        text
     }
 
     /// The classes whose VMTs the instructions of `definitions` load, in the
@@ -978,19 +1109,21 @@ impl<'a> Tracer<'_, 'a> {
         Ok(Ok((!known.is_empty()).then_some(known)))
     }
 
-    /// Adds what defines `reg` to `texts`.
+    /// Adds what defines the register of `object` to `texts`.
     fn describe(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
-        reg: Gpr,
-        found: &Definitions,
+        object: &Object,
         assumed: Assumptions,
+        origins: &Origins<'_>,
         texts: &mut Vec<String>,
     ) -> Result<(), AnalysisError> {
-        let sites = sites_of(found);
+        let reg = object.reg;
+        let sites = object.read.sites();
         let first = texts.len();
         for &site in sites {
             let text = self.definition(analysis, reg, site)?;
+            let text = text + &self.source(analysis, origins, site)?;
             texts.push(if sites.len() == 1 {
                 text
             } else {
@@ -1082,45 +1215,62 @@ fn callee(
     Ok(Some(text))
 }
 
-/// The load of the register of the call `one` that `definition` is.
-fn loaded<'l>(one: &Asked, definition: DefSite, loads: &'l Loads) -> Option<&'l Load> {
-    match definition {
-        DefSite::Operation(site, _) => loads.at(one.function, site),
-        _ => None,
-    }
-}
-
-/// Whether every definition of EAX, `eax`, loads the dword after the one that
-/// `one` calls, through a register whose single definition there is that of
-/// the register of the call, `base`. Then both registers held the same address
-/// ([`crate::dataflow::Definitions`]). Gives what that rests on besides the
-/// two answers.
-fn method_pointer(
-    one: &Asked,
-    base: &Definitions,
-    eax: &Definitions,
-    loads: &Loads,
-) -> Option<Rests> {
+/// Whether every definition of EAX, which leaves `eax`, loads the dword after
+/// the one that `one` calls, through a register whose single definition there
+/// is that of the register of the call, `base`. Then both registers held the
+/// same address ([`crate::dataflow::Definitions`]). Gives what that rests on
+/// besides what the two registers do.
+fn method_pointer(one: &Asked, base: &Definitions, eax: &[Left]) -> Option<Rests> {
     let next = one.call.offset.wrapping_add(4);
     base.single()?;
     let mut rests = Rests::default();
-    for &definition in sites_of(eax) {
-        let load = loaded(one, definition, loads).filter(|load| load.offset == next)?;
-        match definitions(&load.answer) {
-            Reading::Proven(found, more) if found.single() == base.single() => {
-                rests = rests.union(more);
-            }
-            _ => return None,
+    for left in eax {
+        let (read, _) = left.load.filter(|&(_, disp)| disp == next)?;
+        if read.from.single() != base.single() {
+            return None;
         }
+        rests.assumed.values = rests.assumed.values.union(read.values);
     }
-    (!sites_of(eax).is_empty()).then_some(rests)
+    (!eax.is_empty()).then_some(rests)
 }
 
-/// What the flow says of the registers of one call.
-struct Evidenced<'e> {
-    base: &'e DefinitionAnswer,
-    eax: &'e DefinitionAnswer,
-    loads: &'e Loads,
+/// An object that a call read its table from.
+struct Object {
+    reg: Gpr,
+    /// The load.
+    site: Va,
+    /// The definitions of the register right before it.
+    read: Reaching,
+}
+
+/// How the register of a call got its value from one definition.
+struct Way<'f> {
+    form: Form,
+    definition: DefSite,
+    object: Option<Object>,
+    /// The type of what it left, with what says so.
+    typed: Option<&'f (Type, Sources)>,
+}
+
+/// What gives the type of what a definition left.
+struct Origins<'f> {
+    /// `None` without a type.
+    sources: Option<&'f Sources>,
+    /// What the function declares of what it receives.
+    declaration: Option<&'f Declaration<'f>>,
+}
+
+/// The tables of what `alt` is a reference of, `None` when it is of no class.
+fn tables(alt: &Alt) -> Option<Tables> {
+    match *alt {
+        Alt::Meta { class, exact } => Some(match (class, exact) {
+            (Class::Known(class), true) => Tables::Vmt(class),
+            (Class::Known(class), false) => Tables::Below(class),
+            (Class::External(class), true) => Tables::Import(class),
+            (Class::External(class), false) => Tables::BelowImport(class),
+        }),
+        Alt::Instance { .. } | Alt::Interface(_) => None,
+    }
 }
 
 impl Facts {
@@ -1130,6 +1280,7 @@ impl Facts {
             form: Form::Unknown,
             alternatives: (0, 0),
             function: None,
+            typing: Typing::Unknown,
             assumed: Assumptions::NONE,
             reach: HypothesisSet::EMPTY,
             lacks: Lacks::default(),

@@ -433,13 +433,16 @@ const VCALL_HELP: &str = "\
 usage: bpl-xref vcall [-h] [--with FILE] [--without NAME] [--json] file addr [addr ...]
 
 For each `call dword [reg + offset]`, say what the register holds and list the
-methods that the tables of the files have at that offset. The type of the
-object is not traced, so a table loaded from an object may be of any class or
-interface.
+methods that the tables of the files have at that offset. The class of the
+object comes from what the function declares, from a constructor or from a
+published field, and the answer says from which. Without one, the table may be
+of any class or interface.
 
-Each answer has one level of evidence. `proven` and `conditional` name the
-targets of the call, the second under what it assumes. `candidate` lists what
-the call may reach, without a proof that it reaches any of it. `unknown` has no
+Each answer has one level of evidence. `proven` and `conditional` prove the
+class of the object and name the targets, the second under what it assumes. The
+call goes to one of them for sure only when `open` is empty, that is, when the
+line of the targets does not say that more may exist. `candidate` lists what the
+call may reach, without a proof that it reaches any of it. `unknown` has no
 table to look at, or one of a known class without the slot, and `incomplete` ran
 out of a quota. Every answer is about the executions that enter at the start of
 the function that it names and reach the call. When another function may have the

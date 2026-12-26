@@ -566,7 +566,7 @@ list the entries of the other. Three reasons open the list besides those above:
 
 From Delphi 2010 on, the table of methods of a class has a second part with a record for each method
 that the compiler describes. `MethodWorld` reads it and finds the records of a routine by its
-address. No command uses it yet. A record gives the kind of the method, which is static, instance,
+address, for the types of `vcall`. A record gives the kind of the method, which is static, instance,
 class, constructor or destructor, and its entry gives the convention and where each parameter is,
 in a register or in the frame. Parameters whose places do not fit the format leave the entry without
 a signature.
@@ -583,8 +583,7 @@ published ones by default, and a unit can ask for more or for none.
 `Type` is what a value can be when it is an object, a class reference or an interface. It is a set of
 alternatives, each with its class exact or as the one that it descends from, and it says apart
 whether the value can be `nil`. A class is its VMT, or a symbol of its module when the module was not
-given, and an interface is the identity that `InterfaceWorld` gives it. No command uses the types
-yet.
+given, and an interface is the identity that `InterfaceWorld` gives it. `vcall` uses the types.
 
 A `TypeAnswer` is a type with what it rests on, or the reason why there is none, and `level` puts it
 in one of five:
@@ -2196,45 +2195,76 @@ bytes are code.
 
 `vcall FILE ADDR... [--with FILE] [--without NAME] [--json]` says what the register of each
 `call dword [reg + offset]` holds and lists the methods that the tables of the files have at
-that offset (`vcall` module). The type of an object is not traced. A table loaded from an
-object may be of any class or interface of the files, so such a call has candidates and no
-target.
+that offset (`vcall` module). The class of the object that the table was loaded from has the rules
+of `ObjectReader` (Objects of a function). Without a class the table may be of any class or
+interface of the files, so such a call has candidates and no target.
 
-- Each answer has one level. `proven` and `conditional` name the targets, the second under
-  the assumptions listed beside it. `candidate` lists what the call may reach, `unknown` has
-  no table to look at, or one of a known class that ends before the slot, and `incomplete` ran
-  out of a quota before the answer.
-- The class is known only when every instruction that gives the register its value is a `mov`
-  of the address of a VMT that the image relocates, or of any in an image whose headers say
+- Each answer has one level. `proven` and `conditional` prove the class of the object and name
+  the targets, the second under the assumptions listed beside it. The call goes to one of them for
+  sure only when `open` is empty. `candidate` lists what the call may reach, and `incomplete` ran
+  out of a quota before the answer. `unknown` has no table to look at, or only tables that end
+  before the slot, which are those of a known class and of the ones below it in the files. The
+  known class can be of a module that was not given.
+- The level speaks of the class and `open` of the list. An object of a class or of one below it can
+  be of a class of another module when the class is exported, so the line of its targets ends
+  with `more may exist (exported)`. Giving that module can add rows and change `open`, and the
+  level stays. A class of a module that was not given lists the ones below it in the files, which
+  may be none. A line of the text then says that its own method is not listed, and in the JSON
+  `open` has `class-not-given` and the alternative has the module.
+- When a class that the object can be of ends before the slot, or its slot cannot be told from
+  what follows the table, the answer is a `candidate` that lacks `slot` or `table-end`. The text
+  names the first class without the slot, before any below it, and `without_slot` in the JSON has
+  how many there are.
+- `maybe` before the class says that something lacks to prove it, which `missing` names
+  (`instance-method`, `not-a-helper`). When that is `instance-method`, the function can also be
+  a class method, a static one or one of a record, and what it receives can be one register before.
+  The candidates are those of that class only, and not every one that has the slot.
+- The class of an object is shown with where it comes from, a line for each place. That is the
+  name or the RTTI of the function for what it receives, a published field, a constructor, the
+  cast of `as` or the reference of a class. After four places it says that there are others.
+- What the class of the object rests on is part of the answer. With `--without` of any of it, the
+  whole class goes away. The answer is then the one with every class, and `missing` has what was
+  refused.
+- The class of a VMT is also known when every instruction that gives the register its value is a
+  `mov` of the address of a VMT that the image relocates, or of any in an image whose headers say
   that it has no relocations and that has no table. A table of relocations with a repeated entry,
-  two that overlap or one that is not of a whole dword proves no address of its image. When the
-  slot that the call reads does not follow the image too, the class is known and the target is
-  not, so the answer is a `candidate` and `missing` has `slot-relocation`.
+  two that overlap or one that is not of a whole dword proves no address of its image.
+- A class that is known exactly gives one target, by a `mov`, by its reference or by its
+  constructor. When the slot that the call reads does not follow the image of the class, the class
+  is known and the target is not, so the answer is a `candidate` and `missing` has
+  `slot-relocation`.
 - The table of relocations is read as the file has it. An entry that changes the code, or another
   entry of the table itself, is not recognized. No linker writes one.
-- A register that the call also hands over in EAX is taken for a class reference. Its list has
-  only VMTs, and `open` says `interface-tables` because the value may be the table of an
-  interface.
+- A register that the call also hands over in EAX is taken for a class reference. Without a class,
+  its list has only VMTs, and `open` says `interface-tables` because the value may be the table of
+  an interface.
 - When the flow of the function does not state what the registers hold, the answer is
   `unknown` and a step says why. That is so inside a class constructor, where `@ClassCreate`
   links an exception frame that the flow of the constructor does not have.
 - The tables and the code are read as the files have them, so a program that writes over its
   own, even in the function of the call, is not followed.
+- An object keeps the class that it was created with. Code that writes the address of another VMT
+  over it is not followed.
+- The slots of a class and of the ones below it are read as the files have them, whatever the
+  image, without a look at the relocations. A slot without one would be wrong in an image that was
+  moved.
 - `--without NAME` refuses an assumption by the name that the answers give it, and `all`
   refuses every one. What rests on it goes away and `missing` names it, so refusing only
-  lowers an answer. The only assumption about the files is `given-modules`, that a module
-  given with `--with` is the one that will be loaded.
+  lowers an answer. `given-modules` is the one about the files, that a module given with `--with`
+  is the one that will be loaded. `declared-types`, `published-field` and `plain-new-instance` are
+  about the class of an object (Types of values).
 - An answer is about the executions that enter at the start of the function that it names and
-  reach the call. A call before it that may not return is said there (`returns`). When
-  another function may have the call too, the text says `reached from 0x..., not proven
-  exclusive (...)`, as `case` does, and the level stays. When two functions are known to have
-  it, the answer names none and is `unknown`.
+  reach the call. When every path to it has a call before that may not return, the answer says so
+  there (`returns`). When another function may have the call too, the text says `reached from
+  0x..., not proven exclusive (...)`, as `case` does, and the level stays. When two functions are
+  known to have it, the answer names none and is `unknown`.
 - The function counts as the only one against the starts before the call that the claim
   examines (Claims), so a later function that jumps back into it is not seen.
 - The text has one line for each address of each module, with the first three classes that
-  have it. The JSON has every class. Its rows keep the five elements of the Python reference
-  and add the VMT and an object of marks (`import`, `abstract`). Only a call with targets has
-  rows in `targets`, and the others have theirs in `candidates`.
+  have it. The JSON has every class, and the `module` of the class of each alternative. Its rows
+  keep the five elements of the Python reference and add the VMT and an object of marks
+  (`import`, `abstract`). Only a call with targets has rows in `targets`, and the others have
+  theirs in `candidates`.
 - The sites are traced by lots of 8 functions, and a list is read once for all the calls that
   need it, so an answer does not depend on the order or the repetition of the sites. The
   functions with fewer bytes for each site asked go first, by the distance between the starts
@@ -2618,6 +2648,7 @@ second query at the load would have, found in the same pass, without decoding th
 
 `Analysis::traces` follows the definitions further. For each function it lends to a `TraceReader` a
 list (`values::Trace`) with the registers asked and every definition that their answers can need.
+`vcall` reads the registers of its calls from it.
 Each definition has what its instruction did (`dataflow::Origin`), such as a load with the
 definitions of its base, a constant or a call with those of EAX and EDX. The reader says by its
 target which calls matter, so the arguments of the others are not followed and the engine knows no

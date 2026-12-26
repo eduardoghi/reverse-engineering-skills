@@ -6,18 +6,19 @@
 
 use std::ops::Range;
 
-use super::trace::{Facts, Form, Trace};
+use super::trace::{Facts, Form, Trace, Typing};
 use super::{Assumptions, quota, write};
 use crate::cfg::search_work;
 use crate::classes::{ClassId, ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::DEFINITIONS;
-use crate::images::{ImageTables, ImageVa, ModuleLink};
+use crate::images::{External, ImageTables, ImageVa, ModuleLink, Unresolved};
 use crate::interfaces::InterfaceWorld;
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
 use crate::rtti::section_work;
 use crate::slots::{Bound, Path, Receiver, SlotReader, SlotTarget};
 use crate::symbols::{ExportTarget, ImportTarget};
+use crate::types::{ClassSymbol, SymbolId, Symbols};
 use crate::{Budget, ClassEntry, Error, Rva, Va};
 
 /// The routine of the RTL that the slot of an abstract method leads to.
@@ -27,20 +28,41 @@ const KNOWN_ROWS: usize = DEFINITIONS;
 
 /// The tables that a call may read.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Tables {
+pub(super) enum Tables {
     /// The VMT of any class or the method table of any interface.
     Any,
     /// The VMT of any class.
     AnyVmt,
     Vmt(ClassId),
+    /// The VMT of the class or of one below it.
+    Below(ClassId),
+    /// The VMT of a class of a module that was not given, or of one below it.
+    BelowImport(SymbolId),
+    /// Only that of the class, which no image has.
+    Import(SymbolId),
 }
 
 impl Tables {
-    fn receivers(self) -> [Option<Receiver<'static>>; 2] {
-        match self {
-            Tables::Any => [Some(Receiver::AnyClass), Some(Receiver::AnyInterface)],
-            Tables::AnyVmt => [Some(Receiver::AnyClass), None],
-            Tables::Vmt(class) => [Some(Receiver::Exactly(class)), None],
+    /// Whether they are those of a class and not of all.
+    pub fn is_known(self) -> bool {
+        !matches!(self, Tables::Any | Tables::AnyVmt)
+    }
+
+    /// What a row for `target` supposes to be of these tables.
+    fn supposed(self, world: &ClassWorld<'_, '_>, target: &SlotTarget) -> ProgramSet {
+        let below = |of| {
+            world
+                .descends(target.class, of)
+                .map_or(ProgramSet::EMPTY, |line| line.program)
+        };
+        match (target.path, self) {
+            // Only the row of a class below the one with the interface needs
+            // the line between the two.
+            (Path::Virtual { of, .. }, _) => below(of),
+            (_, Tables::Below(class)) => below(class),
+            // The class below the import is the top one of the line.
+            (_, Tables::BelowImport(_)) => world.top(target.class).program,
+            _ => ProgramSet::EMPTY,
         }
     }
 }
@@ -70,8 +92,8 @@ impl Row<'_, '_> {
 
 #[derive(Clone, Debug)]
 pub(super) struct List {
-    tables: Tables,
-    offset: i32,
+    pub tables: Tables,
+    pub offset: i32,
     rows: Range<usize>,
     pub open: OpenSet,
     /// What some of the rows suppose.
@@ -80,10 +102,15 @@ pub(super) struct List {
     pub refused: ProgramSet,
     /// Tables that end before the slot or start after it.
     pub lacking: usize,
+    /// The class of the first of them.
+    pub first_lacking: Option<ClassId>,
 }
 
 pub(super) struct Lists<'s, 'a> {
     world: &'s ClassWorld<'s, 'a>,
+    /// The classes of the modules that were not given, `None` when a quota
+    /// ended before any call had one.
+    imports: Option<&'s Symbols<'a>>,
     lists: Vec<List>,
     rows: Vec<Row<'s, 'a>>,
     /// The quota that left the rest unread.
@@ -103,9 +130,27 @@ pub(super) struct Lists<'s, 'a> {
     pub paid: u64,
 }
 
+impl List {
+    /// Whether no image has a table of the list, since its class is of a module
+    /// that was not given.
+    pub fn is_outside(&self) -> bool {
+        self.open.contains(OpenCause::ClassNotGiven)
+    }
+}
+
 impl<'s, 'a> Lists<'s, 'a> {
+    /// The class of a module that was not given.
+    pub fn import(&self, class: SymbolId) -> Option<ClassSymbol<'a>> {
+        self.imports.map(|imports| imports.get(class))
+    }
+
     pub fn class(&self, class: ClassId) -> &'s ClassEntry {
         self.world.entry(class)
+    }
+
+    /// Where the VMT of `class` is.
+    pub fn table(&self, class: ClassId) -> ImageVa {
+        self.world.vmt(class)
     }
 
     /// The rows of all the lists.
@@ -128,6 +173,21 @@ impl<'s, 'a> Lists<'s, 'a> {
     /// quota got to it.
     pub fn module(&self, image: usize) -> Option<&'a [u8]> {
         module(&self.modules, image)
+    }
+
+    /// Whether `row`, of a list of a call whose tables come after those of
+    /// `list`, is in that one too. The classes below an import are those of no
+    /// other one, so only a class of the images can repeat them.
+    pub fn repeats(&self, list: &List, row: &Row<'_, '_>) -> bool {
+        match list.tables {
+            Tables::Vmt(class) => row.target.class == class,
+            Tables::Below(class) => {
+                let line = self.world.descends(row.target.class, class);
+                // The list left out what the caller refuses.
+                line.is_some_and(|line| line.fact && line.program.is_subset(list.program))
+            }
+            _ => false,
+        }
     }
 
     /// Whether the text of the site at `at` is not paid for, so that only a
@@ -167,21 +227,25 @@ fn module<'a>(modules: &[Option<&'a [u8]>], image: usize) -> Option<&'a [u8]> {
     modules.get(image).copied().flatten()
 }
 
-/// The lists that `facts` needs. All the alternatives of a call that reads a
-/// table have one form, so one of them says which tables, but each known VMT
-/// has a list of its own.
+/// The lists that `facts` needs, each one once. All the alternatives of a call
+/// that reads a table have one form, so without a type the form says which
+/// tables. The tables of each known class have a list of their own.
 fn keys<'t>(
     traced: &'t Trace,
     facts: &'t Facts,
 ) -> impl Iterator<Item = (Tables, i32)> + Clone + 't {
-    let any = match facts.form {
-        Form::Object => Some(Tables::Any),
-        Form::ClassReference => Some(Tables::AnyVmt),
+    let any = match (facts.form, facts.typing) {
+        (Form::Object, Typing::Unknown) => Some(Tables::Any),
+        (Form::ClassReference, Typing::Unknown) => Some(Tables::AnyVmt),
         _ => None,
     };
-    let known = traced.alternatives(facts).iter();
+    let known = traced.alternatives(facts);
+    let known = known.iter().enumerate().filter_map(|(at, one)| {
+        let before = known[..at].iter().any(|other| other.tables == one.tables);
+        one.tables.filter(|_| !before)
+    });
     any.into_iter()
-        .chain(known.filter_map(|one| one.class.map(Tables::Vmt)))
+        .chain(known)
         .map(|tables| (tables, facts.offset))
 }
 
@@ -190,6 +254,7 @@ fn keys<'t>(
 /// Once a quota runs out, what is left has it as its end.
 pub(super) fn read<'s, 'a>(
     world: &'s ClassWorld<'s, 'a>,
+    imports: Option<&'s Symbols<'a>>,
     traced: &Trace,
     sites: &[usize],
     accepted: Assumptions,
@@ -197,6 +262,7 @@ pub(super) fn read<'s, 'a>(
 ) -> Result<Lists<'s, 'a>, Error> {
     let mut lists = Lists {
         world,
+        imports,
         lists: Vec::new(),
         rows: Vec::new(),
         stop: None,
@@ -266,12 +332,16 @@ impl<'s, 'a> Lists<'s, 'a> {
         // Each site may look for as many lists as it has alternatives, twice.
         // A list has one entry for each time that its rows are written.
         let mut wanted: Vec<(Tables, i32)> = Vec::new();
+        // Most lists that the text of a site puts together.
+        let mut joined = 1;
         for &at in sites {
             let facts = traced.sites[at].1.facts.iter();
+            let first = wanted.len();
             for key in facts.flat_map(|facts| keys(traced, facts)) {
                 budget.work(1)?;
                 budget.push(&mut wanted, key)?;
             }
+            joined = joined.max(wanted.len() - first);
         }
         budget.sort(wanted.len())?;
         let looks = 4 * wanted.len() as u64;
@@ -300,12 +370,16 @@ impl<'s, 'a> Lists<'s, 'a> {
                 program: ProgramSet::EMPTY,
                 refused: ProgramSet::EMPTY,
                 lacking: 0,
+                first_lacking: None,
             };
             if tables == Tables::AnyVmt {
                 // The register may hold the table of an interface all the same.
                 list.open = list.open.with(OpenCause::InterfaceTables);
             }
-            for receiver in tables.receivers().into_iter().flatten() {
+            if let Tables::Import(_) = tables {
+                list.open = list.open.with(OpenCause::ClassNotGiven);
+            }
+            for receiver in self.receivers(tables).into_iter().flatten() {
                 let answer = reader.targets(receiver, offset, budget)?;
                 match answer.bound {
                     Bound::Closed => {}
@@ -317,8 +391,9 @@ impl<'s, 'a> Lists<'s, 'a> {
                     }
                 }
                 list.lacking += answer.lacking;
+                list.first_lacking = list.first_lacking.or(answer.first_lacking);
                 for &target in answer.targets {
-                    let program = supposed(world, &target);
+                    let program = tables.supposed(world, &target);
                     if program.is_subset(accepted.program) {
                         list.program = list.program.union(program);
                     } else {
@@ -333,17 +408,45 @@ impl<'s, 'a> Lists<'s, 'a> {
             list.rows.end = self.rows.len();
             // The text sorts the rows of one site at a time.
             let rows = &self.rows[start..];
-            if let Some(more) = rows.len().checked_sub(widest) {
+            let most = match tables {
+                Tables::Any | Tables::AnyVmt => rows.len(),
+                _ => rows.len().saturating_mul(joined),
+            };
+            if let Some(more) = most.checked_sub(widest) {
                 budget.reserve(write::sorting_memory(more))?;
-                widest = rows.len();
+                widest = most;
             }
             // Paid before the list is ready, so that every row has its price
             // whatever ends the reading of the next ones.
-            let bytes = write::list_bytes(self, rows, budget)?;
+            let bytes = write::list_bytes(self, &list, budget)?;
             self.pay(bytes, wanted.len(), budget)?;
             self.lists.push(list);
         }
         Ok(())
+    }
+
+    fn receivers(&self, tables: Tables) -> [Option<Receiver<'a>>; 2] {
+        let one = match tables {
+            Tables::Any => return [Some(Receiver::AnyClass), Some(Receiver::AnyInterface)],
+            Tables::AnyVmt => Receiver::AnyClass,
+            Tables::Vmt(class) => Receiver::Exactly(class),
+            Tables::Below(class) => Receiver::Below(class),
+            Tables::BelowImport(class) => {
+                let class = self.import(class).map(|class| {
+                    Receiver::BelowImport(External {
+                        module: class.module,
+                        symbol: ImportTarget::Name {
+                            hint: 0,
+                            name: class.symbol,
+                        },
+                        why: Unresolved::ModuleMissing,
+                    })
+                });
+                return [class, None];
+            }
+            Tables::Import(_) => return [None, None],
+        };
+        [Some(one), None]
     }
 
     /// Orders the rows from `start` on as the Python reference does, by
@@ -434,17 +537,6 @@ fn path_order(path: Path) -> (u8, Option<(ClassId, i32)>) {
         Path::Virtual { of, slot, .. } => (2, Some((of, slot))),
         Path::Unadjusted { .. } => (3, None),
         Path::Stub { .. } => (4, None),
-    }
-}
-
-/// What a row supposes. Only one of a class below the one with the interface
-/// needs the line between the two.
-fn supposed(world: &ClassWorld<'_, '_>, target: &SlotTarget) -> ProgramSet {
-    match target.path {
-        Path::Virtual { of, .. } => world
-            .descends(target.class, of)
-            .map_or(ProgramSet::EMPTY, |line| line.program),
-        _ => ProgramSet::EMPTY,
     }
 }
 

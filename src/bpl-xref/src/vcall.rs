@@ -2,16 +2,19 @@
 //!
 //! The answer for `call [reg+offset]` has two parts. The flow of the function
 //! says how the register got its value ([`trace`]), and the tables of the
-//! images say what they have at the offset ([`lists`]). Nothing here knows the
-//! type of an object, so a table loaded from one may be of any class or
-//! interface.
+//! images say what they have at the offset ([`lists`]). The list is that of the
+//! class of the object when something declares it. Without that, the table may
+//! be of any class or interface.
 //!
 //! # Levels
 //!
 //! Every answer has one [`Level`], and what it supposes ([`Assumptions`])
-//! beside it. Only a `proven` or a `conditional` answer has targets. A
-//! `candidate` one lists what the call may reach, without a proof that it
-//! reaches any of it. A supposition is shown with the claim that needs it, the
+//! beside it. Only a `proven` or a `conditional` answer has targets, and it
+//! proves the class of the table. Whether the list has every class that the
+//! object can be of is another matter, which `open` says, so the call is sure
+//! to go to one of the targets only when nothing opens the list. A `candidate`
+//! answer lists what the call may reach, without a proof that it reaches any
+//! of it. A supposition is shown with the claim that needs it, the
 //! answer or the table that its object was read from.
 //!
 //! Three things of an answer are not suppositions. It speaks only of the
@@ -45,14 +48,17 @@ use std::io::{self, Write};
 
 use crate::analysis::{Analysis, AnalysisError};
 use crate::cfg::CfgLimits;
-use crate::classes::{ClassWorld, OpenSet};
+use crate::classes::{ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::{Hypothesis, HypothesisSet};
 use crate::images::ImageSet;
 use crate::locate::Exhaustion;
+use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
+use crate::types::{self, MissingSet, ObjectReader};
 use crate::{Budget, Error, PeView, Va};
 
+mod flows;
 mod lists;
 #[cfg(test)]
 mod tests;
@@ -60,7 +66,7 @@ mod trace;
 mod write;
 
 use lists::{List, Lists};
-use trace::{Facts, Form, Trace};
+use trace::{Facts, Form, Trace, Typing};
 
 /// Functions traced together. The owner of a site and the definitions of its
 /// registers read the same flow, which the cache still has inside a lot.
@@ -89,9 +95,10 @@ impl Default for VcallOptions {
 /// How far an answer may be trusted. No two of them share a word.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Level {
-    /// The files alone say that the call goes to the targets.
+    /// The files alone say of what class the table is, and the targets are what
+    /// it has. Others may exist when the list is open.
     Proven,
-    /// It does if what the answer assumes holds.
+    /// The same if what the answer assumes holds.
     Conditional,
     /// The call may go to any of the candidates, or to none.
     Candidate,
@@ -143,7 +150,7 @@ impl Assumptions {
     };
     pub const ALL: Assumptions = Assumptions {
         values: HypothesisSet::ALL,
-        program: ProgramSet::of(Supposition::GivenModules),
+        program: ProgramSet::ALL,
     };
 
     fn program(program: ProgramSet) -> Self {
@@ -232,10 +239,12 @@ enum Missing {
     SlotRelocation,
     /// The quota that ran out.
     Budget,
+    /// Something that the type of the object lacks to be a proof.
+    Type(types::Missing),
 }
 
 impl Missing {
-    const ALL: [Missing; 9] = [
+    const ALL: [Missing; 12] = [
         Missing::ObjectType,
         Missing::ClassValue,
         Missing::BaseDefinition,
@@ -245,7 +254,17 @@ impl Missing {
         Missing::TableEnd,
         Missing::SlotRelocation,
         Missing::Budget,
+        Missing::Type(types::Missing::InstanceMethod),
+        Missing::Type(types::Missing::NotHelper),
+        Missing::Type(types::Missing::ParameterHome),
     ];
+
+    fn bit(self) -> u16 {
+        Self::ALL
+            .iter()
+            .position(|&one| one == self)
+            .map_or(0, |at| 1 << at)
+    }
 
     fn as_str(self) -> &'static str {
         match self {
@@ -258,6 +277,7 @@ impl Missing {
             Missing::TableEnd => "table-end",
             Missing::SlotRelocation => "slot-relocation",
             Missing::Budget => "budget",
+            Missing::Type(missing) => missing.as_str(),
         }
     }
 }
@@ -272,9 +292,13 @@ struct Lacks {
 impl Lacks {
     fn with(self, one: Missing) -> Self {
         Self {
-            others: self.others | 1 << one as u16,
+            others: self.others | one.bit(),
             ..self
         }
+    }
+
+    fn with_type(self, missing: MissingSet) -> Self {
+        missing.iter().map(Missing::Type).fold(self, Self::with)
     }
 
     fn refusing(self, refused: Assumptions) -> Self {
@@ -287,7 +311,7 @@ impl Lacks {
     fn names(self) -> impl Iterator<Item = &'static str> {
         let others = Missing::ALL
             .into_iter()
-            .filter(move |&one| self.others & 1 << one as u16 != 0)
+            .filter(move |&one| self.others & one.bit() != 0)
             .map(Missing::as_str);
         self.refused.names().chain(others)
     }
@@ -440,7 +464,10 @@ impl<'t> Answer<'t> {
             stopped: None,
         };
         match lists.of(traced, at, facts) {
-            Ok(found) => answer.lists.extend(found),
+            Ok(found) => {
+                answer.lists.extend(found);
+                answer.lists.sort_unstable_by_key(|list| list.tables);
+            }
             Err(stop) => {
                 answer.level = Level::Incomplete;
                 answer.lacks = answer.lacks.with(Missing::Budget);
@@ -452,32 +479,44 @@ impl<'t> Answer<'t> {
             answer.assumed = answer.assumed.union(Assumptions::program(list.program));
             answer.lacks = answer.lacks.refusing(Assumptions::program(list.refused));
         }
-        answer.level = match facts.form {
-            Form::Object | Form::ClassReference => Level::Candidate,
-            Form::ClassTable => {
-                let empty = |list: &&&List| lists.rows(list).is_empty();
-                let without = answer.lists.iter().filter(empty).count();
-                if without > 0 {
-                    answer.lacks = answer.lacks.with(Missing::Slot);
-                } else if !answer.lists.iter().all(|list| list.open.is_closed()) {
-                    answer.lacks = answer.lacks.with(Missing::TableEnd);
-                }
-                // Each known class has a list. One without rows has no slot to check.
-                let known = traced.alternatives(facts).iter().zip(&answer.lists);
-                if known
-                    .filter(|(one, _)| !one.slot_follows)
-                    .any(|(_, list)| !lists.rows(list).is_empty())
-                {
-                    answer.lacks = answer.lacks.with(Missing::SlotRelocation);
-                }
-                match answer.lacks == Lacks::default() {
-                    _ if without == answer.lists.len() => Level::Unknown,
-                    false => Level::Candidate,
-                    true if answer.assumed.is_empty() => Level::Proven,
-                    true => Level::Conditional,
-                }
+        let known = match facts.form {
+            Form::ClassTable => true,
+            Form::Object | Form::ClassReference => facts.typing != Typing::Unknown,
+            Form::MethodPointer | Form::Pointer | Form::Mixed | Form::Unknown => return answer,
+        };
+        answer.level = if known {
+            // A class without the slot may be that of the object, and then the
+            // call goes to none of the others.
+            let lacks_slot = |list: &&&List| {
+                list.lacking > 0 || (lists.rows(list).is_empty() && !list.is_outside())
+            };
+            let without = answer.lists.iter().filter(lacks_slot).count();
+            let no_end = [OpenCause::TableEndUnknown, OpenCause::UnreadSlot];
+            let open = answer.open();
+            if without > 0 {
+                answer.lacks = answer.lacks.with(Missing::Slot);
+            } else if no_end.iter().any(|&cause| open.contains(cause)) {
+                answer.lacks = answer.lacks.with(Missing::TableEnd);
             }
-            Form::MethodPointer | Form::Pointer | Form::Mixed | Form::Unknown => Level::Unknown,
+            // Matched by the table, because the lists have an order of their own.
+            // A list without rows has no slot to check.
+            let moves = |list: &&List| {
+                let mut known = traced.alternatives(facts).iter();
+                known.any(|one| !one.slot_follows && one.tables == Some(list.tables))
+            };
+            let read = |list: &&List| !lists.rows(list).is_empty();
+            if answer.lists.iter().any(|list| moves(list) && read(list)) {
+                answer.lacks = answer.lacks.with(Missing::SlotRelocation);
+            }
+            let empty = answer.lists.iter().all(|list| lists.rows(list).is_empty());
+            match answer.lacks == Lacks::default() {
+                _ if answer.lists.is_empty() || (empty && without > 0) => Level::Unknown,
+                false => Level::Candidate,
+                true if answer.assumed.is_empty() => Level::Proven,
+                true => Level::Conditional,
+            }
+        } else {
+            Level::Candidate
         };
         answer
     }
@@ -538,13 +577,29 @@ fn solve<T>(
         Some(classes) => classes,
         None => ClassWorld::build(&none, &mut own)?,
     };
+    let methods = match stop {
+        None => unless_spent(&mut stop, MethodWorld::build(&classes, budget))?,
+        Some(_) => None,
+    };
+    let mut objects = match &methods {
+        Some(methods) => unless_spent(&mut stop, ObjectReader::new(&classes, methods, budget))?,
+        None => None,
+    };
     let mut analysis = match options.session_limits {
         Some(limits) => Analysis::with_session_limits(image, budget, limits),
         None => Analysis::new(image, budget),
     };
-    let traced = trace::trace(&mut analysis, &classes, &asked.distinct, options, stop)?;
+    let traced = trace::trace(
+        &mut analysis,
+        &classes,
+        objects.as_mut(),
+        &asked.distinct,
+        options,
+        stop,
+    )?;
     let lists = lists::read(
         &classes,
+        objects.as_ref().map(|objects| objects.entries().symbols()),
         &traced,
         &asked.ascending,
         options.accepted,

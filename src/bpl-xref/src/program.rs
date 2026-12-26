@@ -24,7 +24,9 @@ pub enum Supposition {
     /// The record of a generic method can have the address of another routine,
     /// and it does not when neither a name nor another record of the routine
     /// shows it. A constructor gives back the object that it received or
-    /// created, and not another one that it put in `Self`.
+    /// created, and not another one that it put in `Self`. An object keeps the
+    /// class that it was created with. Code that writes the address of another
+    /// VMT over it is not followed.
     Declared,
     /// A published field has `nil` or an object of the class that the RTTI
     /// gives. The library writes the ones of a form by name, and does not
@@ -64,6 +66,15 @@ pub struct ProgramSet(u16);
 impl ProgramSet {
     /// What the bytes of the files prove by themselves.
     pub const EMPTY: ProgramSet = ProgramSet(0);
+
+    pub const ALL: ProgramSet = {
+        let (mut set, mut at) = (ProgramSet::EMPTY, 0);
+        while at < Supposition::ALL.len() {
+            set = set.union(ProgramSet::of(Supposition::ALL[at]));
+            at += 1;
+        }
+        set
+    };
 
     pub const fn of(supposition: Supposition) -> Self {
         ProgramSet(supposition.bit())
