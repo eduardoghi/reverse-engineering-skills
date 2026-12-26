@@ -466,21 +466,22 @@ fn relocation_samples(
             .is_ok()
     };
     let text_lookup = u64::from((texts.len().max(1) as u64).ilog2() + 1);
-    let state = Relocations::scan_highlow(image, budget, |budget, rva| {
-        let va = Va(image.image_base().0 + u64::from(rva.0));
-        let Some(value) = read_u32_va(image, va, budget)? else {
+    let state = Relocations::scan_highlow(image, budget, |budget, patched| {
+        let (rva, va) = (patched.rva, patched.va());
+        let Some(value) = patched.value(budget)? else {
             return Ok(());
         };
         budget.push(&mut samples.targets, Va(u64::from(value)))?;
-        if let Some(off) = va.0.checked_sub(2)
-            && let Some(bytes) = read_va(image, Va(off), 9, budget)?
+        if let Some(before) = rva.0.checked_sub(2)
+            && let Some(bytes) = patched.read(Rva(before), 9, budget)?
             && bytes[0..2] == [0x55, 0x68]
             && bytes[6..9] == [0x64, 0xff, 0x30]
         {
             budget.push(&mut samples.handlers, Va(u64::from(value)))?;
         }
         if !texts.is_empty()
-            && let Some(ident) = read_u32_va(image, Va(va.0 + 4), budget)?
+            && let Some(after) = rva.0.checked_add(4)
+            && let Some(ident) = patched.dword(Rva(after), budget)?
             && value != 0
         {
             budget.work(text_lookup)?;
@@ -562,30 +563,6 @@ pub(crate) fn for_each_section_bytes<'a>(
         callback(budget, va, &tail[..len])?;
     }
     Ok(())
-}
-
-fn read_va<'a>(
-    image: &PeView<'a>,
-    va: Va,
-    len: usize,
-    budget: &mut Budget,
-) -> Result<Option<&'a [u8]>> {
-    let Some(rva) = image.va_to_rva(va) else {
-        return Ok(None);
-    };
-    let len = u32::try_from(len).map_err(|_| Error::Limit("read length"))?;
-    match image.read(rva, len, budget) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(Error::Malformed(_)) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
-    let Some(raw) = read_va(image, va, 4, budget)? else {
-        return Ok(None);
-    };
-    Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
 }
 
 /// The literals at `targets`, and how many more are too long.

@@ -215,7 +215,8 @@ impl ClassIndex {
                     Vec::new(),
                 ),
                 Ok(Some(_)) => {
-                    let status = Relocations::scan_highlow(image, budget, |budget, rva| {
+                    let status = Relocations::scan_highlow(image, budget, |budget, patched| {
+                        let rva = patched.rva;
                         let from = |(first, bytes): (Rva, &'a [u8])| {
                             let at = rva.0.checked_sub(first.0)?;
                             bytes.get(at as usize..).filter(|rest| !rest.is_empty())

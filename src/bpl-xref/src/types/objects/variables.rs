@@ -263,16 +263,12 @@ impl<'a> Places<'a> {
             budget.work(2 * imports.slot_records() as u64)?;
             let first = slots().min().and_then(|slot| view.rva_to_va(slot));
             let last = slots().max().and_then(|slot| view.rva_to_va(slot));
-            let known = 2 * section_work(view) + 2 * search_work(imports.slot_records());
-            let status = Relocations::scan_highlow(view, budget, |budget, place| {
-                budget.work(section_work(view))?;
-                let bytes = view.mapped_part(place);
-                let bytes =
-                    bytes.and_then(|(first, bytes)| bytes.get((place.0 - first.0) as usize..));
-                let Some((&slot, _)) = bytes.and_then(|bytes| bytes.split_first_chunk()) else {
+            let known = section_work(view) + 2 * search_work(imports.slot_records());
+            let status = Relocations::scan_highlow(view, budget, |budget, patched| {
+                let Some(slot) = patched.value(budget)? else {
                     return Ok(());
                 };
-                let slot = Va(u32::from_le_bytes(slot).into());
+                let slot = Va(slot.into());
                 // Almost no address of an image is one of these.
                 if Some(slot) < first || Some(slot) > last {
                     return Ok(());
@@ -282,10 +278,7 @@ impl<'a> Places<'a> {
                 if one.is_none_or(|one| one == ImportSlot::NotImport) {
                     return Ok(());
                 }
-                if let Some(place) = view.rva_to_va(place) {
-                    budget.push(&mut places, (slot, place))?;
-                }
-                Ok(())
+                budget.push(&mut places, (slot, patched.va()))
             })?;
             // A call left out could be one that denies the class.
             if status.state() != TableState::Complete {

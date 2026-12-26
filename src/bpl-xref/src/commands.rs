@@ -1299,11 +1299,11 @@ fn range_literals(
     budget: &mut Budget,
 ) -> CommandResult<LiteralTexts> {
     let mut targets = Vec::new();
-    let status = Relocations::scan_highlow(image, budget, |budget, rva| {
-        let va = Va(image.image_base().0 + u64::from(rva.0));
+    let status = Relocations::scan_highlow(image, budget, |budget, patched| {
+        let va = patched.va();
         if lo <= va.0
             && va.0 < hi
-            && let Some(value) = read_u32_va(image, va, budget)?
+            && let Some(value) = patched.value(budget)?
         {
             budget.push(&mut targets, Va(u64::from(value)))?;
         }
@@ -1379,17 +1379,6 @@ fn range_targets_absent(
         va = va.saturating_add(tail.len() as u64);
     }
     Ok(targets)
-}
-
-fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
-    let Some(rva) = image.va_to_rva(va) else {
-        return Ok(None);
-    };
-    match image.read(rva, 4, budget) {
-        Ok(raw) => Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))),
-        Err(Error::Malformed(_)) => Ok(None),
-        Err(err) => Err(err),
-    }
 }
 
 fn vmt_report(index: &ClassIndex, wanted: &[String], budget: &mut Budget) -> Result<VmtReport> {

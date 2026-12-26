@@ -110,8 +110,9 @@ among the slots without an address. Relocation targets are read through
 `Relocations::scan_highlow`, which avoids materializing one record per relocation in
 large packages. That pass checks each target against the headers or the section that
 held the previous one, and searches the section table, paying first, only for a target
-outside them. A consumer that reads the dword at a target searches the section table
-again, without paying. Unicode printability comes from a generated table for Python
+outside them. `Patched` gives each consumer the dword at the target from the region that
+the pass found, and only bytes that start in another region take, and pay for, one more
+search. Unicode printability comes from a generated table for Python
 3.14.10 `unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid
 resource and relocation recovery is kept in the analysis result and reported on stderr,
 while stdout stays identical for valid files.

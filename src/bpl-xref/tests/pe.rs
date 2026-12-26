@@ -385,8 +385,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
     };
     let expected: Vec<_> = entries.collect();
     let mut seen = Vec::new();
-    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
-        seen.push(rva);
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, patched| {
+        seen.push(patched.rva);
         Ok(())
     })
     .unwrap()
@@ -397,8 +397,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
     put_u32(&mut d, RAW + 4, 14);
     let pe = PeView::parse(&d, &mut b).unwrap();
     let mut seen = Vec::new();
-    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
-        seen.push(rva);
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, patched| {
+        seen.push(patched.rva);
         Ok(())
     })
     .unwrap()
@@ -410,8 +410,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
     put_u16(&mut d, RAW + 14, 0x4080);
     let pe = PeView::parse(&d, &mut b).unwrap();
     let mut seen = Vec::new();
-    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
-        seen.push(rva);
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, patched| {
+        seen.push(patched.rva);
         Ok(())
     })
     .unwrap()

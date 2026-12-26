@@ -18,10 +18,9 @@ pub struct ReferenceIndex {
 impl ReferenceIndex {
     pub fn build(image: &PeView<'_>, budget: &mut Budget) -> Result<Self> {
         let mut entries = Vec::new();
-        let status = Relocations::scan_highlow(image, budget, |budget, rva| {
-            let va = Va(image.image_base().0 + u64::from(rva.0));
-            if let Some(value) = read_u32_va(image, va, budget)? {
-                budget.push(&mut entries, (Va(u64::from(value)), va))?;
+        let status = Relocations::scan_highlow(image, budget, |budget, patched| {
+            if let Some(value) = patched.value(budget)? {
+                budget.push(&mut entries, (Va(u64::from(value)), patched.va()))?;
             }
             Ok(())
         })?;
@@ -225,16 +224,5 @@ impl ReferenceIndex {
             budget.push(&mut result, (in_code(image, site), site, target))?;
         }
         Ok(result)
-    }
-}
-
-fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
-    let Some(rva) = image.va_to_rva(va) else {
-        return Ok(None);
-    };
-    match image.read(rva, 4, budget) {
-        Ok(raw) => Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))),
-        Err(Error::Malformed(_)) => Ok(None),
-        Err(err) => Err(err),
     }
 }

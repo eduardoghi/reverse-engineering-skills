@@ -2444,11 +2444,11 @@ fn the_search_of_a_relocation_is_paid_for() {
     let mut budget = Budget::default();
     let image = PeView::parse(&file, &mut budget).unwrap();
     let mut entries = 0;
-    let count = |_: &mut Budget, _| {
+    Relocations::scan_highlow(&image, &mut budget, |_, _| {
         entries += 1;
         Ok(())
-    };
-    Relocations::scan_highlow(&image, &mut budget, count).unwrap();
+    })
+    .unwrap();
     let mut analysis = Analysis::new(&image, &mut budget);
     let at = Va(u64::from(start) + 1);
     let mut spent = [(); 2].map(|()| {

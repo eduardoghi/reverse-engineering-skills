@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::mem::size_of;
+use std::ops::Range;
 use std::path::Path;
 
 use object::endian::{LittleEndian as LE, U16, U32};
@@ -533,11 +534,20 @@ impl<'a> PeView<'a> {
     /// The bytes that the file has for the headers or the section that holds
     /// `rva`, with the address of the first one.
     pub(crate) fn mapped_part(&self, rva: Rva) -> Option<(Rva, &'a [u8])> {
+        let (rvas, bytes) = self.mapped_region(rva)?;
+        Some((Rva(rvas.start), bytes))
+    }
+
+    /// The addresses of the headers or of the section that holds `rva`, and
+    /// the bytes that the file has for them.
+    pub(crate) fn mapped_region(&self, rva: Rva) -> Option<(Range<u32>, &'a [u8])> {
         if rva.0 < self.headers {
-            return Some((Rva(0), &self.data[..self.headers as usize]));
+            return Some((0..self.headers, &self.data[..self.headers as usize]));
         }
         let (section, _) = self.section_at_inner(rva)?;
-        Some((section.rva, self.section_bytes(section)))
+        let first = section.rva.0;
+        let rvas = first..first + section.mapped_size;
+        Some((rvas, self.section_bytes(section)))
     }
 
     /// The byte that the loader leaves at `rva`, zero after those of the file
