@@ -45,7 +45,8 @@ of `evidence:` or `partial: open path`, is not a missing part.
 A quota or a limit that stops a command before its end, as `FILE: memory limit exceeded` or
 `FILE: file size limit exceeded` says on standard error, also ends it with 2, in every command
 and for a file of `--with` too, whether a part of the answer is written or not. The status 1 of a
-search always comes from a search of the whole file.
+search always comes from a search of all that the command reads in the file. What it never reads,
+such as a PChar with a letter outside ASCII, is in its section below.
 The Python command does not make this difference, and ends with 0 when a part is missing.
 
 When the reader of standard output leaves, as in `bpl-xref ... | head`, the command ends
@@ -2575,8 +2576,10 @@ prints `partial: not analyzed (work budget RESOURCE)` as its reason, with
 Any other limit of the parent prints `partial: not analyzed (limit NAME)`. A digest
 therefore never depends on the budget, only whether there is one. A line on stderr counts the
 functions without a digest because of a quota or a limit, `flow quota`, `greedy overlap
-resolution` and `cache thrash` included, and names the first. The other reasons come from the
-code, so those functions have the whole answer.
+resolution` and `cache thrash` included, and names the first. The other reasons do not change
+the status. All but one come from the code, as a jump whose target is not known. `open path
+(OutsideSpan)` may come from the reach of the tool instead, when a path leaves the 256 KiB that a
+flow covers from its start, which no quota extends.
 
 With `--depth N`, a direct near call to a function in code without a name
 becomes `function DIGEST`, the fingerprint of the callee at depth `N - 1`,
