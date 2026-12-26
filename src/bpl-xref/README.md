@@ -2099,7 +2099,11 @@ answers depend on the set of addresses and the budget, not on their order.
   cannot see the entry of either flow.
 - Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
-  same comparison, and its tables pass the checks of a recognized table. A
+  same comparison, alone or as the last bytes of a longer one, and its tables
+  pass the checks of a recognized table. Only a longer `cmp` that ends where the
+  found one ends contradicts it. When the real comparison is a `sub`, an `add` or
+  a `test`, or when an instruction between it and the `ja` has a constant that
+  ends like a `cmp`, the map read from the bytes may be wrong. A
   mask gives no map there, since a run does not show the entry of a function. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the
   qualifier of the Python reference.

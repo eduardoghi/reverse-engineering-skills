@@ -1001,8 +1001,9 @@ fn unanchored(
     // The nearest run that finds a bound gives it, as in the Python
     // reference. A run that finds a mask or a bound from another comparison,
     // or that decodes the same comparison and refuses it, makes the reading
-    // ambiguous. A run that decodes the bytes through another alignment
-    // and refuses says nothing of that comparison.
+    // ambiguous. So does a refused comparison that ends with the bytes of the
+    // found one, which may then be its constant. A run that reads those bytes
+    // in any other way and refuses says nothing of the comparison.
     let Some((found, bound)) = runs
         .iter()
         .find_map(|run| Some((run, *run.bound.as_ref().ok()?)))
@@ -1020,6 +1021,8 @@ fn unanchored(
         return Ok(Unanchored::Unsettled);
     };
     let chain = found.instructions[bound.chain].address;
+    let end = |instruction: &Instruction| instruction.address.0 + u64::from(instruction.len);
+    let chain_end = end(&found.instructions[bound.chain]);
     for run in &runs {
         let agrees = match &run.bound {
             Ok(_) => key(run) == key(found),
@@ -1027,9 +1030,11 @@ fn unanchored(
             Err(_) => {
                 let steps = (run.instructions.len() as u64).saturating_mul(RUN_STEP_WORK);
                 cfg.charge_work(steps, WorkKind::Query)?;
-                !run.instructions
-                    .iter()
-                    .any(|instruction| instruction.address == chain)
+                !run.instructions.iter().any(|instruction| {
+                    instruction.mnemonic == Mnemonic::Cmp
+                        && instruction.address <= chain
+                        && end(instruction) == chain_end
+                })
             }
         };
         if !agrees {

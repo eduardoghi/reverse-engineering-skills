@@ -546,6 +546,42 @@ fn an_index_table_takes_no_mask_and_no_index_past_a_byte_that_it_replaces() {
     assert_eq!(read(cmp_256, true, "0fb680"), (Some(257), Some(257)));
 }
 
+#[test]
+fn the_constant_of_a_refused_comparison_is_not_a_comparison() {
+    // The bytes after the first ones read as `cmp al, imm8`.
+    for (text, comparison, extension) in [
+        ("cmp ax, 0x3c", "663d3c00", "0fb6c0"),
+        ("cmp dword [ebp + 0x3c], 5", "837d3c05", "0fb6c0"),
+    ] {
+        let read = in_a_flow_and_in_bytes(6, |code| {
+            code.raw(comparison).short(JA, END);
+            code.raw(extension).dispatch()
+        });
+        assert_eq!(read, (None, None), "{text}");
+    }
+    // A byte that is not part of the comparison leaves the table as it is.
+    for (text, before) in [
+        ("ret", "c3"),
+        ("jmp END", "eb4c"),
+        ("mov eax, 0x3c", "b83c000000"),
+    ] {
+        let (pe, site) = program(6, |code| {
+            code.raw(before).raw("3c05").short(JA, END);
+            code.raw("0fb6c0").dispatch()
+        });
+        assert_eq!(values(&pe.build(), site), Some(6), "{text}");
+    }
+    // cmp eax, 0x3d; add eax, 0x77000000; nop; jmp [eax*4 + TABLE]. From the
+    // third byte, cmp eax, 5; ja FAR and the same jump. The first comparison
+    // ends inside the second one, so that one is not its constant.
+    const FAR: u32 = START + 9 - 0x70;
+    let (mut pe, site) = program(6, |code| {
+        code.raw("83f83d05000000").short(JA, FAR).dispatch()
+    });
+    pe.code(FAR, &[0xc3]);
+    assert_eq!(values(&pe.build(), site), Some(6));
+}
+
 /// `cmp eax, 1; ja END`, `load`, whose last four bytes are the address of the
 /// indexes 0 and 1, and the jump.
 fn index_table_read_by(load: &str) -> (Option<u32>, Option<u32>) {
