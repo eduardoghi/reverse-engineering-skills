@@ -26,6 +26,9 @@ use locate_images::*;
 #[path = "support/exception_images.rs"]
 mod exception_images;
 
+#[path = "values/definitions.rs"]
+mod definitions;
+
 const CALLER: u32 = 0x1100;
 const LEAF: u32 = 0x1200;
 const WEAK: u32 = 0x1300;

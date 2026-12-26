@@ -1,0 +1,326 @@
+//! Which instruction left the value of a register at a point.
+//!
+//! [`crate::analysis::Analysis::definitions`] asks it apart from the values. The answer comes
+//! from a pass of its own over the flow that the dataflow solved ([`crate::dataflow::DefSite`]
+//! tells what a definition is), so it exists also where the value has no name, as one loaded
+//! through an address that may be in the frame. A function without a kept solution is first
+//! analysed as for a value of it, and refused as that value is. The pass changes no value and
+//! no evidence, and a quota that stops it leaves no mark on the function.
+
+use super::{
+    Buffers, Location, NotAnalyzed, OPTIONS, Point, ValueQuery, ValueSession, answer_function,
+    follows, grow,
+};
+use crate::Va;
+use crate::analysis::FlowTables;
+use crate::cfg::{CfgBudget, CfgError, CfgStop, FlowCache, FlowOptions};
+use crate::dataflow::points::Located;
+use crate::dataflow::{
+    Asked, DataflowResult, DefinitionBuffers, Definitions, DegradeCause, EAX, GPRS, Gpr,
+    Hypothesis, HypothesisSet, Solution, Unobserved,
+};
+use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
+
+/// The definitions of `reg` at `point` of the function that starts at `function`, for the
+/// executions that start there.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DefinitionQuery {
+    pub function: Va,
+    pub point: Point,
+    pub reg: Gpr,
+}
+
+impl Ord for DefinitionQuery {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.function, self.point.va(), self.point, self.reg).cmp(&(
+            other.function,
+            other.point.va(),
+            other.point,
+            other.reg,
+        ))
+    }
+}
+
+impl PartialOrd for DefinitionQuery {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// How far the definitions of an answer may be trusted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DefEvidence {
+    /// The flow is exact and some execution reaches the point.
+    Proven {
+        /// The hypotheses of the calls that kept the register since a definition of the
+        /// answer. If one is false, the call may be the definition. None for an unknown
+        /// definition.
+        values: HypothesisSet,
+        /// `Returns` when the point, and so what is defined there, is reached only if a call
+        /// that may not return returns.
+        reach: HypothesisSet,
+        /// What the answer supposes about the program that will run. The registers of one flow
+        /// suppose nothing.
+        program: ProgramSet,
+    },
+    /// The flow or its final states do not allow facts.
+    Degraded(DegradeCause),
+    /// A quota stopped the flow, the effects of its calls, the dataflow or the pass.
+    Incomplete(Exhaustion),
+    NotAnalyzed(NotAnalyzed),
+}
+
+/// The answer to one [`DefinitionQuery`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DefinitionAnswer {
+    definitions: Option<Definitions>,
+    evidence: DefEvidence,
+}
+
+impl DefinitionAnswer {
+    fn without(evidence: DefEvidence) -> Self {
+        Self {
+            definitions: None,
+            evidence,
+        }
+    }
+
+    pub fn evidence(&self) -> DefEvidence {
+        self.evidence
+    }
+
+    /// The definitions, only when they are proven under no more than the hypotheses `values`
+    /// and the suppositions `program`. Empty sets ask for a proof by the code alone, which still
+    /// supposes what an exact flow does ([`crate::cfg::Flow::exhaustive`]). The reach of the
+    /// point is apart, in the evidence.
+    pub fn assert_under(&self, values: HypothesisSet, program: ProgramSet) -> Option<&Definitions> {
+        match self.evidence {
+            DefEvidence::Proven {
+                values: needed,
+                program: supposed,
+                ..
+            } if needed.is_subset(values) && supposed.is_subset(program) => {
+                self.definitions.as_ref()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The answer to `query` without definitions, unless its register alone settles it.
+fn without(query: &DefinitionQuery, evidence: DefEvidence) -> DefinitionAnswer {
+    if usize::from(query.reg) < GPRS {
+        DefinitionAnswer::without(evidence)
+    } else {
+        DefinitionAnswer::without(DefEvidence::NotAnalyzed(NotAnalyzed::InvalidRegister))
+    }
+}
+
+/// The answer to `query` when a quota ended the queries before it.
+pub(crate) fn unasked(query: &DefinitionQuery, cause: Exhaustion) -> DefinitionAnswer {
+    without(query, DefEvidence::Incomplete(cause))
+}
+
+/// Answers `queries`, sorted, distinct and all of one function, into `out`. Returns the
+/// cumulative quota that refused the function now, if any.
+pub(crate) fn answer_definitions(
+    session: &mut ValueSession,
+    tables: &FlowTables<'_, '_>,
+    cache: &mut FlowCache,
+    cfg: &mut CfgBudget<'_>,
+    queries: &[DefinitionQuery],
+    buffers: &mut (Buffers, DefinitionBuffers),
+    out: &mut Vec<DefinitionAnswer>,
+) -> Result<Option<Exhaustion>, CfgError> {
+    let Some(first) = queries.first() else {
+        return Ok(None);
+    };
+    session.definitions.functions += 1;
+    let (values, points) = buffers;
+    let evidence = match solved(session, tables, cache, cfg, first.function, values)? {
+        Ok(()) => match define(session, tables, cache, cfg, queries, points)? {
+            Ok(()) => {
+                form(queries, points, out)?;
+                return Ok(None);
+            }
+            Err(evidence) => {
+                session.definitions.refused += 1;
+                evidence
+            }
+        },
+        Err(evidence) => evidence,
+    };
+    out.extend(queries.iter().map(|query| without(query, evidence)));
+    Ok(match evidence {
+        DefEvidence::Incomplete(exhaustion) if exhaustion.spent() => Some(exhaustion),
+        _ => None,
+    })
+}
+
+/// Has the effects of the calls of `function` prepared and its dataflow proven exact, the
+/// solution kept if the cache holds it. Otherwise what a value of the function has instead of a
+/// proof.
+fn solved(
+    session: &mut ValueSession,
+    tables: &FlowTables<'_, '_>,
+    cache: &mut FlowCache,
+    cfg: &mut CfgBudget<'_>,
+    function: Va,
+    buffers: &mut Buffers,
+) -> Result<Result<(), DefEvidence>, CfgError> {
+    if let Some(&exhaustion) = session.refused.get(&function) {
+        return Ok(Err(DefEvidence::Incomplete(exhaustion)));
+    }
+    let (image, index, imports) = (tables.image, tables.index, tables.imports);
+    match cache.get_with_fact(image, index, imports, function, FlowOptions::LOCATE, cfg) {
+        Ok((_, Some(_))) => return Ok(Ok(())),
+        // The query below gives the same refusal with its evidence.
+        Ok((_, None)) | Err(CfgError::Exhausted(_) | CfgError::InvalidStart) => {}
+        Err(error) => return Err(error),
+    }
+    let entry = ValueQuery {
+        function,
+        point: Point::Before(function),
+        location: Location::Reg(EAX),
+    };
+    let mut answer = Vec::with_capacity(1);
+    answer_function(
+        session,
+        tables,
+        cache,
+        cfg,
+        &[entry],
+        buffers,
+        &mut answer,
+        false,
+    )?;
+    let evidence = answer
+        .first()
+        .ok_or(CfgError::Internal("a query without an answer"))?
+        .evidence();
+    Ok(match evidence {
+        super::Evidence::Proven { .. } => Ok(()),
+        super::Evidence::Degraded(cause) => Err(DefEvidence::Degraded(cause)),
+        super::Evidence::Incomplete(exhaustion) => Err(DefEvidence::Incomplete(exhaustion)),
+        super::Evidence::NotAnalyzed(cause) => Err(DefEvidence::NotAnalyzed(cause)),
+    })
+}
+
+/// Runs the pass for `queries` into `points`, over a function already solved.
+fn define(
+    session: &mut ValueSession,
+    tables: &FlowTables<'_, '_>,
+    cache: &mut FlowCache,
+    cfg: &mut CfgBudget<'_>,
+    queries: &[DefinitionQuery],
+    points: &mut DefinitionBuffers,
+) -> Result<Result<(), DefEvidence>, CfgError> {
+    let refused = |exhaustion| Ok(Err(DefEvidence::Incomplete(exhaustion)));
+    if let Err(error) = place(cfg, queries, points) {
+        return refused(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+    }
+    let function = queries[0].function;
+    let (image, index, imports) = (tables.image, tables.index, tables.imports);
+    let got = cache.get_with_fact(image, index, imports, function, FlowOptions::LOCATE, cfg);
+    let (flow, kept) = match got {
+        Ok(found) => found,
+        Err(CfgError::Exhausted(resource)) => return refused(Exhaustion::Cfg(resource)),
+        Err(error) => return Err(error),
+    };
+    let again: Solution;
+    let solution = match kept {
+        Some(solution) => solution,
+        None => {
+            session.definitions.analysed_again += 1;
+            let (result, _) = session.effects.analyse_with(
+                cfg,
+                image,
+                flow,
+                OPTIONS,
+                &mut Unobserved,
+                |_, _, _, _| (),
+            )?;
+            again = match result {
+                DataflowResult::Exact(solution) => solution,
+                DataflowResult::Incomplete(exhaustion) => return refused(exhaustion),
+                DataflowResult::Degraded { .. } => {
+                    return Err(CfgError::Internal(
+                        "an exact flow solved again is not exact",
+                    ));
+                }
+            };
+            &again
+        }
+    };
+    let run = solution.definitions_at(cfg, image, flow, points, &mut session.definitions)?;
+    Ok(run.map_err(DefEvidence::Incomplete))
+}
+
+/// Lists in `points` the addresses and the registers of `queries`, the buffers grown and the
+/// pass paid first.
+fn place(
+    cfg: &mut CfgBudget<'_>,
+    queries: &[DefinitionQuery],
+    points: &mut DefinitionBuffers,
+) -> crate::Result<()> {
+    let parent = cfg.parent_mut();
+    let len = queries.len();
+    parent.work(2 * len as u64)?;
+    grow(parent, &mut points.vas, len)?;
+    grow(parent, &mut points.located, len)?;
+    grow(parent, &mut points.asked, len)?;
+    grow(parent, &mut points.found, len)?;
+    points.vas.clear();
+    points.asked.clear();
+    for query in queries {
+        if points.vas.last() != Some(&query.point.va()) {
+            points.vas.push(query.point.va());
+        }
+        // An invalid register reads nothing and is refused when the answer is formed.
+        points.asked.push(Asked {
+            point: points.vas.len() as u32 - 1,
+            after: query.point.follows(),
+            reg: query.reg.min(GPRS as Gpr - 1),
+        });
+    }
+    points.located.clear();
+    points.located.resize(points.vas.len(), Located::Absent);
+    points.found.clear();
+    points.found.resize(len, None);
+    Ok(())
+}
+
+/// The answers of `queries` from what the pass found, whose forming the pass already charged.
+fn form(
+    queries: &[DefinitionQuery],
+    points: &DefinitionBuffers,
+    out: &mut Vec<DefinitionAnswer>,
+) -> Result<(), CfgError> {
+    for ((query, asked), found) in queries.iter().zip(&points.asked).zip(&points.found) {
+        let not = |cause| without(query, DefEvidence::NotAnalyzed(cause));
+        out.push(match (points.located[asked.point as usize], found) {
+            (Located::Inside, _) => not(NotAnalyzed::InsideInstruction),
+            (Located::Absent, _) => not(NotAnalyzed::NotInFlow),
+            _ if usize::from(query.reg) >= GPRS => not(NotAnalyzed::InvalidRegister),
+            (Located::Start { control, .. }, found) => match (follows(query.point, control), found)
+            {
+                (Err(cause), _) => not(cause),
+                (Ok(_), None) => not(NotAnalyzed::Unreached),
+                (Ok(_), Some(found)) => DefinitionAnswer {
+                    definitions: Some(found.definitions),
+                    evidence: DefEvidence::Proven {
+                        values: found.values,
+                        reach: if found.needs_return {
+                            HypothesisSet::of(Hypothesis::Returns)
+                        } else {
+                            HypothesisSet::EMPTY
+                        },
+                        program: ProgramSet::EMPTY,
+                    },
+                },
+            },
+        });
+    }
+    Ok(())
+}

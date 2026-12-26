@@ -643,6 +643,137 @@ fn every_allocation_is_charged_before_it_happens() {
     assert_eq!(most.get(), MAX_KEYS);
 }
 
+/// Every register at the start of every block of `flow`.
+fn every_register(flow: &Flow) -> DefinitionBuffers {
+    let vas: Vec<Va> = flow
+        .blocks
+        .iter()
+        .map(|block| at(block.start_rva.into()))
+        .collect();
+    let asked: Vec<Asked> = (0..vas.len() as u32)
+        .flat_map(|point| {
+            (0..GPRS as Gpr).map(move |reg| Asked {
+                point,
+                after: false,
+                reg,
+            })
+        })
+        .collect();
+    DefinitionBuffers {
+        located: vec![points::Located::Absent; vas.len()],
+        found: vec![None; asked.len()],
+        vas,
+        asked,
+    }
+}
+
+/// A loop that turns six registers around, over `branches` blocks of one conditional branch.
+/// Each register had the same constant from an instruction of its own, so the values are found
+/// in one turn and every turn brings one more definition of each register.
+fn turning_loop(branches: u32) -> Vec<u8> {
+    let mut code = Vec::new();
+    let encoded = [0, 1, 2, 3, 6, 7u8];
+    for reg in encoded {
+        code.extend_from_slice(&[0xb8 | reg, 1, 0, 0, 0]); // mov reg, 1
+    }
+    let top = 0x1000 + code.len() as u32;
+    for reg in &encoded[1..] {
+        code.extend_from_slice(&[0x87, 0xc0 | reg]); // xchg eax, reg
+    }
+    code.extend([0x74, 0x01, 0x90].repeat(branches as usize)); // jz over a nop
+    let end = 0x1000 + code.len() as u32;
+    code.extend_from_slice(&rel32(end, &[0x0f, 0x85], top));
+    code.push(0xc3);
+    text(&[(0x1000, &code)])
+}
+
+/// The pass reserves its memory before it allocates it, over many small blocks, over a few large
+/// ones, over calls and over handlers.
+#[test]
+fn the_memory_of_the_definitions_is_reserved_first() {
+    for data in [
+        framed(),
+        finally(),
+        shifting_loop(600),
+        turning_loop(4),
+        small_blocks(30),
+    ] {
+        with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+                let mut points = every_register(flow);
+                let mut stats = DefinitionStats::default();
+                test_alloc::start();
+                let run = exact(&result).definitions_at(
+                    budget,
+                    &setup.view,
+                    flow,
+                    &mut points,
+                    &mut stats,
+                );
+                let report = test_alloc::stop();
+                assert_eq!(run.unwrap(), Ok(()));
+                assert!(points.found.iter().all(Option::is_some));
+                assert!(report.events > 0 && report.worst_excess <= 0, "{report:?}");
+            },
+        );
+    }
+}
+
+/// `count` blocks of one conditional branch in a row.
+fn small_blocks(count: usize) -> Vec<u8> {
+    let mut code = [0x74, 0x01, 0x90].repeat(count);
+    code.push(0xc3);
+    text(&[(0x1000, &code)])
+}
+
+/// The ceiling of the pass stops it without any mark on the solution, and its work, its bytes
+/// and its visits are counted either way.
+#[test]
+fn the_ceiling_of_the_definitions_stops_only_the_pass() {
+    let mut refused = Vec::new();
+    for branches in [4, 40] {
+        with_flow(
+            &turning_loop(branches),
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+                let solution = exact(&result);
+                let mut stats = DefinitionStats::default();
+                let live = budget.temp_bytes();
+                let run = solution
+                    .definitions_at(
+                        budget,
+                        &setup.view,
+                        flow,
+                        &mut every_register(flow),
+                        &mut stats,
+                    )
+                    .unwrap();
+                assert_eq!(budget.temp_bytes(), live);
+                let ceiling = definition_ceiling(stats.instructions);
+                assert!(stats.work <= ceiling && stats.bytes > 0, "{stats:?}");
+                match run {
+                    Ok(()) => assert!(stats.block_visits > stats.blocks),
+                    Err(exhaustion) => {
+                        assert_eq!(exhaustion, Exhaustion::Cfg(CfgResource::Dataflow));
+                        assert!(!exhaustion.spent());
+                        assert!(stats.work > ceiling - 200, "{stats:?}");
+                    }
+                }
+                refused.push(run.is_err());
+            },
+        );
+    }
+    assert_eq!(refused, [false, true]);
+}
+
 /// The ceilings of a flow grow by their weight per instruction from their constant and stay
 /// at the largest value for counts whose product would overflow.
 #[test]
