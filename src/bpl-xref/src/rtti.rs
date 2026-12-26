@@ -327,15 +327,14 @@ impl ClassIndex {
     }
 
     /// How many classes the index leaves out for the letters outside ASCII of
-    /// their names. With `wanted`, only those with one of these names, whose
-    /// ASCII letters match in any case.
+    /// their names. With `wanted`, only those with one of these names, in any
+    /// case.
     pub fn unread(&self, wanted: &[String], budget: &mut Budget) -> Result<u64> {
         let mut count = 0;
         for name in &self.unread {
             let mut counts = wanted.is_empty();
             for wanted in wanted {
-                budget.work((name.len().min(wanted.len()) + 1) as u64)?;
-                counts |= name.eq_ignore_ascii_case(wanted.as_bytes());
+                counts |= foreign_suffix(name, wanted.as_bytes(), budget)? == Some(true);
             }
             count += u64::from(counts);
         }
@@ -1016,7 +1015,12 @@ pub fn enumerated_types(
         let mut matches = Vec::new();
         for (index, query) in queries.iter().enumerate() {
             budget.work((name.len().min(query.len()) + 1) as u64)?;
-            if suffix_matches(name, query) {
+            let found = if read {
+                suffix_matches(name, query)
+            } else {
+                foreign_suffix(name, query, budget)?.is_some()
+            };
+            if found {
                 budget.push(&mut matches, index)?;
             }
         }
@@ -1919,6 +1923,36 @@ fn suffix_matches(name: &[u8], query: &[u8]) -> bool {
     split == 0 || name[split - 1] == b'.'
 }
 
+/// Whether `query` is a name that ends `name`, which is [`foreign`], in any
+/// case of any letter, and if so whether it is all of it.
+fn foreign_suffix(name: &[u8], query: &[u8], budget: &mut Budget) -> Result<Option<bool>> {
+    // The query comes from the command line and may have any length. In lower case
+    // a name has at most one letter for each of its bytes, and one of the query
+    // takes at most four.
+    if query.len() > 4 * name.len() {
+        budget.work(1)?;
+        return Ok(None);
+    }
+    // Both texts are read whole, and then their letters.
+    budget.work(2 * (name.len() as u64 + query.len() as u64 + 1))?;
+    let (Ok(name), Ok(query)) = (str::from_utf8(name), str::from_utf8(query)) else {
+        return Ok(None);
+    };
+    let mut name = lower_from_the_end(name);
+    if query.is_empty() || !lower_from_the_end(query).all(|c| name.next() == Some(c)) {
+        return Ok(None);
+    }
+    Ok(match name.next() {
+        None => Some(true),
+        Some('.') => Some(false),
+        Some(_) => None,
+    })
+}
+
+fn lower_from_the_end(text: &str) -> impl Iterator<Item = char> {
+    text.chars().rev().flat_map(|c| c.to_lowercase().rev())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1960,6 +1994,36 @@ mod tests {
         assert_eq!(imported_class(b"@A@B@C@"), b"C");
         assert_eq!(imported_class(b"@TForm@"), b"@TForm@");
         assert_eq!(imported_class(b"plain"), b"plain");
+    }
+
+    /// A query comes from the command line, so it may be much longer than any
+    /// name, and then it is not read for each of them.
+    #[test]
+    fn a_name_outside_ascii_pays_for_a_query_that_may_match() {
+        for (query, found) in [
+            ("tkind".to_owned(), None),
+            ("TÉTAT".to_owned(), Some(false)),
+            ("ÉTAT".to_owned(), None),
+            (String::new(), None),
+            ("É".repeat(24), None),
+        ] {
+            let mut budget = Budget::default();
+            let name = "TOwner.Tétat";
+            let answer = foreign_suffix(name.as_bytes(), query.as_bytes(), &mut budget);
+            assert_eq!(answer.unwrap(), found);
+            assert!(budget.used().work >= (name.len() + query.len()) as u64);
+        }
+        let mut budget = Budget::default();
+        let long = "É".repeat(1 << 16);
+        let answer = foreign_suffix("TÉtat".as_bytes(), long.as_bytes(), &mut budget);
+        assert_eq!((answer.unwrap(), budget.used().work), (None, 1));
+        // The letters that take the most and the fewest bytes in each case.
+        for (name, query) in [("ékkk", "É\u{212a}\u{212a}\u{212a}"), ("İ", "i\u{307}")] {
+            let answer = foreign_suffix(name.as_bytes(), query.as_bytes(), &mut budget);
+            assert_eq!(answer.unwrap(), Some(true), "{name}");
+        }
+        let empty = foreign_suffix("TÉtat.".as_bytes(), b"", &mut budget);
+        assert_eq!(empty.unwrap(), None);
     }
 
     #[test]

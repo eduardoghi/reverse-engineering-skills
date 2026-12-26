@@ -425,11 +425,12 @@ fn a_name_outside_ascii_that_the_answer_needs_ends_with_2() {
     let classes = "bpl-xref: 1 classes have names outside ASCII and were skipped";
     let methods = "bpl-xref: vmt names: 1 published methods have names that are not ASCII identifiers and were skipped";
     let types = "bpl-xref: enum: 1 structures have names outside ASCII and were skipped";
-    let queries: [(&[&str], Option<&str>); 13] = [
+    let queries: [(&[&str], Option<&str>); 17] = [
         (&["vmt", "{file}"], Some(classes)),
         (&["vmt", "{file}", "--names"], Some(classes)),
         (&["vmt", "{file}", "tFormé"], Some(classes)),
         (&["vmt", "{file}", "TFormé", "--names"], Some(classes)),
+        (&["vmt", "{file}", "TFORMÉ"], Some(classes)),
         (&["vmt", "{file}", "TThing"], None),
         (&["vmt", "{file}", "TThing", "--names"], None),
         (&["dfm", "{file}", "--events"], Some(classes)),
@@ -440,6 +441,9 @@ fn a_name_outside_ascii_that_the_answer_needs_ends_with_2() {
             Some(types),
         ),
         (&["enum", "{file}", "TColor", "TKind"], None),
+        (&["enum", "{file}", "TColor", "Étét"], None),
+        (&["enum", "{file}", "TColor", "Etat"], None),
+        (&["enum", "{file}", "TColor", "TéTAT"], Some(types)),
         (&["enum", "{file}", "tÉtat"], Some(types)),
         (&["enum", "{file}", "TColor"], None),
     ];
