@@ -2195,6 +2195,26 @@ looked for. A quota gives `Refused` and never an open or a shorter closed list, 
 only weakened a flow. An answer is kept for the session, unless a quota shared by the session
 refused it.
 
+`Analysis::received` says what a function receives in EAX, EDX or ECX, by the value of the
+register before each branch of its closed list of callers. Each part names the caller and the
+branch, and its value is in the terms of that caller.
+
+- A caller that hands on what it received, unchanged, is asked the same of its own callers, also
+  when that is one value of a set. Each function is asked once for each register, so callers
+  that call one another end, and a cycle adds nothing by itself.
+- A caller whose own list is open is named apart, with the register that it hands on and the
+  reason. No part says what it received, so whoever reads the answer has to look at both lists.
+- A value without a name ends the answer (`Unnamed`). That is any value, some known bits, what
+  another register or a changed entry had, and what a flow that states no facts gives or that no
+  known path reaches. A load and the result of a call count, by where they come from.
+- `loop`, `loope` and `loopne` take one from ECX when they jump, so ECX has no name there.
+- A function whose callers are all in a cycle that nothing enters receives `Nothing`.
+- When the list of the function asked is open, the parts are what its known callers pass, and
+  `Received::every` never gives them.
+- The hypotheses are those of every value read, also of the callers that only handed the
+  register on, and `Received::every` asks who reads it to accept them and the two suppositions
+  of a closed list.
+
 ### case
 
 `case FILE ADDR...` prints the value to target map of each `jmp dword

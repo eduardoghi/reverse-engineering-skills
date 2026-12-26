@@ -31,6 +31,9 @@ use crate::symbols::TableState;
 use crate::xref::ReferenceSource;
 use crate::{Budget, Error, PeView, Rva, Va};
 
+mod received;
+pub use received::{Param, Part, Passed, Received, ReceivedState};
+
 /// What a closed list of callers supposes.
 pub const CLOSED: ProgramSet =
     ProgramSet::of(Supposition::KnownAddresses).union(ProgramSet::of(Supposition::IndexedOwners));
@@ -190,6 +193,15 @@ impl From<CfgError> for Stop {
         match error {
             CfgError::Exhausted(resource) => Self::Quota(Exhaustion::Cfg(resource)),
             error => Self::Failed(AnalysisError::Flow(error)),
+        }
+    }
+}
+
+impl From<AnalysisError> for Stop {
+    fn from(error: AnalysisError) -> Self {
+        match error {
+            AnalysisError::Index(error) => error.into(),
+            AnalysisError::Flow(error) => error.into(),
         }
     }
 }
