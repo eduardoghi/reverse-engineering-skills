@@ -12,8 +12,8 @@ use bpl_xref::locate::{
     Coverage, DataEvidence, DecodedAt, Exhaustion, Locator, MAX_BATCH_FLOWS, Owner, Place, Symbol,
 };
 use bpl_xref::{
-    Budget, ClassIndex, CodeIndex, ExportKind, ExportTable, ImportTable, ImportTarget, Limits,
-    PeView, Va,
+    Budget, ClassIndex, CodeIndex, Error, ExportKind, ExportTable, ImportTable, ImportTarget,
+    Limits, PeView, Va,
 };
 
 #[path = "support/locate_images.rs"]
@@ -1940,4 +1940,52 @@ fn an_address_in_no_function_is_examined_again_with_four_starts_at_most() {
         assert_eq!(fetched(count), 5, "{count}");
     }
     assert_eq!(fetched(0), 1);
+}
+
+/// A quota that ends at the six bytes of a thunk is an error of the caller,
+/// and never a target without a name.
+#[test]
+fn a_quota_never_takes_the_name_of_an_import() {
+    let data = sample().build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let named = |work: u64| {
+        let mut budget = Budget::new(Limits {
+            work,
+            ..Limits::default()
+        });
+        let mut symbols = 0;
+        let name = locator.call_target_name(va(THUNK), &mut budget);
+        let name = name.map(|name| name.is_some());
+        let mut budget = Budget::new(budget.limits());
+        let seen = locator.symbols_at(va(THUNK), &mut budget, |_| symbols += 1);
+        (name, seen.map(|()| symbols))
+    };
+    let (name, whole) = named(1_000);
+    assert!(name.unwrap() && whole.is_ok());
+    let whole = whole.unwrap();
+    let mut refused = [0; 2];
+    for work in 0..100 {
+        let (name, symbols) = named(work);
+        match name {
+            Ok(name) => assert!(name, "{work}"),
+            Err(error) => {
+                assert!(matches!(error, Error::Limit("work")), "{error}");
+                refused[0] += 1;
+            }
+        }
+        match symbols {
+            Ok(symbols) => assert_eq!(symbols, whole, "{work}"),
+            Err(error) => {
+                assert!(matches!(error, Error::Limit("work")), "{error}");
+                refused[1] += 1;
+            }
+        }
+    }
+    assert!(
+        refused.iter().all(|&runs| runs > 0 && runs < 100),
+        "{refused:?}"
+    );
 }

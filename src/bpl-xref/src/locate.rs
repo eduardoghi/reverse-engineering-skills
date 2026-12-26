@@ -845,8 +845,11 @@ impl<'a> Locator<'a> {
         let Some(rva) = self.image.va_to_rva(va) else {
             return Ok(None);
         };
-        let Ok(bytes) = self.image.read(rva, THUNK_BYTES, budget) else {
-            return Ok(None);
+        let bytes = match self.image.read(rva, THUNK_BYTES, budget) {
+            Ok(bytes) => bytes,
+            // The file does not have the six bytes.
+            Err(Error::Malformed(_)) => return Ok(None),
+            Err(refusal) => return Err(refusal),
         };
         if bytes[..2] != [0xff, 0x25] {
             return Ok(None);
