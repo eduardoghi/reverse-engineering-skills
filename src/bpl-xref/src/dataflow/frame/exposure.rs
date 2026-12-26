@@ -20,8 +20,8 @@
 //! A record that opens with an unknown ESP is out of the reach of the addresses that left, and
 //! what closes one with an unknown ESP pops its link. Both are a part of what every answer about
 //! the stack rests on after that ([`Exposed::lost`]). With a known ESP, what has the form of a
-//! closing and starts where no record of the function opens may put any address in `fs:[0]`, and
-//! the whole frame is exposed.
+//! closing may put any address in `fs:[0]`, and the whole frame is exposed, unless it starts
+//! where a record of the function opens and none keeps its EBP.
 //!
 //! # The fixed point
 //!
@@ -199,13 +199,18 @@ impl<'a> Pass<'a> {
             + ((self.records.capacity() + self.links.capacity()) * size_of::<i32>()) as u64
     }
 
-    /// Whether some record of the function opens at `offset`.
+    /// Whether some record of the function opens at `offset`, and none keeps its EBP over it.
     fn opens_at(&self, offset: i32) -> bool {
-        let first = self.records.partition_point(|&record| {
-            spend(1);
-            record < offset
-        });
-        self.records.get(first) == Some(&offset)
+        let from = |bound: i64| {
+            self.records.partition_point(|&record| {
+                spend(1);
+                i64::from(record) < bound
+            })
+        };
+        let place = i64::from(offset);
+        let keeps = |&record: &i32| i64::from(record) + 8 < place + 4;
+        !self.records.get(from(place - 11)).is_some_and(keeps)
+            && self.records.get(from(place)) == Some(&offset)
     }
 
     /// The offsets that the address at `offset` reaches, `None` for the whole frame.
@@ -296,7 +301,7 @@ impl<'a> Pass<'a> {
         let program = self.code.program;
         let blocks = program.blocks.len();
         let size = self.classes.size();
-        let search = search_work(self.links.len()) + 2 * search_work(positions.len());
+        let search = 2 * search_work(self.links.len()) + 2 * search_work(positions.len());
         meter.charge(size.work + size.exits * search)?;
         let bytes = blocks * (2 * size_of::<Exposed>() + size_of::<bool>() + size_of::<u32>());
         meter.hold(self.held() + bytes as u64)?;

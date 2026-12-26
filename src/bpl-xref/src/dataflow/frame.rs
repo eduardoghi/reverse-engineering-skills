@@ -18,7 +18,9 @@
 //! frame that it has not written since it took the space, or whose space it does not have. Such
 //! an address reaches the frame only when it comes from one that the function gave away in this
 //! activation. The other case is an old address, which another activation or a callee left behind
-//! and which happens to fall in the same place. No answer lists this.
+//! and which happens to fall in the same place. The address of a record of the function, which it
+//! reads back from `fs:[0]` for the link of the next record, is followed only by the RTL, and only
+//! whole. No answer lists this.
 
 pub(super) mod classes;
 pub(super) mod events;

@@ -1293,6 +1293,17 @@ fn a_closing_out_of_its_record_gives_the_frame_away() {
         ("OPEN 83c408 CLOSE known", (Reach::Whole, false)),
         ("OPEN 6a00 CLOSE known", (Reach::Whole, false)),
         ("6a00 6a00 6a00 CLOSE known", (Reach::Whole, false)),
+        // The same as 62 where another record opens later, at the place of the wrong closing.
+        ("OPEN 83c408 CLOSE known OPEN", (Reach::Whole, false)),
+        // The same from two bytes below that EBP and from two above it, so EDX has a half of it.
+        ("OPEN 83c406 CLOSE known OPEN", (Reach::Whole, false)),
+        ("OPEN 83c40a CLOSE known OPEN", (Reach::Whole, false)),
+        // The EBP of the record of a constructor, by lea esp, [ebp-36].
+        ("CREATE 8d65dc CLOSE known OPEN", (Reach::Whole, false)),
+        // One that starts at the handler puts no address of the frame in `fs:[0]`.
+        ("OPEN 83c404 CLOSE OPEN known", (Reach::Kept, false)),
+        // Two records that open at the same place, one after the other.
+        ("OPEN CLOSE OPEN CLOSE known", (Reach::Kept, false)),
         // 61, where the place is not known, and 63, mov eax, [ebp-48] in the record.
         ("OPEN lost 83c408 CLOSE known", (Reach::Kept, true)),
         ("lost OPEN 8b45d0 known", (Reach::Kept, true)),
