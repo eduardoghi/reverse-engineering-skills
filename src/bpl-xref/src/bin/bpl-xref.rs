@@ -1655,7 +1655,17 @@ fn run_strings(path: &Path) -> Result<Answer, Failure> {
     answer.table("relocations", report.relocations, &report.relocation_issues)?;
     let export_issues = exports.status().issues().collect::<Vec<_>>();
     answer.table("exports", exports.status().state(), &export_issues)?;
+    literal_warnings(&mut answer, report.long_literals)?;
     Ok(answer)
+}
+
+fn literal_warnings(answer: &mut Answer, long: u64) -> Result<(), Failure> {
+    if long > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: {long} literals of more than 65536 characters were skipped"
+        ))?;
+    }
+    Ok(())
 }
 
 fn run_str(path: &Path, needles: &[String]) -> Result<Answer, Failure> {
@@ -1670,6 +1680,7 @@ fn run_str(path: &Path, needles: &[String]) -> Result<Answer, Failure> {
     answer.table("resources", report.resources, &report.resource_issues)?;
     answer.table("relocations", report.relocations, &report.relocation_issues)?;
     answer.table("exports", report.exports, &report.export_issues)?;
+    literal_warnings(&mut answer, report.long_literals)?;
     if let Some(summary) = &report.references {
         answer.summary(summary.incomplete(), format_args!("{summary}"))?;
     }
@@ -1775,6 +1786,7 @@ fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<Answer, Failure> 
     let mut answer = Answer::about([(path, &image)])?;
     answer.table("relocations", report.relocations, &report.relocation_issues)?;
     answer.table("imports", report.imports, &report.import_issues)?;
+    literal_warnings(&mut answer, report.long_literals)?;
     Ok(answer)
 }
 

@@ -22,7 +22,7 @@ use crate::rtti::{
     identifier, imported_class, method_target,
 };
 use crate::strings::{
-    CatalogLiteral, StringCatalog, all_literals, budgeted_sort, export_name,
+    CatalogLiteral, LiteralTexts, StringCatalog, all_literals, budgeted_sort, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
     safe_bytes,
 };
@@ -40,6 +40,8 @@ pub struct CommandReport {
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub exports: TableState,
     pub export_issues: Vec<(TableIssue, u64)>,
+    /// Literals left out for their length, any of which may have the text.
+    pub long_literals: u64,
     /// Attribution of the references in code, `None` when there is none.
     pub references: Option<ReferenceSummary>,
 }
@@ -89,6 +91,8 @@ impl From<std::io::Error> for DfmCommandError {
 pub struct FlagsReport {
     pub thunks: usize,
     pub strings: usize,
+    /// Literals left out for their length.
+    pub long_literals: u64,
     pub relocations: TableState,
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub imports: TableState,
@@ -280,6 +284,7 @@ pub fn run_str<W: Write>(
             catalog.resource_issues.clone(),
             catalog.relocation_state,
             catalog.relocation_issues.clone(),
+            catalog.long_literals,
         );
         (any_match, tables)
     };
@@ -294,7 +299,7 @@ pub fn run_str<W: Write>(
     }
     let exports = analysis.exports()?;
     let export_issues = exports.status().issues().collect::<Vec<_>>();
-    let (resources, resource_issues, relocations, relocation_issues) = tables;
+    let (resources, resource_issues, relocations, relocation_issues, long_literals) = tables;
     Ok(CommandReport {
         matched: any_match,
         resources,
@@ -303,6 +308,7 @@ pub fn run_str<W: Write>(
         relocation_issues,
         exports: exports.status().state(),
         export_issues,
+        long_literals,
         references: claimed.summary,
     })
 }
@@ -776,11 +782,14 @@ pub fn run_flags<W: Write>(
         Ok(())
     })?;
 
-    let (literals, pchars, status) = if let Some((lo, hi)) = range {
-        let (literals, pchars, status) = range_literals(image, lo, hi, budget)?;
-        (literals, pchars, status)
-    } else {
-        all_literals(image, budget)?
+    let LiteralTexts {
+        literals,
+        pchars,
+        long,
+        relocations: status,
+    } = match range {
+        Some((lo, hi)) => range_literals(image, lo, hi, budget)?,
+        None => all_literals(image, budget)?,
     };
     let mut strings = 0usize;
     for literal in &literals {
@@ -814,6 +823,7 @@ pub fn run_flags<W: Write>(
     Ok(FlagsReport {
         thunks,
         strings,
+        long_literals: long,
         relocations: status.state(),
         relocation_issues,
         imports: imports.status().state(),
@@ -1304,7 +1314,7 @@ fn range_literals(
     lo: u64,
     hi: u64,
     budget: &mut Budget,
-) -> CommandResult<(Vec<CatalogLiteral>, Vec<CatalogLiteral>, TableStatus)> {
+) -> CommandResult<LiteralTexts> {
     let mut targets = Vec::new();
     let status = Relocations::scan_highlow(image, budget, |budget, rva| {
         let va = Va(image.image_base().0 + u64::from(rva.0));
@@ -1325,8 +1335,9 @@ fn range_literals(
     targets.dedup();
     let mut literals = Vec::new();
     let mut pchars = Vec::new();
+    let mut long = 0;
     for va in targets.iter().copied() {
-        if let Some(literal) = literal_catalog_at(image, va, budget)? {
+        if let Some(literal) = literal_catalog_at(image, va, &mut long, budget)? {
             budget.push(&mut literals, literal)?;
         }
     }
@@ -1335,7 +1346,12 @@ fn range_literals(
             budget.push(&mut pchars, pchar)?;
         }
     }
-    Ok((literals, pchars, status))
+    Ok(LiteralTexts {
+        literals,
+        pchars,
+        long,
+        relocations: status,
+    })
 }
 
 fn range_targets_absent(

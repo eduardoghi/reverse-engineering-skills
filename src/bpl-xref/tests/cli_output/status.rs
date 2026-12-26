@@ -483,6 +483,48 @@ fn a_name_outside_ascii_that_the_answer_needs_ends_with_2() {
     assert_eq!((status, stderr.as_str()), (0, ""));
 }
 
+/// A literal of 65,536 characters is in the answer, and one more leaves it
+/// out.
+#[test]
+fn a_literal_that_is_too_long_ends_with_2() {
+    const LIMIT: usize = 1 << 16;
+    let warning =
+        |count| format!("bpl-xref: {count} literals of more than 65536 characters were skipped\n");
+    for (length, end, long) in [(LIMIT, 0, 0), (LIMIT + 1, 0, 2), (LIMIT + 1, b'!', 0)] {
+        let mut package = Package::new("Long.bpl");
+        let mut literals = Vec::new();
+        for (prefix, unit) in [(&[][..], &b"a"[..]), (&[2, 0], b"b\0")] {
+            package.align();
+            package.put(&[0; 2][..prefix.len()]);
+            package.put(prefix);
+            package.put(&[0xff; 4]);
+            package.dword(length as u32);
+            literals.push(package.put(&unit.repeat(length)));
+            package.put(&[end, 0]);
+        }
+        let first = package.table(&literals);
+        let range = [first, package.here()].map(|va| format!("{va:x}"));
+        let file = File::new("long", &package.build());
+        for (args, found) in [
+            (&["strings", "{file}"][..], 0),
+            (&["flags", "{file}"], 0),
+            (&["flags", "{file}", &range[0], &range[1]], 0),
+            (&["str", "{file}", "absent"], 1),
+        ] {
+            let (status, stdout, stderr) = told(&file, args);
+            assert_eq!(
+                status,
+                if long == 0 { found } else { 2 },
+                "{args:?} {stderr}"
+            );
+            assert_eq!(stderr.contains(&warning(2)), long == 2, "{args:?} {stderr}");
+            assert_eq!(stderr.contains(" characters were skipped"), long == 2);
+            let whole = length == LIMIT && args[0] != "str";
+            assert_eq!(stdout.contains("aaaaaaaa"), whole, "{args:?}");
+        }
+    }
+}
+
 /// The bytes of a type that no single address of the image has give no answer.
 #[test]
 fn a_type_without_one_address_ends_enum_with_2() {
