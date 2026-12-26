@@ -1472,3 +1472,39 @@ fn a_quota_never_takes_only_the_type() {
     }
     assert!(left > 300, "{left}");
 }
+
+#[test]
+fn the_name_of_a_described_method_is_escaped() {
+    let rtti = Kind {
+        modern: true,
+        described: true,
+        ..Kind::default()
+    };
+    let made = shapes(rtti, by_self);
+    let mut file = made.package.build();
+    for at in 0..file.len() - 5 {
+        if file[at..].starts_with(b"Paint") {
+            file[at + 2] = 0x1b;
+        }
+    }
+    let text = written(&file, &[made.site], false);
+    assert!(text.contains("by the RTTI of TShape.Pa\\x1bnt\n"), "{text}");
+}
+
+#[test]
+fn the_name_of_the_module_without_the_slot_is_escaped() {
+    let kind = Kind {
+        more: 1,
+        ..Kind::default()
+    };
+    let made = shapes(kind, |_| vec![TABLE, Site(&[0xff, 0x52, 4]), RET]);
+    let mut file = made.package.build();
+    file[(made.site - BASE) as usize + 2] = 8;
+    let name = file.windows(8).position(|name| name == b"app.bpl\0");
+    file[name.unwrap() + 2] = 0x1b;
+    let text = written(&file, &[made.site], false);
+    assert!(
+        text.contains(" (ap\\x1b.bpl) has no slot there\n"),
+        "{text}"
+    );
+}

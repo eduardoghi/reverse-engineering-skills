@@ -743,11 +743,11 @@ fn a_routine_of_a_unit_is_not_called_a_method() {
             let shape = made.own[SHAPE];
             made.hand(shape);
             if class {
-                made.package.import("far.bpl", "@My@Unit@");
+                made.package.import("far.bpl", "@My@Un\u{1b}t@");
             }
             let slot = made
                 .package
-                .import("far.bpl", "@My@Unit@Check$qqrp10App@TShape");
+                .import("far.bpl", "@My@Un\u{1b}t@Check$qqrp10App@TShape");
             made.package.align();
             // jmp [slot]
             let jump = made.package.put(&[0xff, 0x25]);
@@ -756,8 +756,8 @@ fn a_routine_of_a_unit_is_not_called_a_method() {
         });
         assert_eq!(seen.missing, ["object-type"], "{text}");
         let owner = match class {
-            true => " and to methods of Unit at 0x",
-            false => " and to routines whose names start with @My@Unit@ at 0x",
+            true => " and to methods of Un\\x1bt at 0x",
+            false => " and to routines whose names start with @My@Un\\x1bt@ at 0x",
         };
         assert!(text.contains(owner), "{text}");
     }

@@ -654,6 +654,31 @@ fn mutants_of_synthetic_images_break_no_invariant() {
     );
 }
 
+/// `case` places an address outside code by the name of its section, which is
+/// eight bytes of the file.
+#[test]
+fn the_name_of_a_section_is_escaped() {
+    let mut package = class_images::Package::new("unit1.bpl");
+    package.pointer(class_images::BASE);
+    let mut data = package.build();
+    // An escape character in the name of the section of the relocations, and a
+    // `jmp` as its first byte.
+    let header = data.windows(6).position(|name| name == b".reloc").unwrap();
+    data[header + 4] = 0x1b;
+    let raw = u32::from_le_bytes(data[header + 20..header + 24].try_into().unwrap());
+    data[raw as usize] = 0xeb;
+    let mut budget = Budget::default();
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&image, &mut budget);
+    let mut out = Vec::new();
+    let site = [("402000".to_owned(), Va(0x40_2000))];
+    run_case(&mut out, &mut analysis, &site).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "402000: in section .rel\\x1bc\n"
+    );
+}
+
 /// The binary over names, texts and arguments with control characters, and
 /// over some mutants. Whatever it reads, it exits with a status of its own and
 /// writes no control character to either stream.
