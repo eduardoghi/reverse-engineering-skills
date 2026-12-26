@@ -1293,7 +1293,8 @@ pub(crate) fn audit_program(
     seed: u64,
     meter: &mut dyn Meter,
 ) -> Result<Audit, Exhaustion> {
-    // One arena for every order, so equal sets have equal indexes.
+    // Each solution has its own arena, so that each one has the memory of a
+    // solution. The numbers of equal sets change with the order.
     let mut sets = Sets::default();
     let reference = solve::solve(program, VisitOrder::ReversePostorder, meter, &mut sets)?;
     let mut audit = Audit {
@@ -1305,10 +1306,13 @@ pub(crate) fn audit_program(
         VisitOrder::Shuffled(seed),
         VisitOrder::Shuffled(seed.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15),
     ] {
-        let other = solve::solve(program, order, meter, &mut sets)?;
+        let mut others = Sets::default();
+        let other = solve::solve(program, order, meter, &mut others)?;
         audit.orders += 1;
-        audit.order_divergences +=
-            u32::from(other.entry != reference.entry || other.keys != reference.keys);
+        let mut entries = other.entry.iter().zip(&reference.entry);
+        let same =
+            other.keys == reference.keys && entries.all(|(one, two)| one.same(&others, two, &sets));
+        audit.order_divergences += u32::from(!same);
     }
     let keys = &reference.keys;
     let heads = solve::loop_heads(program);

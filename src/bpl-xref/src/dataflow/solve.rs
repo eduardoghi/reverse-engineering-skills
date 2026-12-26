@@ -431,6 +431,10 @@ pub(crate) fn iterate(
             program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses)?
         };
         exit_esp[at] = exit.reg(ESP);
+        // The sets that the visit made count even if no successor changes.
+        let now = held(heap, sets);
+        peak = peak.max(now);
+        meter.hold(now)?;
         if let Some(ranks) = &mut ranks {
             let room = meter.memory().saturating_sub(held(heap, sets)) / 2;
             if ranks.wants_table(keys, room) {

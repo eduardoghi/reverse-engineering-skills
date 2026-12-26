@@ -2,16 +2,18 @@
 //! values of the positions, not on how the state keeps them, and rises with them.
 
 use super::super::audit_program;
-use super::super::domain::{EAX, EBP, EBX, ESI, Sets, Value};
+use super::super::domain::{self, Arena, EAX, EBP, EBX, ESI, Kind, Sets, Value};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::HypothesisSet;
 use super::super::sample;
-use super::super::solve::{self, Unmetered, VisitOrder};
+use super::super::solve::{self, Meter, Unmetered, VisitOrder};
 use super::super::state::State;
 use super::super::transfer;
 use super::interpreter::build;
 use super::lattice::layouts;
 use super::transfers::{apply, callees, op_on, state_on};
+use crate::cfg::CfgResource;
+use crate::locate::Exhaustion;
 use crate::x86::GprMask;
 
 /// The bytes of a block, one instruction each.
@@ -209,4 +211,78 @@ fn a_transfer_depends_on_the_values_and_not_on_what_the_state_lists() {
         }
     }
     assert!(other_base > 1000, "{other_base}");
+}
+
+/// The most bytes that a solution held, and the most that it may.
+struct Held {
+    most: u64,
+    ceiling: u64,
+}
+
+impl Meter for Held {
+    fn charge(&mut self, _units: u64) -> Result<(), Exhaustion> {
+        Ok(())
+    }
+
+    fn hold(&mut self, bytes: u64) -> Result<(), Exhaustion> {
+        self.most = self.most.max(bytes);
+        if bytes > self.ceiling {
+            return Err(Exhaustion::Cfg(CfgResource::Dataflow));
+        }
+        Ok(())
+    }
+}
+
+/// The sets of a block that no other follows are held too, and a solution
+/// that they take above the ceiling ends.
+#[test]
+fn the_sets_of_a_visit_that_changes_no_successor_are_held() {
+    let block: Vec<Vec<u8>> = (0..64u8)
+        .flat_map(|at| {
+            [
+                vec![0xb8, 2 * at, 0, 0, 0],     // mov eax, 2 * at
+                vec![0xb9, 2 * at + 1, 0, 0, 0], // mov ecx, 2 * at + 1
+                vec![0x0f, 0x45, 0xc1],          // cmovne eax, ecx
+            ]
+        })
+        .collect();
+    let sample = build(&[block], &[vec![]], Vec::new());
+    let solve = |ceiling| {
+        let mut sets = Sets::default();
+        let mut meter = Held { most: 0, ceiling };
+        let order = VisitOrder::ReversePostorder;
+        let found = solve::solve(&sample.program, order, &mut meter, &mut sets).is_ok();
+        (found, meter.most, sets)
+    };
+    let (found, most, sets) = solve(u64::MAX);
+    assert!(found);
+    assert_eq!(sets.len(), 64);
+    assert!(most >= sets.bytes());
+    assert!(!solve(most - 1).0);
+}
+
+/// Solutions with an arena each are compared by the atoms of their sets,
+/// whose numbers change with the order of the visits.
+#[test]
+fn states_of_two_arenas_are_the_same_by_their_atoms() {
+    let pair = |sets: &mut Sets, first: u32| {
+        let mut arena = Arena::Building(sets);
+        let constant = |value| Value::new(Kind::Const(value), HypothesisSet::EMPTY);
+        domain::join(constant(first), constant(first + 1), &mut arena)
+    };
+    let (mut sets, mut others) = (Sets::default(), Sets::default());
+    let (one, two) = (pair(&mut sets, 1), pair(&mut sets, 5));
+    let (second, first) = (pair(&mut others, 5), pair(&mut others, 1));
+    assert_ne!(one, first);
+    let state = |value| {
+        let mut state = State::entry();
+        state.regs[EAX as usize] = value;
+        state
+    };
+    assert!(state(one).same(&sets, &state(first), &others));
+    assert!(state(two).same(&sets, &state(second), &others));
+    assert!(!state(one).same(&sets, &state(second), &others));
+    assert!(!state(one).same(&sets, &State::entry(), &others));
+    let weaker = Value::new(first.kind(), HypothesisSet::from_bits(1));
+    assert!(!state(one).same(&sets, &state(weaker), &others));
 }

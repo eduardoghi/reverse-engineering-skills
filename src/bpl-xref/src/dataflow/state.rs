@@ -47,6 +47,22 @@ pub struct State {
 }
 
 impl State {
+    /// Whether this state over `sets` is `other` over `others`.
+    pub(crate) fn same(&self, sets: &Sets, other: &State, others: &Sets) -> bool {
+        let (left, right) = (self.slots.listed(), other.slots.listed());
+        let same = |(&one, &two)| sets.same(one, two, others);
+        self.base == other.base
+            && self.escaped == other.escaped
+            && self.memory == other.memory
+            && self.needs_return == other.needs_return
+            && self.regs.iter().zip(&other.regs).all(same)
+            && left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|((at, one), (to, two))| at == to && same((one, two)))
+    }
+
     pub const UNREACHED: State = State {
         regs: [Value::BOT; GPRS],
         slots: Slots::EMPTY,
@@ -1151,6 +1167,10 @@ impl List {
 
 impl Slots {
     pub(crate) const EMPTY: Slots = Slots(None);
+
+    fn listed(&self) -> &[(u8, Value)] {
+        self.0.as_deref().map_or(&[], |list| &list.entries)
+    }
 
     /// The list of `entries`, positions of `keys`, none when there are none.
     fn of(entries: Vec<(u8, Value)>, keys: &Keys) -> Slots {

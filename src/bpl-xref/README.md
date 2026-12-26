@@ -2894,10 +2894,9 @@ recalibrated it), and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
 `CfgResource::Dataflow`. Besides their current buffers the sets count the table
 that the last growth of their index left behind, which also covers the buffer
-that the last growth of their list left. The sets are compared with the ceiling
-only when the entry state of a successor changes. Sets made after the last such
-change are never compared, so a flow can end `exact` while holding more than its
-ceiling. Each operation pays its weight, and each search, walk,
+that the last growth of their list left. The states and the sets are compared with
+the ceiling after each visit of a block, also one that changes no successor, and
+after each change of an entry state. Each operation pays its weight, and each search, walk,
 copy or shift of the positions pays before it runs a bound on its work that the transfer computes in
 constant time, one unit per key or listed position, as does the copy of the entry state of a
 block. The ranks of the offsets among the keys, a table of one byte per offset that the keys

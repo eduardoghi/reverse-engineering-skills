@@ -332,6 +332,21 @@ impl Sets {
         &atoms[..len]
     }
 
+    /// Whether `value` of these sets is `other` of `others`, whatever the
+    /// numbers of their sets.
+    pub(crate) fn same(&self, value: Value, other: Value, others: &Sets) -> bool {
+        match (value.tag, other.tag) {
+            (Tag::Set, Tag::Set) => {
+                Value {
+                    a: other.a,
+                    ..value
+                } == other
+                    && self.atoms(SetId(value.a)) == others.atoms(SetId(other.a))
+            }
+            _ => value == other,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }
