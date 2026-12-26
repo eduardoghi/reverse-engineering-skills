@@ -321,6 +321,9 @@ impl TraceReader for PassReader<'_, '_, '_, '_> {
                     Some(handed) => Passes::Handed(handed),
                     None => Passes::Unknown,
                 },
+                // No branch gets here. It is an instruction of the exact flow that has the caller,
+                // and every block of a flow is on a path from its start, so the point has
+                // definitions. A list with a refusal would say as little as no list at all.
                 (_, Err(_)) => Passes::Unknown,
             };
             budget.push(&mut self.found, (query, passes))?;

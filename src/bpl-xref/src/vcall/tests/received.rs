@@ -179,6 +179,65 @@ fn a_caller_that_hands_on_what_it_received_is_asked_too() {
     }
 }
 
+/// Only what comes in a register of a parameter is asked of the callers. One that
+/// passes what it received in EBX, always or on one path, passes a value that is
+/// not known, whatever else is passed.
+#[test]
+fn what_a_caller_received_in_another_register_is_not_known() {
+    let mut made = Passing::new();
+    let (start, site) = made.unnamed(&BODY);
+    let (middle, _) = made.unnamed(&[HAND, Call(start), RET]);
+    let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
+    // mov ebx, eax
+    let into_ebx = Bytes(&[0x8b, 0xd8]);
+    made.app
+        .function(&[load, of, cast, into_ebx, Call(middle), RET]);
+    made.passes(made.app.leaf, start);
+    made.assert_any(&made.answer(site));
+
+    let mut made = Passing::new();
+    let (start, site) = made.unnamed(&BODY);
+    // test ecx, ecx; je to the move from ebx, or the cast and a jmp over it
+    let (middle, _) = made.unnamed(&[
+        Bytes(&[0x85, 0xc9, 0x74, 13]),
+        load,
+        of,
+        cast,
+        Bytes(&[0xeb, 2]),
+        HAND,
+        Call(start),
+        RET,
+    ]);
+    made.app.function(&[Call(middle), RET]);
+    made.assert_any(&made.answer(site));
+}
+
+/// A constructor that passes an object still counts when its frame is not
+/// accepted, and leaves the function without a class whatever the others pass.
+#[test]
+fn a_constructor_whose_frame_is_refused_is_still_a_caller() {
+    let mut made = Passing::new();
+    let (start, site) = made.unnamed(&BODY);
+    let [load, of, cast, ..] = cast_to(made.app.base.cell, made.cast);
+    let inner = framed(&mut made.app.package, &[load, of, cast, Call(start)]);
+    // The code that the frame needs is no neighbour of the constructor.
+    let fence = |made: &mut Passing| {
+        for _ in 0..4 {
+            made.app.function(&[RET]);
+        }
+    };
+    fence(&mut made);
+    made.app.function(&[&inner[..], &[RET]].concat());
+    fence(&mut made);
+    made.passes(made.app.leaf, start);
+    let seen = made.answer(site);
+    assert_eq!((seen.level, seen.missing.len()), ("conditional", 0));
+    assert_eq!(seen.rows, made.rows());
+    let file = made.app.package.build();
+    let refused = one(&[&file], site, &refusing(&["constructor-frame"]));
+    made.assert_any(&refused);
+}
+
 /// What a class constructor passes rests on its frame, and so does what it only
 /// hands on, which has no other trace in the answer.
 #[test]

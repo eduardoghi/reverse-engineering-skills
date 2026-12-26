@@ -899,7 +899,9 @@ fn mutants_of_class_images_keep_vcall_honest() {
                 }
                 for (full, limited) in full.iter().zip(&limited) {
                     // Callers left unread only leave an answer as wide as it was.
-                    let wider = limited.unread && limited.rank <= full.rank;
+                    let wider = limited.unread
+                        && limited.rank <= full.rank
+                        && limited.rows.is_superset(&full.rows);
                     if full.text != limited.text && limited.rank != 0 && !wider {
                         found.push(format!(
                             "another answer that names no quota under {caps:?}: \
