@@ -30,6 +30,10 @@
 //! must list one of them.
 
 mod definitions;
+mod frame;
+mod notes;
+
+pub(super) use frame::notes_of;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -515,6 +519,19 @@ struct Byte {
 /// The address of the block of the thread.
 const THREAD: u32 = 0x7ffd_e000;
 
+/// A read or a write of memory by an instruction of the function, and not by a callee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Access {
+    write: bool,
+    address: u32,
+    size: u32,
+    value: u32,
+    /// Whether the value is a frame address.
+    frame: bool,
+    /// Whether a write was at a frame address.
+    in_frame: bool,
+}
+
 /// A concrete machine. `frame[r]` tells whether register `r` holds a value
 /// derived from the stack pointer of the function. Each byte of memory has
 /// the same mark for its value, and another for whether the address it was
@@ -537,6 +554,12 @@ struct Machine {
     /// Every value that a load or a call of each site gave on the path, which
     /// an `Origin` of the site names one of.
     produced: HashSet<(u32, OriginKind, u32)>,
+    /// The direction flag, set when the string instructions go down.
+    down: bool,
+    /// The byte that every read gives, so that no value depends on where it was read.
+    uniform: Option<u8>,
+    /// What the instruction that runs read and wrote.
+    accesses: Vec<Access>,
 }
 
 /// Field of a register as iced names it, `(index, mask, shift)`.
@@ -596,6 +619,9 @@ impl Machine {
             in_callee: false,
             site: 0,
             produced: HashSet::new(),
+            down: false,
+            uniform: None,
+            accesses: Vec::new(),
         }
     }
 
@@ -627,6 +653,9 @@ impl Machine {
     }
 
     fn byte(&mut self, address: u32, random: &mut Random) -> (u8, bool) {
+        if let Some(byte) = self.uniform {
+            return (byte, false);
+        }
         if let Some(byte) = self.memory.get(&address) {
             return (byte.value, byte.frame);
         }
@@ -659,12 +688,35 @@ impl Machine {
             value |= u32::from(byte) << (8 * at);
             frame |= mark;
         }
+        self.note(false, address, size, value, frame, false);
         (value, frame)
+    }
+
+    fn note(
+        &mut self,
+        write: bool,
+        address: u32,
+        size: u32,
+        value: u32,
+        frame: bool,
+        in_frame: bool,
+    ) {
+        if !self.in_callee {
+            self.accesses.push(Access {
+                write,
+                address,
+                size,
+                value,
+                frame,
+                in_frame,
+            });
+        }
     }
 
     /// Writes `value`, whose frame mark is `frame`, at `address`, which is a
     /// frame address when `in_frame`.
     fn write(&mut self, address: u32, size: u32, value: u32, frame: bool, in_frame: bool) {
+        self.note(true, address, size, value, frame, in_frame);
         for at in 0..size {
             self.memory.insert(
                 address.wrapping_add(at),
@@ -700,10 +752,13 @@ impl Machine {
             Register::None => 0,
             register => self.get(register).0,
         };
-        start
-            .wrapping_add(part(memory.base))
+        let address = part(memory.base)
             .wrapping_add(part(memory.index).wrapping_mul(u32::from(memory.scale)))
-            .wrapping_add(memory.displacement)
+            .wrapping_add(memory.displacement);
+        match memory.address_size {
+            crate::x86::CodeSize::Code16 => start.wrapping_add(address & 0xffff),
+            _ => start.wrapping_add(address),
+        }
     }
 
     fn address_frame(&self, instruction: &Instruction) -> bool {
@@ -800,6 +855,7 @@ impl Machine {
         random: &mut Random,
     ) -> bool {
         use Mnemonic as M;
+        self.accesses.clear();
         let size_mask = |register: Register| match register.size() {
             1 => 0xffu32,
             2 => 0xffff,
@@ -821,7 +877,7 @@ impl Machine {
                 };
                 self.set(Self::dst(instruction), value, frame);
             }
-            M::Add | M::Sub | M::And | M::Or | M::Xor | M::Adc => {
+            M::Add | M::Sub | M::And | M::Or | M::Xor | M::Adc | M::Sbb => {
                 let same = operands[0].kind == operands[1].kind;
                 let (a, fa) = self.operand(instruction, 0, random);
                 let (b, fb) = self.operand(instruction, 1, random);
@@ -831,6 +887,10 @@ impl Machine {
                     M::Add => (a.wrapping_add(b), fa || fb),
                     M::Adc => (
                         a.wrapping_add(b).wrapping_add(random.below(2) as u32),
+                        fa || fb,
+                    ),
+                    M::Sbb => (
+                        a.wrapping_sub(b).wrapping_sub(random.below(2) as u32),
                         fa || fb,
                     ),
                     M::Sub => (a.wrapping_sub(b), fa != fb),
@@ -964,44 +1024,104 @@ impl Machine {
                 let (eax, frame) = self.get(Register::EAX);
                 self.set(Register::EDX, ((eax as i32) >> 31) as u32, frame);
             }
+            M::Imul if operands.len() == 1 => {
+                let (a, fa) = self.get(Register::EAX);
+                let (b, fb) = self.operand(instruction, 0, random);
+                let product = i64::from(a as i32) * i64::from(b as i32);
+                self.set(Register::EAX, product as u32, fa || fb);
+                self.set(Register::EDX, (product >> 32) as u32, fa || fb);
+            }
+            M::Imul if operands.len() == 3 => {
+                let (a, fa) = self.operand(instruction, 1, random);
+                let (b, _) = self.operand(instruction, 2, random);
+                self.set(Self::dst(instruction), a.wrapping_mul(b), fa);
+            }
             M::Imul => {
                 let dst = Self::dst(instruction);
                 let (a, fa) = self.get(dst);
                 let (b, fb) = self.operand(instruction, 1, random);
                 self.set(dst, a.wrapping_mul(b), fa || fb);
             }
+            M::Mul if instruction.access.write_gpr.contains(Register::EDX) => {
+                let (a, fa) = self.get(Register::EAX);
+                let (b, fb) = self.operand(instruction, 0, random);
+                let product = u64::from(a) * u64::from(b);
+                self.set(Register::EAX, product as u32, fa || fb);
+                self.set(Register::EDX, (product >> 32) as u32, fa || fb);
+            }
+            M::Mulx => {
+                let (a, fa) = self.get(Register::EDX);
+                let (b, fb) = self.operand(instruction, 2, random);
+                let product = u64::from(a) * u64::from(b);
+                for (at, half) in [(1, product as u32), (0, (product >> 32) as u32)] {
+                    self.put(instruction, at, half, fa || fb);
+                }
+            }
+            M::Shld => {
+                let (a, fa) = self.operand(instruction, 0, random);
+                let (b, fb) = self.operand(instruction, 1, random);
+                let (count, fc) = self.operand(instruction, 2, random);
+                let count = count & 31;
+                if count != 0 {
+                    let value = a << count | b >> (32 - count);
+                    self.put(instruction, 0, value, fa || fb || fc);
+                }
+            }
+            M::Bswap => {
+                let dst = Self::dst(instruction);
+                let (value, frame) = self.get(dst);
+                self.set(dst, value.swap_bytes(), frame);
+            }
+            M::Cwde => {
+                let (value, frame) = self.get(Register::AX);
+                self.set(Register::EAX, value as u16 as i16 as u32, frame);
+            }
+            M::Xlatb => {
+                let (al, fa) = self.get(Register::AL);
+                let (ebx, _) = self.get(Register::EBX);
+                let (value, frame) = self.load(ebx.wrapping_add(al), 1, random);
+                self.set(Register::AL, value, frame || fa);
+            }
+            M::Cmpxchg8b => {
+                let address = self.address(instruction);
+                let in_frame = self.address_frame(instruction);
+                let old = [0, 4].map(|at| self.load(address.wrapping_add(at), 4, random));
+                let new = if random.coin(2) {
+                    [Register::EBX, Register::ECX].map(|register| self.get(register))
+                } else {
+                    old
+                };
+                for (at, (value, frame)) in new.into_iter().enumerate() {
+                    let address = address.wrapping_add(4 * at as u32);
+                    self.write(address, 4, value, frame, in_frame);
+                }
+                if new == old {
+                    self.set(Register::EAX, old[0].0, old[0].1);
+                    self.set(Register::EDX, old[1].0, old[1].1);
+                }
+            }
             M::Mul => {
                 let (al, fa) = self.get(Register::AL);
                 let (b, fb) = self.operand(instruction, 0, random);
                 self.set(Register::AX, al.wrapping_mul(b) & 0xffff, fa || fb);
             }
-            M::Stosd => {
-                let (count, fc) = self.get(Register::ECX);
-                let (edi, fd) = self.get(Register::EDI);
-                let (eax, fa) = self.get(Register::EAX);
-                for at in 0..count.min(64) {
-                    self.write(edi.wrapping_add(4 * at), 4, eax, fa, fd);
-                }
-                self.set(
-                    Register::EDI,
-                    edi.wrapping_add(count.wrapping_mul(4)),
-                    fd || fc,
-                );
-                self.set(Register::ECX, 0, false);
-            }
-            M::Movsd => {
-                let (count, fc) = self.get(Register::ECX);
-                let (esi, fs) = self.get(Register::ESI);
-                let (edi, fd) = self.get(Register::EDI);
-                for at in 0..count.min(64) {
-                    let (value, frame) = self.read(esi.wrapping_add(4 * at), 4, random);
-                    self.write(edi.wrapping_add(4 * at), 4, value, frame, fd);
-                }
-                let bytes = count.wrapping_mul(4);
-                self.set(Register::ESI, esi.wrapping_add(bytes), fs || fc);
-                self.set(Register::EDI, edi.wrapping_add(bytes), fd || fc);
-                self.set(Register::ECX, 0, false);
-            }
+            M::Movsb
+            | M::Movsw
+            | M::Movsd
+            | M::Stosb
+            | M::Stosw
+            | M::Stosd
+            | M::Lodsb
+            | M::Lodsw
+            | M::Lodsd
+            | M::Scasb
+            | M::Scasw
+            | M::Scasd
+            | M::Cmpsb
+            | M::Cmpsw
+            | M::Cmpsd => self.string(instruction, random),
+            M::Std => self.down = true,
+            M::Cld => self.down = false,
             M::Pushad => {
                 let esp = self.get(Register::ESP);
                 for register in [Register::EAX, Register::ECX, Register::EDX, Register::EBX] {
@@ -1040,6 +1160,31 @@ impl Machine {
                 }
                 _ => self.xmm = self.operand(instruction, 1, random),
             },
+            M::Xadd => {
+                let (old, fo) = self.operand(instruction, 0, random);
+                let (add, fa) = self.operand(instruction, 1, random);
+                let sum = old.wrapping_add(add);
+                // The address of the memory is that from before the register changes. In two
+                // registers that are the same one, the sum stays.
+                if let OperandKind::Memory(_) = operands[0].kind {
+                    self.put(instruction, 0, sum, fo || fa);
+                    self.put(instruction, 1, old, fo);
+                } else {
+                    self.put(instruction, 1, old, fo);
+                    self.put(instruction, 0, sum, fo || fa);
+                }
+            }
+            M::Cmpxchg => {
+                let (old, fo) = self.operand(instruction, 0, random);
+                let (new, fn_) = self.operand(instruction, 1, random);
+                // The processor writes the memory in both cases.
+                if random.coin(2) {
+                    self.put(instruction, 0, new, fn_);
+                } else {
+                    self.put(instruction, 0, old, fo);
+                    self.set(Register::EAX, old, fo);
+                }
+            }
             M::Call => {
                 let summary = summaries[*call];
                 *call += 1;
@@ -1048,6 +1193,76 @@ impl Machine {
             mnemonic => panic!("the interpreter has no rule for {mnemonic:?}"),
         }
         true
+    }
+
+    /// A string instruction, with a repeat prefix or without one, at addresses of 32 or 16 bits.
+    fn string(&mut self, instruction: &Instruction, random: &mut Random) {
+        use Mnemonic as M;
+        use Register as R;
+        let size = instruction.memory_size.size() as u32;
+        let short = instruction.operands().iter().any(|operand| {
+            matches!(operand.kind, OperandKind::Memory(memory)
+                if memory.address_size == crate::x86::CodeSize::Code16)
+        });
+        let [source, target, counter, value] = match (short, size) {
+            (true, 1) => [R::SI, R::DI, R::CX, R::AL],
+            (true, 2) => [R::SI, R::DI, R::CX, R::AX],
+            (true, _) => [R::SI, R::DI, R::CX, R::EAX],
+            (false, 1) => [R::ESI, R::EDI, R::ECX, R::AL],
+            (false, 2) => [R::ESI, R::EDI, R::ECX, R::AX],
+            (false, _) => [R::ESI, R::EDI, R::ECX, R::EAX],
+        };
+        let repeated = instruction.prefixes.0 & !crate::x86::Prefixes::SEGMENT != 0;
+        let (count, fc) = if repeated {
+            self.get(counter)
+        } else {
+            (1, false)
+        };
+        let step = if self.down { size.wrapping_neg() } else { size };
+        let (esi, fs) = self.get(source);
+        let (edi, fd) = self.get(target);
+        let (from, to) = match instruction.mnemonic {
+            M::Movsb | M::Movsw | M::Movsd | M::Cmpsb | M::Cmpsw | M::Cmpsd => (true, true),
+            M::Lodsb | M::Lodsw | M::Lodsd => (true, false),
+            _ => (false, true),
+        };
+        for at in 0..count.min(64) {
+            let (here, there) = (
+                esi.wrapping_add(step.wrapping_mul(at)),
+                edi.wrapping_add(step.wrapping_mul(at)),
+            );
+            match instruction.mnemonic {
+                M::Movsb | M::Movsw | M::Movsd => {
+                    let (value, frame) = self.read(here, size, random);
+                    self.write(there, size, value, frame, fd);
+                }
+                M::Stosb | M::Stosw | M::Stosd => {
+                    let (value, frame) = self.get(value);
+                    self.write(there, size, value, frame, fd);
+                }
+                M::Lodsb | M::Lodsw | M::Lodsd => {
+                    let (loaded, frame) = self.load(here, size, random);
+                    self.set(value, loaded, frame);
+                }
+                M::Cmpsb | M::Cmpsw | M::Cmpsd => {
+                    self.read(here, size, random);
+                    self.read(there, size, random);
+                }
+                _ => {
+                    self.read(there, size, random);
+                }
+            }
+        }
+        let bytes = count.wrapping_mul(step);
+        if from {
+            self.set(source, esi.wrapping_add(bytes), fs || fc);
+        }
+        if to {
+            self.set(target, edi.wrapping_add(bytes), fd || fc);
+        }
+        if repeated {
+            self.set(counter, 0, false);
+        }
     }
 
     /// An adversarial callee within `summary` and the convention, which also
@@ -1079,6 +1294,7 @@ impl Machine {
             || [EAX, ECX, EDX]
                 .iter()
                 .any(|&reg| self.frame[usize::from(reg)]);
+        self.in_callee = true;
         for at in 0..pops {
             given |= self.read(esp.wrapping_add(at), 1, random).1;
         }
@@ -1095,7 +1311,6 @@ impl Machine {
                 });
             }
         }
-        self.in_callee = true;
         let leak = |random: &mut Random| (given || abi) && random.coin(2);
         // The return address, the frame of the callee below it and its
         // arguments.

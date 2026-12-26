@@ -431,7 +431,7 @@ fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
 
 /// Whether a repeat prefix makes the extent of the memory accesses depend
 /// on ECX.
-fn repeated(instruction: &Instruction) -> bool {
+pub(super) fn repeated(instruction: &Instruction) -> bool {
     instruction
         .prefixes
         .contains(Prefixes::REP | Prefixes::REPE | Prefixes::REPNE)
@@ -459,14 +459,14 @@ fn dst(kind: OperandKind) -> Option<View> {
     }
 }
 
-fn reads(access: OpAccess) -> bool {
+pub(super) fn reads(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
     )
 }
 
-fn writes(access: OpAccess) -> bool {
+pub(super) fn writes(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite

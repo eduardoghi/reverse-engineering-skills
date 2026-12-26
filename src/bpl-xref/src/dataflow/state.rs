@@ -1073,6 +1073,11 @@ struct List {
     tops: [u8; 2],
 }
 
+/// Most bytes of the list of a state over `keys` positions.
+pub(crate) fn list_bytes(keys: usize) -> usize {
+    size_of::<List>() + keys * size_of::<(u8, Value)>()
+}
+
 impl List {
     /// The counts of `entries`, positions of `keys`, which their building already paid.
     fn new(entries: Vec<(u8, Value)>, keys: &Keys) -> List {
@@ -1210,9 +1215,9 @@ impl Slots {
     }
 
     fn heap_bytes(&self) -> u64 {
-        self.0.as_ref().map_or(0, |list| {
-            (size_of::<List>() + list.entries.capacity() * size_of::<(u8, Value)>()) as u64
-        })
+        self.0
+            .as_ref()
+            .map_or(0, |list| list_bytes(list.entries.capacity()) as u64)
     }
 }
 
