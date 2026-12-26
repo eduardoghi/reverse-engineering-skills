@@ -590,6 +590,26 @@ fn a_pchar_that_is_too_long_ends_with_2() {
     }
 }
 
+/// What is read only to count what is missing does not take the answer away.
+#[test]
+fn a_long_text_with_many_addresses_leaves_the_short_ones() {
+    let mut package = Package::new("Pchar.bpl");
+    package.align();
+    let mut texts: Vec<u32> = (0..500)
+        .map(|at| package.put(format!("short text {at}\0").as_bytes()))
+        .collect();
+    let long = package.put(&b"another line of a text, with fifty bytes in it. \r\n".repeat(1_310));
+    package.put(&[0]);
+    texts.extend((0..200).map(|at| long + 250 * at));
+    package.align();
+    package.table(&texts);
+    let file = File::new("pchars", &package.build());
+    let (status, stdout, stderr) = told(&file, &["strings", "{file}"]);
+    assert_eq!(stdout.matches("short text").count(), 500, "{stderr}");
+    let said = "bpl-xref: 200 PChar strings past the limit of 4096 characters were skipped\n";
+    assert_eq!((status, stderr.as_str()), (2, said));
+}
+
 /// The bytes of a type that no single address of the image has give no answer.
 #[test]
 fn a_type_without_one_address_ends_enum_with_2() {

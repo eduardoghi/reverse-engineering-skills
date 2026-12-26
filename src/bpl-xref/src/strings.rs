@@ -1,6 +1,6 @@
 use std::cmp::{Ordering, Reverse};
 
-use memchr::{memchr, memmem};
+use memchr::memmem;
 
 use crate::resources::Resources;
 use crate::symbols::{ExportTable, ExportTarget, Relocations, TableIssue, TableState, TableStatus};
@@ -46,6 +46,67 @@ impl PcharSpan<'_> {
             self.text.len() >= MAX_PCHAR
         }
     }
+}
+
+/// Bytes of text already read, and whether a zero ends them. Many addresses may
+/// be inside one long text. They are read in order, so the last run is enough
+/// for none of them to read it again.
+#[derive(Clone, Copy, Default)]
+struct Run {
+    start: u64,
+    end: u64,
+    zero: bool,
+    /// Bytes that all the texts had past those that tell that one is long.
+    past: usize,
+}
+
+impl Run {
+    /// Reads the text that starts at `va` and at `tail`. `read` gives how many
+    /// bytes of a part of `tail` are text, and whether a zero ends them, and
+    /// `enough` bytes tell that a text is too long for an answer.
+    ///
+    /// Only sections that share bytes of the file have more text past `enough`
+    /// than the file, and one more long text there is not read to its end. It
+    /// is taken for one that goes to the end of `tail`, and each address inside
+    /// it reads at most `enough` bytes.
+    fn read(
+        &mut self,
+        image: &PeView<'_>,
+        va: Va,
+        tail: &[u8],
+        enough: usize,
+        read: impl FnOnce(&[u8]) -> Result<(usize, bool)>,
+    ) -> Result<(usize, bool)> {
+        // No part ends inside a wide character.
+        let most = (enough + image.data().len() - self.past) & !1;
+        let part = &tail[..tail.len().min(most)];
+        let (end, zero) = read(part)?;
+        self.past += end.saturating_sub(enough);
+        if end == part.len() && end < tail.len() {
+            return Ok((tail.len(), true));
+        }
+        if end > 0 {
+            self.start = va.0;
+            self.end = va.0 + end as u64;
+            self.zero = zero;
+        }
+        Ok((end, zero))
+    }
+
+    /// How many of its bytes come from `va` on, and whether a zero ends them,
+    /// when `va` is inside.
+    fn after(&self, va: Va) -> Option<(usize, bool)> {
+        (self.start..self.end)
+            .contains(&va.0)
+            .then(|| ((self.end - va.0) as usize, self.zero))
+    }
+}
+
+/// The last run of each kind of text, for addresses that are read in order.
+#[derive(Default)]
+pub(crate) struct Runs {
+    narrow: Run,
+    wide: Run,
 }
 
 /// A decoded string table entry. The sequence resolves a repeated language,
@@ -339,9 +400,10 @@ pub(crate) fn pchar_catalog_at(
     image: &PeView<'_>,
     va: Va,
     long: &mut u64,
+    runs: &mut Runs,
     budget: &mut Budget,
 ) -> Result<Option<CatalogLiteral>> {
-    let Some(span) = pchar_at(image, va, budget)? else {
+    let Some(span) = pchar_at(image, va, runs, budget)? else {
         return Ok(None);
     };
     if span.is_long() {
@@ -514,21 +576,6 @@ fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option
     Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
 }
 
-/// Charge each searched block before touching it, so a short text does not
-/// consume the budget of the whole 4096-byte window.
-fn find_nul(hay: &[u8], budget: &mut Budget) -> Result<Option<usize>> {
-    let mut start = 0usize;
-    while start < hay.len() {
-        let end = (start + 256).min(hay.len());
-        budget.work((end - start) as u64)?;
-        if let Some(index) = memchr(0, &hay[start..end]) {
-            return Ok(Some(start + index));
-        }
-        start = end;
-    }
-    Ok(None)
-}
-
 /// The literals at `targets`, and how many more are too long.
 fn literals<'a>(
     image: &PeView<'a>,
@@ -556,6 +603,7 @@ fn pchar_literals<'a>(
 ) -> Result<(Vec<PcharSpan<'a>>, u64)> {
     let mut result = Vec::new();
     let mut long = 0;
+    let mut runs = Runs::default();
     let handler_lookup = u64::from((handlers.len().max(1) as u64).ilog2() + 1);
     for &va in targets {
         budget.work(handler_lookup)?;
@@ -568,7 +616,7 @@ fn pchar_literals<'a>(
         if image.section_at(rva).is_none() {
             continue;
         }
-        match pchar_at(image, va, budget)? {
+        match pchar_at(image, va, &mut runs, budget)? {
             Some(span) if span.is_long() => long += 1,
             Some(span) => budget.push(&mut result, span)?,
             None => {}
@@ -677,24 +725,42 @@ fn read_literal<'a>(
     }
 }
 
-/// The end of a text without a zero in its first `MAX_PCHAR` bytes. The first
-/// byte that is not text ends the search.
-fn long_text_end(tail: &[u8], budget: &mut Budget) -> Result<Option<usize>> {
+/// How many bytes of `tail` are text, and whether a zero ends them. Each block
+/// is paid before the look at it.
+fn text_end(tail: &[u8], budget: &mut Budget) -> Result<(usize, bool)> {
     for (index, block) in tail.chunks(256).enumerate() {
         budget.work(block.len() as u64)?;
         if let Some(at) = block.iter().position(|&byte| !pchar_byte_ok(byte)) {
-            return Ok((block[at] == 0).then_some(256 * index + at));
+            return Ok((256 * index + at, block[at] == 0));
         }
     }
-    Ok(None)
+    Ok((tail.len(), false))
 }
 
 fn pchar_byte_ok(byte: u8) -> bool {
     (0x20..0x7f).contains(&byte) || matches!(byte, b'\t' | b'\r' | b'\n')
 }
 
+/// How many bytes of `tail` are wide text, and whether a zero ends them.
+fn wide_end(tail: &[u8], budget: &mut Budget) -> Result<(usize, bool)> {
+    let mut end = 0;
+    while let Some(&[low, high]) = tail.get(end..end + 2) {
+        budget.work(2)?;
+        if high != 0 || !wide_char_ok(latin1(low)) {
+            return Ok((end, low == 0 && high == 0));
+        }
+        end += 2;
+    }
+    Ok((end, false))
+}
+
 /// The PChar or PWideChar at `va`, whatever its length is.
-fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Option<PcharSpan<'a>>> {
+fn pchar_at<'a>(
+    image: &PeView<'a>,
+    va: Va,
+    runs: &mut Runs,
+    budget: &mut Budget,
+) -> Result<Option<PcharSpan<'a>>> {
     let Some(rva) = image.va_to_rva(va) else {
         return Ok(None);
     };
@@ -707,26 +773,17 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
         return Ok(None);
     }
 
-    let mut end = 0usize;
-    let mut wide = true;
-    loop {
-        if end + 1 >= tail.len() {
-            wide = false;
-            break;
+    // The other half of a wide character starts no text.
+    let (end, zero) = match runs.wide.after(va) {
+        Some((left, zero)) if left % 2 == 0 => {
+            budget.work(2)?;
+            (left, zero)
         }
-        budget.work(2)?;
-        let low = tail[end];
-        let high = tail[end + 1];
-        if low == 0 && high == 0 {
-            break;
-        }
-        if high != 0 || !wide_char_ok(latin1(low)) {
-            wide = false;
-            break;
-        }
-        end += 2;
-    }
-    if wide && end + 1 < tail.len() && tail[end] == 0 && tail[end + 1] == 0 && end >= 6 {
+        _ => runs.wide.read(image, va, tail, 2 * MAX_PCHAR + 2, |part| {
+            wide_end(part, budget)
+        })?,
+    };
+    if zero && end >= 6 {
         return Ok(Some(PcharSpan {
             va,
             text: &tail[..end],
@@ -734,29 +791,33 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
         }));
     }
 
-    let hay = &tail[..tail.len().min(MAX_PCHAR)];
-    let end = match find_nul(hay, budget)? {
-        Some(end) => Some(end),
-        None => long_text_end(tail, budget)?,
+    let (end, zero) = match runs.narrow.after(va) {
+        Some(known) => {
+            budget.work(1)?;
+            known
+        }
+        None => runs
+            .narrow
+            .read(image, va, tail, MAX_PCHAR, |part| text_end(part, budget))?,
     };
-    let Some(end) = end else {
+    if !zero {
         return Ok(None);
-    };
+    }
     let raw = &tail[..end];
-    if raw.len() < 4
-        || !(0x20..0x7f).contains(&raw[0])
-        || (usize::from(raw[0]) < raw.len()
-            && short_name_fullmatch(&raw[1..1 + usize::from(raw[0])]))
-    {
+    if raw.len() < 4 || !(0x20..0x7f).contains(&raw[0]) {
         return Ok(None);
+    }
+    if let Some(name) = raw[1..].get(..usize::from(raw[0])) {
+        // An address inside a text that was read before has not paid for them.
+        budget.work(name.len() as u64)?;
+        if short_name_fullmatch(name) {
+            return Ok(None);
+        }
     }
     let value = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     let low = image.image_base().0;
     let high = low + u64::from(image.declared_image_size());
     if (low..high).contains(&u64::from(value)) {
-        return Ok(None);
-    }
-    if !raw.iter().all(|&byte| pchar_byte_ok(byte)) {
         return Ok(None);
     }
     Ok(Some(PcharSpan {
@@ -1452,6 +1513,63 @@ mod tests {
         assert!(!utf16_acceptable(&[
             0x00, 0xd8, 0x01, 0xd8, 0x00, 0xdc, 0x81, 0x00
         ]));
+    }
+
+    /// Reads the addresses of `text` at `places`, in that order and with the
+    /// same runs, and gives what each one finds and what it pays.
+    fn pchars(text: &[u8], places: &[u32]) -> Vec<(Option<(usize, bool)>, u64)> {
+        let mut pe = Pe::new();
+        pe.code(TEXT_RVA, text);
+        let data = pe.build();
+        let mut parse = Budget::default();
+        let image = PeView::parse(&data, &mut parse).unwrap();
+        let mut runs = Runs::default();
+        places
+            .iter()
+            .map(|&at| {
+                let mut budget = Budget::default();
+                let va = image.rva_to_va(Rva(TEXT_RVA + at)).unwrap();
+                let found = pchar_at(&image, va, &mut runs, &mut budget).unwrap();
+                (
+                    found.map(|text| (text.text.len(), text.wide)),
+                    budget.used().work,
+                )
+            })
+            .collect()
+    }
+
+    /// The other half of a wide character finds no text, and the next address
+    /// still finds the text that was read before it.
+    #[test]
+    fn the_other_half_of_a_wide_character_leaves_the_text_that_was_read() {
+        let text = [b"a\0".repeat(600), vec![0, 0, 1]].concat();
+        let read = pchars(&text, &[8, 13, 16]);
+        assert_eq!(
+            [read[0].0, read[1].0, read[2].0],
+            [Some((1_192, true)), None, Some((1_184, true))]
+        );
+        // The first eight bytes of each address are for the header of a literal.
+        assert_eq!(read[0].1, 8 + 1_194);
+        assert_eq!(read[2].1, 8 + 2);
+    }
+
+    #[test]
+    fn an_address_inside_a_text_pays_for_the_look_at_it() {
+        let text = [b" ".repeat(600), vec![0, 0, 1]].concat();
+        let read = pchars(&text, &[8, 13]);
+        assert_eq!(read[0].0, Some((592, false)));
+        assert_eq!(read[1].0, Some((587, false)));
+        // The look for a wide text finds none in the first two bytes, and a
+        // space is the length of a name of 32.
+        assert_eq!(read[1].1, 8 + 2 + 1 + 32);
+    }
+
+    #[test]
+    fn a_wide_text_has_three_characters_at_least() {
+        for (count, found) in [(2, None), (3, Some((6, true)))] {
+            let text = [vec![1; 8], b"a\0".repeat(count), vec![0, 0, 1]].concat();
+            assert_eq!(pchars(&text, &[8])[0].0, found, "{count}");
+        }
     }
 
     #[test]

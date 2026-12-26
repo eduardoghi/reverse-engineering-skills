@@ -22,7 +22,7 @@ use crate::rtti::{
     identifier, imported_class, method_target,
 };
 use crate::strings::{
-    CatalogLiteral, LiteralTexts, StringCatalog, all_literals, budgeted_sort, export_name,
+    CatalogLiteral, LiteralTexts, Runs, StringCatalog, all_literals, budgeted_sort, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
     safe_bytes,
 };
@@ -1351,8 +1351,9 @@ fn range_literals(
             budget.push(&mut literals, literal)?;
         }
     }
+    let mut runs = Runs::default();
     for va in targets {
-        if let Some(pchar) = pchar_catalog_at(image, va, &mut long_pchars, budget)? {
+        if let Some(pchar) = pchar_catalog_at(image, va, &mut long_pchars, &mut runs, budget)? {
             budget.push(&mut pchars, pchar)?;
         }
     }
