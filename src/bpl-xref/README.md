@@ -34,8 +34,9 @@ The exit status says whether the answer is whole. The first row that holds gives
 | Any other case | 0 |
 
 An answer lacks something when a quota or a limit ended before the whole of it, when a table
-or the resources of the file were read in part, when a form that it names cannot be read, and
-when `enum` or `vmt --names` skipped a structure. What the command found is written before,
+or the resources of the file were read in part, when the file ends before the bytes that its
+sections declare, when a form that it names cannot be read, and when `enum` or `vmt --names`
+skipped a structure. What the command found is written before,
 and a line on standard error always says what is missing. A search that found nothing also
 ends with 2 when a part of it is missing, since the absence is not proven. A doubt that the
 answer itself describes, such as `ref?`, `probably`, `reached from`, `owners disagree`, a line

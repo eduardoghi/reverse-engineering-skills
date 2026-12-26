@@ -523,7 +523,7 @@ impl<'a> PeView<'a> {
     }
 
     /// Whether the file ends before the bytes that a section declares.
-    pub(crate) fn is_cut(&self) -> bool {
+    pub fn is_cut(&self) -> bool {
         self.sections.iter().any(|section| {
             crate::look();
             section.mapped_available < section.mapped_raw

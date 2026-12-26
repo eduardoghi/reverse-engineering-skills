@@ -297,6 +297,23 @@ struct Answer {
 }
 
 impl Answer {
+    /// The answer about the images of `files`, once it is written. What any
+    /// command looks for can be in the bytes that a cut file lost.
+    fn about<'a>(
+        files: impl IntoIterator<Item = (&'a Path, &'a PeView<'a>)>,
+    ) -> Result<Self, Failure> {
+        let mut answer = Self::default();
+        for (path, image) in files {
+            if image.is_cut() {
+                answer.missing(format_args!(
+                    "bpl-xref: {}: the file ends before the bytes that its sections declare",
+                    shown(path.as_os_str())
+                ))?;
+            }
+        }
+        Ok(answer)
+    }
+
     /// Writes what the answer does not have. Only this marks an answer as
     /// incomplete, so its status never comes without the reason.
     fn missing(&mut self, message: fmt::Arguments<'_>) -> Result<(), Failure> {
@@ -1267,7 +1284,7 @@ fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<Answ
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let result = write_output(|out| fingerprint::run(out, &image, functions, depth, &mut budget))
         .map_err(Failure::Output)?;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     match result {
         Ok(report) => {
             fingerprint_warnings(&mut answer, &report)?;
@@ -1304,7 +1321,7 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Ans
     let mut analysis = Analysis::new(&image, &mut budget);
     let report =
         write_output(|out| run_case(out, &mut analysis, sites)).map_err(Failure::Output)??;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     answer.tables(&analysis.tables_read())?;
     if let Some((site, cause)) = report.cut_short_at {
         answer.missing(format_args!(
@@ -1369,6 +1386,9 @@ fn run_vcall_command<'p>(
         if image.kind() != PeKind::Pe32 {
             return Err((path, wide_image()));
         }
+        budget
+            .work(image.sections().len() as u64)
+            .map_err(about(path))?;
         images.push(image);
     }
     let views: Vec<_> = images.iter().collect();
@@ -1385,11 +1405,14 @@ fn run_vcall_command<'p>(
     let report = write_output(|out| run_vcall(out, &views, &addresses, options, &mut budget))
         .map_err(|err| (path, Failure::Output(err)))?
         .map_err(about(path))?;
-    vcall_answer(&report).map_err(|failure| (path, failure))
+    vcall_answer(paths().zip(&images), &report).map_err(|failure| (path, failure))
 }
 
-fn vcall_answer(report: &VcallReport) -> Result<Answer, Failure> {
-    let mut answer = Answer::default();
+fn vcall_answer<'a>(
+    files: impl IntoIterator<Item = (&'a Path, &'a PeView<'a>)>,
+    report: &VcallReport,
+) -> Result<Answer, Failure> {
+    let mut answer = Answer::about(files)?;
     answer.tables(&report.tables)?;
     if let Some(text) = unanswered(report) {
         answer.missing(format_args!("bpl-xref: vcall: {text}"))?;
@@ -1433,7 +1456,7 @@ fn run_vmt(path: &Path, options: &VmtOptions) -> Result<Answer, Failure> {
     let imports = ImportTable::parse(&image, &mut budget)?;
     let result = write_output(|out| vmt_command(out, &image, &imports, options, &mut budget))
         .map_err(Failure::Output)?;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     match result {
         Ok(report) => {
             import_warnings(&mut answer, &imports)?;
@@ -1471,7 +1494,7 @@ fn run_enum(path: &Path, types: &[String]) -> Result<Answer, Failure> {
     let imports = ImportTable::parse(&image, &mut budget)?;
     let result = write_output(|out| enum_command(out, &image, &imports, types, &mut budget))
         .map_err(Failure::Output)?;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     match result {
         Ok(report) => {
             import_warnings(&mut answer, &imports)?;
@@ -1581,6 +1604,8 @@ fn open_image<'a>(
     let bytes = ImageBytes::open(path, budget)?;
     *file = Some(bytes);
     let image = PeView::parse(file.as_ref().unwrap().as_slice(), budget)?;
+    // For the look of `Answer::about` at each section.
+    budget.work(image.sections().len() as u64)?;
     if image.kind() != PeKind::Pe32 && !allow_64 {
         return Err(wide_image());
     }
@@ -1602,7 +1627,7 @@ fn run_strings(path: &Path) -> Result<Answer, Failure> {
     })
     .and_then(|written| written)
     .map_err(Failure::Output)?;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     answer.table("resources", report.resources, &report.resource_issues)?;
     answer.table("relocations", report.relocations, &report.relocation_issues)?;
     let export_issues = exports.status().issues().collect::<Vec<_>>();
@@ -1618,7 +1643,7 @@ fn run_str(path: &Path, needles: &[String]) -> Result<Answer, Failure> {
     analysis.exports()?;
     let report =
         write_output(|out| str_command(out, &mut analysis, needles)).map_err(Failure::Output)??;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     answer.table("resources", report.resources, &report.resource_issues)?;
     answer.table("relocations", report.relocations, &report.relocation_issues)?;
     answer.table("exports", report.exports, &report.export_issues)?;
@@ -1639,7 +1664,7 @@ fn run_calls(path: &Path, targets: &[String]) -> Result<Answer, Failure> {
         calls_command(out, &image, targets, CallsOptions::default(), &mut budget)
     })
     .map_err(Failure::Output)?;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     let report = match result {
         Ok(report) => report,
         Err(CallsError::Unknown { argument, tables }) => {
@@ -1671,7 +1696,7 @@ fn run_dfm(path: &Path, options: &DfmOptions) -> Result<Answer, Failure> {
     let image = open_image(path, &mut budget, &mut file, 512 << 20, 512 << 20, true)?;
     let result = write_output(|out| dfm_command(out, &image, options, &mut budget))
         .map_err(Failure::Output)?;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     match result {
         Ok(report) => {
             dfm_warnings(&mut answer, &report)?;
@@ -1714,7 +1739,7 @@ fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<Answer, Failure> 
     let report = match result {
         Ok(report) => report,
         Err(CommandError::Outside(address)) => {
-            return Ok(Answer::default().refused(format_args!(
+            return Ok(Answer::about([(path, &image)])?.refused(format_args!(
                 "bpl-xref: 0x{address:08x} is not inside the file"
             )));
         }
@@ -1724,7 +1749,7 @@ fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<Answer, Failure> 
         "bpl-xref: {} import thunks, {} string literals",
         report.thunks, report.strings
     ))?;
-    let mut answer = Answer::default();
+    let mut answer = Answer::about([(path, &image)])?;
     answer.table("relocations", report.relocations, &report.relocation_issues)?;
     answer.table("imports", report.imports, &report.import_issues)?;
     Ok(answer)

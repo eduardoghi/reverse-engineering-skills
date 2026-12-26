@@ -586,6 +586,69 @@ fn a_flow_that_a_limit_cuts_short_leaves_no_digest_and_no_refusal_of_a_table() {
     );
 }
 
+/// What a command looks for may be in the bytes that the file lost. Its
+/// answer is the same as that of the whole file.
+#[test]
+fn a_file_that_is_cut_ends_every_command_with_2() {
+    let mut probe = probe();
+    // A section that nothing refers to, at the end of the file.
+    probe.package.more_sections = 1;
+    let mut data = with_forms(probe.package.clone(), &[Some(FORM)]);
+    let whole = File::new("before-the-cut", &data);
+    data.pop();
+    let cut = File::new("cut", &data);
+    let warning = format!(
+        "bpl-xref: {}: the file ends before the bytes that its sections declare",
+        cut.display()
+    );
+    let absent = ABSENT.iter().map(|&(args, _)| args.to_vec());
+    for args in probe.commands().into_iter().chain(absent) {
+        let (status, answer, stderr) = told(&whole, &args);
+        assert!(!stderr.contains(&warning), "{args:?} {stderr}");
+        let expected = i32::from(answer.is_empty());
+        assert_eq!(status, expected, "{args:?} {stderr}");
+        let (status, stdout, stderr) = told(&cut, &args);
+        // `vcall` also says that the cut section may have classes.
+        let stdout = stdout.replace("(unseen-classes, ", "(");
+        assert_eq!((status, stdout), (2, answer), "{args:?} {stderr}");
+        let lines = stderr.lines().filter(|&line| line == warning).count();
+        assert_eq!(lines, 1, "{args:?} {stderr}");
+    }
+    // Without relocations, `flags` refuses a range that is not in the file.
+    probe.package.fixed = true;
+    let mut data = with_forms(probe.package.clone(), &[Some(FORM)]);
+    let whole = File::new("outside", &data);
+    data.pop();
+    let ends = [&whole, &File::new("outside-the-cut", &data)]
+        .map(|file| told(file, &["flags", "{file}", "70000000", "70000010"]).0);
+    assert_eq!(ends, [1, 2]);
+    // The path of the file may be one that `--with` gives.
+    let path = cut.to_str().unwrap();
+    let args = ["vcall", "{file}", &probe.call, "--with", path];
+    let (status, _, stderr) = told(&whole, &args);
+    assert_eq!((status, stderr.trim_end()), (2, warning.as_str()));
+}
+
+/// The tables of a file of `--with` count as those of the first one.
+#[test]
+fn a_table_of_another_file_that_is_read_in_part_ends_vcall_with_2() {
+    let probe = probe();
+    let first = File::new("first", &probe.package.build());
+    for damaged in [false, true] {
+        let mut package = Package::new("Second.bpl");
+        let start = package.method();
+        package.export("Start", start);
+        package.missing_names = u32::from(damaged);
+        let second = File::new("second", &package.build());
+        let path = second.to_str().unwrap();
+        let args = ["vcall", "{file}", &probe.call, "--with", path];
+        let (status, stdout, stderr) = told(&first, &args);
+        assert!(!stdout.is_empty(), "{stderr}");
+        assert_eq!(status, if damaged { 2 } else { 0 }, "{stderr}");
+        assert_eq!(stderr.contains("bpl-xref: exports: partial\n"), damaged);
+    }
+}
+
 /// A file that was not analysed gives no answer at all.
 #[test]
 fn a_file_that_is_not_analysed_ends_every_command_with_1() {
