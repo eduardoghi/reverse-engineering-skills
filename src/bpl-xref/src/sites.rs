@@ -33,6 +33,7 @@ use memchr::{memchr_iter, memchr2_iter};
 use crate::cfg::{CfgResource, search_work};
 use crate::code_index::FunctionStart;
 use crate::locate::Exhaustion;
+use crate::sorting::sort_by_key;
 use crate::strings::for_each_section_bytes;
 use crate::{Budget, Error, PeView, Result, Rva, Va};
 
@@ -214,11 +215,15 @@ pub fn scan_direct_sites(
     })?;
     // The passes of a block find its sites out of order. Sorting is
     // charged, and refused like the scan.
-    if let Err(error) = budget.sort(sites.len()) {
+    let sorted = budget
+        .sort(sites.len())
+        .and_then(|()| sort_by_key(&mut sites, budget, |&site| site));
+    if let Err(error) = sorted {
         let cause = parent_exhaustion(&error).ok_or(error)?;
         stopped.get_or_insert(ScanStop { reached, cause });
+        // Those found are still told, in order.
+        sites.sort_unstable();
     }
-    sites.sort_unstable();
     Ok(SiteScan { sites, stopped })
 }
 
@@ -510,7 +515,10 @@ impl BranchIndex {
                     },
                 )?;
             }
-            budget.sort(sites.len())
+            budget.sort(sites.len())?;
+            sort_by_key(&mut sites, budget, |site| {
+                (site.target, site.site, site.word)
+            })
         };
         if let Err(error) = read() {
             let cause = parent_exhaustion(&error).ok_or(error)?;
@@ -519,7 +527,6 @@ impl BranchIndex {
                 stopped: Some(ScanStop { reached, cause }),
             });
         }
-        sites.sort_unstable_by_key(|site| (site.target, site.site, site.word));
         Ok(Self {
             sites,
             stopped: None,

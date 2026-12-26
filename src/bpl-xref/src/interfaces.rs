@@ -16,6 +16,7 @@ use crate::classes::{ClassId, ClassWorld};
 use crate::images::{CellTarget, External, ImageSet, ImageVa};
 use crate::program::{ProgramSet, Supposing};
 use crate::rtti::{InterfaceType, interface_table, interface_types};
+use crate::sorting::sort_by_key;
 use crate::symbols::{ImportTarget, TableState};
 use crate::{Budget, Error, Result, Va};
 
@@ -387,8 +388,9 @@ impl<'a> InterfaceWorld<'a> {
         }
         budget.sort(count)?;
         let types = &self.types;
-        self.by_guid
-            .sort_unstable_by_key(|&kind| (types[kind.index()].guid, kind));
+        sort_by_key(&mut self.by_guid, budget, |&kind| {
+            (types[kind.index()].guid, kind)
+        })?;
         Ok(())
     }
 

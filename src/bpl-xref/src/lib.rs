@@ -33,6 +33,7 @@ mod semantics;
 mod sha256;
 pub mod sites;
 pub mod slots;
+mod sorting;
 mod strings;
 mod symbols;
 #[cfg(test)]

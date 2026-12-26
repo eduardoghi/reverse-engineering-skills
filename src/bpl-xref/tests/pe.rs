@@ -466,6 +466,55 @@ fn reference_index_uses_relocations_and_code_scan_fallbacks() {
     );
 }
 
+/// A quota that ends anywhere leaves the cache in order, and the next question
+/// has the whole answer.
+#[test]
+fn a_refused_preparation_leaves_the_cache_in_order() {
+    let mut d = image(false, 0x400, 0x400);
+    let targets: Vec<Va> = (0..24u32)
+        .map(|index| {
+            let target = 0x402000 + (index * 7 % 24) * 0x10;
+            put_u32(&mut d, RAW + 0x40 + index as usize * 8, target);
+            Va(u64::from(target))
+        })
+        .collect();
+    let mut free = Budget::default();
+    let pe = PeView::parse(&d, &mut free).unwrap();
+    // The new targets go before, between and after those of the cache.
+    let (new, known) = targets.split_at(12);
+    let run = |limits: Limits| {
+        let mut free = Budget::default();
+        let mut index = ReferenceIndex::build(&pe, &mut free).unwrap();
+        index.prepare_targets(&pe, known, &mut free).unwrap();
+        let mut budget = Budget::new(limits);
+        let done = index.prepare_targets(&pe, new, &mut budget).is_ok();
+        assert!(index.cache_is_sorted());
+        assert!(new.iter().all(|&target| index.is_cached(target) == done));
+        assert_eq!(
+            index.references(&pe, &targets, &mut free).unwrap().len(),
+            24
+        );
+        (done, budget.used())
+    };
+    let (done, used) = run(Limits::default());
+    assert!(done);
+    for memory_bytes in 0..used.memory_bytes {
+        let limits = Limits {
+            memory_bytes,
+            ..Limits::default()
+        };
+        assert!(!run(limits).0, "{memory_bytes}");
+    }
+    let work = used.work - 1;
+    assert!(
+        !run(Limits {
+            work,
+            ..Limits::default()
+        })
+        .0
+    );
+}
+
 #[test]
 fn failed_cache_preparation_keeps_previous_results() {
     let mut d = image(false, 0x400, 0x400);

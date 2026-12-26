@@ -5,6 +5,7 @@ use crate::cfg::search_work;
 use crate::classes::{ClassId, ClassLink, ClassWorld};
 use crate::images::ImageVa;
 use crate::program::{ProgramSet, Supposition};
+use crate::sorting::sort_by_key;
 use crate::symbols::TableState;
 use crate::{Budget, Result, Va};
 
@@ -149,7 +150,9 @@ impl Fields {
             budget.push(&mut self.fields, field)?;
         }
         budget.sort(table.fields.len())?;
-        self.fields[first..].sort_unstable_by_key(|&(place, at, _)| (place, at));
+        sort_by_key(&mut self.fields[first..], budget, |&(place, at, _)| {
+            (place, at)
+        })?;
         let published = Published {
             first: first as u32,
             count: table.fields.len() as u32,

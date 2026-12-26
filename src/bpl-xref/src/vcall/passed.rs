@@ -21,6 +21,7 @@ use crate::cfg::search_work;
 use crate::dataflow::Gpr;
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
+use crate::sorting::sort_by_key;
 use crate::types::{
     Basis, Handed, Missing, ObjectReader, Passed, Through, Type, TypeAnswer, TypeEvidence, Unknown,
 };
@@ -240,7 +241,9 @@ pub(super) fn read(
             search.ask(at, state, &callers, &mut edges, analysis.budget())?;
         }
         analysis.budget().sort(edges.len())?;
-        edges.sort_unstable_by_key(|edge| (edge.query, edge.pair));
+        sort_by_key(&mut edges, analysis.budget(), |edge| {
+            (edge.query, edge.pair)
+        })?;
         let mut rest = &edges[..];
         while !rest.is_empty() {
             let functions = rest.chunk_by(|one, next| one.query.function == next.query.function);

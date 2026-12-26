@@ -33,6 +33,7 @@ use crate::claim::{AddressClaim, OperandClaim, OwnerClaim, Reclaimable, SiteAxis
 use crate::commands::{Describer, budgeted_format, quota, write_detail, write_line};
 use crate::locate::Exhaustion;
 use crate::sites::{DirectSite, parent_exhaustion, scan_direct_sites};
+use crate::sorting::sort_by_key;
 use crate::strings::{export_names_by_rva, repr_with_budget};
 use crate::symbols::{ExportTarget, TableIssue, TableState};
 use crate::xref::ReferenceSource;
@@ -265,7 +266,7 @@ pub fn run_calls<W: Write>(
         Target::Beyond(_) => None,
     }));
     budget.sort(sorted.len())?;
-    sorted.sort_unstable();
+    sort_by_key(&mut sorted, budget, |&item| item)?;
 
     // The structural lines come first, so that the output can still be
     // written after a quota stops the enumeration.
@@ -349,9 +350,9 @@ pub fn run_calls<W: Write>(
         });
     }
     budget.sort(references.len())?;
-    references.sort_unstable_by_key(|reference| {
+    sort_by_key(&mut references, budget, |reference| {
         (reference.target, reference.site, reference.branch.is_none())
-    });
+    })?;
 
     let mut printer = Printer {
         image,

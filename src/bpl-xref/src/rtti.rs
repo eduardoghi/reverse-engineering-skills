@@ -12,6 +12,7 @@ use object::pe;
 
 use crate::cfg::search_work;
 use crate::hash_bytes::charge_growth;
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{budgeted_sort, decode_cp1252, for_each_section_bytes, in_code};
 use crate::symbols::{
     ImportSlot, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
@@ -1460,7 +1461,7 @@ fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Ve
 
 fn sort_candidates(candidates: &mut Vec<(Va, Vec<u8>)>, budget: &mut Budget) -> Result<()> {
     budget.sort(candidates.len())?;
-    candidates.sort_unstable_by_key(|left| left.0);
+    sort_moving_by_key(candidates, budget, |left| left.0)?;
     budget.work(candidates.len() as u64)?;
     let mut last: Option<Va> = None;
     candidates.retain(|(vmt, _)| {
@@ -1685,7 +1686,7 @@ fn build_marks(
         }
     }
     budget.sort(marks.len())?;
-    marks.sort_unstable();
+    sort_by_key(&mut marks, budget, |&item| item)?;
     marks.dedup();
     Ok(marks)
 }

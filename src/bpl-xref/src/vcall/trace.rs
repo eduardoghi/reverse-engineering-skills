@@ -25,6 +25,7 @@ use crate::classes::{ClassId, ClassWorld};
 use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet, Reaching};
 use crate::images::ImageVa;
 use crate::locate::{Coverage, Exhaustion};
+use crate::sorting::sort_by_key;
 use crate::strings::safe_budgeted;
 use crate::symbols::ImportTarget;
 use crate::types::{
@@ -405,7 +406,7 @@ fn turns(analysis: &mut Analysis<'_, '_>, sites: &[Va]) -> Result<Vec<Turn>, Err
             turn.cost /= sites;
         }
     }
-    turns.sort_unstable();
+    sort_by_key(&mut turns, analysis.budget(), |&turn| turn)?;
     Ok(turns)
 }
 
@@ -554,7 +555,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
     ) -> Result<Option<Exhaustion>, AnalysisError> {
         let mut stop = None;
         analysis.budget().sort(asked.len())?;
-        asked.sort_unstable_by_key(|one| (one.function, one.site));
+        sort_by_key(asked, analysis.budget(), |one| (one.function, one.site))?;
         analysis.budget().work(asked.len() as u64)?;
         self.trace.functions += asked
             .chunk_by(|one, next| one.function == next.function)
@@ -1262,7 +1263,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 Err(cause) => return Ok(Err(cause)),
             }
         }
-        known.sort_unstable();
+        analysis.budget().sort(known.len())?;
+        sort_by_key(&mut known, analysis.budget(), |&item| item)?;
         Ok(Ok((!known.is_empty()).then_some(known)))
     }
 

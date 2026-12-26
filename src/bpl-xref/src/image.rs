@@ -8,6 +8,7 @@ use object::endian::{LittleEndian as LE, U16, U32};
 use object::{pe, pod};
 
 use crate::file_map::{self, FileMapping};
+use crate::sorting::sort_by_key;
 use crate::{Budget, Error, FileOffset, Result, Rva, Va};
 
 const MAX_SECTIONS: usize = 4096;
@@ -293,7 +294,7 @@ impl<'a> PeView<'a> {
             }
         }
         budget.sort(file_mappings.len())?;
-        file_mappings.sort_unstable_by_key(|entry| (entry.start, entry.rva));
+        sort_by_key(&mut file_mappings, budget, |entry| (entry.start, entry.rva))?;
         file_map::index(&mut file_mappings);
         Ok(Self {
             data,
@@ -709,7 +710,7 @@ fn parse_sections(
         });
     }
     budget.sort(sections.len())?;
-    sections.sort_unstable_by_key(|s| s.rva);
+    sort_by_key(&mut sections, budget, |s| s.rva)?;
     if sections
         .windows(2)
         .any(|pair| pair[0].rva.0 + pair[0].mapped_size > pair[1].rva.0)

@@ -54,6 +54,7 @@ use crate::locate::{
 };
 use crate::program::ProgramSet;
 use crate::sites::{BranchIndex, parent_exhaustion};
+use crate::sorting::{sort_by_key, sort_held, sort_room};
 use crate::strings::{StringCatalog, catalog, safe_budgeted};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::values::local::{LocalAnswer, LocalQuery, answer_locals};
@@ -907,6 +908,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         let paid = budget
             .sort(asked)
             .and_then(|()| budget.allocate(&mut waiting, asked))
+            .and_then(|()| budget.reserve(sort_room::<(K, u32)>(asked)))
             .and_then(|()| budget.allocate(&mut sites, asked))
             .and_then(|()| budget.allocate(&mut answers, asked.min(CLAIM_BATCH)))
             .and_then(|()| budget.allocate(&mut changed, asked));
@@ -921,7 +923,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
                 waiting.push((key, at));
             }
         }
-        waiting.sort_unstable();
+        sort_held(&mut waiting);
         sites.extend(waiting.iter().map(|&(key, _)| key));
         sites.dedup();
         // The positions in `keys` of one address.
@@ -1009,7 +1011,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.sort(keys.len())?;
         budget.work((keys.len() as u64).saturating_mul(LINEAR_PASSES))?;
         order.extend(0..u32::try_from(keys.len()).map_err(|_| Error::Limit("addresses"))?);
-        order.sort_unstable_by_key(|&at| keys[at as usize]);
+        sort_by_key(&mut order, budget, |&at| keys[at as usize])?;
         let distinct = usize::from(!order.is_empty())
             + order
                 .windows(2)
@@ -1126,7 +1128,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget
             .work((queries.len() as u64).saturating_mul(self.values.search_work(queries.len())))?;
         order.extend(0..u32::try_from(queries.len()).map_err(|_| Error::Limit("queries"))?);
-        order.sort_unstable_by_key(|&at| queries[at as usize]);
+        sort_by_key(&mut order, budget, |&at| queries[at as usize])?;
         let distinct = usize::from(!order.is_empty())
             + order
                 .windows(2)
@@ -1267,7 +1269,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.work((count as u64).saturating_mul(VALUE_PASSES))?;
         budget.work((count as u64).saturating_mul(self.values.search_work(count)))?;
         sites.extend_from_slice(queries);
-        sites.sort_unstable();
+        sort_by_key(&mut sites, budget, |&item| item)?;
         sites.dedup();
 
         self.ensure_session();
@@ -1347,7 +1349,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.work((count as u64).saturating_mul(VALUE_PASSES))?;
         budget.work((count as u64).saturating_mul(self.values.search_work(count)))?;
         sites.extend_from_slice(queries);
-        sites.sort_unstable();
+        sort_by_key(&mut sites, budget, |&item| item)?;
         sites.dedup();
 
         self.ensure_session();
@@ -1406,7 +1408,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget
             .work((queries.len() as u64).saturating_mul(self.values.search_work(queries.len())))?;
         sites.extend_from_slice(queries);
-        sites.sort_unstable();
+        sort_by_key(&mut sites, budget, |&item| item)?;
         sites.dedup();
 
         self.ensure_session();
@@ -1508,7 +1510,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.sort(keys.len())?;
         budget.work((keys.len() as u64).saturating_mul(2))?;
         distinct.extend(keys.iter().map(K::va));
-        distinct.sort_unstable();
+        sort_by_key(&mut distinct, budget, |&item| item)?;
         distinct.dedup();
         let mut per_site: Vec<AddressClaim<K::Site>> = Vec::new();
         self.funds

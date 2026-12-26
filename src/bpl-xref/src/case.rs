@@ -104,6 +104,7 @@ use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
 use crate::locate::{Coverage, Exhaustion, Place};
 use crate::sites::parent_exhaustion;
+use crate::sorting::{sort_by_key, sort_held, sort_moving_by_key, sort_room};
 use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound, safe_bytes};
 use crate::x86::{
     DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register, format_instruction,
@@ -425,7 +426,12 @@ fn answer_sites(
                 },
             });
         }
-        pending.sort_by_key(|&(start, _, position)| (start, position));
+        let sorted = sort_moving_by_key(pending, cfg.parent_mut(), |&(start, _, position)| {
+            (start, position)
+        });
+        if let (Err(error), [(_, _, first), ..]) = (sorted, &pending[..]) {
+            halt(&mut stop, sites[order[*first]], parent_resource(&error));
+        }
         for group in pending.chunk_by_mut(|first, second| first.0 == second.0) {
             let start = group[0].0;
             let flow = match stop {
@@ -557,13 +563,14 @@ fn answer_again<'a, 'b>(
     let mut counts: Vec<usize> = Vec::new();
     let paid = budget
         .sort(changed.len())
+        .and_then(|()| budget.reserve(sort_room::<u32>(changed.len())))
         .and_then(|()| budget.sort(changed.len()))
         .and_then(|()| budget.sort(sites.len()))
         .and_then(|()| budget.work(order.len() as u64))
         .and_then(|()| budget.allocate(&mut pending, changed.len()))
         .and_then(|()| budget.allocate(&mut again, order.len()))
         .and_then(|()| budget.allocate(&mut counts, order.len()));
-    changed.sort_unstable();
+    sort_held(&mut changed);
     let positions = || {
         (0..order.len()).filter(|&position| {
             u32::try_from(order[position]).is_ok_and(|at| changed.binary_search(&at).is_ok())
@@ -754,7 +761,7 @@ pub(crate) fn answers<'a, 'b>(
     budget.allocate(&mut order, sites.len())?;
     budget.sort(sites.len())?;
     order.extend(0..sites.len());
-    order.sort_by_key(|&at| sites[at]);
+    sort_by_key(&mut order, budget, |&at| sites[at])?;
     order.dedup_by_key(|at| sites[*at]);
     let mut distinct: Vec<Option<CaseOutcome>> = Vec::new();
     budget.allocate(&mut distinct, order.len())?;

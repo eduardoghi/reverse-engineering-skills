@@ -61,6 +61,7 @@ use crate::locate::Exhaustion;
 use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
+use crate::sorting::sort_by_key;
 use crate::types::{self, MissingSet, ObjectReader};
 use crate::{Budget, Error, FileTables, PeView, Va};
 
@@ -459,7 +460,7 @@ impl Asked {
         let mut distinct: Vec<Va> = Vec::new();
         budget.allocate(&mut distinct, sites.len())?;
         distinct.extend_from_slice(sites);
-        distinct.sort_unstable();
+        sort_by_key(&mut distinct, budget, |&item| item)?;
         distinct.dedup();
         let mut places: Vec<usize> = Vec::new();
         budget.allocate(&mut places, sites.len())?;
@@ -471,7 +472,7 @@ impl Asked {
         let mut ascending: Vec<usize> = Vec::new();
         budget.allocate(&mut ascending, sites.len())?;
         ascending.extend_from_slice(&places);
-        ascending.sort_unstable();
+        sort_by_key(&mut ascending, budget, |&item| item)?;
         Ok(Self {
             distinct,
             places,

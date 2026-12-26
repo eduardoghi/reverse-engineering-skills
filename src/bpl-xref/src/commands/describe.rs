@@ -37,6 +37,7 @@ use crate::analysis::{Analysis, AnalysisError, Attribution, Enumeration, Refusal
 use crate::cfg::CfgResource;
 use crate::claim::{AddressClaim, Gap, Link, OperandClaim, OperandSite, OwnerClaim, Weakness};
 use crate::locate::{Exhaustion, Strength};
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{
     StringCatalog, budgeted_sort, for_each_section_bytes, in_code, safe_budgeted,
 };
@@ -82,7 +83,9 @@ impl Plan {
         }
         let end = self.references.len();
         budget.sort(end - start)?;
-        self.references[start..end].sort_unstable_by_key(|reference| reference.site);
+        sort_by_key(&mut self.references[start..end], budget, |reference| {
+            reference.site
+        })?;
         budget.push(&mut self.pieces, Piece::References { start, end })
     }
 
@@ -263,7 +266,7 @@ fn not_analyzed(
     budget.allocate(&mut distinct, sites.len())?;
     budget.sort(sites.len())?;
     distinct.extend(sites.iter().map(|site| site.site));
-    distinct.sort_unstable();
+    sort_by_key(&mut distinct, budget, |&item| item)?;
     distinct.dedup();
     let mut attribution = Attribution::default();
     attribution.owners.not_analyzed = distinct.len() as u64;
@@ -589,7 +592,7 @@ fn prologues(image: &PeView<'_>, budget: &mut Budget) -> Result<Prologues> {
         Ok(())
     })?;
     budget.sort(sections.len())?;
-    sections.sort_unstable_by_key(|&(rva, _)| rva);
+    sort_moving_by_key(&mut sections, budget, |&(rva, _)| rva)?;
     Ok(sections)
 }
 

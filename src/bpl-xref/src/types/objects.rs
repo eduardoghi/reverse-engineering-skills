@@ -21,6 +21,7 @@ use crate::dataflow::{Origin, Reaching};
 use crate::images::ImageVa;
 use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposing};
+use crate::sorting::sort_by_key;
 use crate::values::{AskedValue, Trace, doubt};
 use crate::{Budget, Result, Rva, Va};
 use iced_x86::Register;
@@ -280,7 +281,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             }
         }
         budget.sort(self.users.len())?;
-        self.users.sort_unstable();
+        sort_by_key(&mut self.users, budget, |&item| item)?;
         // The last one is looked at first.
         self.pending.extend((0..origins.len() as u32).rev());
         Ok(())
@@ -320,10 +321,9 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         }
         budget.sort(self.stopped.len())?;
         let answers = &self.answers;
-        self.stopped.sort_unstable_by_key(|&(id, at)| {
-            crate::look();
+        sort_by_key(&mut self.stopped, budget, |&(id, at)| {
             (std::cmp::Reverse(answers.get(id).distance()), at)
-        });
+        })?;
         // The first reason to get to a definition is the one that it has.
         for reason in 0..self.stopped.len() {
             budget.work(1)?;

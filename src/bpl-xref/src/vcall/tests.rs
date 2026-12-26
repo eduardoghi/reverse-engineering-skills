@@ -2401,7 +2401,10 @@ fn the_order_of_the_rows_has_its_memory() {
     // A list that grows by doubling is paid for at each size, from 4 on.
     let grown = 2 * CLASSES - 4;
     let kept = grown * (size_of::<lists::Row<'_, '_>>() + size_of::<crate::slots::SlotTarget>());
-    let sorting = write::sorting_memory(CLASSES);
+    // The rows are put in one order to join the equal ones, which takes half
+    // of them more, and in another for the text.
+    let half = CLASSES / 2 * size_of::<lists::Row<'_, '_>>();
+    let sorting = half as u64 + write::sorting_memory(CLASSES);
     let more = memory(listed) - memory(empty);
     assert!(
         more.abs_diff(kept as u64 + sorting) < 1024,

@@ -15,6 +15,7 @@ use crate::cfg::search_work;
 use crate::dataflow::{DefSite, DegradeCause, HypothesisSet, Origin, Reaching};
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
+use crate::sorting::sort_by_key;
 use crate::{Budget, Error, Result, Va};
 
 /// A register asked at a point, with the hypotheses of reaching it. Who gets to the point has
@@ -92,7 +93,7 @@ impl Trace {
         super::grow(budget, &mut self.asked, asked.len())?;
         self.asked.extend(asked);
         std::mem::swap(&mut self.origins, origins);
-        self.origins.sort_unstable_by_key(|&(site, _)| site);
+        sort_by_key(&mut self.origins, budget, |&(site, _)| site)?;
         Ok(())
     }
 

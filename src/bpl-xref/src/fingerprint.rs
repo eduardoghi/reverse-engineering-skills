@@ -35,6 +35,7 @@ use crate::claim::{FlowDoubt, Weakness};
 use crate::code_index::CodeIndex;
 use crate::hash_bytes::{charge_growth, table_bytes};
 use crate::sha256::Sha256;
+use crate::sorting::sort_by_key;
 use crate::strings::{self, LiteralSpan, safe_budgeted};
 use crate::symbols::{ExportKind, ImportTarget};
 use crate::x86::{Instruction, Mnemonic, OperandKind};
@@ -441,10 +442,21 @@ impl<'a> Fingerprinter<'a> {
             }
             let mut frame = stack.pop().expect("a frame is open");
             let start = chain.pop().expect("a frame is in the chain");
+            if failed.is_none() {
+                let budget = analysis.budget();
+                let sorted = budget
+                    .sort(frame.tokens.len())
+                    .and_then(|()| sort_by_key(&mut frame.tokens, budget, |token| token.0));
+                if let Err(error) = sorted {
+                    failed = Some(Partial {
+                        callee: None,
+                        cause: budget_cause(&error)?,
+                    });
+                }
+            }
             let outcome = match failed {
                 Some(partial) => Err(partial),
                 None => {
-                    frame.tokens.sort_unstable_by_key(|&(callee, _)| callee);
                     let lines = if stack.is_empty() { lines.take() } else { None };
                     self.final_pass(analysis, &frame.key, &frame.tokens, lines)?
                 }
@@ -627,7 +639,7 @@ impl<'a> Fingerprinter<'a> {
         let mut found = reached.found;
         let budget = analysis.budget();
         let charged = budget.sort(found.len()).and_then(|()| {
-            found.sort_unstable();
+            sort_by_key(&mut found, budget, |&item| item)?;
             keep(&mut self.reach, (start, depth), found, budget)
         });
         Ok(match charged {
@@ -1036,7 +1048,7 @@ fn read_flow<'i>(
             .filter(|&rva| rva != 0),
     );
     budget.sort(scratch.handlers.len())?;
-    scratch.handlers.sort_unstable();
+    sort_by_key(&mut scratch.handlers, budget, |&item| item)?;
     scratch.handlers.dedup();
     scratch.stubs.clear();
     budget.allocate(&mut scratch.stubs, 2 * scratch.handlers.len())?;
@@ -1065,7 +1077,7 @@ fn read_flow<'i>(
     }
     let budget = cfg.parent_mut();
     budget.sort(scratch.stubs.len())?;
-    scratch.stubs.sort_unstable_by_key(|stub| stub.address);
+    sort_by_key(&mut scratch.stubs, budget, |stub| stub.address)?;
     scratch.stubs.dedup_by_key(|stub| stub.address);
     Ok(())
 }

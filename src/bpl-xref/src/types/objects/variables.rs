@@ -14,6 +14,7 @@ use crate::images::{CellTarget, ImageTables, ImageVa};
 use crate::methods::bytes_at;
 use crate::program::{ProgramSet, Supposing};
 use crate::rtti::section_work;
+use crate::sorting::sort_by_key;
 use crate::symbols::{ImportSlot, Relocations, TableState};
 use crate::types::{Alt, Class, TypeEvidence};
 use crate::x86::{CodeSize, DecodeError, Decoder, FlowControl, GprMask, Instruction};
@@ -195,7 +196,7 @@ impl ObjectReader<'_, '_, '_> {
             budget.push(&mut uses, (class, call, proven))?;
         }
         budget.sort(uses.len())?;
-        uses.sort_unstable_by_key(|&(class, call, _)| (class, call));
+        sort_by_key(&mut uses, budget, |&(class, call, _)| (class, call))?;
         // Only a use that is proven gives a class, and any other one can deny
         // it.
         let (mut found, mut other): (Option<Uses>, Option<Uses>) = (None, None);
@@ -285,7 +286,7 @@ impl<'a> Places<'a> {
                 places.clear();
             }
             budget.sort(places.len())?;
-            places.sort_unstable();
+            sort_by_key(&mut places, budget, |&place| place)?;
         }
         Ok(Self {
             image,

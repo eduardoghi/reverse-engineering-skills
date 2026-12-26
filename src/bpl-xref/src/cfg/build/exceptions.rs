@@ -939,7 +939,7 @@ impl<'a> Builder<'a, '_, '_> {
             )?;
             push_accounted(&mut set.targets, handler, self.budget, &mut self.temp_bytes)?;
         }
-        set.targets[first..].sort_unstable();
+        self.sort_counted(&mut set.targets[first..])?;
         let mut write = first;
         for read in first..set.targets.len() {
             if write == first || set.targets[read] != set.targets[write - 1] {

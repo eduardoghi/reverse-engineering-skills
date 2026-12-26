@@ -3,7 +3,7 @@
 //! The `case` maps of synthetic jumps, structural, read from the bytes, and
 //! refused, with the text the command prints.
 
-use bpl_xref::analysis::Analysis;
+use bpl_xref::analysis::{Analysis, AnalysisError};
 use bpl_xref::case::{
     Arithmetic, CaseEvidence, CaseOutcome, CaseReport, UnknownArithmetic, case_maps, parse_site,
     run_case,
@@ -2235,4 +2235,46 @@ fn a_quota_at_the_name_of_a_target_ends_at_a_line() {
         }
     }
     assert!(cut > 50, "{cut}");
+}
+
+/// The memory that ends when the sites are put by flow is a quota, as that of a
+/// flow is, and not a failure of the flows.
+#[test]
+fn the_memory_that_ends_at_the_order_of_the_flows_is_a_quota() {
+    // Many jumps of one flow, so that their order takes more memory than what
+    // reading the last of them needs for a while.
+    const JUMPS: u32 = 600;
+    let mut pe = Pe::new();
+    pe.code(0x1000, &[0x55, 0x8b, 0xec]);
+    let mut sites = Vec::new();
+    for at in 0..JUMPS {
+        // test al, 1; je the next one; jmp [eax*4+table]
+        let rva = 0x1003 + 11 * at;
+        pe.code(rva, &[0xa8, 0x01, 0x74, 0x07, 0xff, 0x24, 0x85]);
+        pe.code(rva + 7, &(va(0x2f00).0 as u32).to_le_bytes());
+        sites.push(va(rva + 4));
+    }
+    pe.code(0x1003 + 11 * JUMPS, &[0x5d, 0xc3]);
+    let data = pe.build();
+    let run = |memory_bytes| {
+        let mut budget = Budget::new(Limits {
+            memory_bytes,
+            ..Limits::default()
+        });
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, CfgLimits::default());
+        let stop = case_maps(&mut analysis, &sites).map(|report| report.stopped_at);
+        drop(analysis);
+        (stop, budget.used().memory_bytes)
+    };
+    let (stop, used) = run(Limits::default().memory_bytes);
+    assert_eq!(stop.unwrap(), None);
+    let mut refused = 0;
+    for memory_bytes in (used / 2..used).step_by(1_024) {
+        if let Err(error) = run(memory_bytes).0 {
+            assert!(!matches!(error, AnalysisError::Flow(_)), "{error:?}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
 }

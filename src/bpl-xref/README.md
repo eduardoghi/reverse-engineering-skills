@@ -165,7 +165,9 @@ The export names that `str` and `calls` read are paid too. The list of the
 exports around a site pays each name before classifying it, whether or not it is
 listed. A resourcestring line of `str` pays each search before making it, of its
 id among the texts and the records and, for each record, of its export name and
-of its references.
+of its references. The records of an id come in the order in which the scan of the
+relocations, or of the aligned pairs without them, finds them. The Python
+reference takes the relocations from a set.
 
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
@@ -1071,6 +1073,11 @@ site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` ma
   tested at the sizes around each growth. The layout is not one that the
   standard library promises, so those tests are what a new toolchain has to
   pass.
+- `Budget::sort` charges `n` items `n * (log2(n) + 1)` units, with the logarithm
+  rounded down, before their sort runs. The merge of `src/sorting.rs` never
+  compares more than that, whatever the order of the items. A list of more than
+  33 items out of order also takes up to the memory of half of it, and a list
+  whose items own memory takes four bytes for each. Both are charged first.
 
 Sources for the mapping policy are Microsoft's format, the Corkami samples and
 the Wine implementation, with repository fixtures and real Delphi binaries as
@@ -2012,7 +2019,9 @@ that point a batch never fails for a quota. Its working memory is reserved as
 temporary CFG memory in two parts, the order and slot of every requested
 address (8 bytes each) and, once the batch is sorted, the planning of every
 distinct address, so repeated addresses are planned once. Both sorts are
-charged before they run. When a reservation or a sort charge does not fit,
+charged before they run, and one of more than 33 items out of order holds up to
+the memory of half of them more while it runs. When a reservation or a sort
+charge does not fit,
 every code address is answered `Budget` and every other address `NotCode`, as
 a single query with the same quota would answer, and the working memory is
 released after every working buffer is dropped. The addresses examined again
@@ -2240,7 +2249,8 @@ of two claims, 4 bytes of order and the query itself (8 bytes for an address,
 16 for a branch or operand site). On 64-bit targets that is 236 bytes for
 `claims`, 244 for `branch_claims`, 212 for `operand_claims` and 108 for
 `owner_claims`, and the buffer is fixed at 128 answers (14 KiB, or 12 KiB for
-`operand_claims`). The
+`operand_claims`). Queries out of order take up to 2 bytes more each, for their
+sort. The
 queries are deduplicated and sorted, then
 asked in batches of `CLAIM_BATCH` (128) in ascending order. The first batch
 with a query whose claim has a refusal, or that the parent refused as a

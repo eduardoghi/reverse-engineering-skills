@@ -17,6 +17,7 @@ use crate::cfg::search_work;
 use crate::dataflow::{EAX, ECX, EDX, ESP, Gpr, HypothesisSet};
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
+use crate::sorting::sort_by_key;
 use crate::values::{Atom, Evidence, Location, Point, VALUE_BATCH, Value, ValueAnswer, ValueQuery};
 use crate::{Budget, Va};
 
@@ -318,7 +319,7 @@ impl Analysis<'_, '_> {
             level.clear();
             std::mem::swap(&mut level, &mut search.next);
             self.budget().sort(level.len())?;
-            level.sort_unstable();
+            sort_by_key(&mut level, self.budget(), |&item| item)?;
             asked.clear();
             for &(callee, param) in &level {
                 let first = search.seen.len() == 1;
@@ -338,7 +339,9 @@ impl Analysis<'_, '_> {
                 }
             }
             self.budget().sort(asked.len())?;
-            asked.sort_unstable_by_key(|one| (one.query, one.callee, one.param));
+            sort_by_key(&mut asked, self.budget(), |one| {
+                (one.query, one.callee, one.param)
+            })?;
             let mut from = 0;
             while from < asked.len() {
                 // A function is analysed once for all its questions.

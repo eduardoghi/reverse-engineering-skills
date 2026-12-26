@@ -4,6 +4,7 @@ use memchr::memmem;
 
 use crate::code_index::sort_bound;
 use crate::resources::Resources;
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::symbols::{ExportTable, ExportTarget, Relocations, TableIssue, TableState, TableStatus};
 use crate::unicode_printable::is_printable;
 use crate::{Budget, Error, PeView, Result, Rva, Va};
@@ -531,10 +532,10 @@ fn relocation_samples(
         })?;
     }
     budget.sort(samples.targets.len())?;
-    samples.targets.sort_unstable();
+    sort_by_key(&mut samples.targets, budget, |&item| item)?;
     samples.targets.dedup();
     budget.sort(samples.handlers.len())?;
-    samples.handlers.sort_unstable();
+    sort_by_key(&mut samples.handlers, budget, |&item| item)?;
     samples.handlers.dedup();
     Ok(samples)
 }
@@ -977,10 +978,12 @@ fn resource_strings(
     }
     budget.sort(texts.len())?;
     // For a repeated language the last table in the file wins.
-    texts.sort_unstable_by_key(|text| (text.id, text.language, Reverse(text.sequence)));
+    sort_moving_by_key(&mut texts, budget, |text| {
+        (text.id, text.language, Reverse(text.sequence))
+    })?;
     texts.dedup_by(|a, b| a.id == b.id && a.language == b.language);
     budget.sort(texts.len())?;
-    texts.sort_unstable_by_key(|text| (text.id, text.language));
+    sort_moving_by_key(&mut texts, budget, |text| (text.id, text.language))?;
     Ok((texts, ranges))
 }
 
@@ -998,7 +1001,7 @@ fn records_from_candidates(
         }
     }
     budget.sort(records.len())?;
-    records.sort_unstable_by_key(|&(id, _)| id);
+    sort_by_key(&mut records, budget, |&(id, _)| id)?;
     Ok(records)
 }
 
@@ -1008,7 +1011,7 @@ fn common_module(candidates: &[(i64, u32, Va)], budget: &mut Budget) -> Result<O
         budget.push(&mut modules, (module, index))?;
     }
     budget.sort(modules.len())?;
-    modules.sort_unstable();
+    sort_by_key(&mut modules, budget, |&item| item)?;
     let mut best: Option<(u32, usize, usize)> = None;
     let mut index = 0;
     while index < modules.len() {
@@ -1043,7 +1046,7 @@ pub(crate) fn export_names_by_rva<'a>(
         }
     }
     budget.sort(names.len())?;
-    names.sort_unstable_by_key(|&(rva, index, _)| (rva, index));
+    sort_by_key(&mut names, budget, |&(rva, index, _)| (rva, index))?;
     Ok(names)
 }
 
@@ -1467,6 +1470,20 @@ mod tests {
             });
             assert_eq!((items, compared), (heap, 2 * (levels - 1)));
         }
+    }
+
+    /// The records of one identifier stay in the order of their addresses. The
+    /// list is longer than those that an unstable sort leaves in order too.
+    #[test]
+    fn the_records_of_an_identifier_keep_their_order() {
+        let candidates: Vec<_> = (0..60u32)
+            .map(|at| (i64::from(at % 3), 1, Va(0x1000 + u64::from(at))))
+            .collect();
+        let records = records_from_candidates(candidates, &mut Budget::default()).unwrap();
+        let expected: Vec<_> = (0..3)
+            .flat_map(|id| (0..20).map(move |at| (id, Va(0x1000 + 3 * at + id as u64))))
+            .collect();
+        assert_eq!(records, expected);
     }
 
     #[test]

@@ -86,6 +86,7 @@ use crate::cfg::{
     sort_work,
 };
 use crate::locate::Exhaustion;
+use crate::sorting::sort_held;
 use crate::x86::Instruction;
 use crate::{PeView, Va};
 
@@ -605,6 +606,18 @@ pub(super) struct Solved {
     pub(super) visits: u64,
 }
 
+/// Temporary bytes of each register asked, for what the pass reads there and then for its loads,
+/// whose sort takes the memory of half of their list more.
+const ASKED_BYTES: u64 = {
+    let read = size_of::<Option<(u32, Held, bool)>>();
+    let loads = (DEFINITIONS + DEFINITIONS / 2) * size_of::<u32>();
+    if read > loads {
+        read as u64
+    } else {
+        loads as u64
+    }
+};
+
 /// Temporary bytes of [`solve_definitions`] for `blocks` blocks and `asked` registers.
 pub(super) fn solver_bytes(blocks: u64, asked: u64) -> u64 {
     // The order of the visits and its search, the queue and its marks.
@@ -613,7 +626,7 @@ pub(super) fn solver_bytes(blocks: u64, asked: u64) -> u64 {
     let per_block = size_of::<Effect>() + size_of::<Entry>() + order + stacks;
     blocks
         .saturating_mul(per_block as u64)
-        .saturating_add(asked.saturating_mul(size_of::<Option<(u32, Held, bool)>>() as u64))
+        .saturating_add(asked.saturating_mul(ASKED_BYTES))
 }
 
 /// The definitions at every asked register of `program`, `None` where nothing starts or no
@@ -692,8 +705,8 @@ pub(super) fn follow_loads(
     out: &mut Vec<Loaded>,
     meter: &mut dyn Meter,
 ) -> Result<(), Exhaustion> {
-    // In the bytes that the pass had for what it read at each register asked, freed before.
-    const { assert!(DEFINITIONS * size_of::<u32>() <= size_of::<Option<(u32, Held, bool)>>()) };
+    // In the bytes that the pass reserved for each register asked, those of what it read there
+    // being free again.
     let mut loads: Vec<u32> = Vec::with_capacity(most_loads(found.len()));
     for found in found {
         meter.charge(1)?;
@@ -715,7 +728,7 @@ pub(super) fn follow_loads(
         }
     }
     meter.charge(sort_work(loads.len()))?;
-    loads.sort_unstable();
+    sort_held(&mut loads);
     loads.dedup();
 
     let mut loads = loads.into_iter().peekable();

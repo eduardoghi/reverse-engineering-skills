@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::mem::size_of;
 use std::ops::Range;
 
 use memchr::{memchr_iter, memmem};
@@ -23,9 +22,10 @@ use crate::dfm::{DfmForm, json_form, list_line, read_forms, safe_text, text_line
 use crate::events::EventResolver;
 use crate::hash_bytes::charge_growth;
 use crate::rtti::{
-    ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, PublishedMethod, enumerated_types,
-    identifier, imported_class, method_target,
+    ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, enumerated_types, identifier,
+    imported_class, method_target,
 };
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{
     CatalogLiteral, LiteralTexts, Runs, StringCatalog, all_literals, budgeted_sort, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
@@ -978,7 +978,7 @@ fn group_refs(refs: Vec<(bool, Va, Va)>, budget: &mut Budget) -> Result<RefGroup
         budget.push(&mut pairs, (target, code, site))?;
     }
     budget.sort(pairs.len())?;
-    pairs.sort_unstable_by_key(|&(target, _, site)| (target, site));
+    sort_by_key(&mut pairs, budget, |&(target, _, site)| (target, site))?;
     budget.work(pairs.len() as u64)?;
     pairs.dedup();
     let mut groups: RefGroups = Vec::new();
@@ -1219,7 +1219,7 @@ fn resource_plan<'a>(
         }
     }
     budget.sort(wanted.len())?;
-    wanted.sort_unstable();
+    sort_by_key(&mut wanted, budget, |&item| item)?;
     budget.work(wanted.len() as u64)?;
     wanted.dedup();
     Ok((matches, wanted))
@@ -1338,7 +1338,7 @@ fn range_literals(
         targets = range_targets_absent(image, lo, hi, budget)?;
     }
     budget.sort(targets.len())?;
-    targets.sort_unstable();
+    sort_by_key(&mut targets, budget, |&item| item)?;
     budget.work(targets.len() as u64)?;
     targets.dedup();
     let mut literals = Vec::new();
@@ -1552,9 +1552,8 @@ pub fn run_vmt<W: Write>(
                 if methods.is_empty() && fields.is_empty() {
                     continue;
                 }
-                budget.reserve(methods.len().saturating_mul(size_of::<PublishedMethod>()) as u64)?;
                 budget.sort(methods.len())?;
-                methods.sort_by_key(|method| method.code);
+                sort_moving_by_key(&mut methods, budget, |method| method.code)?;
                 budgeted_sort(
                     &mut fields,
                     budget,

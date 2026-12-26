@@ -17,6 +17,7 @@ use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
 use crate::rtti::section_work;
 use crate::slots::{Bound, Path, Receiver, SlotReader, SlotTarget};
+use crate::sorting::{sort_by_key, sort_with};
 use crate::symbols::{ExportTarget, ImportTarget};
 use crate::types::{ClassSymbol, SymbolId, Symbols};
 use crate::{Budget, ClassEntry, Error, Rva, Va};
@@ -351,7 +352,7 @@ impl<'s, 'a> Lists<'s, 'a> {
         budget.sort(wanted.len())?;
         let looks = 4 * wanted.len() as u64;
         budget.work(looks * search_work(wanted.len()))?;
-        wanted.sort_unstable();
+        sort_by_key(&mut wanted, budget, |&item| item)?;
         if wanted.is_empty() {
             return Ok(());
         }
@@ -464,18 +465,15 @@ impl<'s, 'a> Lists<'s, 'a> {
         // 255.
         budget.sort(rows.len())?;
         budget.sort(rows.len())?;
-        rows.sort_unstable_by(|a, b| {
-            let key = |row: &Row<'s, 'a>| {
-                (
-                    row.target.code,
-                    module(modules, row.vmt.image),
-                    row.class,
-                    path_order(row.target.path),
-                    row.vmt,
-                )
-            };
-            key(a).cmp(&key(b))
-        });
+        sort_by_key(rows, budget, |row| {
+            (
+                row.target.code,
+                module(modules, row.vmt.image),
+                row.class,
+                path_order(row.target.path),
+                row.vmt,
+            )
+        })?;
         let mut kept = start;
         for at in start..self.rows.len() {
             let row = self.rows[at];
@@ -524,10 +522,12 @@ impl<'s, 'a> Lists<'s, 'a> {
             }
         }
         budget.sort(self.missing.len())?;
-        self.missing.sort_unstable_by(|a, b| {
-            let lower = |name: &&'a [u8]| name.iter().map(u8::to_ascii_lowercase);
-            lower(a).cmp(lower(b))
-        });
+        let lower = |name: &&'a [u8]| name.iter().map(u8::to_ascii_lowercase);
+        sort_with(
+            &mut self.missing,
+            |a, b| lower(a).lt(lower(b)),
+            |room, half| budget.allocate(room, half),
+        )?;
         self.missing.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         Ok(())
     }
@@ -569,7 +569,7 @@ impl Names {
                     held.push((rva, at as u32));
                 }
             }
-            held.sort_unstable();
+            sort_by_key(&mut held, budget, |&item| item)?;
             held.dedup_by_key(|&mut (rva, _)| rva);
             exports.push(held);
         }

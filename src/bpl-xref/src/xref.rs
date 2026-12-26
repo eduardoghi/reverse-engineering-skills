@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::cfg::search_work;
+use crate::sorting::sort_by_key;
 use crate::strings::{for_each_section_bytes, in_code};
 use crate::symbols::{Relocations, TableState, TableStatus};
 use crate::{Budget, Error, PeView, Result, Va};
@@ -36,7 +37,7 @@ impl ReferenceIndex {
             });
         }
         budget.sort(entries.len())?;
-        entries.sort_unstable();
+        sort_by_key(&mut entries, budget, |&item| item)?;
         entries.dedup();
         Ok(Self {
             source: ReferenceSource::Relocation,
@@ -104,7 +105,7 @@ impl ReferenceIndex {
             }
         }
         budget.sort(refs.len())?;
-        refs.sort_unstable_by_key(|&(site, _)| site);
+        sort_by_key(&mut refs, budget, |&(site, _)| site)?;
         budget.work(refs.len() as u64)?;
         refs.dedup();
         Ok(refs)
@@ -160,7 +161,7 @@ impl ReferenceIndex {
             return Ok(());
         }
         budget.sort(missing.len())?;
-        missing.sort_unstable();
+        sort_by_key(&mut missing, budget, |&item| item)?;
         missing.dedup();
         let mut prepared: Vec<(Va, Vec<Va>)> = Vec::new();
         for &target in &missing {
@@ -185,18 +186,28 @@ impl ReferenceIndex {
         })?;
         for (_, sites) in &mut prepared {
             budget.sort(sites.len())?;
-            sites.sort_unstable();
+            sort_by_key(sites, budget, |&item| item)?;
             budget.work(sites.len() as u64)?;
             sites.dedup();
         }
-        let final_len = self.cache.len().saturating_add(prepared.len());
-        budget.allocate(&mut self.cache, final_len)?;
-        budget.work(prepared.len() as u64)?;
-        budget.sort(final_len)?;
-        for entry in prepared {
-            self.cache.push(entry);
+        // Nothing is refused once the cache changes, so it stays in order. Both
+        // lists are, and the last one of the two goes to the last free place.
+        let mut before = self.cache.len();
+        let all = before.saturating_add(prepared.len());
+        budget.allocate(&mut self.cache, all)?;
+        budget.work(all as u64)?;
+        self.cache.resize_with(all, || (Va(0), Vec::new()));
+        for place in (0..all).rev() {
+            let Some(next) = prepared.last() else {
+                break;
+            };
+            if before > 0 && self.cache[before - 1].0 > next.0 {
+                before -= 1;
+                self.cache.swap(before, place);
+            } else if let Some(next) = prepared.pop() {
+                self.cache[place] = next;
+            }
         }
-        self.cache.sort_unstable_by_key(|&(key, _)| key);
         Ok(())
     }
 
@@ -250,4 +261,58 @@ fn place_of(targets: &[Va], value: Va) -> Option<usize> {
 fn looked_at(entry: &(Va, Vec<Va>)) -> Va {
     crate::look();
     entry.0
+}
+
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/locate_images.rs"]
+mod locate_images;
+
+#[cfg(test)]
+mod tests {
+    use super::locate_images::Pe;
+    use super::*;
+
+    /// Prepares `targets` with `cached` others already in the cache, and gives
+    /// the work of it and the looks at the lists.
+    fn prepare(cached: u64, targets: u64) -> (u64, u64) {
+        let data = Pe::new().build();
+        let mut budget = Budget::default();
+        let image = PeView::parse(&data, &mut budget).unwrap();
+        let mut index = ReferenceIndex::build(&image, &mut budget).unwrap();
+        assert_eq!(index.source(), ReferenceSource::CodeScan);
+        // No bytes of the image have these values, and the zeros are below.
+        let list = |from: u64, count: u64| -> Vec<Va> {
+            (0..count)
+                .map(|at| Va(0xf000_0000 + from + 2 * at))
+                .collect()
+        };
+        index
+            .prepare_targets(&image, &list(1, cached), &mut budget)
+            .unwrap();
+        let before = budget.used().work;
+        crate::LOOKED.set(0);
+        index
+            .prepare_targets(&image, &list(0, targets), &mut budget)
+            .unwrap();
+        assert!(index.cache_is_sorted());
+        (budget.used().work - before, crate::LOOKED.get())
+    }
+
+    /// Every byte of the code pays for the looks at the targets that its search
+    /// makes, and the join of the two lists for each entry of both.
+    #[test]
+    fn a_scan_pays_for_its_looks_and_for_its_place_in_the_cache() {
+        for targets in [1u64, 2, 3, 4, 7, 8, 200] {
+            let (alone, looked) = prepare(0, targets);
+            assert!(looked <= alone, "{targets}: {looked} for {alone}");
+            for cached in [1u64, 7, 300] {
+                let searches = search_work(cached as usize) - search_work(0);
+                assert_eq!(
+                    prepare(cached, targets).0 - alone,
+                    targets * searches + cached
+                );
+            }
+        }
+    }
 }

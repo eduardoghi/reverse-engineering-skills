@@ -1156,8 +1156,10 @@ mod tests {
             assert_eq!(names.len(), listed);
             let walk = u64::from(NAMES) * (1 + search);
             assert_eq!(budget.used().work, walk + sorting.used().work);
-            assert!(looked() <= u64::from(NAMES) * search, "{}", looked());
-            assert_eq!(looked() == 0, forwarders == 0);
+            // The names are in order, which takes one comparison for each pair.
+            let searched = looked() - (listed as u64 - 1);
+            assert!(searched <= u64::from(NAMES) * search, "{searched}");
+            assert_eq!(searched == 0, forwarders == 0);
 
             if forwarders == 0 {
                 continue;

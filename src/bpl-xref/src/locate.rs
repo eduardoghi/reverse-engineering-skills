@@ -62,10 +62,10 @@ use std::borrow::Cow;
 use std::mem::size_of;
 
 use crate::cfg::{
-    BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind, ExceptionFrame,
-    FRAME_CONT_UNREACHED, FaultSite, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus,
-    InstructionAt, OverlapResolution, PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
-    search_work, sort_work,
+    BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, CfgStop, DataKind,
+    ExceptionFrame, FRAME_CONT_UNREACHED, FaultSite, Flow, FlowCache, FlowKey, FlowOptions,
+    FlowStatus, InstructionAt, OverlapResolution, PartialReason, RedecodeKind, UnresolvedReason,
+    WorkKind, search_work, sort_work,
 };
 use crate::claim::{
     self, AddressClaim, BranchSite, Candidate, ClaimQuery, Encoded, Evidence, OperandClaim,
@@ -73,6 +73,7 @@ use crate::claim::{
 };
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
+use crate::sorting::sort_with;
 use crate::symbols::{ExportKind, ExportTable, ImportSlot, ImportTable, ImportTarget, TableState};
 use crate::{Budget, ClassIndex, CodeClass, Error, PeView, Result, Rva, Va};
 
@@ -1428,11 +1429,8 @@ impl<'a> Locator<'a> {
         };
         // Without the sorting work, every address is answered from its place.
         budget.charge_work(sort_work(count), WorkKind::Query)?;
-        // Unstable sorts work in place, so the reservation covers them. The
-        // order among equal addresses does not matter, since they share one
-        // planned entry.
         let mut order: Vec<u32> = (0..len).collect();
-        order.sort_unstable_by_key(|&at| va_at(at as usize).0);
+        sort_in_temp(&mut order, budget, |&at| va_at(at as usize).0)?;
         let addresses = usize::from(!order.is_empty())
             + order
                 .windows(2)
@@ -1660,7 +1658,7 @@ impl<'a> Locator<'a> {
     ) -> std::result::Result<(), CfgError> {
         // Each address has distinct candidate positions, so the key is unique.
         budget.charge_work(sort_work(members.len()), WorkKind::Query)?;
-        members.sort_unstable_by_key(|member| (member.position, member.planned));
+        sort_in_temp(members, budget, |member| (member.position, member.planned))?;
         let mut group = 0usize;
         while group < members.len() {
             let position = members[group].position;
@@ -2259,6 +2257,31 @@ fn decide_owner(examined: &Examined<'_>) -> Owner {
     Owner::NotRecovered {
         nearest: examined.seen.first().map(|seen| seen.start),
     }
+}
+
+/// Sorts `items` by `key`, which the caller paid with [`sort_work`], with the
+/// room of the sort held while it lasts.
+fn sort_in_temp<T: Copy, K: Ord>(
+    items: &mut [T],
+    budget: &mut CfgBudget<'_>,
+    key: impl Fn(&T) -> K,
+) -> std::result::Result<(), CfgStop> {
+    let mut held = 0;
+    let sorted = sort_with(
+        items,
+        |a, b| key(a) < key(b),
+        |room, half| {
+            let bytes = (half * size_of::<T>()) as u64;
+            budget.reserve_temp(bytes)?;
+            held = bytes;
+            room.reserve_exact(half);
+            Ok(())
+        },
+    );
+    if held > 0 {
+        budget.release_temp(held, FaultSite::LocatorBatch);
+    }
+    sorted
 }
 
 #[cfg(test)]

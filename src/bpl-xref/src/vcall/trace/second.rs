@@ -13,6 +13,7 @@ use crate::classes::ClassWorld;
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
+use crate::sorting::sort_by_key;
 use crate::types::ObjectReader;
 use crate::vcall::passed::{self, Needs, Said};
 use crate::vcall::write::step_bytes;
@@ -235,7 +236,9 @@ impl Second {
             return Err(Error::Malformed("callers without the types").into());
         };
         analysis.budget().sort(asked.len())?;
-        asked.sort_unstable_by_key(|one| (one.function, one.site));
+        sort_by_key(&mut asked, analysis.budget(), |one| {
+            (one.function, one.site)
+        })?;
         let queries = asked
             .iter()
             .map(|one| (one.function, one.site, one.call.base));
