@@ -23,9 +23,9 @@ use crate::cfg::{RelocationIndex, search_work};
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt};
 use crate::classes::{ClassId, ClassWorld};
 use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet, Reaching};
-use crate::events::safe_budgeted;
 use crate::images::ImageVa;
 use crate::locate::{Coverage, Exhaustion};
+use crate::strings::safe_budgeted;
 use crate::symbols::ImportTarget;
 use crate::types::{
     Alt, Class, Declaration, ObjectReader, Passed, Source, Sources, Through, Type, Uses, Variable,

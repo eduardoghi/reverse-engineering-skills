@@ -46,6 +46,12 @@ pub enum ExportKind {
     Unknown,
 }
 
+/// The work of [`classify_export_name`], which reads a name at most twice, and
+/// of the step to the name.
+pub(crate) fn classify_work(name: &[u8]) -> u64 {
+    (name.len() as u64).saturating_mul(2).saturating_add(1)
+}
+
 /// Classifies an export name without assuming that every executable target is
 /// a function. Resourcestrings and class VMTs live in CODE in Delphi packages
 /// and are exported with data names.

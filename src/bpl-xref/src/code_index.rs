@@ -22,7 +22,7 @@ use crate::sites::rel32_branches;
 use crate::strings::budgeted_sort;
 use crate::symbols::{
     ExportKind, ExportTable, ExportTarget, ImportTable, TableIssue, TableState,
-    classify_export_name,
+    classify_export_name, classify_work,
 };
 use crate::x86::{DecodeError, validate_32_bit_image};
 use crate::{Budget, Error, ImageId, PeView, Result, Rva, Va};
@@ -481,7 +481,7 @@ fn collect_exports<'a>(
 ) -> Result<()> {
     for name in exports.names() {
         let bytes = name.name;
-        budget.work((bytes.len() as u64).saturating_add(1))?;
+        budget.work(classify_work(bytes))?;
         if bytes.is_empty() {
             continue;
         }
@@ -1132,7 +1132,7 @@ mod tests {
             let read: u64 = exports
                 .names()
                 .iter()
-                .map(|name| name.name.len() as u64 + 1)
+                .map(|name| classify_work(name.name))
                 .sum();
             let collect = |budget: &mut Budget| {
                 forget_looks();

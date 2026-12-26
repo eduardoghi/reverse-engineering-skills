@@ -17,6 +17,7 @@ use crate::analysis::{Analysis, AnalysisError};
 use crate::cfg::search_work;
 use crate::dfm::{DfmForm, json_form, list_line, read_forms, safe_text, text_lines};
 use crate::events::EventResolver;
+use crate::hash_bytes::charge_growth;
 use crate::rtti::{
     ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, PublishedMethod, enumerated_types,
     identifier, imported_class, method_target,
@@ -24,7 +25,7 @@ use crate::rtti::{
 use crate::strings::{
     CatalogLiteral, LiteralTexts, Runs, StringCatalog, all_literals, budgeted_sort, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
-    safe_bytes,
+    safe_budgeted,
 };
 use crate::symbols::{
     ExportTable, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
@@ -904,7 +905,7 @@ fn plan_resstrings(
                 None => None,
             };
             if let Some(name) = name {
-                let rendered = budgeted_safe_bytes(name, budget)?;
+                let rendered = safe_budgeted(name, budget)?;
                 let capacity = rendered.len().saturating_add(32);
                 let line = budgeted_format(budget, capacity, || {
                     format!("    record 0x{:08x} {rendered}", record_va.0)
@@ -1157,14 +1158,6 @@ fn budgeted_latin1_string(bytes: &[u8], budget: &mut Budget) -> Result<String> {
     Ok(text)
 }
 
-fn budgeted_safe_bytes(name: &[u8], budget: &mut Budget) -> Result<String> {
-    budget.work(name.len() as u64)?;
-    let capacity = crate::strings::safe_len(name);
-    budget.work(capacity as u64)?;
-    budget.reserve(capacity as u64)?;
-    Ok(safe_bytes(name))
-}
-
 fn resource_plan<'a>(
     catalog: &'a StringCatalog<'_>,
     needle: &str,
@@ -1254,14 +1247,9 @@ fn emit_flag<W: Write>(
     let copies = unique.len().saturating_add(name.len());
     budget.reserve(copies as u64)?;
     budget.work(copies as u64)?;
-    charge_table_growth(budget, used.len(), used.capacity(), size_of::<String>())?;
+    charge_growth::<String>(budget, used.len(), used.capacity())?;
     used.try_reserve(1).map_err(|_| Error::Allocation)?;
-    charge_table_growth(
-        budget,
-        next_suffix.len(),
-        next_suffix.capacity(),
-        size_of::<(String, usize)>(),
-    )?;
+    charge_growth::<(String, usize)>(budget, next_suffix.len(), next_suffix.capacity())?;
     next_suffix.try_reserve(1).map_err(|_| Error::Allocation)?;
     next_suffix.insert(name.to_owned(), suffix);
     used.insert(unique.clone());
@@ -1270,36 +1258,6 @@ fn emit_flag<W: Write>(
         format!("f+ {unique} {size} @ 0x{:08x}", va.0)
     })?;
     write_line(out, budget, &line)
-}
-
-/// The most bytes that a standard hash table of `capacity` entries of `entry`
-/// bytes requests. It has at most `capacity + capacity / 7 + 1` buckets, each
-/// with its entry and a control byte, and 32 bytes cover the control bytes
-/// past the last bucket and the padding before them.
-fn table_bytes(capacity: usize, entry: usize) -> u64 {
-    let buckets = (capacity as u64).saturating_add(capacity as u64 / 7 + 1);
-    buckets.saturating_mul(entry as u64 + 1).saturating_add(32)
-}
-
-/// The most entries that the table of a full map of `capacity` entries holds
-/// after it grows for one more.
-fn grown_capacity(capacity: usize) -> usize {
-    capacity.saturating_mul(2).saturating_add(1).max(3)
-}
-
-/// Charges the table that room for one more entry can make a map allocate,
-/// before it does. The charge of the old table stays, and both tables live
-/// while the entries are copied. For maps that only grow.
-fn charge_table_growth(
-    budget: &mut Budget,
-    len: usize,
-    capacity: usize,
-    entry: usize,
-) -> Result<()> {
-    if len == capacity {
-        budget.reserve(table_bytes(grown_capacity(capacity), entry))?;
-    }
-    Ok(())
 }
 
 fn flag_name(prefix: &str, text: &str, limit: usize, budget: &mut Budget) -> Result<String> {
@@ -1490,8 +1448,8 @@ pub fn run_vmt<W: Write>(
                 .merge(&field_table.class_status, budget)?;
             let methods = method_table.methods.len();
             let fields = field_table.fields.len();
-            let name = budgeted_safe_bytes(&class.name, budget)?;
-            let base = budgeted_safe_bytes(&base, budget)?;
+            let name = safe_budgeted(&class.name, budget)?;
+            let base = safe_budgeted(&base, budget)?;
             let capacity = name.len().saturating_add(base.len()).saturating_add(64);
             let line = budgeted_format(budget, capacity, || {
                 format!(
@@ -1543,7 +1501,7 @@ pub fn run_vmt<W: Write>(
                 rendered.extend_from_slice(b" in ");
                 rendered.extend_from_slice(module);
             }
-            let chain_text = budgeted_safe_bytes(&rendered, budget)?;
+            let chain_text = safe_budgeted(&rendered, budget)?;
             let line = budgeted_format(budget, chain_text.len() + 16, || {
                 format!("0x{:08x} {chain_text}", class.vmt.0)
             })?;
@@ -1583,20 +1541,20 @@ pub fn run_vmt<W: Write>(
                         ))
                     },
                 )?;
-                let class_name = budgeted_safe_bytes(&entry.name, budget)?;
+                let class_name = safe_budgeted(&entry.name, budget)?;
                 let line =
                     budgeted_format(budget, class_name.len() + 4, || format!("  {class_name}"))?;
                 write_line(out, budget, &line)?;
                 for method in methods {
-                    let name = budgeted_safe_bytes(&method.name, budget)?;
+                    let name = safe_budgeted(&method.name, budget)?;
                     let line = budgeted_format(budget, name.len() + 16, || {
                         format!("    0x{:08x} {name}", method.code.0)
                     })?;
                     write_line(out, budget, &line)?;
                 }
                 for field in fields {
-                    let name = budgeted_safe_bytes(&field.name, budget)?;
-                    let class = budgeted_safe_bytes(&field.class, budget)?;
+                    let name = safe_budgeted(&field.name, budget)?;
+                    let class = safe_budgeted(&field.class, budget)?;
                     let capacity = name.len().saturating_add(class.len()).saturating_add(24);
                     let line = budgeted_format(budget, capacity, || {
                         format!("    +0x{:x} {name}: {class}", field.offset)
@@ -1687,7 +1645,7 @@ fn write_vmt_names<W: Write>(
     budget.work(lines.len() as u64)?;
     lines.dedup();
     for (va, name) in lines {
-        let name = budgeted_safe_bytes(&name, budget)?;
+        let name = safe_budgeted(&name, budget)?;
         let line = budgeted_format(budget, name.len() + 16, || format!("0x{:08x} {name}", va.0))?;
         write_line(out, budget, &line)?;
     }
@@ -1724,7 +1682,7 @@ pub fn run_enum<W: Write>(
     for result in found {
         for item in result {
             any = true;
-            let name = budgeted_safe_bytes(&item.name, budget)?;
+            let name = safe_budgeted(&item.name, budget)?;
             let line = budgeted_format(budget, name.len() + 32, || {
                 format!("0x{:08x} {name} ({}..{})", item.va.0, item.low, item.high)
             })?;
@@ -1732,7 +1690,7 @@ pub fn run_enum<W: Write>(
             match item.values {
                 EnumValues::Names(values) => {
                     for (index, value) in values.iter().enumerate() {
-                        let value_name = budgeted_safe_bytes(value, budget)?;
+                        let value_name = safe_budgeted(value, budget)?;
                         let number = item.low.saturating_add(index as i64);
                         let line = budgeted_format(budget, value_name.len() + 24, || {
                             format!("    {number} {value_name}")
@@ -1795,6 +1753,7 @@ fn budgeted_safe_text(text: &str, budget: &mut Budget) -> Result<String> {
 mod tests {
     use super::*;
     use crate::Limits;
+    use crate::hash_bytes::table_bytes;
 
     fn coverage(spans: &[(u64, u64)], budget: &mut Budget) -> Result<Coverage> {
         Coverage::build(spans.iter().copied(), budget)
@@ -2099,79 +2058,6 @@ mod tests {
     }
 
     #[test]
-    fn a_table_of_each_capacity_fits_its_bound() {
-        /// The bytes that a set requests for `capacity` entries, and the
-        /// capacity that it gets.
-        fn requested<T: std::hash::Hash + Eq>(capacity: usize) -> (usize, u64) {
-            let mut set = HashSet::<T>::new();
-            crate::test_alloc::start();
-            set.try_reserve(capacity).unwrap();
-            let report = crate::test_alloc::stop();
-            (set.capacity(), report.peak_real as u64)
-        }
-        for capacity in (3..=14).map(|bits| 7usize << (bits - 3)).chain([3]) {
-            for (got, bytes, entry) in [
-                {
-                    let (got, bytes) = requested::<String>(capacity);
-                    (got, bytes, size_of::<String>())
-                },
-                {
-                    let (got, bytes) = requested::<(String, usize)>(capacity);
-                    (got, bytes, size_of::<(String, usize)>())
-                },
-            ] {
-                assert_eq!(got, capacity);
-                assert!(
-                    bytes <= table_bytes(capacity, entry),
-                    "{capacity} entries of {entry} bytes ask {bytes}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_charge_for_a_table_covers_it_at_every_size() {
-        // The keys exist before the measure, so the heap it sees is that of
-        // the two tables alone.
-        let keys: Vec<(String, String)> = (0..14_337)
-            .map(|n: u32| (n.to_string(), n.to_string()))
-            .collect();
-        let mut budget = Budget::default();
-        let mut used = HashSet::new();
-        let mut next_suffix = HashMap::new();
-        crate::test_alloc::start();
-        for (name, unique) in keys {
-            let before = budget.used().memory_bytes;
-            charge_table_growth(
-                &mut budget,
-                used.len(),
-                used.capacity(),
-                size_of::<String>(),
-            )
-            .unwrap();
-            charge_table_growth(
-                &mut budget,
-                next_suffix.len(),
-                next_suffix.capacity(),
-                size_of::<(String, usize)>(),
-            )
-            .unwrap();
-            crate::test_alloc::charge((budget.used().memory_bytes - before) as i64);
-            let most = (
-                grown_capacity(used.capacity()),
-                grown_capacity(next_suffix.capacity()),
-            );
-            used.try_reserve(1).unwrap();
-            next_suffix.try_reserve(1).unwrap();
-            assert!(used.capacity() <= most.0 && next_suffix.capacity() <= most.1);
-            used.insert(unique);
-            next_suffix.insert(name, 1usize);
-        }
-        let report = crate::test_alloc::stop();
-        assert!(report.events > 0 && report.worst_excess <= 0, "{report:?}");
-    }
-
-    #[test]
     fn the_table_of_a_flag_name_is_refused_before_it_grows() {
         let limited = |memory_bytes| {
             Budget::new(Limits {
@@ -2179,11 +2065,11 @@ mod tests {
                 ..Limits::default()
             })
         };
-        let bytes = table_bytes(3, size_of::<String>());
-        assert!(charge_table_growth(&mut limited(bytes), 0, 0, size_of::<String>()).is_ok());
-        assert!(charge_table_growth(&mut limited(bytes - 1), 0, 0, size_of::<String>()).is_err());
+        let bytes = table_bytes::<String>(3);
+        assert!(charge_growth::<String>(&mut limited(bytes), 0, 0).is_ok());
+        assert!(charge_growth::<String>(&mut limited(bytes - 1), 0, 0).is_err());
         // A table with room grows nothing.
-        assert!(charge_table_growth(&mut limited(0), 2, 3, size_of::<String>()).is_ok());
+        assert!(charge_growth::<String>(&mut limited(0), 2, 3).is_ok());
     }
 
     #[test]
@@ -2233,8 +2119,8 @@ mod tests {
                     next_suffix: &mut HashMap<String, usize>| {
             emit_flag(out, budget, used, next_suffix, &name, 1, Va(0x401000))
         };
-        let names = table_bytes(3, size_of::<String>());
-        let suffixes = table_bytes(3, size_of::<(String, usize)>());
+        let names = table_bytes::<String>(3);
+        let suffixes = table_bytes::<(String, usize)>(3);
         // The name being built and the copy that each table keeps.
         let before_tables = (LEN + 32) + 2 * LEN;
 

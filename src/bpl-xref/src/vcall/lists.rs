@@ -562,7 +562,7 @@ impl Names {
             let names = table.names();
             let mut held: Vec<(Rva, u32)> = Vec::new();
             budget.allocate(&mut held, names.len())?;
-            budget.work(names.len() as u64 * (1 + search_work(table.slot_count())))?;
+            budget.work(names.len() as u64 * (1 + table.ordinal_work()))?;
             budget.sort(names.len())?;
             for (at, name) in names.iter().enumerate() {
                 if let Some(ExportTarget::Address(rva)) = table.by_ordinal(name.ordinal) {

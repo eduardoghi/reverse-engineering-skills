@@ -425,6 +425,15 @@ pub(crate) fn in_code(image: &PeView<'_>, va: Va) -> bool {
     image.is_code_extent(va)
 }
 
+/// `name` as every output shows it, paid for before it is written.
+pub(crate) fn safe_budgeted(name: &[u8], budget: &mut Budget) -> Result<String> {
+    budget.work(name.len() as u64)?;
+    let capacity = safe_len(name);
+    budget.work(capacity as u64)?;
+    budget.reserve(capacity as u64)?;
+    Ok(safe_bytes(name))
+}
+
 pub(crate) fn safe_bytes(name: &[u8]) -> String {
     let mut text = String::new();
     push_safe(&mut text, name);

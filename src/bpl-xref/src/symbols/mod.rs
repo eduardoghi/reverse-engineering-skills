@@ -3,6 +3,7 @@ mod imports;
 mod relocations;
 mod status;
 
+pub(crate) use exports::classify_work;
 pub use exports::{
     ExportKind, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget,
     classify_export_name,

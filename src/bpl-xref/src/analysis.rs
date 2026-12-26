@@ -49,13 +49,12 @@ use crate::claim::{
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
 use crate::dataflow::DefinitionStats;
-use crate::events::safe_budgeted;
 use crate::locate::{
     Again, Exhaustion, ExportNeighbors, LEFT_OUT_WORK, Locator, LocatorTables, Place, Symbol,
 };
 use crate::program::ProgramSet;
 use crate::sites::{BranchIndex, parent_exhaustion};
-use crate::strings::{StringCatalog, catalog};
+use crate::strings::{StringCatalog, catalog, safe_budgeted};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::values::local::{LocalAnswer, LocalQuery, answer_locals};
 use crate::values::{

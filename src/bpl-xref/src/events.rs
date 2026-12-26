@@ -15,10 +15,10 @@ use crate::dfm::{
 };
 use crate::hash_bytes::{charge_growth, table_bytes};
 use crate::rtti::{ClassIndex, MethodTarget, method_target};
-use crate::strings::{budgeted_sort, safe_bytes, safe_len};
+use crate::strings::{budgeted_sort, safe_budgeted};
 use crate::symbols::{
     ExportKind, ExportTable, ExportTarget, ImportTable, TableIssue, TableState,
-    classify_export_name,
+    classify_export_name, classify_work,
 };
 use crate::{Budget, Error, PeView, Result, Va};
 
@@ -106,7 +106,7 @@ impl<'a> EventResolver<'a> {
         let mut functions = Vec::new();
         let mut invalid_by_class: HashMap<(String, String), Vec<InvalidExport>> = HashMap::new();
         for name in exports.names() {
-            budget.work(name.name.len() as u64 + 1)?;
+            budget.work(classify_work(name.name))?;
             if classify_export_name(name.name) == ExportKind::Data {
                 continue;
             }
@@ -1019,15 +1019,6 @@ fn target_label(target: MethodTarget) -> &'static str {
         MethodTarget::ImportSlot => "import slot",
         MethodTarget::OutsideCode => "outside code",
     }
-}
-
-/// `name` as every output shows it, paid for before it is written.
-pub(crate) fn safe_budgeted(name: &[u8], budget: &mut Budget) -> Result<String> {
-    budget.work(name.len() as u64)?;
-    let capacity = safe_len(name);
-    budget.work(capacity as u64)?;
-    budget.reserve(capacity as u64)?;
-    Ok(safe_bytes(name))
 }
 
 struct LineBuffer<'b> {

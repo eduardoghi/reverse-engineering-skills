@@ -32,9 +32,8 @@ use crate::cfg::{
 };
 use crate::claim::{FlowDoubt, Weakness};
 use crate::code_index::CodeIndex;
-use crate::events::safe_budgeted;
 use crate::sha256::Sha256;
-use crate::strings::{self, LiteralSpan};
+use crate::strings::{self, LiteralSpan, safe_budgeted};
 use crate::symbols::{ExportKind, ImportTarget};
 use crate::x86::{Instruction, Mnemonic, OperandKind};
 use crate::{Budget, Error, FileTables, PeView, Rva, Va};

@@ -32,13 +32,15 @@ use std::fmt;
 use std::io::Write;
 use std::mem::size_of;
 
-use super::{PROLOGUE, budgeted_format, budgeted_safe_bytes, write_line};
+use super::{PROLOGUE, budgeted_format, write_line};
 use crate::analysis::{Analysis, AnalysisError, Attribution, Enumeration, Refusal, WorkSummary};
 use crate::cfg::CfgResource;
 use crate::claim::{AddressClaim, Gap, Link, OperandClaim, OperandSite, OwnerClaim, Weakness};
 use crate::locate::{Exhaustion, Strength};
-use crate::strings::{StringCatalog, budgeted_sort, for_each_section_bytes, in_code};
-use crate::symbols::{ExportKind, classify_export_name};
+use crate::strings::{
+    StringCatalog, budgeted_sort, for_each_section_bytes, in_code, safe_budgeted,
+};
+use crate::symbols::{ExportKind, classify_export_name, classify_work};
 use crate::{Budget, Counters, Error, PeView, Result, Rva, Va};
 
 /// One reference to print, and the target that its bytes encode.
@@ -461,7 +463,7 @@ impl Describer {
         if !in_code(image, va) {
             let name = if let Some(section) = image.section_at(rva) {
                 let end = section.name.iter().position(|&b| b == 0).unwrap_or(8);
-                budgeted_safe_bytes(&section.name[..end], budget)?
+                safe_budgeted(&section.name[..end], budget)?
             } else {
                 "?".to_owned()
             };
@@ -506,7 +508,7 @@ impl Describer {
             let Some((addr, name)) = at.and_then(|at| functions.get(at)) else {
                 continue;
             };
-            let rendered = budgeted_safe_bytes(name, budget)?;
+            let rendered = safe_budgeted(name, budget)?;
             let capacity = rendered.len().saturating_add(32);
             let line = budgeted_format(budget, capacity, || {
                 format!("{which} export 0x{:08x} {rendered}", addr.0)
@@ -598,9 +600,9 @@ fn functions(
 ) -> Result<Vec<(Va, Vec<u8>)>> {
     let mut functions = Vec::new();
     for &(rva, _, name) in exports {
-        // Every name is paid before the classification, which scans it at
-        // most twice, also when the name is data or outside code.
-        budget.work((name.len() as u64).saturating_mul(2).saturating_add(1))?;
+        // Every name is paid before the classification, also when it is data
+        // or outside code.
+        budget.work(classify_work(name))?;
         if classify_export_name(name) == ExportKind::Data {
             continue;
         }
