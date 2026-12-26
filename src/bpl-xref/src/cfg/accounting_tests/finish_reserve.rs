@@ -12,6 +12,7 @@
 use super::super::budget::{FinishProbe, LAST_FINISH};
 use super::super::build::{FINISH_LOSSES, FinishLoss, take_meter, with_ceiling};
 use super::*;
+use crate::code_index::sort_bound;
 
 mod exhaustion;
 mod large_flows;
@@ -81,6 +82,9 @@ struct Run {
     overlap_resolution: OverlapResolution,
     /// Successful runs of the greedy fallback during the build.
     fallbacks: u64,
+    /// Work of the whole flow, and its recovery rounds.
+    work: u64,
+    rounds: u32,
 }
 
 impl Run {
@@ -142,7 +146,7 @@ fn run_on(
         )
         .unwrap();
     let after = FINISH_LOSSES.with(std::cell::Cell::get);
-    let run = Run {
+    let mut run = Run {
         status: lease.status,
         blocks: lease.blocks.len(),
         unresolved: lease.unresolved.len(),
@@ -153,6 +157,8 @@ fn run_on(
         coherent: coherent(&lease, start),
         overlap_resolution: lease.overlap_resolution,
         fallbacks: super::super::build::FALLBACK.with(|meter| meter.get().runs) - fallbacks,
+        work: 0,
+        rounds: lease.metrics.recovery_rounds,
     };
     // The flow tells whether the greedy fallback chose its instructions,
     // and such a flow is never complete.
@@ -166,6 +172,7 @@ fn run_on(
         "{run:?}"
     );
     drop(lease);
+    run.work = budget.flow_work();
     assert!(budget.accounting_consistent());
     run
 }
@@ -274,6 +281,56 @@ fn overlap(n: u32) -> Vec<u8> {
     text
 }
 
+/// An address inside the first instruction of the shapes below.
+const INSIDE: u32 = BASE as u32 + TEXT_RVA + 2;
+
+/// `mov edi, 0x90909090`, `n` times `push held`, and `ret`.
+fn pushes(n: u32, held: u32) -> Vec<u8> {
+    let mut text = vec![0xbf, 0x90, 0x90, 0x90, 0x90];
+    for _ in 0..n {
+        text.push(0x68);
+        text.extend_from_slice(&held.to_le_bytes());
+    }
+    text.push(0xc3);
+    text
+}
+
+fn push_inside(n: u32) -> Vec<u8> {
+    pushes(n, INSIDE)
+}
+
+/// The same `mov`, and `je` over a call to its middle, so the call is a block.
+fn call_inside(n: u32) -> Vec<u8> {
+    let mut text = pushes(0, 0);
+    text.pop();
+    for _ in 0..n {
+        text.extend_from_slice(&[0x74, 0x05]);
+        let end = TEXT_RVA + text.len() as u32 + 5;
+        text.push(0xe8);
+        text.extend_from_slice(&rel32(end, i64::from(TEXT_RVA + 2)));
+    }
+    text.push(0xc3);
+    text
+}
+
+/// The same `mov`, and a call through a far pointer to its middle and a `jcc`
+/// to nowhere per pair, one block, one edge, one call and two unresolved
+/// references.
+fn far_inside(n: u32) -> Vec<u8> {
+    let mut text = pushes(0, 0);
+    text.pop();
+    for _ in 0..n {
+        text.push(0x9a);
+        text.extend_from_slice(&INSIDE.to_le_bytes());
+        text.extend_from_slice(&[0x23, 0x00]);
+        let end = TEXT_RVA + text.len() as u32 + 6;
+        text.extend_from_slice(&[0x0f, 0x84]);
+        text.extend_from_slice(&rel32(end, 0x7000_0000));
+    }
+    text.push(0xc3);
+    text
+}
+
 type Shape = (&'static str, fn(u32) -> Vec<u8>);
 
 const SHAPES: &[Shape] = &[
@@ -284,6 +341,9 @@ const SHAPES: &[Shape] = &[
     ("calli_over", calli_over),
     ("calli_jccout", calli_jccout),
     ("call_jcc", call_jcc),
+    ("push_inside", push_inside),
+    ("call_inside", call_inside),
+    ("far_inside", far_inside),
 ];
 
 /// Small sizes, where the part per flow counts, and sizes just above a
@@ -618,6 +678,133 @@ fn finish_peak_fits_the_held_bytes_when_the_tree_resolves() {
     }
     let meter = super::super::build::take_meter();
     assert!(meter.switches > 0, "{meter:?}");
+}
+
+/// Each address between the first instruction and the end of the last one is
+/// looked for among the kept instructions, and `finish` pays the search. An
+/// address that no instruction of the flow may hold pays nothing.
+#[test]
+fn an_address_in_the_flow_pays_one_search() {
+    warm_up();
+    let work = |n: u32, held: u32| {
+        let run = roomy(
+            &big_image(&pushes(n, held)),
+            TEXT_RVA,
+            options(false, false),
+        );
+        assert_eq!(run.unresolved, if held == INSIDE { n as usize } else { 0 });
+        run.probe.linear_work
+    };
+    for n in [1u32, 14, 100, 1000] {
+        let start = BASE as u32 + TEXT_RVA;
+        // The end of the `ret`.
+        let end = start + 6 + 5 * n;
+        let searches = u64::from(n) * search_work(n as usize + 2);
+        let nothing = work(n, 0x10);
+        assert_eq!(work(n, start - 1), nothing, "{n}");
+        assert_eq!(work(n, end), nothing, "{n}");
+        for held in [start, INSIDE, start + 5, end - 1] {
+            assert_eq!(work(n, held), nothing + searches, "{n} {held:x}");
+        }
+    }
+}
+
+/// `cmp eax, 1 / ja X / jmp [eax*4 + TABLE]`, and `other` followed by the two
+/// cases, which starts with `X`.
+fn run_with_a_table(other: &[u8]) -> Run {
+    let run = roomy(&image_with_a_table(other), TEXT_RVA, options(true, true));
+    assert_eq!((run.status, run.tables), (FlowStatus::Complete, 1));
+    assert_eq!(run.rounds, 3);
+    run
+}
+
+fn image_with_a_table(other: &[u8]) -> Vec<u8> {
+    const TABLE: u32 = TEXT_RVA + 0x6000;
+    let mut code = Asm::new(0x7000);
+    let end = TEXT_RVA + SITE + other.len() as u32;
+    code.site(TEXT_RVA, 2, TEXT_RVA + SITE, TABLE);
+    code.at(TEXT_RVA + SITE, other);
+    code.at(end, &[0xc3, 0xc3]);
+    code.dword(TABLE, BASE as u32 + end);
+    code.dword(TABLE + 4, BASE as u32 + end + 1);
+    big_image(&code.bytes)
+}
+
+/// Rounds, and searches in each one, for the `jmp` and for the `ja`.
+const CHAIN_SEARCHES: u64 = 3 * 2;
+
+/// Every round sorts the addresses that the instructions hold, in the worst
+/// case, and every step of a chain looks for its instruction among them. A
+/// flow that holds none pays nothing.
+#[test]
+fn the_held_addresses_pay_their_sort_and_one_search_for_each_step_of_a_chain() {
+    warm_up();
+    assert_eq!(run_with_a_table(&pushes(1, 0x10)).work, 1_141);
+    for n in [1u32, 14, 100, 1000] {
+        let work = |held: u32| run_with_a_table(&pushes(n, held)).work;
+        let paid = work(BASE as u32 + TEXT_RVA + SITE) - work(0x10);
+        let sorts = 3 * sort_bound(n as usize).unwrap();
+        let searches = CHAIN_SEARCHES * search_work(n as usize);
+        let finish = u64::from(n) * search_work(n as usize + 7);
+        assert_eq!(paid, sorts + searches + finish, "{n}");
+        // One in the section and past the flow.
+        assert_eq!(work(BASE as u32 + TEXT_RVA + 0x6800), work(0x10), "{n}");
+    }
+}
+
+/// Each round gives back the memory of the list before the next one, so a flow
+/// needs room for one list, at most while it moves to twice its size.
+#[test]
+fn the_list_of_the_held_addresses_does_not_outlive_its_round() {
+    warm_up();
+    let n = 1000;
+    let memory = |held: u32| {
+        let data = image_with_a_table(&pushes(n, held));
+        smallest_memory_that_completes(&data, options(true, true))
+    };
+    let grown = memory(BASE as u32 + TEXT_RVA + SITE) - memory(0x10);
+    assert!(grown <= (512 + 1024) * 4, "{grown}");
+}
+
+/// The target of a call to another function is among the transfers, which pay
+/// nothing in the rounds. `finish` looks for it as for every other address.
+#[test]
+fn the_target_of_a_call_pays_no_sort_and_no_search_for_a_chain() {
+    warm_up();
+    for n in [1u32, 14, 100] {
+        let work = |target: u32| {
+            let mut code = Vec::new();
+            for call in 0..n {
+                code.push(0xe8);
+                let end = TEXT_RVA + SITE + 5 * (call + 1);
+                code.extend_from_slice(&rel32(end, i64::from(target)));
+            }
+            code.push(0xc3);
+            run_with_a_table(&code).work
+        };
+        let finish = u64::from(n) * search_work(n as usize + 6);
+        assert_eq!(work(TEXT_RVA) - work(TEXT_RVA + 0x6800), finish, "{n}");
+    }
+}
+
+/// The targets of the branches are apart from the held addresses, so one held
+/// address costs the same whatever the number and the order of the branches.
+#[test]
+fn a_held_address_leaves_the_work_of_the_transfers_as_it_was() {
+    warm_up();
+    for n in [1u32, 100, 1000] {
+        for forward in [true, false] {
+            // `n` times `je` to the next instruction, or to itself.
+            let branch = if forward { [0x74, 0x00] } else { [0x74, 0xfe] };
+            let work = |held: u32| {
+                let code = [branch.repeat(n as usize), pushes(1, held)].concat();
+                run_with_a_table(&code).work
+            };
+            let paid = work(BASE as u32 + TEXT_RVA + SITE) - work(0x10);
+            let finish = search_work(n as usize + 8);
+            assert_eq!(paid, CHAIN_SEARCHES * search_work(1) + finish, "{n}");
+        }
+    }
 }
 
 #[test]

@@ -20,6 +20,8 @@ use bpl_xref::{
     Budget, CallsOptions, ClassIndex, ExportTable, ImportTable, PeView, Va, calls_command,
 };
 
+#[path = "support/held_addresses.rs"]
+mod held_addresses;
 #[path = "support/locate_images.rs"]
 mod locate_images;
 use locate_images::*;
@@ -687,4 +689,128 @@ fn a_transfer_to_another_function_inside_the_chain_leaves_no_bound() {
     });
     let data = pe.build();
     assert_eq!((values(&data, site), doubt(&data)), (Some(3), None));
+}
+
+#[test]
+fn an_address_that_the_flow_holds_is_a_way_into_the_chain() {
+    let open = Some(Cause::Flow(Weakness::OpenPath {
+        edge: Some(UnresolvedReason::JumpTableAmbiguousBound),
+    }));
+    let jump = START + 0x17;
+    // The jump, the branch before it, and the comparison, whose address is a
+    // way into the whole chain.
+    for (address, known) in [(jump, false), (jump - 2, false), (jump - 5, true)] {
+        for (text, holder) in held_addresses::holders(va(address).0 as u32) {
+            let (pe, site) = chain_beside(|code, _| {
+                code.bytes(&holder);
+            });
+            assert_eq!(site, jump);
+            let data = pe.build();
+            let expected = if known { (Some(3), None) } else { (None, open) };
+            assert_eq!(
+                (values(&data, site), doubt(&data)),
+                expected,
+                "{address:x} {text}"
+            );
+        }
+    }
+    // jmp 0x23:jump, and xbegin jump / ret, which goes there when the
+    // transaction aborts.
+    let far = [&[0xea], &(va(jump).0 as u32).to_le_bytes()[..], &[0x23, 0]].concat();
+    let begin = [
+        &[0xc7, 0xf8],
+        &(jump - START - 10).to_le_bytes()[..],
+        &[0xc3],
+    ]
+    .concat();
+    for code in [far, begin] {
+        let (pe, site) = chain_beside(|other, _| {
+            other.bytes(&code);
+        });
+        assert_eq!(values(&pe.build(), site), None, "{code:x?}");
+    }
+}
+
+#[test]
+fn a_held_address_is_found_in_whatever_order_the_flow_holds_them() {
+    const PUSHES: u32 = BODIES + 0x40;
+    let jump = START + 0x17;
+    let mut order = [jump, START + 4, START + 2, START, END];
+    for _ in 0..order.len() {
+        order.rotate_left(1);
+        for reversed in [false, true] {
+            let mut held = order;
+            if reversed {
+                held.reverse();
+            }
+            let (pe, site) = chain_beside(|code, _| {
+                code.near(0xe9, PUSHES);
+                code.at = PUSHES;
+                for address in held {
+                    code.raw("68").bytes(&(va(address).0 as u32).to_le_bytes());
+                }
+                code.raw("c3");
+            });
+            assert_eq!(values(&pe.build(), site), None, "{held:x?}");
+        }
+    }
+}
+
+#[test]
+fn an_address_inside_an_instruction_of_the_chain_leaves_a_doubt() {
+    // The chain gives the map of what the flow has, and the flow does not have
+    // the code that starts inside the comparison, the branch or the jump. The
+    // last addresses are where the instructions start and where none is.
+    let conflict = Some(Cause::Flow(Weakness::OpenPath {
+        edge: Some(UnresolvedReason::InsideInstruction),
+    }));
+    let jump = START + 0x17;
+    let inside = [jump - 4, jump - 3, jump - 1, jump + 1, jump + 6];
+    let cases = inside.map(|address| (address, conflict));
+    for (address, expected) in cases
+        .into_iter()
+        .chain([(jump - 5, None), (jump + 7, None)])
+    {
+        let mut holders = held_addresses::holders(va(address).0 as u32);
+        // call address / ret, at START + 4.
+        let relative = address.wrapping_sub(START + 9).to_le_bytes();
+        holders.push(("call", [&[0xe8], &relative[..], &[0xc3]].concat()));
+        for (text, holder) in holders {
+            let (pe, site) = chain_beside(|code, _| {
+                code.bytes(&holder);
+            });
+            let data = pe.build();
+            assert_eq!(site, jump);
+            assert_eq!(
+                (values(&data, site), doubt(&data)),
+                (Some(3), expected),
+                "{address:x} {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_last_instruction_of_a_flow_is_a_way_into_the_chain_too() {
+    // `test edx, edx / je OTHER / jmp LAST`, OTHER and, after everything else,
+    // `LAST: cmp eax, 2 / ja END / jmp [eax*4 + TABLE]`.
+    const LAST: u32 = BODIES + 0x40;
+    let shape = |other: &[u8]| {
+        let (mut pe, site) = program(3, |code| {
+            code.raw("85d2").short(0x74, START + 9).near(0xe9, LAST);
+            code.bytes(other);
+            code.at = LAST;
+            code.raw("83f802").short(JA, END).dispatch()
+        });
+        pe.export("Dispatch", START);
+        (values(&pe.build(), site), site)
+    };
+    let (known, jump) = shape(&[0xc3]);
+    assert_eq!(known, Some(3));
+    let relative = jump.wrapping_sub(START + 14).to_le_bytes();
+    let mut holders = held_addresses::holders(va(jump).0 as u32);
+    holders.push(("call", [&[0xe8], &relative[..], &[0xc3]].concat()));
+    for (text, holder) in holders {
+        assert_eq!(shape(&holder), (None, jump), "{text}");
+    }
 }

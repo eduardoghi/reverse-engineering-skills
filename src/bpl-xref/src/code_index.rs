@@ -750,7 +750,7 @@ impl StartSet {
 /// heights of its nodes, and each extraction from a heap of `end` items through
 /// at most `floor(log2 end)`, which adds up to
 /// `entries * k - 2^(k + 1) + 2` levels for `k = floor(log2 entries)`.
-fn sort_bound(entries: usize) -> Result<u64> {
+pub(crate) fn sort_bound(entries: usize) -> Result<u64> {
     if entries < 2 {
         return Ok(0);
     }

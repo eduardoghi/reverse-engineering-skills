@@ -39,8 +39,9 @@ const RECENT_EVICTIONS: usize = 128;
 /// One reachability pass of overlap resolution, per candidate.
 const RESOLVE_WORK: u64 = 2;
 /// Finish work kept aside per decoded instruction. It covers the linear
-/// part of `finish`, including the detection of overlaps and the first pass
-/// of their resolution. The rest of the resolution grows with candidates
+/// part of `finish`, including the detection of overlaps, the first pass of
+/// their resolution and one search of the kept instructions for the address
+/// that each one holds. The rest of the resolution grows with candidates
 /// times conflicts, so no reserve per instruction bounds it, and it may only
 /// use the work above the reserve.
 const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
@@ -89,12 +90,13 @@ const SINGLE_FLOW_PER_INSTRUCTION: u64 = 12;
 /// Largest number of bytes that `finish` holds at once per decoded
 /// instruction, from the element sizes. One instruction ends at most one
 /// block, with its index entry, and adds at most one call reference and two
-/// unresolved references (a call whose target and return are both
-/// unresolved), or one unresolved successor. Edges between local blocks are
-/// at most two per block, which the two unresolved references cover. A
-/// vector's capacity reaches twice its length, and the vector that grows
-/// keeps its old buffer until the new one is filled, which adds at most two
-/// unresolved references more. Table and frame edges are covered per target.
+/// unresolved references, one for the address that it holds, as the target of
+/// a call or of a jump, and one for the instruction after it. Edges between
+/// local blocks are at most two per block, which the two unresolved references
+/// cover. A vector's capacity reaches twice its length, and the vector that
+/// grows keeps its old buffer until the new one is filled, which adds at most
+/// two unresolved references more. Table and frame edges are covered per
+/// target.
 const fn finish_bytes_per_instruction() -> u64 {
     let per_instruction = size_of::<BasicBlock>()
         + size_of::<u32>()
@@ -313,6 +315,9 @@ pub enum UnresolvedReason {
     OutsideCode,
     Unbacked,
     OutsideSpan,
+    /// The target of a branch, or an address that another kind of instruction
+    /// holds, is inside a kept instruction. The code that starts there is not
+    /// in the flow.
     InsideInstruction,
     /// Rejected by overlap resolution without lying inside a kept
     /// instruction. Its own bytes cover a kept instruction that it depends on.

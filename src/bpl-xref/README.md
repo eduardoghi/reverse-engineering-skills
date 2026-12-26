@@ -1169,6 +1169,17 @@ left undecoded (including the fallthrough of a call). When the block quota
 leaves out the instruction that covers a target, the target cannot be checked
 against the flow and is `Deferred`, and the flow is partial with `Blocks`.
 
+An instruction may also hold an address that is no successor, which is the
+target of a call or of a jump that leaves for another function, the offset of a
+far pointer, or a 32-bit constant, as in `push imm32`, `mov [m], imm32` and
+`lea reg, [disp32]`. When that address is inside an instruction of the flow,
+past its first byte, the code that starts there is not in the flow, as with a
+jump to it. The site then has an `InsideInstruction` reference, which replaces
+its `FarBranch` or `TargetFunction`, and the flow is partial with
+`StructuralConflict`. A number that only happens to have the value of such an
+address does the same, with or without a relocation. An address where an
+instruction of the flow starts, or that none covers, does not change the status.
+
 Only strong metadata (exports with function names, published methods and VMT
 slots) marks a transfer as an exit to another function. The check runs before
 the span limit, so a jump to a strong start before or after the entry is the
@@ -1223,10 +1234,21 @@ index other than `esp`. Its bound must dominate it on a linear chain of at most
 `MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
 No instruction of the chain after the comparison may be the target of a kept
 branch, of a structure, or the entry, nor of a direct jump or call that leaves
-for another function. Only what the flow itself holds is checked. An address
-that a `ret` takes from the stack, a jump or a call of another function into the
-middle of the chain, and another function that starts there are ways in that do
-not refuse the bound. The accepted bounds are these:
+for another function or goes through a far pointer. Its address may not be a
+32-bit constant of a kept instruction either, as in `push imm32`,
+`mov [m], imm32` and `lea reg, [disp32]`, since a `ret` or an indirect call may
+go there. Only what the flow itself holds is checked, so these ways in do not
+refuse the bound:
+
+- an address that the program calculates or reads from data;
+- code that the flow does not hold, as another function or what a jump through a
+  far pointer reaches, and that jumps, calls or falls into the middle of the
+  chain;
+- another function that starts there;
+- an address inside an instruction of the chain, which leaves the flow in
+  `StructuralConflict` instead.
+
+The accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
@@ -1298,7 +1320,9 @@ public Delphi packages loses a right table to them:
 - 256 entries that only the width of the register bounds, as in
   `cmp cl, 255; ja; movzx eax, cl` and `cmp ecx, 1000; ja; movzx eax, cl`;
 - a chain that a direct jump or call of the flow enters where another function
-  starts.
+  starts;
+- a chain with an instruction whose address the flow holds as a constant and
+  does not go to.
 
 Signed or reversed conditions, other masks, a mask that some value may not
 reach and any other write to the selector make the site
@@ -1336,12 +1360,17 @@ entries and default target) and its `DataRange`s, but not the value-to-target
 map, which is read again from the image when a consumer needs it. A rejected
 site keeps its reason as an unresolved reference and makes the flow partial
 with `UnresolvedTarget`, or `StructuralConflict` for `JumpTableOverlap`.
-`FlowMetrics` counts kept table sites (also with the option off), confirmed
-tables and recovery rounds.
+The code that only a rejected table reaches is not in the flow. It may be what
+kept another table from being accepted, so rejecting one table may let another
+one in, in a flow that is partial. `FlowMetrics` counts kept table sites (also
+with the option off), confirmed tables and recovery rounds.
 
 Rounds charge exploration as usual and charge in advance the resolution arrays,
 the recognizer scan, every re-decoded chain instruction, every table entry, the
-state comparison and every temporary vector. The finish reserve grows with the
+state comparison and every temporary vector. The other addresses that the kept
+instructions hold are in a list apart from the targets of the transfers. Its sort
+is charged in its worst case, and so is a search in it for each step of a chain.
+A flow that holds none pays for neither. The finish reserve grows with the
 tables of the state. The first round without a table site keeps the resolution
 without structures.
 
@@ -1818,9 +1847,12 @@ answers depend on the set of addresses and the budget, not on their order.
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every
   refused table leaves its targets unfollowed, so the flow that holds it is
-  weak at least by that open path, and the line names it. A selector changed after its bound
-  (`FillChar` and `Move` in the RTL) is refused, where the Python reference
-  prints a map that the jump does not follow.
+  weak at least by that open path, and the line names it. The code behind the
+  refused table may hold a way into another jump, whose map then leaves out the
+  values that come that way. That map has the line `evidence: flow is partial`,
+  or `evidence: unanchored` when no flow reaches the jump any more. A selector
+  changed after its bound (`FillChar` and `Move` in the RTL) is refused, where
+  the Python reference prints a map that the jump does not follow.
 - Two owners of the same strength print `owners disagree (0x... or 0x...)`,
   since the claim does not resolve a conflict and the bytes before the jump
   cannot see the entry of either flow.
