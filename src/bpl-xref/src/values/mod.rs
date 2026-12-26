@@ -42,7 +42,7 @@ pub use answer::{
     Atom, Atoms, Evidence, NotAnalyzed, Symbol, SymbolKind, TopCause, Value, ValueAnswer,
 };
 pub(crate) use answer::{Resolve, present, present_work};
-pub use definition::{DefEvidence, DefinitionAnswer, DefinitionQuery};
+pub use definition::{DefEvidence, DefinitionAnswer, DefinitionQuery, Load};
 pub(crate) use definition::{answer_definitions, unasked};
 pub use query::{Location, Point, ValueQuery, Width};
 

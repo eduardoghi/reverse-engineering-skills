@@ -72,7 +72,7 @@ mod transfer;
 mod tests;
 
 pub use census::Census;
-pub(crate) use defs::{Asked, DefinitionBuffers};
+pub(crate) use defs::{Asked, Defined, DefinitionBuffers, most_loads};
 pub use defs::{
     DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite, DefSites,
     DefinitionStats, Definitions, definition_ceiling,

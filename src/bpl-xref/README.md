@@ -2486,6 +2486,11 @@ handler starts with an instruction that writes the same register.
   definition in EBX before that load and in EAX at the call mean that the call gets the object
   whose table it reads. The module documentation of `dataflow/defs.rs` has the argument.
 
+`Analysis::definitions_and_loads` answers also, for each definition of the answers that loads 32
+bits through one register other than ESP and EBP (`mov ecx, [eax]`), what defines that register
+right before the load. A call through a table has the object there. Each answer is the one that a
+second query at the load would have, found in the same pass, without decoding the flow again.
+
 The evidence is the one of a value query. A function whose flow is weak is `Degraded`, one that
 a quota stopped is `Incomplete`, and a point that the dataflow does not reach is `NotAnalyzed`.
 The pass is apart from the dataflow and runs only for the functions of a query of definitions,
@@ -2500,7 +2505,10 @@ iterates over blocks. Its work is charged to the session before it runs and is b
 by `72 * instructions + 4096` units of its own (`dataflow::definition_ceiling`), apart from the
 ceiling of the dataflow. A flow that passes it is `Incomplete` with `CfgResource::Dataflow` for
 its definitions alone, and its values stay as they are. The memory is a fixed number of bytes per
-block, per instruction and per register asked, reserved as temporary memory.
+block, per instruction and per register asked, reserved as temporary memory. The loads read once
+more the blocks that hold one of them, up to the last one. That work is linear, so it is charged to
+the session and not to the ceiling, and a quota that stops it refuses the answers of the function
+with it.
 `Analysis::definition_stats` counts the functions, the refusals, the work and the visits.
 
 ### Measurements

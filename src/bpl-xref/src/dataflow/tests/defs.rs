@@ -3,7 +3,7 @@
 //! interpreter checks its answers on concrete executions.
 
 use super::super::defs::{
-    self, Asked, DEFINITIONS, DefSite, Definitions, Effect, FUNCTION, definition_ceiling,
+    self, Asked, DEFINITIONS, DefSite, Defined, Definitions, Effect, FUNCTION, definition_ceiling,
 };
 use super::super::domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, Part, ShiftOp, Value,
@@ -18,6 +18,7 @@ use super::interpreter::build;
 use super::lattice::layouts;
 use super::transfers::{apply, callees, op_on, state_on};
 use crate::Va;
+use crate::cfg::{search_work, sort_work};
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, GprMask, decode_bytes};
 
@@ -589,7 +590,7 @@ impl Meter for Paid {
 fn work_of(sample: &Program, ceiling: Option<u64>) -> Result<(u64, u64, u64), Exhaustion> {
     let mut paid = Paid { units: 0, ceiling };
     SPENT.with(|spent| spent.set(0));
-    let visits = defs::solve_definitions(
+    let solved = defs::solve_definitions(
         sample,
         &sample.summaries,
         0,
@@ -599,6 +600,7 @@ fn work_of(sample: &Program, ceiling: Option<u64>) -> Result<(u64, u64, u64), Ex
         &mut [],
         &mut paid,
     )?;
+    let visits = solved.visits;
     let done = SPENT.with(|spent| spent.get());
     assert!(done <= paid.units, "{done} > {}", paid.units);
     Ok((paid.units, done, visits))
@@ -678,6 +680,161 @@ fn the_work_is_paid_first_and_grows_with_the_code() {
             );
         }
         assert!(work_of(&small, Some(paid)).is_ok());
+    }
+}
+
+/// The loads are paid before each step too, an answer with as many as it can have included, and
+/// a block is read up to its last load only.
+#[test]
+fn the_loads_are_paid_first_and_read_only_their_blocks() {
+    // Four blocks that load ecx, each through another register, and a common end. In the next
+    // block a load of eax after many instructions, and nothing asked of the last block.
+    let load = |reg: u8| vec![NOP.to_vec(), vec![0x8b, 0x08 | reg], vec![0x90]];
+    let mut blocks = vec![vec![NOP.to_vec()]];
+    blocks.extend([0, 1, 2, 3].map(load));
+    let mut common = vec![NOP.to_vec(); 40];
+    common.extend([LOAD.to_vec(), NOP.to_vec()]);
+    blocks.push(common);
+    blocks.push(vec![LOAD.to_vec(); 40]);
+    let to = |at| vec![(at, false)];
+    let edges = [
+        vec![(1, false), (2, false), (3, false), (4, false)],
+        to(5),
+        to(5),
+        to(5),
+        to(5),
+        to(6),
+        vec![],
+    ];
+    let sample = build(&blocks, &edges, vec![]).program;
+    let start = |block, op| Located::Start {
+        block,
+        op,
+        control: FlowControl::Next,
+    };
+    let located = [start(5, 0), start(5, 41)];
+    let asked = [(0, ECX), (1, EAX), (1, ECX)].map(|(point, reg)| Asked {
+        point,
+        after: false,
+        reg,
+    });
+    let mut found = [None; 3];
+    let run = |ceiling, found: &mut [Option<Defined>; 3]| {
+        let solved = defs::solve_definitions(
+            &sample,
+            &sample.summaries,
+            0,
+            VisitOrder::ReversePostorder,
+            &located,
+            &asked,
+            found,
+            &mut Unmetered,
+        )
+        .unwrap();
+        let mut paid = Paid { units: 0, ceiling };
+        SPENT.with(|spent| spent.set(0));
+        let mut loads = Vec::new();
+        defs::follow_loads(
+            &sample,
+            &sample.summaries,
+            0,
+            &solved,
+            found,
+            &mut loads,
+            &mut paid,
+        )?;
+        assert!(SPENT.with(|spent| spent.get()) <= paid.units);
+        Ok((loads, paid.units))
+    };
+    let (loads, paid) = run(None, &mut found).unwrap();
+    let sites: Vec<_> = loads.iter().map(|load| (load.site, load.base)).collect();
+    let site = |op: usize| Va(u64::from(sample.sites[op]));
+    let expected = [(2, EAX), (5, ECX), (8, EDX), (11, EBX), (53, EBX)];
+    assert_eq!(sites, expected.map(|(op, reg)| (site(op), reg)));
+    // The registers asked, a search for each of their nine definitions and their sort, a search
+    // for each of the five blocks, the five loads and the steps before the load of each block.
+    let steps = 4 + 40;
+    let searches = 9 * search_work(sample.ops.len()) + 5 * search_work(sample.blocks.len());
+    let expected = 3
+        + searches
+        + sort_work(9)
+        + 5 * defs::ASKED_WORK
+        + steps * defs::step_work(&sample.ops[0]);
+    assert_eq!(paid, expected);
+    // One register may have as many loads as definitions.
+    let one = |found: &[Option<Defined>]| found[0].map(|found| found.definitions.sites().len());
+    assert_eq!(one(&found), Some(defs::most_loads(1)));
+    for ceiling in 0..paid {
+        assert_eq!(
+            run(Some(ceiling), &mut found),
+            Err(Exhaustion::Cfg(crate::cfg::CfgResource::Dataflow))
+        );
+    }
+}
+
+/// Only a load of a whole register through one register, neither ESP nor EBP, is followed.
+#[test]
+fn only_a_load_through_one_register_is_followed() {
+    let followed = |bytes: &[u8]| {
+        let sample = build(&code(&[&[bytes, NOP]]), &[vec![]], vec![]).program;
+        let located = [Located::Start {
+            block: 0,
+            op: 1,
+            control: FlowControl::Next,
+        }];
+        let asked: Vec<Asked> = (0..GPRS as Gpr)
+            .map(|reg| Asked {
+                point: 0,
+                after: false,
+                reg,
+            })
+            .collect();
+        let mut found = vec![None; asked.len()];
+        let solved = defs::solve_definitions(
+            &sample,
+            &sample.summaries,
+            0,
+            VisitOrder::ReversePostorder,
+            &located,
+            &asked,
+            &mut found,
+            &mut Unmetered,
+        )
+        .unwrap();
+        let mut loads = Vec::new();
+        defs::follow_loads(
+            &sample,
+            &sample.summaries,
+            0,
+            &solved,
+            &found,
+            &mut loads,
+            &mut Unmetered,
+        )
+        .unwrap();
+        loads
+            .iter()
+            .map(|load| (load.base, load.offset, load.found.definitions))
+            .collect::<Vec<_>>()
+    };
+    let entry = |reg| one(DefSite::Entry(reg));
+    assert_eq!(followed(&[0x8b, 0x03]), [(EBX, 0, entry(EBX))]);
+    assert_eq!(followed(&[0x8b, 0x40, 0xf8]), [(EAX, -8, entry(EAX))]);
+    for (name, bytes) in [
+        ("mov eax, [ebx+ecx]", &[0x8b, 0x04, 0x0b][..]),
+        ("mov eax, [esp]", &[0x8b, 0x04, 0x24]),
+        ("mov eax, [ebp-4]", &[0x8b, 0x45, 0xfc]),
+        ("mov eax, [address]", &[0xa1, 0, 0, 0x40, 0]),
+        ("mov eax, fs:[ebx]", &[0x64, 0x8b, 0x03]),
+        ("mov ax, [ebx]", &[0x66, 0x8b, 0x03]),
+        ("mov al, [ebx]", &[0x8a, 0x03]),
+        ("movzx eax, byte [ebx]", &[0x0f, 0xb6, 0x03]),
+        ("lea eax, [ebx]", &[0x8d, 0x03]),
+        ("mov eax, ebx", &[0x89, 0xd8]),
+        ("xchg eax, [ebx]", &[0x87, 0x03]),
+        ("add eax, [ebx]", &[0x03, 0x03]),
+    ] {
+        assert_eq!(followed(bytes), [], "{name}");
     }
 }
 

@@ -49,6 +49,12 @@
 //! An answer is about the executions that start at the entry of the function. One that enters the
 //! code elsewhere, from another function, has other values in the registers.
 //!
+//! # Loads
+//!
+//! A query may ask also, for each definition of its answers that is a load of 32 bits through one
+//! register, what defines that register right before the load ([`follow_loads`]). That is the
+//! answer that a second query at the load would have, without decoding the flow again.
+//!
 //! # Cost
 //!
 //! Each block is read once, into what it does to each register from its entry, and the points
@@ -57,6 +63,10 @@
 //! [`definition_ceiling`], apart from the ceiling of the dataflow, and its memory is a fixed
 //! number of bytes per block, per instruction and per register asked, reserved before it is
 //! allocated.
+//!
+//! The loads read once more only the blocks that hold one of them, up to the last one. That work
+//! is linear and has no fixed point, so it is charged to the session alone. A flow whose
+//! definitions are within the ceiling never loses them for the loads.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -67,9 +77,9 @@ use super::hypotheses::HypothesisSet;
 use super::points::{Finder, Located, locate_work};
 use super::solve::{self, Meter, Program, VisitOrder};
 use super::state::spend;
-use super::transfer::{BinOp, Op, Src, View};
+use super::transfer::{BinOp, Mem, NO_REG, Op, Src, View};
 use super::{FlowMeter, Observe, Solution, Stop};
-use crate::cfg::{CallRef, CfgBudget, CfgError, FaultSite, Flow, WorkKind};
+use crate::cfg::{CallRef, CfgBudget, CfgError, FaultSite, Flow, WorkKind, search_work, sort_work};
 use crate::locate::Exhaustion;
 use crate::x86::Instruction;
 use crate::{PeView, Va};
@@ -134,6 +144,15 @@ impl Definitions {
         match *self {
             Definitions::One(site) => Some(site),
             Definitions::Few(_) | Definitions::Unknown => None,
+        }
+    }
+
+    /// The definitions listed, none of an unknown one.
+    pub fn sites(&self) -> &[DefSite] {
+        match self {
+            Definitions::One(site) => std::slice::from_ref(site),
+            Definitions::Few(sites) => sites.as_slice(),
+            Definitions::Unknown => &[],
         }
     }
 }
@@ -323,7 +342,7 @@ fn whole(view: View) -> bool {
 
 /// Work of one step, one unit for the operation and one per register that it may write or, for
 /// a call, whose evidence it reads.
-fn step_work(op: &Op) -> u64 {
+pub(super) fn step_work(op: &Op) -> u64 {
     match op {
         Op::Store { .. } => 1,
         Op::Move { .. }
@@ -460,6 +479,17 @@ impl Entry {
         }
     }
 
+    /// What a register that holds `held` in a block with this entry has, past a call that may
+    /// not return in the block when `needs_return`.
+    fn defined(&self, program: &Program, base: u64, held: Held, needs_return: bool) -> Defined {
+        let cell = self.resolve(held);
+        Defined {
+            definitions: name(program, base, &cell),
+            values: cell.hypotheses,
+            needs_return: self.needs_return || needs_return,
+        }
+    }
+
     /// Unites `other` into this one and says whether it changed.
     fn join(&mut self, other: &Entry, meter: &mut dyn Meter) -> Result<bool, Exhaustion> {
         if !self.reached {
@@ -492,8 +522,12 @@ pub struct DefinitionStats {
     pub instructions: u64,
     pub blocks: u64,
     pub block_visits: u64,
-    /// Work charged to the ceilings of the passes, the setup of the programs included.
+    /// Loads among the definitions of the answers, each followed once per function.
+    pub loads: u64,
+    /// Work charged to the ceilings of the passes, the setup of the programs included, and apart
+    /// the work of following the loads.
     pub work: u64,
+    pub load_work: u64,
     /// Most temporary bytes that a pass reserved.
     pub bytes: u64,
 }
@@ -522,6 +556,28 @@ pub(crate) struct Defined {
 /// from at most every definition.
 pub(crate) const ASKED_WORK: u64 = 2 + DEFINITIONS as u64;
 
+/// A load that defines a register of an answer, with the definitions of the register that it
+/// reads through, right before it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Loaded {
+    pub(crate) site: Va,
+    pub(crate) base: Gpr,
+    pub(crate) offset: i32,
+    pub(crate) found: Defined,
+}
+
+/// Most loads that the answers of `asked` registers have.
+pub(crate) fn most_loads(asked: usize) -> usize {
+    asked.saturating_mul(DEFINITIONS)
+}
+
+/// What the fixed point of a program found.
+pub(super) struct Solved {
+    entry: Vec<Entry>,
+    /// The blocks visited.
+    pub(super) visits: u64,
+}
+
 /// Temporary bytes of [`solve_definitions`] for `blocks` blocks and `asked` registers.
 fn solver_bytes(blocks: u64, asked: u64) -> u64 {
     // The order of the visits and its search, the queue and its marks.
@@ -534,7 +590,7 @@ fn solver_bytes(blocks: u64, asked: u64) -> u64 {
 }
 
 /// The definitions at every asked register of `program`, `None` where nothing starts or no
-/// execution arrives. `located` has the place of each point. Gives the blocks visited.
+/// execution arrives. `located` has the place of each point.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_definitions(
     program: &Program,
@@ -545,7 +601,7 @@ pub(super) fn solve_definitions(
     asked: &[Asked],
     out: &mut [Option<Defined>],
     meter: &mut dyn Meter,
-) -> Result<u64, Exhaustion> {
+) -> Result<Solved, Exhaustion> {
     let blocks = program.blocks.len();
     let mut effects = Vec::with_capacity(blocks);
     let mut read: Vec<Option<(u32, Held, bool)>> = Vec::with_capacity(asked.len());
@@ -571,15 +627,110 @@ pub(super) fn solve_definitions(
         };
         let entry = &entry[block as usize];
         if entry.reached {
-            let cell = entry.resolve(held);
-            *out = Some(Defined {
-                definitions: name(program, base, &cell),
-                values: cell.hypotheses,
-                needs_return: entry.needs_return || needs_return,
-            });
+            *out = Some(entry.defined(program, base, held, needs_return));
         }
     }
-    Ok(visits)
+    Ok(Solved { entry, visits })
+}
+
+/// The register and the offset of the address that `op` loads 32 bits from. None for
+/// an address of another form, and for ESP and EBP, which address the frame.
+fn load_of(op: &Op) -> Option<(Gpr, i32)> {
+    match *op {
+        Op::Move {
+            dst: _,
+            src:
+                Src::Load(Mem {
+                    base,
+                    index: NO_REG,
+                    scale: _,
+                    size: 4,
+                    bit: NO_REG,
+                    segment: false,
+                    prefixed: _,
+                    disp,
+                }),
+        } if usize::from(base) < GPRS && base != ESP && base != EBP => Some((base, disp as i32)),
+        _ => None,
+    }
+}
+
+/// Appends to `out` each distinct load among the definitions of `found`, in address order.
+pub(super) fn follow_loads(
+    program: &Program,
+    summaries: &[CallSummary],
+    base: u64,
+    solved: &Solved,
+    found: &[Option<Defined>],
+    out: &mut Vec<Loaded>,
+    meter: &mut dyn Meter,
+) -> Result<(), Exhaustion> {
+    // In the bytes that the pass had for what it read at each register asked, freed before.
+    const { assert!(DEFINITIONS * size_of::<u32>() <= size_of::<Option<(u32, Held, bool)>>()) };
+    let mut loads: Vec<u32> = Vec::with_capacity(most_loads(found.len()));
+    for found in found {
+        meter.charge(1)?;
+        let definitions = found.as_ref().map(|found| &found.definitions);
+        for site in definitions.map_or(&[][..], Definitions::sites) {
+            let DefSite::Operation(va, _) = *site else {
+                continue;
+            };
+            meter.charge(search_work(program.sites.len()))?;
+            let rva = (va.0 - base) as u32;
+            // The blocks of a flow are in address order and do not overlap.
+            let op = program.sites.partition_point(|&site| {
+                spend(1);
+                site < rva
+            });
+            if load_of(&program.ops[op]).is_some() {
+                loads.push(op as u32);
+            }
+        }
+    }
+    meter.charge(sort_work(loads.len()))?;
+    loads.sort_unstable();
+    loads.dedup();
+
+    let mut loads = loads.into_iter().peekable();
+    while let Some(&next) = loads.peek() {
+        meter.charge(search_work(program.blocks.len()))?;
+        let at = program.blocks.partition_point(|block| {
+            spend(1);
+            block.first_op <= next
+        }) - 1;
+        let block = &program.blocks[at];
+        let mut effect = Effect::NONE;
+        for (op, id) in program.ops(block).iter().zip(block.first_op..) {
+            if loads.next_if_eq(&id).is_some() {
+                let Some((reg, offset)) = load_of(op) else {
+                    unreachable!("only loads are listed")
+                };
+                meter.charge(ASKED_WORK)?;
+                out.push(Loaded {
+                    site: Va(base + u64::from(program.sites[id as usize])),
+                    base: reg,
+                    offset,
+                    found: solved.entry[at].defined(
+                        program,
+                        base,
+                        effect.regs[usize::from(reg)],
+                        effect.needs_return,
+                    ),
+                });
+            }
+            // The rest of the block has no load to follow.
+            if loads
+                .peek()
+                .is_none_or(|&next| next >= block.first_op + block.ops)
+            {
+                break;
+            }
+            meter.charge(step_work(op))?;
+            spend(1);
+            effect.step(op, operation(program.blocks.len(), id as usize), summaries);
+        }
+    }
+    Ok(())
 }
 
 /// Appends to `read` what `effect` holds in the registers asked before or after the operation at
@@ -715,6 +866,9 @@ pub(crate) struct DefinitionBuffers {
     pub(crate) located: Vec<Located>,
     pub(crate) asked: Vec<Asked>,
     pub(crate) found: Vec<Option<Defined>>,
+    /// Whether the loads among the definitions are followed, and those of the pass.
+    pub(crate) follow: bool,
+    pub(crate) loads: Vec<Loaded>,
 }
 
 impl Observe for Finder<'_> {
@@ -768,7 +922,7 @@ impl Solution {
         let mut finder = Finder::new(&points.vas, &mut points.located);
         let run = super::program(&mut meter, image, flow, &applied, instructions, &mut finder)
             .and_then(|program| {
-                solve_definitions(
+                let solved = solve_definitions(
                     &program,
                     &program.summaries,
                     image.image_base().0,
@@ -778,7 +932,28 @@ impl Solution {
                     &mut points.found,
                     &mut meter,
                 )
-                .map_err(Stop::Exhausted)
+                .map_err(Stop::Exhausted)?;
+                if points.follow {
+                    let mut apart = FlowMeter {
+                        budget: &mut *meter.budget,
+                        ceiling: u64::MAX,
+                        spent: 0,
+                        memory: u64::MAX,
+                    };
+                    let run = follow_loads(
+                        &program,
+                        &program.summaries,
+                        image.image_base().0,
+                        &solved,
+                        &points.found,
+                        &mut points.loads,
+                        &mut apart,
+                    );
+                    stats.load_work += apart.spent;
+                    stats.loads += points.loads.len() as u64;
+                    run.map_err(Stop::Exhausted)?;
+                }
+                Ok(solved.visits)
             });
         stats.work += meter.spent;
         meter.budget.release_temp(bytes, FaultSite::DataflowTemp);

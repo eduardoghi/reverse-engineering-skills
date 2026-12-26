@@ -6,6 +6,10 @@
 //! through an address that may be in the frame. A function without a kept solution is first
 //! analysed as for a value of it, and refused as that value is. The pass changes no value and
 //! no evidence, and a quota that stops it leaves no mark on the function.
+//!
+//! [`crate::analysis::Analysis::definitions_and_loads`] gives in the same pass the definitions of
+//! the register that each load of the answers reads through ([`Load`]), such as the object that
+//! a call through a table read the table from.
 
 use super::{
     Buffers, Location, NotAnalyzed, OPTIONS, Point, ValueQuery, ValueSession, answer_function,
@@ -16,8 +20,8 @@ use crate::analysis::FlowTables;
 use crate::cfg::{CfgBudget, CfgError, CfgStop, FlowCache, FlowOptions};
 use crate::dataflow::points::Located;
 use crate::dataflow::{
-    Asked, DataflowResult, DefinitionBuffers, Definitions, DegradeCause, EAX, GPRS, Gpr,
-    Hypothesis, HypothesisSet, Solution, Unobserved,
+    Asked, DataflowResult, Defined, DefinitionBuffers, Definitions, DegradeCause, EAX, GPRS, Gpr,
+    Hypothesis, HypothesisSet, Solution, Unobserved, most_loads,
 };
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -108,6 +112,36 @@ impl DefinitionAnswer {
     }
 }
 
+/// A definition of some answer that loads 32 bits from `[base+offset]`, `base` neither ESP nor
+/// EBP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Load {
+    pub function: Va,
+    /// The instruction, which the definition names.
+    pub site: Va,
+    pub base: Gpr,
+    pub offset: i32,
+    /// The answer to a query of `base` before the instruction.
+    pub answer: DefinitionAnswer,
+}
+
+impl From<&Defined> for DefinitionAnswer {
+    fn from(found: &Defined) -> Self {
+        Self {
+            definitions: Some(found.definitions),
+            evidence: DefEvidence::Proven {
+                values: found.values,
+                reach: if found.needs_return {
+                    HypothesisSet::of(Hypothesis::Returns)
+                } else {
+                    HypothesisSet::EMPTY
+                },
+                program: ProgramSet::EMPTY,
+            },
+        }
+    }
+}
+
 /// The answer to `query` without definitions, unless its register alone settles it.
 fn without(query: &DefinitionQuery, evidence: DefEvidence) -> DefinitionAnswer {
     if usize::from(query.reg) < GPRS {
@@ -122,8 +156,10 @@ pub(crate) fn unasked(query: &DefinitionQuery, cause: Exhaustion) -> DefinitionA
     without(query, DefEvidence::Incomplete(cause))
 }
 
-/// Answers `queries`, sorted, distinct and all of one function, into `out`. Returns the
-/// cumulative quota that refused the function now, if any.
+/// Answers `queries`, sorted, distinct and all of one function, into `out`, and with `loads`
+/// follows the loads of the answers into it. Returns the cumulative quota that refused the
+/// function now, if any.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn answer_definitions(
     session: &mut ValueSession,
     tables: &FlowTables<'_, '_>,
@@ -132,14 +168,16 @@ pub(crate) fn answer_definitions(
     queries: &[DefinitionQuery],
     buffers: &mut (Buffers, DefinitionBuffers),
     out: &mut Vec<DefinitionAnswer>,
+    mut loads: Option<&mut Vec<Load>>,
 ) -> Result<Option<Exhaustion>, CfgError> {
     let Some(first) = queries.first() else {
         return Ok(None);
     };
     session.definitions.functions += 1;
     let (values, points) = buffers;
+    points.follow = loads.is_some();
     let evidence = match solved(session, tables, cache, cfg, first.function, values)? {
-        Ok(()) => match define(session, tables, cache, cfg, queries, points)? {
+        Ok(()) => match define(session, tables, cache, cfg, queries, points, &mut loads)? {
             Ok(()) => {
                 form(queries, points, out)?;
                 return Ok(None);
@@ -215,6 +253,7 @@ fn define(
     cfg: &mut CfgBudget<'_>,
     queries: &[DefinitionQuery],
     points: &mut DefinitionBuffers,
+    loads: &mut Option<&mut Vec<Load>>,
 ) -> Result<Result<(), DefEvidence>, CfgError> {
     let refused = |exhaustion| Ok(Err(DefEvidence::Incomplete(exhaustion)));
     if let Err(error) = place(cfg, queries, points) {
@@ -254,7 +293,27 @@ fn define(
         }
     };
     let run = solution.definitions_at(cfg, image, flow, points, &mut session.definitions)?;
-    Ok(run.map_err(DefEvidence::Incomplete))
+    if let Err(exhaustion) = run {
+        return refused(exhaustion);
+    }
+    let Some(loads) = loads else {
+        return Ok(Ok(()));
+    };
+    let parent = cfg.parent_mut();
+    if let Err(error) = parent
+        .work(points.loads.len() as u64)
+        .and_then(|()| grow(parent, loads, loads.len() + points.loads.len()))
+    {
+        return refused(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+    }
+    loads.extend(points.loads.iter().map(|load| Load {
+        function,
+        site: load.site,
+        base: load.base,
+        offset: load.offset,
+        answer: (&load.found).into(),
+    }));
+    Ok(Ok(()))
 }
 
 /// Lists in `points` the addresses and the registers of `queries`, the buffers grown and the
@@ -271,6 +330,9 @@ fn place(
     grow(parent, &mut points.located, len)?;
     grow(parent, &mut points.asked, len)?;
     grow(parent, &mut points.found, len)?;
+    if points.follow {
+        grow(parent, &mut points.loads, most_loads(len))?;
+    }
     points.vas.clear();
     points.asked.clear();
     for query in queries {
@@ -288,6 +350,7 @@ fn place(
     points.located.resize(points.vas.len(), Located::Absent);
     points.found.clear();
     points.found.resize(len, None);
+    points.loads.clear();
     Ok(())
 }
 
@@ -307,18 +370,7 @@ fn form(
             {
                 (Err(cause), _) => not(cause),
                 (Ok(_), None) => not(NotAnalyzed::Unreached),
-                (Ok(_), Some(found)) => DefinitionAnswer {
-                    definitions: Some(found.definitions),
-                    evidence: DefEvidence::Proven {
-                        values: found.values,
-                        reach: if found.needs_return {
-                            HypothesisSet::of(Hypothesis::Returns)
-                        } else {
-                            HypothesisSet::EMPTY
-                        },
-                        program: ProgramSet::EMPTY,
-                    },
-                },
+                (Ok(_), Some(found)) => found.into(),
             },
         });
     }

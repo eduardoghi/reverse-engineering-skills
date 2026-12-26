@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::dataflow::defs::{Asked, DefSite, Defined, Definitions, solve_definitions};
+use crate::dataflow::defs::{
+    Asked, DefSite, Defined, Definitions, Loaded, follow_loads, solve_definitions,
+};
 
 /// Definitions checked, by what they say.
 #[derive(Debug, Default)]
@@ -27,6 +29,13 @@ struct Seen {
 /// The definitions of every register before and after every operation of `program`, by the
 /// operation, the side and the register.
 fn definitions_of(program: &Program, order: VisitOrder) -> Vec<Option<Defined>> {
+    definitions_and_loads(program, order).0
+}
+
+fn definitions_and_loads(
+    program: &Program,
+    order: VisitOrder,
+) -> (Vec<Option<Defined>>, Vec<Loaded>) {
     let mut located = Vec::new();
     for (at, block) in program.blocks.iter().enumerate() {
         for op in 0..block.ops {
@@ -44,7 +53,7 @@ fn definitions_of(program: &Program, order: VisitOrder) -> Vec<Option<Defined>> 
         }
     }
     let mut out = vec![None; asked.len()];
-    solve_definitions(
+    let solved = solve_definitions(
         program,
         &program.summaries,
         0,
@@ -55,7 +64,18 @@ fn definitions_of(program: &Program, order: VisitOrder) -> Vec<Option<Defined>> 
         &mut Unmetered,
     )
     .expect("unmetered");
-    out
+    let mut loads = Vec::new();
+    follow_loads(
+        program,
+        &program.summaries,
+        0,
+        &solved,
+        &out,
+        &mut loads,
+        &mut Unmetered,
+    )
+    .expect("unmetered");
+    (out, loads)
 }
 
 /// What each definition left so far on one path, its last value and every one.
@@ -291,6 +311,65 @@ fn the_definitions_do_not_depend_on_the_order() {
             assert_eq!(definitions_of(&sample.program, order), first, "{order:?}");
         }
     }
+}
+
+/// Each load has the definitions that its register has when they are asked before the load, with
+/// their hypotheses and their reach, and no load of the answers is missing.
+#[test]
+fn the_loads_have_the_definitions_asked_before_them() {
+    let mut random = Random(0x1f83_d9ab_fb41_bd6b);
+    let (mut seen, mut supposed, mut needs_return) = (0, 0, 0);
+    for _ in 0..6_000 {
+        let sample = random_sample(&mut random);
+        let program = &sample.program;
+        let (found, loads) = definitions_and_loads(program, VisitOrder::ReversePostorder);
+        assert!(loads.is_sorted_by_key(|load| load.site));
+        let defined: HashSet<Va> = found
+            .iter()
+            .flatten()
+            .flat_map(|found| found.definitions.sites())
+            .filter_map(|site| match *site {
+                DefSite::Operation(va, _) => Some(va),
+                _ => None,
+            })
+            .collect();
+        let mut expected = 0;
+        for (op, (&site, code)) in program
+            .sites
+            .iter()
+            .zip(sample.code.iter().flatten())
+            .enumerate()
+        {
+            let transfer::Op::Move {
+                src: transfer::Src::Load(mem),
+                dst,
+            } = program.ops[op]
+            else {
+                continue;
+            };
+            let simple = dst.part == Part::Full
+                && mem.size == 4
+                && mem.index == transfer::NO_REG
+                && !mem.segment
+                && usize::from(mem.base) < GPRS
+                && ![ESP, EBP].contains(&mem.base);
+            if !simple || !defined.contains(&Va(site.into())) {
+                continue;
+            }
+            expected += 1;
+            let load = loads.iter().find(|load| load.site.0 == u64::from(site));
+            let load = load.unwrap_or_else(|| panic!("{code:?}"));
+            assert_eq!((load.base, load.offset), (mem.base, mem.disp as i32));
+            let before = found[2 * op * GPRS + usize::from(mem.base)];
+            assert_eq!(Some(load.found), before);
+            supposed += u32::from(!load.found.values.is_empty());
+            needs_return += u32::from(load.found.needs_return);
+        }
+        assert_eq!(loads.len(), expected);
+        seen += expected;
+    }
+    eprintln!("loads {seen}, {supposed} with hypotheses, {needs_return} past a call");
+    assert!(seen > 400 && supposed > 0 && needs_return > 0);
 }
 
 /// The pass reaches the points that the dataflow reaches, and says of the calls that may not

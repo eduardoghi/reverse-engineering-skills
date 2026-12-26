@@ -386,3 +386,137 @@ fn a_call_before_a_frame_marks_the_definitions_of_its_handler() {
         }
     }
 }
+
+/// Two functions with the same code, which calls through a table and then through the table of a
+/// field of the same object, and queries of the registers of both calls out of order.
+fn loading() -> (Vec<u8>, Vec<DefinitionQuery>) {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Indirect$qqrv", CALLER);
+    pe.export("@Unit@Other$qqrv", CALLER + 0x40);
+    #[rustfmt::skip]
+    let code = [
+        0x89, 0xc3, // mov ebx, eax
+        0x8b, 0x13, // mov edx, [ebx]
+        0xff, 0x12, // call [edx]
+        0x8b, 0x43, 0x08, // mov eax, [ebx+8]
+        0x8b, 0x08, // mov ecx, [eax]
+        0xff, 0x51, 0x04, // call [ecx+4]
+        0xc3,
+    ];
+    pe.code(CALLER, &code);
+    pe.code(CALLER + 0x40, &code);
+    let queries = [CALLER + 0x40, CALLER].iter().flat_map(|&function| {
+        [(4, EDX), (4, EAX), (11, ECX), (11, EAX), (11, 8), (12, ECX)]
+            .map(|(at, reg)| of(function, Point::Before(va(function + at)), reg))
+    });
+    let queries = queries.collect();
+    (pe.build(), queries)
+}
+
+/// A load of an answer has what a query of its register before it answers, in the order of the
+/// addresses, and the answers are those without the loads, one decoding of each flow for both.
+#[test]
+fn the_loads_answer_as_a_second_query_does() {
+    let (data, queries) = loading();
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let apart = analysis.definitions(&queries).unwrap().answers;
+    let redecoded = |analysis: &Analysis<'_, '_>| {
+        let session = analysis.session_budget().unwrap();
+        session.redecode_work()
+    };
+    let before = redecoded(&analysis);
+    analysis.definitions(&queries).unwrap();
+    let once = redecoded(&analysis) - before;
+    let before = redecoded(&analysis);
+    let (answers, loads) = analysis.definitions_and_loads(&queries).unwrap();
+    assert_eq!(redecoded(&analysis) - before, once);
+    assert_eq!(answers.answers, apart);
+    let sites: Vec<_> = loads
+        .as_slice()
+        .iter()
+        .map(|load| (load.function, load.site, load.base, load.offset))
+        .collect();
+    let expected = [CALLER, CALLER + 0x40].map(|function| {
+        [(2, EBX, 0), (6, EBX, 8), (9, EAX, 0)]
+            .map(|(at, base, offset)| (va(function), va(function + at), base, offset))
+    });
+    assert_eq!(sites, expected.concat());
+    let mut supposed = 0;
+    for load in loads.as_slice() {
+        let query = DefinitionQuery {
+            function: load.function,
+            point: Point::Before(load.site),
+            reg: load.base,
+        };
+        let answer = analysis.definitions(&[query]).unwrap().answers[0];
+        assert_eq!(load.answer, answer);
+        assert_eq!(loads.at(load.function, load.site), Some(load));
+        let values = answer.assert_under(HypothesisSet::EMPTY, ProgramSet::EMPTY);
+        supposed += u32::from(values.is_none());
+    }
+    assert!(supposed > 0);
+    assert_eq!(loads.at(va(CALLER), va(CALLER)), None);
+    let empty = analysis.definitions_and_loads(&[]).unwrap();
+    assert!(empty.0.answers.is_empty() && empty.1.as_slice().is_empty());
+}
+
+/// With any quota a function has its answers with every load of theirs, or neither.
+#[test]
+fn a_quota_never_drops_a_load_alone() {
+    let (data, queries) = loading();
+    let with = |limits: CfgLimits, memory: u64| {
+        let mut budget = Budget::new(Limits {
+            memory_bytes: memory,
+            ..generous()
+        });
+        let view = PeView::parse(&data, &mut budget).ok()?;
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        analysis.definitions_and_loads(&queries).ok()
+    };
+    let all = generous().memory_bytes;
+    let (full, loads) = with(CfgLimits::default(), all).unwrap();
+    let (mut complete, mut refused) = (0, 0);
+    let runs = (0..200)
+        .map(|step| (session(step * 100), all))
+        .chain((0..100).map(|step| {
+            let limits = CfgLimits {
+                temp_live_bytes: step * 256,
+                ..CfgLimits::default()
+            };
+            (limits, all)
+        }))
+        .chain((0..600).map(|step| (CfgLimits::default(), step * 256)));
+    for (limits, memory) in runs {
+        let Some((found, some)) = with(limits, memory) else {
+            continue;
+        };
+        for function in [va(CALLER), va(CALLER + 0x40)] {
+            let of = |all: &bpl_xref::analysis::Loads| {
+                let loads = all.as_slice().iter().copied();
+                loads
+                    .filter(|load| load.function == function)
+                    .collect::<Vec<_>>()
+            };
+            let answers = queries.iter().zip(&found.answers).zip(&full.answers);
+            let mut stopped = false;
+            for ((_, answer), expected) in
+                answers.filter(|((query, _), _)| query.function == function)
+            {
+                match answer.evidence() {
+                    DefEvidence::Incomplete(_) => stopped = true,
+                    _ => assert_eq!(answer, expected),
+                }
+            }
+            if stopped {
+                refused += 1;
+                assert_eq!(of(&some), []);
+            } else {
+                complete += 1;
+                assert_eq!(of(&some), of(&loads));
+            }
+        }
+    }
+    assert!(complete > 0 && refused > 0, "{complete} {refused}");
+}

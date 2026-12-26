@@ -50,7 +50,7 @@ use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, 
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable};
 use crate::values::{
-    self, Buffers, DefinitionAnswer, DefinitionQuery, VALUE_BATCH, ValueAnswer, ValueQuery,
+    self, Buffers, DefinitionAnswer, DefinitionQuery, Load, VALUE_BATCH, ValueAnswer, ValueQuery,
     ValueSession, ValueStats,
 };
 use crate::xref::ReferenceIndex;
@@ -813,6 +813,27 @@ impl<'a, 'p> Analysis<'a, 'p> {
         &mut self,
         queries: &[DefinitionQuery],
     ) -> Result<DefinitionAnswers, AnalysisError> {
+        self.define(queries, None)
+    }
+
+    /// The answers of [`Analysis::definitions`] and, for each definition of theirs that loads the
+    /// register through another one, the definitions of that one before the load, found in the
+    /// same pass of the function. A quota that refuses the loads of a function refuses its
+    /// answers too.
+    pub fn definitions_and_loads(
+        &mut self,
+        queries: &[DefinitionQuery],
+    ) -> Result<(DefinitionAnswers, Loads), AnalysisError> {
+        let mut loads = Vec::new();
+        let answers = self.define(queries, Some(&mut loads))?;
+        Ok((answers, Loads(loads)))
+    }
+
+    fn define(
+        &mut self,
+        queries: &[DefinitionQuery],
+        mut loads: Option<&mut Vec<Load>>,
+    ) -> Result<DefinitionAnswers, AnalysisError> {
         if queries.is_empty() {
             return Ok(DefinitionAnswers::default());
         }
@@ -862,6 +883,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
                 &sites[at..group],
                 &mut buffers,
                 &mut per_site,
+                loads.as_deref_mut(),
             )
             .map_err(AnalysisError::Flow)?;
         }
@@ -1027,6 +1049,24 @@ pub struct Values {
 pub struct DefinitionAnswers {
     pub answers: Vec<DefinitionAnswer>,
     pub first_refusal: Option<(DefinitionQuery, Exhaustion)>,
+}
+
+/// The loads of a query of definitions, by function and then by address.
+#[derive(Debug, Default)]
+pub struct Loads(Vec<Load>);
+
+impl Loads {
+    pub fn as_slice(&self) -> &[Load] {
+        &self.0
+    }
+
+    /// The load at `site` in the flow of `function`, `None` when no answer has a definition there
+    /// that reads through a register. One binary search.
+    pub fn at(&self, function: Va, site: Va) -> Option<&Load> {
+        let key = |load: &Load| (load.function, load.site);
+        let at = self.0.binary_search_by_key(&(function, site), key).ok()?;
+        self.0.get(at)
+    }
 }
 
 /// Claims of a query, in the order of its addresses, and the attribution
