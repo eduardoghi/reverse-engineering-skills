@@ -728,25 +728,8 @@ impl<'a, 'p> Analysis<'a, 'p> {
         locator.call_target_name(target, self.funds.budget())
     }
 
-    /// [`Analysis::call_target_name`] charged to `budget`, the trial or the
-    /// paid budget of a piece of writing.
-    pub(crate) fn call_target_name_on(
-        &mut self,
-        target: Va,
-        budget: &mut Budget,
-    ) -> Result<Option<Symbol<'_>>, Error> {
-        self.prepare_locator()?;
-        let locator = Locator::from_tables(
-            self.image,
-            self.imports.as_ref().unwrap(),
-            self.classes.as_ref().unwrap(),
-            self.code_index.as_ref().unwrap(),
-            self.tables.as_ref().unwrap(),
-        )?;
-        locator.call_target_name(target, budget)
-    }
-
-    /// The same as a text, for a target that has a name.
+    /// The same as a text, for a target that has a name. An import by ordinal
+    /// has none.
     pub(crate) fn call_target_text(&mut self, target: Va) -> Result<Option<String>, Error> {
         self.prepare_locator()?;
         let locator = Locator::from_tables(
@@ -756,16 +739,27 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.code_index.as_ref().unwrap(),
             self.tables.as_ref().unwrap(),
         )?;
-        let budget = self.funds.budget();
-        let name = match locator.call_target_name(target, budget)? {
-            Some(Symbol::Export(export)) => export.name,
-            Some(Symbol::ImportThunk {
-                target: ImportTarget::Name { name, .. },
-                ..
-            }) => name,
-            _ => return Ok(None),
-        };
-        safe_budgeted(name, budget).map(Some)
+        target_text(&locator, target, self.funds.budget(), |_| None)
+    }
+
+    /// [`Analysis::call_target_text`] charged to `budget`, the trial or the
+    /// paid budget of a piece of writing, with the text that `ordinal` gives to
+    /// an import without a name.
+    pub(crate) fn call_target_text_on(
+        &mut self,
+        target: Va,
+        budget: &mut Budget,
+        ordinal: impl FnOnce(u16) -> Option<String>,
+    ) -> Result<Option<String>, Error> {
+        self.prepare_locator()?;
+        let locator = Locator::from_tables(
+            self.image,
+            self.imports.as_ref().unwrap(),
+            self.classes.as_ref().unwrap(),
+            self.code_index.as_ref().unwrap(),
+            self.tables.as_ref().unwrap(),
+        )?;
+        target_text(&locator, target, budget, ordinal)
     }
 
     /// Claims of `vas`, sites where an instruction must start and whose
@@ -1769,6 +1763,25 @@ impl WorkSummary {
         matches!(self.enumeration, Enumeration::Interrupted { .. })
             || self.attribution.first_refusal.is_some()
     }
+}
+
+/// The text of the name of a call or jump target, paid for as it is read and as
+/// it is shown.
+fn target_text(
+    locator: &Locator<'_>,
+    target: Va,
+    budget: &mut Budget,
+    ordinal: impl FnOnce(u16) -> Option<String>,
+) -> Result<Option<String>, Error> {
+    let name = match locator.call_target_name(target, budget)? {
+        Some(Symbol::Export(export)) => export.name,
+        Some(Symbol::ImportThunk { target, .. }) => match target {
+            ImportTarget::Name { name, .. } => name,
+            ImportTarget::Ordinal(number) => return Ok(ordinal(number)),
+        },
+        _ => return Ok(None),
+    };
+    safe_budgeted(name, budget).map(Some)
 }
 
 fn exhaustion_name(cause: Exhaustion) -> String {

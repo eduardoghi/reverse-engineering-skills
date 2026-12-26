@@ -102,13 +102,13 @@ use crate::cfg::{
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
 use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
-use crate::locate::{Coverage, Exhaustion, Place, Symbol};
+use crate::locate::{Coverage, Exhaustion, Place};
 use crate::sites::parent_exhaustion;
 use crate::strings::{budgeted_sort, safe_bytes};
 use crate::x86::{
     DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register, format_instruction,
 };
-use crate::{Budget, Counters, Error, ImportTarget, PeView, Rva, Va};
+use crate::{Budget, Counters, Error, PeView, Rva, Va};
 
 /// Bytes before the jump where the unanchored runs start, as the Python
 /// reference reads them.
@@ -2382,8 +2382,9 @@ fn write_map<W: Write>(
                 None => value.to_string(),
             })
             .collect();
+        let name = target_name(analysis, budget, *target)?;
         write!(out, "    {} -> 0x{:08x}", values.join(", "), target.0)?;
-        if let Some(name) = target_name(analysis, budget, *target)? {
+        if let Some(name) = name {
             write!(out, " {name}")?;
         }
         if *outside_span {
@@ -2407,14 +2408,7 @@ fn target_name(
     budget: &mut Budget,
     target: Va,
 ) -> Result<Option<String>, Error> {
-    Ok(match analysis.call_target_name_on(target, budget)? {
-        Some(Symbol::Export(export)) => Some(safe_bytes(export.name)),
-        Some(Symbol::ImportThunk { target, .. }) => Some(match target {
-            ImportTarget::Name { name, .. } => safe_bytes(name),
-            ImportTarget::Ordinal(ordinal) => format!("ord{ordinal}"),
-        }),
-        _ => None,
-    })
+    analysis.call_target_text_on(target, budget, |ordinal| Some(format!("ord{ordinal}")))
 }
 
 /// A site address as the Python reference reads it with `int(text, 16)`,

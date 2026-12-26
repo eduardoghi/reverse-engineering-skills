@@ -1432,8 +1432,18 @@ fn a_session_quota_never_leaves_a_reading_unchecked() {
 
 #[test]
 fn checking_the_readings_leaves_the_work_that_printing_charges() {
+    for name in ["", &"\u{1}".repeat(200)] {
+        check_that_printing_is_left_its_work(name);
+    }
+}
+
+/// `name` is that of the target of two values of the first map, unless empty.
+fn check_that_printing_is_left_its_work(name: &str) {
     let (mut pe, first) = prologue_only(0x1100);
     let second = prologue_function(&mut pe, 0x1200);
+    if !name.is_empty() {
+        pe.export(name, 0x1150);
+    }
     let data = pe.build();
     let sites = [first, second].map(|rva| (format!("{:x}", va(rva).0), va(rva)));
     // The text under a parent with `work` units, when both maps are printed.
@@ -1470,7 +1480,7 @@ fn checking_the_readings_leaves_the_work_that_printing_charges() {
     // Every larger parent prints them too, as the check of the readings gets
     // the work that it needs, one reading and then the other.
     let mut checked = Vec::new();
-    for work in (high..high + 8_000).step_by(16) {
+    for work in (high..high + 16_000).step_by(16) {
         let text = print(work).unwrap_or_else(|| panic!("{work} prints no map"));
         checked.push(2 - text.matches(unchecked).count());
     }
@@ -2161,4 +2171,68 @@ fn a_false_start_that_engulfs_a_switch_denies_no_instruction() {
     let plain = printed(&image(false), &[0x1026], None);
     assert!(plain.starts_with("401026: no cmp and ja"), "{plain}");
     assert_eq!(printed(&image(true), &[0x1026], None), plain);
+}
+
+/// The name of a target is paid for as it is read and as it is shown, each
+/// time that a map shows it, and a map shows it once.
+#[test]
+fn the_name_of_a_target_is_paid_for_each_time_it_is_shown() {
+    let used = |name: &str, times: usize| {
+        let (mut pe, site) = prologue_only(0x1100);
+        pe.export(name, 0x1150);
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let mut out = Vec::new();
+        let sites = vec![(format!("{:x}", va(site).0), va(site)); times];
+        run_case(&mut out, &mut analysis, &sites).unwrap();
+        drop(analysis);
+        (budget.used(), String::from_utf8(out).unwrap())
+    };
+    let shown = |name: &str| {
+        let ((once, text), (twice, again)) = (used(name, 1), used(name, 2));
+        assert_eq!(again, text.repeat(2));
+        let length = text.lines().map(str::len).max().unwrap() as u64;
+        let work = twice.work - once.work;
+        (work, twice.memory_bytes - once.memory_bytes, length)
+    };
+    let short = shown("a");
+    for bytes in [1_000, 3_000u64] {
+        let long = shown(&"\u{1}".repeat(bytes as usize));
+        assert!(long.2 > 4 * bytes);
+        assert_eq!(long.0 - short.0, 5 * bytes - 2);
+        assert_eq!(long.1 - short.1, 4 * bytes - 1);
+    }
+}
+
+/// A quota that ends at the name of a target leaves no part of its line.
+#[test]
+fn a_quota_at_the_name_of_a_target_ends_at_a_line() {
+    let (mut pe, site) = prologue_only(0x1100);
+    pe.export(&"\u{1}".repeat(3_000), 0x1150);
+    let data = pe.build();
+    let sites = [(String::new(), va(site))];
+    let run = |work: u64| {
+        let mut budget = Budget::new(Limits {
+            work,
+            ..Budget::default().limits()
+        });
+        let view = PeView::parse(&data, &mut budget).ok()?;
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, CfgLimits::default());
+        let mut out = Vec::new();
+        let ended = run_case(&mut out, &mut analysis, &sites).is_err();
+        drop(analysis);
+        Some((ended, String::from_utf8(out).unwrap(), budget.used().work))
+    };
+    let whole = run(Budget::default().limits().work).unwrap().2;
+    let mut cut = 0;
+    for work in (whole - 16_000..whole).step_by(250) {
+        let (ended, text, _) = run(work).unwrap();
+        if ended {
+            assert!(text.ends_with('\n') && !text.contains(" -> "), "{text}");
+            cut += 1;
+        }
+    }
+    assert!(cut > 50, "{cut}");
 }

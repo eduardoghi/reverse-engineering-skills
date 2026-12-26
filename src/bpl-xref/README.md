@@ -2722,7 +2722,8 @@ read of its prologue and the check that it is data are charged by the number of
 names, of sections and of starts before they run. The scan of the chain for a
 recursion and the search of the ancestors in a reach set are charged by the
 length of the chain before they run. The summary of a function reads the calls
-that its flow keeps, so every function is decoded once, by the hashing pass.
+that its flow keeps, so every function is decoded once, by the hashing pass. The name
+at the end of a line is paid for before any of the line is written.
 
 ### Local dataflow
 

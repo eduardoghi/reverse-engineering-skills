@@ -1023,3 +1023,47 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
     out
 }
+
+/// The name beside a digest is paid for as it is read and as it is shown, and
+/// a quota that ends there leaves no part of the line.
+#[test]
+fn the_name_beside_a_digest_is_paid_for_before_the_line() {
+    let run = |name: &str, times: usize, work: u64| {
+        let mut pe = Pe::new();
+        Function::new(0x1000).end().put(&mut pe);
+        pe.export(name, 0x1000);
+        let data = pe.build();
+        let mut budget = Budget::new(Limits {
+            work,
+            ..Budget::default().limits()
+        });
+        let image = PeView::parse(&data, &mut budget).unwrap();
+        let mut out = Vec::new();
+        let asked = vec![format!("{:x}", va(0x1000)); times];
+        let ended = fingerprint::run(&mut out, &image, &asked, 0, &mut budget).is_err();
+        (budget.used(), String::from_utf8(out).unwrap(), ended)
+    };
+    let all = Budget::default().limits().work;
+    let step = |name: &str| {
+        let ((once, text, _), (twice, again, _)) = (run(name, 1, all), run(name, 2, all));
+        assert_eq!(again, text.repeat(2));
+        assert!(text.starts_with("v2:"), "{text}");
+        (
+            twice.work - once.work,
+            twice.memory_bytes - once.memory_bytes,
+        )
+    };
+    let short = step("a");
+    for bytes in [1_000, 3_000u64] {
+        let long = step(&"\u{1}".repeat(bytes as usize));
+        assert_eq!(long.0 - short.0, 5 * bytes - 2);
+        assert_eq!(long.1 - short.1, 4 * bytes - 1);
+    }
+    let name = "\u{1}".repeat(3_000);
+    let whole = run(&name, 1, all).0.work;
+    for work in [whole - 1, whole - 7_000, whole - 14_000] {
+        let (_, text, ended) = run(&name, 1, work);
+        assert!(ended && text.is_empty(), "{work} {text}");
+    }
+    assert!(!run(&name, 1, whole).2);
+}

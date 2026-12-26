@@ -32,6 +32,7 @@ use crate::cfg::{
 };
 use crate::claim::{FlowDoubt, Weakness};
 use crate::code_index::CodeIndex;
+use crate::events::safe_budgeted;
 use crate::sha256::Sha256;
 use crate::strings::{self, LiteralSpan};
 use crate::symbols::{ExportKind, ImportTarget};
@@ -1488,7 +1489,7 @@ pub fn run<'a, W: io::Write>(
             },
         };
         let (result, label) = fingerprinter.query(&mut analysis, va, None)?;
-        write_line(out, va, result, label)?;
+        write_line(out, va, result, label, analysis.budget())?;
         report.functions += 1;
         if let Fingerprint::Partial(partial) = result
             && partial.limited()
@@ -1501,18 +1502,22 @@ pub fn run<'a, W: io::Write>(
     Ok(report)
 }
 
-/// The output line of `va`.
+/// The output line of `va`. The name is paid for before any of it is written.
 pub fn write_line<W: io::Write>(
     out: &mut W,
     va: Va,
     result: Fingerprint,
     label: Option<&[u8]>,
-) -> io::Result<()> {
+    budget: &mut Budget,
+) -> Result<(), Error> {
     match result {
         Fingerprint::Digest(digest) => {
+            let label = label
+                .map(|label| safe_budgeted(label, budget))
+                .transpose()?;
             write!(out, "{VERSION}:{}  0x{:08x}", hex(&digest), va.0)?;
             if let Some(label) = label {
-                write!(out, " {}", strings::safe_bytes(label))?;
+                write!(out, " {label}")?;
             }
             writeln!(out)
         }
@@ -1527,7 +1532,8 @@ pub fn write_line<W: io::Write>(
             va.0
         ),
         Fingerprint::Partial(partial) => writeln!(out, "0x{:08x}: {partial}", va.0),
-    }
+    }?;
+    Ok(())
 }
 
 /// Address of the first export named `name` in the name table.
