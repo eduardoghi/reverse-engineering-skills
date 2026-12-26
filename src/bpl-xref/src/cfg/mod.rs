@@ -719,6 +719,16 @@ impl Flow {
     /// like its unlinking, of one whose handler is replaced after it is
     /// linked, nor of one that a called routine opens, unless the function
     /// unlinks it outside of the recognized frames.
+    ///
+    /// The bound of a jump table supposes more of the execution, and the flow
+    /// may have no sign of it when it is false. The bytes of the code and of
+    /// the tables do not change, the decoder names every register that an
+    /// instruction writes, the execution starts at the entry and a call to one
+    /// of the two routines above never returns. No handler of another function
+    /// resumes the execution in the middle of the flow. A `ret` or an indirect
+    /// call that comes back into the flow goes to an address that the flow
+    /// shows, and the code outside of the flow neither jumps nor falls into the
+    /// middle of it.
     pub fn exhaustive(&self) -> bool {
         let options = self.key.options;
         options.include_exceptions

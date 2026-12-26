@@ -1930,6 +1930,23 @@ handlers and jump tables. A function with more sequential finally frames than
 `MAX_RECOVERY_ROUNDS` is therefore partial in this profile and complete
 without it. `FlowOptions::default()` keeps both families off.
 
+`FlowOptions::EXTENDED` is the profile of the second pass of `case` ([Bounds
+from every path](#bounds-from-every-path)). Construction settles the flow of
+`LOCATE` first. When a table there lacks a bound, it goes on in the rounds that
+are left, where the region of a jump, which is the code between it and the tests
+on every path into it, may give the bound. The extended flow has every
+instruction, table and frame of the first one, unchanged, and is exhaustive.
+Otherwise the extension is refused, and the answer is the flow of `LOCATE`. The
+regions of one flow do at most 524,288 units of work, and the search for one
+jump at most 65,536 in a round. `FlowCache::get_extended` gives the flow with
+what its regions proved (`RegionBound`), and `FlowCache::get` never gives an
+extended flow. An extension that is refused after it found some bound shows its
+flow to the caller before it goes, since a jump that it holds is not proven
+exclusive to another start, and the next request builds it again. The cache
+keeps the last 128 of the other refusals, and builds no extension for them. A
+quota is no refusal. It leaves the flow partial with its resource, as in any
+other profile.
+
 `Partial` carries a reason, either a resource or a structural cause. Resources
 keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,
 `Redecode`, `TempMemory`, `RetainedMemory`, `LiveMemory` (total live),
@@ -2419,8 +2436,9 @@ answers depend on the set of addresses and the budget, not on their order.
   the claim, which is either evidence against the owner (a stronger start
   holds it with a weak flow, a competitor is not exhaustive or knows of code
   there that it does not explore) or a start that was not examined (the
-  search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
-  path left open) gives its table under `evidence: flow is partial`.
+  search window, an unsettled competitor). The second question has [two more
+  reasons](#bounds-from-every-path). A weak owner (partial, greedy, unreliable or
+  with a path left open) gives its table under `evidence: flow is partial`.
 - An exact flow does not follow the code after an interrupt (`int`, `into`), a
   trap (`int3`, `ud2`) or a transaction start, nor the handler of an exception
   frame that it does not recognize, nor where a far `jmp` goes, nor another
@@ -2509,8 +2527,9 @@ answers depend on the set of addresses and the budget, not on their order.
   arithmetic unknown, `since the budget ParentWork ended before it was checked`
   (or `ParentMemory`), and without labels, and a mask whose start it cannot
   look up takes the qualifier. A line on stderr counts these maps and those that
-  a quota kept from the second examination, `N of M sites not checked`, apart
-  from the one for the addresses that are not analyzed, and the exit status is 2.
+  a quota kept from the second examination or from the [second
+  question](#bounds-from-every-path), `N of M sites not checked`, apart from the
+  one for the addresses that are not analyzed, and the exit status is 2.
 - A target that the flow keeps outside its span is marked `(outside the flow
   span)`. A mask bound prints the mask and no default.
 
@@ -2521,18 +2540,106 @@ a quota stopped the work for an address, refused one of its candidates or
 weakened the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
 budget)`, so a smaller budget only turns answers into that line, the
 arithmetic of a map into unknown or its mask into a qualified one. It can also
-leave the map read from the bytes where the second examination gives the map of
-a flow, which the line of the maps not checked counts. A quota leaves every
-later address `not analyzed (work budget)`. The exit status is then 2, and one
-line on stderr counts those addresses. It is also 2, with a line of its own,
-when a quota left the reading of a map unchecked and when a limit cut short the
-flow of a site before its table, since a longer flow could accept a table that
-this one refused, also when a map read from the bytes answers the site. A
-malformed address is a usage error with exit 2, where the Python reference ends
-with a traceback. A hexadecimal address is always read as an address. A far
-`jmp` (which Capstone names `ljmp`) prints the `no jump at` line of the Python
-reference unless an exact flow starts an instruction there, since nothing else
-shows that its bytes are code.
+leave the map read from the bytes where the second examination or the second
+question gives the map of a flow, which the line of the maps not checked counts.
+A quota leaves every later address `not analyzed (work budget)`. The exit status
+is then 2, and one line on stderr counts those addresses. It is also 2, with a
+line of its own, when a quota left the reading of a map unchecked and when a
+limit cut short the flow of a site before its table, since a longer flow could
+accept a table that this one refused, also when a map read from the bytes answers
+the site. A malformed address is a usage error with exit 2, where the Python
+reference ends with a traceback. A hexadecimal address is always read as an
+address. A far `jmp` (which Capstone names `ljmp`) prints the `no jump at` line
+of the Python reference unless an exact flow starts an instruction there, since
+nothing else shows that its bytes are code.
+
+#### Bounds from every path
+
+A jump whose table has no bound right above it is asked a second time, over all
+the paths of the flow, as for the tests of a signed range in
+`cmp eax, 3; jg X; test eax, eax; jl X; jmp [eax*4 + table]`. So is a jump that
+only such a table leads to, when it has no map or only one read from the bytes.
+There is a map when every path into the jump gives the selector a constant or
+passes tests of it that end its values, and the values of all the paths make one
+range without a gap. The width of a value is no test here, so a mask, a `movzx`
+or a shift alone never ends a table, and a call between the tests and the jump
+leaves no map. The map has the line `bound from every path into the jump in the
+flow of 0x...`, its values are signed, and `other values` shows where the tests
+send the rest.
+
+When known starts reach such a jump with different values, the map has the
+values of all of them, and the `evidence:` line has the range of each. What the
+flow of one of them does not follow has a line of its own, even when all the
+values are the same.
+
+The jump keeps the first answer when the flow does not show every way into it.
+That is a flow with an interrupt or a trap, an exception frame that it does not
+recognize, a far `jmp`, an indirect `jmp` through no table, another table that
+is still refused, two instructions over the same bytes, or a call that it takes
+as one that never returns. So what refuses a table may be in another part of its
+function. The flow that is given up is still a doubt for the jumps that it
+holds, even the ones behind a table whose bound was lost, because that table is
+in the bytes and only its size is not proven. The map that another start gives
+to one of them then has an `evidence:` line with `not proven exclusive` and the
+start of that flow. The doubt never takes away or changes a value.
+
+A start that the first answer named and that the new map does not come from stays
+in its `evidence:` line too, as `the weak flow of 0x... holds it`, or as `the flow
+of 0x... holds it too` when that flow is exact. The first answer may be a map read
+from the bytes that names a flow without a map. The line has room for one start.
+It is this one and not the one of a flow that was given up, and of two that the
+first answer named it is the one at the lower address.
+
+The second question comes when the text of every other answer is paid, so it
+takes no map from the command. A new map takes the place of an answer only when
+its own text is paid and, if it has arithmetic, its reading is checked. A jump
+that a quota keeps from it is `not analyzed (work budget)` and no longer has its
+refusal, since a larger budget could give the map. `flows disagree on the
+instruction here` stays, because one of those flows is exact and no bound changes
+it.
+
+The jumps with a map read from the bytes are asked after all the others. When the
+flows that then hold the jump give no map either, that one stays and says that
+they give none, unless its line names a flow already. When a quota keeps a jump
+from the question, its map stays and is counted as not checked, and a line that
+names no flow says that the budget ended before the flow of a function could
+answer.
+
+The two questions read two flows of a function, and only the second one has
+these tables. In one run the line of a site may then call the flow of a start
+partial or unsettled while the line of another site reads the flow of the same
+start as exact. Each line is true of the flow that it was read from.
+
+The line speaks of the flow of one function, and not of the program. Four ways
+into the jump are not in it, and may bring a value that the map leaves out, even
+when there is no `evidence:` line:
+
+- an address that the program calculates, reads from data or gets from another
+  function, and then calls, jumps to or returns to, as when a routine changes
+  the address that it returns to, and a TLS callback, which the loader calls;
+- code that the flow does not hold and that jumps or falls into the instructions
+  between the tests and the jump, as a routine that the function calls and that
+  goes there instead of returning;
+- a function that starts after the jump and goes back to it, even one with a name,
+  since only the starts at or before an address are examined ([Location
+  queries](#location-queries)). This holds for every map of `case`, whatever gave
+  its bound;
+- the flow of a start that only a call or a jump gives, which no claim reads when
+  another start holds the jump ([Location queries](#location-queries)), unless the
+  first answer named it.
+
+In 21 binaries and 17 public Delphi packages, nothing was found that goes into
+the middle of the code of a table that this gives. Code that hides its control
+flow may do it in the first two ways, and there the map needs a check by hand.
+
+An address that the flow shows does count. When it is one of the instructions
+between the tests and the jump, or is inside one of them, there is no map. Nor is
+there one when an exported function, a published method, a VMT slot or the entry
+point of the image is one of those instructions.
+
+A map may also have more values than the table, because the search stops at the
+nearest tests that end the values. A tighter test farther from the jump, one made
+in memory before the value was read, and a division that traps are not read.
 
 ### vcall
 

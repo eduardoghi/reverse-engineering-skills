@@ -825,6 +825,9 @@ fn pay_copies<'a, 'b>(
 /// answered ([`check_readings`]). The sites that no function owns are then
 /// answered again, with the second examination of their claims, and last the
 /// ones that the second pass asks for.
+///
+/// A caller asks every site in one call, so that what answers one again never
+/// spends what the first answer of another needs. Across calls it may.
 pub fn case_maps(
     analysis: &mut Analysis<'_, '_>,
     sites: &[Va],
