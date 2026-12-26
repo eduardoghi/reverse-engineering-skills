@@ -2171,10 +2171,14 @@ target.
   have it. The JSON has every class. Its rows keep the five elements of the Python reference
   and add the VMT and an object of marks (`import`, `abstract`). Only a call with targets has
   rows in `targets`, and the others have theirs in `candidates`.
-- The sites are traced in ascending order by lots of 8 functions, and a list is read once for
-  all the calls that need it, so an answer does not depend on the order or the repetition of
-  the sites. The first quota that stands for the rest of the session ends the questions. The
-  sites left are `incomplete`, never with a shorter list, and the exit status is 2.
+- The sites are traced by lots of 8 functions, and a list is read once for all the calls that
+  need it, so an answer does not depend on the order or the repetition of the sites. The
+  functions with fewer bytes for each site asked go first, by the distance between the starts
+  around it, so a large function with few sites does not leave the others without an answer.
+- The first quota that stands for the rest of the session ends the questions. The sites left
+  are `incomplete`, never with a shorter list, and the exit status is 2. One quota serves all
+  the sites of a run, so ask for those left again in more runs with fewer sites in each. In a
+  large file 100 sites may not fit in one run.
 - What is written costs one unit of work for each byte, as many times as the site is asked and
   the same in both formats. The answers for every call of a large package do not fit in one
   run, so some of them are `incomplete`, and the sites have to be divided among more runs.

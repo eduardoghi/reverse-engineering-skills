@@ -32,10 +32,14 @@
 //!
 //! # Order and quotas
 //!
-//! The sites are traced in ascending order, in lots, and each list is read
-//! once for all the sites that need it. So an answer does not depend on the
-//! order or the repetition of the sites, nor on the size of the lots while no
-//! quota runs out. Once one does, every site still to answer is `incomplete`.
+//! The sites are traced in lots, those of the functions with fewer bytes for
+//! each site asked first, by the distance between the starts around it. So a
+//! large function with few sites spends the quotas after the others have their
+//! answers. Each list is read once for all the sites that need it. An answer
+//! does not depend on the order or the repetition of the sites, nor on the
+//! size of the lots while no quota runs out. Once one does, every site still
+//! to answer is `incomplete`, and which ones they are does not depend on the
+//! order or the repetition either.
 
 use std::io::{self, Write};
 
@@ -297,7 +301,8 @@ pub struct VcallReport {
     /// Functions whose flow was asked, one asked twice counted twice.
     pub functions: u64,
     pub incomplete: u64,
-    /// The one with the lowest address of those and its quota.
+    /// The one with the lowest address of those, not the first that stopped,
+    /// and its quota.
     pub stopped_at: Option<(Va, Exhaustion)>,
     /// How many of those each quota left.
     pub stops: Vec<(Exhaustion, u64)>,

@@ -464,9 +464,10 @@ options:
   --without NAME  refuse an assumption (repeat for each, or `all`)
   --json          print the answers as JSON
 
-One quota serves all the sites and what is written of them. When it runs out,
-divide the list of sites among more runs. The status is then 2, with the answers
-found before it.
+One quota serves all the sites and what is written of them, and those that look
+cheaper are answered first. When it runs out, the sites left are `incomplete`
+and the status is 2. Ask for those again in more runs, with fewer sites in each.
+A large file may need it with 100 sites or less.
 ";
 
 const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";

@@ -346,88 +346,101 @@ pub(super) fn trace<'a>(
     if unless_spent(&mut stop, room)?.is_none() {
         own.allocate(answers, sites.len())?;
     }
+    let unanswered = Traced {
+        text: (0, 0),
+        facts: None,
+    };
+    answers.extend(sites.iter().map(|&site| (site, unanswered)));
     if stop.is_none() {
         unless_spent(&mut stop, analysis.prepare_locator())?;
     }
     let located = stop.is_none();
-    let lots = match stop {
-        None => lots(analysis, sites, options.lot.max(1)),
+    let turns = match stop {
+        None => turns(analysis, sites),
         Some(_) => Ok(Vec::new()),
     };
-    let lots = unless_spent(&mut stop, lots)?.unwrap_or_default();
-    for lot in lots {
-        tracer.lot(analysis, &sites[lot], &mut stop)?;
+    let turns = unless_spent(&mut stop, turns)?.unwrap_or_default();
+    let mut rest = &turns[..];
+    while !rest.is_empty() {
+        let functions = rest.chunk_by(|one, next| one.start == next.start);
+        let sites = functions.take(options.lot.max(1)).map(<[Turn]>::len).sum();
+        let (lot, others) = rest.split_at(sites);
+        tracer.lot(analysis, lot, &mut stop)?;
+        rest = others;
     }
-    // Without lots no site has an answer yet.
-    if let Some(cause) = stop {
-        let first = tracer.trace.sites.len();
-        for &site in &sites[first..] {
-            let traced = tracer.unasked(analysis, site, cause, located);
-            tracer.trace.sites.push((site, traced));
+    // Without turns no site has an answer yet.
+    if let Some(cause) = stop.filter(|_| turns.is_empty()) {
+        for (at, &site) in sites.iter().enumerate() {
+            tracer.trace.sites[at].1 = tracer.unasked(analysis, site, cause, located);
         }
     }
     Ok(tracer.trace)
 }
 
-/// The ranges of `sites` that hold those of `size` functions each, by the
-/// nearest start before each site.
-fn lots(
-    analysis: &mut Analysis<'_, '_>,
-    sites: &[Va],
-    size: usize,
-) -> Result<Vec<Range<usize>>, Error> {
+/// A site with the function that it probably belongs to, that of the nearest
+/// start before it. In the order in which the sites are asked.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Turn {
+    /// Bytes from that start to the next one for each site between the two, a
+    /// guess of what an answer costs that needs no flow. The largest value
+    /// when one of the starts is unknown.
+    cost: u64,
+    /// The position of the start after the one of the function.
+    start: usize,
+    /// The position of the site.
+    at: usize,
+}
+
+/// The turns of `sites`, distinct and in ascending order, those of the functions
+/// that look cheaper for each site first, so that a large one with few sites
+/// spends the quotas after the others have their answers.
+fn turns(analysis: &mut Analysis<'_, '_>, sites: &[Va]) -> Result<Vec<Turn>, Error> {
     let starts = analysis.code_index()?.starts().len();
     let budget = analysis.budget();
-    budget.work((sites.len() as u64).saturating_mul(search_work(starts) + 1))?;
-    let mut lots: Vec<Range<usize>> = Vec::new();
-    budget.allocate(&mut lots, sites.len())?;
+    budget.work((sites.len() as u64).saturating_mul(search_work(starts) + 2))?;
+    budget.sort(sites.len())?;
+    let mut turns: Vec<Turn> = Vec::new();
+    budget.allocate(&mut turns, sites.len())?;
     let starts = analysis.code_index()?.starts();
-    let mut functions = 0;
-    let mut last = None;
-    for (at, &site) in sites.iter().enumerate() {
+    turns.extend(sites.iter().enumerate().map(|(at, &site)| {
         let start = starts.partition_point(|start| start.va <= site);
-        if last != Some(start) {
-            last = Some(start);
-            functions += 1;
-            if functions > size || lots.is_empty() {
-                functions = 1;
-                lots.push(at..at);
-            }
+        let first = start.checked_sub(1).and_then(|own| starts.get(own));
+        let span = first
+            .zip(starts.get(start))
+            .map_or(u64::MAX, |(own, next)| next.va.0 - own.va.0);
+        Turn {
+            cost: span,
+            start,
+            at,
         }
-        if let Some(lot) = lots.last_mut() {
-            lot.end = at + 1;
+    }));
+    for turns in turns.chunk_by_mut(|one, next| one.start == next.start) {
+        let sites = turns.len() as u64;
+        for turn in turns {
+            turn.cost /= sites;
         }
     }
-    Ok(lots)
+    turns.sort_unstable();
+    Ok(turns)
 }
 
 impl<'a> Tracer<'_, 'a> {
-    /// Answers `sites`, or leaves them incomplete once `stop` has a quota that
-    /// stands for the rest of the session.
+    /// Answers the sites of `lot`, or leaves them incomplete once `stop` has a
+    /// quota that stands for the rest of the session.
     fn lot(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
-        sites: &[Va],
+        lot: &[Turn],
         stop: &mut Option<Exhaustion>,
     ) -> Result<(), AnalysisError> {
-        let first = self.trace.sites.len();
-        for &site in sites {
-            self.trace.sites.push((
-                site,
-                Traced {
-                    text: (0, 0),
-                    facts: None,
-                },
-            ));
-        }
         if stop.is_none() {
-            match self.ask(analysis, sites, first) {
+            match self.ask(analysis, lot) {
                 Ok(found) => *stop = found,
                 Err(error) => *stop = Some(analysis_quota(error)?),
             }
         }
         // What the lot did not get to. An empty text marks it.
-        for at in first..self.trace.sites.len() {
+        for &Turn { at, .. } in lot {
             let (site, traced) = self.trace.sites[at];
             if traced.text != (0, 0) {
                 continue;
@@ -505,10 +518,12 @@ impl<'a> Tracer<'_, 'a> {
     fn ask(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
-        sites: &[Va],
-        first: usize,
+        lot: &[Turn],
     ) -> Result<Option<Exhaustion>, AnalysisError> {
-        let claims = analysis.claims(sites)?;
+        let mut sites: Vec<Va> = Vec::new();
+        analysis.budget().allocate(&mut sites, lot.len())?;
+        sites.extend(lot.iter().map(|turn| self.trace.sites[turn.at].0));
+        let claims = analysis.claims(&sites)?;
         let mut stop = claims
             .attribution
             .first_refusal
@@ -516,8 +531,8 @@ impl<'a> Tracer<'_, 'a> {
             .filter(|cause| cause.spent());
         let mut asked: Vec<Asked> = Vec::new();
         analysis.budget().allocate(&mut asked, sites.len())?;
-        for (place, (&site, claim)) in sites.iter().zip(&claims.claims).enumerate() {
-            if let Some(one) = self.prepare(analysis.budget(), first + place, site, claim)? {
+        for ((turn, &site), claim) in lot.iter().zip(&sites).zip(&claims.claims) {
+            if let Some(one) = self.prepare(analysis.budget(), turn.at, site, claim)? {
                 asked.push(one);
             }
         }

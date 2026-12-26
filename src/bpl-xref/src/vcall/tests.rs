@@ -804,16 +804,57 @@ fn the_text_joins_the_classes_of_an_address() {
     assert!(!written(&file, &sites, false).contains("--json"));
 }
 
-/// Once a quota that only grows refuses work, the functions after it are not
+/// A function with fewer bytes for each site has its answers before the others,
+/// whatever their addresses and sizes.
+#[test]
+fn the_function_with_more_sites_for_its_size_is_asked_first() {
+    let mut app = App::new();
+    let (_, one) = app.function(&[TABLE, BY_EDX, Bytes(&[0x90; 8]), RET]);
+    let (_, last) = app.function(&[
+        TABLE,
+        BY_EDX,
+        BY_EDX,
+        BY_EDX,
+        BY_EDX,
+        RET,
+        Bytes(&[0xcc; 16]),
+    ]);
+    app.function(&[RET]);
+    let file = app.package.build();
+    let sites = [one, last - 9, last - 6, last - 3, last];
+    let mut alone = false;
+    for step in 0..2000 {
+        let options = VcallOptions {
+            lot: 1,
+            session_limits: Some(CfgLimits {
+                session_work: step * 10,
+                ..CfgLimits::default()
+            }),
+            ..VcallOptions::default()
+        };
+        let run = ask(&[&file], &sites, &options);
+        let left = |at: usize| run.answers[at].as_ref().unwrap().level == "incomplete";
+        let others = (1..sites.len()).any(left);
+        assert!(left(0) || !others, "{step}");
+        alone |= left(0) && !others;
+        if run.report.incomplete == 0 {
+            break;
+        }
+    }
+    assert!(alone);
+}
+
+/// The function after the last known start waits, since nothing tells its
+/// size. Once a quota that only grows refuses work, the ones after are not
 /// asked, even one that what is left of the quota would pay for.
 #[test]
-fn a_spent_quota_ends_the_questions() {
+fn a_spent_quota_ends_the_questions_after_the_small_functions() {
     let mut app = App::new();
     let small = [TABLE, BY_EDX, RET];
     // test ecx, ecx; je to the next one
     let branches = [0x85, 0xc9, 0x74, 0].repeat(100);
     let large = [TABLE, Bytes(&branches), BY_EDX, RET];
-    let sites = [&small[..], &large, &small, &small].map(|code| app.function(code).1);
+    let sites = [&large[..], &small, &small, &small].map(|code| app.function(code).1);
     let file = app.package.build();
     let run = |sites: &[u32], session_work| {
         let options = VcallOptions {
@@ -826,33 +867,26 @@ fn a_spent_quota_ends_the_questions() {
         };
         ask(&[&file], sites, &options)
     };
-    let mut enough = false;
+    let ask_all = |sites: &[u32], work| run(sites, work).report.incomplete == 0;
+    // The places in `sites` by turn.
+    let turns = [1, 2, 0, 3];
+    let mut fits = false;
     for step in 0..2000 {
         let run = run(&sites, step * 200);
+        let left = |at: usize| run.answers[at].as_ref().unwrap().level == "incomplete";
+        let answered = turns.iter().take_while(|&&at| !left(at)).count();
+        assert!(turns[answered..].iter().all(|&at| left(at)), "{step}");
+        assert!(run.report.functions <= answered as u64 + 1);
+        // Without the large one, the last one has its answer.
+        fits |= answered == 2 && ask_all(&sites[1..], step * 200);
         let Some((stopped, cause)) = run.report.stopped_at else {
-            enough = true;
             break;
         };
         assert!(cause.spent());
-        let first = sites.iter().position(|&site| Va(site.into()) == stopped);
-        let first = first.unwrap();
-        for (at, answer) in run.answers.iter().enumerate() {
-            let answer = answer.as_ref().unwrap();
-            assert_eq!(answer.level == "incomplete", at >= first, "{step}");
-        }
-        assert!(run.report.functions <= first as u64 + 1);
+        let lowest = turns[answered..].iter().map(|&at| sites[at]).min();
+        assert_eq!(Some(stopped), lowest.map(|site| Va(site.into())));
     }
-    assert!(enough);
-    // The large one stops with more left than each of the small ones needs.
-    let needs = |sites: &[u32]| {
-        let mut works = (0..2000).map(|step| step * 200);
-        works
-            .find(|&work| run(sites, work).report.incomplete == 0)
-            .unwrap()
-    };
-    let small = needs(&sites[2..]) - needs(&sites[2..3]);
-    let large = needs(&sites[..2]) - needs(&sites[..1]);
-    assert!(large > 5 * small, "{large} and {small}");
+    assert!(fits);
 }
 
 /// A class with an interface whose second stub calls its first virtual method,
@@ -1893,7 +1927,9 @@ fn two_quotas_of_one_run_are_counted_apart() {
     // test ecx, ecx; je to the next one
     let branches = [0x85, 0xc9, 0x74, 0].repeat(300);
     let large = app.function(&[TABLE, Bytes(&branches), BY_EDX, RET]).1;
-    let small = [(); 20].map(|()| app.function(&[TABLE, BY_EDX, RET]).1);
+    // The bytes after them make the others wait for the large one.
+    let after = [0xcc; 4000];
+    let small = [(); 20].map(|()| app.function(&[TABLE, BY_EDX, RET, Bytes(&after)]).1);
     let file = app.package.build();
     let sites = [&[large][..], &small].concat();
     let mut apart = false;
