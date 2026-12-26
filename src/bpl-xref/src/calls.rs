@@ -759,7 +759,8 @@ fn write_note<W: Write>(
 }
 
 /// Pays what `write` charges for the claim of an address at its `positions`,
-/// and adds it to `used`. The quota when there is no room for it.
+/// and adds it to `used`. The quota when there is no room for it, and then
+/// what was written until it ended is charged too.
 fn pay<K>(
     budget: &mut Budget,
     used: &mut Counters,
@@ -770,14 +771,15 @@ fn pay<K>(
     let cause = |error: &Error| {
         parent_exhaustion(error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
     };
-    for &(_, at) in positions {
-        match write(&mut trial, at as usize) {
-            Ok(_) => {}
-            Err(CallsError::Error(error)) => return Err(cause(&error)),
-            Err(_) => return Err(cause(&Error::Limit("work"))),
-        }
-    }
+    let written = positions
+        .iter()
+        .try_for_each(|&(_, at)| match write(&mut trial, at as usize) {
+            Ok(_) => Ok(()),
+            Err(CallsError::Error(error)) => Err(cause(&error)),
+            Err(_) => Err(cause(&Error::Limit("work"))),
+        });
     budget.charge_trial(&trial).map_err(|error| cause(&error))?;
+    written?;
     used.add(trial.used());
     Ok(())
 }
@@ -785,6 +787,31 @@ fn pay<K>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Many claims that do not fit, as those of many addresses without an
+    /// owner, write no more than is charged.
+    #[test]
+    fn the_lines_of_a_claim_that_does_not_fit_are_charged() {
+        const LINE: u64 = 100;
+        let mut budget = Budget::new(crate::Limits {
+            work: 100 * LINE,
+            ..Budget::default().limits()
+        });
+        let positions: Vec<((), u32)> = (0..64).map(|at| ((), at)).collect();
+        let mut used = Counters::default();
+        let (mut written, mut refused) = (0, 0);
+        for _ in 0..1000 {
+            let paid = pay(&mut budget, &mut used, &positions, |budget, _| {
+                budget.work(LINE)?;
+                written += LINE;
+                Ok(true)
+            });
+            refused += u64::from(paid.is_err());
+        }
+        assert_eq!(refused, 999);
+        assert_eq!(used.work, 64 * LINE);
+        assert!(written <= budget.used().work, "{written}");
+    }
 
     /// A note costs what it costs without the end that says that a quota kept
     /// a site from being checked, and it says so in full however little room

@@ -593,13 +593,10 @@ fn answer_again<'a, 'b>(
     // The text of each new answer is paid before it takes the place of the
     // first one.
     let mut pay = |analysis: &mut Analysis<'a, 'b>, position: usize, outcome: &CaseOutcome| {
-        let mut trial = analysis.budget().trial();
-        (0..counts[position])
-            .try_for_each(|_| text(analysis, order[position], outcome, &mut trial))?;
-        analysis.budget().charge_trial(&trial).map_err(|error| {
-            parent_exhaustion(&error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
+        let paid = pay_copies(analysis, counts[position], |analysis, budget| {
+            text(analysis, order[position], outcome, budget)
         })?;
-        used.add(trial.used());
+        used.add(paid);
         Ok::<(), Exhaustion>(())
     };
     for position in positions() {
@@ -671,6 +668,56 @@ fn answer_again<'a, 'b>(
         }
     }
     Ok(())
+}
+
+/// Charges `copies` of the text that `write` writes, the same for each time a
+/// site was asked, and gives what they cost. One copy is written, and a second
+/// one when there are more, which is what each of the others costs, since what
+/// is built once is built by the first one. So no more than two copies are
+/// written however often the site was asked, and what they take is charged
+/// whether or not all of them fit.
+fn pay_copies<'a, 'b>(
+    analysis: &mut Analysis<'a, 'b>,
+    copies: usize,
+    mut write: impl FnMut(&mut Analysis<'a, 'b>, &mut Budget) -> Result<(), Exhaustion>,
+) -> Result<Counters, Exhaustion> {
+    let cause = |error: Error| {
+        parent_exhaustion(&error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
+    };
+    let mut trial = analysis.budget().trial();
+    let mut written = write(analysis, &mut trial);
+    let first = trial.used();
+    if written.is_ok() && copies > 1 {
+        written = write(analysis, &mut trial);
+    }
+    analysis.budget().charge_trial(&trial).map_err(cause)?;
+    written?;
+    let mut paid = trial.used();
+    let rest = copies.saturating_sub(2) as u64;
+    if rest > 0 {
+        let work = paid.work - first.work;
+        let memory = paid.memory_bytes - first.memory_bytes;
+        let budget = analysis.budget();
+        let fit = |left: u64, each: u64| left.checked_div(each).unwrap_or(u64::MAX);
+        let fit_work = fit(budget.remaining_work(), work);
+        let fit_memory = fit(budget.remaining_memory(), memory);
+        if fit_work.min(fit_memory) < rest {
+            return Err(Exhaustion::Cfg(if fit_memory < fit_work {
+                CfgResource::ParentMemory
+            } else {
+                CfgResource::ParentWork
+            }));
+        }
+        // What fits is at most what is left, so neither product overflows.
+        let (work, memory) = (rest * work, rest * memory);
+        budget
+            .work(work)
+            .and_then(|()| budget.reserve(memory))
+            .map_err(cause)?;
+        paid.work += work;
+        paid.memory_bytes += memory;
+    }
+    Ok(paid)
 }
 
 /// The maps of `sites`, in their order. The claims of the distinct sites
@@ -1947,12 +1994,16 @@ pub fn run_case<W: Write>(
     // Text that was not paid ahead is written from what is left, and then
     // charged.
     let mut budget = paid.map_or_else(|| analysis.budget().trial(), Budget::of);
+    let mut written = Ok(());
     for ((argument, _), outcome) in sites.iter().zip(&report.outcomes) {
-        write_outcome(out, analysis, &mut budget, argument, outcome)?;
+        written =
+            written.and_then(|()| write_outcome(out, analysis, &mut budget, argument, outcome));
     }
+    // Text that was not paid ahead is charged whether or not all of it fit.
     if paid.is_none() {
         analysis.budget().charge_trial(&budget)?;
     }
+    written?;
     Ok(report)
 }
 
@@ -2749,6 +2800,202 @@ mod tests {
         let nearest = None;
         assert_eq!(without_map(&CaseOutcome::NotRecovered { nearest }), None);
         assert_eq!(without_map(&CaseOutcome::NoBound), None);
+    }
+
+    /// A function at `start` that only a call tells of, with a switch whose
+    /// bound is out of the reach of the bytes before the jump. So only the
+    /// second examination gives a map. Returns the jump.
+    fn called_switch(pe: &mut Pe, start: u32) -> u32 {
+        pe.code(start - 11, b"\x0aABCDEFGHIJ");
+        pe.code(start + 0x80, &[0xe8, 0x7b, 0xff, 0xff, 0xff, 0xc3]);
+        pe.code(start, &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08]);
+        // cmp eax, 2; ja default; 70 bytes of nop; jmp through the table.
+        pe.code(start + 6, &[0x83, 0xf8, 0x02, 0x77, 0x65]);
+        pe.code(start + 11, &[0x0f, 0x1f, 0x80, 0, 0, 0, 0].repeat(10));
+        let jump = start + 81;
+        pe.code(jump, &[0xff, 0x24, 0x85]);
+        pe.pointer(jump + 3, start + 0x90);
+        for (entry, target) in (0..).zip([start + 0xa0, start + 0xb0, start + 0xa0]) {
+            pe.pointer(start + 0x90 + 4 * entry, target);
+        }
+        for target in [start + 0xa0, start + 0xb0, start + 0x70] {
+            pe.code(target, &[0x5d, 0xc3]);
+        }
+        jump
+    }
+
+    /// Text that no longer fits when it is printed is charged as far as it was
+    /// written.
+    #[test]
+    fn text_that_does_not_fit_when_printed_is_charged() {
+        const COPIES: usize = 1000;
+        let mut pe = Pe::new();
+        let jump = exported_switch(&mut pe, 0x1100);
+        let data = pe.build();
+        let va = Va(BASE + u64::from(jump));
+        let sites = vec![(format!("{:x}", va.0), va); COPIES];
+        let run = |work: u64| {
+            let mut budget = Budget::new(crate::Limits {
+                work,
+                ..Budget::default().limits()
+            });
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let failed = run_case(&mut std::io::sink(), &mut analysis, &sites).is_err();
+            (failed, analysis.budget().used().work)
+        };
+        let (failed, all) = run(Budget::default().limits().work);
+        assert!(!failed);
+        // The largest limit, in steps, under which the printing fails.
+        let (limit, used) = (1..all / 50)
+            .map(|step| all - 50 * step)
+            .find_map(|limit| {
+                let (failed, used) = run(limit);
+                failed.then_some((limit, used))
+            })
+            .expect("a limit that the text does not fit");
+        // Less than a copy of the map was left when it ended, of the thousand
+        // that the printing had to write.
+        assert!(limit - used < 100, "{used} of {limit}");
+    }
+
+    /// A new answer of a site asked many times is written at most twice to be
+    /// paid, whether or not all its copies fit, and every copy that is written
+    /// is charged.
+    #[test]
+    fn a_repeated_site_is_written_at_most_twice_to_be_paid() {
+        const COPY: u64 = 10_000;
+        const COPIES: usize = 1000;
+        const SITES: usize = 4;
+        let mut pe = Pe::new();
+        let jumps: Vec<u32> = (0..SITES as u32)
+            .map(|site| called_switch(&mut pe, 0x1400 + 0x400 * site))
+            .collect();
+        let data = pe.build();
+        let sites: Vec<Va> = jumps
+            .iter()
+            .flat_map(|&jump| std::iter::repeat_n(Va(BASE + u64::from(jump)), COPIES))
+            .collect();
+        // Only the text of a map costs, so only the second answers do.
+        let run = |work: u64| {
+            let mut budget = Budget::new(crate::Limits {
+                work,
+                ..Budget::default().limits()
+            });
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let mut written = 0;
+            let (report, paid) = answers(&mut analysis, &sites, &mut |_, _, outcome, budget| {
+                if matches!(outcome, CaseOutcome::Map(_)) {
+                    budget
+                        .work(COPY)
+                        .map_err(|_| Exhaustion::Cfg(CfgResource::ParentWork))?;
+                    written += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let used = analysis.budget().used().work;
+            (
+                written,
+                report.not_analyzed,
+                paid.map(|paid| paid.work),
+                used,
+            )
+        };
+        let all = COPY * (COPIES * SITES) as u64;
+        let (written, short, paid, used) = run(Budget::default().limits().work);
+        assert_eq!((written, short, paid), (2 * SITES, 0, Some(all)));
+        let rest = used - all;
+        // Room for half of the copies of the last site, then for one site alone.
+        for (missing, not_analyzed) in [
+            (COPY * COPIES as u64 / 2, 1),
+            (5 * COPY * COPIES as u64 / 2, 3),
+        ] {
+            let (written, short, paid, used) = run(used - missing);
+            assert_eq!(short, not_analyzed, "{missing}");
+            assert_eq!(written, 2 * SITES, "{missing}");
+            assert!(paid.unwrap() <= all - COPY * COPIES as u64, "{missing}");
+            assert!(COPY * written as u64 <= used - rest, "{missing}");
+        }
+    }
+
+    /// A switch in an exported function, one of whose targets is exported
+    /// too, so that its text names it. Returns the jump.
+    fn exported_switch(pe: &mut Pe, start: u32) -> u32 {
+        pe.export("Dispatch", start);
+        pe.export("Target", start + 0x60);
+        // push ebp; mov ebp, esp; mov eax, [ebp+8]; cmp eax, 2; ja; jmp table.
+        pe.code(start, &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08]);
+        pe.code(start + 6, &[0x83, 0xf8, 0x02, 0x77, 0x65, 0xff, 0x24, 0x85]);
+        pe.pointer(start + 14, start + 0x40);
+        for (entry, target) in (0..).zip([start + 0x50, start + 0x60, start + 0x50]) {
+            pe.pointer(start + 0x40 + 4 * entry, target);
+        }
+        for target in [start + 0x50, start + 0x60, start + 0x70] {
+            pe.code(target, &[0x5d, 0xc3]);
+        }
+        start + 11
+    }
+
+    fn map_text(
+        analysis: &mut Analysis<'_, '_>,
+        budget: &mut Budget,
+        map: &CaseOutcome,
+    ) -> Result<(), Exhaustion> {
+        write_outcome(&mut std::io::sink(), analysis, budget, "site", map)
+            .map_err(|_| Exhaustion::Cfg(CfgResource::ParentWork))
+    }
+
+    /// The copies of a site are charged as if each one were written, so what
+    /// is built once for the text is built by the first of them.
+    #[test]
+    fn the_copies_of_a_site_are_charged_as_if_each_were_written() {
+        let mut second = Pe::new();
+        let called = called_switch(&mut second, 0x1400);
+        let mut first = Pe::new();
+        let exported = exported_switch(&mut first, 0x1100);
+        for (pe, jump) in [(second, called), (first, exported)] {
+            let data = pe.build();
+            let va = Va(BASE + u64::from(jump));
+            for copies in [1, 2, 3, 50] {
+                let run = |by_copies: bool| {
+                    let mut budget = Budget::default();
+                    let view = PeView::parse(&data, &mut budget).unwrap();
+                    let mut analysis = Analysis::new(&view, &mut budget);
+                    let mut map = None;
+                    answers(&mut analysis, &[va], &mut |_, _, outcome, _| {
+                        map = Some(outcome.clone());
+                        Ok(())
+                    })
+                    .unwrap();
+                    let map = map.expect("an answer");
+                    assert!(matches!(map, CaseOutcome::Map(_)), "{map:?}");
+                    let before = analysis.budget().used();
+                    let cost = if by_copies {
+                        pay_copies(&mut analysis, copies, |analysis, budget| {
+                            map_text(analysis, budget, &map)
+                        })
+                        .unwrap()
+                    } else {
+                        let mut all = analysis.budget().trial();
+                        for _ in 0..copies {
+                            map_text(&mut analysis, &mut all, &map).unwrap();
+                        }
+                        analysis.budget().charge_trial(&all).unwrap();
+                        all.used()
+                    };
+                    assert!(cost.work > 0);
+                    let after = analysis.budget().used();
+                    (
+                        cost,
+                        after.work - before.work,
+                        after.memory_bytes - before.memory_bytes,
+                    )
+                };
+                assert_eq!(run(true), run(false), "{copies}");
+            }
+        }
     }
 
     /// A quota that keeps a site from being answered again leaves a map and
