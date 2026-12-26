@@ -981,12 +981,19 @@ fn store(
                     _ => overwritten(old, new, hypotheses, sets),
                 }
             })?;
+            // The write reaches any other position when the address is not
+            // the one it seems.
+            if !hypotheses.is_empty() {
+                state.assume_all(keys, hypotheses, hypotheses, &mut cx.pay)?;
+            }
             // A local position holds the value only if the address is the
             // one it seems. An incoming argument is reached by a pointer of
-            // the caller.
+            // the caller. A value with hypotheses may be a frame address when
+            // they are false, so the escape staying off then depends on those
+            // of the address too.
             if !covered || offset >= 0 {
                 untracked(state);
-            } else if frame {
+            } else if frame || !new.hypotheses().is_empty() {
                 state.memory = state.memory.union(hypotheses);
             }
         }

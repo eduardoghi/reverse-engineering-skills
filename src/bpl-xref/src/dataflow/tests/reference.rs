@@ -139,12 +139,17 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
                 covered |= keys[index] == offset && mem.size <= 4;
                 state.set_slot(index, value, keys);
             }
+            // The write reaches any other position when the address is not
+            // the one it seems.
+            state.assume_all_reference(keys, hypotheses, hypotheses);
             // A local position holds the value only if the address is the
             // one it seems. An incoming argument is reached by a pointer of
-            // the caller.
+            // the caller. A value with hypotheses may be a frame address when
+            // they are false, so the escape staying off then depends on those
+            // of the address too.
             if !covered || offset >= 0 {
                 untracked(state);
-            } else if frame {
+            } else if frame || !new.hypotheses().is_empty() {
                 state.memory = state.memory.union(hypotheses);
             }
         }

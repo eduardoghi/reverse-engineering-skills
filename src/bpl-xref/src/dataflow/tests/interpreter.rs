@@ -1123,9 +1123,17 @@ impl Machine {
                 _ => true,
             };
             if write {
-                let value = random.imm32();
+                // A register that the callee should have kept may come back
+                // a few bytes away from its value.
+                let near = destroyed & (1 << reg) == 0 && kept.is_some() && random.coin(2);
+                let value = if near {
+                    let delta = (4 * random.below(9) as u32).wrapping_sub(16);
+                    self.regs[usize::from(reg)].wrapping_add(delta)
+                } else {
+                    self.frame[usize::from(reg)] = leak(random);
+                    random.imm32()
+                };
                 self.regs[usize::from(reg)] = value;
-                self.frame[usize::from(reg)] = leak(random);
                 self.produced
                     .insert((self.site, OriginKind::CallResult, value));
             }

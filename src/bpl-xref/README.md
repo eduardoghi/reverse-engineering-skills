@@ -1885,7 +1885,11 @@ The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
 first fixed point without them and then solved with them, when there are
 any. A store through a frame address replaces the position it covers or
-makes the positions it may reach unknown. A `bts`, `btr` or `btc` on the stack
+makes the positions it may reach unknown. When the address rests on a
+hypothesis, such as an EBP that a call keeps under `AbiBodyUnderAbi`, every
+other position takes that hypothesis, since the write lands elsewhere if it
+is false. The pushes and the return address of a call count too, through
+ESP. A `bts`, `btr` or `btc` on the stack
 with its bit offset in a register may reach any of them, since the offset is
 signed and moves the access above or below the address. A `push` of a segment
 register into 32 bits gives any value, since the processor may leave the high
@@ -1899,9 +1903,10 @@ hypothesis that `n` is the real count, which the body, a row of the table or
 a decorated name gives (`stack_hypotheses` when not proven). A wrong `n`
 from an incomplete signature leaves a frame address the callee reads above
 it untracked, so the escape stays off and a later store through a pointer
-from memory keeps a position it could change, under the hypotheses of the
-count that the stack pointer after the call carries but not those of the
-positions.
+from memory keeps a position it could change. That position lists
+`AbiAssumed`, which the pointer carries. It lists the hypotheses of the count
+too when it was written before the call or a write through the stack pointer
+of after the call followed it, and does not otherwise.
 After an escape a store through an unknown pointer may reach any position,
 a load from memory and the result of a call may give a frame address, and a
 load through such a value keeps only its site. Before an escape a store
@@ -1912,15 +1917,9 @@ body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
-Three known limits let the engine state a wrong value without a hypothesis
-that says so. All must be closed before a command relies on its values.
+Two known limits let the engine state a wrong value without a hypothesis
+that says so. Both must be closed before a command relies on its values.
 
-- A write at a known position through an address that rests on a hypothesis,
-  such as an EBP that a call keeps under `AbiBodyUnderAbi`, lists that
-  hypothesis only in the positions that it overlaps. When the hypothesis is
-  false the write lands elsewhere, and a position it changed, read through an
-  address that does not rest on it (`[esp]` after a write to `[ebp-4]`),
-  keeps the old value and does not list the hypothesis.
 - A register that takes the bits of a frame address only through the flags or
   through branches on them is not a frame address for the engine. With ECX a
   frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated 32
