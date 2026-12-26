@@ -471,8 +471,8 @@ open when:
 `ClassIndex` takes only names of printable ASCII, one VMT layout for the whole image, and only the
 relocated addresses or, without relocations, the aligned dwords. `ClassWorld` looks again without
 these conditions at every byte that the file has for the headers and the sections, in a scan of its
-own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
-open.
+own. Of the commands only `vcall` runs it. `Descendants::complete_under` gives the list only when it
+is not open.
 
 A closed list still supposes two things of the images, which hold for the whole tool and which the
 answers do not repeat. A class named `TObject` without a parent is the root, and not a class that
@@ -487,7 +487,7 @@ first one below the known class has it as its parent.
 ## Slots of a VMT
 
 `SlotReader` lists the code that a call through a VMT can reach, that of an object or of a class
-reference. No command uses it yet. The caller says what it knows of the receiver and the offset
+reference, for `vcall`. The caller says what it knows of the receiver and the offset
 that the call reads. The receiver is an exact class, a class or one below it, the class of an import
 that the images do not have or one below that, or any class. The methods of `TObject` are at
 negative offsets, between `vmtParent` and the VMT.
@@ -691,7 +691,7 @@ can be a helper, the register is a candidate that lacks `not-a-helper`.
 ## Borland names and Delphi signatures
 
 `abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out
-its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
+its parameters for the Delphi 32-bit conventions. The call effects use it. It follows the grammar
 of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
 packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
 `%...%` templates) and, in later ones, templates in the arguments of others. A method pointer is
@@ -721,7 +721,7 @@ measured package uses them.
 ## Call effects
 
 `abi::EffectCache` gives the dataflow the effect of each call (`dataflow::CallEffects`), with
-the source of every field (`abi::EffectEvidence`). No command uses it yet. The sources are the
+the source of every field (`abi::EffectEvidence`). `vcall` uses it. The sources are the
 body of a local callee, the RTL table (`abi::rtl_table`), the decorated name and the register
 convention. Without a source the effect is the one of `ConservativeEffects`, which destroys
 EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
@@ -2269,7 +2269,7 @@ that its flow keeps, so every function is decoded once, by the hashing pass.
 
 `dataflow::analyse` computes, for one flow already built, the value of each
 register at the entry of every block, and `Solution::state_before` the
-values before one instruction. No command uses it yet. A value is a constant,
+values before one instruction. `vcall` uses it. A value is a constant,
 the entry value of a register plus a delta (for ESP, a frame address), an
 incoming stack argument plus a delta, some value that one load or one call
 gave (`Origin`, which says whether it may be a frame address), a set of two
@@ -2519,7 +2519,7 @@ frame position 8 and the stack position -4 before it, and with
 
 `Analysis::definitions` answers which instruction left the value of a register at a point of a
 function (`values::DefinitionQuery`), also where the value itself is unknown, such as one loaded
-through an address that may be in the frame. No command uses it yet. The answer
+through an address that may be in the frame. `vcall` reads those of its registers. The answer
 (`dataflow::Definitions`) is one definition that reaches the point through every path, two to
 four of them, or `Unknown`. A definition (`DefSite`) is an instruction and the register that it
 wrote, the entry of the function or the entry of a handler, which are apart even where the
