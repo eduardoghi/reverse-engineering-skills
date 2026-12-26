@@ -14,11 +14,11 @@ use crate::cfg::search_work;
 use crate::classes::{ClassId, ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::DEFINITIONS;
 use crate::images::{External, ImageTables, ImageVa, ModuleLink, Unresolved};
-use crate::interfaces::InterfaceWorld;
+use crate::interfaces::{InterfaceId, InterfaceKey, InterfaceWorld, Interfaces};
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
 use crate::rtti::section_work;
-use crate::slots::{Bound, Path, Receiver, SlotReader, SlotTarget};
+use crate::slots::{Bound, Path, Receiver, SlotReader, SlotTarget, is_interface_slot};
 use crate::sorting::{sort_by_key, sort_paying};
 use crate::symbols::{ExportTarget, ImportTarget};
 use crate::types::{ClassSymbol, SymbolId, Symbols};
@@ -41,6 +41,8 @@ pub(super) enum Tables {
     Import(SymbolId),
     /// The VMT of any class.
     AnyVmt,
+    /// The method table of the interface or of one below it.
+    Interface(InterfaceId),
     /// The VMT of any class or the method table of any interface.
     Any,
 }
@@ -58,7 +60,7 @@ impl Tables {
                 .descends(target.class, of)
                 .map_or(ProgramSet::EMPTY, |line| line.program)
         };
-        match (target.path, self) {
+        let line = match (target.path, self) {
             // Only the row of a class below the one with the interface needs
             // the line between the two.
             (Path::Virtual { of, .. }, _) => below(of),
@@ -66,7 +68,8 @@ impl Tables {
             // The class below the import is the top one of the line.
             (_, Tables::BelowImport(_)) => world.top(target.class).program,
             _ => ProgramSet::EMPTY,
-        }
+        };
+        line.union(target.program)
     }
 }
 
@@ -109,6 +112,10 @@ pub(super) struct List {
     pub lacking: usize,
     /// The class of the first of them.
     pub first_lacking: Option<ClassId>,
+    /// Classes with an entry that may be of the interface or not.
+    pub untied: u32,
+    /// Whether the rows are of those classes.
+    pub only_untied: bool,
 }
 
 pub(super) struct Lists<'s, 'a> {
@@ -116,6 +123,7 @@ pub(super) struct Lists<'s, 'a> {
     /// The classes of the modules that were not given, `None` when a quota
     /// ended before any call had one.
     imports: Option<&'s Symbols<'a>>,
+    interfaces: &'s Interfaces<'a>,
     lists: Vec<List>,
     rows: Vec<Row<'s, 'a>>,
     /// The quota that left the rest unread.
@@ -138,10 +146,14 @@ pub(super) struct Lists<'s, 'a> {
 }
 
 impl List {
-    /// Whether no image has a table of the list, since its class is of a module
-    /// that was not given.
+    /// Whether the table of the call is of no image when the list has none. Its
+    /// class is of a module that was not given, or a class of one implements
+    /// its interface. No module has a slot at some offsets.
     pub fn is_outside(&self) -> bool {
-        self.open.contains(OpenCause::ClassNotGiven)
+        match self.tables {
+            Tables::Interface(_) => is_interface_slot(self.offset),
+            _ => self.open.contains(OpenCause::ClassNotGiven),
+        }
     }
 }
 
@@ -149,6 +161,12 @@ impl<'s, 'a> Lists<'s, 'a> {
     /// The class of a module that was not given.
     pub fn import(&self, class: SymbolId) -> Option<ClassSymbol<'a>> {
         self.imports.map(|imports| imports.get(class))
+    }
+
+    /// The name of an interface and the image that has its type info.
+    pub fn interface(&self, interface: InterfaceId) -> Option<(&'a [u8], usize)> {
+        let interfaces = self.interfaces.read()?;
+        Some((interfaces.name(interface), interfaces.info(interface).image))
     }
 
     pub fn class(&self, class: ClassId) -> &'s ClassEntry {
@@ -290,12 +308,13 @@ fn keys<'t>(
 pub(super) fn read<'s, 'a>(
     world: &'s ClassWorld<'s, 'a>,
     imports: Option<&'s Symbols<'a>>,
+    interfaces: &'s Interfaces<'a>,
     traced: &Trace,
     sites: &[usize],
     accepted: Assumptions,
     budget: &mut Budget,
 ) -> Result<Lists<'s, 'a>, Error> {
-    let mut lists = Lists::unread(world, imports, None);
+    let mut lists = Lists::unread(world, imports, interfaces, None);
     if let Err(error) = lists.fill(world, traced, sites, accepted, budget) {
         lists.stop = Some(quota(error)?);
     }
@@ -307,11 +326,13 @@ impl<'s, 'a> Lists<'s, 'a> {
     pub(super) fn unread(
         world: &'s ClassWorld<'s, 'a>,
         imports: Option<&'s Symbols<'a>>,
+        interfaces: &'s Interfaces<'a>,
         stop: Option<Exhaustion>,
     ) -> Self {
         Self {
             world,
             imports,
+            interfaces,
             lists: Vec::new(),
             rows: Vec::new(),
             stop,
@@ -398,11 +419,12 @@ impl<'s, 'a> Lists<'s, 'a> {
         };
         let distinct = wanted.chunk_by(|one, next| one == next).count();
         budget.allocate(&mut self.lists, distinct)?;
+        let none = InterfaceWorld::default();
         let interfaces = match last {
-            Tables::Any => InterfaceWorld::build(world, budget)?,
-            _ => InterfaceWorld::default(),
+            Tables::Interface(_) | Tables::Any => self.interfaces.get(world, budget)?,
+            _ => &none,
         };
-        let mut reader = SlotReader::new(world, &interfaces, budget)?;
+        let mut reader = SlotReader::new(world, interfaces, budget)?;
         let mut names = Names::build(world, budget)?;
         let mut widest = KNOWN_ROWS;
         for wanted in wanted.chunk_by(|one, next| one == next) {
@@ -418,6 +440,8 @@ impl<'s, 'a> Lists<'s, 'a> {
                 refused: ProgramSet::EMPTY,
                 lacking: 0,
                 first_lacking: None,
+                untied: 0,
+                only_untied: false,
             };
             if tables == Tables::AnyVmt {
                 // The register may hold the table of an interface all the same.
@@ -427,6 +451,13 @@ impl<'s, 'a> Lists<'s, 'a> {
                 list.open = list.open.with(OpenCause::ClassNotGiven);
             }
             for receiver in self.receivers(tables).into_iter().flatten() {
+                if let Receiver::Untied(_) = receiver {
+                    // Without a row that the caller accepts, any of them counts.
+                    list.only_untied = list.untied > 0 && self.rows.len() == start;
+                    if !list.only_untied {
+                        continue;
+                    }
+                }
                 let answer = reader.targets(receiver, offset, budget)?;
                 match answer.bound {
                     Bound::Closed => {}
@@ -439,6 +470,7 @@ impl<'s, 'a> Lists<'s, 'a> {
                 }
                 list.lacking += answer.lacking;
                 list.first_lacking = list.first_lacking.or(answer.first_lacking);
+                list.untied = list.untied.max(answer.untied);
                 for &target in answer.targets {
                     let program = tables.supposed(world, &target);
                     if program.is_subset(accepted.program) {
@@ -494,6 +526,10 @@ impl<'s, 'a> Lists<'s, 'a> {
                 return [class, None];
             }
             Tables::Import(_) => return [None, None],
+            Tables::Interface(kind) => {
+                let key = InterfaceKey::Type(kind);
+                return [Some(Receiver::Interface(key)), Some(Receiver::Untied(key))];
+            }
         };
         [Some(one), None]
     }

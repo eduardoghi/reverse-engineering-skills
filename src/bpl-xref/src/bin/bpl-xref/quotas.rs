@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use bpl_xref::Limits;
 
+use super::class_images::{Class, Package};
 use super::probe_image::{FORM, probe, with_forms};
 use super::run;
 
@@ -67,9 +68,13 @@ struct File(PathBuf);
 
 impl File {
     fn new(name: &str) -> Self {
+        Self::of(name, &with_forms(probe().package, &[Some(FORM)]))
+    }
+
+    fn of(name: &str, bytes: &[u8]) -> Self {
         let name = format!("bpl-quotas-{}-{name}.exe", std::process::id());
         let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, with_forms(probe().package, &[Some(FORM)])).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         Self(path)
     }
 }
@@ -172,4 +177,31 @@ fn a_quota_that_ends_in_a_second_file_names_it() {
     args.push(with.0.clone().into());
     let about = format!("bpl-xref: {}: ", with.0.display());
     assert!(check(&args).iter().any(|text| text.starts_with(&about)));
+}
+
+/// What tells the interface of a call comes after every other answer. A quota
+/// that ends there leaves an answer, the status 2 and the reason.
+#[test]
+fn a_quota_that_ends_in_the_interfaces_is_told() {
+    let mut package = Package::new("app.bpl");
+    package.interface_type("IShape", 0, [7; 16]);
+    package.put(b"\x03App");
+    // mov edx, [eax]; call [edx + 4]; ret
+    let start = package.put(&[0x8b, 0x10, 0xff, 0x52, 4, 0xc3]);
+    let name = "@App@Draw$qqr38System@%DelphiInterface$t10App@IShape%";
+    package.export(name, start);
+    package.class(Class {
+        name: b"TObject",
+        ..Class::default()
+    });
+    let file = File::of("interfaces", &package.build());
+    let site = format!("{:x}", start + 2);
+    let told = |more: &[&str]| {
+        let args = [&["vcall", "{file}", &site], more].concat();
+        let cuts = check(&arguments(&file.0, &args));
+        let line = "1 of 1 sites answered without all that could narrow them";
+        cuts.iter().filter(|text| text.contains(line)).count()
+    };
+    assert!(told(&[]) > 0);
+    assert_eq!(told(&["--without", "declared-types"]), 0);
 }

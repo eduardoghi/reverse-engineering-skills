@@ -123,7 +123,7 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
             return Ok(TypeAnswer::unknown(Unknown::NotAnObject));
         }
         Ok(match self.typed(image, param, budget)? {
-            Typed::Class(class, program) => passed(Class::Known(class), program),
+            Typed::Class(class, program) => passed(object(Class::Known(class)), program),
             Typed::Other(why) => TypeAnswer::unknown(why),
             Typed::No => TypeAnswer::unknown(Unknown::NoSignature),
         })
@@ -168,17 +168,21 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
         let Some(param) = param else {
             return unknown(Unknown::NoSignature);
         };
-        let Some(class) = param.named(name).filter(|_| param.mods().is_pointer()) else {
-            return unknown(Unknown::NotAnObject);
+        let found = if let Some(interface) = abi::interface(param, name) {
+            self.interface_named(image, interface, budget)?
+        } else if let Some(class) = param.named(name).filter(|_| param.mods().is_pointer()) {
+            budget.work(2 * class.len() as u64)?;
+            budget.reserve(class.len() as u64 + 2)?;
+            let symbol = [b"@", class, b"@"].concat();
+            let found = self.class_named(image, &symbol, budget)?;
+            found.map(|(class, program)| (object(class), program))
+        } else {
+            Err(Unknown::NotAnObject)
         };
-        budget.work(2 * class.len() as u64)?;
-        budget.reserve(class.len() as u64 + 2)?;
-        let symbol = [b"@", class, b"@"].concat();
-        let (class, program) = match self.class_named(image, &symbol, budget)? {
-            Ok(class) => class,
+        let answer = match found {
+            Ok((found, program)) => passed(found, program),
             Err(why) => return unknown(why),
         };
-        let answer = passed(class, program);
         Ok(match method {
             None => answer,
             Some(Ok(first)) => {
@@ -189,6 +193,47 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
                 }
             }
             Some(Err(_)) => answer.lacking(Missing::InstanceMethod),
+        })
+    }
+
+    /// The interface that `text`, what a parameter has after the template of
+    /// one, names by its unit and its name. The type info has both too. One of
+    /// another image is that of the module that a program loads only when that
+    /// image is.
+    fn interface_named(
+        &self,
+        image: usize,
+        text: &[u8],
+        budget: &mut Budget,
+    ) -> Result<std::result::Result<(Alt, ProgramSet), Unknown>> {
+        let Some(interfaces) = self.interfaces else {
+            return Ok(Err(Unknown::Interface));
+        };
+        budget.work(2 * text.len() as u64)?;
+        // `t`, the length and the name, then the end of the template.
+        let named = text.strip_prefix(b"t").and_then(|text| {
+            let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let named = text[digits..].strip_suffix(b"%")?;
+            let unit = named.iter().rposition(|&byte| byte == b'@')?;
+            Some((&named[..unit], &named[unit + 1..]))
+        });
+        // The name of a unit that a mangled name leaves out could be any one.
+        let Some(named) = named else {
+            return Ok(Err(Unknown::InterfaceNotGiven));
+        };
+        let world = interfaces.get(self.classes, budget)?;
+        Ok(match interfaces.named(self.classes, named, budget)? {
+            Interface::One(found) => {
+                let own = world.info(found).image == image;
+                let program = if own {
+                    ProgramSet::EMPTY
+                } else {
+                    ProgramSet::of(Supposition::GivenModules)
+                };
+                Ok((Alt::Interface(Some(InterfaceKey::Type(found))), program))
+            }
+            Interface::None => Err(Unknown::InterfaceNotGiven),
+            Interface::Several => Err(Unknown::SeveralInterfaces),
         })
     }
 
@@ -364,11 +409,15 @@ pub(super) fn is_class_symbol(symbol: &[u8]) -> bool {
     matches!(symbol, [b'@', .., b'@'])
 }
 
-fn passed(class: Class, program: ProgramSet) -> TypeAnswer {
-    let object = Type::of(Alt::Instance {
+fn object(class: Class) -> Alt {
+    Alt::Instance {
         class,
         exact: false,
-    });
+    }
+}
+
+fn passed(object: Alt, program: ProgramSet) -> TypeAnswer {
+    let object = Type::of(object);
     let found = object.join(&Type::NIL).unwrap_or(object);
     TypeAnswer::proven(found, Basis::on(program.union(DECLARED)))
 }

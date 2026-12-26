@@ -44,11 +44,12 @@
 //! to answer is `incomplete`, and which ones they are does not depend on the
 //! order or the repetition either.
 //!
-//! The callers of a function ([`passed`]) and the calls that use a variable
-//! ([`crate::types::Variable`]) can only narrow the answer of a call, so they
-//! are read when every site has its answer and its text is paid for
-//! ([`second`]). A quota that ends there leaves the first answer as it is, and
-//! the answer names the quota.
+//! The callers of a function ([`passed`]), the calls that use a variable
+//! ([`crate::types::Variable`]) and the type info of an interface that the name
+//! of a function gives can only narrow the answer of a call, so they are read
+//! when every site has its answer and its text is paid for ([`second`]). A
+//! quota that ends there leaves the first answer as it is, and the answer names
+//! the quota. The type info comes after all the rest ([`second::Pass`]).
 //!
 //! The second examination of an address comes last, under `called-start`, for
 //! the sites without an owner ([`gained`]). What it answers goes through all of
@@ -62,6 +63,7 @@ use crate::cfg::{CfgLimits, search_work};
 use crate::classes::{ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::{Hypothesis, HypothesisSet};
 use crate::images::ImageSet;
+use crate::interfaces::Interfaces;
 use crate::listed::listed;
 use crate::locate::Exhaustion;
 use crate::methods::MethodWorld;
@@ -82,7 +84,7 @@ mod write;
 use flows::Open;
 use lists::{List, Lists};
 use trace::gained::{self, Gained};
-use trace::second::{self, Outcome, Second};
+use trace::second::{self, Outcome, Pass, Second};
 use trace::{Facts, Form, Trace, Typing};
 
 /// Functions traced together. The owner of a site and the definitions of its
@@ -225,6 +227,8 @@ listed! {
         ObjectType = "object-type",
         /// The class whose reference the register holds.
         ClassValue = "class-value",
+        /// Whether any of the entries that the rows are of is one of the interface.
+        EntryType = "entry-type",
         /// Which instructions give the register its value.
         BaseDefinition = "base-definition",
         /// What the memory that the call reads holds, which is no table of a class.
@@ -498,6 +502,9 @@ impl<'t> Answer<'t> {
             } else if no_end.iter().any(|&cause| open.contains(cause)) {
                 answer.lacks = answer.lacks.with(Missing::TableEnd);
             }
+            if answer.lists.iter().any(|list| list.only_untied) {
+                answer.lacks = answer.lacks.with(Missing::EntryType);
+            }
             // Matched by the table, because the lists have an order of their own.
             // A list without rows has no slot to check.
             let moves = |list: &&List| {
@@ -540,20 +547,28 @@ struct Solved<'s, 'a> {
     lists: Lists<'s, 'a>,
     /// Those that what was read later narrowed, with their lists.
     second: Option<(Second, Lists<'s, 'a>)>,
+    /// Those that the type info of an interface did, after everything else.
+    last: Option<(Second, Lists<'s, 'a>)>,
     gained: Option<Owned<'s, 'a>>,
 }
 
 /// The answers of the sites that only the second examination gives an owner, or
-/// that a quota kept from it, after their positions in the first trace.
-type Owned<'s, 'a> = (Vec<usize>, Box<Solved<'s, 'a>>);
+/// that a quota kept from it.
+struct Owned<'s, 'a> {
+    /// Their positions in the first trace.
+    sites: Vec<usize>,
+    /// The position in `sites` of each one, as many times as it was asked.
+    asked: Vec<usize>,
+    solved: Box<Solved<'s, 'a>>,
+}
 
 impl<'s, 'a> Solved<'s, 'a> {
     /// The best answer for the site at `at` of the first trace.
-    fn place(&self, at: usize) -> Place<'_, 's, 'a> {
-        if let Some((sites, gained)) = &self.gained
-            && let Ok(here) = sites.binary_search(&at)
+    fn place<'t>(&'t self, at: usize) -> Place<'t, 's, 'a> {
+        if let Some(gained) = &self.gained
+            && let Some(here) = gained::find(&gained.sites, at)
         {
-            return gained.place(here);
+            return gained.solved.place(here);
         }
         let first = Place {
             traced: &self.traced,
@@ -562,15 +577,29 @@ impl<'s, 'a> Solved<'s, 'a> {
             told: None,
             unread: None,
         };
-        let (Some((second, lists)), Some(facts)) = (&self.second, self.traced.sites[at].1.facts)
-        else {
+        let Some(open) = self.traced.sites[at].1.facts.and_then(|facts| facts.open) else {
             return first;
         };
-        if facts.open.is_none() || first.stopped().is_some() {
+        if first.stopped().is_some() {
             return first;
         }
-        let unread = match second.outcome(at) {
-            (_, Outcome::Waiting | Outcome::Same) => None,
+        // One search of each pass, since `Second::better` pays for no more.
+        let search = |pass: &'t Option<(Second, Lists<'s, 'a>)>| {
+            let (second, lists) = pass.as_ref()?;
+            Some((second, lists, second.outcome(at)))
+        };
+        let mut found = match open {
+            Open::Interface => search(&self.last),
+            _ => search(&self.second),
+        };
+        if let Some((.., (_, Outcome::Later))) = found {
+            found = search(&self.last);
+        }
+        let Some((second, lists, outcome)) = found else {
+            return first;
+        };
+        let unread = match outcome {
+            (_, Outcome::Waiting | Outcome::Same | Outcome::Later) => None,
             (_, Outcome::Told(step)) => {
                 let told = Some(second.trace.text(step));
                 return Place { told, ..first };
@@ -595,18 +624,19 @@ impl<'s, 'a> Solved<'s, 'a> {
 
     /// How many functions were asked, one asked twice counted twice.
     fn functions(&self) -> u64 {
-        let second = self.second.as_ref();
-        let second = second.map_or(0, |(second, _)| second.trace.functions);
-        let gained = self.gained.as_ref().map_or(0, |(_, one)| one.functions());
-        self.traced.functions + second + gained
+        let again = self.second.iter().chain(&self.last);
+        let again: u64 = again.map(|(second, _)| second.trace.functions).sum();
+        let gained = self.gained.as_ref().map_or(0, |one| one.solved.functions());
+        self.traced.functions + again + gained
     }
 
     /// The bytes paid for.
     #[cfg(test)]
     fn paid(&self) -> u64 {
-        let second = self.second.as_ref();
-        let gained = self.gained.as_ref().map_or(0, |(_, gained)| gained.paid());
-        self.lists.paid + second.map_or(0, |(_, lists)| lists.paid) + gained
+        let again = self.second.iter().chain(&self.last);
+        let again: u64 = again.map(|(_, lists)| lists.paid).sum();
+        let gained = self.gained.as_ref().map_or(0, |one| one.solved.paid());
+        self.lists.paid + again + gained
     }
 }
 
@@ -636,6 +666,7 @@ pub fn run_vcall<W: Write>(
 /// What every question of a run reads the types with.
 struct World<'w, 's, 'a> {
     classes: &'w ClassWorld<'s, 'a>,
+    interfaces: &'w Interfaces<'a>,
     /// `None` when a quota ended before them.
     methods: Option<&'w MethodWorld<'a>>,
     options: &'w VcallOptions,
@@ -651,20 +682,26 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
         ObjectReader::new(self.classes, methods, budget)
     }
 
-    /// Asks again the calls of `traced`, whose sites were asked as
-    /// `ascending` has them, and reads the lists of the better answers. `stop`
+    /// Asks again the calls of `traced` that `pass` takes, whose sites were asked
+    /// as `ascending` has them, and reads the lists of the better answers. `stop`
     /// is the quota that ended before this, and takes the one that ends here.
     fn ask_again<'l>(
         &self,
         analysis: &mut Analysis<'a, '_>,
         slot: &'l mut Option<ObjectReader<'w, 's, 'a>>,
         traced: &Trace,
+        pass: Pass<'_>,
         ascending: &[usize],
         stop: &mut Option<Exhaustion>,
-    ) -> Result<(Second, Lists<'l, 'a>), AnalysisError>
+    ) -> Result<Option<(Second, Lists<'l, 'a>)>, AnalysisError>
     where
         'w: 'l,
     {
+        let interfaces = matches!(pass, Pass::Interfaces(_));
+        let refused = interfaces && !second::may_read(Open::Interface, self.options);
+        if refused || !pass.is_wanted(traced) {
+            return Ok(None);
+        }
         let objects = match *stop {
             None => {
                 let objects = self.reader(analysis.budget());
@@ -678,8 +715,10 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
                 let past = second::may_read(Open::Place, self.options)
                     .then_some((accepted.values, accepted.program));
                 let wanted = second::may_read(Open::Variable, self.options);
-                let objects = slot.insert(objects.with_variables(wanted).with_places(past));
-                second::ask(analysis, self.classes, objects, traced, self.options)?
+                let interfaces = interfaces.then_some(self.interfaces);
+                let objects = objects.with_variables(wanted).with_places(past);
+                let objects = slot.insert(objects.with_interfaces(interfaces));
+                second::ask(analysis, self.classes, objects, traced, pass, self.options)?
             }
             (_, cause) => Second::stopped(cause.unwrap_or(Exhaustion::BatchFlows)),
         };
@@ -697,13 +736,14 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
         let lists = lists::read(
             self.classes,
             symbols,
+            self.interfaces,
             &second.trace,
             &better,
             accepted,
             budget,
         )?;
         *stop = stop.or(second.stop).or(lists.stop());
-        Ok((second, lists))
+        Ok(Some((second, lists)))
     }
 
     /// The [`Owned`] answers of `traced`. The rest is as in
@@ -746,28 +786,36 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
         }
         let symbols = slot.as_ref().map(|objects| objects.entries().symbols());
         let lists = if ready {
-            asked.extend(
-                ascending
-                    .iter()
-                    .filter_map(|at| sites.binary_search(at).ok()),
-            );
+            asked.extend(ascending.iter().filter_map(|&at| gained::find(&sites, at)));
             let accepted = self.options.accepted;
-            lists::read(self.classes, symbols, &trace, &asked, accepted, budget)?
+            let interfaces = self.interfaces;
+            lists::read(
+                self.classes,
+                symbols,
+                interfaces,
+                &trace,
+                &asked,
+                accepted,
+                budget,
+            )?
         } else {
-            Lists::unread(self.classes, symbols, *stop)
+            Lists::unread(self.classes, symbols, self.interfaces, *stop)
         };
         *stop = stop.or(lists.stop());
         let mut solved = Solved {
             traced: trace,
             lists,
             second: None,
+            last: None,
             gained: None,
         };
-        if second::is_wanted(&solved.traced) {
-            let traced = &solved.traced;
-            solved.second = Some(self.ask_again(analysis, again, traced, &asked, stop)?);
-        }
-        Ok(Some((sites, Box::new(solved))))
+        solved.second =
+            self.ask_again(analysis, again, &solved.traced, Pass::Others, &asked, stop)?;
+        Ok(Some(Owned {
+            sites,
+            asked,
+            solved: Box::new(solved),
+        }))
     }
 }
 
@@ -828,9 +876,11 @@ fn solve<T>(
         options,
         stop,
     )?;
+    let interfaces = Interfaces::default();
     let lists = lists::read(
         &classes,
         objects.as_ref().map(|objects| objects.entries().symbols()),
+        &interfaces,
         &traced,
         &asked.ascending,
         options.accepted,
@@ -838,24 +888,24 @@ fn solve<T>(
     )?;
     let world = World {
         classes: &classes,
+        interfaces: &interfaces,
         methods: methods.as_ref(),
         options,
     };
-    let mut readers: [Option<ObjectReader<'_, '_, '_>>; 3] = [const { None }; 3];
-    let [again, owned, owned_again] = &mut readers;
+    let mut readers: [Option<ObjectReader<'_, '_, '_>>; 5] = [const { None }; 5];
+    let [again, last, owned, owned_again, owned_last] = &mut readers;
     let mut solved = Solved {
         traced,
         lists,
         second: None,
+        last: None,
         gained: None,
     };
     let mut stop = solved.traced.stop.or(solved.lists.stop());
-    if second::is_wanted(&solved.traced) {
-        let sites = &asked.ascending;
-        let traced = &solved.traced;
-        let found = world.ask_again(&mut analysis, again, traced, sites, &mut stop)?;
-        solved.second = Some(found);
-    }
+    let sites = &asked.ascending;
+    let traced = &solved.traced;
+    solved.second =
+        world.ask_again(&mut analysis, again, traced, Pass::Others, sites, &mut stop)?;
     // What the second examination of an address adds comes after everything
     // that needs only the first one, which it takes nothing from.
     if gained::is_accepted(options) {
@@ -863,9 +913,22 @@ fn solve<T>(
             &mut analysis,
             [owned, owned_again],
             &solved.traced,
-            &asked.ascending,
+            sites,
             &mut stop,
         )?;
+    }
+    // Reading the types can take most of a quota and only narrows an answer. By
+    // now every answer that needs no interface has its text paid for, so a quota
+    // that ends here takes none of them away.
+    let before = solved.second.as_ref().map(|(second, _)| second);
+    let pass = Pass::Interfaces(before);
+    let traced = &solved.traced;
+    solved.last = world.ask_again(&mut analysis, last, traced, pass, sites, &mut stop)?;
+    if let Some(Owned { asked, solved, .. }) = &mut solved.gained {
+        let before = solved.second.as_ref().map(|(second, _)| second);
+        let pass = Pass::Interfaces(before);
+        let traced = &solved.traced;
+        solved.last = world.ask_again(&mut analysis, owned_last, traced, pass, asked, &mut stop)?;
     }
     drop(analysis);
     let mut report = VcallReport {

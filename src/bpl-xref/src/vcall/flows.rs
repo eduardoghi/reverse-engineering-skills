@@ -73,8 +73,10 @@ pub(super) enum Open {
     /// The calls that use a variable of another module. When the value may also
     /// be one that the function received undeclared, its callers too.
     Variable,
+    /// The type info of the interface that the name of the function gives.
+    Interface,
     /// What was stored in a place of the frame that the dataflow lost. That can
-    /// be a value of the other two, and the value may also be one of them.
+    /// be a value of any of the others, and the value may also be one of them.
     Place,
 }
 
@@ -83,6 +85,7 @@ impl Open {
         match answer.evidence() {
             TypeEvidence::Unknown(Unknown::NoSignature) => Some(Open::Callers),
             TypeEvidence::Unknown(Unknown::ImportedVariable) => Some(Open::Variable),
+            TypeEvidence::Unknown(Unknown::Interface) => Some(Open::Interface),
             TypeEvidence::Unknown(Unknown::LostPlace) => Some(Open::Place),
             _ => None,
         }

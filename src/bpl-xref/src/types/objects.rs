@@ -19,6 +19,7 @@ use crate::classes::ClassWorld;
 use crate::dataflow::{DefSite, EAX, ECX, EDX, Gpr, Part};
 use crate::dataflow::{HypothesisSet, Origin, Reaching, Unfollowed};
 use crate::images::ImageVa;
+use crate::interfaces::{InterfaceKey, Interfaces};
 use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposing};
 use crate::sorting::sort_by_key;
@@ -202,6 +203,13 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
 
     pub fn past(&self) -> Option<(HypothesisSet, ProgramSet)> {
         self.past
+    }
+
+    /// Whether it also gives the interface that the name of a routine says that
+    /// it receives, by the types of `interfaces`.
+    pub(crate) fn with_interfaces(mut self, interfaces: Option<&'w Interfaces<'a>>) -> Self {
+        self.entries.interfaces = interfaces;
+        self
     }
 
     pub fn entries(&self) -> &EntryReader<'w, 's, 'a> {
@@ -634,6 +642,9 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                 (Alt::Instance { class, exact }, Ok(disp)) => {
                     let entries = &mut self.entries;
                     read.add(self.fields.at(entries, (class, exact), disp, budget)?);
+                }
+                (Alt::Interface(Some(InterfaceKey::Type(kind))), Ok(0)) => {
+                    read.proven(Type::of(Alt::Table(kind)), ProgramSet::EMPTY);
                 }
                 (Alt::Variable(class), Ok(0)) => {
                     let exact = false;

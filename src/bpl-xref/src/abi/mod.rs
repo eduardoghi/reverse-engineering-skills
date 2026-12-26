@@ -36,7 +36,7 @@ pub use effects::{
     Sourced, TableInfo, Target, VOLATILE, combine, target_of,
 };
 pub(crate) use managed::managed_type;
-pub(crate) use signature::after_flag;
+pub(crate) use signature::{after_flag, interface};
 pub use signature::{settle_self, signature};
 
 use crate::Error;

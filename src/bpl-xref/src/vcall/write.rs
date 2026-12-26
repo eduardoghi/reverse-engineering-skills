@@ -17,7 +17,7 @@ use super::lists::{List, Lists, Row, Tables};
 use super::trace::{Alternative, Form, Function, Trace, Typing};
 use super::{Answer, Level, Place, Solved};
 use crate::case::{exhaustion_text, gap_text};
-use crate::classes::ClassId;
+use crate::classes::{ClassId, OpenCause};
 use crate::dataflow::Hypothesis;
 use crate::slots::Path;
 use crate::sorting::sort_held_by_key;
@@ -137,6 +137,7 @@ pub(super) fn list_price(
     let short = measured(budget, |out| {
         if list.tables.is_known() {
             without_slot(out, lists, list)?;
+            implementers(out, lists, list)?;
         }
         addresses(out, &ordered, lists, &mut compared)
     })?;
@@ -242,8 +243,9 @@ fn import(row: &Row<'_, '_>) -> Option<String> {
     })
 }
 
-/// The class whose table a way gives.
+/// The class or the interface whose table a way gives.
 struct Known<'t> {
+    kind: &'static str,
     name: &'t [u8],
     /// Its module, `None` when its image has no name.
     module: Option<&'t [u8]>,
@@ -253,8 +255,9 @@ struct Known<'t> {
     given: bool,
 }
 
-fn known<'t>(one: &Alternative, lists: &Lists<'t, 't>) -> Option<Known<'t>> {
+fn known<'t, 'a: 't>(one: &Alternative, lists: &Lists<'t, 'a>) -> Option<Known<'t>> {
     let of = |class, exact| Known {
+        kind: "class",
         name: &lists.class(class).name,
         module: lists.module(lists.table(class).image),
         exact,
@@ -263,6 +266,7 @@ fn known<'t>(one: &Alternative, lists: &Lists<'t, 't>) -> Option<Known<'t>> {
     let import = |class, exact| {
         let class = lists.import(class)?;
         Some(Known {
+            kind: "class",
             name: last_name(class.symbol),
             module: Some(class.module),
             exact,
@@ -275,6 +279,16 @@ fn known<'t>(one: &Alternative, lists: &Lists<'t, 't>) -> Option<Known<'t>> {
         Tables::Below(class) => Some(of(class, false)),
         Tables::BelowImport(class) => import(class, false),
         Tables::Import(class) => import(class, true),
+        Tables::Interface(kind) => {
+            let (name, image) = lists.interface(kind)?;
+            Some(Known {
+                kind: "interface",
+                name,
+                module: lists.module(image),
+                exact: false,
+                given: true,
+            })
+        }
     }
 }
 
@@ -293,9 +307,10 @@ fn described(known: &Known<'_>, typing: Typing) -> String {
     if let Some(module) = known.module.filter(|_| !known.given) {
         text.push_str(&format!(" of {}", safe_bytes(module)));
     }
-    text.push_str(match known.exact {
-        true => ", exactly",
-        false => " or a class below it",
+    text.push_str(match (known.exact, known.kind) {
+        (true, _) => ", exactly",
+        (false, "interface") => ", an interface, or one below it",
+        (false, _) => " or a class below it",
     });
     text
 }
@@ -464,6 +479,9 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         match (answer.level.has_targets(), facts.typing, &answer.lists[..]) {
             (true, ..) => "targets",
             (false, Typing::Unknown, _) => "candidates",
+            (false, _, [one]) if matches!(one.tables, Tables::Interface(_)) => {
+                "candidates of that interface"
+            }
             (false, _, [_]) => "candidates of that class",
             (false, ..) => "candidates of those classes",
         },
@@ -494,6 +512,9 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         outside(out, lists, answer.lists.iter().map(|list| list.tables))?;
         if let Some(list) = answer.lists.iter().find(|list| list.lacking > 0) {
             without_slot(out, lists, list)?;
+        }
+        for list in &answer.lists {
+            implementers(out, lists, list)?;
         }
     }
     addresses(out, &rows, lists, &mut compared)
@@ -539,6 +560,62 @@ fn without_slot<W: Write>(out: &mut W, lists: &Lists<'_, '_>, list: &List) -> io
         table.va.0,
         lists.module(table.image).map_or("?".into(), safe_bytes)
     )
+}
+
+/// Writes what the rows of `list`, when it is of an interface, do not say of the
+/// classes that implement it.
+fn implementers<W: Write>(out: &mut W, lists: &Lists<'_, '_>, list: &List) -> io::Result<()> {
+    if !matches!(list.tables, Tables::Interface(_)) {
+        return Ok(());
+    }
+    if list.untied > 0 {
+        let classes = counted(list.untied as usize, "class has", "classes have");
+        let entry = if list.only_untied {
+            "an entry"
+        } else {
+            "an unlisted entry"
+        };
+        return writeln!(
+            out,
+            "      {classes} {entry} for an interface that the files do not tell from this one"
+        );
+    }
+    let has = |cause| list.open.contains(cause);
+    if !lists.rows(list).is_empty() {
+        return Ok(());
+    }
+    if has(OpenCause::MethodTableMissing) {
+        let gives = match has(OpenCause::UnknownInterface) {
+            true => "may give",
+            false => "gives",
+        };
+        writeln!(
+            out,
+            "      a class of the files given {gives} it by a property"
+        )?;
+    }
+    if has(OpenCause::UnreadInterfaces) {
+        writeln!(out, "      the interfaces of some class cannot be read")?;
+    }
+    // Any other entry of the interface has one of these or is counted apart.
+    let explained = [
+        OpenCause::MethodTableMissing,
+        OpenCause::UnreadInterfaces,
+        OpenCause::TableEndUnknown,
+        OpenCause::UnreadSlot,
+    ];
+    if list.lacking > 0 || !list.refused.is_empty() || explained.into_iter().any(has) {
+        return Ok(());
+    }
+    let why = match list.is_outside() {
+        false => "the table of an interface has no slot there",
+        // A class of the files can have the entry from one that they do not show.
+        true => {
+            "no class that the files show has an entry for it, and one that they do not show can \
+             have one for itself and for the ones below it"
+        }
+    };
+    writeln!(out, "      {why}")
 }
 
 fn not_given<W: Write>(out: &mut W, lists: &Lists<'_, '_>) -> io::Result<()> {
@@ -837,7 +914,7 @@ fn typed<W: Write>(
     let Some(class) = class else {
         return write!(out, "{kind}null{name}null{exact}false");
     };
-    write!(out, "{kind}\"class\"{name}")?;
+    write!(out, "{kind}\"{}\"{name}", class.kind)?;
     quoted_name(out, class.name)?;
     write!(out, "{exact}{}", class.exact)
 }

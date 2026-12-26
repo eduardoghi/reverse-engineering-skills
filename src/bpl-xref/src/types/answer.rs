@@ -140,6 +140,9 @@ pub enum Unknown {
     /// The value is that of a variable of another module, whose type no file
     /// gives ([`super::Variable`]).
     ImportedVariable,
+    /// The routine receives an interface by its name, and nobody asked which
+    /// one ([`super::ObjectReader::with_interfaces`]).
+    Interface,
     /// The value came from a place of the frame that the dataflow lost
     /// ([`crate::dataflow::Unfollowed::Lost`]).
     LostPlace,
@@ -164,6 +167,11 @@ pub enum Unknown {
     NotOneMethod,
     /// The routine names a class that its image neither exports nor imports.
     ClassNotNamed,
+    /// The routine names an interface that no image has, or without its unit.
+    InterfaceNotGiven,
+    /// The images have more than one interface of the unit and the name that
+    /// the routine gives, and nothing says that they are the same.
+    SeveralInterfaces,
     /// Nothing says what a register had when a handler started.
     HandlerEntry,
     /// The value came from the frame or from the stack.

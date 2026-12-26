@@ -4,6 +4,7 @@
 //! Every answer here supposes [`CALLED`]. A call that a quota keeps from being
 //! examined whole is incomplete, since it may have an owner.
 
+use super::second::searched;
 use super::{CALLED, Trace, Traced, Tracer, Turn, decoder};
 use crate::analysis::{Analysis, AnalysisError, Attribution, Claims};
 use crate::cfg::search_work;
@@ -52,6 +53,13 @@ impl Reclaimable for Waiting {
     fn uncovered(&self) -> bool {
         matches!(self, Waiting::Unowned)
     }
+}
+
+/// The position in `sites`, those of a [`Gained`], of the one at `at` of the
+/// first trace.
+pub(in crate::vcall) fn find(sites: &[usize], at: usize) -> Option<usize> {
+    searched();
+    sites.binary_search(&at).ok()
 }
 
 /// Whether `options` accept what the second examination supposes.
