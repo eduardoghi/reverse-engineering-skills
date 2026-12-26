@@ -2526,6 +2526,21 @@ mod tests {
     const WORK: Exhaustion = Exhaustion::Cfg(CfgResource::ParentWork);
     const NAME: &str = "@Unit@Dispatch$qqrv";
 
+    /// When the text of the maps does not fit, there is nothing to keep for it,
+    /// and no reading of a map is checked.
+    #[test]
+    fn a_text_that_does_not_fit_leaves_every_reading_unchecked() {
+        let (data, site) = switch("Dispatch", false, false);
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let at = Va(BASE + u64::from(site));
+        let cause = Exhaustion::Cfg(CfgResource::ParentWork);
+        let (report, paid) = answers(&mut analysis, &[at], &mut |_, _, _, _| Err(cause)).unwrap();
+        assert!(paid.is_none());
+        assert_eq!(report.unchecked, 1);
+    }
+
     #[test]
     fn the_search_of_a_stated_start_is_charged() {
         let (map, unchecked, charged, lookup) =

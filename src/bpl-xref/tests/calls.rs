@@ -1212,6 +1212,90 @@ fn a_call_in_a_function_found_by_its_caller_names_it() {
     );
 }
 
+/// How many answers name the owner that only the second examination gives, with
+/// `work` for the whole command.
+fn named_by_the_caller(data: &[u8], work: u64) -> usize {
+    let mut budget = Budget::new(Limits {
+        work,
+        ..Limits::default()
+    });
+    let Ok(view) = PeView::parse(data, &mut budget) else {
+        return 0;
+    };
+    let mut out = Vec::new();
+    // A quota too small for the answer also ends the command, after its text.
+    let _ = calls_command(
+        &mut out,
+        &view,
+        &[hex(va(CALLEE))],
+        CallsOptions::default(),
+        &mut budget,
+    );
+    String::from_utf8(out)
+        .unwrap()
+        .matches("only a call or a jump says")
+        .count()
+}
+
+/// Each owner that the second examination gives is paid before it is kept, so
+/// the smallest quota that names one of two is less than the one that names
+/// both.
+fn each_of_two_owners_is_paid_by_itself(data: &[u8]) {
+    // The smallest quota with `owners` of them.
+    let smallest = |owners: usize| {
+        let (mut low, mut high) = (0, Limits::default().work);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if named_by_the_caller(data, middle) >= owners {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        assert!(named_by_the_caller(data, low) >= owners);
+        low
+    };
+    let (one, both) = (smallest(1), smallest(2));
+    assert!(one < both, "{one} {both}");
+}
+
+/// `CALLEE`, then `body` as a function after constants that end as no function
+/// does, and the caller that says where it starts.
+fn found_by_its_caller(body: &[u8]) -> Vec<u8> {
+    const NEXT: u32 = 0x11a0;
+    let mut pe = callee();
+    pe.code(NEXT - 4, b"\x03ABC");
+    pe.code(NEXT, body);
+    pe.code(
+        0x1200,
+        &rel32(&[0xe8], va(0x1200).0 as u32, va(NEXT).0 as u32),
+    );
+    pe.code(0x1205, &[0xc3]);
+    pe.build()
+}
+
+#[test]
+fn each_call_named_by_the_second_examination_is_paid_by_itself() {
+    // push ebp; mov ebp, esp; call CALLEE; call CALLEE; pop ebp; ret
+    let mut body = vec![0x55, 0x8b, 0xec];
+    body.extend(rel32(&[0xe8], va(0x11a3).0 as u32, va(CALLEE).0 as u32));
+    body.extend(rel32(&[0xe8], va(0x11a8).0 as u32, va(CALLEE).0 as u32));
+    body.extend([0x5d, 0xc3]);
+    each_of_two_owners_is_paid_by_itself(&found_by_its_caller(&body));
+}
+
+#[test]
+fn each_operand_named_by_the_second_examination_is_paid_by_itself() {
+    // push ebp; mov ebp, esp; push CALLEE; push CALLEE; pop eax; pop eax; pop ebp; ret
+    let mut body = vec![0x55, 0x8b, 0xec];
+    for _ in 0..2 {
+        body.push(0x68);
+        body.extend((va(CALLEE).0 as u32).to_le_bytes());
+    }
+    body.extend([0x58, 0x58, 0x5d, 0xc3]);
+    each_of_two_owners_is_paid_by_itself(&found_by_its_caller(&body));
+}
+
 /// A jump from another executable section names a start at a prologue that
 /// follows constants.
 #[test]

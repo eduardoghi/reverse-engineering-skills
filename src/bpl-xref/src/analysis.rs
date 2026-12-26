@@ -2079,6 +2079,29 @@ mod tests {
         );
     }
 
+    /// A caller that stopped before the second examination gets none, and every
+    /// address that waited for it names the quota that stopped the caller.
+    #[test]
+    fn a_caller_that_stopped_gets_no_second_examination() {
+        let (data, sites) = image();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let mut claims = analysis.first_claims(&sites).unwrap();
+        let cause = Exhaustion::Cfg(CfgResource::FlowWork);
+        let changed = analysis
+            .reclaim(&sites, &mut claims, |claim| claim, Some(cause), keep_all)
+            .unwrap();
+        assert!(changed.is_empty());
+        let unowned = &claims.claims[sites.len() - FUNCTIONS as usize..];
+        for claim in unowned {
+            assert!(
+                matches!(claim.owner, OwnerClaim::NotAnalyzed { cause: given, .. } if given == cause),
+                "{claim:?}"
+            );
+        }
+    }
+
     /// A parent that cannot pay the search for the starts left out leaves no
     /// address without an owner saying that nothing covers it.
     #[test]
