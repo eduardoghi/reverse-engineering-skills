@@ -27,19 +27,21 @@ public class ApplyNames extends GhidraScript {
         }
         int renamed = 0, created = 0, unchanged = 0, failed = 0;
         for (String line : Files.readAllLines(Path.of(args[0]))) {
-            String[] parts = line.trim().split("\\s+", 2);
-            if (parts.length < 2) {
+            if (line.isBlank()) {
                 continue;
             }
+            String[] parts = line.trim().split("\\s+", 2);
             try {
+                if (parts.length < 2) {
+                    throw new IllegalArgumentException("there is no name after the address");
+                }
                 var address = toAddr(address(parts[0]));
                 Function function = getFunctionAt(address);
                 if (function == null) {
                     if (createFunction(address, parts[1]) == null) {
-                        failed++;
-                    } else {
-                        created++;
+                        throw new IllegalArgumentException("Ghidra can't create a function there");
                     }
+                    created++;
                 } else if (function.getName(true).equals(parts[1])) {
                     // Setting a full name again would repeat its namespace, as in A::A::b
                     unchanged++;
@@ -48,8 +50,11 @@ public class ApplyNames extends GhidraScript {
                     renamed++;
                 }
             } catch (Exception e) {
-                printerr("ApplyNames: " + line.trim() + ": " + e.getMessage());
                 failed++;
+                // Names of another build can all fail, and the last line counts them
+                if (failed <= 20) {
+                    printerr("ApplyNames: " + line.trim() + ": " + e.getMessage());
+                }
             }
         }
         println("ApplyNames: renamed " + renamed + ", created " + created + ", unchanged " + unchanged
