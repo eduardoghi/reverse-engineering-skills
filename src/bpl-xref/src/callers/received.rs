@@ -92,6 +92,7 @@ pub struct Received {
     passed: Vec<Passed>,
     values: HypothesisSet,
     reach: HypothesisSet,
+    program: ProgramSet,
 }
 
 impl Received {
@@ -100,8 +101,9 @@ impl Received {
     }
 
     /// Everything that the function receives, when that is known and rests
-    /// on no more than `values` and `program`. What the second list names is
-    /// not in the first.
+    /// on no more than `values` and `program`, which has to have [`CLOSED`]
+    /// and [`Received::program`]. What the second list names is not in the
+    /// first.
     pub fn every(
         &self,
         values: HypothesisSet,
@@ -109,7 +111,7 @@ impl Received {
     ) -> Option<(&[Part], &[Passed])> {
         let known = self.state == ReceivedState::Every
             && self.values.is_subset(values)
-            && CLOSED.is_subset(program);
+            && CLOSED.union(self.program).is_subset(program);
         known.then_some((&self.parts, &self.passed))
     }
 
@@ -127,6 +129,12 @@ impl Received {
     /// `Returns` when some branch is reached only if a call returns.
     pub fn reach(&self) -> HypothesisSet {
         self.reach
+    }
+
+    /// What every value read supposes about the program, those of the callers
+    /// that only handed the register on included.
+    pub fn program(&self) -> ProgramSet {
+        self.program
     }
 }
 
@@ -149,6 +157,9 @@ struct Search {
     passed: Vec<Passed>,
     values: HypothesisSet,
     reach: HypothesisSet,
+    program: ProgramSet,
+    /// What the session accepts.
+    accepted: ProgramSet,
     seen: BTreeSet<(Va, Param)>,
     next: Vec<(Va, Param)>,
 }
@@ -208,9 +219,12 @@ impl Search {
         if asked.kind == EdgeKind::Loop && asked.param == Param::Ecx {
             return Ok(false);
         }
+        let Some(value) = answer.assert_under(self.accepted) else {
+            return Ok(false);
+        };
         self.values = self.values.union(hypotheses);
         self.reach = self.reach.union(reach);
-        let value = answer.assert().expect("a proven answer has a value");
+        self.program = self.program.union(answer.program());
         match name(value) {
             Named::Unnamed => return Ok(false),
             Named::HandedOn(param) if up => {
@@ -268,7 +282,10 @@ fn name(value: &Value) -> Named {
 impl Analysis<'_, '_> {
     /// What the function that starts at `function` receives in `param`.
     pub fn received(&mut self, function: Va, param: Param) -> Result<Received, AnalysisError> {
-        let mut search = Search::default();
+        let mut search = Search {
+            accepted: self.accepted(),
+            ..Search::default()
+        };
         let state = match self.search_received(&mut search, function, param) {
             Ok(state) => state,
             Err(Stop::Quota(cause)) => ReceivedState::Refused(cause),
@@ -280,6 +297,7 @@ impl Analysis<'_, '_> {
             passed: search.passed,
             values: search.values,
             reach: search.reach,
+            program: search.program,
         })
     }
 

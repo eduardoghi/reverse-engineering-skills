@@ -2212,8 +2212,9 @@ branch, and its value is in the terms of that caller.
 - When the list of the function asked is open, the parts are what its known callers pass, and
   `Received::every` never gives them.
 - The hypotheses are those of every value read, also of the callers that only handed the
-  register on, and `Received::every` asks who reads it to accept them and the two suppositions
-  of a closed list.
+  register on, and so is what the values suppose about the program (`Received::program`), as
+  `constructor-frame` when a caller is a class constructor. `Received::every` asks who reads it
+  to accept them and the two suppositions of a closed list.
 
 ### case
 

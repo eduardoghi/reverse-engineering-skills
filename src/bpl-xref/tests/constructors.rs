@@ -6,6 +6,7 @@
 
 use bpl_xref::abi::Target;
 use bpl_xref::analysis::Analysis;
+use bpl_xref::callers::{CLOSED, CallerState, Param, ReceivedState};
 use bpl_xref::cfg::{CfgLimits, CfgResource};
 use bpl_xref::dataflow::{
     DefSite, DegradeCause, EAX, EBP, EBX, ECX, EDI, ESI, ESP, Gpr, Hypothesis, HypothesisSet,
@@ -790,4 +791,99 @@ fn a_quota_never_says_that_a_constructor_has_an_orphan() {
         }
     }
     assert!(searched > 10, "{searched}");
+}
+
+/// A constructor that nothing names, which calls a function with 5, or with what it received in
+/// ECX when it `hands_on`, and an exported function that calls the constructor with 7 there.
+fn calling(hands_on: bool) -> World {
+    let mut code = Code::default();
+    // mov dl, 1; mov ecx, 7; call made; ret
+    code.place("start").put(&[0xb2, 1, 0xb9, 7, 0, 0, 0]);
+    code.place("handed").call("made").put(&[0xc3]);
+    // push ebx; push esi; push edi; mov edi, ecx
+    code.align().place("made");
+    code.put(&[0x53, 0x56, 0x57, 0x8b, 0xf9]);
+    opening(&mut code);
+    // mov bl, dl; mov esi, eax; then mov eax, edi or mov eax, 5; call function
+    code.put(&[0x8a, 0xda, 0x8b, 0xf0]);
+    let value: &[u8] = if hands_on {
+        &[0x8b, 0xc7]
+    } else {
+        &[0xb8, 5, 0, 0, 0]
+    };
+    code.put(value).place("site").call("function");
+    closing(&mut code);
+    // mov eax, esi; pop edi; pop esi; pop ebx; ret
+    code.put(&[0x8b, 0xc6, 0x5f, 0x5e, 0x5b, 0xc3]);
+    // The flow of a constructor does not show every path of it, so it is no neighbour here.
+    let fence = ["one", "two", "three", "four"];
+    for name in fence {
+        code.align().place(name).put(&[0xc3]);
+    }
+    // mov ecx, eax; ret
+    code.align().place("function").put(&[0x89, 0xc1, 0xc3]);
+    code.runtime("handler", &[0xc3], &[0xc3]);
+    let mut image = code.image(true);
+    for name in fence {
+        image.export(&format!("@Unit1@{name}$qqrv"), code.at(name));
+    }
+    // A relocated address that is of no function.
+    image.relocations.push(locate_images::DATA_RVA + 0x10);
+    let address = locate_images::BASE as u32 + locate_images::DATA_RVA + 0x18;
+    image.data[0x10..0x14].copy_from_slice(&address.to_le_bytes());
+    World {
+        file: image.build(),
+        code,
+    }
+}
+
+/// Who calls a function is known without what a constructor supposes. What the constructor passes
+/// is not, and the answer says so, also when it only handed it on.
+#[test]
+fn what_a_constructor_passes_supposes_its_frame() {
+    for hands_on in [false, true] {
+        let world = calling(hands_on);
+        let function = world.va("function");
+        let site = world.va("site");
+        for program in [SUPPOSED, ProgramSet::EMPTY] {
+            let (callers, received) =
+                world.session(program, CfgLimits::default(), |mut analysis| {
+                    let set = analysis.callers(function).unwrap();
+                    let known: Vec<_> = set
+                        .known()
+                        .iter()
+                        .map(|one| (one.function, one.site))
+                        .collect();
+                    let callers = (set.state(), set.every(CLOSED).is_some(), known);
+                    (callers, analysis.received(function, Param::Eax).unwrap())
+                });
+            let made = (world.va("made"), site);
+            assert_eq!(callers, (CallerState::Closed, true, vec![made]));
+            let all = HypothesisSet::ALL;
+            assert!(received.every(all, CLOSED).is_none());
+            assert_eq!(received.program(), program);
+            let every = received.every(all, CLOSED.union(SUPPOSED));
+            if program == ProgramSet::EMPTY {
+                assert_eq!(received.state(), ReceivedState::Unnamed { site });
+                assert!(every.is_none() && received.known().is_empty());
+                continue;
+            }
+            assert_eq!(received.state(), ReceivedState::Every);
+            let (parts, passed) = every.unwrap();
+            assert!(passed.is_empty());
+            let [part] = parts else { panic!("{parts:?}") };
+            let (caller, supposed, value) = if hands_on {
+                (("start", "handed"), ProgramSet::EMPTY, 7)
+            } else {
+                (("made", "site"), SUPPOSED, 5)
+            };
+            let (caller, at) = (world.va(caller.0), world.va(caller.1));
+            assert_eq!((part.caller, part.site), (caller, at));
+            assert_eq!(part.answer.program(), supposed);
+            assert_eq!(
+                part.answer.assert_under(supposed),
+                Some(&Value::Const(value))
+            );
+        }
+    }
 }

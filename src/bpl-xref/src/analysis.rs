@@ -220,6 +220,11 @@ impl<'a, 'p> Analysis<'a, 'p> {
         self
     }
 
+    /// What the answers of the session may suppose about the program.
+    pub(crate) fn accepted(&self) -> ProgramSet {
+        self.values.accepted
+    }
+
     pub fn image(&self) -> &'a PeView<'a> {
         self.image
     }
