@@ -225,3 +225,110 @@ fn an_address_copied_through_the_carry_is_the_known_limit() {
     );
     assert_eq!(state.reg(ECX), Value::constant(1));
 }
+
+/// XMM registers, the address of an operand of the FPU, the rights of the protection keys and
+/// the address of a profiling block may hold a frame address, and the decoder does not list
+/// that the instructions that save them read them.
+#[test]
+fn the_saved_state_of_the_processor_may_hold_a_frame_address() {
+    let keys = [-600, -8, -4];
+    let none = callee(Preservation::Assumed, HypothesisSet::EMPTY);
+    for bytes in [
+        &[0x0f, 0xae, 0x03][..], // fxsave [ebx]
+        &[0x0f, 0xae, 0x23],     // xsave [ebx]
+        &[0x0f, 0xc7, 0x23],     // xsavec [ebx]
+        &[0x0f, 0xae, 0x33],     // xsaveopt [ebx]
+        &[0xd9, 0x33],           // fnstenv [ebx], 28 and 14 bytes
+        &[0x66, 0xd9, 0x33],
+        &[0xdd, 0x33], // fnsave [ebx], 108 and 94 bytes
+        &[0x66, 0xdd, 0x33],
+    ] {
+        let mut state = State::entry();
+        state.regs[usize::from(EBX)] = Value::constant(0x40_2000);
+        // mov eax, [ebx+20]
+        run(&mut state, &[bytes, &[0x8b, 0x43, 20]], none, &keys);
+        assert!(state.escaped, "{bytes:02x?}");
+        assert!(state.reg(EAX).may_be_frame(), "{bytes:02x?}");
+
+        let mut state = State::entry();
+        state.regs[usize::from(EBX)] = Value::entry(ESP, -600);
+        state.set_slot(0, Value::constant(7), &keys);
+        run(&mut state, &[bytes], none, &keys);
+        assert!(state.slot(0, &keys).may_be_frame(), "{bytes:02x?}");
+    }
+    for (bytes, reg) in [
+        (&[0x0f, 0x01, 0xee][..], EAX),         // rdpkru
+        (&[0x8f, 0xe9, 0x78, 0x12, 0xca], EDX), // slwpcb edx
+    ] {
+        let mut state = State::entry();
+        for at in [EAX, ECX, EDX] {
+            state.regs[usize::from(at)] = Value::constant(0);
+        }
+        run(&mut state, &[bytes], none, &keys);
+        assert!(state.reg(reg).may_be_frame(), "{bytes:02x?}");
+    }
+}
+
+/// Any value that is no frame address, in the 32 bits or in the low 16 of a register whose high
+/// half is zero.
+fn unknown(word: bool) -> Kind {
+    if word {
+        Kind::Bits {
+            mask: 0xffff_0000,
+            value: 0,
+        }
+    } else {
+        Kind::Top
+    }
+}
+
+/// Without its feature a processor runs `rdsspd` as no operation, and `tzcnt` and `lzcnt` as
+/// `bsf` and `bsr`, which keep the destination when the source is zero.
+#[test]
+fn an_instruction_that_may_keep_its_destination_joins_the_old_value() {
+    let none = callee(Preservation::Assumed, HypothesisSet::EMPTY);
+    for bytes in [
+        &[0xf3, 0x0f, 0x1e, 0xc9][..],   // rdsspd ecx
+        &[0xf3, 0x0f, 0xbc, 0xc8],       // tzcnt ecx, eax
+        &[0x66, 0xf3, 0x0f, 0xbc, 0xc8], // tzcnt cx, ax
+        &[0xf3, 0x0f, 0xbd, 0xc8],       // lzcnt ecx, eax
+        &[0x66, 0xf3, 0x0f, 0xbd, 0xc8], // lzcnt cx, ax
+        &[0x0f, 0xbc, 0xc8],             // bsf ecx, eax
+        &[0x66, 0x0f, 0xbc, 0xc8],       // bsf cx, ax
+        &[0x0f, 0xbd, 0xc8],             // bsr ecx, eax
+        &[0x66, 0x0f, 0xbd, 0xc8],       // bsr cx, ax
+    ] {
+        let after = |old: Value| {
+            let mut state = State::entry();
+            state.regs[usize::from(EAX)] = Value::constant(0);
+            state.regs[usize::from(ECX)] = old;
+            run(&mut state, &[bytes], none, &[]);
+            state.reg(ECX)
+        };
+        assert!(after(Value::entry(ESP, -4)).may_be_frame(), "{bytes:02x?}");
+        let found = after(Value::constant(5).assuming(BODY));
+        assert_eq!(found.kind(), unknown(bytes[0] == 0x66), "{bytes:02x?}");
+        assert_eq!(found.hypotheses(), BODY, "{bytes:02x?}");
+    }
+}
+
+/// The manual leaves these results undefined, so the engine states no value for them.
+#[test]
+fn an_undefined_result_is_no_known_value() {
+    let none = callee(Preservation::Assumed, HypothesisSet::EMPTY);
+    for bytes in [
+        &[0x66, 0x0f, 0xc9][..],       // bswap cx
+        &[0x66, 0x0f, 0xa4, 0xc1, 17], // shld cx, ax, 17
+        &[0x66, 0x0f, 0xac, 0xc1, 17], // shrd cx, ax, 17
+        &[0x66, 0x0f, 0xa5, 0xc1],     // shld cx, ax, cl
+        &[0x66, 0x0f, 0xad, 0xc1],     // shrd cx, ax, cl
+    ] {
+        let mut state = State::entry();
+        state.regs[usize::from(EAX)] = Value::constant(0);
+        state.regs[usize::from(ECX)] = Value::constant(17);
+        run(&mut state, &[bytes], none, &[]);
+        // bswap may change the high half too
+        let word = bytes[2] != 0xc9;
+        assert_eq!(state.reg(ECX).kind(), unknown(word), "{bytes:02x?}");
+    }
+}

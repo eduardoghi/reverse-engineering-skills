@@ -1889,6 +1889,14 @@ not list what that code changes (`Instruction::hands_over`). These are the
 privileged ones, `bound`, `getsec`, `enclu`, `vmfunc` and the ones of VIA
 PadLock.
 
+What an instruction does also follows the manual where the decoder says less
+or one processor does more. `fxsave`, `xsave`, `xsavec`, `xsaveopt`,
+`fnstenv`, `rdpkru` and `slwpcb` give state that another instruction loaded,
+which may be a frame address. `rdsspd`, `tzcnt` and `lzcnt` may keep their
+destination, since a processor without them runs the same bytes as no
+operation, `bsf` and `bsr`. A `bswap` of 16 bits, whose result is undefined,
+makes the whole register unknown.
+
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
 first fixed point without them and then solved with them, when there are

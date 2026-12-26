@@ -533,6 +533,27 @@ fn bit_offset(instruction: &Instruction) -> u8 {
     }
 }
 
+/// Whether the instruction stores or gives a register the state of the
+/// processor that another one loaded, such as XMM registers or the address of
+/// an operand of the FPU, which the decoder does not list as a read. That
+/// state may hold a frame address.
+fn reads_unlisted_state(mnemonic: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(
+        mnemonic,
+        M::Fxsave | M::Xsave | M::Xsavec | M::Xsaveopt | M::Fnstenv | M::Rdpkru | M::Slwpcb
+    )
+}
+
+/// Whether a processor without the feature of the instruction runs its bytes
+/// and may keep the destination, which the decoder lists as written.
+/// `rdsspd` does nothing without shadow stacks, and `tzcnt` and `lzcnt` run as
+/// `bsf` and `bsr`, which write nothing when the source is zero.
+fn may_keep_destination(mnemonic: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(mnemonic, M::Rdsspd | M::Tzcnt | M::Lzcnt)
+}
+
 fn generic(instruction: &Instruction) -> Op {
     let access = &instruction.access;
     let repeated = repeated(instruction);
@@ -591,13 +612,24 @@ fn generic(instruction: &Instruction) -> Op {
                 && reads(operand.access)
         });
     let writes = access.write_gpr.0 as u8;
-    let full = access.write_gpr32.0 as u8;
+    // The manual leaves the whole result of a `bswap` of 16 bits undefined, and
+    // it may be the swap of the 32 bits.
+    let full = if instruction.mnemonic == Mnemonic::Bswap {
+        writes
+    } else {
+        access.write_gpr32.0 as u8
+    };
+    let kept = if may_keep_destination(instruction.mnemonic) {
+        writes
+    } else {
+        0
+    };
     Op::Generic {
         reads: access.read_gpr.0 as u8,
         writes: writes & full,
         partial: writes & !full,
-        conditional: access.conditional_write_gpr.0 as u8,
-        untracked: more_loads || other_read,
+        conditional: access.conditional_write_gpr.0 as u8 | kept,
+        untracked: more_loads || other_read || reads_unlisted_state(instruction.mnemonic),
         incomplete: !instruction.lists_its_changes(),
         load,
         store,
