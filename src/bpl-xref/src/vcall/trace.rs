@@ -1033,11 +1033,9 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
         Ok(match found {
             None => String::new(),
             Some((_, Source::Received)) => {
-                let text = origins
-                    .declaration
-                    .map_or(String::new(), |one| self.declared(one));
-                analysis.budget().work(text.len() as u64)?;
-                text
+                let declaration = origins.declaration;
+                let text = declaration.map(|one| self.declared(one, analysis.budget()));
+                text.transpose()?.unwrap_or_default()
             }
             Some((_, Source::Reference)) => ", the reference of a class".to_owned(),
             Some((_, Source::Field)) => ", a published field".to_owned(),
@@ -1047,16 +1045,24 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
     }
 
     /// Where the class of what a function receives is declared.
-    fn declared(&self, declaration: &Declaration<'_>) -> String {
+    fn declared(
+        &self,
+        declaration: &Declaration<'_>,
+        budget: &mut Budget,
+    ) -> Result<String, Error> {
         let &Declaration {
             record,
             name,
             others,
         } = declaration;
+        let record = record.map(|(class, method)| (&self.classes.entry(class).name, method));
+        // The words between the names take fewer than 64 bytes.
+        let names = record.map_or(0, |(class, method)| class.len() + method.len());
+        budget.work((names + name.map_or(0, <[u8]>::len) + 64) as u64)?;
         let mut text = String::new();
         if let Some((class, method)) = record {
-            let class = safe_bytes(&self.classes.entry(class).name);
-            text = format!(", by the RTTI of {class}.{}", safe_bytes(method));
+            let (class, method) = (safe_bytes(class), safe_bytes(method));
+            text = format!(", by the RTTI of {class}.{method}");
         }
         if let Some(name) = name {
             let before = if record.is_some() { " or" } else { "," };
@@ -1065,7 +1071,7 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
                 text.push_str(&format!(" and {others} more"));
             }
         }
-        text
+        Ok(text)
     }
 
     /// The classes whose VMTs the instructions of `definitions` load, in the

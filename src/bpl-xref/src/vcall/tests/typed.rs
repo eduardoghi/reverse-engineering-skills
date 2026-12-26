@@ -191,6 +191,64 @@ fn the_class_of_the_object_gives_the_targets() {
     }
 }
 
+/// Two functions that are read together have each its own declaration, whatever
+/// says it, in the order of the file or not.
+#[test]
+fn a_function_is_named_by_its_own_declaration() {
+    let rtti = Kind {
+        modern: true,
+        described: true,
+        ..Kind::default()
+    };
+    let by_name = format!("by the name {NAME}");
+    for (kind, first) in [
+        (Kind::default(), &by_name[..]),
+        (rtti, "by the RTTI of TShape.Paint"),
+    ] {
+        let mut made = shapes(kind, by_self);
+        made.package.export("@App@TOther@", made.other.vmt);
+        let others = ["@App@TOther@Show$qqrv", "@App@TOther@Hide$qqrv"].map(|name| {
+            let (start, site) = put(&mut made.package, &[TABLE, BY_EDX, RET]);
+            made.package.export(name, start);
+            (site, format!("by the name {name}"))
+        });
+        let mut asked = vec![(made.site, first.to_owned())];
+        asked.extend(others);
+        let file = made.package.build();
+        for _ in 0..2 {
+            let sites: Vec<_> = asked.iter().map(|&(site, _)| site).collect();
+            let text = written(&file, &sites, false);
+            let answers: Vec<_> = text.split("\n0x").collect();
+            assert_eq!(answers.len(), asked.len(), "{text}");
+            for (answer, (_, declared)) in answers.iter().zip(&asked) {
+                let line = format!("that the function received, {declared}\n");
+                assert!(answer.contains(&line), "{line} in {answer}");
+            }
+            asked.reverse();
+        }
+    }
+}
+
+/// The declaration of a function is told for a call that rests on it whatever
+/// the next calls of the function rest on.
+#[test]
+fn a_later_call_does_not_take_the_declaration_away() {
+    let made = shapes(Kind::default(), |cells| {
+        vec![
+            TABLE,
+            Bytes(&[0xff, 0x52, 4]),
+            Address(EAX_CELL, cells.other),
+            Site(&[0xff, 0x50, 4]),
+            RET,
+        ]
+    });
+    let file = made.package.build();
+    let text = written(&file, &[made.site - 8, made.site], false);
+    let line = format!("that the function received, by the name {NAME}\n");
+    assert_eq!(text.matches(&line).count(), 1, "{text}");
+    assert!(text.contains(", the reference of a class\n"), "{text}");
+}
+
 /// The RTTI says the same of a method that nothing names, and no other module
 /// can have a class below one that is not exported.
 #[test]
@@ -748,6 +806,68 @@ fn a_table_of_two_alternatives_is_listed_once() {
     let own = text(&refusing(&["given-modules"]));
     assert!(own.contains(", 2 classes"), "{own}");
     assert!(own.contains(" TLow at "), "{own}");
+}
+
+/// A class is in the text and in the JSON once when it is exactly that of one way
+/// to the object and may be that of another. Two that are not one below the other
+/// are both there.
+#[test]
+fn only_a_class_of_two_alternatives_is_left_out() {
+    // test ecx, ecx; je to the cast; mov dl, 1; mov eax, [cell]; call create;
+    // mov edx, [eax]; jmp to the call; mov edx, [cell]; call cast; mov edx, [eax]
+    let made = shapes(Kind::default(), |cells| {
+        vec![
+            Bytes(&[0x85, 0xc9, 0x74, 16, 0xb2, 1]),
+            Address(EAX_CELL, cells.other),
+            Call(cells.create),
+            TABLE,
+            Bytes(&[0xeb, 13, 0x8b]),
+            Address(0x15, cells.other),
+            Call(cells.cast),
+            TABLE,
+            BY_EDX,
+            RET,
+        ]
+    });
+    let mut app = App::new();
+    let cast = app.package.method();
+    app.package.export("@System@@AsClass$qqrv", cast);
+    let sides = ["TLeft", "TRight"].map(|name| {
+        let class = app.package.class(Class {
+            name: name.as_bytes(),
+            parent: app.base.cell,
+            methods: &app.methods[..2],
+            ..Class::default()
+        });
+        class.cell
+    });
+    app.package.class(Class {
+        name: b"TObject",
+        ..Class::default()
+    });
+    let site = app.either(sides, cast);
+    for (file, site, count, classes) in [
+        (
+            made.package.build(),
+            made.site,
+            ": 1 address, 1 class\n",
+            &["TOther"][..],
+        ),
+        (
+            app.package.build(),
+            site,
+            ", 2 classes",
+            &["TLeft", "TRight"],
+        ),
+    ] {
+        let text = written(&file, &[site], false);
+        assert!(text.contains(count), "{text}");
+        let json = written(&file, &[site], true);
+        for class in classes {
+            let row = format!("\"app.bpl\", \"{class}\"");
+            assert_eq!(json.matches(&row).count(), 1, "{class} in {json}");
+        }
+    }
 }
 
 /// What goes before `cast_to` of the second class, to get there with either:
