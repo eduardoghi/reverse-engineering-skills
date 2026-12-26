@@ -992,7 +992,7 @@ pub fn enumerated_types(
         };
         budget.work(name.len() as u64)?;
         let read = qualified(name);
-        if !read && !foreign(name, budget)? {
+        if !read && name.is_ascii() {
             continue;
         }
         let Some(after) = end.checked_add(13) else {
@@ -1010,6 +1010,11 @@ pub fn enumerated_types(
         }
         let difference = i64::from(high) - i64::from(low);
         if !(0..MAX_ENUM_VALUES).contains(&difference) {
+            continue;
+        }
+        // Most bytes that look like a type have no such numbers, so the letters
+        // of their names are not looked at.
+        if !read && !foreign(name, budget)? {
             continue;
         }
         let mut matches = Vec::new();

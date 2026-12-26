@@ -712,6 +712,64 @@ fn enumerations_and_class_qualified_names() {
     assert!(found[4].is_empty());
 }
 
+/// Bytes that look like a type but whose name has other characters than
+/// letters are data, also when a query is equal to them.
+#[test]
+fn a_name_outside_ascii_that_is_no_name_does_not_count() {
+    for (name, unread) in [("TÉtat", 1), ("T\u{20ac}tat", 0), ("\u{20ac}", 0)] {
+        let mut text = Section::default();
+        text.put(&[3]);
+        text.short_string(name);
+        text.put(&[1]);
+        text.u32(0);
+        text.u32(2);
+        text.put(&[0; 16]);
+        let data = image(&text.body, &[], &[]);
+        let (view, mut budget) = parse(&data);
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let queries = [name.as_bytes().to_vec()];
+        let scan = bpl_xref::enumerated_types(&view, &imports, &queries, &mut budget).unwrap();
+        assert!(scan.types[0].is_empty());
+        assert_eq!(scan.unread, unread, "{name}");
+    }
+}
+
+/// Many bytes look like a type with letters outside ASCII. Only the numbers after
+/// the name of one are read, however long it is, and the letters only when those
+/// numbers are of a type.
+#[test]
+fn a_name_outside_ascii_costs_more_only_in_what_looks_like_a_type() {
+    const COUNT: usize = 500;
+    let work = |letters: &str, length: usize, kind: u8| {
+        let mut text = Section::default();
+        for _ in 0..COUNT {
+            text.put(&[3, length as u8]);
+            text.put(letters.repeat(length / letters.len()).as_bytes());
+            text.put(&[kind]);
+            text.u32(0);
+            text.u32(1);
+            text.u32(0);
+        }
+        let data = image(&text.body, &[], &[]);
+        let (view, mut budget) = parse(&data);
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let before = budget.used().work;
+        let query = [b"Missing".to_vec()];
+        bpl_xref::enumerated_types(&view, &imports, &query, &mut budget).unwrap();
+        (budget.used().work - before) as usize
+    };
+    for length in [8, 80, 240] {
+        // A name that ASCII letters cannot make either.
+        let none = work("!!", length, 9);
+        assert_eq!(work("é", length, 9) - none, 13 * COUNT);
+        let read = work("é", length, 1) - none;
+        assert!(
+            read > 13 * COUNT && read <= COUNT * (4 * length + 40),
+            "{length} {read}"
+        );
+    }
+}
+
 #[test]
 fn enum_scan_charges_the_file_and_fails_under_a_tight_budget() {
     let mut text = Section::default();
