@@ -59,6 +59,7 @@ fn source(evidence: EffectEvidence) -> &'static str {
         EffectEvidence::BodyProven => "body",
         EffectEvidence::DecoratedName(_) => "name",
         EffectEvidence::AbiAssumed => "convention",
+        EffectEvidence::BodyUnderAbi => "body-under-abi",
         EffectEvidence::Unknown => "unknown",
     }
 }

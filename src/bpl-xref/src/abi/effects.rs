@@ -15,8 +15,15 @@
 //!   body that disagree, or the body and the table disagreeing, give an unknown stack. A `ret`
 //!   of the body also contradicts the table or the name when the body has tails and proves no
 //!   count. A name that does not admit the count of the body or the table, exact or as a range,
-//!   is overruled and the conflict is counted. A count from the table carries `RtlMeasured`,
-//!   from the body nothing, from the name `AbiAssumed`.
+//!   is overruled and the conflict is counted. A count of the body rests on where its returns
+//!   leave ESP (`body::ReturnStack`). It carries nothing when that is proven,
+//!   `AbiBodyUnderAbi` when it is proven under the convention for the calls of the body, and
+//!   `AbiAssumed` when only those calls leave it in doubt. The table comes before these last
+//!   two. A body that moves ESP by an amount that is not known gives no count and sets the name
+//!   aside, which only tells the arguments, but not the table, which has the bytes of the
+//!   routine. One that leaves ESP at another place contradicts both, which is counted
+//!   (`Conflicts::BODY_STACK`). A count from the table carries `RtlMeasured`, from
+//!   the name `AbiAssumed`.
 //! - flow. `NoReturn` only from the body (`body::BodyFacts::no_return`). Nothing here proves
 //!   that a call returns, so `Returns` is never given.
 //! - registers. EBX, ESI, EDI or EBP that the body or the table shows written while the routine
@@ -62,7 +69,7 @@
 
 use std::collections::BTreeMap;
 
-use super::body::{BodyFacts, BodyRefusal, SAVED, read_body, read_work};
+use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
@@ -87,6 +94,9 @@ pub enum EffectEvidence {
     RtlTable { measured: bool, independent: bool },
     /// The body of the callee in the image.
     BodyProven,
+    /// The body of the callee, under the convention for the calls that it makes. Only the
+    /// stack has it, since a register states it in its [`Preservation`].
+    BodyUnderAbi,
     /// The decorated name of the callee.
     DecoratedName(SigCompleteness),
     /// Only the register convention.
@@ -159,6 +169,7 @@ impl Fields {
             (StackDelta::Unknown, _) => HypothesisSet::EMPTY,
             (_, EffectEvidence::RtlTable { .. }) => HypothesisSet::of(Hypothesis::RtlMeasured),
             (_, EffectEvidence::BodyProven) => HypothesisSet::EMPTY,
+            (_, EffectEvidence::BodyUnderAbi) => HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
             (_, _) => HypothesisSet::of(Hypothesis::AbiAssumed),
         };
         CallSummary {
@@ -296,6 +307,9 @@ impl Conflicts {
     pub const TABLE_NAME: u8 = 8;
     /// The body writes a callee-saved register with no instruction that may restore it.
     pub const BODY_REGISTERS: u8 = 16;
+    /// A normal return of the body does not find its return address where the call left it, or
+    /// two paths of the body leave ESP at different places.
+    pub const BODY_STACK: u8 = 32;
 
     pub fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
@@ -372,6 +386,18 @@ pub fn target_of(call: &CallRef) -> Target {
     }
 }
 
+/// The bytes that a body removes, with the source that where its returns find the stack gives
+/// the count.
+fn count_of_body(facts: &BodyFacts) -> Option<(u16, EffectEvidence)> {
+    let source = match facts.stack {
+        ReturnStack::Proven => EffectEvidence::BodyProven,
+        ReturnStack::UnderAbi => EffectEvidence::BodyUnderAbi,
+        ReturnStack::Assumed => EffectEvidence::AbiAssumed,
+        ReturnStack::Unknown | ReturnStack::Conflict => return None,
+    };
+    facts.pops.map(|pops| (pops, source))
+}
+
 /// Combines the sources of one target into its fields, by the rules of the module.
 pub fn combine(
     table: Option<&RtlRow>,
@@ -385,7 +411,6 @@ pub fn combine(
         _ => None,
     };
     let table_pops = table.and_then(|row| row.pops);
-    let body_pops = body.and_then(|facts| facts.pops);
     let returns_disagree = body.is_some_and(|facts| facts.pops_conflict);
     // the body contradicts a count when its returns disagree or remove another one
     let contradicts = |count: u16| {
@@ -397,22 +422,30 @@ pub fn combine(
     if returns_disagree {
         conflicts |= Conflicts::BODY_RETURNS;
     }
+    let stack = body.map(|facts| facts.stack);
+    if stack == Some(ReturnStack::Conflict) {
+        conflicts |= Conflicts::BODY_STACK;
+    }
+    let body_pops = body.and_then(count_of_body);
+    // a name tells the arguments, and nothing of a block that the body moves ESP over
+    let moved = body.is_some_and(|facts| {
+        facts.stack == ReturnStack::Unknown && facts.stack_writes == StackWrites::Other
+    });
     let unknown = Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown);
     fields.stack = match (body_pops, table_pops, name_pops) {
-        _ if returns_disagree => unknown,
-        (Some(proved), Some(measured), _) if proved != measured => {
+        _ if returns_disagree || conflicts & Conflicts::BODY_STACK != 0 => unknown,
+        (Some((proved, _)), Some(measured), _) if proved != measured => {
             conflicts |= Conflicts::TABLE_BODY;
             unknown
         }
-        (Some(proved), _, _) => {
-            Sourced::new(StackDelta::CalleePops(proved), EffectEvidence::BodyProven)
-        }
+        (Some((proved, source @ EffectEvidence::BodyProven)), _, _)
+        | (Some((proved, source)), None, _) => Sourced::new(StackDelta::CalleePops(proved), source),
         (None, Some(measured), _) if contradicts(measured) => {
             conflicts |= Conflicts::TABLE_BODY;
             unknown
         }
-        (None, Some(measured), _) => Sourced::new(StackDelta::CalleePops(measured), TABLE),
-        (None, None, Some(bytes)) if !contradicts(bytes) => Sourced::new(
+        (_, Some(measured), _) => Sourced::new(StackDelta::CalleePops(measured), TABLE),
+        (None, None, Some(bytes)) if !moved && !contradicts(bytes) => Sourced::new(
             StackDelta::CalleePops(bytes),
             EffectEvidence::DecoratedName(SigCompleteness::Complete),
         ),
@@ -1104,14 +1137,14 @@ impl EffectCache {
         };
         effect.conflicts = conflicts;
         effect.self_kind = name_self(effect.name);
-        let pops = facts.and_then(|facts| facts.pops);
+        let count = facts.as_ref().and_then(count_of_body);
         if let (
-            Some(pops),
+            Some((pops, source)),
             Some(Sourced {
                 value: SelfKind::Ambiguous,
                 ..
             }),
-        ) = (pops, effect.self_kind)
+        ) = (count, effect.self_kind)
         {
             let exports = index.exports();
             let first = exports.partition_point(|export| export.va < va);
@@ -1140,7 +1173,7 @@ impl EffectCache {
                 });
             }
             if let Some(kind) = settled.filter(|&kind| kind != SelfKind::Ambiguous) {
-                effect.self_kind = Some(Sourced::new(kind, EffectEvidence::BodyProven));
+                effect.self_kind = Some(Sourced::new(kind, source));
             }
         }
         Ok(effect)

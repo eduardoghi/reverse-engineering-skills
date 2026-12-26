@@ -5,8 +5,8 @@
 
 use bpl_xref::abi::{
     BodyFacts, BodyInfo, BodyRefusal, CallEffect, Conflicts, EffectCache, EffectEvidence, Fields,
-    NameInfo, SAVED, SelfKind, SigCompleteness, StackKnowledge, TableInfo, Target, VOLATILE,
-    combine, rtl_table, signature,
+    NameInfo, ReturnStack, SAVED, SelfKind, SigCompleteness, StackKnowledge, StackWrites,
+    TableInfo, Target, VOLATILE, combine, rtl_table, signature,
 };
 use bpl_xref::cfg::{BuildKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOptions};
 use bpl_xref::code_index::CodeIndex;
@@ -138,6 +138,7 @@ fn facts(pops: Option<u16>) -> BodyFacts {
         returns: u32::from(pops.is_some()),
         pops,
         ret_pops: pops,
+        stack: ReturnStack::Proven,
         ..BodyFacts::default()
     }
 }
@@ -173,6 +174,14 @@ type Sources = (
     Vec<Option<StackKnowledge>>,
 );
 
+const STACKS: [ReturnStack; 5] = [
+    ReturnStack::Proven,
+    ReturnStack::UnderAbi,
+    ReturnStack::Assumed,
+    ReturnStack::Unknown,
+    ReturnStack::Conflict,
+];
+
 fn sources() -> Sources {
     let mut bodies = vec![None];
     for pops in [None, Some(0), Some(4), Some(12)] {
@@ -188,6 +197,13 @@ fn sources() -> Sources {
                         unrestored: GprMask(unrestored),
                         written: GprMask(unrestored),
                         caller_frame: pops == Some(4),
+                        // each with every count, in turn
+                        stack: STACKS[bodies.len() % STACKS.len()],
+                        stack_writes: if bodies.len() % 2 == 0 {
+                            StackWrites::Counted
+                        } else {
+                            StackWrites::Other
+                        },
                         ..BodyFacts::default()
                     }));
                 }
@@ -253,18 +269,51 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                         HypothesisSet::of(Hypothesis::RtlMeasured)
                     }
                     (_, EffectEvidence::BodyProven) => HypothesisSet::EMPTY,
-                    (_, EffectEvidence::DecoratedName(_)) => {
+                    (_, EffectEvidence::BodyUnderAbi) => {
+                        HypothesisSet::of(Hypothesis::AbiBodyUnderAbi)
+                    }
+                    (_, EffectEvidence::DecoratedName(_) | EffectEvidence::AbiAssumed) => {
                         HypothesisSet::of(Hypothesis::AbiAssumed)
                     }
                     (stack, source) => panic!("{stack:?} from {source:?}"),
                 };
                 assert_eq!(summary.stack_hypotheses, expected);
-                // a count the body proves is never set aside for the table or the name
-                if let Some(proved) = body.and_then(|facts| facts.pops)
+                // a count the body proves is never set aside for the table or the name, and one
+                // whose returns may find the stack elsewhere stands only by one of them
+                if let Some(facts) = body
+                    && let Some(proved) = facts.pops
                     && !conflicts.has(Conflicts::TABLE_BODY)
                 {
-                    assert_eq!(summary.stack, pops(proved));
+                    let stands = match facts.stack {
+                        ReturnStack::Conflict => false,
+                        ReturnStack::Unknown => {
+                            row.is_some_and(|row| row.pops.is_some())
+                                || facts.stack_writes != StackWrites::Other
+                                    && name == Some(StackKnowledge::Exact(proved / 4))
+                        }
+                        _ => true,
+                    };
+                    let expected = if stands {
+                        pops(proved)
+                    } else {
+                        StackDelta::Unknown
+                    };
+                    assert_eq!(summary.stack, expected);
                 }
+                // a measure of the routine comes before a count under the convention
+                if row.is_some_and(|row| row.pops.is_some())
+                    && summary.stack != StackDelta::Unknown
+                    && body.is_none_or(|facts| facts.stack != ReturnStack::Proven)
+                {
+                    assert!(matches!(
+                        fields.stack.source,
+                        EffectEvidence::RtlTable { .. }
+                    ));
+                }
+                assert_eq!(
+                    conflicts.has(Conflicts::BODY_STACK),
+                    body.is_some_and(|facts| facts.stack == ReturnStack::Conflict)
+                );
                 // a body that contradicts a count never lets it through
                 if let StackDelta::CalleePops(count) = summary.stack
                     && let Some(facts) = body
@@ -357,6 +406,317 @@ fn a_ret_of_a_body_with_tails_contradicts_the_name() {
         EffectEvidence::DecoratedName(bpl_xref::abi::SigCompleteness::Complete)
     );
     assert_eq!(conflicts, Conflicts(0));
+}
+
+/// The count of a `ret` holds as far as the body shows ESP back where the call left it. The
+/// calls of the body, and the runtime that enters its handlers, move it only by the convention.
+#[test]
+fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
+    let (far, call) = (call(CALLEE + 7, CALLER), call(CALLEE + 3, CALLER));
+    // push ebp; mov ebp, esp, and mov esp, ebp; pop ebp; ret 4
+    let (frame, leave) = (&[0x55, 0x8b, 0xec][..], &[0x8b, 0xe5, 0x5d, 0xc2, 4, 0][..]);
+    let ret = &[0xc2, 4, 0][..];
+    let reserve = &[
+        0xb8, 4, 0, 0, 0, 0x81, 0xc4, 0x04, 0xf0, 0xff, 0xff, 0x50, 0x48, 0x75, 0xf6,
+    ][..];
+    let proven = Some((EffectEvidence::BodyProven, HypothesisSet::EMPTY));
+    let under_abi = Some((
+        EffectEvidence::BodyUnderAbi,
+        HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
+    ));
+    let assumed = Some((
+        EffectEvidence::AbiAssumed,
+        HypothesisSet::of(Hypothesis::AbiAssumed),
+    ));
+    // the call is at the fourth byte
+    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 33] = [
+        ("ret", ret.to_vec(), ReturnStack::Proven, proven),
+        (
+            "push eax; pop ecx; ret",
+            [&[0x50, 0x59], ret].concat(),
+            ReturnStack::Proven,
+            proven,
+        ),
+        (
+            "sub esp, 8; lea esp, [esp+8]; ret",
+            [&[0x83, 0xec, 8, 0x8d, 0x64, 0x24, 8], ret].concat(),
+            ReturnStack::Proven,
+            proven,
+        ),
+        (
+            "a frame",
+            [frame, &[0x51], leave].concat(),
+            ReturnStack::Proven,
+            proven,
+        ),
+        (
+            "sub esp, eax in a frame",
+            [frame, &[0x2b, 0xe0], leave].concat(),
+            ReturnStack::Proven,
+            proven,
+        ),
+        (
+            "a call",
+            [&[0x90; 3], &call[..], ret].concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        (
+            "push eax and a call",
+            [&[0x90, 0x90, 0x50], &call[..], ret].concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        (
+            "push ebx, a call and pop ebx",
+            [&[0x90, 0x90, 0x53], &call[..], &[0x5b], ret].concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        (
+            "a call in a frame",
+            [frame, &call[..], leave].concat(),
+            ReturnStack::UnderAbi,
+            under_abi,
+        ),
+        (
+            "a frame after a call",
+            [&[0x90, 0x90, 0x90], &call[..], &[0x55, 0x8b, 0xec], leave].concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        (
+            "lea esp, [esp+8] after a call",
+            [&[0x90; 3], &call[..], &[0x8d, 0x64, 0x24, 8], ret].concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        (
+            "a frame that a leave ends, after a call",
+            [&[0x90; 3], &call[..], &[0x55, 0x8b, 0xec, 0xc9], ret].concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        // the call, push ebp; mov ebp, eax; pop ebp
+        (
+            "a call and another value of EBP that ESP does not take",
+            [&[0x90; 3], &call[..], &[0x55, 0x8b, 0xe8, 0x5d], ret].concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        // test eax, eax; je +14, the frame with the call, then the short path
+        (
+            "a call in a frame on one path",
+            [&[0x85, 0xc0, 0x74, 14], frame, &far[..], leave, ret].concat(),
+            ReturnStack::UnderAbi,
+            under_abi,
+        ),
+        // the call, push ebp; mov ebp, esp; lea esp, [ebp+0]; pop ebp
+        (
+            "lea esp, [ebp+0] after a call",
+            [
+                &[0x90; 3],
+                &call[..],
+                &[0x55, 0x8b, 0xec, 0x8d, 0x65, 0, 0x5d],
+                ret,
+            ]
+            .concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        // the call, push ebp; lea ebp, [esp]; mov esp, ebp; pop ebp
+        (
+            "a frame that lea ebp, [esp] sets, after a call",
+            [
+                &[0x90; 3],
+                &call[..],
+                &[0x55, 0x8d, 0x2c, 0x24, 0x8b, 0xe5, 0x5d],
+                ret,
+            ]
+            .concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        // out dx, al, whose accesses are not described
+        (
+            "an instruction that is not described",
+            [&[0xee], ret].concat(),
+            ReturnStack::Assumed,
+            assumed,
+        ),
+        (
+            "push eax; ret",
+            [&[0x50], ret].concat(),
+            ReturnStack::Conflict,
+            None,
+        ),
+        (
+            "pop ecx; ret",
+            [&[0x59], ret].concat(),
+            ReturnStack::Conflict,
+            None,
+        ),
+        (
+            "mov esp, [esp+4]; ret",
+            [&[0x8b, 0x64, 0x24, 4], ret].concat(),
+            ReturnStack::Conflict,
+            None,
+        ),
+        // test eax, eax; je +1; push eax; pop ecx or not
+        (
+            "two places at a join",
+            [&[0x85, 0xc0, 0x74, 1, 0x50], ret].concat(),
+            ReturnStack::Conflict,
+            None,
+        ),
+        (
+            "a call and pop esp",
+            [&[0x90; 3], &call[..], &[0x5c], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        // mov [esp+4], esp; mov [eax], edx; mov esp, [esp+4], which holds unless the store is
+        // to that argument
+        (
+            "a stack kept in an argument across a store",
+            [&[0x89, 0x64, 0x24, 4, 0x89, 0x10, 0x8b, 0x64, 0x24, 4], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        // mov eax, 4; add esp, -4092; push eax; dec eax; jne to the add, as a large frame is
+        // reserved page by page, and one turn of the loop is not where it ends
+        (
+            "a frame reserved in a loop",
+            [frame, reserve, leave].concat(),
+            ReturnStack::Proven,
+            proven,
+        ),
+        (
+            "a block reserved in a loop and not given back",
+            [reserve, ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        // push eax; dec ecx; jne to the push
+        (
+            "a loop of pushes",
+            [&[0x50, 0x49, 0x75, 0xfc], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        (
+            "sub esp, eax; ret",
+            [&[0x2b, 0xe0], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        (
+            "and esp, -16; ret",
+            [&[0x83, 0xe4, 0xf0], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        (
+            "lea esp, [esp+edx*4]; ret",
+            [&[0x8d, 0x24, 0x94], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        (
+            "a call and sub esp, eax",
+            [&[0x90; 3], &call[..], &[0x2b, 0xe0], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        (
+            "a call and lea esp, [esp+edx*4]",
+            [&[0x90; 3], &call[..], &[0x8d, 0x24, 0x94], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        // the call, mov ebp, eax; mov esp, ebp
+        (
+            "a call and a stack from another value of EBP",
+            [&[0x90; 3], &call[..], &[0x8b, 0xe8, 0x8b, 0xe5], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+        // pop ecx; mov edx, esp; sub esp, eax; push edx; push ecx; ret 4, as StackAlloc of the
+        // Grids unit reserves a block for its caller
+        (
+            "a block for the caller",
+            [&[0x59, 0x8b, 0xd4, 0x2b, 0xe0, 0x52, 0x51], ret].concat(),
+            ReturnStack::Unknown,
+            None,
+        ),
+    ];
+    for (name, code, stack, expected) in cases {
+        for signature in [None, Some("@Unit@Fn$qqrf")] {
+            let mut pe = Pe::new();
+            if let Some(signature) = signature {
+                pe.export(signature, CALLEE);
+            }
+            let effect = one(&mut pe, CALLEE, &code);
+            let BodyInfo::Facts(facts) = effect.body else {
+                panic!("{name} {effect:?}");
+            };
+            assert_eq!((facts.pops, facts.stack), (Some(4), stack), "{name}");
+            let conflict = effect.conflicts.has(Conflicts::BODY_STACK);
+            assert_eq!(conflict, stack == ReturnStack::Conflict, "{name}");
+            let found = (effect.fields.stack.value != StackDelta::Unknown).then(|| {
+                assert_eq!(effect.fields.stack.value, pops(4), "{name}");
+                (
+                    effect.fields.stack.source,
+                    effect.summary().stack_hypotheses,
+                )
+            });
+            // an exact name stands only beside a body that moves ESP by no value
+            let named = signature.is_some()
+                && stack == ReturnStack::Unknown
+                && facts.stack_writes == StackWrites::Counted;
+            let expected = if named {
+                Some((
+                    EffectEvidence::DecoratedName(SigCompleteness::Complete),
+                    HypothesisSet::of(Hypothesis::AbiAssumed),
+                ))
+            } else {
+                expected
+            };
+            assert_eq!(found, expected, "{name} {signature:?}");
+        }
+    }
+}
+
+/// A name tells the arguments of a routine. It stands beside a body that changes ESP by amounts
+/// that its instructions tell, a number of times that is not known, and not beside one that
+/// moves it by a value. The measured bytes of a row tell more than either.
+#[test]
+fn a_name_gives_no_count_to_a_body_that_moves_the_stack_by_a_value() {
+    // TryFinallyExit removes the exception frame of its caller
+    let row = rtl_table::row(b"@System@@TryFinallyExit$qqrv");
+    assert_eq!(row.unwrap().pops, Some(12));
+    let name = Some(StackKnowledge::Exact(3));
+    for (stack_writes, count, expected) in [
+        (StackWrites::Counted, Some(12), pops(12)),
+        (StackWrites::Other, Some(12), StackDelta::Unknown),
+        // a tail keeps the body from a count, and it still shows the move
+        (StackWrites::Counted, None, pops(12)),
+        (StackWrites::Other, None, StackDelta::Unknown),
+    ] {
+        let body = BodyFacts {
+            pops: count,
+            ret_pops: Some(12),
+            tails: u32::from(count.is_none()),
+            stack: ReturnStack::Unknown,
+            stack_writes,
+            ..BodyFacts::default()
+        };
+        let (fields, conflicts) = combine(None, Some(&body), name);
+        assert_eq!(fields.stack.value, expected, "{body:?}");
+        assert_eq!(conflicts, Conflicts(0));
+        let (fields, _) = combine(row, Some(&body), name);
+        assert_eq!(fields.stack.value, pops(12), "{body:?}");
+    }
 }
 
 // Two proofs that disagree leave the field unknown and count the conflict.
@@ -1130,6 +1490,26 @@ fn the_body_settles_the_reading_of_self() {
         let settled = effect.self_kind.unwrap();
         assert_eq!((settled.value, settled.source), (kind, source));
     }
+    // the reading rests on what the count does, and a body that gives none settles nothing
+    let call = call(CALLEE + 3, CALLER);
+    let ambiguous = EffectEvidence::DecoratedName(SigCompleteness::Complete);
+    for (before, kind, source) in [
+        (
+            [&[0x90; 3], &call[..]].concat(),
+            SelfKind::Instance,
+            EffectEvidence::AbiAssumed,
+        ),
+        // sub esp, eax
+        (vec![0x2b, 0xe0], SelfKind::Ambiguous, ambiguous),
+        // push eax
+        (vec![0x50], SelfKind::Ambiguous, ambiguous),
+    ] {
+        let mut pe = Pe::new();
+        pe.export(std::str::from_utf8(name).unwrap(), CALLEE);
+        let effect = one(&mut pe, CALLEE, &[&before[..], &[0xc2, 16, 0]].concat());
+        let settled = effect.self_kind.unwrap();
+        assert_eq!((settled.value, settled.source), (kind, source));
+    }
 }
 
 /// The dataflow of the caller with the effects of `abi` or the default, and ESP before `at`.
@@ -1314,6 +1694,8 @@ fn the_ret_of_a_finally_body_is_not_a_return_of_the_callee() {
         panic!("{:?}", list[0]);
     };
     assert_eq!((facts.returns, facts.pops), (1, Some(4)));
+    // the runtime that enters the handler gives ESP back by the convention
+    assert_eq!(facts.stack, ReturnStack::Assumed);
     assert_eq!(list[0].fields.stack.value, pops(4));
     assert_eq!(list[0].fields.flow.value, CallFlow::MayNotReturn);
 }

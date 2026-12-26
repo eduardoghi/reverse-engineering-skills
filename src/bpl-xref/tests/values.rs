@@ -2064,6 +2064,63 @@ fn a_call_that_runs_a_finally_body_keeps_only_the_frame_pointer() {
     }
 }
 
+/// A routine that reserves a block of the stack for its caller ends with a plain `ret`, and a
+/// `pop` after it takes a word of that block. No answer may name the word pushed before the
+/// call. One that brings ESP back keeps it, and so does one with a call of its own, under the
+/// convention.
+#[test]
+fn a_pop_after_a_callee_that_reserves_stack_does_not_take_the_word_pushed_before_it() {
+    const DEEP: u32 = 0x1300;
+    // pop ecx; mov edx, esp; sub esp, eax; push edx; push ecx; ret
+    let reserves: &[u8] = &[0x59, 0x8b, 0xd4, 0x2b, 0xe0, 0x52, 0x51, 0xc3];
+    // pop ecx; push eax; push ecx; ret, a word more
+    let leaves: &[u8] = &[0x59, 0x50, 0x51, 0xc3];
+    // push ebx; pop ebx; ret
+    let back: &[u8] = &[0x53, 0x5b, 0xc3];
+    let calls = [call(LEAF, DEEP), vec![0xc3]].concat();
+    for (name, body, stack) in [
+        ("reserves", reserves, None),
+        ("leaves a word", leaves, None),
+        ("brings it back", back, Some(HypothesisSet::EMPTY)),
+        (
+            "calls",
+            &calls,
+            Some(HypothesisSet::of(Hypothesis::AbiAssumed)),
+        ),
+    ] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push eax; the call; pop eax; ret
+        pe.code(CALLER, &[0x50]);
+        let site = CALLER + 1;
+        pe.code(site, &call(site, LEAF));
+        pe.code(site + 5, &[0x58, 0xc3]);
+        pe.code(LEAF, body);
+        pe.code(DEEP, &[0xc3]);
+        let found = full(
+            &pe.build(),
+            &[
+                reg(CALLER, Point::Before(va(site + 6)), EAX),
+                reg(CALLER, Point::Before(va(site + 5)), ESP),
+            ],
+        );
+        let popped = Value::Entry { reg: EAX, delta: 0 };
+        let pushed = Value::Entry {
+            reg: ESP,
+            delta: -4,
+        };
+        let kept = stack.is_some();
+        assert_eq!(value(&found[0]) == popped, kept, "{name}");
+        assert_eq!(value(&found[1]) == pushed, kept, "{name}");
+        if let Some(expected) = stack {
+            let Evidence::Proven { hypotheses, .. } = found[1].evidence() else {
+                panic!("{name} {found:?}");
+            };
+            assert_eq!(hypotheses, expected, "{name}");
+        }
+    }
+}
+
 /// A local routine that writes by the EBP it receives changes the positions of its caller, on
 /// one path as on all, and so does one that reads the EBP that its own frame saved. Any other
 /// one with a frame of its own keeps them under the convention, and so does

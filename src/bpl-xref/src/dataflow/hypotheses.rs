@@ -23,10 +23,12 @@ pub enum Hypothesis {
     /// frame address gives none back and leaves the stack above the bytes it
     /// removes as it was. That includes the arguments it does not remove,
     /// which the convention lets it change, so a value kept there holds only
-    /// if the callee did not.
+    /// if the callee did not. It also includes that a routine leaves the stack
+    /// where its `ret N` says, when its own calls keep its body from showing
+    /// it.
     AbiAssumed,
-    /// The body of the callee proves the preservation, assuming H-ABI for
-    /// the calls that the body makes.
+    /// The body of the callee proves the preservation, or where it leaves the
+    /// stack, assuming H-ABI for the calls that the body makes.
     AbiBodyUnderAbi,
     /// The effect comes from the measured RTL table, valid only for the
     /// routine bytes and the compiler version that were measured.

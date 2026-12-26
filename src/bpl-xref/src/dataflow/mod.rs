@@ -722,8 +722,8 @@ pub fn analyse_census(
 
 /// Sees each instruction that the analysis decodes for its program, with the
 /// index of its block in `Flow::blocks`, in the order of the blocks.
-/// What the dataflow of a body shows about EBX, ESI, EDI and EBP at its
-/// normal returns, every call of the body under [`ConservativeEffects`].
+/// What the dataflow of a body shows about ESP, EBX, ESI, EDI and EBP at
+/// its normal returns, every call of the body under [`ConservativeEffects`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct KeptAtReturns {
     /// Normal returns that some path reaches.
@@ -732,9 +732,14 @@ pub struct KeptAtReturns {
     /// reached normal return holds the entry value of the register, `None`
     /// when one may hold another.
     pub kept: [Option<HypothesisSet>; 4],
+    /// The hypotheses under which every reached normal return finds its
+    /// return address where the call left it, `None` when ESP may be
+    /// elsewhere.
+    pub stack: Option<HypothesisSet>,
 }
 
-/// [`KeptAtReturns`] of `flow`, `None` when the dataflow is not exact. The
+/// [`KeptAtReturns`] of `flow`, `None` when a return or a join of its paths
+/// has two known stack pointers. The
 /// calls of the body keep the callee-saved registers only under the
 /// convention and leave the stack unknown, so no fact depends on another
 /// routine. The analysis is charged as [`analyse`] is, and the replay of
@@ -770,7 +775,16 @@ pub(crate) fn kept_at_returns(
         (DataflowResult::Exact(_), None) => {
             return Err(CfgError::Internal("an exact result without its returns"));
         }
-        (DataflowResult::Degraded { .. }, _) => Ok(None),
+        (
+            DataflowResult::Degraded {
+                cause: DegradeCause::StackConflict,
+                ..
+            },
+            _,
+        ) => Ok(None),
+        (DataflowResult::Degraded { .. }, _) => {
+            return Err(CfgError::Internal("a proof of a flow that is not exact"));
+        }
         (DataflowResult::Incomplete(exhaustion), _) => Err(exhaustion),
     })
 }
@@ -891,12 +905,13 @@ fn returns_kept(
     let mut out = KeptAtReturns {
         reached: 0,
         kept: [Some(HypothesisSet::EMPTY); 4],
+        stack: Some(HypothesisSet::EMPTY),
     };
     for (at, block) in program.blocks.iter().enumerate() {
         let entry = &states[at];
-        if block.return_pop.is_none() || !entry.reached() {
+        let Some(pop) = block.return_pop.filter(|_| entry.reached()) else {
             continue;
-        }
+        };
         budget
             .charge_work(u64::from(block.ops) * solve::STEP_WORK, WorkKind::Dataflow)
             .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
@@ -913,6 +928,16 @@ fn returns_kept(
             transfer::apply(&mut state, op, *site, &mut cx)?;
         }
         out.reached += 1;
+        // the return itself removes its address and `pop` bytes
+        let esp = state.reg(ESP);
+        let left = Kind::Entry {
+            reg: ESP,
+            delta: 4 + i32::from(pop),
+        };
+        out.stack = out
+            .stack
+            .filter(|_| esp.kind() == left)
+            .map(|hypotheses| hypotheses.union(esp.hypotheses()));
         for (kept, reg) in out.kept.iter_mut().zip([EBX, ESI, EDI, EBP]) {
             let value = state.reg(reg);
             *kept = match (*kept, value.kind()) {

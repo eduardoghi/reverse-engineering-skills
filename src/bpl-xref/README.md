@@ -523,7 +523,15 @@ and may not return.
 - The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact
   depends on another routine. Its normal `ret N` give the bytes removed when they agree and
   the body has no tail and no other exit, such as a far return. The `ret` of a finally body
-  goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  goes to the pushed continuation and is left out. That count rests on where those `ret`
+  find ESP (`abi::ReturnStack`), which the dataflow of the body shows. It carries nothing when
+  ESP is back where the call left it, `AbiBodyUnderAbi` when that needs the convention for the
+  calls of the body, as in a frame that ends with `mov esp, ebp`, and `AbiAssumed` when the
+  body changes ESP only by amounts that its instructions tell, so only its calls may have
+  moved it. A body that moves ESP by a value, such as `sub esp, eax` with no frame to restore
+  it, gives no count, and its name gives none either, since it may reserve a block of the
+  stack for its caller, as `StackAlloc` of the `Grids` unit does. One that leaves ESP at another known place contradicts the table
+  and the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
   other exit. A callee-saved register it writes while it cannot give the entry value back
   (no load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may
   write it on some paths only, so its old value stays possible after the call. A read and a
@@ -532,8 +540,8 @@ and may not return.
   entry value, restored from the stack or from another register, with no hypothesis
   (`BodyProven`) or only with the convention for its calls (`BodyProvenUnderAbi`). Any other
   hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack
-  unknown a save that crosses a call is not proven. A body that writes none of the four and
-  has no exception handler keeps them without the dataflow, under the convention when it
+  unknown a save that crosses a call is not proven. A body that writes none of the four, nor
+  ESP but by its calls and returns, and has no exception handler keeps them without the dataflow, under the convention when it
   makes calls. This dataflow has the ceilings of a flow of its own, apart from those of
   the analysis of the function, so a function whose body needs it may pay both. A body with
   an instruction that gives the control to other code (Local dataflow) proves no register
@@ -556,10 +564,19 @@ and may not return.
   `[esp+4]` or one through a copy of the frame pointer. One that saves EBP under other
   registers before `mov ebp, esp`. One that sets EBP, restores it by `pop ebp` and only then
   uses it.
+- A routine may write the words above its own return address, which are its arguments and the
+  stack of its caller. The caller takes them as kept under the convention (`AbiAssumed`), also
+  when the body shows the write.
+- A routine that reserves its outgoing arguments by an amount from a table, and leaves them to
+  the routine that it calls, moves ESP by a value too. The `SetFloatProp` of the `TypInfo`
+  unit does, and brings ESP back, but the body does not show it. So its count is unknown,
+  though its name tells the right one, and what its callers keep on the stack is lost.
 - A call to `TryFinallyExit`, known by its name or its bytes (`CallRef::runs_finally`), runs
   the innermost finally body of the function that makes it. It works in the frame of its
   caller and destroys EBX, ESI and EDI, whatever the sources say. EBP is kept under the
-  convention.
+  convention. Which of the three a finally body really writes is not looked at, so a function
+  loses the value of one that all its finally bodies keep, which few functions read after the
+  call.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
@@ -571,10 +588,11 @@ and may not return.
   marks are a heuristic checked against public sources and one runtime package, not a general
   identification of the Delphi version. Without them the call keeps the conservative effect of
   the table (`OtherVersion`).
-- Precedence per field. The body proves the stack, then the table, then an exact count of
-  the name. Two proofs that disagree, or returns of the body that disagree, leave it unknown
+- Precedence per field. A body that proves the stack with no hypothesis comes first, then the
+  table, then the count of any other body, then an exact count of the name. Two sources that
+  disagree, or returns of the body that disagree, leave it unknown
   and count the conflict, and a name the body or the table contradicts is overruled. A count
-  from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
+  from the table carries `RtlMeasured`, from the name `AbiAssumed`.
   `Returns` is never given, and the result is always EAX, since no source shows a routine
   without one. A register destroyed by the body or by the table stays destroyed. Otherwise
   the table gives `Measured`, first among the sources, unless the body disagrees with it on

@@ -20,7 +20,7 @@ mod signature;
 
 #[cfg(test)]
 pub(crate) use body::read_work;
-pub use body::{BodyFacts, BodyRefusal, SAVED, read_body};
+pub use body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body};
 pub(crate) use body::{BodyReader, with_proof};
 pub use demangle::{Grammar, MAX_DEPTH, MAX_PARAMS, TRUNCATION_FLOOR};
 pub use effects::{

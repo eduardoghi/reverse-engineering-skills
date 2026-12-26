@@ -8,7 +8,15 @@
 //!   has no jump to another function and no other exit. The terminal `ret` of a finally body
 //!   (`BLOCK_FINALLY_RETURN`) returns to the continuation pushed before it, not to the caller,
 //!   and is left out. That every other `ret` returns to the caller is the hypothesis of the
-//!   flow itself, so the fact carries no hypothesis of the convention.
+//!   flow itself. What those counts mean for the caller rests on `stack`.
+//! - `stack` tells whether those `ret` find their return address where the call left it. The
+//!   dataflow below answers it with the kept registers. `Proven` rests on no hypothesis,
+//!   `UnderAbi` only on the convention for the calls of the body, which a frame restored by
+//!   `mov esp, ebp` needs, and `Conflict` is a known place that is another one, or two at one
+//!   point. Without a proof, the body is `Assumed` when it changes ESP only by amounts that its
+//!   instructions tell (`stack_writes`), so that only its calls or the runtime that enters its
+//!   handlers may have moved it, and `Unknown` when it moves it by a value, as a routine that
+//!   reserves a block of the stack for its caller does.
 //! - `no_return` needs more than a missing `ret`. The body has no normal `ret`, no jump to
 //!   another function, no unresolved or indirect call and no other exit, so every path ends in
 //!   a call that the CFG cuts (`BLOCK_NORETURN_CALL`, `RaiseExcept` or `RaiseAgain`) or never
@@ -38,8 +46,8 @@
 //!   some path reaches holds its entry value, `kept` when that value rests on no hypothesis and
 //!   `kept_under_abi` when it rests only on `AbiAssumed`, the convention for the calls of the
 //!   body. Any other hypothesis, such as `NoAlias` for a store through an unknown pointer,
-//!   proves nothing. A body that writes none of the four and has no exception handler needs no
-//!   dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof needs a normal `ret`, no jump to another function, no other exit
+//!   proves nothing. A body that writes none of the four, nor ESP but by its calls and returns,
+//!   and has no exception handler needs no dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof needs a normal `ret`, no jump to another function, no other exit
 //!   and every register access described, which no instruction that gives the control to other
 //!   code has ([`Instruction::hands_over`]), and a register it proves kept is not in
 //!   `unrestored`, as a restore from another register shows. A body whose dataflow is not
@@ -70,6 +78,36 @@ pub const SAVED: [Register; 4] = [Register::EBX, Register::ESI, Register::EDI, R
 /// The bit of EBP in a `crate::x86::GprMask`.
 const EBP_BIT: u16 = 1 << crate::dataflow::EBP;
 
+/// How a body changes ESP other than by its calls and returns.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum StackWrites {
+    #[default]
+    None,
+    /// Only by amounts that its instructions tell, such as a `push` or `add esp, 8`, or back to
+    /// its frame, such as `mov esp, ebp` or `leave`, when EBP holds nothing else in the body.
+    Counted,
+    /// By another value too, such as `sub esp, eax`.
+    Other,
+}
+
+/// Where the normal returns of a body leave ESP, apart from the bytes that they remove.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReturnStack {
+    /// Where the call found it, with no hypothesis.
+    Proven,
+    /// The same under the convention for the calls of the body.
+    UnderAbi,
+    /// Not proven, and only the calls of the body, the runtime that enters its handlers or an
+    /// instruction whose accesses are not described may have moved it by an amount that the
+    /// body does not tell.
+    Assumed,
+    /// The body moves it by an amount that is not known.
+    #[default]
+    Unknown,
+    /// Two paths of the body leave it at known places that differ, or one leaves it elsewhere.
+    Conflict,
+}
+
 /// Facts of an exact body.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BodyFacts {
@@ -84,6 +122,9 @@ pub struct BodyFacts {
     pub ret_pops: Option<u16>,
     /// Two normal `ret` instructions remove different counts.
     pub pops_conflict: bool,
+    /// Where those `ret` instructions find their return address, which the counts rest on.
+    pub stack: ReturnStack,
+    pub stack_writes: StackWrites,
     /// Jumps to another function.
     pub tails: u32,
     /// Calls whose target the flow does not resolve, indirect calls included.
@@ -199,17 +240,40 @@ pub(crate) fn with_proof(
     mut facts: BodyFacts,
     found: Option<KeptAtReturns>,
 ) -> BodyFacts {
+    // what is left when no proof tells more
+    let calls = !flow.calls.is_empty() || facts.incomplete_accesses != 0 || has_handlers(flow);
+    let unproven = if calls && facts.stack_writes < StackWrites::Other {
+        ReturnStack::Assumed
+    } else {
+        ReturnStack::Unknown
+    };
     match plan(flow, &facts) {
-        Plan::Nothing => {}
+        Plan::Nothing => facts.stack = unproven,
         Plan::Direct { kept, under_abi } => {
             facts.kept = kept;
             facts.kept_under_abi = under_abi;
+            facts.stack = if calls {
+                ReturnStack::Assumed
+            } else {
+                ReturnStack::Proven
+            };
         }
         Plan::Dataflow => {
-            let Some(found) = found.filter(|found| found.reached > 0) else {
+            let Some(found) = found else {
+                facts.stack = ReturnStack::Conflict;
                 return facts;
             };
+            if found.reached == 0 {
+                facts.stack = unproven;
+                return facts;
+            }
             let convention = HypothesisSet::of(Hypothesis::AbiAssumed);
+            facts.stack = match found.stack {
+                Some(hypotheses) if hypotheses.is_empty() => ReturnStack::Proven,
+                Some(hypotheses) if hypotheses.is_subset(convention) => ReturnStack::UnderAbi,
+                Some(_) => ReturnStack::Unknown,
+                None => unproven,
+            };
             for (register, kept) in SAVED.into_iter().zip(found.kept) {
                 match kept {
                     Some(hypotheses) if hypotheses.is_empty() => facts.kept.insert(register),
@@ -230,7 +294,8 @@ pub(crate) fn with_proof(
 pub(crate) enum Plan {
     /// The body proves nothing.
     Nothing,
-    /// No instruction writes a callee-saved register and no handler receives them unknown.
+    /// No instruction but a call or a return writes ESP or a callee-saved register, and no
+    /// handler receives them unknown.
     Direct {
         kept: GprMask,
         under_abi: GprMask,
@@ -247,6 +312,7 @@ pub(crate) fn plan(flow: &Flow, facts: &BodyFacts) -> Plan {
         facts.other_exits,
         facts.incomplete_accesses,
         facts.written.0,
+        facts.stack_writes,
     )
 }
 
@@ -257,6 +323,7 @@ fn plan_of(
     other_exits: u32,
     incomplete: u32,
     written: u16,
+    stack: StackWrites,
 ) -> Plan {
     if returns == 0 || tails != 0 || other_exits != 0 || incomplete != 0 {
         return Plan::Nothing;
@@ -265,8 +332,8 @@ fn plan_of(
     for register in SAVED {
         saved.insert(register);
     }
-    let handlers = flow.edges.iter().any(|edge| edge.kind == EDGE_EXC_HANDLER);
-    if written & saved.0 == 0 && !handlers {
+    let handlers = has_handlers(flow);
+    if written & saved.0 == 0 && stack == StackWrites::None && !handlers {
         // only the calls may change them
         let none = GprMask::default();
         return if flow.calls.is_empty() {
@@ -282,6 +349,10 @@ fn plan_of(
         };
     }
     Plan::Dataflow
+}
+
+fn has_handlers(flow: &Flow) -> bool {
+    flow.edges.iter().any(|edge| edge.kind == EDGE_EXC_HANDLER)
 }
 
 /// Query work of reading the edges and the unresolved references of `flow`, apart from the
@@ -397,6 +468,10 @@ pub(crate) struct BodyReader<'f> {
     block: usize,
     seen: u32,
     last: Option<(FlowControl, Mnemonic, u16)>,
+    /// The body sets ESP from EBP.
+    to_frame: bool,
+    /// The body gives EBP a value that is neither its frame nor a word of its stack.
+    ebp_as_data: bool,
     /// Blocks read to their end.
     done: usize,
     /// What each block does with EBP, empty when a quota refused its memory.
@@ -444,6 +519,8 @@ impl<'f> BodyReader<'f> {
             block: 0,
             seen: 0,
             last: None,
+            to_frame: false,
+            ebp_as_data: false,
             done: 0,
             frames,
             ends: [0; STARTS.len()],
@@ -472,6 +549,9 @@ impl<'f> BodyReader<'f> {
         self.incomplete += u32::from(!instruction.lists_its_changes());
         self.written |= writes;
         self.restorable |= restores;
+        self.facts.stack_writes = self.facts.stack_writes.max(stack_writes(instruction));
+        self.to_frame |= sets_stack_by_ebp(instruction);
+        self.ebp_as_data |= sets_ebp_as_data(instruction);
         if let Ok(frames) = &mut self.frames {
             for frame in &mut frames[at].after {
                 *frame = frame.step(instruction);
@@ -537,6 +617,7 @@ impl<'f> BodyReader<'f> {
                 self.facts.other_exits,
                 self.incomplete,
                 self.written,
+                self.facts.stack_writes,
             ) == Plan::Dataflow
     }
 
@@ -589,6 +670,9 @@ impl<'f> BodyReader<'f> {
             && facts.unresolved_calls == 0
             && facts.other_exits == 0;
         facts.written = GprMask(self.written);
+        if self.to_frame && self.ebp_as_data {
+            facts.stack_writes = StackWrites::Other;
+        }
         facts.incomplete_accesses = self.incomplete;
         // a reload may restore only a value the body read, and even then nothing is proven
         facts.unrestored = GprMask(self.written & !(self.restorable & self.read));
@@ -708,6 +792,75 @@ fn received_use(instruction: &Instruction) -> ReceivedUse {
         ReceivedUse::Writes
     } else {
         ReceivedUse::Nothing
+    }
+}
+
+/// Whether `operand` is memory at a constant distance of `register`.
+fn is_position(operand: Option<OperandKind>, register: Register) -> bool {
+    matches!(
+        operand,
+        Some(OperandKind::Memory(memory))
+            if memory.base == register && memory.index == Register::None
+    )
+}
+
+/// Whether `instruction` gives ESP the value of EBP, or a constant distance of it.
+fn sets_stack_by_ebp(instruction: &Instruction) -> bool {
+    let operand = |at: usize| instruction.operands().get(at).map(|operand| operand.kind);
+    let is = |at, register| operand(at) == Some(OperandKind::Register(register));
+    match instruction.mnemonic {
+        Mnemonic::Leave => true,
+        Mnemonic::Mov => is(0, Register::ESP) && is(1, Register::EBP),
+        Mnemonic::Lea => is(0, Register::ESP) && is_position(operand(1), Register::EBP),
+        _ => false,
+    }
+}
+
+/// Whether `instruction` gives EBP another value than ESP or a word of the stack.
+fn sets_ebp_as_data(instruction: &Instruction) -> bool {
+    let operand = |at: usize| instruction.operands().get(at).map(|operand| operand.kind);
+    let is = |at, register| operand(at) == Some(OperandKind::Register(register));
+    saved_writes(instruction).0 & EBP_BIT != 0
+        && !match instruction.mnemonic {
+            Mnemonic::Enter | Mnemonic::Leave | Mnemonic::Pop | Mnemonic::Popad => true,
+            Mnemonic::Mov => is(0, Register::EBP) && is(1, Register::ESP),
+            Mnemonic::Lea => is(0, Register::EBP) && is_position(operand(1), Register::ESP),
+            _ => false,
+        }
+}
+
+/// How `instruction` changes ESP, `None` for a call or a return.
+fn stack_writes(instruction: &Instruction) -> StackWrites {
+    let access = &instruction.access;
+    let written = access.write_gpr.0 | access.conditional_write_gpr.0;
+    if !GprMask(written).contains(Register::ESP)
+        || matches!(
+            instruction.flow,
+            FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
+        )
+    {
+        return StackWrites::None;
+    }
+    let operand = |at: usize| instruction.operands().get(at).map(|operand| operand.kind);
+    let esp = |at| operand(at) == Some(OperandKind::Register(Register::ESP));
+    let immediate = matches!(operand(1), Some(OperandKind::Immediate { .. }));
+    let counted = match instruction.mnemonic {
+        Mnemonic::Push
+        | Mnemonic::Pushad
+        | Mnemonic::Popad
+        | Mnemonic::Pushfd
+        | Mnemonic::Popfd
+        | Mnemonic::Enter => true,
+        Mnemonic::Pop => !esp(0),
+        Mnemonic::Add | Mnemonic::Sub => esp(0) && immediate,
+        Mnemonic::Inc | Mnemonic::Dec => esp(0),
+        Mnemonic::Lea => is_position(operand(1), Register::ESP) || sets_stack_by_ebp(instruction),
+        _ => sets_stack_by_ebp(instruction),
+    };
+    if counted {
+        StackWrites::Counted
+    } else {
+        StackWrites::Other
     }
 }
 
