@@ -7,11 +7,12 @@ use bpl_xref::analysis::{
     Analysis, AnalysisError, Attribution, BranchSite, Builds, ByLink, CLAIM_BATCH, Enumeration,
     OperandSite, OwnerCounts, Refusal, SiteCounts, WorkSummary,
 };
-use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache};
+use bpl_xref::cfg::{CfgBudget, CfgError, CfgLimits, CfgResource, FlowCache};
 use bpl_xref::claim::{AddressClaim, OperandClaim, OwnerClaim, SiteClaim};
 use bpl_xref::locate::{Exhaustion, Locator};
 use bpl_xref::{
-    Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, ReferenceIndex, Va,
+    Budget, ClassIndex, CodeIndex, Error, ExportTable, ImportTable, Limits, PeView, ReferenceIndex,
+    Va,
 };
 
 #[path = "support/locate_images.rs"]
@@ -440,6 +441,30 @@ fn location_queries_go_through_the_session_and_commands_through_the_claims() {
     }
 }
 
+/// The refusals of a quota, of the size of a file and of an allocation are
+/// limits, and what is wrong in the file or in the question is not.
+#[test]
+fn a_limit_is_told_from_an_error_of_the_file() {
+    let limits = ["work", "memory", "file size", "file I/O"].map(Error::Limit);
+    for error in limits.into_iter().chain([Error::Allocation]) {
+        assert!(error.is_limit(), "{error}");
+        assert!(AnalysisError::from(error).is_limit());
+    }
+    let io = std::io::Error::from(std::io::ErrorKind::NotFound);
+    for error in [
+        Error::Malformed("table"),
+        Error::Overflow("RVA"),
+        Error::Io(io),
+    ] {
+        assert!(!error.is_limit(), "{error}");
+        assert!(!AnalysisError::from(error).is_limit());
+    }
+    for resource in [CfgResource::SessionWork, CfgResource::Dataflow] {
+        assert!(AnalysisError::Flow(CfgError::Exhausted(resource)).is_limit());
+    }
+    assert!(!AnalysisError::Flow(CfgError::InvalidStart).is_limit());
+}
+
 #[test]
 fn the_summary_never_reads_an_interrupted_enumeration_as_complete() {
     let attribution = Attribution {
@@ -540,6 +565,15 @@ fn the_summary_never_reads_an_interrupted_enumeration_as_complete() {
          bpl-xref: owners: 0 exclusive, 0 reached but not proven exclusive, 0 in conflict, \
          0 probable, 0 not recovered, 0 not analyzed, of the sites found"
     );
+    // Each part that a quota can leave out is enough, and a doubt is none.
+    for summary in [complete, with_sites, interrupted, refused] {
+        assert!(summary.incomplete(), "{summary}");
+    }
+    let whole = WorkSummary {
+        attribution: interrupted.attribution,
+        ..complete
+    };
+    assert!(!whole.incomplete(), "{whole}");
 }
 
 #[test]

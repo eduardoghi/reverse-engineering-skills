@@ -1,0 +1,573 @@
+//! The exit status of an answer that is not whole. Each row of the table in
+//! the README has a run of every command that it applies to.
+
+use std::path::Path;
+
+use super::class_images::{BASE, Class, Package, SECTIONS, put32};
+use super::probe_image::{
+    DAMAGED_FORM, FORM, OUTSIDE, Probe, case_of_two, probe, with_forms, with_resources,
+};
+use super::{CLOSED_PIPE, Sink, run, text};
+
+/// A file in the temporary folder, removed at the end of the test.
+struct File(std::path::PathBuf);
+
+impl File {
+    fn new(name: &str, data: &[u8]) -> Self {
+        let name = format!("bpl-cli-status-{}-{name}.exe", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, data).unwrap();
+        Self(path)
+    }
+}
+
+impl std::ops::Deref for File {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The status, stdout and stderr of a run. A status 2 without a reason on
+/// stderr is an error in every test.
+fn told(file: &Path, args: &[&str]) -> (i32, String, String) {
+    let ran = run(file, args, Sink::Read, Sink::Read);
+    let status = ran.status.unwrap();
+    let (stdout, stderr) = (text(&ran.stdout), text(&ran.stderr));
+    assert!(status != 2 || !stderr.is_empty(), "{args:?}");
+    (status, stdout, stderr)
+}
+
+#[test]
+fn a_whole_answer_ends_with_0() {
+    let probe = probe();
+    let file = File::new("whole", &with_forms(probe.package.clone(), &[Some(FORM)]));
+    for args in probe.commands() {
+        let (status, stdout, stderr) = told(&file, &args);
+        assert_eq!(status, 0, "{args:?} {stderr}");
+        assert!(!stdout.is_empty(), "{args:?}");
+    }
+}
+
+/// `damage` changes the probe, and each of `commands` says that `table` was
+/// read in part and ends with 2.
+fn check_table(table: &str, commands: &[&str], damage: impl Fn(&mut Probe) -> Vec<u8>) {
+    let mut probe = probe();
+    let data = damage(&mut probe);
+    let file = File::new(table, &data);
+    let mut asked = Vec::new();
+    for args in probe.commands() {
+        let (status, stdout, stderr) = told(&file, &args);
+        let warned = stderr
+            .lines()
+            .any(|line| line == format!("bpl-xref: {table}: partial"));
+        assert_eq!(warned, commands.contains(&args[0]), "{args:?} {stderr}");
+        assert_eq!(status, if warned { 2 } else { 0 }, "{args:?} {stderr}");
+        assert!(!stdout.is_empty(), "{args:?} {stderr}");
+        if warned && !asked.contains(&args[0]) {
+            asked.push(args[0]);
+        }
+    }
+    assert_eq!(asked, commands);
+}
+
+#[test]
+fn a_table_read_in_part_ends_every_command_that_reads_it_with_2() {
+    let whole: &[Option<&[u8]>] = &[Some(FORM)];
+    check_table(
+        "exports",
+        &[
+            "strings",
+            "str",
+            "calls",
+            "dfm",
+            "case",
+            "fingerprint",
+            "vcall",
+        ],
+        |probe| {
+            probe.package.missing_names = 1;
+            with_forms(probe.package.clone(), whole)
+        },
+    );
+    check_table(
+        "imports",
+        &[
+            "flags",
+            "dfm",
+            "vmt",
+            "enum",
+            "case",
+            "fingerprint",
+            "vcall",
+        ],
+        |probe| {
+            // A second name, which is outside the image.
+            let at = probe.lookup + 4;
+            probe.package.overwrite(at, &OUTSIDE.to_le_bytes());
+            with_forms(probe.package.clone(), whole)
+        },
+    );
+    check_table(
+        "relocations",
+        &[
+            "strings",
+            "str",
+            "calls",
+            "flags",
+            "dfm",
+            "vmt",
+            "case",
+            "fingerprint",
+            "vcall",
+        ],
+        |probe| {
+            probe.package.damaged_relocations = true;
+            with_forms(probe.package.clone(), whole)
+        },
+    );
+    check_table("resources", &["strings", "str", "dfm"], |probe| {
+        with_forms(probe.package.clone(), &[Some(FORM), None])
+    });
+}
+
+/// Each query finds nothing, with its last line on stderr.
+const ABSENT: &[(&[&str], &str)] = &[
+    (&["str", "{file}", "absent"], "bpl-xref: no match"),
+    (
+        &["calls", "{file}", "absent"],
+        "bpl-xref: 'absent' is neither a hex address nor an export name",
+    ),
+    (
+        &["fingerprint", "{file}", "absent"],
+        "bpl-xref: 'absent' is neither a hex address nor an export name",
+    ),
+    (
+        &["dfm", "{file}", "absent"],
+        "bpl-xref: no form with that resource, class or object name (run without FORM to list them)",
+    ),
+    (
+        &["vmt", "{file}", "absent"],
+        "bpl-xref: no class with that name (run without CLASS to list them)",
+    ),
+    (
+        &["enum", "{file}", "absent"],
+        "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)",
+    ),
+];
+
+/// An absence is proven only when all that could show the contrary was read.
+#[test]
+fn nothing_found_ends_with_1_in_a_whole_search_and_with_2_in_a_partial_one() {
+    let probe = probe();
+    let whole = File::new("absent", &with_forms(probe.package.clone(), &[Some(FORM)]));
+    let mut package = probe.package.clone();
+    package.overwrite(probe.lookup + 4, &OUTSIDE.to_le_bytes());
+    package.damaged_relocations = true;
+    package.missing_names = 1;
+    let partial = File::new("absent-partial", &with_forms(package, &[Some(FORM), None]));
+    for (file, expected) in [(&whole, 1), (&partial, 2)] {
+        for &(args, last) in ABSENT {
+            let (status, stdout, stderr) = told(file, args);
+            assert_eq!(
+                (status, stdout.as_str(), stderr.lines().last()),
+                (expected, "", Some(last)),
+                "{args:?} {stderr}"
+            );
+        }
+    }
+    // No form and no class at all.
+    let bare = |forms: &[Option<&[u8]>], damaged: bool| {
+        let mut package = Package::new("Bare.bpl");
+        let start = package.method();
+        package.export("Start", start);
+        package.damaged_relocations = damaged;
+        with_forms(package, forms)
+    };
+    let whole = File::new("bare", &bare(&[], false));
+    let partial = File::new("bare-partial", &bare(&[None], true));
+    for (file, expected) in [(&whole, 1), (&partial, 2)] {
+        for (command, last) in [
+            (
+                "dfm",
+                "bpl-xref: no form resources (RCDATA starting with TPF0)",
+            ),
+            (
+                "vmt",
+                "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout",
+            ),
+        ] {
+            let (status, stdout, stderr) = told(file, &[command, "{file}"]);
+            assert_eq!(
+                (status, stdout.as_str(), stderr.lines().last()),
+                (expected, "", Some(last)),
+                "{command} {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_form_that_cannot_be_read_ends_with_2_when_the_answer_needs_it() {
+    let forms = [Some(DAMAGED_FORM), Some(FORM), Some(DAMAGED_FORM)];
+    let file = File::new("form", &with_forms(probe().package, &forms));
+    let unread = |count: u32| format!("bpl-xref: dfm: {count} forms could not be read\n");
+    for (args, count) in [
+        (&["dfm", "{file}"][..], 2),
+        (&["dfm", "{file}", "--all"], 2),
+        (&["dfm", "{file}", "--events"], 2),
+        (&["dfm", "{file}", "--json"], 2),
+        // The resource with the name 3, and the forms with either name.
+        (&["dfm", "{file}", "3"], 1),
+        (&["dfm", "{file}", "3", "--json"], 1),
+        (&["dfm", "{file}", "TForm1", "1"], 1),
+    ] {
+        let (status, stdout, stderr) = told(&file, args);
+        assert_eq!((status, stderr), (2, unread(count)), "{args:?}");
+        assert!(!stdout.is_empty(), "{args:?}");
+    }
+    // A form that is read whole, whatever the others are.
+    for args in [
+        &["dfm", "{file}", "TForm1"][..],
+        &["dfm", "{file}", "Form1", "--events"],
+        &["dfm", "{file}", "2", "--json"],
+    ] {
+        let (status, _, stderr) = told(&file, args);
+        assert_eq!((status, stderr.as_str()), (0, ""), "{args:?}");
+    }
+    // One of those that were not read may be the form that is asked for.
+    let (status, _, stderr) = told(&file, &["dfm", "{file}", "TForm2"]);
+    assert_eq!(status, 2);
+    assert!(stderr.starts_with(&unread(2)), "{stderr}");
+}
+
+#[test]
+fn a_structure_that_enum_or_vmt_skips_ends_with_2() {
+    // The type of `TState` says that it has two values and has the name of
+    // none. The code of `Lost` is an import slot.
+    let mut probe = probe();
+    let package = &mut probe.package;
+    package.put(b"\x03\x06TState\x01\0\0\0\0\x01\0\0\0\0\0\0\0\0\0");
+    let slot = probe.lookup + 8;
+    let method = package.method();
+    let table = package.method_table(&[(slot, "Lost"), (method, "Kept")], &[]);
+    package.class(Class {
+        name: b"TOther",
+        method_table: table,
+        size: 8,
+        ..Class::default()
+    });
+    let file = File::new("skipped", &probe.package.build());
+    let (status, stdout, stderr) = told(&file, &["enum", "{file}", "TState"]);
+    assert_eq!(
+        (status, stderr.as_str()),
+        (
+            2,
+            "bpl-xref: enum: 1 structures have no recoverable names or base type\n"
+        ),
+        "{stdout}"
+    );
+    let (status, stdout, stderr) = told(&file, &["vmt", "{file}", "--names"]);
+    assert_eq!(
+        (status, stderr.as_str()),
+        (
+            2,
+            "bpl-xref: vmt names: 1 published methods with no direct code target were skipped\n"
+        )
+    );
+    assert!(stdout.contains("Kept"), "{stdout}");
+    // Neither counts for a name that does not ask for it.
+    for args in [
+        ["enum", "{file}", "TColor"].as_slice(),
+        &["vmt", "{file}", "TThing", "--names"],
+        &["vmt", "{file}"],
+    ] {
+        let (status, _, stderr) = told(&file, args);
+        assert_eq!((status, stderr.as_str()), (0, ""), "{args:?}");
+    }
+}
+
+/// The bytes of a type that no single address of the image has give no answer.
+#[test]
+fn a_type_without_one_address_ends_enum_with_2() {
+    let mut package = Package::new("Types.bpl");
+    let kind = |name: &str| {
+        let mut bytes = vec![3, name.len() as u8];
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\x04kOne");
+        bytes
+    };
+    package.put(&kind("TTwice"));
+    package.more_sections = 1;
+    let mut data = package.build();
+    // The last section maps the same bytes of the file as the first one.
+    let last = SECTIONS + 40 * (usize::from(data[0x86]) - 1);
+    let first = data[SECTIONS + 20..SECTIONS + 24].to_vec();
+    data[last + 20..last + 24].copy_from_slice(&first);
+    for size in [last + 8, last + 16] {
+        put32(&mut data, size, 0x40);
+    }
+    // No section has the bytes at the end of the file.
+    data.extend(kind("TAfter"));
+    let file = File::new("addresses", &data);
+    for (name, reason) in [
+        ("TTwice", "map to more than one RVA"),
+        ("TAfter", "have no single mapped region"),
+    ] {
+        let (status, _, stderr) = told(&file, &["enum", "{file}", name]);
+        let said = format!("bpl-xref: enum: 1 structures {reason} and were skipped\n");
+        assert_eq!(status, 2, "{stderr}");
+        assert!(stderr.starts_with(&said), "{stderr}");
+    }
+}
+
+/// Every command says in its answer what it does not prove, and nothing is
+/// missing from it.
+#[test]
+fn a_doubt_that_the_answer_describes_ends_with_0() {
+    let mut package = Package::new("Doubt.bpl");
+    package.put(&[0xff, 0xff, 0xff, 0xff, 5, 0, 0, 0]);
+    let literal = package.put(b"Hello\0");
+    // jmp eax, a path that no flow follows.
+    let jump = case_of_two(&mut package, "Open", &[0xff, 0xe0]);
+    let open = jump - 8;
+    package.align();
+    let pointers = package.pointer(literal);
+    package.pointer(open);
+    package.export("Pointers", pointers);
+    let file = File::new("doubt", &package.build());
+    let (open, jump) = (format!("{open:x}"), format!("{jump:x}"));
+    for (args, doubt) in [
+        (["str", "{file}", "Hello"], "ref? "),
+        (["calls", "{file}", &open], "ptr? "),
+        (["case", "{file}", &jump], "evidence: flow is partial"),
+        (["fingerprint", "{file}", &open], "partial: open path"),
+    ] {
+        let (status, stdout, stderr) = told(&file, &args);
+        assert_eq!(status, 0, "{args:?} {stdout}{stderr}");
+        assert!(stdout.contains(doubt), "{args:?} {stdout}");
+    }
+}
+
+/// Functions of 60,000 `nop`, each with a call to `Target`, a use of the
+/// literal and an indirect call, more than one run can follow. Returns the
+/// address of the first indirect call and the starts.
+fn large(functions: u32) -> (Vec<u8>, String, Vec<String>) {
+    let mut package = Package::new("Large.bpl");
+    package.put(&[0xff, 0xff, 0xff, 0xff, 5, 0, 0, 0]);
+    let literal = package.put(b"Hello\0");
+    let target = package.method();
+    package.export("Target", target);
+    let mut starts = Vec::new();
+    let mut calls = Vec::new();
+    for at in 0..functions {
+        let start = package.put(&[0x55, 0x8b, 0xec]);
+        package.export(&format!("Large{at}"), start);
+        starts.push(format!("{start:x}"));
+        package.put(&[0x90; 60_000]);
+        let call = package.put(&[0xe8]);
+        package.dword(target.wrapping_sub(call + 5));
+        package.put(&[0xb8]);
+        package.pointer(literal);
+        calls.push(package.put(&[0xff, 0x50, 0x04]));
+        package.put(&[0x5d, 0xc3]);
+    }
+    let last = format!("{:x}", calls[calls.len() - 1]);
+    (package.build(), last, starts)
+}
+
+#[test]
+fn a_quota_that_ends_before_the_answer_ends_with_2() {
+    let (data, call, starts) = large(10);
+    let file = File::new("quota", &data);
+    let mut fingerprint = vec!["fingerprint", "{file}"];
+    fingerprint.extend(starts.iter().map(String::as_str));
+    let mut unknown = fingerprint.clone();
+    unknown.push("absent");
+    let calls: Vec<_> = starts
+        .iter()
+        .map(|start| u32::from_str_radix(start, 16).unwrap() + 3 + 60_000)
+        .map(|call| (format!("{call:x}"), format!("{:x}", call + 10)))
+        .collect();
+    let mut case = vec!["case", "{file}"];
+    case.extend(calls.iter().map(|(call, _)| call.as_str()));
+    let mut vcall = vec!["vcall", "{file}"];
+    vcall.extend(calls.iter().map(|(_, call)| call.as_str()));
+    assert_eq!(vcall.last(), Some(&call.as_str()));
+    for (args, reason) in [
+        (&["str", "{file}", "Hello"][..], " not analyzed (budget "),
+        (&["calls", "{file}", "Target"], " not analyzed (budget "),
+        (&case, "bpl-xref: case: "),
+        (&fingerprint, "bpl-xref: fingerprint: "),
+        // What the lines before the unknown name lack comes first.
+        (&unknown, "bpl-xref: fingerprint: "),
+        (&vcall, "bpl-xref: vcall: "),
+    ] {
+        let (status, stdout, stderr) = told(&file, args);
+        assert_eq!(status, 2, "{} {stderr}", args[0]);
+        assert!(stderr.contains(reason), "{} {stderr}", args[0]);
+        assert!(!stdout.is_empty(), "{}", args[0]);
+    }
+    // The line names the first function that has no digest.
+    let (_, stdout, stderr) = told(&file, &fingerprint);
+    let without: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.contains(": partial: "))
+        .collect();
+    assert!(without.len() > 1, "{stdout}");
+    let (first, _) = without[0].split_once([':', ' ']).unwrap();
+    assert!(
+        stderr.contains(&format!("(first {first}, partial: ")),
+        "{first} {stderr}"
+    );
+}
+
+/// The rounds that settle the tables of a flow are a limit, not a quota of the
+/// run, but what they leave out is missing all the same.
+#[test]
+fn a_flow_that_a_limit_cuts_short_leaves_no_digest_and_no_refusal_of_a_table() {
+    let mut package = Package::new("Long.bpl");
+    // The entries of the first table reach a second one inside it, and
+    // without the second the first is good again, so no round settles them.
+    let start = package.here();
+    let mut code = vec![0xcc; 0x302];
+    for (at, bytes) in [
+        (0x00, &[0x83, 0xe0, 0x03, 0xff, 0x24, 0x85][..]),
+        (0x78, &[0xc3]),
+        (0x80, &[0x83, 0xf8, 0x01, 0x77, 0xf3, 0xff, 0x24, 0x85]),
+        (0x300, &[0xc3, 0xc3]),
+    ] {
+        code[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    for (at, to) in [
+        (0x06, 0x200),
+        (0x88, 0x208),
+        (0x200, 0x80),
+        (0x204, 0x80),
+        (0x208, 0x300),
+        (0x20c, 0x301),
+    ] {
+        code[at as usize..][..4].copy_from_slice(&(start + to).to_le_bytes());
+        package.relocate(start + at);
+    }
+    assert_eq!(package.put(&code), start);
+    let jump = start + 3;
+    package.export("Long", start);
+    let file = File::new("limit", &package.build());
+    let (start, jump) = (format!("{start:x}"), format!("{jump:x}"));
+    let (status, stdout, stderr) = told(&file, &["case", "{file}", &jump, &jump]);
+    assert_eq!(status, 2, "{stdout}{stderr}");
+    assert!(
+        stderr.starts_with(
+            "bpl-xref: case: 1 of 1 sites without a map in a flow that a limit cut short (limit "
+        ),
+        "{stderr}"
+    );
+    let (status, stdout, stderr) = told(&file, &["fingerprint", "{file}", &start]);
+    assert_eq!(status, 2, "{stdout}{stderr}");
+    assert!(stdout.contains(": partial: flow quota "), "{stdout}");
+    assert!(
+        stderr.starts_with("bpl-xref: fingerprint: 1 of 1 functions without a digest"),
+        "{stderr}"
+    );
+}
+
+/// A file that was not analysed gives no answer at all.
+#[test]
+fn a_file_that_is_not_analysed_ends_every_command_with_1() {
+    let probe = probe();
+    let file = File::new("truncated", &probe.package.build()[..0x100]);
+    for args in probe.commands() {
+        let (status, stdout, stderr) = told(&file, &args);
+        assert_eq!((status, stdout.as_str()), (1, ""), "{args:?} {stderr}");
+        assert!(!stderr.is_empty(), "{args:?}");
+    }
+}
+
+/// The tests of the binary cut each quota of every command. This one ends
+/// with the limits that every run has.
+#[test]
+fn a_quota_that_stops_a_command_ends_it_with_2() {
+    // 4,000 resources with the same strings, more than `strings` may read.
+    let mut package = Package::new("Strings.bpl");
+    let block = package.put(&[1, 0, b'a', 0].repeat(16_000));
+    let body = Some((block - BASE, 64_000));
+    let data = with_resources(package, 6, &[body; 4_000]);
+    let file = File::new("strings-quota", &data);
+    let (status, stdout, stderr) = told(&file, &["strings", "{file}"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    assert!(stderr.ends_with(" limit exceeded\n"), "{stderr}");
+    #[cfg(target_os = "linux")]
+    {
+        let lost = run(&file, &["strings", "{file}"], Sink::Read, Sink::Full);
+        assert_eq!(lost.status, Some(1));
+    }
+    let left = run(&file, &["strings", "{file}"], Sink::Read, Sink::Closed);
+    assert_eq!(left.status, Some(CLOSED_PIPE));
+}
+
+/// The reader that left comes first, then what could not be written, then
+/// what is missing.
+#[test]
+fn a_stream_that_fails_decides_the_status_of_an_incomplete_answer() {
+    let mut probe = probe();
+    probe.package.damaged_relocations = true;
+    probe.package.missing_names = 1;
+    let slot = probe.lookup + 4;
+    probe.package.overwrite(slot, &OUTSIDE.to_le_bytes());
+    let file = File::new("streams", &with_forms(probe.package.clone(), &[Some(FORM)]));
+    for args in probe.commands() {
+        let (status, answer, _) = told(&file, &args);
+        assert_eq!(status, 2, "{args:?}");
+        let ran = run(&file, &args, Sink::Closed, Sink::Read);
+        assert_eq!(
+            (ran.status, text(&ran.stderr)),
+            (Some(CLOSED_PIPE), String::new()),
+            "{args:?}"
+        );
+        // The answer is written before the reason that is lost.
+        let ran = run(&file, &args, Sink::Read, Sink::Closed);
+        assert_eq!(
+            (ran.status, text(&ran.stdout)),
+            (Some(CLOSED_PIPE), answer.clone()),
+            "{args:?}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let ran = run(&file, &args, Sink::Full, Sink::Read);
+            assert_eq!(ran.status, Some(1), "{args:?}");
+            assert!(text(&ran.stderr).contains("cannot write output"));
+            let ran = run(&file, &args, Sink::Read, Sink::Full);
+            assert_eq!(
+                (ran.status, text(&ran.stdout)),
+                (Some(1), answer),
+                "{args:?}"
+            );
+        }
+    }
+    // One line says all that this answer lacks.
+    let form = File::new(
+        "one-line",
+        &with_forms(self::probe().package, &[Some(DAMAGED_FORM)]),
+    );
+    let list = ["dfm", "{file}"];
+    let (status, _, stderr) = told(&form, &list);
+    assert_eq!((status, stderr.lines().count()), (2, 1), "{stderr}");
+    let ran = run(&form, &list, Sink::Read, Sink::Closed);
+    assert_eq!(ran.status, Some(CLOSED_PIPE));
+    #[cfg(target_os = "linux")]
+    assert_eq!(run(&form, &list, Sink::Read, Sink::Full).status, Some(1));
+    let absent = ["str", "{file}", "absent"];
+    assert_eq!(told(&file, &absent).0, 2);
+    let ran = run(&file, &absent, Sink::Read, Sink::Closed);
+    assert_eq!(ran.status, Some(CLOSED_PIPE));
+    #[cfg(target_os = "linux")]
+    assert_eq!(run(&file, &absent, Sink::Read, Sink::Full).status, Some(1));
+}

@@ -548,7 +548,9 @@ fn an_unknown_name_is_an_error_and_a_hex_name_is_an_address() {
         CallsOptions::default(),
         Limits::default(),
     );
-    assert!(matches!(report, Err(CallsError::Unknown(ref text)) if text == "'Missing'"));
+    assert!(
+        matches!(report, Err(CallsError::Unknown { ref argument, .. }) if argument == "'Missing'")
+    );
     // `face` is read as 0xface, not as the export.
     let (out, _) = run(
         &data,

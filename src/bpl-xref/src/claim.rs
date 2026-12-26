@@ -240,6 +240,21 @@ pub enum Weakness {
     Unreliable { status: FlowStatus },
 }
 
+impl Weakness {
+    /// The quota or the limit of a flow that the weakness comes from, `None`
+    /// when it comes from the code.
+    pub fn limit(&self) -> Option<Exhaustion> {
+        match *self {
+            Self::Greedy => Some(Exhaustion::Cfg(CfgResource::FlowWork)),
+            Self::Partial {
+                status: FlowStatus::Partial(PartialReason::Resource(resource)),
+            } => Some(Exhaustion::Cfg(resource)),
+            Self::Partial { status } => budget_cause(status, OverlapResolution::Exact),
+            Self::OpenPath { .. } | Self::Unreliable { .. } => None,
+        }
+    }
+}
+
 /// Why the search for candidates of an address ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {

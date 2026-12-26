@@ -22,6 +22,31 @@ and safe to write to a terminal. The text is a development format.
 The first `--` ends the options of every command, so a file or a needle that starts with
 a dash can follow it, as in `bpl-xref str FILE -- -x`. It stands after the command name.
 
+The exit status says whether the answer is whole. The first row that holds gives it.
+
+| Case | Status |
+| --- | --- |
+| The command line is wrong. No file is opened | 2 |
+| The reader of a stream left | 141 |
+| The file cannot be read or is malformed, or a stream did not take what the command had to say | 1 |
+| Something that the command gives is missing from the answer, or a quota stopped the command | 2 |
+| There is no answer, as for a name that the file does not have | 1 |
+| Any other case | 0 |
+
+An answer lacks something when a quota or a limit ended before the whole of it, when a table
+or the resources of the file were read in part, when a form that it names cannot be read, and
+when `enum` or `vmt --names` skipped a structure. What the command found is written before,
+and a line on standard error always says what is missing. A search that found nothing also
+ends with 2 when a part of it is missing, since the absence is not proven. A doubt that the
+answer itself describes, such as `ref?`, `probably`, `reached from`, `owners disagree`, a line
+of `evidence:` or `partial: open path`, is not a missing part.
+
+A quota or a limit that stops a command before its end, as `FILE: memory limit exceeded` or
+`FILE: file size limit exceeded` says on standard error, also ends it with 2, in every command
+and for a file of `--with` too, whether a part of the answer is written or not. The status 1 of a
+search always comes from a search of the whole file.
+The Python command does not make this difference, and ends with 0 when a part is missing.
+
 When the reader of standard output leaves, as in `bpl-xref ... | head`, the command ends
 without a message and with status 141, the one a shell shows for a program that
 `SIGPIPE` ended. The Rust runtime ignores the signal, so the binary tells the case from
@@ -39,9 +64,9 @@ ignores `EBADF`. The command then exits as if the answer had been read, with sta
 when it succeeds.
 
 Diagnostics go to standard error under the same rules. A reader that left there, as in
-`2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a
-failed run with its status 1 or 2, and makes a run that would have succeeded exit with
-status 1, since its summary or warnings are gone. When standard output also fails, the
+`2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a wrong
+command line with its status 2, and makes any other run exit with status 1, since its
+summary, its warnings or what its answer lacks are gone. When standard output also fails, the
 status is the one of its failure, whatever happens on standard error. A full disk on
 standard output with a closed pipe on standard error gives status 1, and a closed pipe
 on standard output with a full disk on standard error gives status 141.
@@ -145,7 +170,7 @@ would be refused rather than charged to nobody. stderr ends with the owner line 
 mark. A budget that pays the lines but not the owner bound, or a quota that
 stops the query itself, prints the lines without owner lines and with every
 reference in code marked `?`, since no flow confirmed any operand, and says so
-on stderr. A partial attribution exits 0.
+on stderr. Neither answer is whole (see [Command line](#command-line)).
 
 `flags` prints no reference lines, as in the Python reference, so it does not
 use the claims. It reproduces the Rizin flag names, import thunks, literal
@@ -195,8 +220,7 @@ that more may exist. Both lines name the quota that stopped the enumeration, `(w
 budget)` or `(memory budget)`, the cause of the enumeration line in stderr. The sites left out as inside another instruction or table are
 counted only in stderr. A target whose every site was left out says that it has no
 references, as the reference does for the jumps it drops, so stdout keeps the text
-of the reference where both agree. Exit 0 for a partial result, 1 for an unknown name
-or a data error, 2 for a usage error.
+of the reference where both agree.
 
 ## DFM forms
 
@@ -2340,21 +2364,24 @@ answers depend on the set of addresses and the budget, not on their order.
   the budget ParentWork ended before it was checked` (or `ParentMemory`), and
   without labels, and a mask whose start it cannot look up takes the qualifier.
   A line on stderr counts these maps, `N of M sites not checked`, apart from the
-  one for the addresses that are not analyzed, and the exit status stays 0.
+  one for the addresses that are not analyzed, and the exit status is 2.
 - A target that the flow keeps outside its span is marked `(outside the flow
   span)`. A mask bound prints the mask and no default.
 
-Each address gets one answer and the exit status stays 0. An address outside
+Each address gets one answer. An address outside
 file-backed code, inside an instruction or table data of a flow, or stopped by
 a quota has its own line. The budget never turns one answer into another. When
 a quota stopped the work for an address, refused one of its candidates or
 weakened the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
 budget)`, so a smaller budget only turns answers into that line, the
 arithmetic of a map into unknown or its mask into a qualified one. A quota
-leaves every later address `not analyzed (work budget)` and writes one summary
-line on stderr. A malformed address is a usage error with exit 2, where the
-Python reference ends with a traceback. A hexadecimal address is always read as
-an address. A far `jmp` (which Capstone names `ljmp`) prints the `no jump at`
+leaves every later address `not analyzed (work budget)`. The exit status is
+then 2, and one line on stderr counts those addresses. It is also 2, with a
+line of its own, when a quota left the reading of a map unchecked and when a
+table is refused in a flow that a limit cut short, since a longer flow could
+accept it. A malformed address is a usage error with exit 2, where the Python
+reference ends with a traceback. A hexadecimal address is always read as an
+address. A far `jmp` (which Capstone names `ljmp`) prints the `no jump at`
 line of the Python reference unless an exact flow starts an instruction there,
 since nothing else shows that its bytes are code.
 
@@ -2478,7 +2505,7 @@ interface of the files, so such a call has candidates and no target.
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
   only narrow it.
 - The first quota that stands for the rest of the session ends the questions. The sites left
-  are `incomplete`, never with a shorter list, and the exit status is 2. One quota serves all
+  are `incomplete`, never with a shorter list, which the exit status shows. One quota serves all
   the sites of a run, so ask for those left again in more runs with fewer sites in each. In a
   large file 100 sites may not fit in one run.
 - What is written costs one unit of work for each byte, as many times as the site is asked and
@@ -2488,8 +2515,8 @@ interface of the files, so such a call has candidates and no target.
   with more than a thousand of them may spend the quota of that reading before any site has an
   answer. In the packages measured, the longest run of code between two known starts has 1,164
   of them, and all get an answer when they are asked alone.
-- A site that is not such a call gets an error of its own, also after a quota ended, and the
-  status stays 0.
+- A site that is not such a call gets an error of its own, also after a quota ended, which is
+  an answer.
 
 ### Fingerprints
 
@@ -2539,7 +2566,10 @@ reliable and with every path followed. Any other flow prints
 prints `partial: not analyzed (work budget RESOURCE)` as its reason, with
 `ParentWork` and `ParentMemory` for the work and memory of the parent budget.
 Any other limit of the parent prints `partial: not analyzed (limit NAME)`. A digest
-therefore never depends on the budget, only whether there is one.
+therefore never depends on the budget, only whether there is one. A line on stderr counts the
+functions without a digest because of a quota or a limit, `flow quota`, `greedy overlap
+resolution` and `cache thrash` included, and names the first. The other reasons come from the
+code, so those functions have the whole answer.
 
 With `--depth N`, a direct near call to a function in code without a name
 becomes `function DIGEST`, the fingerprint of the callee at depth `N - 1`,

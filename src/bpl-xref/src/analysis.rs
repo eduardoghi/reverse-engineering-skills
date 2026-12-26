@@ -60,7 +60,7 @@ use crate::values::{
     ValueAnswer, ValueQuery, ValueSession, ValueStats,
 };
 use crate::xref::ReferenceIndex;
-use crate::{Budget, ClassIndex, Error, PeView, Va};
+use crate::{Budget, ClassIndex, Error, FileTables, PeView, Va};
 
 /// Addresses asked of the Locator at once. Fixed, since the address where a
 /// quota stops the batches depends on it.
@@ -101,6 +101,16 @@ pub enum AnalysisError {
 impl From<Error> for AnalysisError {
     fn from(error: Error) -> Self {
         Self::Index(error)
+    }
+}
+
+impl AnalysisError {
+    /// The same as [`Error::is_limit`].
+    pub fn is_limit(&self) -> bool {
+        match self {
+            Self::Index(error) => error.is_limit(),
+            Self::Flow(error) => matches!(error, CfgError::Exhausted(_)),
+        }
     }
 }
 
@@ -245,6 +255,21 @@ impl<'a, 'p> Analysis<'a, 'p> {
             Funds::Session { cache, cfg } => Some((cfg.stats(), cache.stats.clone())),
             _ => None,
         }
+    }
+
+    /// How the tables that the session has read so far were read.
+    pub fn tables_read(&self) -> FileTables {
+        let mut tables = FileTables::default();
+        if let Some(exports) = &self.exports {
+            tables.add_exports(exports);
+        }
+        if let Some(imports) = &self.imports {
+            tables.add_imports(imports);
+        }
+        if let Some(classes) = &self.classes {
+            tables.add_relocations(classes);
+        }
+        tables
     }
 
     pub fn exports(&mut self) -> Result<&ExportTable<'a>, Error> {
@@ -1425,6 +1450,16 @@ pub struct WorkSummary {
     pub enumeration: Enumeration,
     pub attribution: Attribution,
     pub sites: bool,
+}
+
+impl WorkSummary {
+    /// Whether a quota left out a site, or refused any of the work that its
+    /// owner and what stands there needed. Every site that is not analyzed
+    /// has a refusal.
+    pub fn incomplete(&self) -> bool {
+        matches!(self.enumeration, Enumeration::Interrupted { .. })
+            || self.attribution.first_refusal.is_some()
+    }
 }
 
 fn exhaustion_name(cause: Exhaustion) -> String {

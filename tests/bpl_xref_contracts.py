@@ -52,6 +52,10 @@ class Case:
     # Lines of a version 2 candidate that replace the reference line of the
     # same address, for flows that the candidate does not trust.
     partial: tuple[str, ...] = ()
+    # The exit status and the stderr of a candidate that tells what its answer
+    # lacks, where the reference ends with `status` and says nothing.
+    candidate_status: int | None = None
+    candidate_stderr: str = ""
 
 
 def pe32plus(source, output):
@@ -122,10 +126,10 @@ def corpus(root):
 
     def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False,
             reference_only=False, reference_traceback=False, thunk_prefix=False, candidate=(),
-            partial=()):
+            partial=(), candidate_status=None, candidate_stderr=""):
         cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone,
                           reference_only, reference_traceback, thunk_prefix, tuple(candidate),
-                          tuple(partial)))
+                          tuple(partial), candidate_status, candidate_stderr))
 
     add("help", "--help", mode="help", evidence=COMMANDS)
     add("missing command", mode="diagnostic", status=2, evidence=("usage", "required", "command"))
@@ -205,7 +209,8 @@ def corpus(root):
     add("dfm event in executable", "dfm", exe, "--events", "TFORDEREDIT")
     add("dfm json precedence", "dfm", "--json", orders, "fghost", "--events", mode="json")
     add("dfm json stripped", "dfm", orders, "--json", "--no-geometry", mode="json")
-    add("dfm malformed payload", "dfm", damaged, "--json", mode="json")
+    add("dfm malformed payload", "dfm", damaged, "--json", mode="json", status=0,
+        candidate_status=2, candidate_stderr="bpl-xref: dfm: 1 forms could not be read\n")
     add("dfm absent form", "dfm", orders, "missing", mode="diagnostic", status=1, evidence=("no form",))
     add("dfm no resources", "dfm", tables, mode="diagnostic", status=1, evidence=("no form resources",))
     add("vmt absent", "vmt", tables, mode="diagnostic", status=1, evidence=("no VMTs found",))
@@ -512,6 +517,15 @@ def vcall_forms(case, original, result):
     return original, shown, ["levels of evidence"]
 
 
+def incomplete_caveat(case, result):
+    """The candidate result with the status and the stderr of the reference,
+    and the caveat applied. Both must be those that the case says."""
+    status, stdout, stderr = result
+    if (status, stderr) != (case.candidate_status, case.candidate_stderr):
+        raise AssertionError(f"status {status}, expected {case.candidate_status}\n{stderr}")
+    return (case.status, stdout, ""), [f"status {status}: {stderr.rstrip()}"]
+
+
 def observe(case, result, *, reference=False):
     status, stdout, stderr = result
     if status != case.status:
@@ -699,6 +713,8 @@ def check(candidate=None, select=(), report=None, pending=None):
                         result, caveats = calls_caveats(case, result)
                     elif case.args[0] == "case" and case.mode == "text":
                         result, caveats = case_caveats(case, result)
+                    if case.candidate_status is not None:
+                        result, caveats = incomplete_caveat(case, result)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:

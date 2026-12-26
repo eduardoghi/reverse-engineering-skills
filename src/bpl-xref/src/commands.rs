@@ -15,7 +15,7 @@ pub(crate) use self::describe::{Describer, write_detail};
 use self::describe::{Plan, Reference};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::cfg::search_work;
-use crate::dfm::{json_form, list_line, read_forms, safe_text, text_lines};
+use crate::dfm::{DfmForm, json_form, list_line, read_forms, safe_text, text_lines};
 use crate::events::EventResolver;
 use crate::rtti::{
     ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, PublishedMethod, enumerated_types,
@@ -61,6 +61,9 @@ pub struct DfmOptions {
 pub struct DfmReport {
     pub resources: TableState,
     pub resource_issues: Vec<(TableIssue, u64)>,
+    /// Forms of the answer that could not be read, or of the file when the
+    /// names asked for select none.
+    pub unreadable: u64,
     pub events: Option<crate::events::EventReport>,
 }
 
@@ -104,7 +107,7 @@ impl From<Error> for CommandError {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TableSummary {
     pub state: TableState,
     pub issues: Vec<(TableIssue, u64)>,
@@ -138,6 +141,44 @@ impl TableSummary {
         }
         self.state = worse_state(self.state, status.state());
         Ok(())
+    }
+
+    /// As [`TableSummary::merge`], without a charge. There are never more
+    /// entries than kinds of issue.
+    fn add(&mut self, state: TableState, issues: impl IntoIterator<Item = (TableIssue, u64)>) {
+        for (issue, count) in issues {
+            match self.issues.iter_mut().find(|(known, _)| *known == issue) {
+                Some((_, total)) => *total = total.saturating_add(count),
+                None => self.issues.push((issue, count)),
+            }
+        }
+        self.state = worse_state(self.state, state);
+    }
+}
+
+/// How the tables of the files of one answer were read.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FileTables {
+    pub exports: TableSummary,
+    pub imports: TableSummary,
+    pub relocations: TableSummary,
+}
+
+impl FileTables {
+    pub(crate) fn add_exports(&mut self, exports: &ExportTable<'_>) {
+        let status = exports.status();
+        self.exports.add(status.state(), status.issues());
+    }
+
+    pub(crate) fn add_imports(&mut self, imports: &ImportTable<'_>) {
+        let status = imports.status();
+        self.imports.add(status.state(), status.issues());
+    }
+
+    /// The relocations, as the search for classes read them.
+    pub(crate) fn add_relocations(&mut self, classes: &ClassIndex) {
+        let issues = classes.relocation_issues().iter().copied();
+        self.relocations.add(classes.relocation_state(), issues);
     }
 }
 
@@ -511,6 +552,7 @@ pub fn run_dfm<W: Write>(
         return Err(DfmCommandError::NoForms(Box::new(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            unreadable: 0,
             events: None,
         })));
     }
@@ -543,6 +585,7 @@ pub fn run_dfm<W: Write>(
             return Err(DfmCommandError::NoSelection(Box::new(DfmReport {
                 resources: report.resources,
                 resource_issues: report.resource_issues,
+                unreadable: unreadable(&report.forms),
                 events: None,
             })));
         }
@@ -574,9 +617,11 @@ pub fn run_dfm<W: Write>(
         return Ok(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            unreadable: unreadable(&report.forms),
             events: Some(resolver.report()),
         });
     };
+    let unreadable = unreadable(selected.iter().copied());
 
     if options.json {
         let mut items = Vec::new();
@@ -606,6 +651,7 @@ pub fn run_dfm<W: Write>(
         return Ok(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            unreadable,
             events: None,
         });
     }
@@ -653,6 +699,7 @@ pub fn run_dfm<W: Write>(
         return Ok(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            unreadable,
             events: Some(resolver.report()),
         });
     }
@@ -665,8 +712,14 @@ pub fn run_dfm<W: Write>(
     Ok(DfmReport {
         resources: report.resources,
         resource_issues: report.resource_issues,
+        unreadable,
         events: None,
     })
+}
+
+fn unreadable<'f, 'a: 'f>(forms: impl IntoIterator<Item = &'f DfmForm<'a>>) -> u64 {
+    let forms = forms.into_iter();
+    forms.filter(|form| form.object.is_none()).count() as u64
 }
 
 pub fn run_flags<W: Write>(
