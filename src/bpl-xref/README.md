@@ -2144,6 +2144,27 @@ scan candidates, the site line.
 `str` is the first command on the session (see "Reference index, str and
 flags"). The commands that need flows start on it, as `calls` and `case` do.
 
+### Callers
+
+`Analysis::branches` gives the direct branches of the executable sections to every start of
+the code index, by target and then by address (`sites::BranchIndex`). It scans the image once,
+at the first question, and keeps 12 bytes for each branch. A quota that stops the scan leaves
+no part of a list, and the later questions get the same quota without another scan.
+
+The index has more than `calls` lists, which stays as it is.
+
+- `loop`, `loope`, `loopne` and `jecxz` (`E0..E3 rel8`).
+- The branches with a 16-bit operand size (`66`), whose target is the low half of the address,
+  so that only an image loaded below 64 KiB has any to a start.
+- The branches past the declared size of an executable section, in the bytes that the file has
+  for the rest of its last page. The loader maps them, and code added to a finished file often
+  goes there.
+
+A branch is listed at its opcode, after any prefix, and `EntrySite::is` tells whether an
+instruction that starts before it is that branch. The bytes alone do not say that an
+instruction starts there, as in `calls`. A branch whose bytes go on into the next section is
+not found.
+
 ### case
 
 `case FILE ADDR...` prints the value to target map of each `jmp dword

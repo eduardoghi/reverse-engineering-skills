@@ -50,6 +50,7 @@ use crate::dataflow::DefinitionStats;
 use crate::events::safe_budgeted;
 use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
 use crate::program::ProgramSet;
+use crate::sites::BranchIndex;
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::values::local::{LocalAnswer, LocalQuery, answer_locals};
@@ -81,6 +82,7 @@ pub struct Builds {
     pub classes: u32,
     pub code_index: u32,
     pub references: u32,
+    pub branches: u32,
     pub catalog: u32,
     pub locator_tables: u32,
     /// CFG sessions, each with its flow cache.
@@ -165,6 +167,7 @@ pub struct Analysis<'a, 'p> {
     classes: Option<ClassIndex>,
     code_index: Option<CodeIndex<'a>>,
     references: Option<ReferenceIndex>,
+    branches: Option<BranchIndex>,
     catalog: Option<StringCatalog<'a>>,
     tables: Option<LocatorTables>,
     values: ValueSession,
@@ -185,6 +188,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
             classes: None,
             code_index: None,
             references: None,
+            branches: None,
             catalog: None,
             tables: None,
             values: ValueSession::new(),
@@ -269,6 +273,19 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.builds.references += 1;
         }
         Ok((self.references.as_mut().unwrap(), self.funds.budget()))
+    }
+
+    /// The direct branches of the image to every start of its code index,
+    /// from one scan. One that a quota stopped stays stopped.
+    pub fn branches(&mut self) -> Result<&BranchIndex, Error> {
+        if self.branches.is_none() {
+            self.ensure_code_index()?;
+            let starts = self.code_index.as_ref().unwrap().starts();
+            let index = BranchIndex::build(self.image, starts, self.funds.budget())?;
+            self.branches = Some(index);
+            self.builds.branches += 1;
+        }
+        Ok(self.branches.as_ref().unwrap())
     }
 
     /// The string literal catalog of `str`.
