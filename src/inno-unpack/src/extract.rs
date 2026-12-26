@@ -1,6 +1,7 @@
 //! The command `extract`. Chunks are decompressed at the same time on several threads, but files are published in the
-//! order of the installer, one at a time. A failure to write or an interruption therefore leaves the same files that a
-//! single thread would have left up to there. A chunk that can't be read doesn't stop the others.
+//! order of the installer, one at a time. An interruption therefore leaves the same files that a single thread would have
+//! left up to there. So does a failure to write, except on a full disk, because the files that are being prepared fill it
+//! too. A chunk that can't be read doesn't stop the others.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
