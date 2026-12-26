@@ -2,8 +2,9 @@
 //! Names are synthetic.
 
 use super::*;
-use crate::class_images::{Class, Package};
+use crate::class_images::{Class, Interface, Package};
 use crate::images::ImageSet;
+use crate::interfaces::IUNKNOWN;
 use crate::{PeView, test_alloc};
 
 /// Runs `query` with a new budget and returns the work it paid, the looks it
@@ -25,9 +26,11 @@ fn with_set(files: &[Vec<u8>], check: impl FnOnce(&ImageSet<'_>)) {
     check(&ImageSet::build(&views, &mut budget).unwrap());
 }
 
-fn with_classes(file: Vec<u8>, check: impl FnOnce(&ClassWorld<'_, '_>)) {
+fn with_worlds(file: Vec<u8>, check: impl FnOnce(&ClassWorld<'_, '_>, &InterfaceWorld<'_>)) {
     with_set(&[file], |set| {
-        check(&ClassWorld::build(set, &mut Budget::default()).unwrap());
+        let classes = ClassWorld::build(set, &mut Budget::default()).unwrap();
+        let interfaces = InterfaceWorld::build(&classes, &mut Budget::default()).unwrap();
+        check(&classes, &interfaces);
     });
 }
 
@@ -69,8 +72,8 @@ const DWORD: u64 = 4;
 #[test]
 fn a_slot_and_the_end_of_a_table_pay_for_each_search() {
     for (count, imports, sections) in [(1, 0, 0), (2048, 0, 0), (1, 2048, 0), (1, 1, 64)] {
-        with_classes(package(count, imports, sections), |classes| {
-            let reader = SlotReader::new(classes, &mut Budget::default()).unwrap();
+        with_worlds(package(count, imports, sections), |classes, interfaces| {
+            let reader = SlotReader::new(classes, interfaces, &mut Budget::default()).unwrap();
             for class in classes.classes().take(count.min(40)) {
                 for offset in [-0x24, -0x20, -4, 0, 4, 8, 0x7fff_fffc] {
                     let (paid, looked, slot) =
@@ -137,10 +140,10 @@ fn the_relocations_are_looked_at_once_for_every_table() {
 fn a_list_pays_for_each_table_and_keeps_its_buffer() {
     let mut works = Vec::new();
     for count in [300, 600] {
-        with_classes(package(count, 0, 0), |classes| {
+        with_worlds(package(count, 0, 0), |classes, interfaces| {
             let mut budget = Budget::default();
             test_alloc::start();
-            let mut reader = SlotReader::new(classes, &mut budget).unwrap();
+            let mut reader = SlotReader::new(classes, interfaces, &mut budget).unwrap();
             let base = classes.classes().next().unwrap();
             let vmt = classes.vmt(base);
             let tables = &classes.set().images()[vmt.image];
@@ -156,7 +159,8 @@ fn a_list_pays_for_each_table_and_keeps_its_buffer() {
             assert_eq!(budget.used().work, tables + relocations);
             let end = size_of::<Option<u32>>() + size_of::<(u64, bool)>();
             let ends = (count + 1) * end;
-            let built = ends as u64;
+            let decoder = size_of::<Decoder<'_>>() + Decoder::factory_bytes();
+            let built = (ends + decoder) as u64;
             assert_eq!(budget.used().memory_bytes, built);
             let mut paid = Vec::new();
             for _ in 0..2 {
@@ -208,8 +212,8 @@ fn a_list_pays_for_the_lines_that_it_passes_over() {
             ..Class::default()
         });
     }
-    with_classes(app.build(), |classes| {
-        let mut reader = SlotReader::new(classes, &mut Budget::default()).unwrap();
+    with_worlds(app.build(), |classes, interfaces| {
+        let mut reader = SlotReader::new(classes, interfaces, &mut Budget::default()).unwrap();
         for name in [&b"@Lib@TBasf@"[..], b"X"] {
             let base = External {
                 symbol: ImportTarget::Name { hint: 0, name },
@@ -282,9 +286,9 @@ fn an_import_jump_pays_for_its_searches() {
             name: b"TObject",
             ..Class::default()
         });
-        with_classes(app.build(), |classes| {
+        with_worlds(app.build(), |classes, interfaces| {
             let set = classes.set();
-            let reader = SlotReader::new(classes, &mut Budget::default()).unwrap();
+            let reader = SlotReader::new(classes, interfaces, &mut Budget::default()).unwrap();
             for (code, jump) in codes.into_iter().zip([false, true, false]) {
                 let code = ImageVa {
                     image: 0,
@@ -297,6 +301,7 @@ fn an_import_jump_pays_for_its_searches() {
                 let target = SlotTarget {
                     code: code.va,
                     class: classes.classes().next().unwrap(),
+                    path: Path::Vmt,
                     bounded: true,
                 };
                 let (marked, looked, _) =
@@ -306,4 +311,139 @@ fn an_import_jump_pays_for_its_searches() {
             }
         });
     }
+}
+
+/// A reader pays for the decoder of each image and for the list of them.
+#[test]
+fn a_reader_pays_for_a_decoder_of_each_image() {
+    let files =
+        ["a.bpl", "b.bpl", "c.bpl", "d.bpl", "e.bpl"].map(|name| Package::new(name).build());
+    with_set(&files, |set| {
+        let classes = ClassWorld::build(set, &mut Budget::default()).unwrap();
+        let interfaces = InterfaceWorld::build(&classes, &mut Budget::default()).unwrap();
+        let mut budget = Budget::default();
+        SlotReader::new(&classes, &interfaces, &mut budget).unwrap();
+        let each = size_of::<Decoder<'_>>() + Decoder::factory_bytes();
+        assert_eq!(budget.used().memory_bytes, (files.len() * each) as u64);
+    });
+}
+
+/// `count` classes with one interface each, below the first one. The first
+/// stub jumps to a method and the second one calls the first virtual method.
+fn holders(count: usize, sections: u32) -> Vec<u8> {
+    let mut app = Package::new("app.bpl");
+    app.more_sections = sections;
+    let method = app.method();
+    let jump = app.jump(&[0x83, 0xc0, 0xf8], method);
+    let call = app.put(&[
+        0x83, 0xc0, 0xf8, 0x50, 0x8b, 0, 0x8b, 0, 0x87, 4, 0x24, 0xc3,
+    ]);
+    let mut parent = 0;
+    for _ in 0..count {
+        let methods = app.table(&[jump, call]);
+        let interfaces = app.interfaces(&[Interface {
+            guid: IUNKNOWN,
+            methods,
+            ioffset: 8,
+            ..Interface::default()
+        }]);
+        let class = app.class(Class {
+            name: if parent == 0 { b"TObject" } else { b"TClass" },
+            parent,
+            interfaces,
+            methods: &[method],
+            ..Class::default()
+        });
+        if parent == 0 {
+            parent = class.cell;
+        }
+    }
+    app.class(Class {
+        name: b"TObject",
+        ..Class::default()
+    });
+    app.build()
+}
+
+/// A stub pays for its instructions and for the two searches that say whether
+/// its target is code.
+#[test]
+fn a_stub_pays_for_asking_whether_its_target_is_code() {
+    with_worlds(holders(1, 64), |classes, interfaces| {
+        let mut reader = SlotReader::new(classes, interfaces, &mut Budget::default()).unwrap();
+        let methods = interfaces.entries()[0].methods.unwrap();
+        let tables = &classes.set().images()[0];
+        let slot = tables.slot_code(methods.start, &mut Budget::default());
+        let va = slot.unwrap().unwrap();
+        let (paid, looked, stub) = counted(|budget| reader.read_stub(0, va, 8, budget).unwrap());
+        assert!(matches!(stub, Stub::Method(_)));
+        // The same instructions without the question.
+        let (alone, alone_looked, ()) = counted(|budget| {
+            for at in [va, Va(va.0 + 3)] {
+                reader.decoders[0].decode(at, budget).unwrap();
+            }
+        });
+        let asked = looked - alone_looked;
+        assert!(asked > 0 && asked <= paid - alone, "{asked} looks");
+        assert!(paid - alone < asked + section_work(tables.view()));
+    });
+}
+
+/// Each entry of an interface costs the same, and those that the question
+/// passes over pay for the question about their type.
+#[test]
+fn a_list_of_interfaces_pays_for_each_entry() {
+    let mut works = Vec::new();
+    let mut virtual_method = 0;
+    for count in [300, 600] {
+        with_worlds(holders(count, 0), |classes, interfaces| {
+            let mut budget = Budget::default();
+            test_alloc::start();
+            let mut reader = SlotReader::new(classes, interfaces, &mut budget).unwrap();
+            let mut paid = Vec::new();
+            for _ in 0..2 {
+                for (receiver, offset, targets) in [
+                    // One target for each entry.
+                    (Receiver::AnyInterface, 0, count),
+                    // Every class for the first entry and one for the others.
+                    (Receiver::AnyInterface, 4, 2 * count - 1),
+                    (Receiver::Interface(InterfaceKey::Guid(IUNKNOWN)), 0, count),
+                    (Receiver::Interface(InterfaceKey::Guid([1; 16])), 0, 0),
+                ] {
+                    let before = budget.used().work;
+                    crate::LOOKED.set(0);
+                    let answer = reader.targets(receiver, offset, &mut budget).unwrap();
+                    assert_eq!(answer.targets.len(), targets, "{receiver:?}");
+                    let work = budget.used().work - before;
+                    let stubs = if targets == 0 { 0 } else { count as u64 };
+                    let read = DWORD * (stubs + targets as u64 - u64::from(offset == 0) * stubs);
+                    assert!(crate::LOOKED.get() + read <= work);
+                    paid.push(work);
+                }
+            }
+            let peak = test_alloc::stop().peak_real;
+            let memory = budget.used().memory_bytes as i64;
+            assert!(peak <= memory, "{peak} bytes for {memory}");
+            let (first, second) = paid.split_at(4);
+            assert_eq!(first, second);
+            works.push(first.to_vec());
+            // The entry and the question about its type.
+            let key = InterfaceKey::Guid([1; 16]);
+            let entry = &interfaces.entries()[0];
+            let (asked, ..) =
+                counted(|budget| interfaces.standing(entry, key, &[], budget).unwrap());
+            assert_eq!(first[3], count as u64 * (asked + 1));
+            let class = classes.classes().next().unwrap();
+            let (slot, ..) = counted(|budget| reader.vmt_slot(class, 0, budget));
+            virtual_method = slot + 1;
+        });
+    }
+    // Twice the entries cost twice as much, but `n` of them lead to `2n - 1`
+    // virtual methods.
+    let more: Vec<_> = works[0]
+        .iter()
+        .zip(&works[1])
+        .map(|(small, large)| large - 2 * small)
+        .collect();
+    assert_eq!(more, [0, virtual_method, 0, 0]);
 }

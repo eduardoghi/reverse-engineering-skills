@@ -15,7 +15,7 @@
 
 use crate::cfg::search_work;
 use crate::program::{ProgramSet, Supposing, Supposition};
-use crate::rtti::{read_u32_at, same_region, section_work};
+use crate::rtti::{InterfaceTable, read_u32_at, same_region, section_work};
 use crate::symbols::{
     ExportTable, ExportTarget, Forwarder, Import, ImportSlot, ImportTable, ImportTarget, TableState,
 };
@@ -222,6 +222,22 @@ impl<'a> ImageTables<'a> {
         };
         let own = self.classes.has_structure(self.view, vmt, end, budget)?;
         Ok(own.then_some(end))
+    }
+
+    /// Where the table of methods at `methods` of an entry of `table` ends,
+    /// `None` without a known structure after it in its section. The compilers
+    /// put there that of another entry or `table` itself.
+    pub(crate) fn method_table_end(
+        &self,
+        table: &InterfaceTable<'_>,
+        methods: Va,
+        budget: &mut Budget,
+    ) -> Result<Option<Va>> {
+        budget.work(self.end_work())?;
+        let Some(end) = self.end_in_section(methods, self.classes.method_table_end(methods)) else {
+            return Ok(None);
+        };
+        Ok(table.has_structure(end, budget)?.then_some(end))
     }
 
     /// Work of finding the structure after a table and of asking whether both

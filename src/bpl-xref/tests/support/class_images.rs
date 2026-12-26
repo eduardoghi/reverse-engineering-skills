@@ -431,3 +431,81 @@ impl Package {
         data
     }
 }
+
+/// An entry of an interface table, whose GUID is zero by default.
+#[derive(Clone, Copy, Default)]
+pub struct Interface {
+    pub guid: [u8; 16],
+    pub methods: u32,
+    pub ioffset: u32,
+    pub getter: u32,
+    /// The cell of its type info. The table names the types when an entry
+    /// has one.
+    pub kind: u32,
+}
+
+/// Where the type info of an interface is and the cell that points at it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Kind {
+    pub info: u32,
+    pub cell: u32,
+}
+
+impl Package {
+    /// Relocated addresses, one after the other.
+    pub fn table(&mut self, addresses: &[u32]) -> u32 {
+        self.align();
+        let table = self.here();
+        for &address in addresses {
+            self.pointer(address);
+        }
+        table
+    }
+
+    /// Code that ends in a jump to `target`.
+    pub fn jump(&mut self, before: &[u8], target: u32) -> u32 {
+        let code = self.put(before);
+        self.put(&[0xe9]);
+        let after = self.here() + 4;
+        self.dword(target.wrapping_sub(after));
+        code
+    }
+
+    pub fn interface_type(&mut self, name: &str, parent: u32, guid: [u8; 16]) -> Kind {
+        self.align();
+        let cell = self.here();
+        let info = self.pointer(cell + 4) + 4;
+        self.put(&[0x0f, name.len() as u8]);
+        self.put(name.as_bytes());
+        self.pointer(parent);
+        // It has a GUID and descends from `IDispatch`.
+        self.put(&[5]);
+        self.put(&guid);
+        Kind { info, cell }
+    }
+
+    /// A `dispinterface`.
+    pub fn dispatch_type(&mut self, name: &str, parent: u32, guid: [u8; 16]) -> Kind {
+        let kind = self.interface_type(name, parent, guid);
+        let flags = kind.info + 2 + name.len() as u32 + 4;
+        self.text[(flags - BASE - TEXT_RVA) as usize] = 7;
+        kind
+    }
+
+    pub fn interfaces(&mut self, entries: &[Interface]) -> u32 {
+        self.align();
+        let table = self.dword(entries.len() as u32);
+        for entry in entries {
+            self.put(&entry.guid);
+            self.pointer(entry.methods);
+            self.dword(entry.ioffset);
+            self.dword(entry.getter);
+        }
+        if entries.iter().any(|entry| entry.kind != 0) {
+            for entry in entries {
+                self.pointer(entry.kind);
+            }
+        }
+        table
+    }
+}

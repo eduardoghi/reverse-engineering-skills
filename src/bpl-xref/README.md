@@ -527,6 +527,36 @@ the method in the other image. The slots of the abstract methods hold one routin
 `SlotReader::is_known_abstract` knows it by its symbol. An executable has the routine without a
 symbol, so there the answer `false` does not say that the method has a body.
 
+### Slots of an interface
+
+`InterfaceWorld` reads the interface types of the images, by address and never by name, with the line
+of each one up to the root, and the entries of the interface table of every class. With it a
+`SlotReader` also answers for a call through an interface, by its type or its GUID, or through any
+interface. Such a list is never closed, since any module can implement an interface.
+
+The slot of an interface holds a stub, and `Path` says what was read of it:
+
+- `Interface`, the stub takes the offset of the entry back from the interface pointer and jumps to
+  the method, so the call reaches a method of that object
+- `Virtual`, the stub makes the same adjustment and calls a virtual method, which is listed for the
+  class of the entry and for each one below it
+- `Unadjusted`, the stub jumps to this code with another object or without that adjustment, as when
+  a property gives the interface. The code is reached, but the file does not confirm the receiver
+- `Stub`, the code is not of a known form, and the target is the stub itself
+
+An entry has the interface of its GUID, whatever type the table names for it, as `GetInterface`
+looks it up. A `dispinterface` with that GUID has a line of its own, and counts only when no other
+type of the images declares the GUID. The type counts only for an entry without a GUID. A generic
+interface without a GUID has one type in each module that uses it, and a question about one does not
+list the entries of the other. Three reasons open the list besides those above:
+
+- `unknown-interface`, an entry may be of the interface asked about, but the images do not have its
+  type or a type of its line, or have only a `dispinterface` with its GUID, whose line is another
+  one, or it has no GUID and the table does not name its type
+- `method-table-missing`, a class gives the interface by a property and has no method table for it.
+  The call reads the table of the object that the property gives, which the list does not have
+- `unread-interfaces`, the interface table of some class cannot be read
+
 ## Borland names and Delphi signatures
 
 `abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out

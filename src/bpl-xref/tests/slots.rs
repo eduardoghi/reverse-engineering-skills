@@ -731,7 +731,8 @@ fn an_answer_depends_only_on_its_question_and_its_quota() {
             .into_iter()
             .flat_map(|receiver| [-4, 0, 4, 8].map(|offset| (receiver, offset)))
             .collect();
-        let new = || SlotReader::new(classes, &mut Budget::default()).unwrap();
+        let interfaces = worlds.interfaces;
+        let new = || SlotReader::new(classes, interfaces, &mut Budget::default()).unwrap();
         let mut refused = [0; 2];
         for &(receiver, offset) in questions.iter().chain(questions.iter().rev()) {
             let whole = worlds.ask(receiver, offset);

@@ -82,10 +82,19 @@ pub enum OpenCause {
     TableEndUnknown,
     /// A slot does not hold the address of code, or an import may fill it.
     UnreadSlot,
+    /// A class has an entry of an interface that may be the one asked about,
+    /// but the images do not have the type of the interface or its line.
+    UnknownInterface,
+    /// A class gives an interface of the kind asked about by a property and
+    /// has no table of methods for it. The call reads that of the object that
+    /// the property gives.
+    MethodTableMissing,
+    /// The table with the interfaces of a class cannot be read.
+    UnreadInterfaces,
 }
 
 impl OpenCause {
-    pub const ALL: [OpenCause; 7] = [
+    pub const ALL: [OpenCause; 10] = [
         OpenCause::Exported,
         OpenCause::InvalidLine,
         OpenCause::UnseenClasses,
@@ -93,6 +102,9 @@ impl OpenCause {
         OpenCause::OtherModules,
         OpenCause::TableEndUnknown,
         OpenCause::UnreadSlot,
+        OpenCause::UnknownInterface,
+        OpenCause::MethodTableMissing,
+        OpenCause::UnreadInterfaces,
     ];
 
     const fn bit(self) -> u16 {
@@ -108,6 +120,9 @@ impl OpenCause {
             OpenCause::OtherModules => "other-modules",
             OpenCause::TableEndUnknown => "table-end-unknown",
             OpenCause::UnreadSlot => "unread-slot",
+            OpenCause::UnknownInterface => "unknown-interface",
+            OpenCause::MethodTableMissing => "method-table-missing",
+            OpenCause::UnreadInterfaces => "unread-interfaces",
         }
     }
 }

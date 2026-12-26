@@ -5,8 +5,9 @@
 
 use bpl_xref::classes::{ClassId, ClassWorld, OpenCause, OpenSet};
 use bpl_xref::images::{ImageSet, ImageVa};
+use bpl_xref::interfaces::{InterfaceId, InterfaceKey, InterfaceWorld};
 use bpl_xref::program::{ProgramSet, Supposition};
-use bpl_xref::slots::{Bound, Receiver, SlotReader, SlotTarget};
+use bpl_xref::slots::{Bound, Path, Receiver, SlotReader, SlotTarget};
 use bpl_xref::{Budget, PeView, Va};
 
 use crate::class_images::{Class, Package, Vmt};
@@ -26,6 +27,7 @@ pub struct Seen {
 
 pub struct Worlds<'w, 's, 'a> {
     pub classes: &'w ClassWorld<'s, 'a>,
+    pub interfaces: &'w InterfaceWorld<'a>,
     pub reader: SlotReader<'w, 's, 'a>,
 }
 
@@ -38,8 +40,13 @@ pub fn with_worlds<R>(files: &[Vec<u8>], check: impl FnOnce(Worlds<'_, '_, '_>) 
     let views: Vec<_> = views.iter().collect();
     let set = ImageSet::build(&views, &mut budget).unwrap();
     let classes = &ClassWorld::build(&set, &mut budget).unwrap();
-    let reader = SlotReader::new(classes, &mut budget).unwrap();
-    check(Worlds { classes, reader })
+    let interfaces = &InterfaceWorld::build(classes, &mut budget).unwrap();
+    let reader = SlotReader::new(classes, interfaces, &mut budget).unwrap();
+    check(Worlds {
+        classes,
+        interfaces,
+        reader,
+    })
 }
 
 impl Worlds<'_, '_, '_> {
@@ -60,13 +67,26 @@ impl Worlds<'_, '_, '_> {
                 image: class.image,
                 va: target.code,
             };
-            (code, class, path(target))
+            (code, class, path(self.classes, target))
         });
         Seen {
             targets: targets.collect(),
             bound: answer.bound,
             program: answer.program,
         }
+    }
+
+    pub fn kind(&self, image: usize, info: u32) -> InterfaceId {
+        let found = self
+            .interfaces
+            .find(at(image, info), &mut Budget::default());
+        found.unwrap().unwrap()
+    }
+
+    /// Asks for a slot of the interface with this type info.
+    pub fn typed(&mut self, image: usize, info: u32, offset: i32) -> Seen {
+        let key = InterfaceKey::Type(self.kind(image, info));
+        self.ask(Receiver::Interface(key), offset)
     }
 
     pub fn below(&mut self, image: usize, class: Vmt, offset: i32) -> Seen {
@@ -78,9 +98,18 @@ impl Worlds<'_, '_, '_> {
     }
 }
 
-fn path(target: &SlotTarget) -> String {
+fn path(classes: &ClassWorld<'_, '_>, target: &SlotTarget) -> String {
+    let path = match target.path {
+        Path::Vmt => "vmt".to_owned(),
+        Path::Interface { entry } => format!("interface {entry}"),
+        Path::Virtual { of, entry, slot } => {
+            format!("virtual {slot:#x} of {:#x} {entry}", classes.vmt(of).va.0)
+        }
+        Path::Unadjusted { entry } => format!("unadjusted {entry}"),
+        Path::Stub { entry } => format!("stub {entry}"),
+    };
     let end = if target.bounded { "" } else { ", end unknown" };
-    format!("vmt{end}")
+    path + end
 }
 
 pub fn at(image: usize, va: u32) -> ImageVa {
@@ -99,6 +128,11 @@ pub fn vmt(image: usize, code: u32, class: Vmt) -> Target {
 pub fn endless(image: usize, code: u32, class: Vmt) -> Target {
     let path = "vmt, end unknown".into();
     (at(image, code), at(image, class.vmt), path)
+}
+
+/// A target by another path, as `path` writes it.
+pub fn by(path: &str, image: usize, code: u32, class: Vmt) -> Target {
+    (at(image, code), at(image, class.vmt), path.into())
 }
 
 pub fn open(causes: &[OpenCause]) -> Bound {

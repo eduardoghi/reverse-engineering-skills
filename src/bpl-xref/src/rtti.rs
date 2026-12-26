@@ -18,9 +18,12 @@ use crate::symbols::{
 use crate::{Budget, Error, FileOffset, ImageId, PeView, Result, Rva, Va};
 
 const TK_ENUMERATION: u8 = 3;
+const TK_INTERFACE: u8 = 15;
 const MAX_ORD_TYPE: u8 = 5;
 const MAX_ENUM_VALUES: i64 = 4096;
 const MAX_INTERFACE_ENTRIES: u32 = 64;
+/// An entry of an interface table, as the file has it.
+type InterfaceRecord = [u8; 28];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VmtLayout {
@@ -795,7 +798,10 @@ impl ClassIndex {
     }
 
     pub fn method_table_end(&self, methods: Va) -> Option<Va> {
-        let index = self.marks.partition_point(|&mark| mark <= methods.0);
+        let index = self.marks.partition_point(|&mark| {
+            crate::look();
+            mark <= methods.0
+        });
         self.marks.get(index).copied().map(Va)
     }
 
@@ -1367,54 +1373,183 @@ fn read_interfaces(
     budget: &mut Budget,
 ) -> Result<(Vec<InterfaceEntry>, TableStatus)> {
     let mut status = TableStatus::new();
-    let Some(table) = field_u32(image, vmt, offsets.intf, budget)? else {
-        status.damage(TableIssue::InterfaceTable);
-        return Ok((Vec::new(), status));
-    };
-    if table == 0 {
-        return Ok((Vec::new(), status));
-    }
-    status.present();
-    let table = Va(u64::from(table));
-    let Some(count) = read_u32_at(image, table, budget)? else {
-        status.damage(TableIssue::InterfaceTable);
-        return Ok((Vec::new(), status));
-    };
-    if count >= MAX_INTERFACE_ENTRIES {
-        status.damage(TableIssue::InterfaceTable);
-        return Ok((Vec::new(), status));
-    }
-    let Some(total) = (count as usize)
-        .checked_mul(28)
-        .and_then(|value| value.checked_add(4))
-    else {
-        status.damage(TableIssue::InterfaceTable);
-        return Ok((Vec::new(), status));
-    };
-    let Some(raw) = read_span(image, table, total, budget)? else {
-        status.damage(TableIssue::InterfaceTable);
-        return Ok((Vec::new(), status));
-    };
     let mut entries = Vec::new();
-    budget.allocate(&mut entries, count as usize)?;
-    for entry in raw[4..].as_chunks::<28>().0 {
-        let vtable = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
-        if vtable == 0 {
-            continue;
+    if let Some((_, records)) = interface_records(image, vmt, offsets, &mut status, budget)? {
+        budget.allocate(&mut entries, records.len())?;
+        for record in records {
+            let entry = interface_entry(record);
+            if entry.vtable != Va(0) {
+                budget.push(&mut entries, entry)?;
+            }
         }
-        let mut guid = [0u8; 16];
-        guid.copy_from_slice(&entry[..16]);
-        budget.push(
-            &mut entries,
-            InterfaceEntry {
-                guid: (guid != [0; 16]).then_some(guid),
-                vtable: Va(u64::from(vtable)),
-                ioffset: u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]),
-                getter: u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]),
-            },
-        )?;
     }
     Ok((entries, status))
+}
+
+/// The entries of the interface table of the class at `vmt` and the address
+/// after them. Without any, `status` says whether the class has no table.
+fn interface_records<'a>(
+    image: &PeView<'a>,
+    vmt: Va,
+    offsets: Offsets,
+    status: &mut TableStatus,
+    budget: &mut Budget,
+) -> Result<Option<(Va, &'a [InterfaceRecord])>> {
+    let table = field_u32(image, vmt, offsets.intf, budget)?;
+    if table == Some(0) {
+        return Ok(None);
+    }
+    if let Some(table) = table {
+        status.present();
+        let table = Va(u64::from(table));
+        let count = read_u32_at(image, table, budget)?;
+        if let Some(count) = count.filter(|&count| count < MAX_INTERFACE_ENTRIES) {
+            let length = 4 + count as usize * size_of::<InterfaceRecord>();
+            if let Some(raw) = read_span(image, table, length, budget)? {
+                let after = Va(table.0 + length as u64);
+                return Ok(Some((after, raw[4..].as_chunks().0)));
+            }
+        }
+    }
+    status.damage(TableIssue::InterfaceTable);
+    Ok(None)
+}
+
+fn interface_entry(record: &InterfaceRecord) -> InterfaceEntry {
+    let dword = |at: usize| {
+        u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+    };
+    InterfaceEntry {
+        guid: guid_at(record),
+        vtable: Va(u64::from(dword(16))),
+        ioffset: dword(20),
+        getter: dword(24),
+    }
+}
+
+/// The GUID that `raw` starts with, `None` when it has only zeros.
+fn guid_at(raw: &[u8]) -> Option<[u8; 16]> {
+    raw.first_chunk().copied().filter(|guid| *guid != [0; 16])
+}
+
+/// The interface table of a class as the file has it.
+pub(crate) struct InterfaceTable<'a> {
+    start: Va,
+    records: &'a [InterfaceRecord],
+    /// The dwords after the records, one for each, or none when the file ends
+    /// before the last one.
+    cells: &'a [[u8; 4]],
+}
+
+impl InterfaceTable<'_> {
+    /// Every entry, those without a table of methods too, and the dword that
+    /// is the cell of its type when the table names the types.
+    pub fn entries(&self) -> impl Iterator<Item = (InterfaceEntry, u32)> {
+        let cells = self.cells.iter().map(|&cell| u32::from_le_bytes(cell));
+        let entries = self.records.iter().map(interface_entry);
+        entries.zip(cells.chain(std::iter::repeat(0)))
+    }
+
+    /// Whether this table or one of the methods of its entries starts at
+    /// `at`.
+    pub fn has_structure(&self, at: Va, budget: &mut Budget) -> Result<bool> {
+        budget.work(1 + self.records.len() as u64)?;
+        let mut entries = self.records.iter().map(interface_entry);
+        Ok(at == self.start
+            || entries.any(|entry| {
+                crate::look();
+                entry.vtable == at
+            }))
+    }
+}
+
+/// The interface table of the class at `vmt`, `None` when it has none that
+/// can be read.
+pub(crate) fn interface_table<'a>(
+    image: &PeView<'a>,
+    index: &ClassIndex,
+    vmt: Va,
+    budget: &mut Budget,
+) -> Result<Option<InterfaceTable<'a>>> {
+    let mut status = TableStatus::new();
+    // The sections of the field, of the count, of the entries and of the
+    // cells.
+    budget.work(4 * section_work(image))?;
+    let offsets = index.layout.offsets();
+    let Some((after, records)) = interface_records(image, vmt, offsets, &mut status, budget)?
+    else {
+        return Ok(None);
+    };
+    let cells = read_span(image, after, 4 * records.len(), budget)?;
+    Ok(Some(InterfaceTable {
+        // After the count.
+        start: Va(after.0 - size_of_val(records) as u64 - 4),
+        records,
+        cells: cells.map_or(&[], |raw| raw.as_chunks().0),
+    }))
+}
+
+/// The type info of an interface.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InterfaceType<'a> {
+    pub info: Va,
+    pub name: &'a [u8],
+    /// The dword with the address of the cell that names the interface it
+    /// descends from, or with 0 for the root.
+    pub parent: Va,
+    /// Whether it is a `dispinterface`.
+    pub dispatch: bool,
+    pub guid: Option<[u8; 16]>,
+}
+
+/// Visits the type info of each interface that the image declares, by
+/// address. The compilers write before each one a cell with its address,
+/// which an image that loads at its own base needs not relocate, so every
+/// byte is looked at. The operand of a jump through a table that follows it
+/// has the same shape, so the name is checked too.
+pub(crate) fn interface_types<'a>(
+    image: &PeView<'a>,
+    budget: &mut Budget,
+    mut visit: impl FnMut(&mut Budget, InterfaceType<'a>) -> Result<()>,
+) -> Result<()> {
+    budget.work(1 + image.sections().len() as u64)?;
+    for (first, bytes) in image.mapped_parts() {
+        budget.work(bytes.len() as u64)?;
+        let first = image.image_base().0 + u64::from(first.0);
+        for (at, &[a, b, c, d, kind]) in bytes.array_windows().enumerate() {
+            crate::look();
+            let info = first + at as u64 + 4;
+            if kind != TK_INTERFACE || u64::from(u32::from_le_bytes([a, b, c, d])) != info {
+                continue;
+            }
+            budget.work(2)?;
+            let info_bytes = &bytes[at + 4..];
+            let Some(&length) = info_bytes.get(1).filter(|&&length| length != 0) else {
+                continue;
+            };
+            // After the name, the cell of the parent, the flags and the GUID.
+            let end = 2 + usize::from(length);
+            let Some(raw) = info_bytes.get(2..end + 4 + 1 + 16) else {
+                continue;
+            };
+            let (name, rest) = raw.split_at(usize::from(length));
+            // The name is read once for each of its two checks.
+            budget.work((2 * name.len() + 16) as u64)?;
+            if name.iter().any(u8::is_ascii_control) || str::from_utf8(name).is_err() {
+                continue;
+            }
+            let found = InterfaceType {
+                info: Va(info),
+                name,
+                parent: Va(info + end as u64),
+                // `ifDispInterface` of the flags.
+                dispatch: rest[4] & 2 != 0,
+                guid: guid_at(&rest[5..]),
+            };
+            visit(budget, found)?;
+        }
+    }
+    Ok(())
 }
 
 fn build_marks(

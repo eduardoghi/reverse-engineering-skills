@@ -21,6 +21,7 @@ pub mod fingerprint;
 mod hash_bytes;
 mod image;
 pub mod images;
+pub mod interfaces;
 mod limits;
 pub mod locate;
 pub mod program;

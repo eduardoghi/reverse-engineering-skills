@@ -1,24 +1,39 @@
 //! The code that a call through a table of methods can reach.
 //!
 //! `call [reg+offset]` takes its target from a VMT, that of an object or of a
-//! class reference. A [`SlotReader`] lists what the slot at that offset leads
-//! to in each table that the call can read, by what is known of the receiver,
-//! and says why the list may lack some ([`Bound`]).
+//! class reference, or from the method table of an interface. A
+//! [`SlotReader`] lists what the slot at that offset leads to in each table
+//! that the call can read, by what is known of the receiver, and says why the
+//! list may lack some ([`Bound`]).
 //!
 //! A slot of a VMT holds the method. Those of `TObject` are at negative
-//! offsets, between the pointer to the parent and the VMT.
+//! offsets, between the pointer to the parent and the VMT. A slot of an
+//! interface holds a stub, which turns the interface pointer back into the
+//! object and goes on to the method, or calls a virtual method of the object,
+//! which each class below can override ([`Path`]).
 
 use crate::cfg::search_work;
 use crate::classes::{ClassId, ClassWorld, OpenCause, OpenSet};
 use crate::images::{CellTarget, External, ImageVa};
+use crate::interfaces::{InterfaceKey, InterfaceWorld, Standing};
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
+use crate::rtti::section_work;
 use crate::sites::parent_exhaustion;
 use crate::symbols::{ImportTarget, Relocations};
-use crate::{Budget, PeView, Result, Va};
+use crate::x86::{
+    BranchKind, Code, DecodeError, Decoder, FlowControl, Instruction, Mnemonic, OperandKind,
+    Register,
+};
+use crate::{Budget, Error, PeView, Result, Va};
 
 #[cfg(test)]
 mod tests;
+
+/// Instructions that a stub can have. The longest one that the compilers
+/// write has 7, and calls the method that gives the object of an interface
+/// that a property implements.
+const MAX_STUB: usize = 8;
 
 /// The routine of the RTL that the slot of an abstract method holds, which
 /// raises an error.
@@ -36,6 +51,10 @@ pub enum Receiver<'a> {
     BelowImport(External<'a>),
     /// The VMT of some class.
     AnyClass,
+    /// The method table of this interface or of one that descends from it.
+    Interface(InterfaceKey),
+    /// The method table of some interface.
+    AnyInterface,
 }
 
 /// One table that the call can read and what its slot leads to.
@@ -44,12 +63,37 @@ pub struct SlotTarget {
     /// The method, in the image of `class`. In a package it is often a jump
     /// through an import ([`crate::images::ImageSet::import_jump`]).
     pub code: Va,
-    /// The class of the table.
+    /// The class of the table that leads to it.
     pub class: ClassId,
-    /// Whether the slot is known to be in the table, because it is before the
-    /// VMT or a known structure follows the table. The slot of a target that
-    /// is not may be past the end, and what it holds no method of the class.
+    pub path: Path,
+    /// Whether each slot on the way is known to be in its table, because it is
+    /// before the VMT or a known structure follows the table. The slot of a
+    /// target that is not may be past the end, and what it holds no method of
+    /// the class.
     pub bounded: bool,
+}
+
+/// How a slot leads to the code of a [`SlotTarget`]. An entry is a position in
+/// `ClassEntry::interfaces`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Path {
+    /// The slot is of the VMT.
+    Vmt,
+    /// The slot is of an interface. Its stub takes the offset of the entry
+    /// back from the interface pointer, which gives the object of `class`, and
+    /// goes on to the method.
+    Interface { entry: u8 },
+    /// The slot is of an interface of the class `of`, and its stub calls the
+    /// virtual method at `slot`, after the same adjustment.
+    Virtual { of: ClassId, entry: u8, slot: i32 },
+    /// The slot is of an interface, and its stub goes on to this code with
+    /// another object or without the adjustment that the entry asks for, as
+    /// one that passes the call to the object of a property. The code need not
+    /// be a method of `class`, and nothing confirms the offset of the entry.
+    Unadjusted { entry: u8 },
+    /// The slot is of an interface, and the code is that of the slot itself,
+    /// which has none of the known forms of a stub.
+    Stub { entry: u8 },
 }
 
 /// Whether a list has every target.
@@ -65,12 +109,14 @@ pub enum Bound {
 }
 
 /// The targets of one call, borrowed from the [`SlotReader`] until its next
-/// question. They come by class.
+/// question. They come by class, and by entry in each class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SlotAnswer<'r> {
     pub targets: &'r [SlotTarget],
     pub bound: Bound,
-    /// What the ties of the classes read to the one asked about suppose.
+    /// What the ties of the classes read to the one asked about suppose, or
+    /// those of the interfaces of the targets. An open list says nothing of
+    /// what it leaves out.
     pub program: ProgramSet,
 }
 
@@ -88,11 +134,15 @@ impl<'r> SlotAnswer<'r> {
 /// says does not depend on what was asked before.
 pub struct SlotReader<'w, 's, 'a> {
     classes: &'w ClassWorld<'s, 'a>,
+    interfaces: &'w InterfaceWorld<'a>,
+    /// One for each image of the set.
+    decoders: Vec<Decoder<'a>>,
     /// Where the VMT of each class ends, when a known structure says it.
     ends: Vec<Option<u32>>,
-    /// The buffer of the last answer, whose memory is charged only when it
-    /// grows.
+    /// The buffers of the last answer, whose memory is charged only when they
+    /// grow.
     targets: Vec<SlotTarget>,
+    standings: Vec<Standing>,
 }
 
 /// A table of methods in an image.
@@ -128,12 +178,30 @@ struct Facts {
 }
 
 impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
-    pub fn new(classes: &'w ClassWorld<'s, 'a>, budget: &mut Budget) -> Result<Self> {
+    pub fn new(
+        classes: &'w ClassWorld<'s, 'a>,
+        interfaces: &'w InterfaceWorld<'a>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let images = classes.set().images();
+        let mut decoders = Vec::new();
+        budget.allocate(&mut decoders, images.len())?;
+        for tables in images {
+            decoders.push(
+                Decoder::new(tables.view(), budget).map_err(|error| match error {
+                    DecodeError::Budget(error) => error,
+                    _ => Error::Malformed("slots require 32-bit x86 code"),
+                })?,
+            );
+        }
         let ends = vmt_ends(classes, budget)?;
         Ok(Self {
             classes,
+            interfaces,
+            decoders,
             ends,
             targets: Vec::new(),
+            standings: Vec::new(),
         })
     }
 
@@ -190,14 +258,18 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
     ) -> Result<()> {
         let classes = self.classes;
         match receiver {
-            Receiver::Exactly(class) => self.list_vmts(&[class], offset, facts, budget),
-            Receiver::Below(class) => self.list_below(class, offset, facts, budget),
+            Receiver::Exactly(class) => {
+                self.list_vmts(&[class], offset, Path::Vmt, true, facts, budget)
+            }
+            Receiver::Below(class) => {
+                self.list_below(class, offset, Path::Vmt, true, facts, budget)
+            }
             Receiver::BelowImport(base) => {
                 facts.open = classes.open().with(OpenCause::ClassNotGiven);
                 for (class, parent) in classes.external() {
                     budget.work(base.compare_work())?;
                     if base.same_symbol(parent) {
-                        self.list_below(*class, offset, facts, budget)?;
+                        self.list_below(*class, offset, Path::Vmt, true, facts, budget)?;
                     }
                 }
                 Ok(())
@@ -205,10 +277,22 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
             Receiver::AnyClass => {
                 facts.open = classes.unseen().with(OpenCause::OtherModules);
                 for class in classes.classes() {
-                    self.list_vmts(&[class], offset, facts, budget)?;
+                    self.list_vmts(&[class], offset, Path::Vmt, true, facts, budget)?;
                 }
                 Ok(())
             }
+            Receiver::Interface(key) => {
+                let mut standings = std::mem::take(&mut self.standings);
+                let listed = self
+                    .interfaces
+                    .compare(key, &mut standings, budget)
+                    .and_then(|()| {
+                        self.list_entries(Some((key, &standings)), offset, facts, budget)
+                    });
+                self.standings = standings;
+                listed
+            }
+            Receiver::AnyInterface => self.list_entries(None, offset, facts, budget),
         }
     }
 
@@ -217,34 +301,119 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
         &mut self,
         class: ClassId,
         offset: i32,
+        path: Path,
+        bounded: bool,
         facts: &mut Facts,
         budget: &mut Budget,
     ) -> Result<()> {
         let below = self.classes.descendants(class);
         facts.open = facts.open.union(below.open);
         facts.program = facts.program.union(below.program);
-        self.list_vmts(below.classes, offset, facts, budget)
+        self.list_vmts(below.classes, offset, path, bounded, facts, budget)
     }
 
-    /// Adds what the VMT of each of `classes` has at `offset`.
+    /// Adds what the VMT of each of `classes` has at `offset`. `bounded` is
+    /// that of the table that leads there.
     fn list_vmts(
         &mut self,
         classes: &[ClassId],
         offset: i32,
+        path: Path,
+        bounded: bool,
         facts: &mut Facts,
         budget: &mut Budget,
     ) -> Result<()> {
         for &class in classes {
             budget.work(1)?;
             let slot = self.vmt_slot(class, offset, budget)?;
-            if let Some((code, bounded)) = facts.keep(slot) {
+            if let Some((code, ended)) = facts.keep(slot) {
                 let target = SlotTarget {
                     code,
                     class,
-                    bounded,
+                    path,
+                    bounded: bounded && ended,
                 };
                 budget.push(&mut self.targets, target)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Adds what the interface tables lead to, those of the interface of
+    /// `wanted` or all of them.
+    fn list_entries(
+        &mut self,
+        wanted: Option<(InterfaceKey, &[Standing])>,
+        offset: i32,
+        facts: &mut Facts,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        // Any module can implement an interface.
+        let classes = self.classes;
+        facts.open = classes.unseen().with(OpenCause::OtherModules);
+        if offset < 0 || offset % 4 != 0 {
+            return Ok(());
+        }
+        if self.interfaces.has_unread() {
+            facts.open = facts.open.with(OpenCause::UnreadInterfaces);
+        }
+        for held in self.interfaces.entries() {
+            budget.work(1)?;
+            let standing = match wanted {
+                Some((key, standings)) => self.interfaces.standing(held, key, standings, budget)?,
+                None => Standing::Yes(ProgramSet::EMPTY),
+            };
+            if standing == Standing::No {
+                continue;
+            }
+            let class = held.class;
+            let image = classes.vmt(class).image;
+            let slot = match held.methods {
+                Some(methods) => {
+                    let table = Table {
+                        image,
+                        start: methods.start,
+                        end: methods.end,
+                    };
+                    self.slot(table, offset, budget)?
+                }
+                None => {
+                    facts.open = facts.open.with(OpenCause::MethodTableMissing);
+                    Slot::Absent
+                }
+            };
+            let Standing::Yes(program) = standing else {
+                if held.methods.is_none() || slot != Slot::Absent {
+                    facts.open = facts.open.with(OpenCause::UnknownInterface);
+                }
+                continue;
+            };
+            let Some(((stub, bounded), methods)) = facts.keep(slot).zip(held.methods) else {
+                continue;
+            };
+            facts.program = facts.program.union(program);
+            let entry = methods.at;
+            let (code, path) = match self.read_stub(image, stub, methods.ioffset, budget)? {
+                Stub::Method(code) => (code, Path::Interface { entry }),
+                Stub::Slot(slot) => {
+                    let path = Path::Virtual {
+                        of: class,
+                        entry,
+                        slot,
+                    };
+                    self.list_below(class, slot, path, bounded, facts, budget)?;
+                    continue;
+                }
+                Stub::Elsewhere(code) => (code, Path::Unadjusted { entry }),
+                Stub::Unknown => (stub, Path::Stub { entry }),
+            };
+            let target = SlotTarget {
+                code,
+                class,
+                path,
+                bounded,
+            };
+            budget.push(&mut self.targets, target)?;
         }
         Ok(())
     }
@@ -277,6 +446,42 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
             Some(va) => Slot::Code { va, bounded },
             None => Slot::Unread { bounded },
         })
+    }
+
+    /// Where the code at `stub` goes, read as a straight line.
+    fn read_stub(
+        &mut self,
+        image: usize,
+        stub: Va,
+        ioffset: u32,
+        budget: &mut Budget,
+    ) -> Result<Stub> {
+        let mut steps = [Step::Other; MAX_STUB];
+        let mut va = stub;
+        for count in 1..=MAX_STUB {
+            let ins = match self.decoders[image].decode(va, budget) {
+                Ok(ins) => ins,
+                Err(DecodeError::Budget(error)) => return Err(error),
+                Err(_) => return Ok(Stub::Unknown),
+            };
+            steps[count - 1] = Step::of(&ins);
+            va = Va(va.0 + u64::from(ins.len));
+            match ins.flow {
+                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {}
+                _ => {
+                    let known = Stub::of(&steps[..count], ioffset);
+                    if let Stub::Method(code) | Stub::Elsewhere(code) = known {
+                        let view = self.classes.set().images()[image].view();
+                        budget.work(2 * section_work(view))?;
+                        if !view.is_code_extent(code) {
+                            return Ok(Stub::Unknown);
+                        }
+                    }
+                    return Ok(known);
+                }
+            }
+        }
+        Ok(Stub::Unknown)
     }
 }
 
@@ -368,5 +573,154 @@ impl Facts {
             self.open = self.open.with(OpenCause::UnreadSlot);
         }
         code.map(|va| (va, bounded))
+    }
+}
+
+/// Where the code of an interface slot goes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stub {
+    /// To a method of the object, whose pointer it turns the one that it
+    /// receives into.
+    Method(Va),
+    /// To the virtual method of the object at this offset of its VMT.
+    Slot(i32),
+    /// To code that receives another object, or this one without the
+    /// adjustment.
+    Elsewhere(Va),
+    Unknown,
+}
+
+/// Where a stub finds the interface pointer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Place {
+    Eax,
+    /// `[esp+n]`, after the return address and, in a function that writes its
+    /// result to an address, after that address.
+    Stack(i32),
+}
+
+impl Place {
+    fn is_receiver(self) -> bool {
+        matches!(self, Place::Eax | Place::Stack(4 | 8))
+    }
+}
+
+/// What an instruction does, as far as the forms of a stub go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Step {
+    /// Adds a constant to a place.
+    Adjust(Place, i32),
+    /// `mov eax, [esp+n]`
+    LoadStack(i32),
+    /// `mov eax, [eax+n]`
+    LoadField(i32),
+    PushEax,
+    /// `xchg [esp], eax`
+    SwapTop,
+    /// `ret`, without arguments to drop.
+    Return,
+    /// `jmp [eax+n]`
+    JumpField(i32),
+    Jump(Va),
+    Other,
+}
+
+impl Step {
+    fn of(ins: &Instruction) -> Self {
+        let mut operands = ins.operands().iter().map(|operand| operand.kind);
+        let first = operands.next();
+        let second = operands.next();
+        let eax = Some(OperandKind::Register(Register::EAX));
+        match (ins.mnemonic, first, second) {
+            (
+                Mnemonic::Add | Mnemonic::Sub,
+                Some(to),
+                Some(OperandKind::Immediate { value, .. }),
+            ) => {
+                let by = if ins.mnemonic == Mnemonic::Sub {
+                    (value as i32).wrapping_neg()
+                } else {
+                    value as i32
+                };
+                match (first == eax, field(to)) {
+                    (true, _) => Step::Adjust(Place::Eax, by),
+                    (_, Some((Register::ESP, at))) => Step::Adjust(Place::Stack(at), by),
+                    _ => Step::Other,
+                }
+            }
+            (Mnemonic::Mov, _, Some(from)) if first == eax => match field(from) {
+                Some((Register::ESP, at)) => Step::LoadStack(at),
+                Some((Register::EAX, at)) => Step::LoadField(at),
+                _ => Step::Other,
+            },
+            (Mnemonic::Push, _, None) if first == eax => Step::PushEax,
+            (Mnemonic::Xchg, Some(one), Some(other)) => {
+                let memory = if second == eax { one } else { other };
+                if (first == eax || second == eax) && field(memory) == Some((Register::ESP, 0)) {
+                    Step::SwapTop
+                } else {
+                    Step::Other
+                }
+            }
+            (Mnemonic::Ret, ..) if ins.code == Code::Retnd => Step::Return,
+            (
+                Mnemonic::Jmp,
+                Some(OperandKind::NearBranch {
+                    target,
+                    kind: BranchKind::Near32,
+                }),
+                _,
+            ) => Step::Jump(Va(u64::from(target))),
+            (Mnemonic::Jmp, Some(from), _) => match field(from) {
+                Some((Register::EAX, at)) => Step::JumpField(at),
+                _ => Step::Other,
+            },
+            _ => Step::Other,
+        }
+    }
+}
+
+impl Stub {
+    /// The forms that the compilers write. `ioffset` is where the entry says
+    /// that the object has the interface pointer. The files prove it only by
+    /// the stub that takes it back, so one that does something else is told
+    /// apart. Whatever comes before a direct jump, the target is known.
+    fn of(steps: &[Step], ioffset: u32) -> Self {
+        let back = (ioffset as i32).wrapping_neg();
+        match *steps {
+            [Step::Adjust(place, by), Step::Jump(method)] if by == back && place.is_receiver() => {
+                Stub::Method(method)
+            }
+            [.., Step::Jump(code)] => Stub::Elsewhere(code),
+            [
+                Step::Adjust(Place::Eax, by),
+                Step::PushEax,
+                Step::LoadField(0),
+                Step::LoadField(slot),
+                Step::SwapTop,
+                Step::Return,
+            ] if by == back => Stub::Slot(slot),
+            [
+                Step::Adjust(place @ Place::Stack(at), by),
+                Step::LoadStack(from),
+                Step::LoadField(0),
+                Step::JumpField(slot),
+            ] if by == back && at == from && place.is_receiver() => Stub::Slot(slot),
+            _ => Stub::Unknown,
+        }
+    }
+}
+
+/// `[base+n]` of 32 bits, without an index and in the segment of the data.
+fn field(operand: OperandKind) -> Option<(Register, i32)> {
+    match operand {
+        OperandKind::Memory(memory)
+            if memory.index == Register::None
+                && memory.size.size() == 4
+                && !matches!(memory.segment, Register::FS | Register::GS) =>
+        {
+            Some((memory.base, memory.displacement as i32))
+        }
+        _ => None,
     }
 }
