@@ -19,7 +19,7 @@ use crate::destination::{
 use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
 use crate::layout::Method;
-use crate::output::{Output, fold, utf16};
+use crate::output::{Output, fold_char, utf16};
 use crate::report::{
     FILE_DEST, FILE_DONTVERIFY, complain_after_end, complain_unused, is_uninstaller,
 };
@@ -89,31 +89,25 @@ fn unchecked_data(setup: &Setup) -> Result<HashSet<usize>> {
 
 /// Decides what goes where, in the order of the data, before anything is written.
 fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'a>> {
-    let folded = |name: &str| {
-        let name = fold(name);
-        if cfg!(windows) {
-            name.replace('/', "\\")
-        } else {
-            name
-        }
+    let folded = |char| {
+        let separator = |char| {
+            if cfg!(windows) && char == '/' {
+                '\\'
+            } else {
+                char
+            }
+        };
+        fold_char(char).map(separator)
     };
     // Half of a pair stays what it is, because no pattern can ask for it.
-    let folded_units = |raw: &[u8]| {
-        let mut units: Vec<u32> = Vec::new();
-        for char in utf16(raw) {
-            match char {
-                Ok(char) => {
-                    units.extend(folded(char.encode_utf8(&mut [0; 4])).chars().map(u32::from))
-                }
-                Err(unit) => units.push(unit.into()),
-            }
-        }
-        units
+    let folded_unit = |char: std::result::Result<char, u16>| {
+        let half = char.err().map(u32::from);
+        char.into_iter().flat_map(folded).map(u32::from).chain(half)
     };
     let mut patterns: Vec<(&str, Vec<char>, bool)> = Vec::new();
     for only in only {
         if patterns.iter().all(|(known, ..)| known != only) {
-            patterns.push((only, folded(only).chars().collect(), false));
+            patterns.push((only, only.chars().flat_map(folded).collect(), false));
         }
     }
     let mut external = 0;
@@ -135,12 +129,11 @@ fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'
                 "a destination of {length} characters is longer than any path"
             ));
         }
-        let destination = entry.text(FILE_DEST);
         if !patterns.is_empty() {
-            let name = folded_units(entry.raw(FILE_DEST));
+            let name = utf16(entry.raw(FILE_DEST)).flat_map(folded_unit);
             let mut selected = false;
             for (_, pattern, matched) in &mut patterns {
-                if glob(pattern, &name) {
+                if glob(pattern, name.clone()) {
                     (selected, *matched) = (true, true);
                 }
             }
@@ -152,6 +145,7 @@ fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'
             external += 1;
             continue;
         };
+        let destination = entry.text(FILE_DEST);
         let location = setup.location(index)?;
         let mut identity = location.digest.clone();
         if unchecked_data.contains(&index) {
