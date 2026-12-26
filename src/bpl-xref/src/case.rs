@@ -1980,18 +1980,31 @@ mod tests {
     /// parent memory left. Returns the map, what the check returns, the work
     /// that it charged and the lookup.
     fn check_one(
-        (name, mask, open): (&str, bool, bool),
+        case: (&str, bool, bool),
         work: impl Fn(u64) -> u64,
         memory: u64,
     ) -> (CaseMap, Option<(u64, Exhaustion)>, u64, u64) {
+        let (mut maps, unchecked, charged, lookup) = check_many(case, 1, work, memory);
+        (maps.remove(0), unchecked, charged, lookup)
+    }
+
+    /// The same, for `times` readings of that map.
+    fn check_many(
+        (name, mask, open): (&str, bool, bool),
+        times: usize,
+        work: impl Fn(u64) -> u64,
+        memory: u64,
+    ) -> (Vec<CaseMap>, Option<(u64, Exhaustion)>, u64, u64) {
         let (data, site) = switch(name, mask, open);
         let mut budget = Budget::default();
         let view = PeView::parse(&data, &mut budget).unwrap();
         let mut analysis = Analysis::new(&view, &mut budget);
         let at = Va(BASE + u64::from(site));
         let report = case_maps(&mut analysis, &[at]).unwrap();
-        let mut distinct = vec![Some(report.outcomes[0].clone())];
-        let pending = [(Va(BASE + 0x1100), Hold::Exact, 0)];
+        let mut distinct = vec![Some(report.outcomes[0].clone()); times];
+        let pending: Vec<_> = (0..times)
+            .map(|position| (Va(BASE + 0x1100), Hold::Exact, position))
+            .collect();
         let (unchecked, charged, lookup) = analysis
             .with_flows(|flows, _, cfg| {
                 let lookup = u64::from((flows.index.starts().len().max(1) as u64).ilog2() + 1);
@@ -2005,11 +2018,11 @@ mod tests {
                 (unchecked, cfg.parent_used_work() - before, lookup)
             })
             .unwrap();
-        let map = match distinct.pop().unwrap() {
+        let maps = distinct.into_iter().map(|outcome| match outcome {
             Some(CaseOutcome::Map(map)) => map,
             outcome => panic!("no map: {outcome:?}"),
-        };
-        (map, unchecked, charged, lookup)
+        });
+        (maps.collect(), unchecked, charged, lookup)
     }
 
     fn checked(map: &CaseMap) -> bool {
@@ -2083,5 +2096,27 @@ mod tests {
         let (map, unchecked, ..) = check_one(("Dispatch", false, false), |_| 100_000, memory + 1);
         assert!(!checked(&map));
         assert_eq!(unchecked, None);
+    }
+
+    /// The report has one quota for all of them. Work that is short counts
+    /// before a decoder that memory cannot hold.
+    #[test]
+    fn the_quota_of_the_first_unchecked_reading_is_the_one_told() {
+        let memory = Decoder::factory_bytes() as u64 - 1;
+        let case = ("Dispatch", false, false);
+        // Enough for the first reading and not for the second.
+        let one = |lookup| PRINTING + lookup + CHECK_WORK;
+        let (maps, unchecked, ..) = check_many(case, 2, one, memory);
+        let causes = maps.iter().map(|map| match map.arithmetic {
+            Arithmetic::Unconfirmed { cause, .. } => cause,
+            _ => panic!("{:?}", map.arithmetic),
+        });
+        let short = Exhaustion::Cfg(CfgResource::ParentMemory);
+        let each = [short, WORK].map(UnknownArithmetic::NotChecked);
+        assert_eq!(causes.collect::<Vec<_>>(), each);
+        assert_eq!(unchecked, Some((2, short)));
+        let none = |lookup| PRINTING + lookup + CHECK_WORK - 1;
+        let (_, unchecked, ..) = check_many(case, 1, none, memory);
+        assert_eq!(unchecked, Some((1, WORK)));
     }
 }
