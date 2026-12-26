@@ -43,6 +43,8 @@ pub struct Package {
     pub damaged_relocations: bool,
     /// The image has no relocation table.
     pub fixed: bool,
+    /// Whether the relocations of each page go from the last to the first.
+    pub backwards: bool,
     /// Data sections after the others.
     pub more_sections: u32,
     /// The headers of a PE32+.
@@ -67,6 +69,9 @@ pub struct Class<'n> {
     pub modern: bool,
     /// Bytes from an aligned address to the class.
     pub shift: usize,
+    /// The name is before the class, so no structure of its own ends its
+    /// table, unlike what the compilers write.
+    pub endless: bool,
     /// The methods that `TObject` declares, from the last one back.
     pub inherited: &'n [u32],
     pub methods: &'n [u32],
@@ -86,6 +91,7 @@ impl Package {
             missing_names: 0,
             damaged_relocations: false,
             fixed: false,
+            backwards: false,
             more_sections: 0,
             wide: false,
             text: Vec::new(),
@@ -201,14 +207,19 @@ impl Package {
     }
 
     pub fn class(&mut self, class: Class<'_>) -> Vmt {
-        let name = self.put(&[class.name.len() as u8]);
-        self.put(class.name);
+        let mut name = 0;
+        if class.endless {
+            name = self.name(class.name);
+        }
         self.align();
         self.put(&[0; 4][..class.shift]);
         let cell = self.here();
         // The slots after the parent are those of the methods of `TObject`.
         let count = if class.modern { 22 } else { 19 };
         let vmt = cell + 4 * count as u32;
+        if !class.endless {
+            name = vmt + 4 * class.methods.len() as u32;
+        }
         let mut slots = vec![0; count];
         slots[0] = vmt;
         slots[1] = class.interfaces;
@@ -224,10 +235,16 @@ impl Package {
         for &method in class.methods {
             self.pointer(method);
         }
-        if class.methods.is_empty() {
-            self.dword(0);
+        if !class.endless {
+            self.name(class.name);
         }
         Vmt { vmt, cell }
+    }
+
+    fn name(&mut self, name: &[u8]) -> u32 {
+        let at = self.put(&[name.len() as u8]);
+        self.put(name);
+        at
     }
 
     /// A table of published fields with the offset, the name and the class
@@ -342,6 +359,9 @@ impl Package {
                 .iter()
                 .map(|rva| 0x3000 | (rva & 0xfff) as u16)
                 .collect();
+            if self.backwards {
+                words.reverse();
+            }
             if !words.len().is_multiple_of(2) {
                 words.push(0);
             }

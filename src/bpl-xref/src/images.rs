@@ -15,7 +15,7 @@
 
 use crate::cfg::search_work;
 use crate::program::{ProgramSet, Supposing, Supposition};
-use crate::rtti::read_u32_at;
+use crate::rtti::{read_u32_at, same_region, section_work};
 use crate::symbols::{
     ExportTable, ExportTarget, Forwarder, Import, ImportSlot, ImportTable, ImportTarget, TableState,
 };
@@ -88,6 +88,30 @@ pub struct External<'a> {
     pub why: Unresolved<'a>,
 }
 
+impl External<'_> {
+    /// Whether both name one symbol of one module. The loader gives them one
+    /// address, whatever the images say of it.
+    pub fn same_symbol(&self, other: &External<'_>) -> bool {
+        self.module.eq_ignore_ascii_case(other.module)
+            && match (self.symbol, other.symbol) {
+                (ImportTarget::Name { name, .. }, ImportTarget::Name { name: other, .. }) => {
+                    name == other
+                }
+                (ImportTarget::Ordinal(one), ImportTarget::Ordinal(other)) => one == other,
+                _ => false,
+            }
+    }
+
+    /// Work of comparing it with another one, by its own bytes.
+    pub(crate) fn compare_work(&self) -> u64 {
+        let symbol = match self.symbol {
+            ImportTarget::Name { name, .. } => name.len(),
+            ImportTarget::Ordinal(_) => 0,
+        };
+        (self.module.len() + symbol) as u64 + 2
+    }
+}
+
 /// What a cell of an image holds once the images are loaded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CellTarget<'a> {
@@ -144,6 +168,73 @@ impl<'a> ImageTables<'a> {
     /// Work of finding the target of one export by its ordinal.
     fn ordinal_work(&self) -> u64 {
         search_work(self.exports.slot_count())
+    }
+
+    /// What the file has in the dword at `cell`, whose RVA is `rva`, `None`
+    /// also when an import may fill a byte of it, since the loader replaces
+    /// what the file has in the slot of an import. The caller pays for the
+    /// two questions about the slots and for finding the bytes.
+    fn own_dword(&self, cell: Va, rva: Rva, budget: &mut Budget) -> Result<Option<u32>> {
+        let imports_known = matches!(
+            self.imports.status().state(),
+            TableState::Absent | TableState::Complete
+        );
+        let last = Rva(rva.0.saturating_add(3));
+        let untouched = [rva, last]
+            .iter()
+            .all(|&byte| self.imports.slot_at(byte) == ImportSlot::NotImport);
+        if !imports_known || !untouched {
+            return Ok(None);
+        }
+        read_u32_at(self.view, cell, budget)
+    }
+
+    /// The dword at `cell`, as [`ImageTables::own_dword`] reads it, with its
+    /// searches charged.
+    pub(crate) fn field(&self, cell: Va, budget: &mut Budget) -> Result<Option<u32>> {
+        let slots = search_work(self.imports.slot_records());
+        budget.work(4 * slots + section_work(self.view) + 1)?;
+        match self.view.va_to_rva(cell) {
+            Some(rva) => self.own_dword(cell, rva, budget),
+            None => Ok(None),
+        }
+    }
+
+    /// The code whose address is in the slot of a table at `slot`, `None`
+    /// when the file does not say one.
+    pub(crate) fn slot_code(&self, slot: Va, budget: &mut Budget) -> Result<Option<Va>> {
+        // The section of the code is found twice.
+        budget.work(2 * section_work(self.view))?;
+        let code = self.field(slot, budget)?;
+        Ok(code
+            .map(|code| Va(u64::from(code)))
+            .filter(|&code| self.view.is_code_extent(code)))
+    }
+
+    /// Where the table of the VMT at `vmt` ends, `None` without a known
+    /// structure after it in its section. The compilers put one of the class
+    /// itself there, so that of another class is a field that points into the
+    /// table.
+    pub(crate) fn vmt_end(&self, vmt: Va, budget: &mut Budget) -> Result<Option<Va>> {
+        budget.work(self.end_work())?;
+        let Some(end) = self.end_in_section(vmt, self.classes.vmt_end(vmt)) else {
+            return Ok(None);
+        };
+        let own = self.classes.has_structure(self.view, vmt, end, budget)?;
+        Ok(own.then_some(end))
+    }
+
+    /// Work of finding the structure after a table and of asking whether both
+    /// are in one section.
+    fn end_work(&self) -> u64 {
+        search_work(self.classes.mark_count()) + 2 * section_work(self.view)
+    }
+
+    /// The structure at `end`, unless another section has it or it is inside a
+    /// slot. The table is whole in its own section, whose rest may have
+    /// anything, and has only whole slots.
+    fn end_in_section(&self, table: Va, end: Option<Va>) -> Option<Va> {
+        end.filter(|&end| (end.0 - table.0).is_multiple_of(4) && same_region(self.view, table, end))
     }
 }
 
@@ -235,6 +326,51 @@ impl<'a> ImageSet<'a> {
         })
     }
 
+    /// What the code at `code` jumps to when it is `jmp [cell]` and an import
+    /// fills the cell, as the stubs that a package has for the functions of
+    /// the others.
+    pub fn import_jump(
+        &self,
+        code: ImageVa,
+        budget: &mut Budget,
+    ) -> Result<Option<CellTarget<'a>>> {
+        let tables = &self.images[code.image];
+        // The section of the code, the slot at the cell and both addresses.
+        let slot_work = 2 * search_work(tables.imports.slot_records());
+        budget.work(section_work(tables.view) + slot_work + 1)?;
+        let jump = tables.view.va_to_rva(code.va);
+        let raw = match jump.map(|rva| tables.view.read(rva, 6, budget)) {
+            Some(Ok(raw)) => raw,
+            Some(Err(error @ Error::Limit(_))) => return Err(error),
+            _ => return Ok(None),
+        };
+        let &[0xff, 0x25, a, b, c, d] = raw else {
+            return Ok(None);
+        };
+        let cell = Va(u64::from(u32::from_le_bytes([a, b, c, d])));
+        let slot = tables.view.va_to_rva(cell);
+        if slot.is_none_or(|slot| tables.imports.slot_at(slot) == ImportSlot::NotImport) {
+            return Ok(None);
+        }
+        self.follow(code.image, cell, budget).map(Some)
+    }
+
+    /// Whether the image of `at` exports that address as `name`.
+    pub(crate) fn exports_as(&self, at: ImageVa, name: &[u8], budget: &mut Budget) -> Result<bool> {
+        let tables = &self.images[at.image];
+        let exports = &tables.exports;
+        budget.work(search_work(exports.names().len()) + 1)?;
+        let rva = tables.view.va_to_rva(at.va);
+        let mut found = false;
+        exports.visit_name(name, budget, |entry, budget| {
+            budget.work(tables.ordinal_work())?;
+            let target = exports.by_ordinal(entry.ordinal);
+            found = rva.is_some_and(|rva| target == Some(ExportTarget::Address(rva)));
+            Ok(!found)
+        })?;
+        Ok(found)
+    }
+
     /// What the cell at `cell` of the image at `image` holds.
     pub fn follow(&self, image: usize, cell: Va, budget: &mut Budget) -> Result<CellTarget<'a>> {
         let tables = &self.images[image];
@@ -252,20 +388,7 @@ impl<'a> ImageSet<'a> {
                 }),
             });
         }
-        // The loader replaces what the file has in the slot of an import, so
-        // a cell is read only when no import can fill a byte of it.
-        let imports_known = matches!(
-            tables.imports.status().state(),
-            TableState::Absent | TableState::Complete
-        );
-        let last = Rva(rva.0.saturating_add(3));
-        let untouched = [rva, last]
-            .iter()
-            .all(|&byte| tables.imports.slot_at(byte) == ImportSlot::NotImport);
-        if !imports_known || !untouched {
-            return Ok(CellTarget::Unreadable);
-        }
-        Ok(match read_u32_at(tables.view, cell, budget)? {
+        Ok(match tables.own_dword(cell, rva, budget)? {
             Some(value) => CellTarget::Address(Supposing {
                 fact: ImageVa {
                     image,

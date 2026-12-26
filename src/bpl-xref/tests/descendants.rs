@@ -607,7 +607,13 @@ fn a_class_between_two_sections_opens_the_lists() {
         let mut app = Package::new("");
         let base = class(&mut app, "TObject", 0);
         app.put(&vec![0; (BASE + 0x2000 - before - app.here()) as usize]);
-        class(&mut app, "TBelow_", base.cell);
+        app.class(Class {
+            name: b"TBelow_",
+            parent: base.cell,
+            // The name first.
+            endless: true,
+            ..Class::default()
+        });
         app.more_sections = 1;
         let mut data = app.build();
         assert_eq!(list_in(data.clone(), base).0, OpenSet::CLOSED);

@@ -422,9 +422,7 @@ file-backed executable code. Import slots, zero-fill, padding without content,
 truncated regions and addresses outside executable sections are counted and reported
 on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
 function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
-for absent classes and types, and escape names from the file before writing. Virtual
-slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
-stage; call resolution is not implemented here.
+for absent classes and types, and escape names from the file before writing.
 
 ## Images and classes
 
@@ -476,14 +474,58 @@ these conditions at every byte that the file has for the headers and the section
 own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
 open.
 
-A closed list still supposes one thing of the images, which holds for the whole tool and which the
-answers do not repeat. Every class has the shape of a VMT in one of the two layouts, with its bytes
-in the file. The shape is a first cell with the address of the VMT, a name and a field for the
-parent, each of these dwords whole in the headers or in one section. So are the cell that the field
-for the parent leads to and each exported dword that has a VMT. What has that shape but no known
-class as its parent opens nothing, since any large image has such data. Under that condition a
+A closed list still supposes two things of the images, which hold for the whole tool and which the
+answers do not repeat. A class named `TObject` without a parent is the root, and not a class that
+lost its parent. Every class has the shape of a VMT in one of the two layouts, with its bytes in the
+file. The shape is a first cell with the address of the VMT, a name and a field for the parent, each
+of these dwords whole in the headers or in one section. So are the cell that the field for the
+parent leads to and each exported dword that has a VMT. What has that shape but no known class as
+its parent opens nothing, since any large image has such data. Under the condition on the shape a
 class that was not found but descends from a known one opens the list all the same, because the
 first one below the known class has it as its parent.
+
+## Slots of a VMT
+
+`SlotReader` lists the code that a call through a VMT can reach, that of an object or of a class
+reference. No command uses it yet. The caller says what it knows of the receiver and the offset
+that the call reads. The receiver is an exact class, a class or one below it, the class of an import
+that the images do not have or one below that, or any class. The methods of `TObject` are at
+negative offsets, between `vmtParent` and the VMT.
+
+An answer always says how complete its list is. `Closed` has every target, under the suppositions of
+the answer, the two conditions on the classes above and that nothing writes to a VMT while the
+program runs. `Refused` means that the quota ran out. The list has the first targets of the whole
+one, and the reasons seen until then are not given. `Open` gives the reasons why some may be
+missing, those of the lists of classes and these:
+
+- `class-not-given`, the class asked about is in a module that was not given, or the images do not
+  resolve its symbol, as when two of them are the same module, the symbol is ambiguous, the export
+  is forwarded or missing, or the table of exports is damaged
+- `other-modules`, any other module can have more classes, as when nothing is known of the receiver
+- `table-end-unknown`, the table does not end at a structure of its own class in its section, as
+  the compilers write it, so the slot may be past the end. Its target is listed with `bounded`
+  false, and what it holds may be no method
+- `unread-slot`, a slot does not hold the address of code, or an import may fill it
+
+A table of the VMT ends at the first structure after it, which has to be of the class itself and a
+whole number of slots away. A field of another class that points into the table leaves the end
+unknown. So does a field of its own, when it points inside a slot, which is never an end, or to the
+start of one, because the loader relocates that dword. In an image without relocations, or where a
+damaged table of them lacks that dword, only a field that points inside a slot is told apart, and
+the end supposes that none points to the start of a slot of its own VMT.
+
+A target is the address that the slot has, inside a section of code. That a routine starts there is
+not checked, but the call goes there all the same.
+
+`SlotAnswer::complete_under` gives the list only when it is closed and supposes no more than the
+caller accepts. An empty one means that no class that the receiver can have has the slot, so what is
+known of the receiver and the call contradict each other. An empty list can also come from images of
+different versions, and then no supposition of the answer says so.
+
+A slot of a package often holds a jump through an import, which `ImageSet::import_jump` follows to
+the method in the other image. The slots of the abstract methods hold one routine of the RTL, and
+`SlotReader::is_known_abstract` knows it by its symbol. An executable has the routine without a
+symbol, so there the answer `false` does not say that the method has a body.
 
 ## Borland names and Delphi signatures
 

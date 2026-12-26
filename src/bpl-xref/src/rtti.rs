@@ -757,8 +757,40 @@ impl ClassIndex {
         self.layout.offsets().self_
     }
 
+    /// Whether a structure of the class at `vmt` starts at `at`.
+    pub(crate) fn has_structure(
+        &self,
+        image: &PeView<'_>,
+        vmt: Va,
+        at: Va,
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let offsets = self.layout.offsets();
+        // One read of every field.
+        budget.work(section_work(image))?;
+        let Some(first) = vmt.0.checked_add_signed(i64::from(offsets.intf)) else {
+            return Ok(false);
+        };
+        let length = (offsets.name - offsets.intf) as usize + 4;
+        let fields = read_span(image, Va(first), length, budget)?;
+        Ok(fields.is_some_and(|fields| {
+            let (fields, _) = fields.as_chunks();
+            fields
+                .iter()
+                .any(|&field| u64::from(u32::from_le_bytes(field)) == at.0)
+        }))
+    }
+
+    /// Structures that the end of a table is searched among.
+    pub(crate) fn mark_count(&self) -> usize {
+        self.marks.len()
+    }
+
     pub fn vmt_end(&self, vmt: Va) -> Option<Va> {
-        let index = self.marks.partition_point(|&mark| mark < vmt.0);
+        let index = self.marks.partition_point(|&mark| {
+            crate::look();
+            mark < vmt.0
+        });
         self.marks.get(index).copied().map(Va)
     }
 
@@ -1250,7 +1282,8 @@ fn vmt_header_valid(
     Ok(read_span(image, Va(start), length, budget)?.is_some())
 }
 
-fn same_region(image: &PeView<'_>, left: Va, right: Va) -> bool {
+/// Whether one section has both addresses.
+pub(crate) fn same_region(image: &PeView<'_>, left: Va, right: Va) -> bool {
     let Some(left_rva) = image.va_to_rva(left) else {
         return false;
     };

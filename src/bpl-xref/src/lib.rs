@@ -28,6 +28,7 @@ mod resources;
 mod rtti;
 mod sha256;
 pub mod sites;
+pub mod slots;
 mod strings;
 mod symbols;
 #[cfg(test)]

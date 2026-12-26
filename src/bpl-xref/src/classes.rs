@@ -37,7 +37,7 @@ mod tests;
 pub struct ClassId(u32);
 
 impl ClassId {
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -72,16 +72,30 @@ pub enum OpenCause {
     /// class that [`crate::ClassIndex`] does not take, as one whose name is
     /// not in ASCII, and names a known class as its parent.
     UnseenClasses,
+    /// The class asked about is in a module that was not given, which may have
+    /// others below it.
+    ClassNotGiven,
+    /// Any other module can have a class or a table of the kind asked about.
+    OtherModules,
+    /// No structure of its own class ends a table, so the slot may be past its
+    /// end.
+    TableEndUnknown,
+    /// A slot does not hold the address of code, or an import may fill it.
+    UnreadSlot,
 }
 
 impl OpenCause {
-    pub const ALL: [OpenCause; 3] = [
+    pub const ALL: [OpenCause; 7] = [
         OpenCause::Exported,
         OpenCause::InvalidLine,
         OpenCause::UnseenClasses,
+        OpenCause::ClassNotGiven,
+        OpenCause::OtherModules,
+        OpenCause::TableEndUnknown,
+        OpenCause::UnreadSlot,
     ];
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u16 {
         1 << self as u8
     }
 
@@ -90,6 +104,10 @@ impl OpenCause {
             OpenCause::Exported => "exported",
             OpenCause::InvalidLine => "invalid-line",
             OpenCause::UnseenClasses => "unseen-classes",
+            OpenCause::ClassNotGiven => "class-not-given",
+            OpenCause::OtherModules => "other-modules",
+            OpenCause::TableEndUnknown => "table-end-unknown",
+            OpenCause::UnreadSlot => "unread-slot",
         }
     }
 }
@@ -98,13 +116,17 @@ impl OpenCause {
 /// under what it supposes and the condition on the shape of the classes in the
 /// documentation of this module.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub struct OpenSet(u8);
+pub struct OpenSet(u16);
 
 impl OpenSet {
     pub const CLOSED: OpenSet = OpenSet(0);
 
     pub const fn with(self, cause: OpenCause) -> Self {
         OpenSet(self.0 | cause.bit())
+    }
+
+    pub const fn union(self, other: OpenSet) -> Self {
+        OpenSet(self.0 | other.0)
     }
 
     pub const fn contains(self, cause: OpenCause) -> bool {
@@ -321,6 +343,21 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
     /// in order. The line of each class below them leaves the images there.
     pub fn external(&self) -> &[(ClassId, External<'a>)] {
         &self.external
+    }
+
+    /// The reasons that open the list of the classes below any class.
+    pub(crate) fn open(&self) -> OpenSet {
+        self.open
+    }
+
+    /// The reason that opens a list of every class of the images, if any. How
+    /// they descend from one another does not matter to it.
+    pub(crate) fn unseen(&self) -> OpenSet {
+        if self.open.contains(OpenCause::UnseenClasses) {
+            OpenSet::CLOSED.with(OpenCause::UnseenClasses)
+        } else {
+            OpenSet::CLOSED
+        }
     }
 
     /// The last known class up the line of `class`, itself when its parent is
