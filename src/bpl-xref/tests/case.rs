@@ -1954,6 +1954,73 @@ fn a_parent_too_small_to_check_the_new_map_keeps_the_first_answer() {
     assert!(complete);
 }
 
+/// A quota that ends at the reading of the bytes leaves the site without an
+/// answer, and the second examination may still have room for the flow of its
+/// function where that of a larger one was. Only a map answers the site then,
+/// since the bytes may give one that a flow without a map does not replace.
+#[test]
+fn only_a_map_takes_the_place_of_an_answer_that_a_quota_stopped() {
+    type Change = fn(&mut Pe);
+    // What makes the flow refuse the table, and whether it gives a map.
+    let images: [(Change, bool); 3] = [
+        (|_| (), true),
+        // The default case runs the jump again, with any selector.
+        (|pe| short(pe, 0x1170, 0xeb, 0x110f), false),
+        // A case jumps through a table inside the first one, and without the
+        // first nothing reaches the second, so no round settles them.
+        (
+            |pe| {
+                pe.code(0x1150, &[0x83, 0xf8, 0x01]);
+                short(pe, 0x1153, 0x77, 0x1170);
+                table_jump(pe, 0x1155, 0x85, 0x1144);
+            },
+            false,
+        ),
+    ];
+    for (change, bounded) in images {
+        let (mut pe, site) = called_dispatch();
+        change(&mut pe);
+        // push ebp; mov ebp, esp; many times je to the next one; pop ebp; ret
+        let mut large = vec![0x55, 0x8b, 0xec];
+        large.extend_from_slice(&[0x74, 0x00].repeat(115));
+        large.extend_from_slice(&[0x5d, 0xc3]);
+        pe.export("Large", 0x1000).code(0x1000, &large);
+        let data = pe.build();
+        let run = |memory_bytes: u64| {
+            let mut budget = Budget::new(Limits {
+                memory_bytes,
+                ..Limits::default()
+            });
+            let view = PeView::parse(&data, &mut budget).ok()?;
+            let limits = CfgLimits::default();
+            let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+            let sites = [("site".to_owned(), va(site))];
+            let mut out = Vec::new();
+            let report = run_case(&mut out, &mut analysis, &sites).ok()?;
+            drop(analysis);
+            Some((String::from_utf8(out).ok()?, report, budget.used()))
+        };
+        let (full, _, used) = run(Limits::default().memory_bytes).unwrap();
+        assert_eq!(full.contains("evidence: unanchored"), !bounded, "{full}");
+        // The runs that a quota stopped, by whether the site has a map.
+        let mut stopped = [0, 0];
+        for step in 0..256 {
+            let memory = used.memory_bytes * step / 256;
+            let Some((text, report, _)) = run(memory) else {
+                continue;
+            };
+            let map = text.contains(" case on ");
+            assert!(map || text.contains("not analyzed"), "{memory}: {text}");
+            assert_eq!(report.not_analyzed, u64::from(!map), "{memory}: {text}");
+            if report.stopped_at.is_some() {
+                stopped[usize::from(map)] += 1;
+            }
+        }
+        // The second examination answers some of them when the flow has a map.
+        assert_eq!(stopped.map(|count| count > 0), [true, bounded], "{full}");
+    }
+}
+
 #[test]
 fn a_map_from_a_start_that_only_a_call_gives_says_so() {
     // add eax, -0x22

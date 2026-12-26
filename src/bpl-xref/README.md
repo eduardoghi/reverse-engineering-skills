@@ -2424,9 +2424,10 @@ answers depend on the set of addresses and the budget, not on their order.
   The sites that no function owns are answered again after all of them are read,
   paid and checked. A new answer takes the place of the first one only when its
   text is paid and its reading is checked (below), and a map read without a flow
-  stays unless the flow of the owner found gives one. A map that stays then says
-  that the flow of that start gives no map there, with why when it refused the
-  table, or that the flows of two starts both hold it, instead of
+  or `not analyzed (work budget)` stays unless the flow of the owner found gives
+  a map. A map that stays then says that the flow of that start gives no map
+  there, with why when it refused the table, or that the flows of two starts
+  both hold it, instead of
   `since no owner was found for it`. When a quota keeps a site with a start left
   out from any of this, a map stays and is counted as not checked,
   `no owner was found for this address` and a bound that the bytes do not show

@@ -603,6 +603,14 @@ fn answer_again<'a, 'b>(
         Ok::<(), Exhaustion>(())
     };
     for position in positions() {
+        // The bytes may give a map to a site that a quota stopped, which an
+        // answer without one would not replace.
+        if matches!(distinct[position], Some(CaseOutcome::NotAnalyzed(_)))
+            && !matches!(again[position], Some(CaseOutcome::Map(_)))
+        {
+            again[position] = None;
+            continue;
+        }
         if let (Some(CaseOutcome::Map(map)), Some(new)) =
             (&mut distinct[position], &again[position])
             && !matches!(new, CaseOutcome::Map(_) | CaseOutcome::NotAnalyzed(_))
