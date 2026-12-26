@@ -2808,6 +2808,32 @@ mod tests {
         assert_eq!([many.0 - few.0, many.1 - few.1], [31 * 2_000, 132 * 2_000]);
     }
 
+    /// The second examination charges a site each time that it was asked, twice
+    /// for the list that [`Analysis::reclaim`] asks through and twice for the
+    /// new answers of [`answer_again`], beside its sorts.
+    #[test]
+    fn a_repeated_site_pays_for_its_second_examination() {
+        let mut pe = Pe::new();
+        let jump = called_switch(&mut pe, 0x1100);
+        let data = pe.build();
+        let used = |copies: usize| {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let at = Va(BASE + u64::from(jump));
+            let report = case_maps(&mut analysis, &vec![at; copies]).unwrap();
+            assert!(matches!(
+                report.outcomes().next(),
+                Some(CaseOutcome::Map(_))
+            ));
+            let mut sorted = Budget::default();
+            sorted.sort(copies).unwrap();
+            // The sorts of one entry for each time that the site was asked.
+            analysis.budget().used().work - 6 * sorted.used().work
+        };
+        assert_eq!(used(3_000) - used(1_000), 77 * 2_000);
+    }
+
     /// The check of the map of [`switch`], with `work` units of parent work
     /// left, given the work of the lookup of a start, and `memory` bytes of
     /// parent memory left. Returns the map, what the check returns, the work
