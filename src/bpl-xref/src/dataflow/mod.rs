@@ -158,6 +158,9 @@ pub enum DegradeCause {
     /// The flow links or unlinks an exception frame it does not hold, so a
     /// handler may run on a path without a modeled edge.
     FrameOrphans,
+    /// A routine that the function calls returns with an exception frame that
+    /// it links, so the handler of that frame may come back into the function.
+    FrameLinkedByCall,
     /// The flow holds a trap, whose successor is not modeled.
     Traps,
     /// A return or a join of the final states has two different known stack

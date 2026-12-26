@@ -116,6 +116,37 @@ fn a_function_receives_what_each_caller_passes() {
     assert_eq!(passed, [exported(G), exported(H)]);
 }
 
+/// A caller that calls a routine that returns with an exception frame that it links has no
+/// value, so a closed list does not give what the function receives with it.
+#[test]
+fn a_caller_refused_for_a_linked_frame_gives_no_part() {
+    const LINKER: u32 = 0x11b0;
+    // mov fs:[0], esp; ret, or ret alone
+    let linker: &[u8] = &[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3];
+    for links in [false, true] {
+        let mut pe = image();
+        pe.code(LINKER, if links { linker } else { &[0xc3] });
+        // without them the flow of a linking LINKER, which is not exact, leaves the list of F open
+        fence(&mut pe);
+        passes(&mut pe, G, 5, F);
+        // call LINKER; mov eax, 7; call F; ret
+        let seven = [0xb8, 7, 0, 0, 0];
+        put(
+            &mut pe,
+            H,
+            &[&call(H, LINKER), &seven, &call(H + 10, F), &[0xc3]],
+        );
+        pe.export("@Unit@H$qqrv", H);
+        let found = ask(&pe, Param::Eax);
+        if links {
+            assert_eq!(found.state(), ReceivedState::Unnamed { site: va(H + 10) });
+        } else {
+            assert_eq!(found.state(), ReceivedState::Every);
+            assert_eq!(values(&found), [(G, Value::Const(5)), (H, Value::Const(7))]);
+        }
+    }
+}
+
 /// What the known callers of an open list pass is told, and never as
 /// everything.
 #[test]
@@ -574,5 +605,5 @@ fn the_cost_of_what_a_function_receives() {
         let after = used(&mut analysis);
         costs.push([0, 1, 2].map(|at| after[at] - before[at]));
     }
-    assert_eq!(costs, [[56633, 333308, 8835], [41627, 273892, 1650]]);
+    assert_eq!(costs, [[56633, 333324, 8835], [41627, 273892, 1650]]);
 }

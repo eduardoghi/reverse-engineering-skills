@@ -92,6 +92,41 @@ fn states(
         .collect()
 }
 
+/// The answer of the reading is kept before the flow is asked, so a flow that a quota refuses
+/// does not have the routine read again.
+#[test]
+fn a_routine_is_read_once_whatever_becomes_of_its_flow() {
+    let mut code = Code::new(Mode::Name);
+    // mov fs:[0], esp; ret
+    code.at(FRAME, &[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3]);
+    let data = image(&code, None);
+    let mut budget = Budget::default();
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let limits = CfgLimits {
+        temp_live_bytes: 0,
+        ..CfgLimits::for_budget(&budget, u64::from(image.image_size()))
+    };
+    let mut cfg = CfgBudget::new(&mut budget, limits);
+    let mut flows = FlowCache::new();
+    let mut cache = EffectCache::new();
+    cache.callees.push(FRAME);
+    let first = cache.calls_a_linker(&image, &index, &imports, &mut flows, &mut cfg);
+    assert!(matches!(first, Ok(Err(_))), "{first:?}");
+    let read = Link {
+        read: Some(true),
+        flow: None,
+    };
+    assert_eq!(cache.links.get(&FRAME), Some(&read));
+    cache.walk.seen.clear();
+    let again = cache.calls_a_linker(&image, &index, &imports, &mut flows, &mut cfg);
+    assert!(matches!(again, Ok(Err(_))), "{again:?}");
+    assert!(cache.walk.seen.is_empty());
+}
+
 /// Every handler of a frame receives the frame pointer that the frame saved, under its
 /// hypothesis, when the routine has a name, or the measured bytes for the kind of the frame.
 /// The first bytes of the routine alone are no evidence. Nothing else is known there.

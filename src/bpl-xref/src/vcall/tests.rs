@@ -1794,6 +1794,41 @@ fn a_call_in_an_unexplained_flow_says_what_the_flow_lacks() {
     }
 }
 
+/// A call in a function that calls a routine that returns with an exception frame that it links
+/// is left without what the registers hold, and the answer says why.
+#[test]
+fn a_call_in_a_function_refused_for_a_linked_frame_says_why() {
+    for links in [false, true] {
+        let mut app = App::new();
+        // mov fs:[0], esp; ret, or ret alone
+        let link: &[u8] = &[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3];
+        let routine = if links { link } else { &[0xc3] };
+        let (called, _) = put(&mut app.package, &[Bytes(routine)]);
+        let known = [Call(called), Address(0xba, app.leaf.vmt), BY_EDX, RET];
+        let (start, site) = app.function(&known);
+        let file = app.package.build();
+        let seen = one(&[&file], site, &VcallOptions::default());
+        let step = format!(
+            "the flow of 0x{start:08x} does not say what the register holds \
+             (a routine that it calls returns with an exception frame that it links)"
+        );
+        let text = written(&file, &[site], false);
+        let json = written(&file, &[site], true);
+        assert_eq!(text.contains(&format!("    {step}\n")), links, "{text}");
+        assert_eq!(
+            json.contains(&format!("\"steps\": [\"{step}\"]")),
+            links,
+            "{json}"
+        );
+        if links {
+            assert_eq!((seen.level, seen.missing), ("unknown", vec!["exact-flow"]));
+            assert!(seen.rows.is_empty(), "{text}");
+        } else {
+            assert_eq!(seen.level, "proven", "{text}");
+        }
+    }
+}
+
 /// Adds a function with the form of a class constructor and `inner` between its halves. The
 /// routine that links its exception frame is an import.
 fn constructor(app: &mut App, inner: &[Code<'_>]) -> (u32, u32) {

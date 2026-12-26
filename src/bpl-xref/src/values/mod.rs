@@ -57,7 +57,7 @@ pub use trace::{AskedValue, Refusal, Trace, TraceReader, Traced};
 
 use crate::PeView;
 use crate::Va;
-use crate::abi::{BodyReader, ConstructorFrame, EffectCache, constructor_frame};
+use crate::abi::{BodyReader, ConstructorFrame, EffectCache, Owed, constructor_frame};
 use crate::analysis::FlowTables;
 use crate::cfg::{
     CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowFailure, FlowKey, FlowOptions,
@@ -552,8 +552,14 @@ fn answer(
         }
         flow
     };
-    if let Some(exhaustion) = session.effects.refusal_of(&flow.calls)? {
-        return refuse(out, exhaustion, Phase::Effects);
+    let explained = frame.and_then(|frame| frame.call_in(flow));
+    match session.effects.owed(&flow.calls, explained)? {
+        Some(Owed::LinkedFrame) => {
+            all(out, Evidence::Degraded(DegradeCause::FrameLinkedByCall));
+            return Ok(None);
+        }
+        Some(Owed::Quota(exhaustion)) => return refuse(out, exhaustion, Phase::Effects),
+        None => {}
     }
     if let Some(exhaustion) = session.effects.handler_refusal(&session.stubs)? {
         return refuse(out, exhaustion, Phase::Effects);

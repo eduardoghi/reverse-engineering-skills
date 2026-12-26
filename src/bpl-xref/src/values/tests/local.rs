@@ -18,6 +18,10 @@ const LOADS: [u32; 3] = [0x1509, 0x1511, 0x1514];
 /// `push ebp; mov ebp, esp; sub esp, 16; mov [ebp-8], ebx; mov eax, [ebp-8]; call LEAF;
 /// mov eax, [ebp-8]; mov ecx, [eax]; leave; ret`, and a function that writes FS and loads.
 fn holders() -> Vec<u8> {
+    holders_image().build()
+}
+
+fn holders_image() -> Pe {
     let mut pe = Pe::new();
     pe.export("@Unit@Holder$qqrv", HOLDER);
     pe.export("@Unit@Segments$qqrv", SEGMENTS);
@@ -42,7 +46,7 @@ fn holders() -> Vec<u8> {
     ] {
         pe.code(rva, bytes);
     }
-    pe.build()
+    pe
 }
 
 fn at(function: u32, load: u32) -> LocalQuery {
@@ -129,6 +133,92 @@ fn a_load_of_the_frame_has_its_definition() {
     assert_eq!((stats.functions, stats.refused, stats.positions), (1, 0, 1));
     let (answers, ..) = ask_locals(&indexed, u64::MAX, large(), &[at(SEGMENTS, 0x1606)]);
     assert_eq!(answers[0].refusal(), Some(LocalRefusal::Segments));
+}
+
+/// `mov fs:[0], esp; ret`, and `push ebp; mov ebp, esp; sub esp, 16; mov [ebp-8], ebx;
+/// call LINKER; mov eax, [ebp-8]; leave; ret`, besides the functions of [`holders`].
+fn with_a_linked_frame() -> Vec<u8> {
+    const LINKER: u32 = 0x1700;
+    let mut pe = holders_image();
+    pe.export("@Unit@Links$qqrv", LINKS);
+    let end = BASE as u32 + 0x1809 + 5;
+    let mut call = vec![0xe8];
+    call.extend_from_slice(&(BASE as u32 + LINKER).wrapping_sub(end).to_le_bytes());
+    for (rva, bytes) in [
+        (LINKER, &[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3][..]),
+        (0x1800, &[0x55, 0x89, 0xe5, 0x83, 0xec, 0x10]),
+        (0x1806, &[0x89, 0x5d, 0xf8]),
+        (0x1809, &call),
+        (LINKS_LOAD, &[0x8b, 0x45, 0xf8, 0xc9, 0xc3]),
+    ] {
+        pe.code(rva, bytes);
+    }
+    pe.build()
+}
+
+const LINKS: u32 = 0x1800;
+const LINKS_LOAD: u32 = 0x180e;
+
+/// A function that calls a routine that returns with a frame linked has no stack positions and no
+/// definitions, the first time and the next.
+#[test]
+fn a_function_refused_for_a_linked_frame_has_no_positions() {
+    let data = with_a_linked_frame();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let (answers, stats, stop) = ask_locals(&indexed, u64::MAX, large(), &[at(LINKS, LINKS_LOAD)]);
+    let cause = DefEvidence::Degraded(DegradeCause::FrameLinkedByCall);
+    let refusal = Some(LocalRefusal::Evidence(cause));
+    assert_eq!((answers[0].refusal(), stop), (refusal, None));
+    assert_eq!(stats.analysed_again, 0);
+
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut Budget::default()).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let definition = DefinitionQuery {
+        function: va(LINKS),
+        point: Point::Before(va(LINKS_LOAD)),
+        reg: EBX,
+    };
+    for _ in 0..2 {
+        let positions = analysis.locals(&[at(LINKS, LINKS_LOAD)]).unwrap();
+        assert_eq!(positions[0].refusal(), refusal);
+        let definitions = analysis.definitions(&[definition]).unwrap();
+        assert_eq!(definitions.answers[0].evidence(), cause);
+    }
+}
+
+/// Under a cache too small to keep a solution, the positions solve a function again, and only one
+/// that was not refused. No size of the cache gives a position to the refused one.
+#[test]
+fn a_function_refused_for_a_linked_frame_is_not_solved_again() {
+    let data = with_a_linked_frame();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let cause = DefEvidence::Degraded(DegradeCause::FrameLinkedByCall);
+    let (mut again, mut refused_where_again) = (0, 0);
+    for step in 0..400u64 {
+        let limits = CfgLimits {
+            cache_live_bytes: step * 64,
+            ..large()
+        };
+        let (exact, stats, _) = ask_locals(&indexed, u64::MAX, limits, &[at(HOLDER, LOADS[0])]);
+        let solved_again = exact[0].refusal().is_none() && stats.analysed_again == 1;
+        let (answers, stats, _) = ask_locals(&indexed, u64::MAX, limits, &[at(LINKS, LINKS_LOAD)]);
+        assert_eq!(stats.analysed_again, 0, "{step}");
+        match answers[0].refusal() {
+            Some(LocalRefusal::Evidence(DefEvidence::Incomplete(_))) => {}
+            refusal => {
+                assert_eq!(refusal, Some(LocalRefusal::Evidence(cause)), "{step}");
+                refused_where_again += u64::from(solved_again);
+            }
+        }
+        again += u64::from(solved_again);
+    }
+    assert!(
+        again > 0 && refused_where_again > 0,
+        "{again} {refused_where_again}"
+    );
 }
 
 /// The answers are in the order of the queries, a repeated one too, and a spent quota refuses the
