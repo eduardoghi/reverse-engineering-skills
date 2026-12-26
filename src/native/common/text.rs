@@ -49,13 +49,28 @@ pub fn escape(text: &str) -> String {
 }
 
 /// A path or an argument. Each byte that isn't UTF-8 becomes `\udcXX`, the surrogate that Python gives it on Linux. On Windows
-/// a surrogate without its pair is three such bytes.
+/// a surrogate without its pair becomes `\udXXX`, with its own value.
+#[cfg(not(windows))]
 pub fn escape_os(text: &OsStr) -> String {
     let mut out = String::with_capacity(text.len());
     for chunk in text.as_encoded_bytes().utf8_chunks() {
         push(&mut out, chunk.valid());
         for byte in chunk.invalid() {
             let _ = write!(out, "\\udc{byte:02x}");
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub fn escape_os(text: &OsStr) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in char::decode_utf16(std::os::windows::ffi::OsStrExt::encode_wide(text)) {
+        match c {
+            Ok(c) => push(&mut out, c.encode_utf8(&mut [0; 4])),
+            Err(half) => {
+                let _ = write!(out, "\\u{:04x}", half.unpaired_surrogate());
+            }
         }
     }
     out
@@ -136,6 +151,17 @@ mod tests {
         assert_eq!(
             escape_os(OsStr::from_bytes(b"caf\xe9\n\xc3\xa9")),
             "caf\\udce9\\né"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn half_of_a_surrogate_pair_keeps_its_value() {
+        use std::os::windows::ffi::OsStringExt;
+        let text = [0x63, 0xdce9, 0x0a, 0xd83d, 0xde00, 0xd83d];
+        assert_eq!(
+            escape_os(&std::ffi::OsString::from_wide(&text)),
+            "c\\udce9\\n\u{1f600}\\ud83d"
         );
     }
 }

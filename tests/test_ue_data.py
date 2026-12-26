@@ -168,6 +168,18 @@ class LocresTest(Files):
         self.assertEqual(self.ok("ue-locres", path, "OLÁ", "title"),
                          "\tdoor_title\tOld Door\nUI\tgreeting\tOlá\n")
 
+    def test_case_does_not_matter_in_the_middle_of_a_word_either(self):
+        path = self.write("sigma.locres", locres(3).replace(fstring("Olá"), fstring("ΚΟΣΜΟΣ")))
+        for text in ("ΚΟΣ", "κος", "κοσ", "σμος"):
+            with self.subTest(text):
+                self.assertEqual(self.ok("ue-locres", path, text), "UI\tgreeting\tΚΟΣΜΟΣ\n")
+
+    def test_a_text_that_is_not_unicode_is_refused(self):
+        # On Linux this is how Python holds the byte E9, which isn't UTF-8 on its own.
+        code, out, err = run("ue-locres", self.write("f.locres", locres(1)), "door", "\udce9")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("a text to look for isn't valid Unicode: \\udce9", err)
+
     def test_bytes_after_the_end(self):
         code, out, err = run("ue-locres", self.write("zeros.locres", bytes(4096)))
         self.assertEqual((code, out), (1, ""))
@@ -184,9 +196,149 @@ class LocresTest(Files):
         head = LOCRES_MAGIC + b"\x02"
         data = head + struct.pack("<q", len(head) + 8 + len(body)) + body + struct.pack("<I", 0)
         code, out, err = run("ue-locres", self.write("astray.locres", data))
-        self.assertEqual((code, out.count("\n")), (0, 25), err)
+        self.assertEqual((code, out.count("\n")), (1, 25), err)
         self.assertEqual(err.count("points past the text table"), 20)
         self.assertIn("25 entries point past the text table, and only the first 20 are named", err)
+
+    def index_of_greeting(self, data, index):
+        entry = fstring("greeting") + struct.pack("<I", 0x9ABC)
+        self.assertEqual(data.count(entry + struct.pack("<i", 2)), 1)
+        return data.replace(entry + struct.pack("<i", 2), entry + struct.pack("<i", index))
+
+    def test_an_entry_without_its_text_is_an_error_after_the_others(self):
+        for version in (1, 2, 3):
+            for index in (3, -1):
+                path = self.write("astray.locres", self.index_of_greeting(locres(version), index))
+                for texts, kept in (((), self.EXPECTED.replace("Olá", "")), (("old",), "\tdoor_title\tOld Door\n"),
+                                    # Its text could have this one.
+                                    (("olá",), "")):
+                    with self.subTest(version=version, index=index, texts=texts):
+                        code, out, err = run("ue-locres", path, *texts)
+                        self.assertEqual((code, out), (1, kept))
+                        self.assertIn("ue-locres: greeting points past the text table\n", err)
+
+    def test_a_long_key_is_cut_in_its_message(self):
+        for size, shown in ((256, "k" * 256), (257, "k" * 256 + "...")):
+            with self.subTest(size=size):
+                body = struct.pack("<I", 1) + fstring("") + struct.pack("<I", 1) + fstring("k" * size) + struct.pack("<Ii", 0, 5)
+                head = LOCRES_MAGIC + b"\x01"
+                data = head + struct.pack("<q", len(head) + 8 + len(body)) + body + struct.pack("<I", 0)
+                code, _, err = run("ue-locres", self.write("key.locres", data))
+                self.assertEqual((code, err), (1, f"ue-locres: {shown} points past the text table\n"))
+
+    def references(self, data, *counts):
+        """The file with these reference counts in place of the ones of its texts."""
+        head, table = data[:(at := struct.unpack_from("<q", data, 17)[0])], data[at:]
+        for text, count in zip(("Old Door", "Push\tthe door\nslowly", "Olá"), counts, strict=True):
+            old = fstring(text) + struct.pack("<i", 1)
+            self.assertEqual(table.count(old), 1)
+            table = table.replace(old, fstring(text) + struct.pack("<i", count))
+        return head + table
+
+    def test_texts_that_no_entry_uses_are_reported(self):
+        # Version 1 has no reference counts, and in the others the file itself says that nothing uses it.
+        for data in (self.index_of_greeting(locres(1), 0),
+                     self.references(self.index_of_greeting(locres(3), 0), 2, 1, 0),
+                     self.references(self.index_of_greeting(locres(3), 0), 2, 1, -1)):
+            path = self.write("unused.locres", data)
+            code, out, err = run("ue-locres", path)
+            self.assertEqual((code, out), (0, self.EXPECTED.replace("Olá", "Old Door")))
+            self.assertEqual(err, f"ue-locres: {path}: 1 texts of the table are not shown, since no entry uses them\n")
+
+    def test_a_text_with_fewer_entries_than_its_reference_count_is_an_error(self):
+        message = "1 texts have fewer entries than their reference count, so some are missing or have another text\n"
+        for version in (2, 3):
+            path = self.write("moved.locres", self.index_of_greeting(locres(version), 0))
+            for texts, kept in (((), self.EXPECTED.replace("Olá", "Old Door")), (("olá",), "")):
+                with self.subTest(version=version, texts=texts):
+                    code, out, err = run("ue-locres", path, *texts)
+                    self.assertEqual((code, out, err), (1, kept, f"ue-locres: {path}: {message}"))
+
+    def test_a_text_with_more_entries_than_its_reference_count_is_reported(self):
+        # Two entries share a text, and a tool that doesn't count wrote 1 for it.
+        for counts in ((1, 1, 0), (-1, -1, 0)):
+            path = self.write("shared.locres", self.references(self.index_of_greeting(locres(3), 0), *counts))
+            code, out, err = run("ue-locres", path)
+            self.assertEqual((code, out), (0, self.EXPECTED.replace("Olá", "Old Door")))
+            self.assertIn(f"{1 if counts[0] == 1 else 2} texts have more entries than their reference count\n", err)
+
+    def test_entries_that_a_damaged_count_leaves_out_are_an_error(self):
+        for version in (1, 2, 3):
+            good = locres(version)
+            namespaces = 25 if version == 1 else 29
+            for texts in ((), ("olá",)):
+                with self.subTest(version=version, texts=texts):
+                    path = self.write("count.locres", good[:namespaces] + bytes(4) + good[namespaces + 4:])
+                    code, out, err = run("ue-locres", path, *texts)
+                    self.assertEqual((code, out), (1, ""), err)
+                    self.assertIn("those bytes before the text table look like entries that a damaged count left out\n", err)
+        # The number of entries is the only sign when the ones left out share their texts with others and nothing counted
+        # the references.
+        shared = self.references(self.index_of_greeting(locres(3), 0), 1, 1, 0)
+        table = struct.unpack_from("<q", shared, 17)[0]
+        shared = shared[:table] + struct.pack("<I", 2) + shared[table + 4:-len(fstring("Olá") + bytes(4))]
+        self.assertEqual(run("ue-locres", self.write("shared.locres", shared))[0], 0)
+        path = self.write("shared.locres", shared[:29] + struct.pack("<I", 1) + shared[33:])
+        code, out, err = run("ue-locres", path)
+        self.assertEqual((code, out.count("\n")), (1, 2), err)
+        self.assertIn("the file declares 3 entries and has 2\n", err)
+        self.assertIn("a damaged count left out\n", err)
+        # Here the reference count is the only sign.
+        counted = self.references(self.index_of_greeting(locres(3), 0), 2, 1, 0)
+        counted = counted[:table] + struct.pack("<I", 2) + counted[table + 4:-len(fstring("Olá") + bytes(4))]
+        self.assertEqual(run("ue-locres", self.write("counted.locres", counted))[0], 0)
+        path = self.write("counted.locres", counted[:25] + struct.pack("<II", 2, 1) + counted[33:])
+        code, out, err = run("ue-locres", path)
+        self.assertEqual((code, out.count("\n")), (1, 2), err)
+        self.assertNotIn("the file declares", err)
+        self.assertIn("a damaged count left out\n", err)
+
+    def test_entries_left_out_of_version_1_are_an_error_when_others_have_their_text(self):
+        good = self.index_of_greeting(locres(1), 0)
+        table = struct.unpack_from("<q", good, 17)[0]
+        shared = good[:table] + struct.pack("<I", 2) + good[table + 4:-len(fstring("Olá"))]
+        self.assertEqual(run("ue-locres", self.write("shared.locres", shared))[0], 0)
+        code, out, err = run("ue-locres", self.write("shared.locres", shared[:25] + struct.pack("<I", 1) + shared[29:]))
+        self.assertEqual((code, out.count("\n")), (1, 2), err)
+        self.assertIn("a damaged count left out\n", err)
+
+    def test_zeros_before_the_text_table_are_not_entries(self):
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                good = locres(version)
+                table = struct.unpack_from("<q", good, 17)[0]
+                unused = fstring("Unused") + (bytes(4) if version >= 2 else b"")
+                texts = struct.unpack_from("<I", good, table)[0]
+                data = (good[:17] + struct.pack("<q", table + 15) + good[25:table] + bytes(15)
+                        + struct.pack("<I", texts + 1) + good[table + 4:] + unused)
+                code, out, err = run("ue-locres", self.write("zeros.locres", data))
+                self.assertEqual((code, out), (0, self.EXPECTED), err)
+                self.assertIn("1 texts of the table are not shown", err)
+
+    def test_bytes_before_the_text_table_are_reported(self):
+        # The reference counts of version 2 say that no entry is missing, however many bytes there are.
+        for version, extra in ((1, b"extra"), (2, b"more than an entry"), (3, b"more than an entry")):
+            with self.subTest(version=version):
+                good = locres(version)
+                table = struct.unpack_from("<q", good, 17)[0]
+                bad = good[:17] + struct.pack("<q", table + len(extra)) + good[25:table] + extra + good[table:]
+                code, out, err = run("ue-locres", self.write("gap.locres", bad))
+                self.assertEqual((code, out), (0, self.EXPECTED))
+                self.assertIn(f"{len(extra)} bytes between the entries and the text table are ignored", err)
+
+    def test_strings_that_unreal_does_not_write_are_reported(self):
+        def wide(text):
+            raw = text.encode("utf-16-le", "surrogatepass") + b"\0\0"
+            return struct.pack("<i", -(len(raw) // 2)) + raw
+
+        for string, shown, found in ((struct.pack("<i", 4) + b"Ol\xe1\0", "Olá", 1), (wide("Ol\ud83d"), "Ol\\xd83d", 1),
+                                     (wide("\udc00\ud83dx"), "\\xdc00\\xd83dx", 1), (wide("Ol\U0001f600"), "Ol\U0001f600", 0)):
+            for version in (0, 3):
+                with self.subTest(shown=shown, version=version):
+                    data = locres(version).replace(fstring("Olá"), string)
+                    code, out, err = run("ue-locres", self.write("odd.locres", data))
+                    self.assertEqual((code, out), (0, self.EXPECTED.replace("Olá", shown)))
+                    self.assertEqual(err.count("1 strings are neither ASCII nor valid UTF-16"), found, err)
 
     def test_truncated(self):
         code, _, err = run("ue-locres", self.write("t.locres", locres(0)[:-5]))
@@ -201,7 +353,6 @@ class LocresTest(Files):
                 code, _, err = run("ue-locres", self.write("off.locres", bad))
                 self.assertEqual(code, 1)
                 self.assertIn(f"string table offset {offset} is outside the file", err)
-
 
     def test_text_table_overlapping_the_entries(self):
         good = locres(3)

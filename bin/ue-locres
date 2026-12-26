@@ -11,19 +11,42 @@ Reads the legacy format, which has no magic number, and the versions that
 start with a magic number and a version byte: 1 keeps the texts in a table
 at the end of the file, 2 and 3 also store a hash before each namespace and
 key, the number of entries and a reference count for each text. The table has
-to start after the entries and every text has to end with its terminator. A
-number of entries that doesn't match the entries, which Unreal only uses to
-reserve memory, and an index past the table are reported and don't stop it.
-Bytes after the end are reported too, and make a file with no magic number
-unreadable, since nothing else says that it is a .locres.
+to start after the entries and every text has to end with its terminator.
+
+An entry whose text isn't in the file, because its index is past the table,
+prints with no text, and the exit code is 1 after everything is printed. It is
+also 1 when a text has fewer entries than its reference count, since some are
+then missing or point at another text, and when the bytes between the entries
+and the table look like entries that a damaged count left out. That is when they
+aren't all zero and no entry uses some text or the file says that it has more
+entries. In version 1, which has neither count, bytes enough for one entry do.
+
+What else doesn't add up in a file that can be read is reported on stderr and
+doesn't change the exit code. That is a number of entries that doesn't match
+the entries, which Unreal only uses to reserve memory, texts of the table that
+no entry uses, texts with more entries than their reference count, which some
+tools write as 1, strings that are neither ASCII nor valid UTF-16, which print
+as Latin-1 or with escapes such as \\xd800, and bytes that nothing describes,
+before the table or at the end. Bytes at the end of a file with no magic
+number make it unreadable, since nothing else says that it is a .locres.
+
+Exit codes:
+  0    every entry was printed with its text, or every one that has TEXT
+  1    the file can't be read or isn't a .locres, or entries or their texts
+       are missing from what it has
+  2    the command line is wrong
+  141  the reader of the output stopped early
 """
 import argparse
+import collections
 import os
 import struct
 import sys
 
 MAGIC = struct.pack("<4I", 0x7574140E, 0xFC034A67, 0x9D90154A, 0x1B7F37C3)
 NAMED = 20  # entries past the text table that get a line of their own
+NAMED_KEY = 256  # characters of their key in it
+SMALLEST = 12  # bytes of an entry with no key in version 1
 LATEST = 3
 
 
@@ -35,6 +58,7 @@ class Reader:
     def __init__(self, data, pos=0):
         self.data = data
         self.pos = pos
+        self.odd = 0  # strings that Unreal doesn't write
 
     def take(self, n):
         if n < 0 or self.pos < 0 or self.pos + n > len(self.data):
@@ -54,7 +78,9 @@ class Reader:
         return n
 
     def fstring(self):
-        """An FString, whose signed length counts the terminator and is negative for UTF-16."""
+        """An FString, whose signed length counts the terminator and is negative for UTF-16.
+
+        Unreal keeps in 8 bits only what is ASCII. Half of a surrogate pair stays in the text, and prints as an escape."""
         at = self.pos
         n = self.unpack("<i")
         if n == 0:
@@ -63,11 +89,17 @@ class Reader:
         end = b"\0" if n > 0 else b"\0\0"
         if raw[-len(end):] != end:
             raise Truncated(f"string at {at} has no terminator")
-        return raw[:-len(end)].decode("latin-1") if n > 0 else raw[:-2].decode("utf-16-le", "replace")
+        raw = raw[:-len(end)]
+        try:
+            return raw.decode("ascii" if n > 0 else "utf-16-le")
+        except UnicodeDecodeError:
+            self.odd += 1
+            return raw.decode("latin-1") if n > 0 else raw.decode("utf-16-le", "surrogatepass")
 
 
 def read_locres(data):
-    """Return (version, [(namespace, key, text)], warnings)."""
+    """Return ([(namespace, key, text)], warnings, what the entries and the table don't have of each other, and whether
+    that means that entries or their texts are missing)."""
     r = Reader(data)
     version = 0
     if data[:16] == MAGIC:
@@ -79,7 +111,7 @@ def read_locres(data):
     if offset != -1 and not 0 <= offset < len(data):
         raise Truncated(f"string table offset {offset} is outside the file")
     declared = r.unpack("<I") if version >= 2 else None
-    entries, warnings = [], []
+    entries, warnings, unmatched, missing = [], [], [], False
     for _ in range(r.count()):
         if version >= 2:
             r.unpack("<I")  # namespace hash
@@ -95,28 +127,69 @@ def read_locres(data):
         warnings.append(f"the file declares {declared} entries and has {len(entries)}")
     if version >= 1:
         # Unreal writes the text table after the entries, so one that starts earlier overlaps them.
-        table = []
+        table, references, gap = [], [], b""
+        end = r.pos
         if offset != -1:
-            if offset < r.pos:
-                raise Truncated(f"string table offset {offset} overlaps the entries, which end at {r.pos}")
-            t = Reader(data, offset)
-            for _ in range(t.count()):
-                table.append(t.fstring())
+            if offset < end:
+                raise Truncated(f"string table offset {offset} overlaps the entries, which end at {end}")
+            gap = data[end:offset]
+            if gap:
+                warnings.append(f"{len(gap)} bytes between the entries and the text table are ignored")
+            r.pos = offset
+            for _ in range(r.count()):
+                table.append(r.fstring())
                 if version >= 2:
-                    t.unpack("<i")  # reference count
+                    references.append(r.unpack("<i"))
+        unmatched, missing = compare(len(table), references, [i for _, _, i in entries],
+                                     gap, declared is not None and declared > len(entries))
         entries = [(ns, key, table[i] if 0 <= i < len(table) else None) for ns, key, i in entries]
     # Without a magic number a block of zeros would read as an empty file.
-    left = len(data) - (t.pos if version >= 1 and offset != -1 else r.pos)
+    left = len(data) - r.pos
     if left and data[:16] != MAGIC:
         raise ValueError(f"{left} bytes are left after the entries of a file with no magic number")
     if left:
         warnings.append(f"{left} bytes after the end of the data are ignored")
-    return version, entries, warnings
+    if r.odd:
+        warnings.append(f"{r.odd} strings are neither ASCII nor valid UTF-16, and print as Latin-1 or with escapes")
+    return entries, warnings, unmatched, missing
+
+
+def compare(texts, references, indexes, gap, declares_more):
+    """What the entries, by the indexes of their texts, and the text table don't have of each other, and whether that
+    means that entries or their texts are missing. Version 1 has no reference counts, so there the bytes before the table
+    are the only sign of entries that share their texts with others."""
+    uses = collections.Counter(indexes)
+    fewer = more = unused = 0
+    for i in range(texts):
+        expected = references[i] if references else uses[i]
+        if uses[i] < expected:
+            fewer += 1
+        elif not uses[i]:
+            unused += 1
+        elif uses[i] > expected:
+            more += 1
+    uncounted = not references and len(gap) >= SMALLEST
+    if any(gap) and (fewer or unused or declares_more or uncounted):
+        return ["those bytes before the text table look like entries that a damaged count left out"], True
+    lines = []
+    if fewer:
+        lines.append(f"{fewer} texts have fewer entries than their reference count, so some are missing or have another text")
+    elif more:
+        lines.append(f"{more} texts have more entries than their reference count")
+    if unused:
+        lines.append(f"{unused} texts of the table are not shown, since no entry uses them")
+    return lines, fewer > 0
 
 
 def escape(text):
     special = {"\t": "\\t", "\n": "\\n", "\r": "\\r", "\\": "\\\\"}
     return "".join(special.get(c, c if c.isprintable() else f"\\x{ord(c):02x}") for c in text)
+
+
+def fold(text):
+    """The text with no difference of case. The lower case of a word ends with another sigma, and the end of a text to
+    look for can be in the middle of a word."""
+    return text.lower().replace("ς", "σ")
 
 
 def main():
@@ -126,29 +199,36 @@ def main():
     ap.add_argument("file")
     ap.add_argument("texts", nargs="*", metavar="text", help="keep entries whose key or text contains it")
     args = ap.parse_args()
+    for text in args.texts:
+        if any("\ud800" <= c <= "\udfff" for c in text):
+            ap.error(f"a text to look for isn't valid Unicode: {text}")
     try:
         data = open(args.file, "rb").read()
-        _version, entries, warnings = read_locres(data)
+        entries, warnings, unmatched, missing = read_locres(data)
     except OSError as e:
         sys.exit(f"ue-locres: {e}")
-    except (Truncated, ValueError, UnicodeDecodeError) as e:
+    except (Truncated, ValueError) as e:
         sys.exit(f"ue-locres: {args.file}: not a readable locres ({e})")
     for warning in warnings:
         print(f"ue-locres: {args.file}: {warning}", file=sys.stderr)
-    wanted = [t.lower() for t in args.texts]
+    wanted = [fold(t) for t in args.texts]
     astray = 0
     for namespace, key, text in entries:
         if text is None:
             text = ""
             astray += 1
             if astray <= NAMED:
-                print(f"ue-locres: {escape(key)} points past the text table", file=sys.stderr)
-        if wanted and not any(w in key.lower() or w in text.lower() for w in wanted):
+                shown = escape(key[:NAMED_KEY]) + ("..." if len(key) > NAMED_KEY else "")
+                print(f"ue-locres: {shown} points past the text table", file=sys.stderr)
+        if wanted and not any(w in fold(key) or w in fold(text) for w in wanted):
             continue
         print(f"{escape(namespace)}\t{escape(key)}\t{escape(text)}")
     if astray > NAMED:
         print(f"ue-locres: {args.file}: {astray} entries point past the text table, and only the first {NAMED} are named",
               file=sys.stderr)
+    for line in unmatched:
+        print(f"ue-locres: {args.file}: {line}", file=sys.stderr)
+    return 1 if astray or missing else 0
 
 
 def reader_stopped(error):

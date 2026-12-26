@@ -4,6 +4,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+/// Where a tool prints. `io::Stdout` says that a write worked when stdout is only open for reading, and a file of its own says
+/// that it failed. It has no buffer.
+#[cfg(unix)]
+pub fn stdout() -> io::Result<File> {
+    use std::os::fd::AsFd;
+    io::stdout().as_fd().try_clone_to_owned().map(File::from)
+}
+
+/// Where a tool prints. On Windows `io::Stdout` tells of that error, and only it writes UTF-8 to a console.
+#[cfg(not(unix))]
+pub fn stdout() -> io::Result<io::Stdout> {
+    Ok(io::stdout())
+}
+
 /// Writes a file with what `fill` puts in it. When that fails, the file goes away, unless it was there before.
 ///
 /// `input` is still read, so it can't be written over, by any of its names. `failed` turns an error of opening the file into the
