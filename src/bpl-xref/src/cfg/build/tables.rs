@@ -26,7 +26,8 @@ struct Incoming {
     /// another function.
     transfers: Vec<u32>,
     /// The other addresses that the kept instructions hold, as many times as
-    /// they do.
+    /// they do. Every repetition pays its share of the sort, so a flow that
+    /// holds tens of thousands of them may lose its table to the quota.
     held: Vec<u32>,
     bytes: u64,
 }

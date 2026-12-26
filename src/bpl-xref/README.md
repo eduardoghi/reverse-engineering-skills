@@ -1237,16 +1237,29 @@ branch, of a structure, or the entry, nor of a direct jump or call that leaves
 for another function or goes through a far pointer. Its address may not be a
 32-bit constant of a kept instruction either, as in `push imm32`,
 `mov [m], imm32` and `lea reg, [disp32]`, since a `ret` or an indirect call may
-go there. Only what the flow itself holds is checked, so these ways in do not
-refuse the bound:
+go there. Only what the flow itself holds is checked, so other ways in do not
+refuse the bound. The map of `case` has a line of evidence about these:
+
+- the code after an interrupt, a trap, a transaction start (`xbegin`) or a far
+  jump, the handler of a frame that the flow does not recognize, and another
+  function that the flow jumps to;
+- an address inside an instruction of the chain, which leaves the flow in
+  `StructuralConflict`.
+
+Nothing in the map tells about these, unless the flow also has one of the above:
 
 - an address that the program calculates or reads from data;
-- code that the flow does not hold, as another function or what a jump through a
-  far pointer reaches, and that jumps, calls or falls into the middle of the
-  chain;
-- another function that starts there;
-- an address inside an instruction of the chain, which leaves the flow in
-  `StructuralConflict` instead.
+- code that a call of the flow reaches, near or far, and any other function that
+  `case` did not compare as an owner of the jump, when it jumps, calls or falls
+  into the middle of the chain or starts there;
+- code whose address the flow holds and does not explore, as with a `push` of it
+  followed by `ret`, `retf` or `iretd`;
+- the handler of a frame that is linked without a write through `fs`, that is
+  linked inside a recognized frame, where the write looks like its unlinking, or
+  that a called routine opens and the flow does not unlink;
+- the code after a call to a routine that is taken as one that does not return,
+  and does;
+- the code after a fault that the handler of another function resumes.
 
 The accepted bounds are these:
 
@@ -1848,6 +1861,18 @@ answers depend on the set of addresses and the budget, not on their order.
   there that it does not explore) or a start that was not examined (the
   search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
   path left open) gives its table under `evidence: flow is partial`.
+- An exact flow does not follow the code after an interrupt (`int`, `into`), a
+  trap (`int3`, `ud2`) or a transaction start, nor the handler of an exception
+  frame that it does not recognize, nor where a far `jmp` goes, nor another
+  function that a `jmp` or a `jcc` goes to. The program may go on there and come
+  back to the table jump with a value past the bound. The map then carries the
+  line `evidence: the flow of 0x... does not follow ...`, with the first of
+  these that the flow has (`Flow::unfollowed`). The flow stays exact for its
+  owner, its fingerprint and the other commands, and a jump to another function
+  does not prevent it from being exhaustive (`Flow::exhaustive`) either. A Delphi
+  constructor that unlinks the frame of `ClassCreate` gives the line too. A far
+  `call` returns, so it adds none. A map without the line may still have other
+  ways in, which [Jump tables](#jump-tables) lists.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every

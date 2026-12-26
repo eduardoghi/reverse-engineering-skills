@@ -227,6 +227,21 @@ pub enum FlowStatus {
     Failed(FlowFailure),
 }
 
+/// What a flow has and does not follow, though the program may go on there and
+/// come back to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unfollowed {
+    /// The code after an instruction that [`FlowMetrics::traps`] counts.
+    Trap,
+    /// The handler of a frame that [`FlowMetrics::frame_orphans`] shows.
+    Frame,
+    /// Where an unresolved reference that is no call and no jump to another
+    /// function leads.
+    Reference(UnresolvedReason),
+    /// Another function that a direct jump of the flow goes to.
+    OtherFunction,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FlowMetrics {
     pub instructions: u32,
@@ -618,19 +633,38 @@ impl Flow {
         options.include_exceptions
             && options.include_jump_tables
             && self.status == FlowStatus::Complete
-            && self.metrics.frame_orphans == 0
-            && self.metrics.traps == 0
-            && self.unresolved.iter().all(|edge| {
-                edge.reason == UnresolvedReason::TargetFunction
-                    || self
-                        .calls
-                        .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
-                        .is_ok_and(|at| self.calls[at].kind == CallKind::Unresolved(edge.reason))
-            })
+            && matches!(self.unfollowed(), None | Some(Unfollowed::OtherFunction))
     }
 
-    /// Upper bound of the work of `exhaustive`, one binary search over the
-    /// calls for every unresolved reference, charged before it runs.
+    /// The first thing that the flow does not follow, in the order of
+    /// [`Unfollowed`]. `OtherFunction` means that there is nothing else, and
+    /// does not prevent the flow from being exhaustive, which also depends on
+    /// its status and its options.
+    pub fn unfollowed(&self) -> Option<Unfollowed> {
+        if self.metrics.traps > 0 {
+            return Some(Unfollowed::Trap);
+        }
+        if self.metrics.frame_orphans > 0 {
+            return Some(Unfollowed::Frame);
+        }
+        let mut other_function = None;
+        for edge in &self.unresolved {
+            if edge.reason == UnresolvedReason::TargetFunction {
+                other_function = Some(Unfollowed::OtherFunction);
+            } else if !self
+                .calls
+                .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
+                .is_ok_and(|at| self.calls[at].kind == CallKind::Unresolved(edge.reason))
+            {
+                return Some(Unfollowed::Reference(edge.reason));
+            }
+        }
+        other_function
+    }
+
+    /// Upper bound of the work of `exhaustive` and of `unfollowed`, one binary
+    /// search over the calls for every unresolved reference, charged before
+    /// each one runs.
     pub fn exhaustive_work(&self) -> u64 {
         (self.unresolved.len() as u64).saturating_mul(search_work(self.calls.len()))
     }
