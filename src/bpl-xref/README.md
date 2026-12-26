@@ -2831,7 +2831,8 @@ interface of the files, so such a call has candidates and no target.
   is counted on standard error with the limit, and the exit status is 2. Fewer sites in a run do not
   change that. A caller whose flow a limit cut is not counted, since the answer says that it lacks
   a caller or the type. A routine called whose flow a limit cut leaves the answer `incomplete`
-  ([Local dataflow](#local-dataflow)).
+  ([Local dataflow](#local-dataflow)). Neither the text nor the JSON says which calls without a
+  function are in that count, and the line gives only the lowest address of all that it counts.
 - After all of that, the second examination ([Location queries](#location-queries)) looks for the
   function of each
   site that has none, and what it finds goes through all of the above. It supposes `called-start`,
@@ -3169,9 +3170,10 @@ other than the one of the call, as after `add dword [esp], 5`, goes to another p
 function, and is taken to return linked too. That is seen only in a routine that makes no call,
 leaves only by `ret` and has no instruction of unknown effects, as `in` or `enter`, and only when
 it writes a known address over the one of the call, or adds a constant of a byte to that whole
-dword or takes one from it. After any other change the `ret` is taken to go back to the call, as
-after an `adc`, a write of one byte of the address, a sum made in a loop, a write through an
-address that the routine received or one that the dataflow does not know.
+dword or takes one from it. Even then it may go unseen, as after `pushad`, an `and esp` or a write
+through a copy of ESP. After any other change the `ret` is taken to go back to the call, as after
+an `adc`, a write of one byte of the address, a sum made in a loop, a write through an address
+that the routine received or one that the dataflow does not know.
 
 The body of a routine that calls one that may link proves nothing either, so who calls it
 takes the default. One that calls a routine that returns to another place is read as any other.
