@@ -32,6 +32,7 @@
 mod definitions;
 mod exposure;
 mod frame;
+mod locals;
 mod notes;
 
 pub(super) use frame::notes_of;

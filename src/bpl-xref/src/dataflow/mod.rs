@@ -66,11 +66,7 @@ mod census;
 mod defs;
 mod domain;
 mod effects;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no command asks for the stack positions yet")
-)]
-mod frame;
+pub(crate) mod frame;
 mod hypotheses;
 pub(crate) mod points;
 mod solve;

@@ -25,7 +25,8 @@
 //! # Cost
 //!
 //! Two walks over the operations and the events, one to count the graph and one to build it, and
-//! at most two visits of each edge.
+//! at most two visits of each edge. The first walk pays for each value before it joins it, and
+//! what it paid, but for the edges, is the most of any later walk. An edge is paid when it is visited.
 
 use std::ops::RangeInclusive;
 
@@ -94,6 +95,8 @@ impl Code<'_> {
 /// The values that [`step`] calculates with, classes or nodes of the graph.
 pub(crate) trait Values {
     type Of: Copy;
+    /// Whether `units` of work are paid. The walk stops where they are not.
+    fn pay(&mut self, units: u64) -> bool;
     fn class(&self, class: Class) -> Self::Of;
     fn map(&self, value: Self::Of, map: Map) -> Self::Of;
     fn join(&mut self, one: Self::Of, other: Self::Of) -> Self::Of;
@@ -163,11 +166,11 @@ pub(crate) struct Step<'a, Of> {
     pub before: [Of; GPRS],
     /// What the operation reads from the memory.
     pub loaded: Of,
+    #[cfg_attr(not(test), expect(dead_code, reason = "only the tests compare it"))]
     pub after: [Of; GPRS],
 }
 
 /// Goes over the operations of `block` from `regs`, and gives what the registers hold after it.
-/// At most what [`Size`] says of the block.
 pub(crate) fn walk<V: Values>(
     code: Code<'_>,
     shared: bool,
@@ -181,6 +184,9 @@ pub(crate) fn walk<V: Values>(
     for op in block.first_op..block.first_op + block.ops {
         let count = rest.iter().take_while(|event| event.op == op).count();
         let events = &rest[..count];
+        if !values.pay(1 + count as u64) {
+            break;
+        }
         spend(1 + count as u64);
         let (after, loaded) = step(code, shared, op as usize, events, &regs, values);
         see(&Step {
@@ -381,28 +387,11 @@ fn step<V: Values>(
     (after, loaded)
 }
 
-/// Joins of [`step`], and one unit more.
-fn step_work(op: &Op) -> u64 {
-    match *op {
-        // Each of the two loads has at most three registers in its address.
-        Op::Generic {
-            reads,
-            writes,
-            partial,
-            ..
-        } => 9 + u64::from(reads.count_ones()) + 2 * u64::from((writes | partial).count_ones()),
-        // Each load is through ESP.
-        Op::PopAll { .. } => 17,
-        Op::Lea { .. } => 3,
-        // The address, the load and the value.
-        _ => 6,
-    }
-}
-
 /// What the reached blocks have.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Size {
-    /// Most work of a walk over all of them.
+pub(crate) struct Size {
+    /// The work of a walk over all of them that builds the graph, but for its edges. No other
+    /// walk does more.
     pub work: u64,
     /// The exits, and what closes a record.
     pub exits: u64,
@@ -412,37 +401,24 @@ pub(super) struct Size {
 
 fn measure(code: Code<'_>, meter: &mut dyn Meter) -> Result<Size, Exhaustion> {
     let mut size = Size::default();
-    let mut lookups = 0;
     for block in code.reached() {
         let events = code.events.of(block);
         let block = &code.program.blocks[block];
         meter.charge(u64::from(block.ops) + events.len() as u64)?;
         spend(u64::from(block.ops) + events.len() as u64);
-        size.work += 2 * events.len() as u64;
-        size.work += code.program.ops(block).iter().map(step_work).sum::<u64>();
         for event in events {
             match event.kind {
-                EventKind::Read { spot, size: bytes }
-                | EventKind::Write {
-                    spot, size: bytes, ..
-                } => {
-                    for offset in offsets(spot) {
-                        let cells = cells(offset, bytes);
-                        let count = (cells.end() - cells.start() + 1) as usize;
-                        // Each dword found may be joined.
-                        size.work += 2 * count as u64;
-                        lookups += 1;
-                        if matches!(event.kind, EventKind::Read { .. }) {
-                            size.reads += count;
-                        }
-                    }
+                EventKind::Read { spot, size: bytes } => {
+                    let all = offsets(spot).map(|offset| cells(offset, bytes));
+                    size.reads += all
+                        .map(|cells| (cells.end() - cells.start() + 1) as usize)
+                        .sum::<usize>();
                 }
                 EventKind::Exit { .. } | EventKind::Close { .. } => size.exits += 1,
                 _ => {}
             }
         }
     }
-    size.work += lookups * search_work(size.reads);
     Ok(size)
 }
 
@@ -460,6 +436,7 @@ pub(crate) struct Classes {
 }
 
 impl Classes {
+    #[cfg(test)]
     pub(crate) fn entry(&self, block: usize) -> &[Class; GPRS] {
         &self.entry[block]
     }
@@ -468,7 +445,7 @@ impl Classes {
         self.shared
     }
 
-    pub(super) fn size(&self) -> Size {
+    pub(crate) fn size(&self) -> Size {
         self.size
     }
 
@@ -496,6 +473,11 @@ impl Classes {
     }
 }
 
+/// Most work of [`listed`].
+fn listed_work(sorted: &[i32], cells: &RangeInclusive<i32>) -> u64 {
+    search_work(sorted.len()) + (cells.end() - cells.start() + 1) as u64
+}
+
 /// The part of `sorted` in `cells`.
 fn listed(sorted: &[i32], cells: &RangeInclusive<i32>) -> std::ops::Range<usize> {
     let start = sorted.partition_point(|cell| {
@@ -512,6 +494,11 @@ fn listed(sorted: &[i32], cells: &RangeInclusive<i32>) -> std::ops::Range<usize>
 
 impl Values for &Classes {
     type Of = Class;
+
+    // Who walks paid for [`Size::work`].
+    fn pay(&mut self, _units: u64) -> bool {
+        true
+    }
 
     fn class(&self, class: Class) -> Class {
         class
@@ -564,6 +551,11 @@ const NONE: u32 = u32::MAX;
 
 /// The graph, or only its size while `first` is empty.
 struct Graph<'a> {
+    meter: &'a mut dyn Meter,
+    /// The work of the walk, paid to `meter` until `stopped`, or before it when the graph has
+    /// room for its edges.
+    work: u64,
+    stopped: Option<Exhaustion>,
     cells: &'a [i32],
     blocks: usize,
     nodes: usize,
@@ -574,8 +566,11 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn new(blocks: usize, cells: &'a [i32]) -> Self {
+    fn new(blocks: usize, cells: &'a [i32], meter: &'a mut dyn Meter) -> Self {
         Graph {
+            meter,
+            work: 0,
+            stopped: None,
             cells,
             blocks,
             nodes: CONSTANTS.len() + blocks * GPRS + cells.len(),
@@ -594,6 +589,9 @@ impl<'a> Graph<'a> {
     }
 
     fn edge(&mut self, from: Term, to: usize) {
+        if !self.pay(1) {
+            return;
+        }
         spend(1);
         self.count += 1;
         if let Some(first) = self.first.get_mut(from.node as usize) {
@@ -642,6 +640,14 @@ const HANDLER: [Class; GPRS] = {
 impl Values for Graph<'_> {
     type Of = Term;
 
+    fn pay(&mut self, units: u64) -> bool {
+        if self.first.is_empty() && self.stopped.is_none() {
+            self.stopped = self.meter.charge(units).err();
+        }
+        self.work += units;
+        self.stopped.is_none()
+    }
+
     fn class(&self, class: Class) -> Term {
         Term::class(class)
     }
@@ -656,6 +662,9 @@ impl Values for Graph<'_> {
     }
 
     fn join(&mut self, one: Term, other: Term) -> Term {
+        if !self.pay(1) {
+            return one;
+        }
         spend(1);
         let (none, all) = (Term::class(Class::Foreign), Term::class(Class::Own));
         if one == other || other == none || one == all {
@@ -676,6 +685,9 @@ impl Values for Graph<'_> {
 
     fn read(&mut self, cells: RangeInclusive<i32>) -> Term {
         let mut all = Term::class(Class::Foreign);
+        if !self.pay(listed_work(self.cells, &cells)) {
+            return all;
+        }
         for at in listed(self.cells, &cells) {
             let cell = Term {
                 node: self.cell(at) as u32,
@@ -687,7 +699,7 @@ impl Values for Graph<'_> {
     }
 
     fn write(&mut self, cells: RangeInclusive<i32>, value: Term) {
-        if value != Term::class(Class::Foreign) {
+        if value != Term::class(Class::Foreign) && self.pay(listed_work(self.cells, &cells)) {
             for at in listed(self.cells, &cells) {
                 self.edge(value, self.cell(at));
             }
@@ -703,7 +715,7 @@ pub(crate) fn classes(
     meter: &mut dyn Meter,
 ) -> Result<Classes, Exhaustion> {
     let blocks = code.program.blocks.len();
-    let size = measure(code, meter)?;
+    let mut size = measure(code, meter)?;
     meter.charge(size.reads as u64 + sort_work(size.reads))?;
     let held =
         code.events.heap_bytes() + space.heap_bytes() + (size.reads * size_of::<i32>()) as u64;
@@ -718,36 +730,43 @@ pub(crate) fn classes(
     }
     read.sort_unstable();
     read.dedup();
+    // The list and its copy.
+    meter.hold(held + (read.len() * size_of::<i32>()) as u64)?;
     read.shrink_to_fit();
-    let edges = code.program.succs.len() * GPRS;
-    // One walk counts the graph, and the other builds it.
-    meter.charge(2 * (3 * size.work + edges as u64))?;
     let shared = space.shared();
-    let mut graph = Graph::new(blocks, &read);
+    // One walk counts the graph, and the other builds it.
+    let mut graph = Graph::new(blocks, &read, &mut *meter);
     graph.build(code, shared);
-    let (nodes, count) = (graph.nodes, graph.count);
+    if let Some(exhaustion) = graph.stopped {
+        return Err(exhaustion);
+    }
+    let (nodes, count, work) = (graph.nodes, graph.count, graph.work);
+    size.work = work - count as u64;
+    meter.charge(work)?;
     let bytes = nodes * (size_of::<u32>() + size_of::<Class>() + 2 * size_of::<u32>())
         + count * size_of::<Edge>()
         + blocks * size_of::<[Class; GPRS]>()
         + read.len() * size_of::<Class>();
     meter.hold(held + bytes as u64)?;
-    let mut graph = Graph::new(blocks, &read);
+    let mut graph = Graph::new(blocks, &read, &mut *meter);
     graph.first = vec![NONE; nodes];
     graph.edges = Vec::with_capacity(count);
     graph.build(code, shared);
     debug_assert_eq!((graph.nodes, graph.count), (nodes, count));
-    // A node rises at most twice, and each time its edges are visited.
-    meter.charge(2 * (nodes + count) as u64)?;
+    debug_assert_eq!(graph.work, work);
     let mut classes = vec![Class::Foreign; nodes];
     let mut raised = Vec::with_capacity(2 * nodes);
     for (node, class) in CONSTANTS.into_iter().enumerate() {
         classes[node] = class;
         raised.push(node as u32);
     }
+    // A node rises at most twice, and each time its edges are visited.
     while let Some(node) = raised.pop() {
+        graph.meter.charge(1)?;
         spend(1);
         let (class, mut next) = (classes[node as usize], graph.first[node as usize]);
         while let Some(edge) = graph.edges.get(next as usize) {
+            graph.meter.charge(1)?;
             spend(1);
             let new = class.map(edge.map);
             let old = &mut classes[edge.to as usize];

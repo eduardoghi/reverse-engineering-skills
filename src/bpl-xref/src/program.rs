@@ -53,15 +53,37 @@ pub enum Supposition {
     /// when it allocates no object, and unlinks either at the same place,
     /// would have such a handler too.
     ConstructorFrame,
+    /// A callee reaches the stack frame of the function, and gives back or leaves in the memory
+    /// an address of it, only through an address that the function gave it in this activation.
+    /// It uses no other one that a register or the stack still has.
+    PrivateLocals,
+    /// A block that the function gives away starts at the address given, grows up and does not
+    /// get to where the function saved the EBP that it received. That is also so of a pointer
+    /// that the function reads back from the memory or gets back from a callee.
+    UpwardBlocks,
+    /// While the analysis does not know where the stack is, what the function pushes, and what a
+    /// callee or the RTL keeps in the stack, is below every position that the function still
+    /// reads, by an address that the analysis places, before it is written again. The one
+    /// exception is the push that takes the space of the position before the function uses it.
+    /// The exception record that the function links is below every position that it reads, or
+    /// whose address it gives away, by an address that the analysis places, while the record is
+    /// linked. What closes a `try` takes out the newest record of the function that is still
+    /// linked. The function gives away only addresses of positions whose space it has, and who
+    /// got one does not use it after the stack goes above it. The record that `ClassCreate`
+    /// links for a constructor is one of the function.
+    StackBelowLocals,
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 5] = [
+    pub const ALL: [Supposition; 8] = [
         Supposition::GivenModules,
         Supposition::Declared,
         Supposition::PublishedField,
         Supposition::PlainNewInstance,
         Supposition::ConstructorFrame,
+        Supposition::PrivateLocals,
+        Supposition::UpwardBlocks,
+        Supposition::StackBelowLocals,
     ];
 
     const fn bit(self) -> u16 {
@@ -75,6 +97,9 @@ impl Supposition {
             Supposition::PublishedField => "published-field",
             Supposition::PlainNewInstance => "plain-new-instance",
             Supposition::ConstructorFrame => "constructor-frame",
+            Supposition::PrivateLocals => "private-locals",
+            Supposition::UpwardBlocks => "upward-blocks",
+            Supposition::StackBelowLocals => "stack-below-locals",
         }
     }
 }
@@ -102,6 +127,10 @@ impl ProgramSet {
 
     pub const fn union(self, other: ProgramSet) -> Self {
         ProgramSet(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: ProgramSet) -> Self {
+        ProgramSet(self.0 & !other.0)
     }
 
     pub const fn contains(self, supposition: Supposition) -> bool {

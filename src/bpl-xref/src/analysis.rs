@@ -52,6 +52,7 @@ use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, 
 use crate::program::ProgramSet;
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
+use crate::values::local::{LocalAnswer, LocalQuery, answer_locals};
 use crate::values::{
     self, Buffers, DefinitionAnswer, DefinitionQuery, Load, TraceReader, Traced, VALUE_BATCH,
     ValueAnswer, ValueQuery, ValueSession, ValueStats,
@@ -960,6 +961,74 @@ impl<'a, 'p> Analysis<'a, 'p> {
             answers,
             first_refusal,
         })
+    }
+
+    /// What the loads of `queries` find in the stack positions that they read, in the order of
+    /// the queries, each function asked once as in [`Analysis::definitions`]. The queries after a
+    /// cumulative quota of the session are answered with that quota.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no command asks for the stack positions yet")
+    )]
+    pub(crate) fn locals(
+        &mut self,
+        queries: &[LocalQuery],
+    ) -> Result<Vec<LocalAnswer>, AnalysisError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_code_index()?;
+        let budget = self.funds.budget();
+        let count = queries.len();
+        let mut sites: Vec<LocalQuery> = Vec::new();
+        budget.allocate(&mut sites, count)?;
+        let mut per_site: Vec<LocalAnswer> = Vec::new();
+        budget.allocate(&mut per_site, count)?;
+        let mut answers: Vec<LocalAnswer> = Vec::new();
+        budget.allocate(&mut answers, count)?;
+        // As for the definitions.
+        budget.sort(count)?;
+        budget.sort(count)?;
+        budget.work((count as u64).saturating_mul(VALUE_PASSES))?;
+        budget.work((count as u64).saturating_mul(self.values.search_work(count)))?;
+        sites.extend_from_slice(queries);
+        sites.sort_unstable();
+        sites.dedup();
+
+        self.ensure_session();
+        let Funds::Session { cache, cfg } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let tables = FlowTables {
+            image: self.image,
+            exports: self.exports.as_ref().unwrap(),
+            imports: self.imports.as_ref().unwrap(),
+            index: self.code_index.as_ref().unwrap(),
+        };
+        let mut buffers = Default::default();
+        let mut stop = None;
+        while let Some(first) = sites.get(per_site.len()) {
+            let at = per_site.len();
+            if let Some(stop) = stop {
+                per_site.resize(sites.len(), LocalAnswer::unasked(stop));
+                break;
+            }
+            let group = at + sites[at..].partition_point(|query| query.function == first.function);
+            stop = answer_locals(
+                &mut self.values,
+                &tables,
+                cache,
+                cfg,
+                &sites[at..group],
+                &mut buffers,
+                &mut per_site,
+            )
+            .map_err(AnalysisError::Flow)?;
+        }
+        for query in queries {
+            answers.push(per_site[sites.partition_point(|site| site < query)]);
+        }
+        Ok(answers)
     }
 
     /// Lends to `reader` the list of each function of `queries`, by address, with what its

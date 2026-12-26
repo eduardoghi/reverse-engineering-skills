@@ -192,7 +192,7 @@ impl<'a> Pass<'a> {
         Ok(pass)
     }
 
-    fn held(&self) -> u64 {
+    pub(super) fn held(&self) -> u64 {
         self.code.events.heap_bytes()
             + self.space.heap_bytes()
             + self.classes.heap_bytes()
@@ -289,6 +289,14 @@ impl<'a> Pass<'a> {
         }
     }
 
+    /// Work of a walk over every block with `positions` of them, the searches of what leaves
+    /// included.
+    pub(super) fn walk_work(&self, positions: usize) -> u64 {
+        let size = self.classes.size();
+        let search = 2 * search_work(self.links.len()) + 2 * search_work(positions);
+        size.work + size.exits * search
+    }
+
     /// What is exposed at the entry of each block, for at most [`BATCH`] sorted `positions`.
     /// Charges its work and its bytes to `meter` before it uses them.
     pub(crate) fn expose(
@@ -300,9 +308,7 @@ impl<'a> Pass<'a> {
         debug_assert!(positions.is_sorted());
         let program = self.code.program;
         let blocks = program.blocks.len();
-        let size = self.classes.size();
-        let search = 2 * search_work(self.links.len()) + 2 * search_work(positions.len());
-        meter.charge(size.work + size.exits * search)?;
+        meter.charge(self.walk_work(positions.len()))?;
         let bytes = blocks * (2 * size_of::<Exposed>() + size_of::<bool>() + size_of::<u32>());
         meter.hold(self.held() + bytes as u64)?;
         // What each block adds.

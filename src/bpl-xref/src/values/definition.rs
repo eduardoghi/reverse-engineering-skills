@@ -18,7 +18,7 @@ use super::{
 };
 use crate::Va;
 use crate::analysis::FlowTables;
-use crate::cfg::{CfgBudget, CfgError, CfgStop, FlowCache, FlowOptions, RelocationIndex};
+use crate::cfg::{CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowOptions, RelocationIndex};
 use crate::dataflow::points::Located;
 use crate::dataflow::{
     Asked, Closing, DataflowResult, Defined, DefinitionBuffers, Definitions, DegradeCause, EAX,
@@ -303,7 +303,7 @@ fn refused(evidence: DefEvidence) -> Result<Result<(), Refusal>, CfgError> {
 /// Has the effects of the calls of `function` prepared and its dataflow proven exact, the
 /// solution kept if the cache holds it. Otherwise what a value of the function has instead of a
 /// proof.
-fn solved(
+pub(super) fn solved(
     session: &mut ValueSession,
     tables: &FlowTables<'_, '_>,
     cache: &mut FlowCache,
@@ -351,6 +351,57 @@ fn solved(
     })
 }
 
+/// Where a session counts the functions whose solution the cache could not keep.
+pub(super) type Again = fn(&mut ValueSession) -> &mut u64;
+
+/// The flow of `function`, already solved, with its solution, the one of the cache or one made
+/// again in `again`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solution_of<'c>(
+    session: &mut ValueSession,
+    tables: &FlowTables<'_, '_>,
+    cache: &'c mut FlowCache,
+    cfg: &mut CfgBudget<'_>,
+    function: Va,
+    count: Again,
+    again: &'c mut Option<Solution>,
+) -> Result<Result<(&'c Flow, &'c Solution), DefEvidence>, CfgError> {
+    let refused = |exhaustion| Ok(Err(DefEvidence::Incomplete(exhaustion)));
+    let (image, index, imports) = (tables.image, tables.index, tables.imports);
+    let got = cache.get_with_fact(image, index, imports, function, FlowOptions::LOCATE, cfg);
+    let (flow, kept) = match got {
+        Ok(found) => found,
+        Err(CfgError::Exhausted(resource)) => return refused(Exhaustion::Cfg(resource)),
+        Err(error) => return Err(error),
+    };
+    if let Some(solution) = kept {
+        return Ok(Ok((flow, solution)));
+    }
+    *count(session) += 1;
+    // The frame of a constructor is not kept with its flow. Any other evidence is that of the
+    // analysis below.
+    let frame = match evidence(session.accepted, tables, cfg, flow)? {
+        (FlowEvidence::Incomplete(exhaustion), _) => return refused(exhaustion),
+        (_, frame) => frame,
+    };
+    let (result, _) = session.effects.analyse_with(
+        cfg,
+        image,
+        flow,
+        frame,
+        OPTIONS,
+        &mut Unobserved,
+        |_, _, _, _| (),
+    )?;
+    match result {
+        DataflowResult::Exact(solution) => Ok(Ok((flow, again.insert(solution)))),
+        DataflowResult::Incomplete(exhaustion) => refused(exhaustion),
+        DataflowResult::Degraded { .. } => Err(CfgError::Internal(
+            "an exact flow solved again is not exact",
+        )),
+    }
+}
+
 /// Runs the pass for `queries` into `points`, over a function already solved, and gives what the
 /// solution supposes about the program.
 #[allow(clippy::too_many_arguments)]
@@ -368,46 +419,15 @@ fn define(
     if let Err(error) = place(cfg, queries, points) {
         return refused(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
     }
+    let mut again = None;
     let function = queries[0].function;
-    let (image, index, imports) = (tables.image, tables.index, tables.imports);
-    let got = cache.get_with_fact(image, index, imports, function, FlowOptions::LOCATE, cfg);
-    let (flow, kept) = match got {
+    let count: Again = |session| &mut session.definitions.analysed_again;
+    let solved = solution_of(session, tables, cache, cfg, function, count, &mut again)?;
+    let (flow, solution) = match solved {
         Ok(found) => found,
-        Err(CfgError::Exhausted(resource)) => return refused(Exhaustion::Cfg(resource)),
-        Err(error) => return Err(error),
+        Err(evidence) => return Ok(Err(evidence)),
     };
-    let again: Solution;
-    let solution = match kept {
-        Some(solution) => solution,
-        None => {
-            session.definitions.analysed_again += 1;
-            // The frame of a constructor is not kept with its flow. Any other evidence is that of
-            // the analysis below.
-            let frame = match evidence(session.accepted, tables, cfg, flow)? {
-                (FlowEvidence::Incomplete(exhaustion), _) => return refused(exhaustion),
-                (_, frame) => frame,
-            };
-            let (result, _) = session.effects.analyse_with(
-                cfg,
-                image,
-                flow,
-                frame,
-                OPTIONS,
-                &mut Unobserved,
-                |_, _, _, _| (),
-            )?;
-            again = match result {
-                DataflowResult::Exact(solution) => solution,
-                DataflowResult::Incomplete(exhaustion) => return refused(exhaustion),
-                DataflowResult::Degraded { .. } => {
-                    return Err(CfgError::Internal(
-                        "an exact flow solved again is not exact",
-                    ));
-                }
-            };
-            &again
-        }
-    };
+    let image = tables.image;
     let program = solution.program();
     let run =
         solution.definitions_at(cfg, image, flow, points, closing, &mut session.definitions)?;

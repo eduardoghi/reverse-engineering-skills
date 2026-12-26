@@ -17,8 +17,10 @@ use super::super::state::SPENT;
 use super::super::transfer::{Op, Segment, Src};
 use super::frame::Paid;
 use super::interpreter::{Random, Sample, build, notes_of};
-use crate::cfg::{ExceptionFrame, FrameKind, NO_PARENT, search_work};
+use super::locals::Watched;
+use crate::cfg::{ExceptionFrame, FrameKind, NO_PARENT, search_work, sort_work};
 use crate::semantics::notes::Note;
+use crate::test_alloc;
 use crate::x86::GprMask;
 use Class::{Foreign, Leftover, Own};
 
@@ -1747,6 +1749,10 @@ struct Cells {
 impl Values for Cells {
     type Of = Class;
 
+    fn pay(&mut self, _units: u64) -> bool {
+        true
+    }
+
     fn class(&self, class: Class) -> Class {
         class
     }
@@ -2096,10 +2102,104 @@ fn the_work_of_the_exposure_is_linear_and_bounded() {
     }
 }
 
+/// The positions leave one at a time along a chain of 4,096 blocks, so its last blocks are visited
+/// again for each of them. [`work_of`] checks that every visit was paid.
+#[test]
+fn the_visits_of_the_exposure_are_paid() {
+    let mut texts = vec!["FRAME 90".to_string()];
+    for at in 1..=BATCH as i32 {
+        // lea eax, [ebp-4*at]; push eax; pop eax; mov ecx, [ebp-4*at]
+        let place: String = (-4 * at)
+            .to_le_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        texts.push(format!("8d85{place} 50 58 8b8d{place}"));
+    }
+    texts.resize(4_096, "90".into());
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let next = |at| match at {
+        4_096 => vec![],
+        at => vec![(at, false)],
+    };
+    let succs: Vec<_> = (1..=4_096).map(next).collect();
+    let [.., exposed] = work_of(&blocks(&texts, &succs), 1);
+    // Far more than one visit of each block.
+    assert!(exposed > 100 * 4_096, "{exposed}");
+}
+
+/// What a closing and an address that leaves look for among many records is searched, and does not
+/// go over them, so twice the records and twice the searches do about twice the work.
+#[test]
+fn many_records_and_many_closings_are_linear() {
+    // mov [ebx], eax, with the address of [ebp-8] in EAX.
+    for (what, one) in [("closings", CLOSE), ("addresses", "8d45f8 8903")] {
+        let [once, twice] = [400, 800].map(|count| {
+            let of = |text: &str| format!("{text} ").repeat(count);
+            let sample = blocks(&[&format!("FRAME {}{}", of(OPEN), of(one))], &[vec![]]);
+            work_of(&sample, 1);
+            let solution = Solution::of(&sample);
+            let code = solution.code();
+            let space = Space::of(code, &mut Unmetered).unwrap();
+            let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
+            let pass = Pass::new(code, &space, &classes, &mut Unmetered).unwrap();
+            SPENT.with(|spent| spent.set(0));
+            pass.expose(&[], &mut Unmetered).unwrap();
+            SPENT.with(|spent| spent.get())
+        });
+        assert!(twice * 10 <= once * 23, "{what}, {once} {twice}");
+    }
+}
+
+/// The sorts do not count what they do, so their price is checked here, and the peak of the bytes
+/// with it, one reservation at a time.
+#[test]
+fn the_records_and_the_space_pay_for_their_sorts_and_bytes() {
+    for count in [1, 100, 1_000] {
+        let sample = blocks(
+            &[&format!("FRAME {}", format!("{OPEN} ").repeat(count))],
+            &[vec![]],
+        );
+        let solution = Solution::of(&sample);
+        let code = solution.code();
+        let space = Space::of(code, &mut Unmetered).unwrap();
+        let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
+        let before = solution.events.heap_bytes() + space.heap_bytes() + classes.heap_bytes();
+        SPENT.with(|spent| spent.set(0));
+        let mut meter = Watched::over(before);
+        test_alloc::start();
+        let pass = Pass::new(code, &space, &classes, &mut meter);
+        let report = test_alloc::stop();
+        assert!(pass.is_ok() && report.worst_excess <= 0, "{report:?}");
+        let events = solution.events.of(0).len() as u64;
+        let sorts = sort_work(count) + sort_work(2 * count);
+        assert_eq!(meter.units, 2 * events + 3 * count as u64 + sorts);
+    }
+    for count in [1, 100, 1_000] {
+        // Every block goes to the next one and to itself.
+        let last = count as u32 - 1;
+        let succs = (0..=last).map(|at| vec![((at + 1).min(last), false), (at, false)]);
+        let succs: Vec<_> = succs.collect();
+        let sample = blocks(&vec!["90"; count], &succs);
+        let solution = Solution::of(&sample);
+        let code = solution.code();
+        SPENT.with(|spent| spent.set(0));
+        let mut meter = Watched::over(solution.events.heap_bytes());
+        test_alloc::start();
+        let space = Space::of(code, &mut meter);
+        let report = test_alloc::stop();
+        assert!(space.is_ok() && report.worst_excess <= 0, "{report:?}");
+        let events: usize = (0..count).map(|at| solution.events.of(at).len()).sum();
+        let ways = 2 * sample.program.succs.len();
+        let units = (2 * count + ways + events) as u64 + sort_work(ways);
+        assert_eq!(meter.units, units);
+    }
+}
+
 /// What closes a record is searched among the places where they open, and pays as an exit does.
 #[test]
 fn a_closing_pays_for_its_search() {
-    for (text, exits) in [("OPEN", 0), ("OPEN CLOSE", 1)] {
+    for (text, records) in [("OPEN", 1), ("OPEN CLOSE", 1), ("OPEN OPEN CLOSE CLOSE", 2)] {
         let sample = blocks(&[&format!("FRAME {text}")], &[vec![]]);
         let solution = Solution::of(&sample);
         let code = solution.code();
@@ -2112,8 +2212,14 @@ fn a_closing_pays_for_its_search() {
             pass.expose(&positions, &mut paid).unwrap();
             paid.units
         });
-        let search = search_work(BATCH) - search_work(0);
-        assert_eq!(all - none, 2 * exits * search, "{text}");
+        let size = classes.size();
+        assert_eq!(size.exits, text.matches("CLOSE").count() as u64, "{text}");
+        // The visit of the only block is the last one.
+        let walk = |positions| {
+            let search = 2 * search_work(2 * records) + 2 * search_work(positions);
+            size.work + size.exits * search + 1
+        };
+        assert_eq!([none, all], [walk(0), walk(BATCH)], "{text}");
     }
 }
 

@@ -19,6 +19,7 @@ mod exposure;
 mod frame;
 mod interpreter;
 mod lattice;
+mod locals;
 mod order;
 mod origins;
 mod points;

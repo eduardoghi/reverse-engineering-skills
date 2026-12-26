@@ -1062,3 +1062,124 @@ fn the_audit_is_charged_and_stops_on_a_quota() {
         }
     }
 }
+
+/// A query that decoded the flow asks the pass about its program. It pays only for the pass, all
+/// of its questions share one ceiling, and what it finds is what the pass finds by itself.
+#[test]
+fn the_locals_of_a_decoded_program_pay_only_for_the_pass() {
+    use super::super::defs::Applied;
+    use super::super::frame::events::Noting;
+    use super::super::frame::{Decoded, LocalBuffers, LocalRead, LocalStats, local_ceiling};
+    let mut parts = 0;
+    for data in [framed(), finally(), small_blocks(30)] {
+        with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+                let solution = exact(&result);
+                let applied = Applied { flow, solution };
+                let mut meter = FlowMeter {
+                    budget: &mut *budget,
+                    ceiling: u64::MAX,
+                    spent: 0,
+                    memory: u64::MAX,
+                };
+                let mut noting = Noting {
+                    notes: Vec::new(),
+                    other: &mut Unobserved,
+                };
+                let blocks = flow.blocks.iter();
+                let ops: u64 = blocks.map(|block| u64::from(block.instruction_count)).sum();
+                let program =
+                    program(&mut meter, &setup.view, flow, &applied, ops, &mut noting).ok();
+                let program = program.expect("decoded");
+                let decoded = Decoded {
+                    flow,
+                    program: &program,
+                    notes: &noting.notes,
+                    base: BASE,
+                };
+                let asked: Vec<u32> = (0..ops as u32).collect();
+                let mut found = vec![LocalRead::Unreached; asked.len()];
+                let (mut spent, mut stats) = (0, LocalStats::default());
+                let redecoded = budget.redecode_work();
+                test_alloc::start_following_budget();
+                let run = solution
+                    .locals_in(budget, &decoded, &asked, &mut found, &mut spent, &mut stats);
+                let report = test_alloc::stop();
+                assert_eq!(run.unwrap(), Ok(None));
+                assert!(report.events > 0 && report.worst_excess <= 0, "{report:?}");
+                assert_eq!(budget.redecode_work(), redecoded);
+                assert_eq!(budget.temp_bytes(), 0);
+                assert!(
+                    spent > 0 && stats.work == spent && stats.bytes > 0,
+                    "{stats:?}"
+                );
+
+                // The pass that decodes for itself finds the same.
+                let mut vas: Vec<Va> = program.sites.iter().map(|&site| at(site.into())).collect();
+                vas.dedup();
+                let mut points = LocalBuffers {
+                    located: vec![points::Located::Absent; vas.len()],
+                    found: vec![None; vas.len()],
+                    vas,
+                };
+                let mut alone = LocalStats::default();
+                test_alloc::start_following_budget();
+                let run = solution.locals_at(budget, &setup.view, flow, &mut points, &mut alone);
+                let report = test_alloc::stop();
+                assert_eq!(run.unwrap(), Ok(None));
+                assert!(report.worst_excess <= 0, "{report:?}");
+                let own: Vec<LocalRead> = points.found.into_iter().flatten().collect();
+                assert_eq!(own, found);
+                assert_eq!(alone.work, spent);
+                assert!(budget.redecode_work() > redecoded);
+
+                // The second question goes on from the work of the first.
+                let first = spent;
+                let run = solution
+                    .locals_in(budget, &decoded, &asked, &mut found, &mut spent, &mut stats);
+                assert_eq!(run.unwrap(), Ok(None));
+                assert_eq!((spent, stats.work), (2 * first, 2 * first));
+                let whole = found.clone();
+                spent = local_ceiling(ops) - 1;
+                let run = solution
+                    .locals_in(budget, &decoded, &asked, &mut found, &mut spent, &mut stats);
+                let stop = Exhaustion::Cfg(CfgResource::Dataflow);
+                assert_eq!(run.unwrap(), Err(stop));
+                assert!(spent < local_ceiling(ops));
+
+                // Wherever the ceiling ends, the pass says it, and so does what it stopped.
+                for left in (0..=first).step_by(1 + first as usize / 500) {
+                    let mut spent = local_ceiling(ops) - left;
+                    let run = solution
+                        .locals_in(budget, &decoded, &asked, &mut found, &mut spent, &mut stats);
+                    let Ok(part) = run.unwrap() else { continue };
+                    let cut = |found: &LocalRead| match found {
+                        LocalRead::Stopped(_) => true,
+                        LocalRead::Found(local) => local.leaves.is_err(),
+                        _ => false,
+                    };
+                    let some = found.iter().any(cut);
+                    assert!(part == some.then_some(stop), "{left} of {first}");
+                    let pairs = found.iter().zip(&whole);
+                    assert!(pairs.clone().all(|(now, whole)| now == whole || cut(now)));
+                    parts += u32::from(some);
+                }
+
+                // A program of another solution is not read.
+                let short = Decoded {
+                    notes: &noting.notes[1..],
+                    ..decoded
+                };
+                let run =
+                    solution.locals_in(budget, &short, &asked, &mut found, &mut 0, &mut stats);
+                assert!(run.is_err());
+            },
+        );
+    }
+    assert!(parts > 0);
+}

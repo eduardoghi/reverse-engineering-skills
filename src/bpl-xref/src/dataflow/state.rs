@@ -865,6 +865,19 @@ pub(crate) fn spend(_units: u64) {
     SPENT.with(|spent| spent.set(spent.get() + _units));
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DEFERRED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tells the tests that `units` of what was paid are for a later step, and less than none of them
+/// when that step comes.
+#[inline]
+pub(crate) fn defer(_units: i64) {
+    #[cfg(test)]
+    DEFERRED.with(|deferred| deferred.set(deferred.get() + _units));
+}
+
 /// What a position that a state does not list holds. Locals hold `TopF`,
 /// incoming arguments their entry value until every position is forgotten,
 /// each with the hypotheses of its side. A side without keys has none, and

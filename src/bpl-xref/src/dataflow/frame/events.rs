@@ -240,6 +240,18 @@ impl Events {
         self.segments
     }
 
+    /// The events of the operation `op`.
+    pub(crate) fn of_op(&self, op: u32) -> &[Event] {
+        // The operations are numbered in the order of the blocks.
+        let before = |at: u32| {
+            self.all.partition_point(|event| {
+                spend(1);
+                event.op < at
+            })
+        };
+        &self.all[before(op)..before(op + 1)]
+    }
+
     /// Whether EBP holds the address at `offset` at some point where the dataflow knows it, or
     /// may, since it holds more of them than are listed. That address is the one that a nested
     /// routine uses the whole frame through.
@@ -256,9 +268,9 @@ fn bytes(events: usize, blocks: usize) -> u64 {
     (events * size_of::<Event>() + blocks * size_of::<u32>()) as u64
 }
 
-/// Most bytes that [`read`] holds at once, which a reader reserves before it asks for the
-/// events. They are the events, the table of the ranks and the positions of the state of the
+/// Most bytes that [`read`] holds at once. They are the events, the table of the ranks and the positions of the state of the
 /// replay, twice while an operation rewrites them.
+#[cfg(test)]
 pub(crate) fn most_bytes(program: &Program, solved: Solved<'_>) -> u64 {
     replay_bytes(program, solved, room(program, solved.states))
 }
