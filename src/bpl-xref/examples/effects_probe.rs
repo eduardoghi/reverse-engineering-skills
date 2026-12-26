@@ -196,6 +196,7 @@ fn main() {
             .prepare(
                 &image,
                 &index,
+                &exports,
                 &imports,
                 &mut effects_flows,
                 &mut effects_cfg,

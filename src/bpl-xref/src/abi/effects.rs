@@ -71,6 +71,7 @@ use std::collections::BTreeMap;
 
 use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
+use super::signature::constructed_class;
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
     CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, Flow, FlowCache, FlowOptions,
@@ -82,9 +83,9 @@ use crate::dataflow::{
     EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution, StackDelta,
 };
 use crate::locate::Exhaustion;
-use crate::symbols::{ImportTable, ImportTarget};
+use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::x86::GprMask;
-use crate::{ExportKind, ImageId, PeView, Rva, Va};
+use crate::{Budget, ExportKind, ImageId, PeView, Rva, Va};
 
 /// Where a field of an effect comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -779,19 +780,24 @@ impl EffectCache {
     /// charge, no target is prepared again. A quota of one flow or of the live memory refuses
     /// the body of its target alone, which keeps an entry with that quota, and the preparation
     /// goes on with the next target. Errors other than quotas are inconsistencies of the image and
-    /// the flows. `image`, `index` and `imports` must be of one image, the same in every call,
-    /// or the call fails with `CfgError::ImageMismatch` and prepares nothing.
+    /// the flows. `image`, `index`, `exports` and `imports` must be of one image, the same in
+    /// every call, or the call fails with `CfgError::ImageMismatch` and prepares nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare<'a>(
         &mut self,
         image: &'a PeView<'a>,
         index: &CodeIndex<'a>,
+        exports: &ExportTable<'a>,
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         calls: &[CallRef],
     ) -> Result<(), CfgError> {
         let id = image.id();
-        if id != index.image_id() || id != imports.image_id() || *self.image.get_or_insert(id) != id
+        if id != index.image_id()
+            || id != exports.image_id()
+            || id != imports.image_id()
+            || *self.image.get_or_insert(id) != id
         {
             return Err(CfgError::ImageMismatch);
         }
@@ -799,7 +805,15 @@ impl EffectCache {
             if self.refused.is_some() {
                 return Ok(());
             }
-            self.prepare_target(image, index, imports, flows, budget, target_of(call))?;
+            self.prepare_target(
+                image,
+                index,
+                exports,
+                imports,
+                flows,
+                budget,
+                target_of(call),
+            )?;
         }
         Ok(())
     }
@@ -826,17 +840,22 @@ impl EffectCache {
     /// evidence. The five bytes of each stub (parent work) and the bytes of its entry (parent
     /// memory) are charged here, and a quota that refuses them ends the preparation as a
     /// cumulative quota does in [`EffectCache::prepare`], with the same image checks.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_handlers<'a>(
         &mut self,
         image: &'a PeView<'a>,
         index: &CodeIndex<'a>,
+        exports: &ExportTable<'a>,
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         stubs: &[u32],
     ) -> Result<(), CfgError> {
         let id = image.id();
-        if id != index.image_id() || id != imports.image_id() || *self.image.get_or_insert(id) != id
+        if id != index.image_id()
+            || id != exports.image_id()
+            || id != imports.image_id()
+            || *self.image.get_or_insert(id) != id
         {
             return Err(CfgError::ImageMismatch);
         }
@@ -866,7 +885,15 @@ impl EffectCache {
             };
             self.stubs.insert(stub, target);
             if let Some(target) = target {
-                self.prepare_target(image, index, imports, flows, budget, Target::Local(target))?;
+                self.prepare_target(
+                    image,
+                    index,
+                    exports,
+                    imports,
+                    flows,
+                    budget,
+                    Target::Local(target),
+                )?;
             }
         }
         Ok(())
@@ -909,10 +936,12 @@ impl EffectCache {
 
     /// Prepares `target` as [`EffectCache::prepare`] prepares the target of a call, when it
     /// needs preparation and has none.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_target<'a>(
         &mut self,
         image: &'a PeView<'a>,
         index: &CodeIndex<'a>,
+        exports: &ExportTable<'a>,
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
@@ -930,7 +959,7 @@ impl EffectCache {
             return Ok(());
         }
         self.stats.bytes += entry;
-        match self.compute(image, index, imports, flows, budget, target)? {
+        match self.compute(image, index, exports, imports, flows, budget, target)? {
             Ok(effect) => {
                 self.stats.targets += 1;
                 self.entries.insert(key, effect);
@@ -954,10 +983,12 @@ impl EffectCache {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute<'a>(
         &mut self,
         image: &'a PeView<'a>,
         index: &CodeIndex<'a>,
+        exports: &ExportTable<'a>,
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
@@ -979,9 +1010,12 @@ impl EffectCache {
             if matches!(target, Target::Local(_)) {
                 effect.body = BodyInfo::Thunk;
             }
-            let name = match imports.by_slot(Rva(slot)).map(|(_, import)| import.target) {
-                Some(ImportTarget::Name { name, .. }) => name,
-                Some(ImportTarget::Ordinal(_)) => {
+            let (module, name) = match imports
+                .by_slot(Rva(slot))
+                .map(|(module, import)| (module, import.target))
+            {
+                Some((module, ImportTarget::Name { name, .. })) => (module, name),
+                Some((_, ImportTarget::Ordinal(_))) => {
                     effect.name = NameInfo::Ordinal;
                     return Ok(Ok(effect));
                 }
@@ -990,7 +1024,9 @@ impl EffectCache {
             if let Some(row) = rtl_table::row(name) {
                 effect.table = TableInfo::Unverified(row);
             }
-            match self.name_info(name, budget) {
+            let class =
+                |class: &[u8], budget: &mut Budget| imports.imports_name(module, class, budget);
+            match self.name_info(name, class, budget) {
                 Ok(info) => effect.name = info,
                 Err(exhaustion) => return Ok(Err(exhaustion)),
             }
@@ -1005,11 +1041,14 @@ impl EffectCache {
         };
         let va = Va(image.image_base().0 + u64::from(rva));
         // names at the target, the weakest completeness and the join of their stacks
-        let exports = index.exports();
-        let first = exports.partition_point(|export| export.va < va);
+        let functions = index.exports();
+        let first = functions.partition_point(|export| export.va < va);
         let mut info = NameInfo::None;
         let mut row = None;
-        for export in exports[first..].iter().take_while(|export| export.va == va) {
+        for export in functions[first..]
+            .iter()
+            .take_while(|export| export.va == va)
+        {
             // one unit per name walked, the names that say nothing included
             if let Err(error) = budget.parent_mut().work(1) {
                 return Ok(Err(quota(error)));
@@ -1020,7 +1059,9 @@ impl EffectCache {
             if let Some(found) = rtl_table::row(export.name) {
                 row = Some(found);
             }
-            let next = match self.name_info(export.name, budget) {
+            let class =
+                |class: &[u8], budget: &mut Budget| Ok(exports.by_name(class, budget)?.is_some());
+            let next = match self.name_info(export.name, class, budget) {
                 Ok(next) => next,
                 Err(exhaustion) => return Ok(Err(exhaustion)),
             };
@@ -1179,22 +1220,36 @@ impl EffectCache {
         Ok(effect)
     }
 
+    /// What `name` tells. The one of a constructor does not tell whether its owner is a class or
+    /// a record, and `has_vmt` answers it, given the name of the VMT, only when the two readings
+    /// remove different counts. Only a class has a VMT to name.
     fn name_info(
         &mut self,
         name: &[u8],
+        has_vmt: impl FnOnce(&[u8], &mut Budget) -> crate::Result<bool>,
         budget: &mut CfgBudget<'_>,
     ) -> Result<NameInfo, Exhaustion> {
         self.stats.names += 1;
-        match signature(name, budget.parent_mut()) {
-            Ok(signature) => Ok(NameInfo::Signature {
-                completeness: signature.completeness(),
-                stack: signature.stack(),
-                helper: signature.helper(),
-                self_kind: signature.self_kind(),
-            }),
-            Err(Stop::Bound) => Ok(NameInfo::Bound),
-            Err(Stop::Budget(error)) => Err(Exhaustion::Cfg(CfgStop::Budget(error).resource())),
+        let quota = |error| Exhaustion::Cfg(CfgStop::Budget(error).resource());
+        let budget = budget.parent_mut();
+        let signature = match signature(name, budget) {
+            Ok(signature) => signature,
+            Err(Stop::Bound) => return Ok(NameInfo::Bound),
+            Err(Stop::Budget(error)) => return Err(quota(error)),
+        };
+        let mut stack = signature.stack();
+        if let Some(of_class) = signature.class_stack()
+            && let Some(vmt) = constructed_class(name, budget).map_err(quota)?
+            && has_vmt(vmt, budget).map_err(quota)?
+        {
+            stack = of_class;
         }
+        Ok(NameInfo::Signature {
+            completeness: signature.completeness(),
+            stack,
+            helper: signature.helper(),
+            self_kind: signature.self_kind(),
+        })
     }
 }
 

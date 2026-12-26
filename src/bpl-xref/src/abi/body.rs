@@ -28,18 +28,19 @@
 //!   against the convention. A read and a reload are needed for a restore but prove none. An
 //!   instruction that reads the register and loads from memory in one step, such as
 //!   `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret` is not in `unrestored`.
-//! - `caller_frame` tells that some path from the entry uses the EBP that the body receives, so
-//!   the body works by the frame pointer of its caller, as a routine written in assembly to
-//!   share the code of others does. That is a read of EBP before the whole register is written,
-//!   or a read of `[ebp]` while EBP is the frame that `push ebp; mov ebp, esp` or `enter` set,
-//!   where the received value is. A `push ebp`, a `pushad` or an `enter` of up to one level only
-//!   saves it and does not count, and neither does an operation whose result does not depend on
-//!   it, such as `xor ebp, ebp`, or one that reads only its low half. Any other store of it
-//!   does. An instruction whose accesses are not described counts as a read of the received
-//!   one. The paths follow every edge of the flow, the ones to the handlers included. The
-//!   convention stays assumed for a body that only leaves the EBP it received to a routine that
-//!   it calls or jumps to, or that takes the saved one from the stack in another way, such as
-//!   `push ebp; pop eax` or a read through ESP.
+//! - `caller_frame` tells that some path from the entry uses the EBP that the body receives,
+//!   so the body works by the frame pointer of its caller, as a routine written in assembly
+//!   to share the code of others does. That is a read of EBP before the whole register is
+//!   written, or a read of `[ebp]` while EBP is the frame that `push ebp; mov ebp, esp` or
+//!   `enter` set, where the received value is. A write that may not happen, such as
+//!   `cmovcc`, ends neither. A `push ebp`, a `pushad` or an `enter` of up to one level only
+//!   saves it and does not count, and neither does an operation whose result does not depend
+//!   on it, such as `xor ebp, ebp`, or one that reads only its low half. Any other store of
+//!   it does. An instruction whose accesses are not described counts as a read of the
+//!   received one. The paths follow every edge of the flow, the ones to the handlers
+//!   included. The convention stays assumed for a body that only leaves the EBP it received
+//!   to a routine that it calls or jumps to, or that takes the saved one from the stack in
+//!   another way, such as `push ebp; pop eax` or a read through ESP.
 //! - `kept` and `kept_under_abi` come from the dataflow of the body, every call of it under
 //!   `ConservativeEffects`, which [`read_body`] runs and an analysis of the flow itself runs on
 //!   the program it already decoded (`with_proof`). The facts are the same either way. A register is kept when every normal `ret` that
@@ -65,6 +66,7 @@ use crate::cfg::{
 };
 use crate::dataflow::{
     FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, flow_evidence, kept_at_returns,
+    may_keep_destination,
 };
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, GprMask, Instruction, Mnemonic, OpAccess, OperandKind, Register};
@@ -99,9 +101,12 @@ pub enum ReturnStack {
     UnderAbi,
     /// Not proven, and only the calls of the body, the runtime that enters its handlers or an
     /// instruction whose accesses are not described may have moved it by an amount that the
-    /// body does not tell.
+    /// body does not tell. The `ret` leaves it there if the routines called and the body itself
+    /// follow the convention, also when a loop or two paths that meet left it unknown before a
+    /// call.
     Assumed,
-    /// The body moves it by an amount that is not known.
+    /// The body moves it by an amount that is not known, or it makes no call and the dataflow
+    /// does not show where it is, though each instruction tells its amount.
     #[default]
     Unknown,
     /// Two paths of the body leave it at known places that differ, or one leaves it elsewhere.
@@ -403,9 +408,8 @@ impl Frame {
             (Frame::Own, Mnemonic::Leave) => Frame::Received,
             (Frame::Own, Mnemonic::Pop | Mnemonic::Popad) => self,
             (Frame::Own, _) if reads_saved(instruction) => Frame::Used,
-            (Frame::Own, _) if instruction.access.write_gpr32.contains(Register::EBP) => {
-                Frame::Lost
-            }
+            (Frame::Own, Mnemonic::Mov) if is(0, Register::EBP) && is(1, Register::ESP) => self,
+            (Frame::Own, _) if replaces(instruction, Register::EBP) => Frame::Lost,
             (Frame::Own, _) => self,
             // the levels past the first are copied from the frame of the caller
             (_, Mnemonic::Enter) => match operands.get(1).map(|operand| operand.kind) {
@@ -419,13 +423,29 @@ impl Frame {
             _ => match received_use(instruction) {
                 ReceivedUse::Reads => Frame::Used,
                 ReceivedUse::Writes => Frame::Lost,
-                ReceivedUse::Nothing if instruction.access.write_gpr.contains(Register::ESP) => {
+                ReceivedUse::Nothing
+                    if instruction.access.write_gpr.contains(Register::ESP)
+                        && !may_keep(instruction, Register::ESP) =>
+                {
                     Frame::Received
                 }
                 ReceivedUse::Nothing => self,
             },
         }
     }
+}
+
+/// Whether `instruction`, which writes `register`, may leave it as it was, as a `cmovcc` whose
+/// condition is false does.
+fn may_keep(instruction: &Instruction, register: Register) -> bool {
+    instruction.access.conditional_write_gpr.contains(register)
+        || may_keep_destination(instruction.mnemonic)
+}
+
+/// Whether `instruction` writes the whole `register` whatever happens. Only such a write ends
+/// the search for a use of the value that it held.
+fn replaces(instruction: &Instruction, register: Register) -> bool {
+    instruction.access.write_gpr32.contains(register) && !may_keep(instruction, register)
 }
 
 /// Whether `instruction` reads the word at EBP, which in the frame of the body is the EBP that
@@ -770,7 +790,7 @@ fn received_use(instruction: &Instruction) -> ReceivedUse {
         }
         _ => {}
     }
-    let writes = instruction.access.write_gpr32.contains(Register::EBP);
+    let writes = replaces(instruction, Register::EBP);
     // The access of `xor ebp, ebp` and `sub ebp, ebp` lists no read.
     let constant = match (instruction.mnemonic, operand(1)) {
         (Mnemonic::Or, Some(OperandKind::Immediate { value, .. })) => value == u32::MAX,

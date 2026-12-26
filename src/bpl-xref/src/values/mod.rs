@@ -455,11 +455,25 @@ fn answer(
         let work = cfg.session_work();
         let prepared = session
             .effects
-            .prepare(image, index, imports, cache, cfg, &session.calls)
+            .prepare(
+                image,
+                index,
+                tables.exports,
+                imports,
+                cache,
+                cfg,
+                &session.calls,
+            )
             .and_then(|()| {
-                session
-                    .effects
-                    .prepare_handlers(image, index, imports, cache, cfg, &session.stubs)
+                session.effects.prepare_handlers(
+                    image,
+                    index,
+                    tables.exports,
+                    imports,
+                    cache,
+                    cfg,
+                    &session.stubs,
+                )
             });
         session.stats.prepare_work += cfg.session_work() - work;
         prepared?;

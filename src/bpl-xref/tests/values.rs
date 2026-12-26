@@ -363,7 +363,15 @@ fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
         .unwrap();
     let mut effects = EffectCache::new();
     effects
-        .prepare(&image, &index, &imports, &mut flows, &mut cfg, &flow.calls)
+        .prepare(
+            &image,
+            &index,
+            &exports,
+            &imports,
+            &mut flows,
+            &mut cfg,
+            &flow.calls,
+        )
         .unwrap();
     let options = DataflowOptions {
         diagnostics: false,
@@ -1873,10 +1881,10 @@ fn a_pointer_that_a_helper_moves_back_in_a_saved_register_is_a_frame_address() {
 }
 
 /// The functions of [`a_call_before_a_frame_marks_its_handler`], a frame after a call. Each has
-/// its name, its image, its entry, the opening, the start of the handler body and the code after
-/// the frame, and whether there is a call.
-fn frames_after_calls() -> Vec<(String, Vec<u8>, [u32; 4], bool)> {
-    use exception_images::{Code, Mode, Rtl, Terminal, except, finally, image, nop};
+/// its name, its image, its entry, the opening, the starts of the handler bodies (one twice when
+/// it is the only one) and the code after the frame, and whether there is a call.
+fn frames_after_calls() -> Vec<(String, Vec<u8>, [u32; 5], bool)> {
+    use exception_images::{Code, Mode, Rtl, Terminal, except, finally, image, nop, on_clauses};
     // Not called, jmp eax, which nothing follows, and mov eax, 1; ret.
     let targets = [
         None,
@@ -1884,8 +1892,8 @@ fn frames_after_calls() -> Vec<(String, Vec<u8>, [u32; 4], bool)> {
         Some(&[0xb8, 1, 0, 0, 0, 0xc3]),
     ];
     let mut images = Vec::new();
-    for form in 0..12 {
-        let (target, apart, catches) = (targets[form / 4], form & 1 != 0, form & 2 != 0);
+    for form in 0..18 {
+        let (target, apart, kind) = (targets[form / 6], form & 1 != 0, form / 2 % 3);
         let mut code = Code::new(Mode::Signature);
         // push ebp; mov ebp, esp; mov ebx, 1
         let mut pc = code.at(CALLER, &[0x55, 0x8b, 0xec, 0xbb, 1, 0, 0, 0]);
@@ -1897,17 +1905,30 @@ fn frames_after_calls() -> Vec<(String, Vec<u8>, [u32; 4], bool)> {
             // test eax, eax; je to the next instruction
             pc = code.at(pc, &[0x85, 0xc0, 0x74, 0x00]);
         }
-        let layout = if catches {
-            except(&mut code, pc, Rtl::HandleAnyException, nop, nop)
-        } else {
-            finally(&mut code, pc, Terminal::Ret, nop)
+        let (layout, handlers) = match kind {
+            0 => {
+                let layout = finally(&mut code, pc, Terminal::Ret, nop);
+                (layout, [layout.body; 2])
+            }
+            1 => {
+                let layout = except(&mut code, pc, Rtl::HandleAnyException, nop, nop);
+                (layout, [layout.body; 2])
+            }
+            // an `on` and an `else`
+            _ => {
+                let (layout, bodies) = on_clauses(&mut code, pc, &[(0x1800, 1), (0, 1)]);
+                (layout, [bodies[0], bodies[1]])
+            }
         };
         // nop; pop ebp; ret
         code.at(layout.cont, &[0x90, 0x5d, 0xc3]);
         images.push((
-            format!("{target:x?}, own block {apart}, except {catches}"),
+            format!(
+                "{target:x?}, own block {apart}, {}",
+                ["finally", "except", "on"][kind]
+            ),
             image(&code, None),
-            [CALLER, pc, layout.body, layout.cont],
+            [CALLER, pc, handlers[0], handlers[1], layout.cont],
             target.is_some(),
         ));
     }
@@ -2239,5 +2260,74 @@ fn a_function_that_runs_its_finally_body_by_a_call_keeps_no_register_that_it_doe
         assert!(!facts.kept.contains(Register::EBX), "{facts:?}");
         let kept = facts.kept_under_abi.contains(Register::EBX);
         assert_eq!(kept, !leaves, "{facts:?}");
+    }
+}
+
+#[path = "support/class_images.rs"]
+mod class_images;
+
+/// The constructor of a record has the name form of the one of a class, so the name of an
+/// imported one with two parameters counts only when the image imports the VMT of its owner from
+/// the same module. A count that the two readings share needs no VMT.
+#[test]
+fn the_stack_after_an_imported_constructor_needs_the_vmt_of_its_class() {
+    const POINT: &str = "@System@Types@TPoint@$bctr$qqrxixi";
+    const VMT: &str = "@System@Types@TPoint@";
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    for (name, symbol, expected) in [
+        (POINT, None, None),
+        (POINT, Some(("rtl290.bpl", VMT)), Some(-4)),
+        (POINT, Some(("RTL290.BPL", VMT)), Some(-4)),
+        (POINT, Some(("vcl290.bpl", VMT)), None),
+        (POINT, Some(("rtl290.bpl", "@System@Types@TPoinT@")), None),
+        (POINT, Some(("rtl290.bpl", "@System@Types@TPoint@X")), None),
+        ("@System@Types@TPoint@$bctr$qqrxi", None, Some(-8)),
+    ] {
+        let mut app = class_images::Package::new("app.bpl");
+        let slot = app.import("rtl290.bpl", name);
+        if let Some((module, symbol)) = symbol {
+            app.import(module, symbol);
+        }
+        app.align();
+        // jmp dword [slot]
+        let thunk = app.put(&[0xff, 0x25]);
+        app.pointer(slot);
+        app.align();
+        // push ebp; mov ebp, esp; push 5; push 7; mov edx, 1; mov ecx, 2; mov eax, esp
+        let start = app.put(&[
+            0x55, 0x8b, 0xec, 0x6a, 5, 0x6a, 7, 0xba, 1, 0, 0, 0, 0xb9, 2, 0, 0, 0, 0x8b, 0xc4,
+        ]);
+        app.put(&[0xe8]);
+        let after = app.here() + 4;
+        app.dword(thunk.wrapping_sub(after));
+        // pop ecx; mov esp, ebp; pop ebp; ret
+        let pop = app.put(&[0x59, 0x8b, 0xe5, 0x5d, 0xc3]);
+        app.export("@App@Run$qqrv", start);
+        let ask = |at: u32| ValueQuery {
+            function: Va(u64::from(start)),
+            point: Point::Before(Va(u64::from(at))),
+            location: Location::Reg(ESP),
+        };
+        // the end of the frame does not depend on the call
+        let list = full(&app.build(), &[ask(pop), ask(pop + 1), ask(pop + 3)]);
+        let found = value(&list[0]);
+        let at = |frame| Value::FrameAddr {
+            entry: frame - 4,
+            frame,
+        };
+        match expected {
+            Some(frame) => {
+                assert_eq!(found, at(frame), "{name} {symbol:?}");
+                let Evidence::Proven { hypotheses, .. } = list[0].evidence() else {
+                    panic!("{name} {symbol:?} {:?}", list[0]);
+                };
+                assert_eq!(hypotheses, assumed, "{name} {symbol:?}");
+            }
+            None => assert!(
+                matches!(found, Value::Top(_)),
+                "{name} {symbol:?} {found:?}"
+            ),
+        }
+        assert_eq!(value(&list[2]), at(0), "{name}");
     }
 }

@@ -560,7 +560,7 @@ fn reads_unlisted_state(mnemonic: Mnemonic) -> bool {
 /// write nothing when the source is zero. The manual leaves the high half that
 /// `sldt` gives a 32-bit register undefined on the processors before the
 /// Pentium Pro.
-fn may_keep_destination(mnemonic: Mnemonic) -> bool {
+pub(crate) fn may_keep_destination(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(mnemonic, M::Rdsspd | M::Tzcnt | M::Lzcnt | M::Sldt)
 }

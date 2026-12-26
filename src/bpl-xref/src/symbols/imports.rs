@@ -4,6 +4,7 @@ use object::endian::{LittleEndian as LE, U16, U32, U64};
 use object::pe;
 
 use super::{TableIssue, TableStatus, advance};
+use crate::cfg::search_work;
 use crate::image::{MAX_NAME, head};
 use crate::{Budget, Error, ImageId, PeKind, PeView, Result, Rva};
 
@@ -200,6 +201,48 @@ impl<'a> ImportTable<'a> {
     }
 
     /// Records that the searches of the slots go through.
+    /// Whether the image imports `name` from `module`, whose case does not matter. Work is the
+    /// bytes compared of each module name and one unit more, two searches among the imports for
+    /// each module of that name, one unit per import of it and the bytes of each import name as
+    /// long as `name`.
+    pub(crate) fn imports_name(
+        &self,
+        module: &[u8],
+        name: &[u8],
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        // the imports of one module are together, in the order of the modules
+        let mut rest = &self.imports[..];
+        let search = search_work(rest.len());
+        for (at, other) in self.modules.iter().enumerate() {
+            budget.work(other.len().min(module.len()) as u64 + 1)?;
+            if !other.eq_ignore_ascii_case(module) {
+                continue;
+            }
+            budget.work(2 * search)?;
+            let split = |until: usize, rest: &[Import<'a>]| {
+                rest.partition_point(|import| {
+                    crate::look();
+                    import.module_index() < until
+                })
+            };
+            rest = &rest[split(at, rest)..];
+            let own = &rest[..split(at + 1, rest)];
+            budget.work(own.len() as u64)?;
+            for import in own {
+                if let ImportTarget::Name { name: found, .. } = import.target
+                    && found.len() == name.len()
+                {
+                    budget.work(name.len() as u64)?;
+                    if found == name {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn slot_records(&self) -> usize {
         self.by_slot.len()
     }

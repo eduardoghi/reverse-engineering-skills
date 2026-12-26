@@ -67,6 +67,7 @@ fn finally_ebp(evidence: bool) -> (dataflow::Value, bool) {
         .prepare(
             &image,
             &index,
+            &exports,
             &imports,
             &mut prepare,
             &mut cfg,
@@ -75,7 +76,15 @@ fn finally_ebp(evidence: bool) -> (dataflow::Value, bool) {
         .unwrap();
     assert!(cache.needs_stubs(&stubs));
     cache
-        .prepare_handlers(&image, &index, &imports, &mut prepare, &mut cfg, &stubs)
+        .prepare_handlers(
+            &image,
+            &index,
+            &exports,
+            &imports,
+            &mut prepare,
+            &mut cfg,
+            &stubs,
+        )
         .unwrap();
     assert!(!cache.needs_stubs(&stubs));
     assert_eq!(cache.handler_refusal(&stubs).unwrap(), None);
@@ -191,6 +200,7 @@ fn a_quota_between_the_stub_and_its_routine_is_the_refusal_of_the_handler() {
             .prepare(
                 &image,
                 &index,
+                &exports,
                 &imports,
                 &mut prepare,
                 &mut cfg,
@@ -201,7 +211,15 @@ fn a_quota_between_the_stub_and_its_routine_is_the_refusal_of_the_handler() {
         let left = cfg.parent_mut().remaining_memory();
         cfg.parent_mut().reserve(left - room).unwrap();
         cache
-            .prepare_handlers(&image, &index, &imports, &mut prepare, &mut cfg, &stubs)
+            .prepare_handlers(
+                &image,
+                &index,
+                &exports,
+                &imports,
+                &mut prepare,
+                &mut cfg,
+                &stubs,
+            )
             .unwrap();
         let refusal = cache.handler_refusal(&stubs).unwrap();
         match (

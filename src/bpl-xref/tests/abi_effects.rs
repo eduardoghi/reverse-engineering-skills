@@ -102,6 +102,7 @@ fn effects_with(
         .prepare(
             &image,
             &index,
+            &exports,
             &imports,
             &mut effects_flows,
             &mut effects_cfg,
@@ -1032,11 +1033,11 @@ fn an_effect_cache_refuses_another_image() {
         let imports = ImportTable::parse(&image, &mut budget).unwrap();
         let classes = ClassIndex::discover(&image, &mut budget).unwrap();
         let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
-        parts.push((image, imports, index));
+        parts.push((image, imports, index, exports));
     }
     let mut calls = Vec::new();
     let mut caller_flows = Vec::new();
-    for (image, imports, index) in &parts {
+    for (image, imports, index, _) in &parts {
         let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
         let mut cfg = CfgBudget::new(&mut budget, session);
         let flow = cfg
@@ -1058,14 +1059,21 @@ fn an_effect_cache_refuses_another_image() {
     let mut flows = FlowCache::new();
     let mut cache = EffectCache::new();
     assert_eq!(cache.image(), None);
-    let (image, imports, index) = &parts[0];
+    let (image, imports, index, exports) = &parts[0];
     // the parts of two images together are refused before the cache takes either
-    assert!(matches!(
-        cache.prepare(image, &parts[1].2, imports, &mut flows, &mut cfg, &calls[0]),
-        Err(CfgError::ImageMismatch)
-    ));
+    let (other_index, other_exports) = (&parts[1].2, &parts[1].3);
+    for (index, exports) in [(other_index, exports), (index, other_exports)] {
+        assert!(matches!(
+            cache.prepare(
+                image, index, exports, imports, &mut flows, &mut cfg, &calls[0]
+            ),
+            Err(CfgError::ImageMismatch)
+        ));
+    }
     cache
-        .prepare(image, index, imports, &mut flows, &mut cfg, &calls[0])
+        .prepare(
+            image, index, exports, imports, &mut flows, &mut cfg, &calls[0],
+        )
         .unwrap();
     assert_eq!(cache.image(), Some(image.id()));
     assert_ne!(cache.image(), Some(parts[1].0.id()));
@@ -1074,9 +1082,11 @@ fn an_effect_cache_refuses_another_image() {
     assert!(cache.version().is_some_and(|version| version.delphi5()));
     let stats = cache.stats();
     // the other image, whose bytes are the same but which shows no Delphi 5, is refused
-    let (image, imports, index) = &parts[1];
+    let (image, imports, index, exports) = &parts[1];
     assert!(matches!(
-        cache.prepare(image, index, imports, &mut flows, &mut cfg, &calls[1]),
+        cache.prepare(
+            image, index, exports, imports, &mut flows, &mut cfg, &calls[1]
+        ),
         Err(CfgError::ImageMismatch)
     ));
     assert_eq!(cache.stats(), stats);
@@ -1092,8 +1102,10 @@ fn an_effect_cache_refuses_another_image() {
     ));
     // a cache of its own reads its own evidence
     let mut own = EffectCache::new();
-    own.prepare(image, index, imports, &mut flows, &mut cfg, &calls[1])
-        .unwrap();
+    own.prepare(
+        image, index, exports, imports, &mut flows, &mut cfg, &calls[1],
+    )
+    .unwrap();
     assert!(matches!(
         own.effect_of(&caller_flows[1], &calls[1][0]).unwrap().table,
         TableInfo::OtherVersion(_)
@@ -1444,7 +1456,15 @@ fn the_cache_gives_the_default_for_an_unprepared_call() {
     ));
     let mut prepare_flows = FlowCache::new();
     cache
-        .prepare(&image, &index, &imports, &mut prepare_flows, &mut cfg, &[])
+        .prepare(
+            &image,
+            &index,
+            &exports,
+            &imports,
+            &mut prepare_flows,
+            &mut cfg,
+            &[],
+        )
         .unwrap();
     let effect = cache.effect_of(flow, &flow.calls[0]).unwrap();
     assert_eq!(effect.fields, Fields::CONSERVATIVE);
@@ -1539,6 +1559,7 @@ fn esp_at_return(data: &[u8], abi: bool, at: u32) -> (Kind, HypothesisSet, bool)
         .prepare(
             &image,
             &index,
+            &exports,
             &imports,
             &mut prepare_flows,
             &mut cfg,
@@ -1796,6 +1817,7 @@ fn the_preparation_charges_what_it_spends() {
         .prepare(
             &image,
             &index,
+            &exports,
             &imports,
             &mut effects_flows,
             &mut effects_cfg,
@@ -1843,6 +1865,40 @@ fn the_preparation_charges_what_it_spends() {
         stats.bytes,
         3 * 2 * size_of::<((u8, u32), CallEffect)>() as u64
     );
+}
+
+/// The constructor of a record has the name form of the one of a class and removes 4 bytes less
+/// when it has two parameters. A name alone gives no count then, the image that exports the VMT
+/// of the owner shows a class, and the body of the routine counts either way.
+#[test]
+fn the_name_of_a_constructor_counts_only_with_the_vmt_of_its_class() {
+    let name = "@Unit@TThing@$bctr$qqrxixi";
+    let word = |stack| StackDelta::CalleePops(stack);
+    // test eax, eax; je +2; jmp eax; ret 4, whose body gives no count
+    let open = [0x85, 0xc0, 0x74, 2, 0xff, 0xe0, 0xc2, 4, 0];
+    for (symbol, code, expected, conflict) in [
+        (None, &open[..], StackDelta::Unknown, false),
+        (Some("@Unit@TOther@"), &open, StackDelta::Unknown, false),
+        (Some("@Unit@TThing@"), &open, word(4), false),
+        (None, &[0xc3], word(0), false),
+        (None, &[0xc2, 4, 0], word(4), false),
+        (None, &[0xc2, 8, 0], word(8), true),
+        (Some("@Unit@TThing@"), &[0xc3], word(0), true),
+        (Some("@Unit@TThing@"), &[0xc2, 4, 0], word(4), false),
+    ] {
+        let mut pe = Pe::new();
+        pe.export(name, CALLEE);
+        if let Some(symbol) = symbol {
+            pe.export(symbol, 0x1900);
+        }
+        let effect = one(&mut pe, CALLEE, code);
+        assert_eq!(effect.fields.stack.value, expected, "{symbol:?} {code:x?}");
+        assert_eq!(
+            effect.conflicts.0 & Conflicts::NAME_BODY != 0,
+            conflict,
+            "{symbol:?} {code:x?}"
+        );
+    }
 }
 
 const BIG: u32 = 0x1200;
@@ -1905,6 +1961,7 @@ fn prepare_under(data: &[u8], limits: CfgLimits, batches: &[&[usize]]) -> Vec<Pr
             .prepare(
                 &image,
                 &index,
+                &exports,
                 &imports,
                 &mut effects_flows,
                 &mut effects_cfg,
@@ -2134,6 +2191,7 @@ fn paths(data: &[u8], limits: CfgLimits, after: u32) -> Paths {
         .prepare(
             &image,
             &index,
+            &exports,
             &imports,
             &mut prepare_flows,
             &mut prepare_cfg,
@@ -2479,6 +2537,7 @@ fn census_of_caller(data: &[u8]) -> dataflow::Census {
         .prepare(
             &image,
             &index,
+            &exports,
             &imports,
             &mut prepare_flows,
             &mut cfg,
@@ -2566,7 +2625,7 @@ impl dataflow::CallEffects for HandlerEbp {
 /// it does not, on any path from the entry.
 #[test]
 fn a_body_that_uses_the_received_frame_pointer_works_in_the_frame_of_its_caller() {
-    let uses: [(&str, &[u8]); 39] = [
+    let uses: [(&str, &[u8]); 47] = [
         // push ebp; mov ebp, esp; mov eax, [ebp]; pop ebp; ret
         (
             "the saved one read",
@@ -2677,6 +2736,55 @@ fn a_body_that_uses_the_received_frame_pointer_works_in_the_frame_of_its_caller(
         (
             "mov bp, 1; mov eax, [ebp]; ret",
             &[0x66, 0xbd, 1, 0, 0x8b, 0x45, 0, 0xc3],
+        ),
+        // A write that may not happen leaves the received one on the path where it does not.
+        // cmove ebp, ecx; mov eax, [ebp-4]; ret
+        (
+            "used after a cmov",
+            &[0x0f, 0x44, 0xe9, 0x8b, 0x45, 0xfc, 0xc3],
+        ),
+        // cmove ebp, ecx; jmp +0; mov eax, [ebp-4]; ret
+        (
+            "used in the block after a cmov",
+            &[0x0f, 0x44, 0xe9, 0xeb, 0, 0x8b, 0x45, 0xfc, 0xc3],
+        ),
+        // tzcnt ebp, ecx; mov eax, [ebp-4]; ret
+        (
+            "used after a tzcnt",
+            &[0xf3, 0x0f, 0xbc, 0xe9, 0x8b, 0x45, 0xfc, 0xc3],
+        ),
+        // push ebp; cmove ebp, ecx; mov ebp, esp; mov eax, [ebp]; pop ebp; ret
+        (
+            "a cmov between the save and the frame",
+            &[
+                0x55, 0x0f, 0x44, 0xe9, 0x8b, 0xec, 0x8b, 0x45, 0, 0x5d, 0xc3,
+            ],
+        ),
+        // push ebp; cmove esp, ecx; mov ebp, esp; mov eax, [ebp]; mov esp, ebp; pop ebp; ret
+        (
+            "a cmov of esp between the save and the frame",
+            &[
+                0x55, 0x0f, 0x44, 0xe1, 0x8b, 0xec, 0x8b, 0x45, 0, 0x8b, 0xe5, 0x5d, 0xc3,
+            ],
+        ),
+        // push ebp; mov ebp, esp; cmove ebp, ecx; mov eax, [ebp]; pop ebp; ret
+        (
+            "the saved one read after a cmov",
+            &[
+                0x55, 0x8b, 0xec, 0x0f, 0x44, 0xe9, 0x8b, 0x45, 0, 0x5d, 0xc3,
+            ],
+        ),
+        // push ebp; mov ebp, esp; lzcnt ebp, ecx; mov eax, [ebp]; pop ebp; ret
+        (
+            "the saved one read after a lzcnt",
+            &[
+                0x55, 0x8b, 0xec, 0xf3, 0x0f, 0xbd, 0xe9, 0x8b, 0x45, 0, 0x5d, 0xc3,
+            ],
+        ),
+        // push ebp; mov ebp, esp; mov ebp, esp; mov eax, [ebp]; pop ebp; ret
+        (
+            "a frame set twice",
+            &[0x55, 0x8b, 0xec, 0x8b, 0xec, 0x8b, 0x45, 0, 0x5d, 0xc3],
         ),
         // push ebp; mov eax, [ebp-4]; pop ebp; ret
         ("saved and used", &[0x55, 0x8b, 0x45, 0xfc, 0x5d, 0xc3]),
