@@ -4,10 +4,12 @@
 //! against those of `reference`, which set one position at a time, and their
 //! payments, `origins` checks that the loads and the calls are monotone in each of
 //! their inputs, `stores` checks what a write through an address that rests on a
-//! hypothesis leaves behind, `engine` checks the analysis of real flows, its evidence and
+//! hypothesis leaves behind, `control` checks the instructions that give the control to
+//! other code, `engine` checks the analysis of real flows, its evidence and
 //! its quotas, and `points` checks the states at points of
 //! a kept solution and their charges.
 
+mod control;
 mod engine;
 mod interpreter;
 mod lattice;

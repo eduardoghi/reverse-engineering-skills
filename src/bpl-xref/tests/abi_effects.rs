@@ -1983,6 +1983,35 @@ fn the_body_proves_a_register_kept_only_when_every_return_gives_it_back() {
     );
 }
 
+/// Other code that runs in the middle of a body may change the registers that the body saves
+/// or never writes, so the body proves none of them kept.
+#[test]
+fn a_body_that_gives_the_control_to_other_code_proves_no_register_kept() {
+    let proven = Some(Preservation::BodyProven);
+    // push ebx; BYTES; pop ebx; ret, and BYTES; ret
+    for (between, kept) in [
+        (&[0x90][..], proven),
+        (&[0x0f, 0x31], proven),           // rdtsc
+        (&[0xf4], None),                   // hlt
+        (&[0x62, 0x0a], None),             // bound ecx, [edx]
+        (&[0x0f, 0x37], None),             // getsec
+        (&[0x0f, 0x01, 0xd7], None),       // enclu
+        (&[0xf3, 0x0f, 0xa7, 0xd0], None), // rep xcryptcbc
+    ] {
+        let kept = kept.or(Some(Preservation::Assumed));
+        assert_eq!(
+            ebx_of(&[&[0x53], between, &[0x5b, 0xc3]].concat()),
+            kept,
+            "{between:02x?}"
+        );
+        assert_eq!(ebx_of(&[between, &[0xc3]].concat()), kept, "{between:02x?}");
+        // mov ebx, [edx] may give back a value that only the other code saved
+        let reloaded = ebx_of(&[between, &[0x8b, 0x1a, 0xc3]].concat());
+        let expected = (kept != proven).then_some(Preservation::Assumed);
+        assert_eq!(reloaded, expected, "{between:02x?}");
+    }
+}
+
 // A register the body never writes is kept, with no hypothesis when the body calls nothing and
 // under the convention for the calls it makes otherwise.
 #[test]

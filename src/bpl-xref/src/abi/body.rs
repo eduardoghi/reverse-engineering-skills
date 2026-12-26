@@ -28,7 +28,8 @@
 //!   body. Any other hypothesis, such as `NoAlias` for a store through an unknown pointer,
 //!   proves nothing. A body that writes none of the four and has no exception handler needs no
 //!   dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof needs a normal `ret`, no jump to another function, no other exit
-//!   and every register access described, and a register it proves kept is not in
+//!   and every register access described, which no instruction that gives the control to other
+//!   code has ([`Instruction::hands_over`]), and a register it proves kept is not in
 //!   `unrestored`, as a restore from another register shows. A body whose dataflow is not
 //!   exact proves no register kept. A quota that stops the dataflow refuses the body
 //!   (`BodyRefusal::Exhausted`), as one that stops its reading does, since with more budget the
@@ -79,8 +80,9 @@ pub struct BodyFacts {
     pub no_return: bool,
     /// EBX, ESI, EDI and EBP written by some instruction of the body.
     pub written: GprMask,
-    /// Instructions whose register accesses the decoder did not fully describe, which may write
-    /// a register that `written` lacks.
+    /// Instructions whose register accesses the decoder did not fully describe, or that give the
+    /// control to other code ([`Instruction::hands_over`]), which may write a register that
+    /// `written` lacks.
     pub incomplete_accesses: u32,
     /// EBX, ESI, EDI and EBP written while the body cannot give their entry value back.
     pub unrestored: GprMask,
@@ -320,7 +322,7 @@ impl<'f> BodyReader<'f> {
         }
         let (writes, restores) = saved_writes(instruction);
         self.read |= saved_reads(instruction);
-        self.incomplete += u32::from(!instruction.access.is_complete());
+        self.incomplete += u32::from(!instruction.lists_its_changes());
         self.written |= writes;
         self.restorable |= restores;
         self.last = Some((
@@ -431,14 +433,14 @@ fn ret_immediate(instruction: &Instruction) -> u16 {
 }
 
 /// Bits of the callee-saved registers that `instruction` may read, all of them when the decoder
-/// did not describe its accesses fully.
+/// did not describe its accesses fully or it gives the control to other code.
 fn saved_reads(instruction: &Instruction) -> u16 {
     let access = &instruction.access;
     let mut saved = GprMask::default();
     for register in SAVED {
         saved.insert(register);
     }
-    if !access.is_complete() {
+    if !instruction.lists_its_changes() {
         return saved.0;
     }
     (access.read_gpr.0 | access.conditional_read_gpr.0) & saved.0
@@ -472,6 +474,6 @@ fn saved_writes(instruction: &Instruction) -> (u16, u16) {
             memory.access,
             OpAccess::Read | OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondRead
         )
-    }) || !access.is_complete();
+    }) || !instruction.lists_its_changes();
     (writes, if reads_memory { writes } else { 0 })
 }

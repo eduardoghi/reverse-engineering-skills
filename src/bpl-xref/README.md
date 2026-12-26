@@ -534,7 +534,9 @@ and may not return.
   unknown a save that crosses a call is not proven. A body that writes none of the four and
   has no exception handler keeps them without the dataflow, under the convention when it
   makes calls. This dataflow has the ceilings of a flow of its own, apart from those of
-  the analysis of the function, so a function whose body needs it may pay both. A quota
+  the analysis of the function, so a function whose body needs it may pay both. A body with
+  an instruction that gives the control to other code (Local dataflow) proves no register
+  kept. A quota
   that stops it refuses the whole body, the bytes removed included, and the callers take
   the default effect with that quota as its cause.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
@@ -1880,6 +1882,12 @@ head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
 its origin through arithmetic on the value or through use as a base or an
 index. The flags carry no such mark (the known limit below).
+
+An instruction that gives the control to other code and goes on after it makes
+every register and position `TopF` and the escape on, since the decoder does
+not list what that code changes (`Instruction::hands_over`). These are the
+privileged ones, `bound`, `getsec`, `enclu`, `vmfunc` and the ones of VIA
+PadLock.
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a

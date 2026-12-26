@@ -143,9 +143,10 @@ pub(crate) enum Op {
     /// writes that may not happen. `untracked` when the instruction reads a
     /// register outside the general registers or more memory than `load`,
     /// so a written value may be a frame address. `incomplete` when the
-    /// decoder could not list every access, which destroys every register
-    /// and every position. `load` is the memory it reads and `store` the
-    /// memory it writes, with a value it does not model.
+    /// decoder could not list every access, or the instruction gives the
+    /// control to other code, which destroys every register and position.
+    /// `load` is the memory it reads and `store` the memory it writes, with a
+    /// value it does not model.
     Generic {
         reads: u8,
         writes: u8,
@@ -597,7 +598,7 @@ fn generic(instruction: &Instruction) -> Op {
         partial: writes & !full,
         conditional: access.conditional_write_gpr.0 as u8,
         untracked: more_loads || other_read,
-        incomplete: !access.is_complete(),
+        incomplete: !instruction.lists_its_changes(),
         load,
         store,
     }
