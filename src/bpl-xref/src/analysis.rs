@@ -2450,6 +2450,58 @@ mod tests {
         assert!(said.iter().all(|&count| count > 0), "{said:?}");
     }
 
+    /// The new reason of a map that stays is paid before it takes the place of
+    /// the first one, and a refusal of that payment keeps the map, says which
+    /// quota ended and counts the site as not checked.
+    #[test]
+    fn the_new_reason_of_a_kept_map_is_paid_before_it_is_said() {
+        use crate::case::{CaseEvidence, CaseOutcome, FromBytes};
+
+        let (data, jump) = called_switch(false, false);
+        for refuse in [false, true] {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let mut texts = 0;
+            let (report, _) =
+                crate::case::answers(&mut analysis, &[jump], &mut |_, _, outcome, _| {
+                    let CaseOutcome::Map(map) = outcome else {
+                        return Ok(());
+                    };
+                    let CaseEvidence::Unanchored {
+                        why: FromBytes::NoMap { .. },
+                    } = map.evidence
+                    else {
+                        return Ok(());
+                    };
+                    texts += 1;
+                    if refuse {
+                        return Err(Exhaustion::Cfg(CfgResource::ParentWork));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(texts, 1, "{report:?}");
+            let Some(CaseOutcome::Map(map)) = report.outcomes.first() else {
+                panic!("{report:?}");
+            };
+            let CaseEvidence::Unanchored { why } = map.evidence else {
+                panic!("{report:?}");
+            };
+            if refuse {
+                let cause = Exhaustion::Cfg(CfgResource::ParentWork);
+                assert!(
+                    matches!(why, FromBytes::Cut { cause: found, .. } if found == cause),
+                    "{why:?}"
+                );
+                assert_eq!(report.unchecked, 1);
+            } else {
+                assert!(matches!(why, FromBytes::NoMap { .. }), "{why:?}");
+                assert_eq!(report.unchecked, 0);
+            }
+        }
+    }
+
     #[test]
     fn a_new_map_of_the_second_examination_is_charged_to_the_parent() {
         // More than all the rest of the command takes.
