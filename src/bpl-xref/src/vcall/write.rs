@@ -445,8 +445,9 @@ fn text<W: Write>(
     addresses(out, &rows, lists)
 }
 
-/// Writes a line for each class of `tables` whose module was not given. The
-/// list has no method of it, and may still have those of the ones below it.
+/// Writes a line for each class of `tables` whose table is not known from the
+/// files. The list may have those of the ones below it, and a method that they
+/// inherit from it.
 fn outside<W: Write>(
     out: &mut W,
     lists: &Lists<'_, '_>,
@@ -459,7 +460,8 @@ fn outside<W: Write>(
         if let Some(class) = lists.import(class) {
             writeln!(
                 out,
-                "      {} is of {}, which was not given, so its own method is not listed",
+                "      the table of {}, of {}, is not known from the files given, so neither is what \
+                 it has at the slot",
                 safe_bytes(last_name(class.symbol)),
                 safe_bytes(class.module)
             )?;
@@ -476,15 +478,10 @@ fn without_slot<W: Write>(out: &mut W, lists: &Lists<'_, '_>, list: &List) -> io
     let table = lists.table(class);
     writeln!(
         out,
-        "      the table of {} at 0x{:08x} ({}) {} the slot",
+        "      the table of {} at 0x{:08x} ({}) has no slot there",
         safe_bytes(&lists.class(class).name),
         table.va.0,
-        lists.module(table.image).map_or("?".into(), safe_bytes),
-        if list.offset < 0 {
-            "starts after"
-        } else {
-            "ends before"
-        }
+        lists.module(table.image).map_or("?".into(), safe_bytes)
     )
 }
 

@@ -2202,16 +2202,19 @@ interface of the files, so such a call has candidates and no target.
 - Each answer has one level. `proven` and `conditional` prove the class of the object and name
   the targets, the second under the assumptions listed beside it. The call goes to one of them for
   sure only when `open` is empty. `candidate` lists what the call may reach, and `incomplete` ran
-  out of a quota before the answer. `unknown` has no table to look at, or only tables that end
-  before the slot, which are those of a known class and of the ones below it in the files. The
-  known class can be of a module that was not given.
+  out of a quota before the answer. `unknown` has no table to look at, or only tables without the
+  slot, which are those of a known class and of the ones below it in the files. The files may not
+  have the table of the known class. It is also the level of an exact class whose slot does not
+  hold the address of code.
 - The level speaks of the class and `open` of the list. An object of a class or of one below it can
   be of a class of another module when the class is exported, so the line of its targets ends
   with `more may exist (exported)`. Giving that module can add rows and change `open`, and the
-  level stays. A class of a module that was not given lists the ones below it in the files, which
-  may be none. A line of the text then says that its own method is not listed, and in the JSON
-  `open` has `class-not-given` and the alternative has the module.
-- When a class that the object can be of ends before the slot, or its slot cannot be told from
+  level stays. A class whose table is not known from the files, as when its module was not given or
+  when two different files are that module, lists the ones below it in the files, which may be none.
+  A line of the text then says that what the class has at the slot is not known, and in the JSON
+  `open` has `class-not-given` and the alternative has the module. A method of the class is still
+  listed when a class below it inherits it.
+- When a class that the object can be of has no such slot, or its slot cannot be told from
   what follows the table, the answer is a `candidate` that lacks `slot` or `table-end`. The text
   names the first class without the slot, before any below it, and `without_slot` in the JSON has
   how many there are.
@@ -2230,9 +2233,9 @@ interface of the files, so such a call has candidates and no target.
   that it has no relocations and that has no table. A table of relocations with a repeated entry,
   two that overlap or one that is not of a whole dword proves no address of its image.
 - A class that is known exactly gives one target, by a `mov`, by its reference or by its
-  constructor. When the slot that the call reads does not follow the image of the class, the class
-  is known and the target is not, so the answer is a `candidate` and `missing` has
-  `slot-relocation`.
+  constructor, when its table is known from the files and the slot holds the address of code. When
+  the slot that the call reads does not follow the image of the class, the class is known and the
+  target is not, so the answer is a `candidate` and `missing` has `slot-relocation`.
 - The table of relocations is read as the file has it. An entry that changes the code, or another
   entry of the table itself, is not recognized. No linker writes one.
 - A register that the call also hands over in EAX is taken for a class reference. Without a class,
@@ -2247,7 +2250,9 @@ interface of the files, so such a call has candidates and no target.
   over it is not followed.
 - The slots of a class and of the ones below it are read as the files have them, whatever the
   image, without a look at the relocations. A slot without one would be wrong in an image that was
-  moved.
+  moved, and the level does not show it. An exact class that another way to the call gives is read
+  like this too when it is one of them. So is the operand of the jump to an import that a slot
+  leads to, even that of an exact class.
 - `--without NAME` refuses an assumption by the name that the answers give it, and `all`
   refuses every one. What rests on it goes away and `missing` names it, so refusing only
   lowers an answer. `given-modules` is the one about the files, that a module given with `--with`

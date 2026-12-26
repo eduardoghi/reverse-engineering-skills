@@ -947,7 +947,8 @@ fn a_class_that_was_not_given_lists_those_below_it() {
     for line in [
         "    object: TFar of far.bpl or a class below it\n",
         "    targets at offset 0x4: 1 address, 1 class; more may exist (class-not-given; not \
-         given far.bpl)\n      TFar is of far.bpl, which was not given, so its own method is not listed\n      \
+         given far.bpl)\n      the table of TFar, of far.bpl, is not known from the files given, so neither is \
+         what it has at the slot\n      \
          0x",
     ] {
         assert!(text.contains(line), "{line} in {text}");
@@ -966,7 +967,8 @@ fn a_class_that_was_not_given_lists_those_below_it() {
         text.contains("targets at offset 0x4: 0 addresses, 0 classes; more may exist (class-not"),
         "{text}"
     );
-    let line = "far.bpl)\n      TFar is of far.bpl, which was not given, so its own method is not listed\n";
+    let line = "far.bpl)\n      the table of TFar, of far.bpl, is not known from the files given, so \
+                neither is what it has at the slot\n";
     assert!(text.contains(line), "{text}");
     let json = written(&file, &[exact], true);
     for part in [
@@ -978,8 +980,81 @@ fn a_class_that_was_not_given_lists_those_below_it() {
     }
 }
 
+/// What a class has at the slot is not known when its table is not. The list may
+/// still have its method, which a class below inherits, and its module may have
+/// been given, without the class or as two different files.
+#[test]
+fn a_class_without_a_table_may_have_its_method_listed() {
+    let mut app = App::new();
+    let far = app.package.import("far.bpl", "@Far@TFar@");
+    let draw = app.package.import("far.bpl", "@Far@TFar@Draw$qqrv");
+    // jmp [draw]
+    let inherited = app.package.put(&[0xff, 0x25]);
+    app.package.pointer(draw);
+    app.package.class(Class {
+        name: b"TBelow",
+        parent: far,
+        methods: &[app.methods[0], inherited],
+        ..Class::default()
+    });
+    app.package.class(Class {
+        name: b"TObject",
+        ..Class::default()
+    });
+    let as_class = app.package.method();
+    app.package.export("@System@@AsClass$qqrv", as_class);
+    // mov edx, [far]; call as; mov edx, [eax]
+    let (_, site) = app.function(&[
+        Bytes(&[0x8b]),
+        Address(0x15, far),
+        Call(as_class),
+        TABLE,
+        BY_EDX,
+        RET,
+    ]);
+    let file = app.package.build();
+    // Another version of the module, which does not export the class.
+    let mut other = Package::new("far.bpl");
+    let method = other.method();
+    other.export("@Far@Other$qqrv", method);
+    let other = other.build();
+    let mut known = Package::new("far.bpl");
+    let method = known.method();
+    let class = known.class(Class {
+        name: b"TFar",
+        methods: &[method; 2],
+        ..Class::default()
+    });
+    known.export("@Far@TFar@", class.vmt);
+    known.export("@Far@TFar@Draw$qqrv", method);
+    let known = known.build();
+    // A byte that nothing reads, the checksum of the DOS header.
+    let mut twin = known.clone();
+    twin[0x12] ^= 1;
+    let told = |files: &[&[u8]]| {
+        let (text, ..) = spent(files, &[site], false, Budget::default().limits());
+        String::from_utf8(text).unwrap()
+    };
+    assert!(!told(&[&file, &known]).contains("is not known from"));
+    for files in [
+        &[&file[..]][..],
+        &[&file, &other],
+        &[&file, &known, &twin],
+        &[&file, &twin, &known],
+    ] {
+        let text = told(files);
+        for part in [
+            "      the table of TFar, of far.bpl, is not known from the files given, so neither is \
+             what it has at the slot\n",
+            "far.bpl!@Far@TFar@Draw$qqrv, 1 class: TBelow at ",
+        ] {
+            assert!(text.contains(part), "{part} in {text}");
+        }
+    }
+}
+
 /// The text names the first class without the slot, the one of the object
-/// before those below it, and says on which side of the table the slot is.
+/// before those below it, on whichever side of the table the slot is.
 #[test]
 fn the_first_class_without_the_slot_is_named() {
     // `TShape` has two methods and `TSquare` as many and `more`.
@@ -987,6 +1062,7 @@ fn the_first_class_without_the_slot_is_named() {
         (1, 8, true),
         (1, 0x40, true),
         (1, 0x80, true),
+        (1, 2, true),
         (1, 4, false),
     ] {
         let kind = Kind {
@@ -996,18 +1072,76 @@ fn the_first_class_without_the_slot_is_named() {
         let made = shapes(kind, |_| vec![TABLE, Site(&[0xff, 0x52, 4]), RET]);
         let at = (made.site - BASE) as usize;
         let (_, text) = made.with(|_, file| file[at + 2] = offset);
-        let side = if offset == 0x80 {
-            "starts after"
-        } else {
-            "ends before"
-        };
         let line = format!(
-            " no such slot\n      the table of TShape at 0x{:08x} (app.bpl) {side} the slot\n",
+            " no such slot\n      the table of TShape at 0x{:08x} (app.bpl) has no slot there\n",
             made.shape.vmt
         );
         assert_eq!(text.contains(&line), first, "{offset:#x} {text}");
         assert_eq!(text.matches("the table of").count(), usize::from(first));
     }
+}
+
+/// The lines that name a class once more, when its table is not known and when it
+/// has no such slot, are paid for apart. The text has the name of each class
+/// that may be that of the object twice and the JSON once.
+#[test]
+fn a_long_name_is_paid_for_each_time() {
+    let mut app = App::new();
+    let far = ["F", "G"].map(|letter| {
+        let name = format!("@Far@T{}@", letter.repeat(3000));
+        app.package.import("far.bpl", &name)
+    });
+    let short = app.package.class(Class {
+        name: &[b'S'; 200],
+        methods: &app.methods[..1],
+        ..Class::default()
+    });
+    app.package.class(Class {
+        name: b"TObject",
+        ..Class::default()
+    });
+    // mov eax, [far]; test edx, edx; je over the next one; mov eax, [other]
+    let (_, either) = app.function(&[
+        Address(EAX_CELL, far[0]),
+        Bytes(&[0x85, 0xd2, 0x74, 5]),
+        Address(EAX_CELL, far[1]),
+        Site(&[0xff, 0x50, 4]),
+        RET,
+    ]);
+    let one = [Address(EAX_CELL, short.cell), Site(&[0xff, 0x50, 4]), RET];
+    let (_, one) = app.function(&one);
+    let sites = [either, one].map(|site| Va(site.into()));
+    let file = app.package.build();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&file, &mut budget).unwrap();
+    let options = VcallOptions::default();
+    let then = |_, traced: &Trace, lists: &Lists<'_, '_>, places: &[usize]| {
+        let mut out = Vec::new();
+        write::write(&mut out, traced, lists, places, false)?;
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.len() > 12000, "{text}");
+        assert!(
+            lists.paid as usize >= text.len(),
+            "{} for {}",
+            lists.paid,
+            text.len()
+        );
+        // The slack of a site covers the other line, so its price is seen in
+        // that of a list without rows.
+        let line = text
+            .lines()
+            .find(|line| line.ends_with(" has no slot there"));
+        let facts = traced.sites[places[1]].1.facts.as_ref().unwrap();
+        let answer = Answer::of(traced, lists, places[1], facts);
+        let [list] = &answer.lists[..] else {
+            panic!("{text}")
+        };
+        assert!(lists.rows(list).is_empty());
+        let paid = write::list_bytes(lists, list, &mut Budget::default())?;
+        assert_eq!(paid as usize, line.unwrap().len() + 1);
+        Ok(())
+    };
+    solve(&[&view], &sites, &options, &mut budget, then).unwrap();
 }
 
 /// Nothing of a call goes out before it is paid for, whatever part of the
