@@ -335,8 +335,8 @@ fn bytes_no_flow_covers_give_an_unanchored_map_without_labels() {
     assert_eq!(
         printed(&data, &[site], None),
         "0x0040120b case on eax (0..2), jump table 0x00401240\n\
-         \x20   evidence: unanchored, read from the bytes before the jump, since no recovered \
-         code covers it\n\
+         \x20   evidence: unanchored, read from the bytes before the jump, since no owner was \
+         found for it\n\
          \x20   selector after add eax, -0x22 (read from the bytes, since the function start or \
          flow is unverified)\n\
          \x20   0, 2 -> 0x00401250\n\
@@ -363,7 +363,7 @@ fn bytes_that_change_the_selector_after_the_bound_give_no_map() {
     let data = pe.build();
     let text = printed(&data, &[0x120b], None);
     assert!(
-        text.starts_with("40120b: no recovered code covers this address"),
+        text.starts_with("40120b: no owner was found for this address"),
         "{text}"
     );
     // Without any bound evidence, the line of the Python reference.
@@ -399,12 +399,12 @@ fn an_unanchored_byte_table_is_read_like_a_flow_table_and_a_mask_is_not() {
     assert_eq!(
         text,
         "0x0040120f case on eax (0..3), jump table 0x00401240, byte table 0x00401230\n\
-         \x20   evidence: unanchored, read from the bytes before the jump, since no recovered \
-         code covers it\n\
+         \x20   evidence: unanchored, read from the bytes before the jump, since no owner was \
+         found for it\n\
          \x20   0, 3 -> 0x00401260\n\
          \x20   1, 2 -> 0x00401250\n\
          \x20   above 3 -> 0x00401270 (default)\n\
-         401305: no recovered code covers this address\n"
+         401305: no owner was found for this address\n"
     );
 }
 
@@ -415,7 +415,7 @@ fn an_unrelocated_unanchored_table_gives_no_map() {
     pe.relocations.push(0x1300);
     let text = printed(&pe.build(), &[site], None);
     assert!(
-        text.starts_with("401208: no recovered code covers this address"),
+        text.starts_with("401208: no owner was found for this address"),
         "{text}"
     );
 }
@@ -441,7 +441,7 @@ fn an_unanchored_entry_that_no_index_names_needs_its_relocation() {
         let expected = if relocated {
             "0x0040120f case on eax (0..1)"
         } else {
-            "40120f: no recovered code covers this address"
+            "40120f: no owner was found for this address"
         };
         assert!(text.starts_with(expected), "{text}");
     }

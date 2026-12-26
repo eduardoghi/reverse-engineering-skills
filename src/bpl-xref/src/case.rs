@@ -24,8 +24,8 @@
 //!   unreliable flow or one with a path left open holds the site. The map is
 //!   the one that flow recognized, and the line `evidence: flow is partial`
 //!   says why it proves nothing alone.
-//! - Unanchored ([`CaseEvidence::Unanchored`]). No recovered flow covers the
-//!   site. Straight runs decoded from 1 to 0x40 bytes before
+//! - Unanchored ([`CaseEvidence::Unanchored`]). No flow gives the map, and the
+//!   line says why ([`FromBytes`]). Straight runs decoded from 1 to 0x40 bytes before
 //!   the jump are read with the rules of the bound chain. The nearest run
 //!   that finds a bound gives the map, as in the Python reference, only when
 //!   no other run finds another bound or refuses the same comparison, and
@@ -147,14 +147,60 @@ pub enum CaseEvidence {
     NotExclusive { start: Va, gap: Gap },
     /// A table of the weak flow of `start`, which proves nothing alone.
     PartialFlow { start: Va, weakness: Weakness },
-    /// Read from the bytes before the jump, which no recovered flow covers.
-    /// `nearest` is the nearest candidate start, not checked to reach it.
-    /// `cut` is the quota that kept the flow of a function from answering,
-    /// so that nothing says that none covers the jump.
-    Unanchored {
+    /// Read from the bytes before the jump, for no flow gives the map. `why`
+    /// is the reason.
+    Unanchored { why: FromBytes },
+}
+
+/// Why a map read from the bytes does not come from the flow of a function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FromBytes {
+    /// No recovered flow covers the jump. `nearest` is the nearest candidate
+    /// start, not checked to reach it.
+    Uncovered { nearest: Option<Va> },
+    /// The quota `cause` kept the flow of a function from answering, so that
+    /// nothing says that none covers the jump.
+    Cut {
+        cause: Exhaustion,
         nearest: Option<Va>,
-        cut: Option<Exhaustion>,
     },
+    /// The flow of `start` covers the jump and gives no map there. `refusal`
+    /// is why, when it refused the table.
+    NoMap {
+        start: Va,
+        refusal: Option<UnresolvedReason>,
+    },
+    /// The flows of two starts cover the jump, and nothing says which one owns
+    /// it.
+    Disagree { first: Va, second: Va },
+}
+
+/// Why a map read from the bytes does not come from the flow that `answer`
+/// is of. `None` when `answer` names no flow.
+fn without_map(answer: &CaseOutcome) -> Option<FromBytes> {
+    match *answer {
+        CaseOutcome::Refused { reason, start, .. } => Some(FromBytes::NoMap {
+            start,
+            refusal: Some(reason),
+        }),
+        CaseOutcome::NotHeld { start } | CaseOutcome::Inside { start, .. } => {
+            Some(FromBytes::NoMap {
+                start,
+                refusal: None,
+            })
+        }
+        CaseOutcome::OwnersDisagree { first, second }
+        | CaseOutcome::SitesDisagree { first, second } => {
+            Some(FromBytes::Disagree { first, second })
+        }
+        CaseOutcome::Map(_)
+        | CaseOutcome::NoJump
+        | CaseOutcome::NotThroughTable { .. }
+        | CaseOutcome::NoBound
+        | CaseOutcome::NotRecovered { .. }
+        | CaseOutcome::NotAnalyzed(_)
+        | CaseOutcome::NotCode(_) => None,
+    }
 }
 
 /// Why the arithmetic before the comparison is unknown.
@@ -452,16 +498,18 @@ type Text<'t, 'a, 'b> = dyn FnMut(&mut Analysis<'a, 'b>, usize, &CaseOutcome, &m
 type Unchecked = Option<(u64, Exhaustion)>;
 
 /// What a quota that keeps a site from being answered again does to its
-/// answer. A map states something, so it stays and is counted, and its
-/// evidence no longer says that no code covers it. An answer that
-/// found no code or no bound gives way, since the flow of a function could
-/// answer it. The others are facts of the bytes at the site, which no flow
-/// denies, so they stay.
+/// answer. A map states something, so it stays and is counted, and one that no
+/// owner was found for names the quota instead. An answer that found no owner
+/// or no bound gives way, since the flow of a function could answer it. The
+/// others are facts of the bytes at the site, which no flow denies, so they
+/// stay.
 fn cut(outcome: &mut Option<CaseOutcome>, cause: Exhaustion, unchecked: &mut Unchecked) {
     match outcome {
         Some(CaseOutcome::Map(map)) => {
-            if let CaseEvidence::Unanchored { cut, .. } = &mut map.evidence {
-                cut.get_or_insert(cause);
+            if let CaseEvidence::Unanchored { why } = &mut map.evidence
+                && let FromBytes::Uncovered { nearest } = *why
+            {
+                *why = FromBytes::Cut { cause, nearest };
             }
             unchecked.get_or_insert((0, cause)).0 += 1;
         }
@@ -476,6 +524,8 @@ fn cut(outcome: &mut Option<CaseOutcome>, cause: Exhaustion, unchecked: &mut Unc
 /// positions in `changed`, after their first answers are read, paid and
 /// checked. A new answer takes the place of the first one only when its text
 /// is paid and its reading is checked, and only a map takes the place of a map.
+/// A map that stays when the flow of a function now covers its jump without
+/// giving one says so ([`without_map`]), once its new text is paid.
 /// When a quota keeps a site from that, [`cut`] says what happens to its first
 /// answer. What each new text charges is added to `used`.
 fn answer_again<'a, 'b>(
@@ -533,32 +583,54 @@ fn answer_again<'a, 'b>(
     )?;
     // The text of each new answer is paid before it takes the place of the
     // first one.
+    let mut pay = |analysis: &mut Analysis<'a, 'b>, position: usize, outcome: &CaseOutcome| {
+        let mut trial = analysis.budget().trial();
+        (0..counts[position])
+            .try_for_each(|_| text(analysis, order[position], outcome, &mut trial))?;
+        analysis.budget().charge_trial(&trial).map_err(|error| {
+            parent_exhaustion(&error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
+        })?;
+        used.add(trial.used());
+        Ok::<(), Exhaustion>(())
+    };
     for position in positions() {
-        let new = match (&distinct[position], &again[position]) {
-            (_, &Some(CaseOutcome::NotAnalyzed(cause))) => {
-                cut(&mut distinct[position], cause, unchecked);
-                None
+        if let (Some(CaseOutcome::Map(map)), Some(new)) =
+            (&mut distinct[position], &again[position])
+            && !matches!(new, CaseOutcome::Map(_) | CaseOutcome::NotAnalyzed(_))
+        {
+            let why = without_map(new);
+            again[position] = None;
+            if let (Some(why), CaseEvidence::Unanchored { why: first }) = (why, map.evidence) {
+                map.evidence = CaseEvidence::Unanchored { why };
+                let paid = pay(
+                    analysis,
+                    position,
+                    distinct[position].as_ref().expect("the first answer"),
+                );
+                if let Err(cause) = paid {
+                    if let Some(CaseOutcome::Map(map)) = &mut distinct[position] {
+                        map.evidence = CaseEvidence::Unanchored { why: first };
+                    }
+                    cut(&mut distinct[position], cause, unchecked);
+                }
             }
-            (Some(CaseOutcome::Map(_)), Some(new)) if !matches!(new, CaseOutcome::Map(_)) => None,
-            (_, new) => new.as_ref(),
-        };
-        let paid = new.map(|outcome| {
-            let mut trial = analysis.budget().trial();
-            (0..counts[position])
-                .try_for_each(|_| text(analysis, order[position], outcome, &mut trial))?;
-            analysis.budget().charge_trial(&trial).map_err(|error| {
-                parent_exhaustion(&error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
-            })?;
-            used.add(trial.used());
-            Ok::<(), Exhaustion>(())
-        });
+            continue;
+        }
+        if let Some(CaseOutcome::NotAnalyzed(cause)) = again[position] {
+            cut(&mut distinct[position], cause, unchecked);
+            again[position] = None;
+            continue;
+        }
+        let paid = again[position]
+            .as_ref()
+            .map(|outcome| pay(analysis, position, outcome));
         match paid {
             Some(Ok(())) => {}
             Some(Err(cause)) => {
                 cut(&mut distinct[position], cause, unchecked);
                 again[position] = None;
             }
-            None => again[position] = None,
+            None => {}
         }
     }
     // A new map whose reading the parent cannot check leaves the first answer.
@@ -896,7 +968,8 @@ fn prepare(
             return Ok(Done(CaseOutcome::OwnersDisagree { first, second }));
         }
         OwnerClaim::NotRecovered { nearest, .. } => {
-            let evidence = CaseEvidence::Unanchored { nearest, cut: None };
+            let why = FromBytes::Uncovered { nearest };
+            let evidence = CaseEvidence::Unanchored { why };
             return Ok(Done(match unanchored(image, cfg, site, evidence)? {
                 Unanchored::Map(map) => CaseOutcome::Map(map),
                 Unanchored::NoBound => CaseOutcome::NoBound,
@@ -1996,10 +2069,10 @@ fn write_outcome<W: Write>(
         CaseOutcome::NotRecovered { nearest } => match nearest {
             Some(nearest) => writeln!(
                 out,
-                "{argument}: no recovered code covers this address (nearest start {})",
+                "{argument}: no owner was found for this address (nearest start {})",
                 site(*nearest)
             )?,
-            None => writeln!(out, "{argument}: no recovered code covers this address")?,
+            None => writeln!(out, "{argument}: no owner was found for this address")?,
         },
         CaseOutcome::NotAnalyzed(_) => {
             writeln!(out, "{argument}: not analyzed (work budget)")?;
@@ -2103,19 +2176,40 @@ fn write_map<W: Write>(
             start.0,
             gap_text(gap)
         )?,
-        CaseEvidence::Unanchored { nearest, cut } => {
+        CaseEvidence::Unanchored { why } => {
             write!(
                 out,
                 "    evidence: unanchored, read from the bytes before the jump, since "
             )?;
-            match cut {
-                Some(cause) => write!(
-                    out,
-                    "the budget {} ended before the flow of a function could answer",
-                    exhaustion_text(cause)
-                )?,
-                None => write!(out, "no recovered code covers it")?,
-            }
+            let nearest = match why {
+                FromBytes::Uncovered { nearest } => {
+                    write!(out, "no owner was found for it")?;
+                    nearest
+                }
+                FromBytes::Cut { cause, nearest } => {
+                    write!(
+                        out,
+                        "the budget {} ended before the flow of a function could answer",
+                        exhaustion_text(cause)
+                    )?;
+                    nearest
+                }
+                FromBytes::NoMap { start, refusal } => {
+                    write!(out, "the flow of 0x{:08x} gives no map there", start.0)?;
+                    if let Some(reason) = refusal {
+                        write!(out, " ({})", refusal_text(reason))?;
+                    }
+                    None
+                }
+                FromBytes::Disagree { first, second } => {
+                    write!(
+                        out,
+                        "the flows of 0x{:08x} and 0x{:08x} both hold it",
+                        first.0, second.0
+                    )?;
+                    None
+                }
+            };
             match nearest {
                 Some(nearest) => writeln!(out, " (nearest start 0x{:08x})", nearest.0)?,
                 None => writeln!(out)?,
@@ -2127,7 +2221,11 @@ fn write_map<W: Write>(
             [Some(start), None]
         }
         CaseEvidence::NotExclusive { start, gap } => [Some(start), competitor(gap)],
-        CaseEvidence::Unanchored { .. } => [None, None],
+        CaseEvidence::Unanchored { why } => match why {
+            FromBytes::Uncovered { .. } | FromBytes::Cut { .. } => [None, None],
+            FromBytes::NoMap { start, .. } => [Some(start), None],
+            FromBytes::Disagree { first, second } => [Some(first), Some(second)],
+        },
     };
     write_called_starts(out, analysis, cited.into_iter().flatten())?;
     if let (
@@ -2488,6 +2586,111 @@ mod tests {
         assert_eq!(unchecked, Some((1, WORK)));
     }
 
+    /// The line of a map that stays says which flows give none, and of each
+    /// start that only a call gives.
+    #[test]
+    fn a_kept_map_prints_the_flows_that_give_none() {
+        let mut pe = Pe::new();
+        let caller = 0x1400;
+        let mut body = vec![0x55, 0x8b, 0xec];
+        for start in [0x1204, 0x1304] {
+            // Text, then push ebp; mov ebp, esp; pop ebp; ret.
+            pe.code(start - 4, b"\x03ABC")
+                .code(start, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+            let next = caller + body.len() as u32 + 5;
+            body.push(0xe8);
+            body.extend_from_slice(&start.wrapping_sub(next).to_le_bytes());
+        }
+        body.extend_from_slice(&[0x5d, 0xc3]);
+        pe.code(caller, &body);
+        pe.export("@Unit@Caller$qqrv", caller);
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let (first, second) = (Va(0x40_1204), Va(0x40_1304));
+        let called = |start: Va| {
+            format!(
+                "    evidence: only a call or a jump says that a function starts at 0x{:08x}\n",
+                start.0
+            )
+        };
+        let since = "    evidence: unanchored, read from the bytes before the jump, since ";
+        for (why, lines) in [
+            (
+                FromBytes::Disagree { first, second },
+                format!(
+                    "{since}the flows of 0x00401204 and 0x00401304 both hold it\n{}{}",
+                    called(first),
+                    called(second)
+                ),
+            ),
+            (
+                FromBytes::NoMap {
+                    start: second,
+                    refusal: None,
+                },
+                format!(
+                    "{since}the flow of 0x00401304 gives no map there\n{}",
+                    called(second)
+                ),
+            ),
+        ] {
+            let outcome = CaseOutcome::Map(CaseMap {
+                site: Va(0x40_100f),
+                selector: Register::EAX,
+                bound: 1,
+                default: None,
+                table: Va(0x40_1040),
+                index_table: None,
+                chain: Va(0x40_1000),
+                arithmetic: Arithmetic::Steps {
+                    steps: Vec::new(),
+                    checked: true,
+                },
+                label_offset: None,
+                slots: Vec::new(),
+                evidence: CaseEvidence::Unanchored { why },
+                unfollowed: None,
+            });
+            let mut out = Vec::new();
+            let mut text = Budget::default();
+            write_outcome(&mut out, &mut analysis, &mut text, "site", &outcome).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.ends_with(&lines), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_kept_map_names_the_flows_of_the_answer_that_gives_none() {
+        let (start, first, second) = (Va(0x40_1000), Va(0x40_1100), Va(0x40_1200));
+        let reason = UnresolvedReason::JumpTableAmbiguousBound;
+        let refused = CaseOutcome::Refused {
+            reason,
+            start,
+            weakness: None,
+        };
+        let inside = CaseOutcome::Inside {
+            start,
+            at: first,
+            data: false,
+        };
+        let no_map = |refusal| Some(FromBytes::NoMap { start, refusal });
+        assert_eq!(without_map(&refused), no_map(Some(reason)));
+        assert_eq!(without_map(&CaseOutcome::NotHeld { start }), no_map(None));
+        assert_eq!(without_map(&inside), no_map(None));
+        let two = Some(FromBytes::Disagree { first, second });
+        for answer in [
+            CaseOutcome::OwnersDisagree { first, second },
+            CaseOutcome::SitesDisagree { first, second },
+        ] {
+            assert_eq!(without_map(&answer), two);
+        }
+        let nearest = None;
+        assert_eq!(without_map(&CaseOutcome::NotRecovered { nearest }), None);
+        assert_eq!(without_map(&CaseOutcome::NoBound), None);
+    }
+
     /// A quota that keeps a site from being answered again leaves a map and
     /// counts it, turns an answer that found no map into not analyzed and
     /// leaves what the bytes say.
@@ -2508,8 +2711,7 @@ mod tests {
             label_offset: None,
             slots: Vec::new(),
             evidence: CaseEvidence::Unanchored {
-                nearest: None,
-                cut: None,
+                why: FromBytes::Uncovered { nearest: None },
             },
             unfollowed: None,
         });
@@ -2521,10 +2723,11 @@ mod tests {
         // The evidence keeps the first quota.
         let mut kept = map;
         if let CaseOutcome::Map(map) = &mut kept {
-            map.evidence = CaseEvidence::Unanchored {
+            let why = FromBytes::Cut {
+                cause,
                 nearest: None,
-                cut: Some(cause),
             };
+            map.evidence = CaseEvidence::Unanchored { why };
         }
         assert_eq!((&outcome, unchecked), (&Some(kept), Some((2, cause))));
 

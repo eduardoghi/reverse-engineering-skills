@@ -2424,14 +2424,19 @@ answers depend on the set of addresses and the budget, not on their order.
   The sites that no function owns are answered again after all of them are
   read, paid and checked. A new answer takes the place of the first one only
   when its text is paid and its reading is checked (below), and a map read
-  without a flow stays unless the flow of the owner found gives one. When a
+  without a flow stays unless the flow of the owner found gives one. An address
+  that two starts that only a call gives reach, or that such a start holds
+  inside an instruction, stays without an owner, and the answer does not say
+  which starts hold it. A map
+  that stays then says that the flow of that start gives no map there, with why
+  when it refused the table, or that the flows of two starts disagree, instead of
+  `since no owner was found for it`. When a
   quota keeps a site with a start left out from any of this, a map stays and is
-  counted as not checked, `no recovered code covers this address` and a bound
+  counted as not checked, `no owner was found for this address` and a bound
   that the bytes do not show become `not analyzed (work budget)`, and what the
   bytes alone say (`no jump at`, `not a jump through a table`) stays. The kept
-  map no longer says `since no recovered code covers it`, but `since the budget
-  ParentWork ended before the flow of a function could answer`, with the quota
-  that ended. When not even the text of the first answers fits, the part that
+  map then says `since the budget ParentWork ended before the flow of a function
+  could answer`, with the quota that ended. When not even the text of the first answers fits, the part that
   still prints says the same of every address without an owner.
 - Two owners of the same strength print `owners disagree (0x... or 0x...)`,
   since the claim does not resolve a conflict and the bytes before the jump

@@ -2244,10 +2244,7 @@ mod tests {
                 {
                     continue;
                 }
-                assert!(
-                    !part.contains("no recovered code covers"),
-                    "{cut:?}: {part}"
-                );
+                assert!(!part.contains("no owner was found"), "{cut:?}: {part}");
                 if part.contains("evidence: unanchored") {
                     assert!(
                         part.contains(
@@ -2310,52 +2307,147 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_answer_without_a_map_does_not_take_the_place_of_the_map_of_the_bytes() {
-        const START: u32 = 0x1404;
+    /// A function at 0x401404 that only a call reaches and that no end of a
+    /// function precedes, with a `jmp` through a table whose bytes show a bound
+    /// that the flow reaches the `jmp` without. With `mask` the bytes show a
+    /// mask instead, which gives no map. With `shared`, four more bytes come
+    /// before the function and a second such start is at its first
+    /// instruction, so that both reach the `jmp`. Gives the image and the
+    /// address of the `jmp`.
+    fn called_switch(shared: bool, mask: bool) -> (Vec<u8>, Va) {
+        const FIRST: u32 = 0x1404;
+        let start = FIRST + if shared { 4 } else { 0 };
         let va = |rva: u32| (0x40_0000 + rva).to_le_bytes();
         // push ebp; mov ebp, esp; test eax, eax; je to the jmp; cmp eax, 1;
-        // ja; jmp [eax*4+table]; pop ebp; ret; pop ebp; ret. The flow of the
-        // function reaches the jmp without the bound that the bytes show.
+        // ja, or and eax, 1; nop; nop; jmp [eax*4+table]; pop ebp; ret;
+        // pop ebp; ret.
         let mut code = vec![0x55, 0x8b, 0xec, 0x85, 0xc0, 0x74, 0x05];
-        code.extend_from_slice(&[0x83, 0xf8, 0x01, 0x77, 0x09, 0xff, 0x24, 0x85]);
-        code.extend_from_slice(&va(START + 23));
+        code.extend_from_slice(if mask {
+            &[0x83, 0xe0, 0x01, 0x90, 0x90]
+        } else {
+            &[0x83, 0xf8, 0x01, 0x77, 0x09]
+        });
+        code.extend_from_slice(&[0xff, 0x24, 0x85]);
+        code.extend_from_slice(&va(start + 23));
         code.extend_from_slice(&[0x5d, 0xc3, 0x5d, 0xc3]);
         let mut pe = Pe::new();
-        pe.code(START - 4, b"\x03ABC").code(START, &code);
-        pe.relocations.push(START + 15);
-        pe.pointer(START + 23, START + 19)
-            .pointer(START + 27, START + 21);
+        pe.code(FIRST - 4, b"\x03ABC").code(start, &code);
+        pe.relocations.push(start + 15);
+        pe.pointer(start + 23, start + 19)
+            .pointer(start + 27, start + 21);
         let caller = 0x1800;
-        pe.code(caller, &[0x55, 0x8b, 0xec, 0xe8])
-            .code(caller + 4, &START.wrapping_sub(caller + 8).to_le_bytes())
-            .code(caller + 8, &[0x5d, 0xc3]);
+        let mut body = vec![0x55, 0x8b, 0xec];
+        let mut targets = vec![start];
+        if shared {
+            // push ebp; mov ebp, esp; inc eax.
+            pe.code(FIRST, &[0x55, 0x8b, 0xec, 0x40]);
+            targets.push(FIRST);
+        }
+        for target in targets {
+            let next = caller + body.len() as u32 + 5;
+            body.push(0xe8);
+            body.extend_from_slice(&target.wrapping_sub(next).to_le_bytes());
+        }
+        body.extend_from_slice(&[0x5d, 0xc3]);
+        pe.code(caller, &body);
         pe.export("@Unit@Caller$qqrv", caller);
-        let data = pe.build();
-        let mut budget = Budget::default();
-        let view = PeView::parse(&data, &mut budget).unwrap();
-        let mut analysis = Analysis::new(&view, &mut budget);
-        let jump = Va(u64::from(0x40_0000 + START + 12));
-        let owner = analysis.claims(&[jump]).unwrap().claims[0].owner;
-        // The second examination gives the jmp to the function.
-        assert!(
-            matches!(
-                owner,
-                OwnerClaim::Probable { start, .. } if start == Va(u64::from(0x40_0000 + START))
-            ),
-            "{owner:?}"
+        (pe.build(), Va(u64::from(0x40_0000 + start + 12)))
+    }
+
+    /// The answer of `case` for the jump of `data` under the parent quotas
+    /// `cut`, what it wrote and the work and memory that it used.
+    fn case_of(data: &[u8], jump: Va, cut: (u64, u64)) -> (String, (u64, u64)) {
+        let mut budget = Budget::new(Limits {
+            work: cut.0,
+            memory_bytes: cut.1,
+            ..Limits::default()
+        });
+        let mut out = Vec::new();
+        if let Ok(view) = PeView::parse(data, &mut budget) {
+            let limits = CfgLimits::default();
+            let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+            let sites = [(format!("{:08x}", jump.0), jump)];
+            // A failure leaves what was written before it.
+            let _ = crate::case::run_case(&mut out, &mut analysis, &sites);
+        }
+        let used = budget.used();
+        (
+            String::from_utf8(out).unwrap(),
+            (used.work, used.memory_bytes),
+        )
+    }
+
+    const UNANCHORED: &str =
+        "    evidence: unanchored, read from the bytes before the jump, since ";
+
+    #[test]
+    fn an_answer_without_a_map_does_not_take_the_place_of_the_map_of_the_bytes() {
+        let free = (u64::MAX >> 2, u64::MAX >> 2);
+        let (data, jump) = called_switch(false, false);
+        let (out, _) = case_of(&data, jump, free);
+        let lines = format!(
+            "{UNANCHORED}the flow of 0x00401404 gives no map there (a bound check exists, \
+             but it is not proven to bound the selector at the jump)\n    \
+             evidence: only a call or a jump says that a function starts at 0x00401404\n"
         );
-        let sites = [(format!("{:08x}", jump.0), jump)];
-        let report = crate::case::run_case(&mut std::io::sink(), &mut analysis, &sites).unwrap();
-        assert!(
-            matches!(
-                report.outcomes[0],
-                crate::case::CaseOutcome::Map(ref map)
-                    if matches!(map.evidence, crate::case::CaseEvidence::Unanchored { .. })
-            ),
-            "{:?}",
-            report.outcomes[0]
-        );
+        assert!(out.starts_with("0x00401410 case on eax (0..1)"), "{out}");
+        assert!(out.contains(&lines), "{out}");
+        assert!(!out.contains("no owner was found for it"), "{out}");
+    }
+
+    /// Two starts that only a call gives reach one `jmp`, so no second
+    /// examination gives it to either, and the answer says that no owner was
+    /// found, with a map read from the bytes and without one.
+    #[test]
+    fn a_jump_that_two_called_starts_reach_has_no_owner_found() {
+        let free = (u64::MAX >> 2, u64::MAX >> 2);
+        for mask in [false, true] {
+            let (data, jump) = called_switch(true, mask);
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            for start in [0x40_1404, 0x40_1408] {
+                let start = analysis.code_index().unwrap().start(Va(start)).copied();
+                assert!(start.is_some_and(|start| start.needs_its_caller()));
+            }
+            let claim = analysis.claims(&[jump]).unwrap().claims[0];
+            assert!(
+                matches!(claim.owner, OwnerClaim::NotRecovered { .. }),
+                "{claim:?}"
+            );
+            drop(analysis);
+            let (out, _) = case_of(&data, jump, free);
+            if mask {
+                assert_eq!(out, "00401414: no owner was found for this address\n");
+            } else {
+                let line = format!("{UNANCHORED}no owner was found for it\n");
+                assert!(out.contains(&line), "{out}");
+                assert!(!out.contains("only a call or a jump"), "{out}");
+            }
+        }
+    }
+
+    /// Where a flow covers the jump, no quota of the parent leaves the map
+    /// with a line that says that none does.
+    #[test]
+    fn no_quota_makes_a_kept_map_deny_the_flow_that_covers_its_jump() {
+        let free = (u64::MAX >> 2, u64::MAX >> 2);
+        let (data, jump) = called_switch(false, false);
+        let (_, used) = case_of(&data, jump, free);
+        // Maps that name the flow, and the ones that name a quota.
+        let mut said = [0; 2];
+        for step in 0..=1024 {
+            for cut in [
+                (used.0 * step / 1024, free.1),
+                (free.0, used.1 * step / 1024),
+            ] {
+                let (out, _) = case_of(&data, jump, cut);
+                assert!(!out.contains("no owner was found"), "{cut:?}: {out}");
+                said[0] += usize::from(out.contains("gives no map there"));
+                said[1] += usize::from(out.contains("ended before the flow of a function"));
+            }
+        }
+        assert!(said.iter().all(|&count| count > 0), "{said:?}");
     }
 
     #[test]
