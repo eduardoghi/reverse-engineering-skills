@@ -2610,9 +2610,12 @@ these tables. In one run the line of a site may then call the flow of a start
 partial or unsettled while the line of another site reads the flow of the same
 start as exact. Each line is true of the flow that it was read from.
 
-The line speaks of the flow of one function, and not of the program. Four ways
-into the jump are not in it, and may bring a value that the map leaves out, even
-when there is no `evidence:` line:
+The line speaks of the flow of one function, and not of the program. What is
+proven is that an execution that enters at the start cited and goes only by the
+paths of that flow brings no other value. That a value goes to the target listed
+for it depends on no path. That the program brings no other value is not proven,
+and is not said by the absence of an `evidence:` line. Five ways into the jump are
+not in the flow, and may bring a value that the map leaves out:
 
 - an address that the program calculates, reads from data or gets from another
   function, and then calls, jumps to or returns to, as when a routine changes
@@ -2626,11 +2629,17 @@ when there is no `evidence:` line:
   its bound;
 - the flow of a start that only a call or a jump gives, which no claim reads when
   another start holds the jump ([Location queries](#location-queries)), unless the
-  first answer named it.
+  first answer named it;
+- a fault whose handler the flow does not show, as one of another function or of a
+  frame that a called routine links, when the handler goes on between the tests and
+  the jump, or goes back to the instruction there that failed with another value in
+  a register.
 
 In 21 binaries and 17 public Delphi packages, nothing was found that goes into
 the middle of the code of a table that this gives. Code that hides its control
-flow may do it in the first two ways, and there the map needs a check by hand.
+flow may do it in the first two ways and in the last one, and there the map needs a
+check by hand. The first question refuses these jumps, so what it leaves as a
+refusal is then an incomplete map.
 
 An address that the flow shows does count. When it is one of the instructions
 between the tests and the jump, or is inside one of them, there is no map. Nor is
