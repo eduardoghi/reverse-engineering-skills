@@ -47,9 +47,10 @@ use crate::claim::{
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
 use crate::dataflow::DefinitionStats;
+use crate::events::safe_budgeted;
 use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
 use crate::strings::{StringCatalog, catalog};
-use crate::symbols::{ExportTable, ImportTable};
+use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::values::{
     self, Buffers, DefinitionAnswer, DefinitionQuery, Load, TraceReader, Traced, VALUE_BATCH,
     ValueAnswer, ValueQuery, ValueSession, ValueStats,
@@ -558,6 +559,28 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.tables.as_ref().unwrap(),
         )?;
         locator.call_target_name(target, self.funds.budget())
+    }
+
+    /// The same as a text, for a target that has a name.
+    pub(crate) fn call_target_text(&mut self, target: Va) -> Result<Option<String>, Error> {
+        self.prepare_locator()?;
+        let locator = Locator::from_tables(
+            self.image,
+            self.imports.as_ref().unwrap(),
+            self.classes.as_ref().unwrap(),
+            self.code_index.as_ref().unwrap(),
+            self.tables.as_ref().unwrap(),
+        )?;
+        let budget = self.funds.budget();
+        let name = match locator.call_target_name(target, budget)? {
+            Some(Symbol::Export(export)) => export.name,
+            Some(Symbol::ImportThunk {
+                target: ImportTarget::Name { name, .. },
+                ..
+            }) => name,
+            _ => return Ok(None),
+        };
+        safe_budgeted(name, budget).map(Some)
     }
 
     /// Claims of `vas`, sites where an instruction must start and whose

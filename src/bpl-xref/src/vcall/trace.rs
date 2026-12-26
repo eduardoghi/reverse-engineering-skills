@@ -19,10 +19,9 @@ use crate::cfg::{RelocationIndex, search_work};
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt};
 use crate::classes::{ClassId, ClassWorld};
 use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet, Reaching};
+use crate::events::safe_budgeted;
 use crate::images::ImageVa;
-use crate::locate::{Coverage, Exhaustion, Symbol};
-use crate::strings::safe_bytes;
-use crate::symbols::ImportTarget;
+use crate::locate::{Coverage, Exhaustion};
 use crate::types::{
     Alt, Class, Declaration, ObjectReader, Source, Sources, Type, may_reach_through_nil,
 };
@@ -1033,8 +1032,11 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
         Ok(match found {
             None => String::new(),
             Some((_, Source::Received)) => {
-                let declaration = origins.declaration;
-                let text = declaration.map(|one| self.declared(one, analysis.budget()));
+                let text = origins.declaration.map(|one| {
+                    let class = |class| &self.classes.entry(class).name[..];
+                    let record = one.record.map(|(of, method)| (class(of), method));
+                    declared(record, one.name, one.others, analysis.budget())
+                });
                 text.transpose()?.unwrap_or_default()
             }
             Some((_, Source::Reference)) => ", the reference of a class".to_owned(),
@@ -1042,36 +1044,6 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
             Some((_, Source::Constructor)) => ", a constructor".to_owned(),
             Some((_, Source::Cast)) => ", the cast of as".to_owned(),
         })
-    }
-
-    /// Where the class of what a function receives is declared.
-    fn declared(
-        &self,
-        declaration: &Declaration<'_>,
-        budget: &mut Budget,
-    ) -> Result<String, Error> {
-        let &Declaration {
-            record,
-            name,
-            others,
-        } = declaration;
-        let record = record.map(|(class, method)| (&self.classes.entry(class).name, method));
-        // The words between the names take fewer than 64 bytes.
-        let names = record.map_or(0, |(class, method)| class.len() + method.len());
-        budget.work((names + name.map_or(0, <[u8]>::len) + 64) as u64)?;
-        let mut text = String::new();
-        if let Some((class, method)) = record {
-            let (class, method) = (safe_bytes(class), safe_bytes(method));
-            text = format!(", by the RTTI of {class}.{method}");
-        }
-        if let Some(name) = name {
-            let before = if record.is_some() { " or" } else { "," };
-            text.push_str(&format!("{before} by the name {}", safe_bytes(name)));
-            if others > 0 {
-                text.push_str(&format!(" and {others} more"));
-            }
-        }
-        Ok(text)
     }
 
     /// The classes whose VMTs the instructions of `definitions` load, in the
@@ -1193,6 +1165,33 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
     }
 }
 
+/// Where the class of what a function receives is declared, by a class and its
+/// method in the RTTI, by the name of the function and `others` more, or by both.
+pub(super) fn declared(
+    record: Option<(&[u8], &[u8])>,
+    name: Option<&[u8]>,
+    others: usize,
+    budget: &mut Budget,
+) -> Result<String, Error> {
+    // The words between the names take 64 bytes at most.
+    budget.work(64)?;
+    let mut text = String::new();
+    if let Some((class, method)) = record {
+        let class = safe_budgeted(class, budget)?;
+        let method = safe_budgeted(method, budget)?;
+        text = format!(", by the RTTI of {class}.{method}");
+    }
+    if let Some(name) = name {
+        let before = if record.is_some() { " or" } else { "," };
+        let name = safe_budgeted(name, budget)?;
+        text.push_str(&format!("{before} by the name {name}"));
+        if others > 0 {
+            text.push_str(&format!(" and {others} more"));
+        }
+    }
+    Ok(text)
+}
+
 /// The name of the function that `call` goes to.
 fn callee(
     analysis: &mut Analysis<'_, '_>,
@@ -1208,17 +1207,7 @@ fn callee(
         },
         _ => return Ok(None),
     };
-    let name = match analysis.call_target_name(target)? {
-        Some(Symbol::Export(export)) => export.name,
-        Some(Symbol::ImportThunk {
-            target: ImportTarget::Name { name, .. },
-            ..
-        }) => name,
-        _ => return Ok(None),
-    };
-    let text = safe_bytes(name);
-    analysis.budget().work(text.len() as u64)?;
-    Ok(Some(text))
+    Ok(analysis.call_target_text(target)?)
 }
 
 /// Whether every definition of EAX, which leaves `eax`, loads the dword after

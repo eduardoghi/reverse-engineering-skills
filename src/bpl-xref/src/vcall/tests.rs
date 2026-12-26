@@ -2197,3 +2197,56 @@ fn the_search_of_a_relocation_is_paid_for() {
     spent[0] -= search;
     assert!(spent[0] >= entries as u64, "{spent:?} for {entries}");
 }
+
+/// A byte that no output shows as it is takes four, and a name is paid for as
+/// it is read and as it is shown, before anything is written.
+#[test]
+fn a_name_is_paid_for_before_it_is_written() {
+    let name = "@App@T\u{e9}\u{e9}@Draw$qqrv";
+    let (read, shown) = (name.len() as u64, name.len() as u64 + 3 * 4);
+    let mut app = App::new();
+    app.package.export(name, app.methods[0]);
+    let file = app.package.build();
+    let target = Va(app.methods[0].into());
+    let text = |work: u64| {
+        let mut budget = Budget::default();
+        let view = PeView::parse(&file, &mut budget).unwrap();
+        let limits = budget.limits();
+        let mut budget = Budget::new(crate::Limits { work, ..limits });
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let plain = analysis.call_target_name(target).map(|name| name.is_some());
+        let found = plain.is_ok_and(|named| named);
+        let before = analysis.budget().used().work;
+        let _ = analysis.call_target_name(target).map(drop);
+        let search = analysis.budget().used().work - before;
+        let before = analysis.budget().used().work;
+        let text = analysis.call_target_text(target);
+        let used = analysis.budget().used().work;
+        (found, text.ok().flatten(), used - before - search, used)
+    };
+    let (found, whole, paid, used) = text(1 << 40);
+    assert!(found);
+    assert_eq!(whole.unwrap().len() as u64, shown);
+    assert_eq!(paid, read + shown);
+    assert!(text(used).1.is_some());
+    assert!(text(used - 1).1.is_none());
+
+    let name = name.as_bytes();
+    let declared = |record, name, work: u64| {
+        let limits = Budget::default().limits();
+        let mut budget = Budget::new(crate::Limits { work, ..limits });
+        let text = trace::declared(record, name, usize::MAX, &mut budget);
+        (text.ok(), budget.used().work)
+    };
+    for (record, by_name, names) in [
+        (None, Some(name), 1),
+        (Some((name, name)), None, 2),
+        (Some((name, name)), Some(name), 3),
+    ] {
+        let (text, paid) = declared(record, by_name, 1 << 40);
+        assert_eq!(paid, 64 + names * (read + shown));
+        assert!(text.unwrap().len() as u64 <= 64 + names * shown);
+        assert!(declared(record, by_name, paid).0.is_some());
+        assert!(declared(record, by_name, paid - 1).0.is_none());
+    }
+}

@@ -204,6 +204,9 @@ pub enum TypeEvidence {
     },
     /// More than [`super::MAX_ALTS`] alternatives.
     TooMany,
+    /// Two statements about one definition cannot both hold. Each side lists
+    /// what its own type rests on. That the definition reaches the register,
+    /// and that the point is reached, may rest on more, which is not listed.
     Conflict {
         first: ConflictSide,
         second: ConflictSide,
