@@ -1,7 +1,7 @@
 //! What the sorts, the searches and the passes of a round charge, in units of
 //! work and at two sizes or more. No test measures time.
 
-use super::exceptions::{FrameRecord, FrameSet};
+use super::exceptions::{FrameRecord, FrameSet, PointRole};
 use super::rounds::{
     Addresses, Candidates, KeptAt, MAX_INSTRUCTION_BYTES, Resolution, StructureState, with_maps,
 };
@@ -65,6 +65,26 @@ fn paid<T>(
     let before = builder.budget.flow_work();
     assert!(body(builder).is_ok());
     builder.budget.flow_work() - before
+}
+
+/// The work that `body` charges and the comparisons that it makes.
+fn paid_and_looked<T>(
+    builder: &mut Builder<'_, '_, '_>,
+    body: impl FnOnce(&mut Builder<'_, '_, '_>) -> Result<T, CfgStop>,
+) -> (u64, u64) {
+    crate::LOOKED.set(0);
+    let work = paid(builder, body);
+    (work, crate::LOOKED.get())
+}
+
+/// Orders that make a sort work (the reverse one, two halves that alternate,
+/// and one with every other value equal).
+fn orders(count: u32) -> [Vec<u32>; 3] {
+    [
+        (0..count).rev().collect(),
+        (0..count).map(|at| at / 2 + (at % 2) * count).collect(),
+        (0..count).rev().map(|at| at * (at % 2)).collect(),
+    ]
 }
 
 /// `count` instructions of one byte, the last one a `ret`.
@@ -141,6 +161,45 @@ fn a_list_in_order_pays_one_pass_and_another_pays_its_sort_too() {
                 pass + sort
             );
             assert!(list.is_sorted());
+        }
+    });
+}
+
+/// A list pays the comparisons that sort it, and starts to be sorted only
+/// under quotas that would pay the most it may make.
+#[test]
+fn a_counted_sort_pays_what_it_compares_and_starts_under_its_worst_case() {
+    with_resolved(&nops(4), |builder, _| {
+        for count in [2u32, 3, 4, 20, 32, 33, 500] {
+            let pass = u64::from(count) - 1;
+            let worst = pass + sort_bound(count as usize).unwrap();
+            for list in [(0..count).collect()].into_iter().chain(orders(count)) {
+                let mut sorted = list.clone();
+                let (work, looked) = paid_and_looked(builder, |it| it.sort_counted(&mut sorted));
+                assert!(sorted.is_sorted());
+                assert_eq!(work, looked, "{count}");
+                assert!((pass..=worst).contains(&work), "{count}: {work}");
+                // Two items take one comparison in any order.
+                assert_eq!(work == pass, list.is_sorted() || count == 2, "{count}");
+
+                let limit = builder.budget.limits.flow_work;
+                let left = limit - builder.budget.flow_work();
+                builder
+                    .budget
+                    .set_finish_reserve(left - worst + 1, 0)
+                    .unwrap();
+                let mut refused = list.clone();
+                crate::LOOKED.set(0);
+                let stop = builder.sort_counted(&mut refused).unwrap_err();
+                assert!(matches!(
+                    stop,
+                    CfgStop::Resource(CfgResource::SessionWork | CfgResource::FlowWork)
+                ));
+                assert_eq!((refused, crate::LOOKED.get()), (list.clone(), 0));
+                builder.budget.set_finish_reserve(left - worst, 0).unwrap();
+                builder.sort_counted(&mut list.clone()).unwrap();
+                builder.budget.set_finish_reserve(0, 0).unwrap();
+            }
         }
     });
 }
@@ -552,4 +611,228 @@ fn the_conflicts_pay_every_sort_and_every_search() {
             assert_eq!(work(builder, &none, last_byte), kept + first);
         });
     }
+}
+
+/// `frames` with the bodies and the handlers that `body` gives, each opened
+/// after the one before.
+fn frames_of(kind: FrameKind, bodies: &[u32]) -> FrameSet {
+    let mut set = frames(bodies.len());
+    for (record, &body) in set.records.iter_mut().zip(bodies) {
+        record.kind = Some(kind);
+        record.body = body;
+        record.link = body;
+        record.terminal = 0;
+    }
+    set
+}
+
+#[test]
+fn the_continuations_pay_the_sort_of_the_bodies() {
+    with_resolved(&nops(16), |builder, resolution| {
+        for count in [3u32, 40, 300] {
+            let sorted: Vec<u32> = (0..count).collect();
+            let work = |builder: &mut Builder<'_, '_, '_>, bodies: &[u32]| {
+                let bodies: Vec<u32> = bodies.iter().map(|body| START + body).collect();
+                let mut set = frames_of(FrameKind::Finally, &bodies);
+                paid_and_looked(builder, |it| {
+                    it.read_continuations(&resolution, &mut Vec::new(), &mut set)
+                })
+            };
+            let mut reversed = sorted.clone();
+            reversed.reverse();
+            let (first, one_pass) = work(builder, &sorted);
+            let (last, looked) = work(builder, &reversed);
+            let sort = sort_bound(count as usize).unwrap();
+            assert_eq!(last - first, looked - one_pass, "{count}");
+            assert!(
+                (one_pass + 1..=one_pass + sort).contains(&looked),
+                "{count}"
+            );
+
+            // A refused sort ends the pass, and nothing is read or charged after it.
+            let before = builder.budget.flow_work();
+            let left = builder.budget.limits.flow_work - before;
+            let worst = u64::from(count) - 1 + sort;
+            let reserve = left - worst + 1;
+            builder.budget.set_finish_reserve(reserve, 0).unwrap();
+            let bodies: Vec<u32> = reversed.iter().map(|body| START + body).collect();
+            let mut set = frames_of(FrameKind::Finally, &bodies);
+            crate::LOOKED.set(0);
+            let stop = builder.read_continuations(&resolution, &mut Vec::new(), &mut set);
+            assert!(stop.is_err());
+            let work = builder.budget.flow_work() - before;
+            assert_eq!((work, crate::LOOKED.get()), (0, 0), "{count}");
+            builder.budget.set_finish_reserve(0, 0).unwrap();
+        }
+    });
+}
+
+/// `count` times `je` over `mov fs:[eax], edx; push CONT; jmp body`, then the
+/// bodies, each a `ret`. The continuation of the body `at` is `START + at`, and
+/// the jumps go to the bodies from the first to the last or, when `backward`,
+/// from the last to the first.
+fn closings(count: u32, backward: bool) -> (Vec<u8>, Vec<u32>) {
+    let mut text = Vec::new();
+    for unit in 0..count {
+        let body = if backward { count - 1 - unit } else { unit };
+        text.extend([0x74, 0x0d, 0x64, 0x89, 0x10, 0x68]);
+        text.extend((0x40_0000 + START + body).to_le_bytes());
+        text.push(0xe9);
+        // Past the units and the `ret` that ends them.
+        let offset = 15 * (count - unit - 1) + 1 + body;
+        text.extend(offset.to_le_bytes());
+    }
+    text.resize(text.len() + count as usize + 1, 0xc3);
+    let bodies = (0..count).map(|body| START + 15 * count + 1 + body);
+    (text, bodies.collect())
+}
+
+/// Only the continuations of `finally` frames read the jumps, and they see them
+/// in the order of their targets, whatever the order of the scan.
+#[test]
+fn the_continuations_sort_the_jumps_that_they_read_and_no_other_frame_does() {
+    for count in [3u32, 40, 200] {
+        for backward in [false, true] {
+            let (text, bodies) = closings(count, backward);
+            with_resolved(&text, |builder, resolution| {
+                builder.candidates.frame_sites = 1;
+                let state = StructureState::default();
+                let pass = resolution.keys.len() as u64;
+                let mut scans = Vec::new();
+                let scan = paid_and_looked(builder, |it| {
+                    scans.push(it.scan_kept(&resolution, &state)?);
+                    Ok(())
+                });
+                assert_eq!(scan, (pass, 0), "the scan sorts nothing");
+                let mut scan = scans.pop().unwrap();
+                assert_eq!(scan.jumps.len(), count as usize);
+                assert_eq!(scan.jumps.is_sorted(), !backward);
+
+                let mut other = frames_of(FrameKind::Except, &bodies);
+                let none = paid_and_looked(builder, |it| {
+                    it.read_continuations(&resolution, &mut scan.jumps, &mut other)
+                });
+                assert_eq!(none, (0, 0));
+
+                // Jumps to before and after the bodies, which none of them needs.
+                scan.jumps.insert(0, (u32::MAX, START));
+                scan.jumps.push((0, START));
+                let mut set = frames_of(FrameKind::Finally, &bodies);
+                let work = paid(builder, |it| {
+                    it.read_continuations(&resolution, &mut scan.jumps, &mut set)
+                });
+                for (at, record) in (0..).zip(&set.records) {
+                    assert_eq!(record.cont, START + at, "{count} {backward}");
+                }
+                // A pass over every jump, the order of the bodies and of the
+                // jumps that go to them, and each body with its one jump.
+                assert_eq!(scan.jumps.len(), count as usize);
+                let count = u64::from(count);
+                let work = work - (count + 2);
+                let least = 2 * (count - 1);
+                let most = least + sort_bound(scan.jumps.len()).unwrap();
+                let search = search_work(scan.jumps.len());
+                let order = work - count * (search + 2 * CONTINUATION_PROBE_WORK);
+                assert!((least..=most).contains(&order), "{count}: {order}");
+                assert_eq!(order == least, !backward, "{count}");
+                builder.drop_scan(scan);
+            });
+        }
+    }
+}
+
+#[test]
+fn the_points_of_the_frames_pay_their_sort_from_the_work_held_for_finish() {
+    with_resolved(&nops(4), |builder, _| {
+        for count in [1u32, 2, 40, 300] {
+            for (order, bodies) in orders(count).into_iter().enumerate() {
+                builder.structures.frames = frames_of(FrameKind::Except, &bodies);
+                let points = 2 * count as usize;
+                let (work, looked) = paid_and_looked(builder, |it| {
+                    let found = it.frame_points()?;
+                    assert_eq!(found.len(), points + count as usize);
+                    // The searches find every handler and every link.
+                    assert_eq!(found.at(START).count(), count as usize);
+                    assert!(bodies.iter().all(|&at| found.has(at, PointRole::Link)));
+                    it.release_points(found);
+                    Ok(())
+                });
+                // Two passes over them, and the comparisons that sort them.
+                assert_eq!(work, 2 * points as u64 + looked, "{count} {order}");
+                let sort = sort_bound(points).unwrap();
+                assert!(looked < points as u64 + sort, "{count} {order}");
+                // One frame has its opening before its handler.
+                assert_eq!(looked == points as u64 - 1, count == 1, "{count}");
+
+                // A walk over the addresses finds at each one what a search finds.
+                let found = builder.frame_points().unwrap();
+                let mut reached = 0;
+                for rva in START - 1..=START + count {
+                    let sought = found.seek(&mut reached, rva).iter();
+                    let sought = sought.map(|&(_, role, record)| (role, record as usize));
+                    assert!(sought.eq(found.at(rva)), "{count} {order} {rva:#x}");
+                }
+                builder.release_points(found);
+            }
+            let state = StructureState {
+                frames: frames_of(FrameKind::Except, &orders(count)[0]),
+                ..StructureState::default()
+            };
+            builder.set_structure_reserve(&state).unwrap();
+            let points = 2 * count as usize;
+            let frame = FINISH_WORK_PER_FRAME + 2 * EDGE_WORK;
+            let held = u64::from(count) * frame + 3 * points as u64 + sort_bound(points).unwrap();
+            assert_eq!(builder.structure_finish.0, held);
+        }
+        builder.structures = StructureState::default();
+    });
+}
+
+/// The `on` tables and the jump tables pay their sorts, and a search for each
+/// range and for each target that is looked for in the others.
+#[test]
+fn the_conflicts_of_the_on_tables_pay_every_sort_and_every_search() {
+    with_resolved(&nops(4), |builder, _| {
+        for (count, others) in [(1usize, 0usize), (1, 1), (10, 40), (300, 40), (40, 300)] {
+            for bodies in orders(count as u32) {
+                let mut on = frames_of(FrameKind::On, &bodies);
+                for record in &mut on.records {
+                    record.body = 0x10_0000 + 16 * record.body;
+                    record.table_end = record.body + 16;
+                }
+                let mut state = StructureState {
+                    tables: tables(others, START),
+                    frames: on,
+                };
+                state.tables.records.reverse();
+                let (work, looked) =
+                    paid_and_looked(builder, |it| it.structure_conflicts(&mut state));
+                // No table touches another, but equal ones are the same.
+                assert!(state.frames.records.iter().all(|it| it.reason.is_none()));
+                assert!(state.tables.records.iter().all(|it| it.reason.is_none()));
+                let (on, jump) = (count as u64, 2 * others as u64);
+                // The least and the most that a sort compares.
+                let sort = |items: usize, in_order: bool| {
+                    let least = items.saturating_sub(1) as u64;
+                    let most = if in_order {
+                        0
+                    } else {
+                        sort_bound(items).unwrap()
+                    };
+                    [least, least + most]
+                };
+                // One handler for each frame, and two targets for each table.
+                let targets = on + jump;
+                let expected = on
+                    + jump
+                    + targets
+                    + (on + on) * search_work(2 * others)
+                    + (jump + targets) * search_work(count);
+                let sorts = [sort(count, bodies.is_sorted()), sort(others, others < 2)];
+                let [least, most] = [0, 1].map(|side| expected + sorts[0][side] + sorts[1][side]);
+                assert!((least..=most).contains(&work), "{count} {others}: {work}");
+                assert!(looked <= work - (on + jump + targets), "{looked} {work}");
+            }
+        }
+    });
 }

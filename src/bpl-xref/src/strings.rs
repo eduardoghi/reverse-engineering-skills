@@ -1077,6 +1077,68 @@ where
     Ok(())
 }
 
+// Items that the insertions of `counted_sort` move, which nothing charges.
+#[cfg(test)]
+thread_local! {
+    static MOVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The longest list that [`counted_sort`] sorts by insertion, which moves at most its square.
+const INSERTION_ITEMS: usize = 32;
+
+/// Sorts `items` in place and returns the comparisons that it made, one less than their number
+/// when they are in order and at most `sort_bound` more in any order. A short list is sorted by
+/// binary insertion, and a long one by a heapsort that takes the root down to a leaf and then up
+/// to its place, so on average each makes about half of that bound.
+pub(crate) fn counted_sort<T: Ord>(items: &mut [T]) -> u64 {
+    let mut compared = 0;
+    let mut less = |left: &T, right: &T| {
+        crate::look();
+        compared += 1;
+        left < right
+    };
+    if items.len() <= INSERTION_ITEMS {
+        for at in 1..items.len() {
+            if less(&items[at], &items[at - 1]) {
+                let place = items[..at - 1].partition_point(|item| !less(&items[at], item));
+                #[cfg(test)]
+                MOVED.with(|moved| moved.set(moved.get() + (at - place) as u64));
+                items[place..=at].rotate_right(1);
+            }
+        }
+        return compared;
+    }
+    if items.is_sorted_by(|left, right| !less(right, left)) {
+        return compared;
+    }
+    for start in (0..items.len() / 2).rev() {
+        sift_through(items, start, &mut less);
+    }
+    for end in (1..items.len()).rev() {
+        items.swap(0, end);
+        sift_through(&mut items[..end], 0, &mut less);
+    }
+    compared
+}
+
+/// Moves the item at `root` to its place in the heap below it, with at most two comparisons for
+/// each level.
+fn sift_through<T>(items: &mut [T], root: usize, less: &mut impl FnMut(&T, &T) -> bool) {
+    let mut at = root;
+    while 2 * at + 1 < items.len() {
+        let child = 2 * at + 1;
+        let right = child + 1 < items.len() && less(&items[child], &items[child + 1]);
+        at = child + usize::from(right);
+    }
+    while at != root && less(&items[at], &items[root]) {
+        at = (at - 1) / 2;
+    }
+    while at != root {
+        items.swap(root, at);
+        at = (at - 1) / 2;
+    }
+}
+
 fn sift_down<T, C, F>(
     items: &mut [T],
     mut root: usize,
@@ -1147,6 +1209,21 @@ mod tests {
     use crate::Limits;
 
     use super::locate_images::{Pe, TEXT_RVA};
+
+    /// The largest item of a full heap goes down to a leaf and back up to the root.
+    #[test]
+    fn a_root_that_stays_costs_two_comparisons_for_each_level() {
+        for levels in 1..10u32 {
+            let heap: Vec<u32> = (1..1 << levels).rev().collect();
+            let mut items = heap.clone();
+            let mut compared = 0;
+            sift_through(&mut items, 0, &mut |left, right| {
+                compared += 1;
+                left < right
+            });
+            assert_eq!((items, compared), (heap, 2 * (levels - 1)));
+        }
+    }
 
     #[test]
     fn cp1252_undefined_bytes_stay_controls() {
@@ -1230,6 +1307,20 @@ mod tests {
             ..Limits::default()
         });
         assert_eq!(decode_pchar(span, &mut exact).unwrap().len(), 4);
+    }
+
+    /// Only a short list is sorted by insertion, so the moves that nothing
+    /// charges stay in proportion to the items.
+    #[test]
+    fn a_counted_sort_moves_few_items_for_each_one() {
+        for count in [32u64, 33, 1_000] {
+            let mut list: Vec<u64> = (0..count).rev().collect();
+            MOVED.set(0);
+            counted_sort(&mut list);
+            assert!(list.is_sorted());
+            assert_eq!(MOVED.get() > 0, count <= 32, "{count}");
+            assert!(MOVED.get() <= 16 * count, "{count}: {}", MOVED.get());
+        }
     }
 
     #[test]

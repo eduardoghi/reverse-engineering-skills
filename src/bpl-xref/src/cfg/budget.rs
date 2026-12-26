@@ -1052,6 +1052,22 @@ impl<'a> CfgBudget<'a> {
         }
     }
 
+    /// Refuses `units` of construction that the quotas cannot pay, without charging them. Before
+    /// `finish` they stay above its reserve, and in `finish` they are part of what it holds.
+    pub(crate) fn cover_construction(&self, units: u64) -> Result<(), CfgStop> {
+        let shared = self.shared.borrow();
+        let reserve = if shared.finishing {
+            0
+        } else {
+            shared.reserved_work
+        };
+        self.check_work(&shared, units, WorkKind::Construction, reserve)?;
+        if self.parent.remaining_work() < units.saturating_add(reserve) {
+            return Err(CfgStop::Resource(CfgResource::ParentWork));
+        }
+        Ok(())
+    }
+
     /// Charges construction work before `finish`, keeping the finish reserve
     /// aside in the CFG quotas and in the parent.
     pub(crate) fn charge_reserved_work(&mut self, units: u64) -> Result<(), CfgStop> {

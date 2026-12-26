@@ -1203,6 +1203,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             }
         };
 
+        // The blocks and the points are both in the order of their addresses.
+        let mut reached = 0;
         let mut out_edges: Vec<Edge> = Vec::new();
         let mut calls: Vec<CallRef> = Vec::new();
         let mut unresolved: Vec<UnresolvedEdge> = Vec::new();
@@ -1210,6 +1212,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         'blocks: for block in blocks.iter_mut() {
             let start = block.start_rva;
             let end = start.saturating_add(u32::from(block.len));
+            let entry_points = points.seek(&mut reached, start);
             let mut last = None;
             let mut cursor = Some(start);
             while let Some(from) = cursor
@@ -1308,7 +1311,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     Mark::NoReturn | Mark::FrameLink | Mark::FinallyReturn | Mark::None => {}
                 }
                 if decoded.flow == FlowControl::IndirectBranch {
-                    let reason = self.indirect_reason(site, &decoded, &points);
+                    let terminal = points
+                        .seek(&mut reached, site)
+                        .iter()
+                        .any(|&(_, role, _)| role == PointRole::Terminal);
+                    let reason = self.indirect_reason(site, &decoded, terminal);
                     if let Some((reason, partial)) = reason {
                         let edge = UnresolvedEdge {
                             site_rva: site,
@@ -1450,7 +1457,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             if last.mark == Mark::NoReturn {
                 block.flags |= BLOCK_NORETURN_CALL;
             }
-            for (role, _) in points.at(start) {
+            for &(_, role, _) in entry_points {
                 block.flags |= match role {
                     PointRole::FinallyEntry => BLOCK_FINALLY_ENTRY,
                     PointRole::HandlerEntry => BLOCK_HANDLER_ENTRY,
@@ -1460,8 +1467,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             // Exceptional edges of an opening and the normal exit of a
             // finally terminal. Targets that are not blocks are unresolved.
             let mut frame_edges = 0usize;
-            for (role, position) in points.at(last_start) {
-                let record = self.structures.frames.records[position];
+            let exit_points = points.seek(&mut reached, last_start);
+            for &(_, role, position) in exit_points {
+                let record = self.structures.frames.records[position as usize];
                 let (first, count) = match role {
                     PointRole::Link => {
                         block.flags |= BLOCK_FRAME_OPEN;
@@ -1547,8 +1555,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     break 'blocks;
                 }
             }
-            for (role, position) in points.at(last_start) {
-                let record = self.structures.frames.records[position];
+            for &(_, role, position) in exit_points {
+                let record = self.structures.frames.records[position as usize];
                 let (kind, flags, first, count) = match role {
                     PointRole::Link => (
                         EDGE_EXC_HANDLER,
@@ -1929,9 +1937,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         &self,
         site: u32,
         decoded: &Decoded,
-        points: &FramePoints,
+        terminal: bool,
     ) -> Option<(UnresolvedReason, Option<PartialReason>)> {
-        if points.has(site, PointRole::Terminal) {
+        if terminal {
             return None;
         }
         if decoded.table().is_none() || !self.options.include_jump_tables {
@@ -3546,11 +3554,11 @@ mod tests {
         // The `push H` lost an overlap, the other three instructions stay.
         let push = resolution.keys.binary_search(&0x1003).unwrap();
         resolution.kept[push] = false;
-        let scan = builder
+        let mut scan = builder
             .scan_kept(&resolution, &StructureState::default())
             .unwrap();
         let set = builder
-            .recognize_frames(&resolution, &FrameSet::default(), &scan)
+            .recognize_frames(&resolution, &FrameSet::default(), &mut scan)
             .unwrap();
         let record = set.record(0x1002).copied();
         builder.drop_frame_set(set);

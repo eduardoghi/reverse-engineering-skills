@@ -1757,9 +1757,12 @@ not explored and their block carries `BLOCK_NORETURN_CALL`. Calls to
 `DoneExcept` and `TryFinallyExit` only mark their block. Block flags also mark
 openings, handler and finally entries and finally terminals. `FlowMetrics`
 counts opening sites (also with the option off) and recognized frames. Frame
-recognition charges each opening, each `on` entry, each identified call and
-each continuation candidate in advance, and the finish reserve grows with the
-frames of the state. The continuation is read once per finally body, so frames
+recognition charges each opening, each `on` entry, each identified call,
+each continuation candidate, each search and each pass over the tables in
+advance. A sort starts only when the quotas cover the most comparisons that it
+may make, and pays for the ones that it makes. The finish reserve grows with the
+frames of the state, and holds the sort of their addresses and the passes over
+them. The continuation is read once per finally body, so frames
 that share a body do not multiply the jumps that lead into it.
 
 One finally that follows another costs one more round when the first
