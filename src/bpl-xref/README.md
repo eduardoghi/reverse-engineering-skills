@@ -697,7 +697,7 @@ at the function:
 
 | definition | type |
 |---|---|
-| entry of the function | what `EntryReader` says of EAX, and the declared class or `nil` for a parameter passed by value in EAX, EDX or ECX |
+| entry of the function | what `EntryReader` says of EAX, and the declared class or `nil` for a parameter passed by value in EAX, EDX or ECX. When nothing declares it, what the callers pass, for whoever gave that to the reader (`ObjectReader::keep_passed`) |
 | zero | `nil` |
 | a constant that is the address of a VMT | a reference to exactly that class |
 | a load from the slot of the import of a class, or from the pointer that a VMT has to itself | the same. Any other cell can be a variable, whatever it has in the file |
@@ -709,8 +709,7 @@ at the function:
 | a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
 
 Any other definition has no type, and the answer has the reason. Nothing is taken from the result of
-a call only because it defines EAX, and nothing yet from the field that some other code writes or from
-who calls the function.
+a call only because it defines EAX, and nothing yet from the field that some other code writes.
 
 `Objects::sources` says which definitions gave the class, from the nearest one back, and
 `EntryReader::declaration` whether what a function receives is declared by a record or by a name.
@@ -745,6 +744,9 @@ who calls the function.
   (Local dataflow), and so does each side of a conflict. The object that the constructor makes has no
   type, since one of the two ways to it is the result of `@ClassCreate`, a call that these rules say
   nothing of.
+- The reader does not look for callers. `Objects::undeclared` gives the registers for which only they
+  can say the type of an answer, and `Objects::handed` splits a value in what the function received
+  undeclared, unchanged, and the rest. `vcall` asks them.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
@@ -2366,15 +2368,17 @@ interface of the files, so such a call has candidates and no target.
   names the first class without the slot, before any below it, and `without_slot` in the JSON has
   how many there are.
 - `maybe` before the class says that something lacks to prove it, which `missing` names
-  (`instance-method`, `not-a-helper`). When that is `instance-method`, the function can also be
-  a class method, a static one or one of a record, and what it receives can be one register before.
-  The candidates are those of that class only, and not every one that has the slot.
+  (`instance-method`, `not-a-helper`, `every-caller`). When that is `instance-method`, the function
+  can also be a class method, a static one or one of a record, and what it receives can be one
+  register before. The candidates are those of that class only, and not every one that has the slot.
 - The class of an object is shown with where it comes from, a line for each place. That is the
-  name or the RTTI of the function for what it receives, a published field, a constructor, the
-  cast of `as` or the reference of a class. After four places it says that there are others.
+  name or the RTTI of the function for what it receives, or the branches to it, a published field, a
+  constructor, the cast of `as` or the reference of a class. After four places it says that there
+  are others.
 - What the class of the object rests on is part of the answer. With `--without` of any of it, the
   whole class goes away. The answer is then the one with every class, and `missing` has what was
-  refused.
+  refused. When the class would come from the callers, `missing` has `object-type` instead, as if
+  they had not been read.
 - The class of a VMT is also known when every instruction that gives the register its value is a
   `mov` of the address of a VMT that the image relocates, or of any in an image whose headers say
   that it has no relocations and that has no table. A table of relocations with a repeated entry,
@@ -2397,6 +2401,14 @@ interface of the files, so such a call has candidates and no target.
   form that the compilers give them, the answer is that of a flow that states nothing.
 - The tables and the code are read as the files have them, so a program that writes over its
   own, even in the function of the call, is not followed.
+- What a function that declares nothing received in EAX, EDX or ECX is of the classes that its
+  callers pass (Callers), by the type of the register right before each branch. A caller that only
+  hands on what it received undeclared, in a register or through its frame, is asked for its own
+  callers. The class rests on all that was read there and on `known-addresses` and `indexed-owners`.
+  A caller that passes something without a type leaves the call without a class, whatever the others
+  pass, and so does a field read from an object that the caller itself received undeclared. When the
+  list of callers is open, the classes that those found pass are candidates that lack
+  `every-caller`, and without any found there is no class.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
   over it is not followed.
 - The slots of a class and of the ones below it are read as the files have them, whatever the
@@ -2426,6 +2438,13 @@ interface of the files, so such a call has candidates and no target.
   need it, so an answer does not depend on the order or the repetition of the sites. The
   functions with fewer bytes for each site asked go first, by the distance between the starts
   around it, so a large function with few sites does not leave the others without an answer.
+- The callers of a function can only narrow an answer, so they are read once every site of the run
+  has its answer, in the same order. When a quota ends there, or before it, the answers that they
+  could still narrow stay as they are, each one says that the callers were not read, and the exit
+  status is 2. `--without known-addresses` and `--without indexed-owners` leave the callers out.
+- `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
+  `incomplete` there is no list. With any other, the answer holds as it is, and more work could
+  only narrow it.
 - The first quota that stands for the rest of the session ends the questions. The sites left
   are `incomplete`, never with a shorter list, and the exit status is 2. One quota serves all
   the sites of a run, so ask for those left again in more runs with fewer sites in each. In a

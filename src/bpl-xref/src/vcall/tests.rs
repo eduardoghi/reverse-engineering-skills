@@ -11,6 +11,7 @@ use crate::symbols::Relocations;
 use crate::values::DefEvidence;
 use crate::values::local::LocalQuery;
 
+mod received;
 mod typed;
 
 /// An answer.
@@ -47,8 +48,12 @@ fn ask(files: &[&[u8]], sites: &[u32], options: &VcallOptions) -> Run {
         &sites,
         options,
         &mut budget,
-        |report, traced, lists, places| {
+        |report, solved, places| {
             let see = |&at: &usize| {
+                let place = solved.place(at);
+                let Place {
+                    traced, lists, at, ..
+                } = place;
                 let one = &traced.sites[at].1;
                 let Some(facts) = &one.facts else {
                     return Err(traced.text(one.text).to_owned());
@@ -654,8 +659,8 @@ fn a_quota_leaves_sites_incomplete_and_never_with_less() {
                 _ => assert_eq!(answer, whole),
             }
         }
-        assert_eq!(run.report.incomplete, left);
-        assert_eq!(run.report.stopped_at.is_some(), left > 0);
+        assert_eq!(run.report.incomplete.sites, left);
+        assert_eq!(run.report.incomplete.lowest.is_some(), left > 0);
         counts.insert(left);
     }
     assert!(counts.contains(&0) && counts.len() > 3, "{counts:?}");
@@ -848,7 +853,7 @@ fn the_function_with_more_sites_for_its_size_is_asked_first() {
         let others = (1..sites.len()).any(left);
         assert!(left(0) || !others, "{step}");
         alone |= left(0) && !others;
-        if run.report.incomplete == 0 {
+        if run.report.incomplete.sites == 0 {
             break;
         }
     }
@@ -878,7 +883,7 @@ fn a_spent_quota_ends_the_questions_after_the_small_functions() {
         };
         ask(&[&file], sites, &options)
     };
-    let ask_all = |sites: &[u32], work| run(sites, work).report.incomplete == 0;
+    let ask_all = |sites: &[u32], work| run(sites, work).report.incomplete.sites == 0;
     // The places in `sites` by turn.
     let turns = [1, 2, 0, 3];
     let mut fits = false;
@@ -890,7 +895,7 @@ fn a_spent_quota_ends_the_questions_after_the_small_functions() {
         assert!(run.report.functions <= answered as u64 + 1);
         // Without the large one, the last one has its answer.
         fits |= answered == 2 && ask_all(&sites[1..], step * 200);
-        let Some((stopped, cause)) = run.report.stopped_at else {
+        let Some((stopped, cause)) = run.report.incomplete.lowest else {
             break;
         };
         assert!(cause.spent());
@@ -1011,14 +1016,14 @@ const TOLD: u64 = 600;
 /// What the text and the JSON of `places` take, that of the sites that were
 /// paid for and that of the others, whose lines only say the call, its
 /// function and the quota.
-fn written_and_told(traced: &Trace, lists: &Lists<'_, '_>, places: &[usize]) -> (u64, u64) {
+fn written_and_told(solved: &Solved<'_, '_>, places: &[usize]) -> (u64, u64) {
     let (mut most, mut told) = (0, 0);
     for json in [false, true] {
         let mut written = 0;
         for &at in places {
             let mut out = Vec::new();
-            write::write(&mut out, traced, lists, &[at], json).unwrap();
-            if lists.is_unpaid(at) {
+            write::write(&mut out, solved, &[at], json).unwrap();
+            if solved.lists.is_unpaid(at) {
                 told = told.max(out.len() as u64);
             } else {
                 written += out.len() as u64;
@@ -1049,15 +1054,17 @@ fn the_work_of_the_budget_may_end_in_any_part() {
             memory_bytes,
             ..free.limits()
         });
-        let options = VcallOptions::default();
+        // The callers, read after the last answer, have a test of their own.
+        let options = refusing(&["known-addresses"]);
         let answers = solve(
             &views,
             &sites,
             &options,
             &mut budget,
-            |report, traced, lists, places| {
-                let (written, told) = written_and_told(traced, lists, places);
-                assert!(written <= lists.paid, "{written} for {}", lists.paid);
+            |report, solved, places| {
+                let (written, told) = written_and_told(solved, places);
+                let (traced, lists) = (&solved.traced, &solved.lists);
+                assert!(written <= solved.paid(), "{written} for {}", solved.paid());
                 assert!(told <= TOLD, "{told}");
                 let answers: Vec<_> = places
                     .iter()
@@ -1068,7 +1075,7 @@ fn the_work_of_the_budget_may_end_in_any_part() {
                         (answer.level, rows.sum::<usize>())
                     })
                     .collect();
-                Ok((answers, report.incomplete, lists.named_modules()))
+                Ok((answers, report.incomplete.sites, lists.named_modules()))
             },
         );
         (answers.unwrap(), budget.used())
@@ -1287,13 +1294,9 @@ fn a_list_is_read_once_for_every_site() {
         let image = PeView::parse(&file, &mut budget).unwrap();
         let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
         let options = VcallOptions::default();
-        solve(
-            &[&image],
-            &sites,
-            &options,
-            &mut budget,
-            |_, _, lists, _| Ok(lists.written()),
-        )
+        solve(&[&image], &sites, &options, &mut budget, |_, solved, _| {
+            Ok(solved.lists.written())
+        })
         .unwrap()
     };
     assert!(rows(&sites[..1]) > 200);
@@ -1508,10 +1511,18 @@ fn the_report_counts_the_sites_of_each_quota() {
             ..VcallOptions::default()
         };
         let report = ask(&[&file], &sites, &options).report;
-        let counts: u64 = report.stops.iter().map(|&(_, sites)| sites).sum();
-        assert_eq!(counts, report.incomplete);
-        let first = report.stopped_at.map(|(_, cause)| cause);
-        assert_eq!(report.stops.first().map(|&(cause, _)| cause), first);
+        let counts: u64 = report
+            .incomplete
+            .quotas
+            .iter()
+            .map(|&(_, sites)| sites)
+            .sum();
+        assert_eq!(counts, report.incomplete.sites);
+        let first = report.incomplete.lowest.map(|(_, cause)| cause);
+        assert_eq!(
+            report.incomplete.quotas.first().map(|&(cause, _)| cause),
+            first
+        );
         seen = seen.max(counts);
     }
     assert!(seen > 1);
@@ -1785,7 +1796,12 @@ fn a_call_in_an_unexplained_flow_says_what_the_flow_lacks() {
 /// Adds a function with the form of a class constructor and `inner` between its halves. The
 /// routine that links its exception frame is an import.
 fn constructor(app: &mut App, inner: &[Code<'_>]) -> (u32, u32) {
-    let package = &mut app.package;
+    let code = [&framed(&mut app.package, inner)[..], &[RET]].concat();
+    app.function(&code)
+}
+
+/// The code of that function up to its `ret`.
+fn framed<'c>(package: &mut Package, inner: &[Code<'c>]) -> Vec<Code<'c>> {
     let slot = package.import("rtl.bpl", "@System@@ClassCreate$qqrv");
     let create = package.put(&[0xff, 0x25]);
     package.pointer(slot);
@@ -1801,11 +1817,11 @@ fn constructor(app: &mut App, inner: &[Code<'_>]) -> (u32, u32) {
         // test bl, bl; je over the next four; mov eax, esi
         Bytes(&[0x84, 0xdb, 0x74, 17, 0x8b, 0xc6]),
         Call(after),
-        // pop dword fs:[0]; add esp, 0Ch; mov eax, esi; pop esi; pop ebx; ret
+        // pop dword fs:[0]; add esp, 0Ch; mov eax, esi; pop esi; pop ebx
         Bytes(&[0x64, 0x8f, 5, 0, 0, 0, 0, 0x83, 0xc4, 0x0c]),
-        Bytes(&[0x8b, 0xc6, 0x5e, 0x5b, 0xc3]),
+        Bytes(&[0x8b, 0xc6, 0x5e, 0x5b]),
     ];
-    app.function(&[&start, inner, &end].concat())
+    [&start, inner, &end].concat()
 }
 
 /// What a position of the stack holds inside a class constructor assumes the same frame, whatever
@@ -2022,7 +2038,7 @@ fn a_quota_does_not_change_the_error_of_a_site() {
     // In the lot that the quota ends, and in the ones after it.
     for lot in [1, FUNCTION_LOT] {
         let run = ask(&[&file], &sites, &VcallOptions { lot, ..options });
-        assert_eq!(run.report.incomplete, 1);
+        assert_eq!(run.report.incomplete.sites, 1);
         for (at, (answer, whole)) in run.answers.iter().zip(&whole).enumerate() {
             match answer {
                 Ok(seen) => assert_eq!((at, seen.level), (1, "incomplete")),
@@ -2054,7 +2070,7 @@ fn a_quota_does_not_change_the_error_of_a_site() {
             &options,
             &mut Budget::new(limits),
         );
-        assert_eq!(report.unwrap().incomplete, 1);
+        assert_eq!(report.unwrap().incomplete.sites, 1);
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<_> = text.lines().filter(|line| line.starts_with("0x")).collect();
         assert!(lines[0].contains(": not an indirect call through a register: "));
@@ -2098,10 +2114,10 @@ fn priced(file: &[u8], sites: &[u32], json: bool, work: u64) -> (u64, u64, u64) 
         &sites,
         &options,
         &mut budget,
-        |report, traced, lists, places| {
+        |report, solved, places| {
             let mut out = Vec::new();
-            write::write(&mut out, traced, lists, places, json)?;
-            Ok((out.len() as u64, lists.paid, report.incomplete))
+            write::write(&mut out, solved, places, json)?;
+            Ok((out.len() as u64, solved.paid(), report.incomplete.sites))
         },
     )
     .unwrap()
@@ -2215,9 +2231,14 @@ fn two_quotas_of_one_run_are_counted_apart() {
             ..VcallOptions::default()
         };
         let report = ask(&[&file], &sites, &options).report;
-        let counts: u64 = report.stops.iter().map(|&(_, sites)| sites).sum();
-        assert_eq!(counts, report.incomplete);
-        if let [(one, 1), (other, more)] = report.stops[..] {
+        let counts: u64 = report
+            .incomplete
+            .quotas
+            .iter()
+            .map(|&(_, sites)| sites)
+            .sum();
+        assert_eq!(counts, report.incomplete.sites);
+        if let [(one, 1), (other, more)] = report.incomplete.quotas[..] {
             assert!(one != other && more > 1);
             apart = true;
         }

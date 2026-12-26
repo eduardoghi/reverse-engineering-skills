@@ -27,7 +27,7 @@ pub use answer::{
     Basis, ConflictSide, Level, Missing, MissingSet, Proof, TypeAnswer, TypeEvidence, Unknown,
 };
 pub use entry::{Declaration, Entry, EntryReader, FirstParameter};
-pub use objects::{ObjectReader, Objects, Source, Sources};
+pub use objects::{Handed, ObjectReader, Objects, Passed, Source, Sources};
 pub use symbols::{ClassSymbol, SymbolId, Symbols};
 
 /// Most alternatives of a type.

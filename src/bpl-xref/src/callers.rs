@@ -365,6 +365,44 @@ impl Analysis<'_, '_> {
         })
     }
 
+    /// Whether the list of the callers of `function` may be closed or have some
+    /// of them, by the reasons that need no flow. `false` is what
+    /// [`Analysis::callers`] says too, and costs little.
+    pub(crate) fn may_know_callers(
+        &mut self,
+        function: Va,
+    ) -> Result<Result<bool, Exhaustion>, AnalysisError> {
+        let mut session = std::mem::take(&mut self.callers);
+        let named = self.named_entry(&mut session, function);
+        self.callers = session;
+        let open = named.and_then(|open| match open {
+            None => self.taken_address(function),
+            some => Ok(some),
+        });
+        match open {
+            Ok(open) => Ok(Ok(open.is_none())),
+            Err(Stop::Quota(cause)) => Ok(Err(cause)),
+            Err(Stop::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Adds the callers of `function` to `into`, and says how their list is.
+    pub(crate) fn copy_callers(
+        &mut self,
+        function: Va,
+        into: &mut Vec<Caller>,
+    ) -> Result<CallerState, AnalysisError> {
+        let mut session = std::mem::take(&mut self.callers);
+        let copied = self.callers_in(&mut session, function).and_then(|set| {
+            self.budget().work(set.len as u64)?;
+            self.budget().allocate(into, set.len)?;
+            into.extend_from_slice(&session.callers[set.first..set.first + set.len]);
+            Ok(set.state)
+        });
+        self.callers = session;
+        copied
+    }
+
     fn callers_in(
         &mut self,
         session: &mut CallerSession,

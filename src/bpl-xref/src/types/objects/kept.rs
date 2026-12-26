@@ -6,7 +6,7 @@ use super::super::TypeAnswer;
 use super::Role;
 use crate::dataflow::Gpr;
 use crate::images::ImageVa;
-use crate::{Budget, Result};
+use crate::{Budget, Result, Va};
 
 /// Items that are found by their hash.
 pub(super) struct Kept<T> {
@@ -118,6 +118,18 @@ pub(super) enum Routine {
 pub(super) struct Routines {
     roles: Kept<(Routine, Role)>,
     entries: Kept<((ImageVa, Gpr), TypeAnswer)>,
+    passed: Kept<((ImageVa, Gpr), Passed)>,
+}
+
+/// What the callers of a routine that declares nothing pass in a register.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Passed {
+    /// The type of all of it. It has none when that of one part is not known.
+    pub answer: TypeAnswer,
+    /// How many branches to the routine were read.
+    pub branches: u32,
+    /// The one with the lowest address, `None` without any.
+    pub first: Option<Va>,
 }
 
 impl Routines {
@@ -159,6 +171,29 @@ impl Routines {
     ) -> Result<()> {
         self.entries
             .add((asked, answer), |(asked, _)| hash(asked), budget)?;
+        Ok(())
+    }
+
+    /// What the callers of the routine pass in a register, once they were read.
+    pub(super) fn passed(
+        &self,
+        asked: (ImageVa, Gpr),
+        budget: &mut Budget,
+    ) -> Result<Option<&Passed>> {
+        let found = self
+            .passed
+            .find(hash(&asked), |(of, _)| *of == asked, budget)?;
+        Ok(found.map(|id| &self.passed.get(id).1))
+    }
+
+    pub(super) fn keep_passed(
+        &mut self,
+        asked: (ImageVa, Gpr),
+        passed: Passed,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        self.passed
+            .add((asked, passed), |(asked, _)| hash(asked), budget)?;
         Ok(())
     }
 }

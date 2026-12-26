@@ -6,7 +6,9 @@
 //! ([`crate::types`]).
 //!
 //! Each function is asked once, with all of its sites
-//! ([`VcallOptions::lot`]).
+//! ([`VcallOptions::lot`]). When it does not declare what it received and a
+//! site needs that, it is asked again for those sites, after all the others
+//! have their answers ([`second`]).
 
 use std::ops::Range;
 
@@ -14,6 +16,7 @@ use super::flows::{FlowReader, Flows, Left, Register as Held, Rests, Typed};
 use super::lists::Tables;
 use super::{Assumptions, Lacks, Missing, VcallOptions, analysis_quota, unless_spent};
 use crate::analysis::{Analysis, AnalysisError};
+use crate::callers::Param;
 use crate::case::{degrade_text, weakness_text};
 use crate::cfg::{RelocationIndex, search_work};
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt};
@@ -23,14 +26,16 @@ use crate::events::safe_budgeted;
 use crate::images::ImageVa;
 use crate::locate::{Coverage, Exhaustion};
 use crate::types::{
-    Alt, Class, Declaration, ObjectReader, Source, Sources, Type, may_reach_through_nil,
+    Alt, Class, Declaration, ObjectReader, Passed, Source, Sources, Type, may_reach_through_nil,
 };
 use crate::values::{DefEvidence, DefinitionQuery, NotAnalyzed, Point};
 use crate::x86::{
     BranchKind, DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register,
     format_instruction,
 };
-use crate::{Budget, CodeClass, Error, Va};
+use crate::{Budget, CodeClass, Error, PeView, Va};
+
+pub(super) mod second;
 
 /// What the register of a call holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,6 +134,9 @@ pub(super) struct Facts {
     pub steps: (u32, u32),
     /// The quota that ended the work for the call.
     pub stopped: Option<Exhaustion>,
+    /// Whether only the callers of the function may say the class of the
+    /// object.
+    pub undeclared: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +157,10 @@ pub(super) struct Trace {
     text: String,
     /// Functions asked, counted again when asked again.
     pub functions: u64,
+    /// The sites in the order in which they were asked.
+    turns: Vec<Turn>,
+    /// The quota that ended the questions.
+    pub stop: Option<Exhaustion>,
 }
 
 pub(super) fn span(range: (u32, u32)) -> Range<usize> {
@@ -250,6 +262,7 @@ impl Call {
 }
 
 /// A site whose flow is asked.
+#[derive(Clone, Copy)]
 struct Asked {
     at: usize,
     site: Va,
@@ -286,19 +299,16 @@ pub(super) fn trace<'w, 's, 'a>(
 ) -> Result<Trace, AnalysisError> {
     // Saying that the quota ended takes work and memory of its own.
     let mut own = Budget::default();
-    let decoder = match Decoder::new(analysis.image(), analysis.budget()) {
-        Err(DecodeError::Budget(error)) => {
-            unless_spent(&mut stop, Err::<(), _>(error))?;
-            Decoder::new(analysis.image(), &mut own)
-        }
-        made => made,
+    let decoder = match unless_spent(&mut stop, decoder(analysis.image(), analysis.budget()))? {
+        Some(decoder) => decoder,
+        None => decoder(analysis.image(), &mut own)?,
     };
     let mut tracer = Tracer {
         trace: Trace::default(),
         classes,
         objects,
         options,
-        decoder: decoder.map_err(|_| Error::Malformed("vcall requires 32-bit x86 code"))?,
+        decoder,
         relocations: Vec::new(),
     };
     let answers = &mut tracer.trace.sites;
@@ -334,7 +344,16 @@ pub(super) fn trace<'w, 's, 'a>(
             tracer.trace.sites[at].1 = tracer.unasked(analysis, site, cause, located);
         }
     }
+    tracer.trace.turns = turns;
+    tracer.trace.stop = stop;
     Ok(tracer.trace)
+}
+
+fn decoder<'a>(image: &'a PeView<'a>, budget: &mut Budget) -> Result<Decoder<'a>, Error> {
+    Decoder::new(image, budget).map_err(|error| match error {
+        DecodeError::Budget(error) => error,
+        _ => Error::Malformed("vcall requires 32-bit x86 code"),
+    })
 }
 
 /// A site with the function that it probably belongs to, that of the nearest
@@ -384,7 +403,25 @@ fn turns(analysis: &mut Analysis<'_, '_>, sites: &[Va]) -> Result<Vec<Turn>, Err
     Ok(turns)
 }
 
-impl<'a> Tracer<'_, '_, '_, 'a> {
+impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
+    /// To ask more questions for `trace`.
+    fn new(
+        analysis: &mut Analysis<'a, '_>,
+        trace: Trace,
+        classes: &'w ClassWorld<'s, 'a>,
+        objects: Option<&'t mut ObjectReader<'w, 's, 'a>>,
+        options: &'t VcallOptions,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            trace,
+            classes,
+            objects,
+            options,
+            decoder: decoder(analysis.image(), analysis.budget())?,
+            relocations: Vec::new(),
+        })
+    }
+
     /// Answers the sites of `lot`, or leaves them incomplete once `stop` has a
     /// quota that stands for the rest of the session.
     fn lot(
@@ -484,7 +521,7 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
         analysis.budget().allocate(&mut sites, lot.len())?;
         sites.extend(lot.iter().map(|turn| self.trace.sites[turn.at].0));
         let claims = analysis.claims(&sites)?;
-        let mut stop = claims
+        let stop = claims
             .attribution
             .first_refusal
             .map(|refusal| refusal.cause)
@@ -496,6 +533,18 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
                 asked.push(one);
             }
         }
+        let found = self.answer(analysis, &mut asked)?;
+        Ok(stop.or(found))
+    }
+
+    /// Answers `asked` by the flows of their functions and gives the first
+    /// quota that stands for the rest of the session.
+    fn answer(
+        &mut self,
+        analysis: &mut Analysis<'a, '_>,
+        asked: &mut [Asked],
+    ) -> Result<Option<Exhaustion>, AnalysisError> {
+        let mut stop = None;
         analysis.budget().sort(asked.len())?;
         asked.sort_unstable_by_key(|one| (one.function, one.site));
         analysis.budget().work(asked.len() as u64)?;
@@ -664,14 +713,15 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
             ..Facts::unknown(one.call.offset)
         };
         let reg = one.call.base;
-        let (found, rests, typed, left) = match base {
+        let (found, rests, typed, left, undeclared) = match base {
             Held::Stopped(cause) => return Ok(facts.stop(cause)),
             Held::Defined {
                 definitions,
                 rests,
                 typed,
                 left,
-            } => (definitions, rests, typed, flows.left(left)),
+                undeclared,
+            } => (definitions, rests, typed, flows.left(left), undeclared),
             Held::Unproven(evidence) => {
                 facts.lacks = facts.lacks.with(Missing::ExactFlow);
                 if let Some(step) = unproven(one.function, evidence) {
@@ -784,6 +834,7 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
             [first, others @ ..] if others.iter().all(|way| way.form == first.form) => first.form,
             _ => Form::Mixed,
         };
+        facts.undeclared = undeclared && matches!(facts.form, Form::Object | Form::ClassReference);
         match typed.filter(|typed| self.accept_type(&mut facts, typed, &ways)) {
             Some(Typed { missing: None, .. }) => facts.typing = Typing::Proven,
             Some(Typed {
@@ -802,9 +853,12 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
                 });
             }
         }
-        let declaration = flows.declaration(one.function);
+        let said = Said {
+            declaration: flows.declaration(one.function),
+            passed: flows.passed(one.function),
+        };
         for way in &ways {
-            if let Err(cause) = self.define(analysis, reg, way, declaration, &mut facts)? {
+            if let Err(cause) = self.define(analysis, reg, way, &said, &mut facts)? {
                 return Ok(facts.stop(cause));
             }
         }
@@ -900,13 +954,13 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
         analysis: &mut Analysis<'a, '_>,
         reg: Gpr,
         way: &Way<'_>,
-        declaration: Option<&Declaration<'_>>,
+        said: &Said<'_>,
         facts: &mut Facts,
     ) -> Result<Result<(), Exhaustion>, AnalysisError> {
         let typed = way.typed.filter(|_| facts.typing != Typing::Unknown);
         let origins = Origins {
             sources: typed.map(|(_, sources)| sources),
-            declaration,
+            said,
         };
         let mut texts = Vec::with_capacity(4);
         let mut origin = Assumptions::NONE;
@@ -1031,13 +1085,22 @@ impl<'a> Tracer<'_, '_, '_, 'a> {
         });
         Ok(match found {
             None => String::new(),
-            Some((_, Source::Received)) => {
-                let text = origins.declaration.map(|one| {
+            Some((site, Source::Received)) => {
+                let said = origins.said;
+                let text = said.declaration.map(|one| {
                     let class = |class| &self.classes.entry(class).name[..];
                     let record = one.record.map(|(of, method)| (class(of), method));
                     declared(record, one.name, one.others, analysis.budget())
                 });
-                text.transpose()?.unwrap_or_default()
+                let mut text = text.transpose()?.unwrap_or_default();
+                let of = |param: Param| *site == DefSite::Entry(param.reg());
+                let passed = said.passed.iter().find(|((_, param), _)| of(*param));
+                if let Some((_, passed)) = passed
+                    && let Some(first) = passed.first
+                {
+                    text.push_str(&by_callers(passed.branches, first, analysis.budget())?);
+                }
+                text
             }
             Some((_, Source::Reference)) => ", the reference of a class".to_owned(),
             Some((_, Source::Field)) => ", a published field".to_owned(),
@@ -1192,6 +1255,22 @@ pub(super) fn declared(
     Ok(text)
 }
 
+/// How many branches say what a function receives, and the first of them.
+pub(super) fn by_callers(branches: u32, first: Va, budget: &mut Budget) -> Result<String, Error> {
+    // The text takes 96 bytes at most.
+    budget.work(96)?;
+    Ok(match branches {
+        1 => format!(
+            ", by the only branch to it that was found, at 0x{:08x}",
+            first.0
+        ),
+        count => format!(
+            ", by the {count} branches to it that were found, the first at 0x{:08x}",
+            first.0
+        ),
+    })
+}
+
 /// The name of the function that `call` goes to.
 fn callee(
     analysis: &mut Analysis<'_, '_>,
@@ -1251,8 +1330,15 @@ struct Way<'f> {
 struct Origins<'f> {
     /// `None` without a type.
     sources: Option<&'f Sources>,
-    /// What the function declares of what it receives.
+    said: &'f Said<'f>,
+}
+
+/// What says the class of what a function receives.
+struct Said<'f> {
+    /// What the function declares.
     declaration: Option<&'f Declaration<'f>>,
+    /// What its callers pass when it declares nothing.
+    passed: &'f [((Va, Param), Passed)],
 }
 
 /// The tables of what `alt` is a reference of, `None` when it is of no class.
@@ -1281,6 +1367,7 @@ impl Facts {
             lacks: Lacks::default(),
             steps: (0, 0),
             stopped: None,
+            undeclared: false,
         }
     }
 
