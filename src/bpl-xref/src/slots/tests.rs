@@ -155,9 +155,9 @@ fn a_list_pays_for_each_table_and_keeps_its_buffer() {
             let mut ends: Vec<_> = classes.classes().map(end).collect();
             let (relocations, ..) =
                 counted(|budget| forget_relocated(tables.view(), &mut ends, budget));
-            let tables = (count as u64 + 1) * (each + 1);
+            let tables = (count as u64 + 1) * (each + 3);
             assert_eq!(budget.used().work, tables + relocations);
-            let end = size_of::<Option<u32>>() + size_of::<(u64, bool)>();
+            let end = size_of::<Option<u32>>() + size_of::<(u64, bool)>() + size_of::<u32>();
             let ends = (count + 1) * end;
             let decoder = size_of::<Decoder<'_>>() + Decoder::factory_bytes();
             let built = (ends + decoder) as u64;

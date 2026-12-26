@@ -228,7 +228,7 @@ fn an_end_that_the_image_relocates_is_a_slot() {
 #[test]
 fn a_field_that_points_into_a_slot_does_not_end_the_table() {
     for fixed in [false, true] {
-        for into in 1..12 {
+        for into in 0..12 {
             let mut app = Package::new("app.bpl");
             app.fixed = fixed;
             let methods = [(); 3].map(|()| app.method());
@@ -761,5 +761,78 @@ fn an_answer_depends_only_on_its_question_and_its_quota() {
             }
         }
         assert!(refused.iter().all(|&count| count > 100), "{refused:?}");
+    });
+}
+
+/// A slot that only some of the classes have says that the object is of one of
+/// them, as when a method turns `Self` into a class below its own. The answer
+/// counts the others.
+#[test]
+fn an_answer_counts_the_classes_without_the_slot() {
+    let (file, [base, leaf], _) = two_classes(|_, _| {});
+    with_worlds(&[file], |mut worlds| {
+        let [base, leaf] = [base, leaf].map(|class| worlds.class(0, class));
+        for (receiver, offset, counts) in [
+            (Receiver::Below(base), 4, (2, 0)),
+            (Receiver::Below(base), 8, (1, 1)),
+            (Receiver::Below(leaf), 8, (1, 0)),
+            (Receiver::Exactly(base), 8, (0, 1)),
+            (Receiver::Below(base), 12, (0, 2)),
+            (Receiver::Below(base), -0x24, (0, 2)),
+            (Receiver::AnyClass, 8, (1, 2)),
+        ] {
+            assert_eq!(worlds.counts(receiver, offset), counts, "{offset}");
+        }
+    });
+}
+
+/// A field of a class that points into its own table would end it there and
+/// hide a target. A class has at least the slots of the one above it, so the
+/// end of a shorter table is not known. A parent of another image can be of
+/// another version, and says nothing.
+#[test]
+fn a_table_shorter_than_that_of_the_class_above_has_no_known_end() {
+    let mut lib = Package::new("lib.bpl");
+    let far = lib.class(Class {
+        name: b"TObject",
+        methods: &[BASE + 0x1000; 4],
+        ..Class::default()
+    });
+    lib.export("@Lib@TFar@", far.vmt);
+    let mut app = Package::new("app.bpl");
+    // The relocation of the slot would tell the same.
+    app.fixed = true;
+    let methods = [(); 3].map(|()| app.method());
+    let imported = app.import("lib.bpl", "@Lib@TFar@");
+    let mut class = |name: &[u8], parent, cut: bool| {
+        let class = app.class(Class {
+            name,
+            parent,
+            methods: &methods,
+            ..Class::default()
+        });
+        if cut {
+            // The published fields.
+            app.patch(class.vmt - 0x38, class.vmt + 4);
+        }
+        class
+    };
+    let base = class(b"TObject", 0, false);
+    let middle = class(b"TMiddle", base.cell, true);
+    let leaf = class(b"TLeaf", middle.cell, true);
+    let across = class(b"TAcross", imported, false);
+    let known = |class| vmt(0, methods[2], class);
+    let doubtful = |class| endless(0, methods[2], class);
+    with_worlds(&[app.build(), lib.build()], |mut worlds| {
+        let bound = open(&[OpenCause::TableEndUnknown]);
+        // The end of `TLeaf` is as wrong as that of `TMiddle`, and agrees with
+        // it.
+        assert_eq!(
+            worlds.below(0, base, 8),
+            seen(&[known(base), doubtful(middle), doubtful(leaf)], bound)
+        );
+        let whole = seen(&[known(across)], Bound::Closed);
+        assert_eq!(worlds.exactly(0, across, 8), whole);
+        assert_eq!(worlds.exactly(0, across, 12), seen(&[], Bound::Closed));
     });
 }

@@ -527,6 +527,11 @@ the method in the other image. The slots of the abstract methods hold one routin
 `SlotReader::is_known_abstract` knows it by its symbol. An executable has the routine without a
 symbol, so there the answer `false` does not say that the method has a body.
 
+`SlotAnswer::lacking` counts the tables of the receiver that do not have the slot. When the list has
+targets too, the call says that the object is of a class that has it, as in a method that turns
+`Self` into a class below its own. A class has at least the slots of the one above it in the same
+image, so the end of a shorter table is not known.
+
 ### Slots of an interface
 
 `InterfaceWorld` reads the interface types of the images, by address and never by name, with the line

@@ -13,7 +13,7 @@
 //! which each class below can override ([`Path`]).
 
 use crate::cfg::search_work;
-use crate::classes::{ClassId, ClassWorld, OpenCause, OpenSet};
+use crate::classes::{ClassId, ClassLink, ClassWorld, OpenCause, OpenSet};
 use crate::images::{CellTarget, External, ImageVa};
 use crate::interfaces::{InterfaceKey, InterfaceWorld, Standing};
 use crate::locate::Exhaustion;
@@ -118,6 +118,11 @@ pub struct SlotAnswer<'r> {
     /// those of the interfaces of the targets. An open list says nothing of
     /// what it leaves out.
     pub program: ProgramSet,
+    /// Tables of the receiver that end before the slot, or that start after
+    /// it. The call reads none of them, so with a target the receiver is of
+    /// one of the other classes, as when a method of a class turns `Self` into
+    /// a class below it.
+    pub lacking: usize,
 }
 
 impl<'r> SlotAnswer<'r> {
@@ -175,6 +180,7 @@ enum Slot {
 struct Facts {
     open: OpenSet,
     program: ProgramSet,
+    lacking: usize,
 }
 
 impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
@@ -224,6 +230,7 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
             targets: &self.targets,
             bound,
             program: facts.program,
+            lacking: facts.lacking,
         })
     }
 
@@ -499,6 +506,7 @@ fn vmt_ends(classes: &ClassWorld<'_, '_>, budget: &mut Budget) -> Result<Vec<Opt
         }
         forget_relocated(tables.view(), &mut ends[first..], budget)?;
     }
+    forget_shorter(classes, &mut ends, budget)?;
     Ok(ends)
 }
 
@@ -558,12 +566,45 @@ fn forget_relocated(
     Ok(())
 }
 
+/// Forgets the end of each table shorter than that of a class above it. A
+/// class has at least the slots of the one above, so a field of its own points
+/// into the table. Only a parent of the same image counts, since another
+/// version of a module can have more methods.
+fn forget_shorter(
+    classes: &ClassWorld<'_, '_>,
+    ends: &mut [Option<u32>],
+    budget: &mut Budget,
+) -> Result<()> {
+    // Bytes of the longest table from each class up.
+    let mut longest = Vec::new();
+    budget.work(2 * ends.len() as u64)?;
+    budget.allocate(&mut longest, ends.len())?;
+    longest.resize(ends.len(), 0);
+    for &class in classes.in_order() {
+        let above = match classes.parent(class) {
+            Some(ClassLink::Known(parent)) if parent.program.is_empty() => {
+                longest[parent.fact.index()]
+            }
+            _ => 0,
+        };
+        let start = classes.vmt(class).va.0 as u32;
+        let end = &mut ends[class.index()];
+        let length = end.map_or(0, |end| end - start);
+        longest[class.index()] = length.max(above);
+        *end = end.filter(|_| length >= above);
+    }
+    Ok(())
+}
+
 impl Facts {
     /// The code of `slot` and whether its table has a known end. What the
     /// slot does not say opens the list.
     fn keep(&mut self, slot: Slot) -> Option<(Va, bool)> {
         let (bounded, code) = match slot {
-            Slot::Absent => return None,
+            Slot::Absent => {
+                self.lacking += 1;
+                return None;
+            }
             Slot::Code { va, bounded } => (bounded, Some(va)),
             Slot::Unread { bounded } => (bounded, None),
         };

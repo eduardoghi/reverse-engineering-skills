@@ -76,6 +76,15 @@ impl Worlds<'_, '_, '_> {
         }
     }
 
+    /// How many targets a slot has and how many tables do not have it.
+    pub fn counts(&mut self, receiver: Receiver<'_>, offset: i32) -> (usize, usize) {
+        let answer = self
+            .reader
+            .targets(receiver, offset, &mut Budget::default())
+            .unwrap();
+        (answer.targets.len(), answer.lacking)
+    }
+
     pub fn kind(&self, image: usize, info: u32) -> InterfaceId {
         let found = self
             .interfaces

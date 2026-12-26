@@ -266,6 +266,8 @@ fn a_virtual_method_of_an_interface_is_read_in_each_class_below() {
                 program: GIVEN,
             }
         );
+        assert_eq!(worlds.counts(Receiver::AnyInterface, 0), (3, 0));
+        assert_eq!(worlds.counts(Receiver::AnyInterface, 4), (0, 1));
         // The table has no slot before its start nor after its end, nor
         // between two.
         for offset in [-4, 4, 2] {

@@ -303,6 +303,11 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
         (0..self.nodes.len() as u32).map(ClassId)
     }
 
+    /// Every class, each one before the ones below it.
+    pub(crate) fn in_order(&self) -> &[ClassId] {
+        &self.order
+    }
+
     pub fn vmt(&self, class: ClassId) -> ImageVa {
         ImageVa {
             image: self.nodes[class.index()].image as usize,
