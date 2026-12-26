@@ -1771,7 +1771,7 @@ fn every_quota_gives_the_end_of_the_extension_or_its_name() {
     }
 }
 
-/// The guard of the review programs, `mov eax, [ebx] / cmp eax, 5 / ja X`
+/// The guard of these programs, `mov eax, [ebx] / cmp eax, 5 / ja X`
 /// with X at 0x1100, then `code` and the jump over `entries` entries whose
 /// first one is of the value `low`. The entries lead to `ret`s, or `cases`
 /// replaces the first ones.

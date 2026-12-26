@@ -30,8 +30,8 @@
 //!   cannot give its entry value back (`body::BodyFacts::unrestored`) is destroyed. Otherwise a
 //!   table row that measured it kept gives `Preservation::Measured`, unless the body and the
 //!   row disagree on the stack or the returns of the body disagree, which shows the flow in the
-//!   image is not the measured one. The row comes first, as the table does among the sources
-//!   of the plan. Then a register the body proves kept with no hypothesis
+//!   image is not the measured one. The row comes first, as the table does for the stack.
+//!   Then a register the body proves kept with no hypothesis
 //!   (`body::BodyFacts::kept`) gives `Preservation::BodyProven`, and one it proves kept under
 //!   the convention for its calls (`kept_under_abi`) gives `Preservation::BodyProvenUnderAbi`.
 //!   The rest is `Assumed`. [`EffectStats`] counts the registers a row measured kept that the
@@ -63,7 +63,7 @@
 //! prepared stay as they are. An exhausted quota is never read as a fact or as an absence.
 //!
 //! Handlers. The dataflow gives the handlers of an exception frame, of any kind, the frame
-//! pointer that the frame saved (H-EBP-HANDLER) when the routine of its stub has evidence. A
+//! pointer that the frame saved (`EbpHandler`) when the routine of its stub has evidence. A
 //! routine that an export or an import names has it by the name. One that the flow knows by its
 //! first bytes has it only when [`EffectCache::prepare_handlers`] finds the measured bytes up
 //! to where it gives control to the handler (`handlers`).
@@ -921,7 +921,7 @@ impl EffectCache {
     /// Checks the bytes of the RTL routine that each stub of `stubs`
     /// ([`EffectCache::handler_stubs`]) jumps to with `jmp rel32`, up to where it gives control
     /// to the handler, so the dataflow gives the handler the frame pointer that the frame saved
-    /// (H-EBP-HANDLER). The bytes of each stub and of its routine (parent work) and the bytes of
+    /// (`EbpHandler`). The bytes of each stub and of its routine (parent work) and the bytes of
     /// its entry (parent memory) are charged here, and a quota that refuses them ends the
     /// preparation as a cumulative quota does in [`EffectCache::prepare`].
     pub fn prepare_handlers(
@@ -986,7 +986,7 @@ impl EffectCache {
         }
     }
 
-    /// Whether the routine of the stub of `frame` has the evidence of H-EBP-HANDLER.
+    /// Whether the routine of the stub of `frame` has the evidence of `EbpHandler`.
     fn handler_evidence(&self, frame: &ExceptionFrame) -> bool {
         frame.flags & FRAME_STUB_BY_NAME != 0
             || self.stubs.get(&frame.handler_rva) == Some(&Some(frame.kind))

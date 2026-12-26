@@ -441,7 +441,7 @@ fn main() {
                     eprintln!("{:?} {answer:?}", queries[at - count + n].point);
                 }
                 totals.answers += 1;
-                // The answer follows the flow, or a quota of the session (plan 11.4).
+                // The answer follows the flow, or a quota of the session.
                 let evidence = answer.evidence();
                 let follows = match (function.evidence, evidence) {
                     // a start where no flow begins is not analyzed

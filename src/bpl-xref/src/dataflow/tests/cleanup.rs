@@ -1,6 +1,6 @@
 //! The variables that a function clears, in programs with the form that the compiler gives them.
-//! F1 to F4 are the ones of the investigation that looked for a field cleared by itself. In F1 and
-//! F2 the supposition is false, and the answer has to list it.
+//! A function may also clear a field of a record by itself. The supposition is then false, and the
+//! answer has to list it.
 
 use super::exposure::{Solution, blocks};
 use super::interpreter::Sample;
@@ -177,7 +177,7 @@ fn kept(local: &Local) -> (bool, bool) {
     (five, rests)
 }
 
-/// F1 to F4. The function gives the address of [`TWELVE`] to a callee and reads what is at
+/// The function gives the address of [`TWELVE`] to a callee and reads what is at
 /// [`READ`].
 #[test]
 fn a_block_ends_at_a_variable_that_the_function_clears() {
@@ -186,12 +186,16 @@ fn a_block_ends_at_a_variable_that_the_function_clears() {
     let (yes, no) = ((true, true), (false, false));
     let cases: &[(&str, String, (bool, bool))] = &[
         ("nothing", "90".into(), no),
-        // F1 has a field cleared in the middle of the block, and F2 at its start.
-        ("F1", at("f8", "clear4"), yes),
-        ("F2", at("f4", "clear4"), yes),
-        ("F3", at("f4", &format!("{RECORD} finalize")), no),
-        ("F4, ten in a group", at("f4", "ba0a000000 clears"), no),
-        ("F4, three in a group", at("f4", "ba03000000 clears"), no),
+        // The function clears a field of the block by itself, or the whole block at once.
+        ("a field in the middle", at("f8", "clear4"), yes),
+        ("a field at the start", at("f4", "clear4"), yes),
+        (
+            "the whole record",
+            at("f4", &format!("{RECORD} finalize")),
+            no,
+        ),
+        ("ten in a group", at("f4", "ba0a000000 clears"), no),
+        ("three in a group", at("f4", "ba03000000 clears"), no),
         ("two in a group", at("f4", "ba02000000 clears"), yes),
         // The position is variables of its own, or their first or last byte.
         ("the position itself", at("fc", "clear4"), yes),

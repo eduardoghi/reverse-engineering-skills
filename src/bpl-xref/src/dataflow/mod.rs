@@ -55,12 +55,10 @@
 //! The work of the analysis (transfer steps, join comparisons, ordering and
 //! checks) of both phases is charged before it is done, to the session work
 //! of the CFG budget and to one ceiling of the flow, `72 * instructions +
-//! 4096` units ([`work_ceiling`], 64 per instruction until the 4B-2 charged the
-//! walks over the stack positions). The entry states, the final stack
+//! 4096` units ([`work_ceiling`]). The entry states, the final stack
 //! pointers, the positions and the sets must fit `96 * instructions + 4096`
-//! bytes ([`memory_ceiling`]), and every temporary
-//! byte is reserved before it is allocated. Either ceiling gives
-//! `Incomplete(Cfg(CfgResource::Dataflow))`. No global limit changes.
+//! bytes ([`memory_ceiling`]), and every temporary byte is reserved before it
+//! is allocated. Either ceiling gives `Incomplete(Cfg(CfgResource::Dataflow))`.
 
 mod census;
 mod defs;
@@ -123,10 +121,9 @@ pub(crate) fn replayed() -> u64 {
 use solve::{Block, Meter, Succ};
 use transfer::{Cx, NO_SUMMARY, Op, Src, View};
 
-/// Work units of the flow ceiling per instruction, and once per flow. The 4B-1 set 64 per
-/// instruction for steps of constant cost. The 4B-2 made the steps on the stack positions
-/// pay each search, copy, shift and rebuild of the list, proportional to the positions, and
-/// recalibrated it to 72, the least of the measured values under which at most 0.1% of the
+/// Work units of the flow ceiling per instruction, and once per flow. The steps on the stack
+/// positions pay each search, copy, shift and rebuild of the list, proportional to the
+/// positions. With 72, the least of the measured values that does it, at most 0.1% of the
 /// flows that would be exact pass the ceilings. It bounds one flow only, and every unit is
 /// still charged to the session before it runs.
 pub const WORK_PER_INSTRUCTION: u64 = 72;
@@ -691,7 +688,7 @@ fn program(
 
 /// The operation of the block from `first_op`, the last one lowered, that
 /// pushes the frame pointer of the exception frame that the block opens, when
-/// `effects` has the evidence of H-EBP-HANDLER for the routine of its stub.
+/// `effects` has the evidence of `EbpHandler` for the routine of its stub.
 /// The block ends as it links the frame, so its handler edges are all of that
 /// frame, and a handler of more than one frame joins what each of them saved.
 fn handler_ebp(
@@ -773,8 +770,6 @@ pub fn analyse_census(
     .map(|(result, census)| (result, census.flatten()))
 }
 
-/// Sees each instruction that the analysis decodes for its program, with the
-/// index of its block in `Flow::blocks`, in the order of the blocks.
 /// What the dataflow of a body shows about ESP, EBX, ESI, EDI and EBP at
 /// its normal returns, every call of the body under [`ConservativeEffects`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -847,7 +842,7 @@ pub(crate) fn kept_at_returns(
 /// analysis of it with other call effects decoded, so its blocks are not
 /// decoded again. `solution` is that analysis. When each of its calls has
 /// the conservative effect and no handler has the frame pointer of
-/// H-EBP-HANDLER, its fixed point is the one of [`kept_at_returns`] and only
+/// `EbpHandler`, its fixed point is the one of [`kept_at_returns`] and only
 /// the returns are replayed. Otherwise the work is charged as
 /// [`kept_at_returns`] charges it, the setup of the program included, so
 /// both meet the ceilings of the flow alike, and the temporary bytes of the
@@ -1001,6 +996,8 @@ fn returns_kept(
     Ok(out)
 }
 
+/// Sees each instruction that the analysis decodes for its program, with the
+/// index of its block in `Flow::blocks`, in the order of the blocks.
 pub(crate) trait Observe {
     fn instruction(&mut self, block: usize, instruction: &Instruction);
 }

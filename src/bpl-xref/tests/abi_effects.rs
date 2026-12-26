@@ -2608,7 +2608,7 @@ fn saved_mask() -> GprMask {
     mask
 }
 
-/// Effects that give every try/finally frame the evidence of H-EBP-HANDLER,
+/// Effects that give every try/finally frame the evidence of `EbpHandler`,
 /// or none, with the conservative effect for each call.
 struct HandlerEbp(bool);
 
@@ -3076,7 +3076,7 @@ fn the_search_for_a_use_of_the_received_frame_pointer_is_paid() {
 }
 
 /// The finally body of a try/finally receives the frame pointer that the
-/// frame saved only under the evidence of H-EBP-HANDLER, and then lists the
+/// frame saved only under the evidence of `EbpHandler`, and then lists the
 /// hypothesis. Without it EBP is any value there.
 #[test]
 fn a_finally_body_keeps_the_frame_pointer_only_under_its_hypothesis() {

@@ -120,7 +120,7 @@ pub trait CallEffects {
     fn effect(&self, site: &CallRef) -> CallSummary;
 
     /// Whether the RTL routine of the stub of `frame`, a frame of `flow`, has
-    /// the evidence of H-EBP-HANDLER, so its handlers receive the frame
+    /// the evidence of `EbpHandler`, so its handlers receive the frame
     /// pointer that the frame saved. None by default.
     fn handler_ebp(&self, _flow: &Flow, _frame: &ExceptionFrame) -> bool {
         false

@@ -193,7 +193,7 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
 }
 
 /// Every position unknown after `new` was written at an unknown place, the
-/// incoming arguments under H-NOALIAS too.
+/// incoming arguments under `NoAlias` too.
 fn smash(state: &mut State, new: Value, hypotheses: HypothesisSet, cx: &Cx<'_>) {
     let keys = cx.keys;
     let alias = hypotheses.with(Hypothesis::NoAlias);
@@ -617,14 +617,14 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// it, any of the incoming arguments. Only a callee that removes some bytes
 /// bounds by the convention what it reads. One that removes none, or an
 /// unknown amount, may also read every position above ESP, the incoming
-/// arguments included, since the caller removes its arguments. Under H-ABI
+/// arguments included, since the caller removes its arguments. Under `AbiAssumed`
 /// it reads there only what the function wrote, and a frame address that
 /// the function wrote where no position follows it already made the frame
 /// escape, so there the bytes no position covers do not count. When what
 /// it receives may hold a frame address, the callee may keep it, return it
 /// or store it, so the escape turns on, every position becomes unknown and
 /// the destroyed registers `TopF`, a result `Origin(site, CallResult, true)`.
-/// Otherwise, under H-ABI, the results are `Origin(site, CallResult, false)`
+/// Otherwise, under `AbiAssumed`, the results are `Origin(site, CallResult, false)`
 /// and the other destroyed registers `Top`, and the positions above the
 /// arguments keep their values. A destroyed register may also hold its old
 /// value, since the callee may write it on some paths only. The positions below

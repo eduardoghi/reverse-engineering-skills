@@ -208,7 +208,7 @@ fn a_load_finds_what_last_changed_its_position() {
             &["7 = 5"],
             &[abi, private, below],
         ),
-        // C73, C74 and C94, in which the callee raises the stack, make the last name false.
+        // A callee that raises the stack makes the last name false.
         (
             "a call with an unknown ESP",
             "c745f005000000 6a01 lost known 6a09",
