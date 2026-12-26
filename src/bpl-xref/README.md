@@ -2770,6 +2770,8 @@ interface of the files, so such a call has candidates and no target.
   need it, so an answer does not depend on the order or the repetition of the sites. The
   functions with fewer bytes for each site asked go first, by the distance between the starts
   around it, so a large function with few sites does not leave the others without an answer.
+  The lists of a class are read before those of every class, so a quota that ends there takes the
+  answers that say the least first.
 - The callers of a function, the calls that use a variable and what was stored in a place that the
   dataflow lost can only narrow an answer, so they are read once every site of the run has its
   answer, in the same order. When a quota ends there, or

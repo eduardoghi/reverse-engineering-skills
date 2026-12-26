@@ -2275,6 +2275,57 @@ fn an_unpaid_answer_does_not_show_its_steps() {
     }
 }
 
+/// A quota that ends in the lists takes those of every class before the one of
+/// a class.
+#[test]
+fn a_quota_that_ends_in_the_lists_keeps_what_says_more() {
+    /// Enough text for the lists to take more than what is reserved before
+    /// the flows.
+    const COPIES: usize = 1000;
+    let mut app = App::new();
+    let method = app.package.method();
+    for _ in 0..40 {
+        app.package.class(Class {
+            name: b"T",
+            parent: app.base.cell,
+            methods: &[method, method],
+            ..Class::default()
+        });
+    }
+    let (_, any) = app.function(&[Site(&[0xff, 0x50, 4]), RET]);
+    let load = Address(0xba, app.leaf.vmt);
+    let (_, known) = app.function(&[load, BY_EDX, RET]);
+    let file = app.package.build();
+    let mut free = Budget::default();
+    let image = PeView::parse(&file, &mut free).unwrap();
+    let mut sites = vec![Va(any.into()); COPIES];
+    sites.push(Va(known.into()));
+    let left = |work| {
+        let mut budget = Budget::new(crate::Limits {
+            work,
+            ..free.limits()
+        });
+        let options = VcallOptions::default();
+        solve(&[&image], &sites, &options, &mut budget, |_, solved, at| {
+            Ok([0, COPIES].map(|site| solved.place(at[site]).stopped().is_some()))
+        })
+        .unwrap()
+    };
+    let (mut low, mut high) = (0, free.limits().work);
+    assert_eq!(left(high), [false; 2]);
+    while high - low > 1 {
+        let work = (low + high) / 2;
+        match left(work) {
+            [false, false] => high = work,
+            _ => low = work,
+        }
+    }
+    assert_eq!(left(low), [true, false]);
+    // Whatever the quota, the one with the class is never lost alone.
+    let ends: Vec<_> = (0..40).map(|step| left(high * step / 40)).collect();
+    assert!(!ends.contains(&[false, true]), "{ends:?}");
+}
+
 /// A function may spend a quota of its own before the one of the session ends
 /// the rest.
 #[test]
