@@ -127,21 +127,38 @@ another encoding, and exit with status 141 when the reader of the output, such a
 
 ## Setup
 
+The plugin is installed from
+[reverse-engineering-skills-dist](https://github.com/eduardoghi/reverse-engineering-skills-dist), a repository
+that only holds the releases of this one. The source, the issues and the pull requests stay here. The oldest
+versions that this was tried with are Claude Code 2.1.223 and Codex 0.131.0.
+
+A copy that was installed from the address of this repository, `eduardoghi/reverse-engineering-skills`, keeps
+receiving releases. To move it to the new address, remove the marketplace with
+`claude plugin marketplace remove reverse-engineering-skills` or
+`codex plugin marketplace remove reverse-engineering-skills`, then add it and install the plugin as below.
+
 ### Codex
 
-Add the GitHub marketplace and install the plugin from a terminal:
+Add the marketplace and install the plugin from a terminal:
 
 ```sh
-codex plugin marketplace add eduardoghi/reverse-engineering-skills
-codex plugin add reverse-engineering-skills@reverse-engineering-skills --json
+codex plugin marketplace add eduardoghi/reverse-engineering-skills-dist --sparse .claude-plugin --sparse plugin
+codex plugin add reverse-engineering-skills@reverse-engineering-skills
 ```
 
-To install from an existing clone, run `codex plugin marketplace add .` from the repository root
-in place of the first command.
+With `--sparse`, Codex takes only those two folders, which have the current release. Without it, it also
+downloads every earlier release.
+
+To update, run `codex plugin marketplace upgrade` and start a new session. An update that fails, or whose
+session ends in the middle of it, can leave Codex on the old version while it says that the marketplace is up
+to date. Run `codex plugin add reverse-engineering-skills@reverse-engineering-skills` again then.
+
+From an existing clone, `codex plugin marketplace add .` in the repository root takes the place of the first
+command, and installs the release that the `.claude-plugin/marketplace.json` of the clone names.
 
 For skills that invoke the helper scripts by name, add the plugin's `bin/` directory to `PATH`.
-Replace the example path with the `installedPath` from the install command, or with the path to
-your clone. Set `PATH` before starting Codex from that terminal:
+Replace the example path with the `installedPath` that `codex plugin add` prints with `--json`, or
+with the path to your clone. Set `PATH` before starting Codex from that terminal:
 
 ```sh
 export PATH="/path/to/reverse-engineering-skills/bin:$PATH"
@@ -160,8 +177,9 @@ In a new Codex session, type `$` to select a skill such as `reverse-engineering-
 ### go-inspect
 
 `go-inspect` is a compiled program. Its source is in `src/go-inspect`, a Go module that uses only the
-standard library and pins its toolchain in `go.mod`. Build it once after installing or updating the
-plugin, with Go 1.21 or later on `PATH`:
+standard library and pins its toolchain in `go.mod`. The releases of the plugin have it built for Linux and
+Windows on x86-64. In a clone, or on another system, build it once after installing or updating it, with
+Go 1.21 or later on `PATH`:
 
 ```sh
 python3 src/go-inspect/build.py
@@ -206,17 +224,18 @@ rate, in the assembly of one game. It was studied before `AuditTimestep.java` wa
 
 ### Claude Code
 
-Install it as a plugin, inside Claude Code 2.1.275 or later:
+Add the marketplace and install the plugin from a terminal:
 
-```text
-/plugin install reverse-engineering-skills --marketplace eduardoghi/reverse-engineering-skills
+```sh
+claude plugin marketplace add eduardoghi/reverse-engineering-skills-dist
+claude plugin install reverse-engineering-skills@reverse-engineering-skills
 ```
 
-On older versions, add the marketplace first:
+To update, run these two, then restart Claude Code or run `/reload-plugins` in it:
 
-```text
-/plugin marketplace add eduardoghi/reverse-engineering-skills
-/plugin install reverse-engineering-skills@reverse-engineering-skills
+```sh
+claude plugin marketplace update reverse-engineering-skills
+claude plugin update reverse-engineering-skills@reverse-engineering-skills
 ```
 
 The skills show up as `reverse-engineering-skills:java-decompile` and so on, and the scripts in `bin/` are on `PATH`
