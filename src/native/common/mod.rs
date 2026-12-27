@@ -16,7 +16,7 @@ mod printable;
 mod repr;
 mod text;
 
-pub use failure::{complain, output_failed, usage_error};
+pub use failure::{complain, message_lost, output_failed, usage_error};
 pub use input::{read_file, read_open};
 pub use output::{is_device, stdout, write_file};
 pub use repr::{float, quote};
