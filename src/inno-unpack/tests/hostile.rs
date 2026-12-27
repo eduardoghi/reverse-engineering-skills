@@ -261,6 +261,27 @@ fn a_program_that_windows_changes_before_its_loader_runs_is_refused() {
 }
 
 #[test]
+fn an_error_after_the_first_line_is_in_the_output_too() {
+    let folder = Folder::new("cut-short");
+    let setup = setup();
+    let mut table = table(64, 0);
+    // The engine is after the metadata, and the table has another size and checksum for it.
+    table[24..32].copy_from_slice(&(64 + setup.len() as u64).to_le_bytes());
+    let check = crc32fast::hash(&table[..60]);
+    table[60..].copy_from_slice(&check.to_le_bytes());
+    let path = folder.write("setup.exe", &[table, setup, block(b"engine")].concat());
+    let target = folder.0.join("engine.exe");
+    let output = run(&["engine".as_ref(), path.as_os_str(), target.as_os_str()]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("size\t6 of 0 expected\n"), "{text}");
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with("incomplete\t"), "{last}");
+    assert!(last.ends_with("nothing was written"), "{last}");
+    assert!(!target.exists());
+}
+
+#[test]
 fn a_program_that_windows_may_read_in_another_way_is_refused() {
     let folder = Folder::new("another-way");
     let good = program(false, &[], 0);
@@ -310,7 +331,7 @@ fn a_message_that_is_lost_is_not_a_success() {
 
 #[test]
 fn a_file_that_was_cut_short_is_still_listed() {
-    let folder = Folder::new("cut-short");
+    let folder = Folder::new("smaller-than-announced");
     let whole = installer(b"data");
     let size = whole.len();
     for (total, cut) in [(size - 1, false), (size, false), (size + 1, true)] {

@@ -147,12 +147,28 @@ fn utf16(raw: &[u8]) -> impl Iterator<Item = std::result::Result<char, u16>> {
     char::decode_utf16(units).map(|char| char.map_err(|error| error.unpaired_surrogate()))
 }
 
+/// UTF-16 text to escape, which has the escapes of its unpaired surrogates already.
+pub fn visible(raw: &[u8]) -> String {
+    let mut text = String::new();
+    utf16(raw).for_each(|char| push(&mut text, char));
+    text
+}
+
 /// Adds a character to text that will be escaped, or an unpaired surrogate as the escape itself, which stays as it is.
 fn push(text: &mut String, char: std::result::Result<char, u16>) {
     match char {
         Ok(char) => text.push(char),
         Err(unit) => text.push_str(&format!("\\u{unit:04x}")),
     }
+}
+
+/// The text with no difference of case. Each character changes on its own, because the lower case of a whole text ends a
+/// word with another sigma, and what is looked for can end in the middle of a word.
+pub fn fold(text: &str) -> String {
+    let lower = text.chars().flat_map(char::to_lowercase);
+    lower
+        .map(|char| if char == 'ς' { 'σ' } else { char })
+        .collect()
 }
 
 pub fn hex(raw: &[u8]) -> String {
@@ -214,5 +230,13 @@ mod tests {
             out.utf16(&raw).unwrap();
             assert_eq!(out.writer, common::escape(&text).as_bytes());
         }
+    }
+
+    #[test]
+    fn a_word_is_found_in_the_middle_of_another() {
+        for text in ["ΚΟΣ", "κος", "κοσ"] {
+            assert_eq!(fold(text), "κοσ");
+        }
+        assert!(fold("ΚΟΣΜΟΣ").starts_with(&fold("ΚΟΣ")));
     }
 }

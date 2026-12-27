@@ -240,6 +240,8 @@ pub struct Contents {
     pub below_version: String,
     /// The DLLs that Setup writes to its temporary directory and loads before anything else.
     libraries: Vec<(&'static str, Range<usize>)>,
+    /// Whether the script was compiled for a 64-bit engine, or None when only the engine tells.
+    pub code_is_64bit: Option<bool>,
     /// How many locations the second block should have.
     locations: usize,
 }
@@ -299,9 +301,13 @@ impl Contents {
                 return fail(format!("{total} entries are more than an installer has"));
             }
         }
-        if matches!(layout.version, "7.0.0.3" | "7.1.1") {
-            fixed.u32()?; // CompiledCodeVersion
-        }
+        let code_is_64bit = match layout.version {
+            // CompiledCodeVersion, with 64-bit PascalScript in its high bit.
+            "7.0.0.3" | "7.1.1" => Some(fixed.u32()? >> 31 == 1),
+            // The previews compile the script for the engine they embed.
+            "7.0.0.1" => None,
+            _ => Some(false),
+        };
         let methods: &[Method] = if release.modified {
             &MODIFIED_COMPRESSION
         } else {
@@ -339,6 +345,7 @@ impl Contents {
             min_version: windows_version(header.fixed, fixed.pos)?,
             below_version: windows_version(header.fixed, fixed.pos + 10)?,
             libraries,
+            code_is_64bit,
             locations,
         })
     }
@@ -413,9 +420,9 @@ pub struct Setup {
     pub source: Source,
     pub table: Table,
     pub release: Release,
+    pub format: Format,
     pub encryption: Encryption,
     pub contents: Contents,
-    format: Format,
     data: Vec<u8>,
     location_data: Vec<u8>,
     /// Files whose data is stored without an entry that uses it, so Setup never installs them.
@@ -461,9 +468,9 @@ impl Setup {
             source,
             table,
             release,
+            format,
             encryption,
             contents,
-            format,
             data,
             location_data,
             unused: 0,

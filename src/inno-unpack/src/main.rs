@@ -1,15 +1,19 @@
 //! Reads Inno Setup installers without running them.
 
 mod block;
+mod code;
 #[path = "../../native/common/mod.rs"]
 mod common;
 mod crypto;
 mod cursor;
+mod engine;
 mod error;
+mod filter;
 mod layout;
 mod output;
 mod pe;
 mod report;
+mod script;
 mod setup;
 mod source;
 mod table;
@@ -33,11 +37,16 @@ Usage:
   inno-unpack info FILE                         format, application and storage
   inno-unpack list FILE                         files with size, hash and destination
   inno-unpack actions FILE                      what the installer does besides copying files
+  inno-unpack code FILE [--dump OUT]            names and strings in the compiled [Code] script
+  inno-unpack disasm FILE [--proc NAME]         disassemble that script
+  inno-unpack engine FILE OUT                   write the setup engine stored in the installer
 ";
 
 const DETAILS: &str = "\
 Options:
   --password TEXT   decrypt with this password, in every command
+  --dump OUT        also write the compiled script to this file
+  --proc NAME       only this procedure or event, in any case
   -h, --help        show this help
   --version         show the version
 
@@ -50,16 +59,17 @@ refused, and a file without PE headers is searched for its offset table.
 Every name is printed with control characters as escapes, in UTF-8.
 
 Limits:
-  256 MiB for a block of metadata, compressed or not
+  256 MiB for a block of metadata or the engine, compressed or not, and 16 MiB for the compiled script
   1048576 entries to show, and 16777216 of any kind
   1 GiB of output
   16777216 iterations to turn a password into a key
 
 A listing that an error cuts short ends in a line that starts with incomplete.
 
-Exit codes are 0 when everything came out, 2 for a wrong command line or an installer that can't be read, and
-141 when the reader of the output stops. With 0, a line in stderr says what isn't in the output, such as data that no
-entry uses or bytes added after the end of the installer, or that the installer was cut short.
+Exit codes are 0 when everything came out, 2 for a wrong command line, an installer or a script that can't be read or a
+disassembly that isn't complete or wasn't understood in full, and 141 when the reader of the output stops. With 0, a
+line in stderr says what isn't in the output, such as data that no entry uses or bytes added after the end of
+the installer, or that the installer was cut short.
 ";
 
 #[derive(Clone, Copy)]
@@ -67,12 +77,19 @@ enum Action {
     Info,
     List,
     Actions,
+    Code,
+    Disasm,
+    Engine,
 }
 
 #[derive(Default)]
 struct Options {
     file: OsString,
+    /// The second file, for the actions that write one.
+    target: OsString,
     password: Option<OsString>,
+    dump: Option<OsString>,
+    proc: Option<String>,
 }
 
 enum Request {
@@ -82,12 +99,19 @@ enum Request {
 
 /// Reads the command line from left to right, so the first error or request for a text decides.
 fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
-    const COMMANDS: [(&str, Action, &[&str]); 3] = [
+    const COMMANDS: [(&str, Action, &[&str]); 6] = [
         ("info", Action::Info, &["FILE"]),
         ("list", Action::List, &["FILE"]),
         ("actions", Action::Actions, &["FILE"]),
+        ("code", Action::Code, &["FILE"]),
+        ("disasm", Action::Disasm, &["FILE"]),
+        ("engine", Action::Engine, &["FILE", "OUT"]),
     ];
     let shown = |error: lexopt::Error| escape(&error.to_string());
+    let unicode = |value: OsString| {
+        let invalid = |value: OsString| format!("{} isn't valid Unicode", escape_os(&value));
+        value.into_string().map_err(invalid)
+    };
     let mut command = None;
     let mut options = Options::default();
     let mut files = Vec::new();
@@ -106,6 +130,12 @@ fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
             }
             (Value(name), Some(_)) => files.push(name),
             (Long("password"), Some(_)) => options.password = Some(args.value().map_err(shown)?),
+            (Long("dump"), Some(Action::Code)) => {
+                options.dump = Some(args.value().map_err(shown)?);
+            }
+            (Long("proc"), Some(Action::Disasm)) => {
+                options.proc = Some(unicode(args.value().map_err(shown)?)?);
+            }
             (arg, _) => return Err(shown(arg.unexpected())),
         }
     }
@@ -117,6 +147,7 @@ fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
     }
     let mut files = files.into_iter();
     options.file = files.next().unwrap_or_default();
+    options.target = files.next().unwrap_or_default();
     Ok(Request::Run(*action, options))
 }
 
@@ -126,11 +157,19 @@ fn run(request: &Request, out: &mut Output) -> Result<u8> {
         Request::Print(text) => return out.text(text).map(|()| 0),
         Request::Run(action, options) => (action, options),
     };
-    let setup = Setup::open(&options.file, options.password.as_deref())?;
+    let (file, target) = (&options.file, &options.target);
+    let setup = Setup::open(file, options.password.as_deref())?;
     match action {
         Action::Info => report::info(&setup, out)?,
         Action::List => report::list(&setup, out)?,
         Action::Actions => report::actions(&setup, out)?,
+        Action::Code => code::code(&setup, options.dump.as_deref(), out)?,
+        Action::Disasm => {
+            if !script::disasm(&setup, options.proc.as_deref(), out)? {
+                return Ok(FAILURE);
+            }
+        }
+        Action::Engine => engine::engine(&setup, target, out)?,
     }
     Ok(0)
 }
@@ -155,6 +194,7 @@ fn main() -> ExitCode {
             Request::Run(_, options) => format!("{}: {reason}", escape_os(&options.file)),
             Request::Print(_) => reason,
         },
+        Err(Error::Other(message)) => message,
     };
     // What was printed comes out before the message, which says more than a failure to write it.
     let _ = out.cut_short(&message).and_then(|()| out.flush());

@@ -26,6 +26,8 @@ pub struct Table {
     pub data_offset: u64,
     /// The program that runs the installation, which the compiler puts last.
     pub engine_offset: u64,
+    pub engine_size: u32,
+    pub engine_check: u32,
     /// The checksum that matches, if any does.
     pub checksum: Option<Checksum>,
 }
@@ -40,6 +42,8 @@ fn parse(raw: &[u8], pos: u64) -> Option<Table> {
             size: 44,
             total_size: short(16)?.into(),
             engine_offset: short(20)?.into(),
+            engine_size: short(24)?,
+            engine_check: short(28)?,
             setup_offset: short(32)?.into(),
             data_offset: short(36)?.into(),
             checksum: None,
@@ -49,6 +53,8 @@ fn parse(raw: &[u8], pos: u64) -> Option<Table> {
             size: 64,
             total_size: long(16)?,
             engine_offset: long(24)?,
+            engine_size: short(32)?,
+            engine_check: short(36)?,
             setup_offset: long(40)?,
             data_offset: long(48)?,
             checksum: None,

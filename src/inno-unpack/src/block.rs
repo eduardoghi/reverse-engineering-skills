@@ -1,5 +1,5 @@
-//! A compressed block, which holds the metadata. It is split in 4 KiB pieces, each with a checksum that covers the
-//! encrypted bytes, so decryption comes after it.
+//! A compressed block, which holds the metadata or the engine. It is split in 4 KiB pieces, each with a checksum that covers
+//! the encrypted bytes, so decryption comes after it.
 
 use std::io::{ErrorKind, Read};
 
