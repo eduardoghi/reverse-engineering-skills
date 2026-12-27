@@ -159,7 +159,8 @@ def check_pin(dist, new, old, base):
     # Only what the branch pointed to was reviewed. A merged pull request can have undone one of its own commits.
     if commit not in line("rev-list", "--first-parent", base, cwd=ROOT).split():
         fail(f"the source commit {commit} was never the last one of the target branch")
-    if old and ancestor(new["sha"], old, dist):
+    back = old and ancestor(new["sha"], old, dist)
+    if back:
         messages = git("log", "--format=%B", f"{base}..HEAD", cwd=ROOT).decode().splitlines()
         if f"Rollback-to: {version}" not in messages:
             fail(f'this goes back to {version}. If that is intended, say it in a commit message with "Rollback-to: {version}"')
@@ -179,6 +180,9 @@ def check_pin(dist, new, old, base):
     # Before the first release, nobody installs by the address of the release repository.
     if old:
         check_delivered(dist, base)
+        # After the merge main moves to the sha without force. Going back puts a new commit there instead.
+        if not back and not ancestor("main", new["sha"], dist):
+            fail(f"{new['sha']} doesn't come after main of the release repository, so write the release again")
     print(f"check: {said}, built from {commit}")
 
 

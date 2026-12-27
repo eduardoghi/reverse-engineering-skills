@@ -305,6 +305,16 @@ class AfterTheFirstRelease(PullRequests):
         self.pull_request(self.pinned(sha))
         self.assert_refuses("0.2.5 isn't higher than 0.3.0")
 
+    def test_release_written_before_going_back(self):
+        self.pull_request(self.pinned(self.second["sha"]))
+        self.move(self.second["sha"])
+        self.commit({"src/go-inspect/main.txt": "three\n"})
+        third = self.release("0.4.0", push=False)["sha"]
+        self.pull_request(self.pinned(self.first["sha"]), "fix: go back\n\nRollback-to: 0.2.0")
+        self.move(self.git("commit-tree", "-p", "main", "-m", "back", self.first["sha"] + "^{tree}", cwd=self.dist))
+        self.pull_request(self.pinned(third))
+        self.assert_refuses("write the release again")
+
     def test_tree_of_a_release_that_was_written_to_main(self):
         script = (self.source / "src" / "release" / "release.py").read_text(encoding="utf-8")
         older = script.replace('BRANCH = "candidate"', 'BRANCH = "main"')

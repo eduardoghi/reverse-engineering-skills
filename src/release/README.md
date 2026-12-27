@@ -188,8 +188,8 @@ git -C ../dist.git push origin COMMIT:main
 
 Users get the lower version with the update commands above, and whoever doesn't run them stays on the bad
 one. The repository of releases keeps the bad commit, the source on `main` keeps the change, and the next
-release needs a version higher than the bad one. A release that was written before the new commit has to be
-written again.
+release needs a version higher than the bad one. `pin` refuses a release that was written before the new
+commit, so write it again.
 
 Don't rewrite the `main` branch of the release repository. Its commits are what installations fetch.
 
