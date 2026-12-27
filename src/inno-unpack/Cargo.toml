@@ -8,41 +8,7 @@ publish = false
 description = "Reader of Inno Setup installers that doesn't run them"
 
 [package.metadata.native]
-tests = [
-    "test_inno_unpack.Decryption.test_arc4_formats_point_to_innoextract",
-    "test_inno_unpack.Disassembly",
-    "test_inno_unpack.Engine",
-    "test_inno_unpack.EveryFormat.test_blocks_can_be_stored_uncompressed",
-    "test_inno_unpack.Failures.test_ansi_build_of_5_5_7_points_to_innoextract",
-    "test_inno_unpack.Failures.test_corrupt_block_is_caught_by_the_crc",
-    "test_inno_unpack.Failures.test_empty_file",
-    "test_inno_unpack.Failures.test_format_newer_than_the_table_is_refused",
-    "test_inno_unpack.Failures.test_format_older_than_6_points_to_innoextract",
-    "test_inno_unpack.Failures.test_full_encryption_stops_with_a_reason",
-    "test_inno_unpack.Failures.test_negative_size_is_refused",
-    "test_inno_unpack.Failures.test_not_an_installer",
-    "test_inno_unpack.Failures.test_older_encrypted_files_come_from_the_location_flag",
-    "test_inno_unpack.Failures.test_wrong_layout_is_reported_instead_of_garbage",
-    "test_inno_unpack.Hooks",
-    "test_inno_unpack.HostileSizes",
-    "test_inno_unpack.Malformed.test_a_cut_encryption_header",
-    "test_inno_unpack.Malformed.test_a_file_that_points_to_a_location_that_does_not_exist",
-    "test_inno_unpack.Malformed.test_a_format_that_is_not_a_version_number",
-    "test_inno_unpack.Malformed.test_disasm_of_a_script_without_a_main",
-    "test_inno_unpack.Malformed.test_disasm_reads_on_when_the_engine_does_not_decompress",
-    "test_inno_unpack.ModifiedBuild.test_is_reported",
-    "test_inno_unpack.ModifiedBuild.test_list_prints_the_digest_as_xxhash_does",
-    "test_inno_unpack.ModifiedBuild.test_official_builds_say_nothing",
-    "test_inno_unpack.ModifiedBuild.test_other_checksum_is_named_as_a_modified_build",
-    "test_inno_unpack.ModifiedBuild.test_unknown_version_of_the_fork_is_refused",
-    "test_inno_unpack.OfficialBuilds.test_actions",
-    "test_inno_unpack.OfficialBuilds.test_info",
-    "test_inno_unpack.OfficialBuilds.test_list",
-    "test_inno_unpack.OfficialBuilds.test_script",
-    "test_inno_unpack.OffsetTable",
-    "test_inno_unpack.Output",
-    "test_output.Output",
-]
+tests = ["test_inno_unpack", "test_output.Output"]
 
 [package.metadata.native.differs]
 "test_output.Output.test_an_encoding_asked_for_is_kept" = "The output is always UTF-8."
@@ -50,14 +16,19 @@ tests = [
 
 [dependencies]
 blake2 = { version = "=0.11.0", default-features = false }
+bzip2 = "=0.6.1"
 chacha20 = { version = "=0.10.2", features = ["xchacha"] }
 crc32fast = "=1.5.6"
+ctrlc = { version = "=3.5.4", features = ["termination"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
+fs4 = "=1.1.1"
 lexopt = "=0.3.2"
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std"] }
 memchr = "=2.8.4"
 pbkdf2 = "=0.13.0"
+sha1 = "=0.11.0"
 sha2 = "=0.11.3"
-xxhash-rust = { version = "=0.8.21", features = ["xxh32"] }
+xxhash-rust = { version = "=0.8.21", features = ["xxh32", "xxh3"] }
 
 [lints.rust]
 unsafe_code = "forbid"

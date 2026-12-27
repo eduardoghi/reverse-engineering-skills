@@ -94,7 +94,7 @@ impl Scheme {
         self.cipher(key, 0, context as i32)
     }
 
-    /// The cipher of a block, with the nonce that InitCryptContext derives from the base one.
+    /// The cipher of a chunk or of a block, with the nonce that InitCryptContext derives from the base one.
     pub fn cipher(&self, key: &Key, start_offset: i64, first_slice: i32) -> XChaCha20 {
         let mut nonce = self.nonce;
         let mask = start_offset.to_le_bytes();

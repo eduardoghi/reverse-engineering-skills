@@ -138,7 +138,7 @@ impl<W: Write> Output<W> {
 }
 
 /// The characters of UTF-16LE text, or the number of an unpaired surrogate.
-fn utf16(raw: &[u8]) -> impl Iterator<Item = std::result::Result<char, u16>> {
+pub fn utf16(raw: &[u8]) -> impl Iterator<Item = std::result::Result<char, u16>> + Clone {
     let units = raw
         .as_chunks()
         .0
@@ -165,10 +165,12 @@ fn push(text: &mut String, char: std::result::Result<char, u16>) {
 /// The text with no difference of case. Each character changes on its own, because the lower case of a whole text ends a
 /// word with another sigma, and what is looked for can end in the middle of a word.
 pub fn fold(text: &str) -> String {
-    let lower = text.chars().flat_map(char::to_lowercase);
-    lower
-        .map(|char| if char == 'ς' { 'σ' } else { char })
-        .collect()
+    text.chars().flat_map(fold_char).collect()
+}
+
+pub fn fold_char(char: char) -> impl Iterator<Item = char> + Clone {
+    let lower = char.to_lowercase();
+    lower.map(|char| if char == 'ς' { 'σ' } else { char })
 }
 
 pub fn hex(raw: &[u8]) -> String {

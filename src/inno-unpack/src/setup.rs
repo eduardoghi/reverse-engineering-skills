@@ -3,19 +3,22 @@
 use std::ffi::OsStr;
 use std::ops::Range;
 
+use chacha20::XChaCha20;
+
 use crate::TOOL;
 use crate::block::{self, Format};
 use crate::common::complain;
-use crate::crypto::{Checksum, Kdf, Scheme, Special};
+use crate::crypto::{Checksum, Kdf, Key, Scheme, Special};
 use crate::cursor::{Cursor, array, i32_at, u8_at, u16_at, u32_at};
 use crate::error::{Error, Result, fail};
 use crate::layout::{COMPRESSION, LAYOUTS, Layout, MODIFIED, MODIFIED_COMPRESSION, Method};
 use crate::layout::{Shape, shape};
+use crate::output::utf16;
 use crate::pe;
 use crate::source::Source;
 use crate::table::{self, SETUP_ID, Table};
 
-/// Entries that a command would print. Real installers stay below a few tens of thousands.
+/// Entries that a command would print or extract. Real installers stay below a few tens of thousands.
 const MAX_ENTRIES: usize = 1 << 20;
 /// Entries of all the tables. Checking the ones that no command shows takes time as well.
 const MAX_CHECKED_ENTRIES: usize = 1 << 24;
@@ -71,6 +74,14 @@ impl<'a> Entry<'a> {
     pub fn raw(&self, index: usize) -> &'a [u8] {
         self.strings.get(index).copied().unwrap_or_default()
     }
+
+    /// The text as a name that a file can have, with U+FFFD for each unpaired surrogate.
+    pub fn text(&self, index: usize) -> String {
+        let chars = utf16(self.raw(index));
+        chars
+            .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    }
 }
 
 /// Entries of one kind. Only their positions are kept, so that many small ones don't take many times their size.
@@ -125,11 +136,16 @@ impl Digest {
 
 pub struct Location {
     pub first_slice: i32,
+    pub last_slice: i32,
     pub start_offset: u64,
+    pub chunk_suboffset: u64,
     pub size: u64,
+    pub compressed_size: u64,
     pub digest: Vec<u8>,
     pub digest_kind: Digest,
+    pub call_filter: bool,
     pub encrypted: bool,
+    pub compressed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -423,6 +439,8 @@ pub struct Setup {
     pub format: Format,
     pub encryption: Encryption,
     pub contents: Contents,
+    scheme: Option<Scheme>,
+    key: Option<Key>,
     data: Vec<u8>,
     location_data: Vec<u8>,
     /// Files whose data is stored without an entry that uses it, so Setup never installs them.
@@ -471,24 +489,47 @@ impl Setup {
             format,
             encryption,
             contents,
+            scheme,
+            key,
             data,
             location_data,
             unused: 0,
         };
         setup.check_locations()?;
-        if scheme.is_none() && release.is_from("6.4") {
-            scheme = Some(header_scheme(setup.header()?.fixed, release.modified)?);
+        if setup.scheme.is_none() && release.is_from("6.4") {
+            setup.scheme = Some(header_scheme(setup.header()?.fixed, release.modified)?);
         }
         if let Some(password) = password.filter(|_| setup.encryption == Encryption::Files) {
-            let Some(scheme) = &scheme else {
+            let Some(scheme) = &setup.scheme else {
                 let version = release.version();
                 return fail(format!(
                     "format {version} uses ARC4, decrypting it needs innoextract"
                 ));
             };
-            scheme.unlock(password)?;
+            setup.key = Some(scheme.unlock(password)?);
         }
         Ok(setup)
+    }
+
+    /// Whether a password can decrypt the files here, which isn't so with ARC4.
+    pub fn is_unlockable(&self) -> bool {
+        self.scheme.is_some()
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// The decryption of the chunk of a file, or nothing when it isn't encrypted. Its offset was a signed 32 bits before 6.5.2,
+    /// and the nonce takes it sign-extended.
+    pub fn chunk_cipher(&self, file: &Location) -> Option<XChaCha20> {
+        let offset = if self.has_wide_offsets() {
+            file.start_offset as i64
+        } else {
+            i64::from(file.start_offset as u32 as i32)
+        };
+        let key = self.key.as_ref().filter(|_| file.encrypted)?;
+        Some(self.scheme.as_ref()?.cipher(key, offset, file.first_slice))
     }
 
     fn has_wide_offsets(&self) -> bool {
@@ -596,6 +637,7 @@ impl Setup {
         if first_slice < 0 || last_slice < 0 || numbers.iter().any(|&number| number < 0) {
             return fail(format!("negative size or offset in file location {index}"));
         }
+        let [chunk_suboffset, file_size, compressed_size] = numbers.map(i64::cast_unsigned);
         let mut digest = record.take(digest_size)?.to_vec();
         if matches!(digest_kind, Digest::Xxh128) {
             digest.reverse(); // stored as a little-endian number, printed the way xxhash does
@@ -603,14 +645,24 @@ impl Setup {
         record.take(16)?; // timestamp and file version
         let flags = u16::from(record.u8()?);
         // The flags took two bytes until 6.4.2, with others among them.
-        let bit = if record.left() > 0 { 6 } else { 3 };
+        let bits = if record.left() > 0 {
+            [4, 6, 7]
+        } else {
+            [2, 3, 4]
+        };
+        let [call_filter, encrypted, compressed] = bits.map(|bit| flags >> bit & 1 == 1);
         Ok(Location {
             first_slice,
+            last_slice,
             start_offset,
-            size: numbers[1].cast_unsigned(),
+            chunk_suboffset,
+            size: file_size,
+            compressed_size,
             digest,
             digest_kind,
-            encrypted: flags >> bit & 1 == 1,
+            call_filter,
+            encrypted,
+            compressed,
         })
     }
 

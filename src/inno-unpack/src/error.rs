@@ -13,6 +13,7 @@ pub enum Error {
     Other(String),
     /// Stdout can't be written.
     Output(io::Error),
+    Interrupted,
 }
 
 pub fn fail<T>(message: impl Into<String>) -> Result<T> {
