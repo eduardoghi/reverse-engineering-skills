@@ -220,6 +220,14 @@ class AfterTheFirstRelease(PullRequests):
         self.pull_request(self.pinned(self.release("0.5.0")["sha"]))
         self.assertNotEqual(self.run_tool("check.py", "suite").returncode, 0)
 
+    def test_tree_of_a_release_that_was_written_to_main(self):
+        script = (self.source / "src" / "release" / "release.py").read_text(encoding="utf-8")
+        older = script.replace('BRANCH = "candidate"', 'BRANCH = "main"')
+        self.assertNotEqual(older, script)
+        self.commit({"src/release/release.py": older})
+        self.pull_request(self.pinned(self.release("0.4.0", push=False)["sha"]))
+        self.assert_passes("tree", "is what its source commit gives")
+
     def test_rollback(self):
         # Releases are written in another way from now on, which must not matter for one from before.
         script = (self.source / "src" / "release" / "release.py").read_text(encoding="utf-8")

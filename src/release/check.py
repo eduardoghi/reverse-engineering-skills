@@ -163,7 +163,9 @@ def check_tree(dist, new, work):
     env = {**os.environ, "GIT_COMMITTER_NAME": "check", "GIT_COMMITTER_EMAIL": "check@example.invalid"}
     subprocess.run([sys.executable, str(source / "src" / "release" / "release.py"), "--version", release["version"],
                     "--dist", str(again)], check=True, env=env)
-    git("fetch", "-q", str(again), "main", cwd=dist)
+    # An older release.py writes the main branch, and a newer one the candidate branch.
+    written = line("for-each-ref", "--format=%(refname)", "refs/heads", cwd=again)
+    git("fetch", "-q", str(again), written, cwd=dist)
     differences = git("diff", "--stat", "FETCH_HEAD", new["sha"], cwd=dist).decode()
     if line("rev-parse", "FETCH_HEAD^{tree}", cwd=dist) != line("rev-parse", new["sha"] + "^{tree}", cwd=dist):
         fail(f"the published tree isn't what its source commit gives\n{differences}")
