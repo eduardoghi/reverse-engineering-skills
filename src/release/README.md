@@ -30,7 +30,8 @@ marketplace at it. `.github/workflows/release.yml` runs the tests and the check 
    the source commit to compare with what `release.py` printed. `pin` takes the `sha` from `main` or
    `candidate` of the release repository, and its `marketplace.json` has to name the same marketplace and
    plugin as the one here, from `./plugin`. It also fails while `main` there has something that was never
-   installed from here.
+   installed from here, unless its root only has `README.md` and `plugin/`, as a release without a marketplace
+   file, which nobody can install by that address.
 3. Merge it. That is the moment when users of this repository's address can update.
 4. Move `main` of the release repository to the same commit, with the `sha` of the release:
 
@@ -43,8 +44,8 @@ marketplace at it. `.github/workflows/release.yml` runs the tests and the check 
 
 Skills and Python tools reach users only through a release too, so publish one for a change in them.
 
-The check refuses any other change to `marketplace.json`, including going back to `"./"`. The maintainer
-merges such a change over the failed check, after reading it. The check runs from the pull request, so
+The check refuses any other change to `marketplace.json`, except the one in "Stop the releases". The maintainer
+merges a refused change over the failed check, after reading it. The check runs from the pull request, so
 read the diff of one that touches `.github/` or `src/release/`.
 
 The rules of the `main` branch have to require both `Release` checks and a branch that is up to date. A pull
@@ -192,6 +193,55 @@ release needs a version higher than the bad one. `pin` refuses a release that wa
 commit, so write it again.
 
 Don't rewrite the `main` branch of the release repository. Its commits are what installations fetch.
+
+## Stop the releases
+
+When there is no good release to go back to, such as with a bad first one, go back to installing from this
+repository, without executables. The pull request only gives `.claude-plugin/marketplace.json` the content that it
+had before the first release, and says which release it stops by its `sha`:
+
+```sh
+git fetch origin
+git switch -c stop-releases origin/main
+SHA=$(git show origin/main:.claude-plugin/marketplace.json | python3 -c 'import json, sys; print(json.load(sys.stdin)["plugins"][0]["source"]["sha"])')
+FIRST=$(git log --first-parent --reverse --format=%H -G'"sha"' origin/main -- .claude-plugin/marketplace.json | head -n 1)
+git checkout "$FIRST^" -- .claude-plugin/marketplace.json
+git commit -m "fix(release): stop the releases" -m "Stop-releases: $SHA"
+```
+
+`pin` shows the line that it expects when the message has another one. Both checks pass, without a failed one to
+merge over. Nothing is read from the release repository, so this works when it is gone or can't be trusted.
+
+| Installed by the address of | After the merge |
+| --- | --- |
+| this repository | the update commands above give the files of `main` here, without executables, as before the first release, and its later changes too. `go-inspect` asks to be built. While `.claude-plugin/plugin.json` has no version, Claude Code shows the commit in its place, and Codex keeps the directory `local`, so a `PATH` with it still works |
+| the release repository | nothing changes, because that address gives what `main` there has. Publish a release with a higher version, or ask them to change the address |
+
+To change the address:
+
+```sh
+claude plugin marketplace remove reverse-engineering-skills
+claude plugin marketplace add eduardoghi/reverse-engineering-skills
+claude plugin install reverse-engineering-skills@reverse-engineering-skills
+codex plugin marketplace remove reverse-engineering-skills
+codex plugin marketplace add eduardoghi/reverse-engineering-skills
+codex plugin add reverse-engineering-skills@reverse-engineering-skills
+```
+
+The next release is published as in "Publish", with a higher version. Its pull request changes only
+`marketplace.json`, to the `source` that it had before the stop, with the new `sha`. A release has to come after
+the one that was stopped, so write it on a `main` that has that one. If `main` of the release repository doesn't
+have it yet, move it only in your clone, with the `sha` of the stopped one:
+
+```sh
+git clone --bare URL ../dist.git
+git -C ../dist.git merge-base --is-ancestor SHA main || git -C ../dist.git update-ref refs/heads/main SHA
+python3 src/release/release.py --version X.Y.Z --dist ../dist.git
+git -C ../dist.git push origin candidate
+```
+
+Don't replace `candidate` before that, because it can be the only branch that has the stopped release. A stopped
+release can be installed again, with the line "Rollback-to: X.Y.Z" as in "Roll back".
 
 ## Compatibility
 
