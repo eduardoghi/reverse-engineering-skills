@@ -9,7 +9,11 @@ tree   building the release again from its source commit gives the published tre
 suite  the published files match their checksums, and pass the test suite of their source commit, which also
        runs the tests of each tool in Rust through its launcher
 
-A pull request that stops installing releases, or changes anything else in the marketplace file, fails too.
+A pull request that changes anything else in the marketplace file fails too. One that stops installing releases
+passes only when it changes nothing but that file, gives it back the content that it had before the first release,
+and has the line "Stop-releases: SHA", with the sha of the release that it stops, in the message of one of its
+commits. Nothing is read from the release repository for it, which can be gone. The next release after that is
+checked as any other one.
 
 They compare HEAD with --base, by default HEAD^1, the target branch in the merge commit that GitHub
 checks out for a pull request. Each one passes, and says why, when there is no new release to check. On
@@ -42,6 +46,9 @@ SHA = re.compile(r"[0-9a-f]{40}")
 URL = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+\.git")
 # The version that plugin.json had before there were releases, which Claude Code still has as installed.
 BEFORE_RELEASES = "0.1.0"
+# The root of a release without a marketplace file, such as 0.2.0, which nobody can install by the address of the
+# release repository. Any other name there can be one that some CLI reads as a marketplace file.
+UNLISTED = [("100644", "README.md"), ("040000", "plugin")]
 
 
 def fail(message):
@@ -75,6 +82,45 @@ def check_checkout(text):
         fail(f"a checkout of {MARKETPLACE} has other content")
 
 
+def history(base):
+    """Return each commit of the target branch that changed the marketplace file, from the oldest one, with the source
+    of the plugin there."""
+    revs = line("log", "--first-parent", "--reverse", "--format=%H", base, "--", MARKETPLACE, cwd=ROOT).split()
+    return [(rev, json.loads(git("show", f"{rev}:{MARKETPLACE}", cwd=ROOT))["plugins"][0]["source"]) for rev in revs]
+
+
+def releases(base):
+    """Return the source of every release that the target branch installed, from the oldest one."""
+    return [source for _, source in history(base) if isinstance(source, dict)]
+
+
+def says(base, wanted):
+    return wanted in git("log", "--format=%B", f"{base}..HEAD", cwd=ROOT).decode().splitlines()
+
+
+def changes_only_marketplace(base, what):
+    changed = git("diff", "--name-only", base, "HEAD", cwd=ROOT).decode().splitlines()
+    if changed != [MARKETPLACE]:
+        fail(f"a pull request that {what} changes only {MARKETPLACE}, and this one changes {changed}")
+
+
+def check_stop(base, old):
+    """Refuse to stop installing releases, unless the pull request says which one it stops and only gives the
+    marketplace file back the content that it had before the first release. It works without the release repository,
+    because that one can be why the releases stop."""
+    changes_only_marketplace(base, "stops the releases")
+    before = None
+    for rev, source in history(base):
+        if isinstance(source, dict):
+            break
+        before = rev
+    if not before or line("rev-parse", f"{before}:{MARKETPLACE}", cwd=ROOT) != line("rev-parse", f"HEAD:{MARKETPLACE}", cwd=ROOT):
+        fail(f"a pull request that stops the releases gives {MARKETPLACE} the content that it has in {before}")
+    if not says(base, f"Stop-releases: {old['sha']}"):
+        fail("this stops installing the published releases. If that is intended, say it in a commit message with "
+             f'"Stop-releases: {old["sha"]}"')
+
+
 def new_release(base):
     """Return the source that the pull request sets and the commit it replaces, or None when no release changes."""
     old_text, old_data, old = marketplace(base)
@@ -87,8 +133,10 @@ def new_release(base):
         fail(f"{others} could name another source for the plugin")
     if new == "./":
         if old != "./":
-            fail("this stops installing the published releases. That is for the maintainer to decide, over this failure")
-        print("check: the plugin is installed from this repository, so there is no release to check")
+            check_stop(base, old)
+            print("check: the pull request stops the releases, so there is no release to check")
+        else:
+            print("check: the plugin is installed from this repository, so there is no release to check")
         return None
     expected = {"source": "git-subdir", "url": None, "path": "plugin", "ref": "main", "sha": None}
     if not isinstance(new, dict) or {**new, "url": None, "sha": None} != expected:
@@ -99,16 +147,21 @@ def new_release(base):
         data["plugins"][0]["source"] = "./"
         if data != old_data:
             fail(f"{MARKETPLACE} changes more than the source of the plugin")
-        print(f"check: the plugin starts to come from {new['url']}. No earlier release says that this is the right repository")
-        return new, None
-    if text != old_text.replace(old["sha"], new["sha"]):
-        fail(f"{MARKETPLACE} changes more than the sha of the release")
-    if new["sha"] == old["sha"]:
-        print("check: the release stays the same")
-        return None
-    changed = git("diff", "--name-only", base, "HEAD", cwd=ROOT).decode().splitlines()
-    if changed != [MARKETPLACE]:
-        fail(f"a pull request that moves the release changes only {MARKETPLACE}, and this one changes {changed}")
+        earlier = releases(base)
+        if not earlier:
+            print(f"check: the plugin starts to come from {new['url']}. No earlier release says that this is the right repository")
+            return new, None
+        # After the releases were stopped, the next one replaces the last one, as any release does.
+        old = earlier[-1]
+        if new["url"] != old["url"]:
+            fail(f"the releases come from {old['url']}, and this one from {new['url']}")
+    else:
+        if text != old_text.replace(old["sha"], new["sha"]):
+            fail(f"{MARKETPLACE} changes more than the sha of the release")
+        if new["sha"] == old["sha"]:
+            print("check: the release stays the same")
+            return None
+    changes_only_marketplace(base, "moves the release")
     return new, old["sha"]
 
 
@@ -138,13 +191,20 @@ def check_listing(dist, sha):
 def check_delivered(dist, base):
     """Refuse a main branch of the release repository with something that the target branch never installed, because
     whoever installs by the address of that repository receives it."""
-    revs = line("log", "--first-parent", "--format=%H", base, "--", MARKETPLACE, cwd=ROOT).split()
-    sources = [json.loads(git("show", f"{rev}:{MARKETPLACE}", cwd=ROOT))["plugins"][0]["source"] for rev in revs]
+    installed = releases(base)
+    tree = line("for-each-ref", "--format=%(tree)", "refs/heads/main", cwd=dist)
+    if tree:
+        entries = git("ls-tree", "-z", tree, cwd=dist).decode().split("\0")[:-1]
+        if [(entry.split()[0], entry.split("\t", 1)[1]) for entry in entries] == UNLISTED:
+            return
+    elif not installed:
+        # Nothing to install before the first release. A main that is gone after one is refused.
+        return
     # Trees and not commits, because going back puts the tree of an earlier release in a new commit. A sha that is
     # in neither branch has no tree here.
-    wanted = "".join(f"{source['sha']}^{{tree}}\n" for source in sources if isinstance(source, dict))
+    wanted = "".join(f"{source['sha']}^{{tree}}\n" for source in installed)
     trees = git("cat-file", "--batch-check=%(objectname)", cwd=dist, input=wanted.encode()).decode().split()
-    if line("for-each-ref", "--format=%(tree)", "refs/heads/main", cwd=dist) not in trees:
+    if tree not in trees:
         fail("the main branch of the release repository doesn't have a release that was installed from here")
 
 
@@ -161,8 +221,7 @@ def check_pin(dist, new, old, base):
         fail(f"the source commit {commit} was never the last one of the target branch")
     back = old and ancestor(new["sha"], old, dist)
     if back:
-        messages = git("log", "--format=%B", f"{base}..HEAD", cwd=ROOT).decode().splitlines()
-        if f"Rollback-to: {version}" not in messages:
+        if not says(base, f"Rollback-to: {version}"):
             fail(f'this goes back to {version}. If that is intended, say it in a commit message with "Rollback-to: {version}"')
         said = f"goes back to {version}"
     else:
@@ -177,12 +236,11 @@ def check_pin(dist, new, old, base):
             if not newer(version, other):
                 fail(f"the version {version} isn't higher than {other}")
         said = f"release {version}"
-    # Before the first release, nobody installs by the address of the release repository.
-    if old:
-        check_delivered(dist, base)
-        # After the merge main moves to the sha without force. Going back puts a new commit there instead.
-        if not back and not ancestor("main", new["sha"], dist):
-            fail(f"{new['sha']} doesn't come after main of the release repository, so write the release again")
+    check_delivered(dist, base)
+    # After the merge main moves to the sha without force. Going back puts a new commit there instead. Before the first
+    # release, nobody has that main to keep.
+    if old and not back and not ancestor("main", new["sha"], dist):
+        fail(f"{new['sha']} doesn't come after main of the release repository, so write the release again")
     print(f"check: {said}, built from {commit}")
 
 
