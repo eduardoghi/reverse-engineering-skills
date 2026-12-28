@@ -154,7 +154,8 @@ session ends in the middle of it, can leave Codex on the old version while it sa
 to date. Run `codex plugin add reverse-engineering-skills@reverse-engineering-skills` again then.
 
 From an existing clone, `codex plugin marketplace add .` in the repository root takes the place of the first
-command, and installs the release that the `.claude-plugin/marketplace.json` of the clone names.
+command, and installs the release that the `.claude-plugin/marketplace.json` of the clone names. `marketplace upgrade`
+doesn't update it, so after `git pull` run the `codex plugin add` command again.
 
 For skills that invoke the helper scripts by name, add the plugin's `bin/` directory to `PATH`.
 Replace the example path with the `installedPath` that `codex plugin add` prints with `--json`, or
