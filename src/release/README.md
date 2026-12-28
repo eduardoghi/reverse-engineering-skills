@@ -206,7 +206,7 @@ git switch -c stop-releases origin/main
 SHA=$(git show origin/main:.claude-plugin/marketplace.json | python3 -c 'import json, sys; print(json.load(sys.stdin)["plugins"][0]["source"]["sha"])')
 FIRST=$(git log --first-parent --reverse --format=%H -G'"sha"' origin/main -- .claude-plugin/marketplace.json | head -n 1)
 git checkout "$FIRST^" -- .claude-plugin/marketplace.json
-git commit -m "release: stop the releases" -m "Stop-releases: $SHA"
+git commit -m "fix(release): stop the releases" -m "Stop-releases: $SHA"
 ```
 
 `pin` shows the line that it expects when the message has another one. Both checks pass, without a failed one to
@@ -230,12 +230,12 @@ codex plugin add reverse-engineering-skills@reverse-engineering-skills
 
 The next release is published as in "Publish", with a higher version. Its pull request changes only
 `marketplace.json`, to the `source` that it had before the stop, with the new `sha`. A release has to come after
-the one that was stopped. If `main` of the release repository didn't move to that one, move it only in your clone
-before writing the next release, with the `sha` of the stopped one:
+the one that was stopped, so write it on a `main` that has that one. If `main` of the release repository doesn't
+have it yet, move it only in your clone, with the `sha` of the stopped one:
 
 ```sh
 git clone --bare URL ../dist.git
-git -C ../dist.git update-ref refs/heads/main SHA
+git -C ../dist.git merge-base --is-ancestor SHA main || git -C ../dist.git update-ref refs/heads/main SHA
 python3 src/release/release.py --version X.Y.Z --dist ../dist.git
 git -C ../dist.git push origin candidate
 ```
