@@ -1,9 +1,13 @@
 # Releases
 
 The plugin can be installed with its executables already built, from a second repository that only holds
-releases. `.claude-plugin/marketplace.json` names one commit of it, and both CLIs install exactly that
-commit. While the `source` there is `"./"`, the plugin is installed from this repository without
-executables, and nothing below is in use.
+releases. Users add the marketplace by the address of this repository or of the release one.
+
+- `.claude-plugin/marketplace.json` here names one commit of the release repository, and both CLIs install
+  exactly that commit. While the `source` there is `"./"`, the plugin is installed from this repository
+  without executables.
+- The `.claude-plugin/marketplace.json` of the release repository has the `source` `"./plugin"`, so both CLIs
+  install what its `main` branch has, which only moves after the merge here.
 
 `release.py` writes a release as one commit, and `check.py` checks the pull request that points the
 marketplace at it. `.github/workflows/release.yml` runs the tests and the check on every pull request.
@@ -16,14 +20,23 @@ marketplace at it. `.github/workflows/release.yml` runs the tests and the check 
    ```sh
    git clone --bare URL ../dist.git
    python3 src/release/release.py --version X.Y.Z --dist ../dist.git
-   git -C ../dist.git push origin main
+   git -C ../dist.git push origin candidate
    ```
 
-   Nobody receives the release yet.
+   The release is on the `candidate` branch, after `main`, and nobody receives it yet. If the remote still has the
+   `candidate` of an abandoned release, push with `--force`.
 2. Open a pull request that changes only the `sha` in `.claude-plugin/marketplace.json`, to the one that
    `release.py` printed. Both `Release` checks have to pass, and the log of `pin` shows the version and
    the source commit to compare with what `release.py` printed.
-3. Merge it. That is the moment when users can update.
+3. Merge it. That is the moment when users of this repository's address can update.
+4. Move `main` of the release repository to the same commit, with the `sha` of the release:
+
+   ```sh
+   git -C ../dist.git push origin SHA:main
+   ```
+
+   That is the moment when users of the release repository's address can update. Never push there a release
+   that wasn't merged here.
 
 Skills and Python tools reach users only through a release too, so publish one for a change in them.
 
@@ -53,7 +66,7 @@ without a version for it, so the directory is always `.../reverse-engineering-sk
 `release.py` prints the SHA-256 of `SHA256SUMS`, which stands for the whole release. `release.json` also names the
 image that the tools in Rust were built in.
 
-- Git checks the commit in `marketplace.json` during an installation.
+- Git checks the commit in `marketplace.json` during an installation by this repository's address.
 - The `Release` check builds the source commit again with its own `release.py` and compares the whole Git
   tree, then compares the files with `SHA256SUMS` and runs the test suite on them, on Linux and Windows. Each tool
   in Rust also runs its own tests there, through its launcher and with the published executable.

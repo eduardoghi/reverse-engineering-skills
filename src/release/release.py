@@ -5,8 +5,10 @@
   python3 src/release/release.py --version X.Y.Z --dist DIST [--native DIR]
 
 The release is the plugin of the commit checked out here, built and read from a clean clone of it, plus
-the executables of every target. It becomes one commit on the main branch of DIST, a bare clone of the
-distribution repository, and nothing is pushed. go-inspect is built with Go, and the tools in Rust that
+the executables of every target. It becomes one commit on the candidate branch of DIST, a bare clone of the
+distribution repository, with the main branch of DIST as its parent. It replaces a candidate that was there, and
+nothing is pushed. The commit also has a marketplace file, so that the plugin can be installed from the
+distribution repository. go-inspect is built with Go, and the tools in Rust that
 the plugin runs, if any, with container.py and Docker. --native takes what both wrote to DIR in place of
 building it.
 
@@ -27,6 +29,10 @@ from container import TARGETS
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 GO_NOTICES = ["src/go-inspect/THIRD-PARTY-NOTICES"]
+MARKETPLACE = ".claude-plugin/marketplace.json"
+# Where a release waits until its pull request is merged, because whoever installs from the distribution repository
+# receives what its main branch has.
+BRANCH = "candidate"
 # What only serves to develop the plugin, and the marketplace file, which names the previous release.
 LEFT_OUT = re.compile(r"tests/|src/[^/]+/tests/|src/release/|\.github/|\.gitignore$|\.gitattributes$|requirements-test\.txt$"
                       r"|\.claude-plugin/marketplace\.json$")
@@ -35,8 +41,9 @@ README = """\
 # {name}
 
 The installable copy of the plugin, with its executables, written by `src/release/release.py` of
-<{repository}>. Each commit is a release, and `plugin/bin/native/release.json` names the source commit
-it was built from. Issues and pull requests belong in that repository.
+<{repository}>. This repository only holds releases. The source is there, and issues and pull requests
+belong there. `plugin/bin/native/release.json` names the source commit of a release, and the `main`
+branch only moves to a commit that was already checked.
 """
 
 
@@ -130,19 +137,28 @@ def release_files(files, native, commit, version, notices):
     return {"README.md": ("100644", readme), **{"plugin/" + path: file for path, file in files.items()}}
 
 
+def dist_marketplace(data):
+    """Return the marketplace file of the distribution repository, which has the plugin beside it."""
+    marketplace = json.loads(data)
+    [plugin] = marketplace["plugins"]
+    plugin["source"] = "./plugin"
+    return (json.dumps(marketplace, indent=4, ensure_ascii=False) + "\n").encode()
+
+
 def newer(version, than):
     """Compare versions as numbers. Both CLIs keep the copy they have when a release repeats its version."""
     return [int(part) for part in version.split(".")] > [int(part) for part in than.split(".")]
 
 
 def commit_files(dist, files, message, parent):
-    """Make files the whole content of a new commit on the main branch of dist."""
+    """Make files the whole content of a new commit on the candidate branch of dist, after its main branch."""
     message = message.encode()
-    stream = [b"commit refs/heads/main\ncommitter %s\n" % git("var", "GIT_COMMITTER_IDENT", cwd=dist).strip(),
+    committer = git("var", "GIT_COMMITTER_IDENT", cwd=dist).strip()
+    stream = [b"commit refs/heads/%s\ncommitter %s\n" % (BRANCH.encode(), committer),
               b"data %d\n%s\n" % (len(message), message), b"from refs/heads/main^0\n" if parent else b"", b"deleteall\n"]
     for path, (mode, data) in sorted(files.items()):
         stream.append(b"M %s inline %s\ndata %d\n%s\n" % (mode.encode(), path.encode(), len(data), data))
-    git("fast-import", "--quiet", "--done", cwd=dist, input=b"".join(stream) + b"done\n")
+    git("fast-import", "--quiet", "--force", "--done", cwd=dist, input=b"".join(stream) + b"done\n")
 
 
 def main():
@@ -157,9 +173,11 @@ def main():
         sys.exit(f"release: {args.dist} has to be a bare clone")
     parent = line("for-each-ref", "refs/heads/main", cwd=args.dist)
     if parent:
-        last = json.loads(git("show", "main:plugin/bin/native/release.json", cwd=args.dist))["version"]
-        if not newer(args.version, last):
-            sys.exit(f"release: {args.version} has to be higher than {last}, the last release of {args.dist}")
+        # Every release and not only the last one, because going back puts a lower version on top.
+        for sha in line("rev-list", "main", cwd=args.dist).split():
+            earlier = json.loads(git("show", f"{sha}:plugin/bin/native/release.json", cwd=args.dist))["version"]
+            if not newer(args.version, earlier):
+                sys.exit(f"release: {args.version} has to be higher than {earlier}, a release of {args.dist}")
     commit = line("rev-parse", "HEAD", cwd=ROOT)
     if line("status", "--porcelain", cwd=ROOT):
         print(f"release: changes that aren't in {commit} are left out", file=sys.stderr)
@@ -171,9 +189,10 @@ def main():
         if args.native is None:
             build(source, native)
         files = release_files(files, args.native or native, commit, args.version, contents(source))
+        files[MARKETPLACE] = ("100644", dist_marketplace((source / MARKETPLACE).read_bytes()))
     commit_files(args.dist, files, f"release: {args.version}\n\nSource commit {commit}\n", parent)
-    print(f"version {args.version}\nsource  {commit}\ntree    {line('rev-parse', 'main^{tree}', cwd=args.dist)}\n"
-          f"sums    {hashlib.sha256(files['plugin/SHA256SUMS'][1]).hexdigest()}\nsha     {line('rev-parse', 'main', cwd=args.dist)}")
+    print(f"version {args.version}\nsource  {commit}\ntree    {line('rev-parse', BRANCH + '^{tree}', cwd=args.dist)}\n"
+          f"sums    {hashlib.sha256(files['plugin/SHA256SUMS'][1]).hexdigest()}\nsha     {line('rev-parse', BRANCH, cwd=args.dist)}")
 
 
 if __name__ == "__main__":
