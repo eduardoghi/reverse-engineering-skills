@@ -77,33 +77,42 @@ class BeforeTheFirstRelease(PullRequests):
         self.pull_request(self.pinned(sha, url="http://github.com/someone/plugin-dist.git"))
         self.assert_refuses("malformed")
 
+    def test_start_from_the_candidate_branch(self):
+        self.pull_request(self.pinned(self.release("0.2.0", push=False)["sha"]))
+        self.assert_passes("pin", "release 0.2.0")
+
     def test_start_with_the_version_already_installed(self):
         self.pull_request(self.pinned(self.release("0.1.0")["sha"]))
         self.assert_refuses("0.1.0 isn't higher than 0.1.0")
 
 
 class AfterTheFirstRelease(PullRequests):
-    """The target branch installs 0.2.0, and 0.3.0 is published and not installed yet."""
+    """The target branch installs 0.2.0, which main of the release repository has, and 0.3.0 waits in candidate."""
 
     def setUp(self):
         super().setUp()
         self.first = self.release("0.2.0")
         self.pull_request(self.pinned(self.first["sha"]))
         self.commit({"src/go-inspect/main.txt": "two\n"})
-        self.second = self.release("0.3.0")
+        self.second = self.release("0.3.0", push=False)
 
-    def publish(self, files, on="main"):
-        """Publish a commit that release.py didn't write, on top of another."""
+    def move(self, sha, branch="main"):
+        self.git("update-ref", "refs/heads/" + branch, sha, cwd=self.dist)
+
+    def publish(self, files, on="candidate"):
+        """Publish a commit that release.py didn't write, on top of candidate, or on top of another in a side branch."""
         work = self.dir / "work"
         if not work.exists():
             self.git("clone", "-q", "-c", "core.autocrlf=false", str(self.dist), str(work), cwd=self.dir)
+        self.git("fetch", "-q", "origin", cwd=work)
         self.git("checkout", "-q", "--detach", self.git("rev-parse", on, cwd=self.dist), cwd=work)
         sha = self.commit(files, cwd=work)
-        self.git("push", "-q", "-f", "origin", "HEAD:refs/heads/main" if on == "main" else "HEAD:refs/heads/side", cwd=work)
+        self.git("push", "-q", "-f", "origin", "HEAD:refs/heads/candidate" if on == "candidate" else "HEAD:refs/heads/side", cwd=work)
         return sha
 
     def record(self, **changes):
-        return {"plugin/bin/native/release.json": json.dumps({**json.loads(self.published("plugin/bin/native/release.json")), **changes})}
+        release = json.loads(self.published("plugin/bin/native/release.json", "candidate"))
+        return {"plugin/bin/native/release.json": json.dumps({**release, **changes})}
 
     def test_next_release(self):
         self.pull_request(self.pinned(self.second["sha"]))
@@ -167,24 +176,25 @@ class AfterTheFirstRelease(PullRequests):
         self.git("checkout", "-q", "main")
         self.git("merge", "-q", "--no-ff", "-m", "merge", "undone")
         for name, on, files, says in (
-            ("not in the main branch", self.second["sha"], self.record(version="0.4.0"), "isn't in the main branch"),
-            ("old source with a new version", "main", self.record(version="0.4.0", commit=old_source), "doesn't come after"),
-            ("same version", "main", self.record(), "0.3.0 isn't higher than 0.3.0"),
-            ("source outside of the target branch", "main", self.record(version="0.5.0", commit=outside), "was never the last one"),
-            ("source undone in its pull request", "main", self.record(version="0.5.0", commit=undone), "was never the last one"),
-            ("malformed commit", "main", self.record(version="0.5.0", commit="HEAD"), "malformed release.json"),
-            ("malformed version", "main", self.record(version="0.5.0; id"), "malformed release.json"),
+            ("in another branch", self.second["sha"], self.record(version="0.4.0"), "isn't in the main or candidate branch"),
+            ("old source with a new version", "candidate", self.record(version="0.4.0", commit=old_source), "doesn't come after"),
+            ("same version", "candidate", self.record(), "0.3.0 isn't higher than 0.3.0"),
+            ("source outside of the target branch", "candidate", self.record(version="0.5.0", commit=outside), "was never the last one"),
+            ("source undone in its pull request", "candidate", self.record(version="0.5.0", commit=undone), "was never the last one"),
+            ("malformed commit", "candidate", self.record(version="0.5.0", commit="HEAD"), "malformed release.json"),
+            ("malformed version", "candidate", self.record(version="0.5.0; id"), "malformed release.json"),
         ):
             with self.subTest(name):
                 sha = self.publish(files, on)
                 self.pull_request(self.pinned(sha))
                 self.assert_refuses(says)
                 self.close()
-                self.git("update-ref", "refs/heads/main", self.second["sha"], cwd=self.dist)
+                self.move(self.second["sha"], "candidate")
 
     def test_tree_that_the_source_does_not_give(self):
         executable = "plugin/bin/native/linux-amd64/go-inspect"
-        for name, files in (("a byte more", {executable: self.published(executable) + b"\0"}),
+        data = self.published(executable, "candidate")
+        for name, files in (("a byte more", {executable: data + b"\0"}),
                             ("a file more", {"plugin/hooks/hooks.json": "{}"}),
                             # This one leaves plugin/ as it was, and changes what a checkout of it writes.
                             ("attributes above the plugin", {".gitattributes": "plugin/** ident\n"})):
@@ -192,7 +202,7 @@ class AfterTheFirstRelease(PullRequests):
                 self.pull_request(self.pinned(self.publish({**files, **self.record(version="0.4.0")})))
                 self.assert_refuses("isn't what its source commit gives", "tree")
                 self.close()
-                self.git("update-ref", "refs/heads/main", self.second["sha"], cwd=self.dist)
+                self.move(self.second["sha"], "candidate")
 
     def test_rewritten_history(self):
         self.git("update-ref", "-d", "refs/heads/main", cwd=self.dist)
@@ -220,6 +230,91 @@ class AfterTheFirstRelease(PullRequests):
         self.pull_request(self.pinned(self.release("0.5.0")["sha"]))
         self.assertNotEqual(self.run_tool("check.py", "suite").returncode, 0)
 
+    def test_without_a_candidate_branch(self):
+        self.pull_request(self.pinned(self.second["sha"]))
+        self.move(self.second["sha"])
+        self.git("update-ref", "-d", "refs/heads/candidate", cwd=self.dist)
+        self.pull_request(self.pinned(self.first["sha"]), "fix: go back\n\nRollback-to: 0.2.0")
+        self.assert_passes("pin", "goes back to 0.2.0")
+
+    def test_marketplace_of_the_release_repository(self):
+        good = json.loads(self.published(MARKETPLACE, "candidate"))
+        entry = good["plugins"][0]
+        for name, marketplace in (
+            ("another marketplace name", {**good, "name": "other"}),
+            ("another plugin name", {**good, "plugins": [{**entry, "name": "other"}]}),
+            ("another source", {**good, "plugins": [{**entry, "source": "./"}]}),
+            ("a second plugin", {**good, "plugins": [entry, {**entry, "name": "other"}]}),
+        ):
+            with self.subTest(name):
+                sha = self.publish({MARKETPLACE: json.dumps(marketplace), **self.record(version="0.4.0")})
+                self.pull_request(self.pinned(sha))
+                self.assert_refuses("it has to name")
+                self.close()
+                self.move(self.second["sha"], "candidate")
+        work = self.dir / "work"
+        self.git("checkout", "-q", "--detach", self.second["sha"], cwd=work)
+        (work / MARKETPLACE).unlink()
+        sha = self.commit(self.record(version="0.4.0"), cwd=work)
+        self.git("push", "-q", "-f", "origin", "HEAD:refs/heads/candidate", cwd=work)
+        self.pull_request(self.pinned(sha))
+        self.assert_refuses("has no file")
+
+    def test_main_of_the_release_repository(self):
+        next_release = self.pinned(self.second["sha"])
+        unchecked = self.publish({"plugin/LICENSE": "other\n"})
+        for name, sha in (("moved before the merge", self.second["sha"]), ("something else", unchecked), ("gone", None)):
+            with self.subTest(name):
+                if sha:
+                    self.move(sha)
+                else:
+                    self.git("update-ref", "-d", "refs/heads/main", cwd=self.dist)
+                self.move(self.second["sha"], "candidate")
+                self.pull_request(next_release)
+                self.assert_refuses("doesn't have a release that was installed from here")
+                self.close()
+
+    def test_a_release_that_only_a_branch_of_a_pull_request_installed(self):
+        self.git("checkout", "-q", "-b", "undone")
+        for sha in (self.second["sha"], self.first["sha"]):
+            self.commit({MARKETPLACE: json.dumps(self.pinned(sha), indent=4) + "\n"})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "undone")
+        self.move(self.second["sha"])
+        self.pull_request(self.pinned(self.release("0.4.0", push=False)["sha"]))
+        self.assert_refuses("doesn't have a release that was installed from here")
+
+    def test_release_after_going_back(self):
+        self.pull_request(self.pinned(self.second["sha"]))
+        self.move(self.second["sha"])
+        self.pull_request(self.pinned(self.first["sha"]), "fix: go back\n\nRollback-to: 0.2.0")
+        self.assert_passes("pin", "goes back to 0.2.0")
+        # The commands of "Roll back" in the README.
+        clone = self.dir / "clone.git"
+        self.git("clone", "-q", "--bare", str(self.dist), str(clone), cwd=self.dir)
+        back = self.git("commit-tree", "-p", "main", "-m", "release: back to 0.2.0", self.first["sha"] + "^{tree}", cwd=clone)
+        self.git("push", "-q", "origin", back + ":main", cwd=clone)
+        self.commit({"src/go-inspect/main.txt": "three\n"})
+        third = self.release("0.4.0", push=False)["sha"]
+        self.pull_request(self.pinned(third))
+        self.assert_passes("pin", "release 0.4.0")
+        self.close()
+        # Higher than the release right before it, and not than the one that was taken back.
+        self.move(back, "candidate")
+        sha = self.publish(self.record(version="0.2.5", commit=self.git("rev-parse", "HEAD")))
+        self.pull_request(self.pinned(sha))
+        self.assert_refuses("0.2.5 isn't higher than 0.3.0")
+
+    def test_release_written_before_going_back(self):
+        self.pull_request(self.pinned(self.second["sha"]))
+        self.move(self.second["sha"])
+        self.commit({"src/go-inspect/main.txt": "three\n"})
+        third = self.release("0.4.0", push=False)["sha"]
+        self.pull_request(self.pinned(self.first["sha"]), "fix: go back\n\nRollback-to: 0.2.0")
+        self.move(self.git("commit-tree", "-p", "main", "-m", "back", self.first["sha"] + "^{tree}", cwd=self.dist))
+        self.pull_request(self.pinned(third))
+        self.assert_refuses("write the release again")
+
     def test_tree_of_a_release_that_was_written_to_main(self):
         script = (self.source / "src" / "release" / "release.py").read_text(encoding="utf-8")
         older = script.replace('BRANCH = "candidate"', 'BRANCH = "main"')
@@ -232,8 +327,9 @@ class AfterTheFirstRelease(PullRequests):
         # Releases are written in another way from now on, which must not matter for one from before.
         script = (self.source / "src" / "release" / "release.py").read_text(encoding="utf-8")
         self.pull_request(self.pinned(self.second["sha"]))
+        self.move(self.second["sha"])
         self.commit({"src/release/release.py": script.replace("The installable copy", "An installable copy")})
-        self.release("0.4.0")
+        self.release("0.4.0", push=False)
         back = self.pinned(self.first["sha"])
         for message in ("fix: go back", "fix: go back\n\nRollback-to: 0.3.0"):
             self.pull_request(back, message)

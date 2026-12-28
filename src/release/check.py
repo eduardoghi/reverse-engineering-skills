@@ -3,7 +3,8 @@
 
   python3 src/release/check.py pin|tree|suite [--base REV]
 
-pin    the pull request changes nothing but the release, which comes from main and doesn't go back
+pin    the pull request changes nothing but the release, which comes from main and doesn't go back, and the
+       main branch of the release repository has nothing that was never installed from here
 tree   building the release again from its source commit gives the published tree
 suite  the published files match their checksums, and pass the test suite of their source commit, which also
        runs the tests of each tool in Rust through its launcher
@@ -122,31 +123,67 @@ def release_of(dist, sha):
     return release
 
 
+def check_listing(dist, sha):
+    """Refuse a release whose marketplace file doesn't install it under the names that this repository uses."""
+    if not line("ls-tree", sha, MARKETPLACE, cwd=dist).startswith("100644 "):
+        fail(f"{sha} has no file {MARKETPLACE}")
+    data = marketplace("HEAD")[1]
+    published = json.loads(git("show", f"{sha}:{MARKETPLACE}", cwd=dist), object_pairs_hook=without_duplicates)
+    found = published.get("name"), [(plugin.get("name"), plugin.get("source")) for plugin in published.get("plugins", [])]
+    expected = data["name"], [(data["plugins"][0]["name"], "./plugin")]
+    if found != expected:
+        fail(f"{MARKETPLACE} of {sha} names {found}, and it has to name {expected}")
+
+
+def check_delivered(dist, base):
+    """Refuse a main branch of the release repository with something that the target branch never installed, because
+    whoever installs by the address of that repository receives it."""
+    revs = line("log", "--first-parent", "--format=%H", base, "--", MARKETPLACE, cwd=ROOT).split()
+    sources = [json.loads(git("show", f"{rev}:{MARKETPLACE}", cwd=ROOT))["plugins"][0]["source"] for rev in revs]
+    # Trees and not commits, because going back puts the tree of an earlier release in a new commit. A sha that is
+    # in neither branch has no tree here.
+    wanted = "".join(f"{source['sha']}^{{tree}}\n" for source in sources if isinstance(source, dict))
+    trees = git("cat-file", "--batch-check=%(objectname)", cwd=dist, input=wanted.encode()).decode().split()
+    if line("for-each-ref", "--format=%(tree)", "refs/heads/main", cwd=dist) not in trees:
+        fail("the main branch of the release repository doesn't have a release that was installed from here")
+
+
 def check_pin(dist, new, old, base):
     # GitHub also serves commits of forks and pull requests, which are in no branch.
-    if not ancestor(new["sha"], "main", dist):
-        fail(f"{new['sha']} isn't in the main branch of {new['url']}")
+    branches = line("for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/candidate", cwd=dist).split()
+    if not any(ancestor(new["sha"], branch, dist) for branch in branches):
+        fail(f"{new['sha']} isn't in the main or candidate branch of {new['url']}")
+    check_listing(dist, new["sha"])
     release = release_of(dist, new["sha"])
     version, commit = release["version"], release["commit"]
     # Only what the branch pointed to was reviewed. A merged pull request can have undone one of its own commits.
     if commit not in line("rev-list", "--first-parent", base, cwd=ROOT).split():
         fail(f"the source commit {commit} was never the last one of the target branch")
-    if old and ancestor(new["sha"], old, dist):
+    back = old and ancestor(new["sha"], old, dist)
+    if back:
         messages = git("log", "--format=%B", f"{base}..HEAD", cwd=ROOT).decode().splitlines()
         if f"Rollback-to: {version}" not in messages:
             fail(f'this goes back to {version}. If that is intended, say it in a commit message with "Rollback-to: {version}"')
-        print(f"check: goes back to {version}, built from {commit}")
-        return
-    if old and not ancestor(old, new["sha"], dist):
-        fail(f"{new['sha']} doesn't come after {old}, the release it replaces")
-    earlier = [release_of(dist, sha) for sha in (old, *line("log", "-1", "--format=%P", new["sha"], cwd=dist).split()) if sha]
-    for other in earlier:
-        if not ancestor(other["commit"], commit, ROOT):
-            fail(f"the source commit {commit} doesn't come after {other['commit']}, of {other['version']}")
-    for other in (BEFORE_RELEASES, *(other["version"] for other in earlier)):
-        if not newer(version, other):
-            fail(f"the version {version} isn't higher than {other}")
-    print(f"check: release {version}, built from {commit}")
+        said = f"goes back to {version}"
+    else:
+        if old and not ancestor(old, new["sha"], dist):
+            fail(f"{new['sha']} doesn't come after {old}, the release it replaces")
+        # All of them, because going back leaves a lower version right before the next release.
+        earlier = [release_of(dist, sha) for sha in line("rev-list", new["sha"], cwd=dist).split() if sha != new["sha"]]
+        for other in earlier:
+            if not ancestor(other["commit"], commit, ROOT):
+                fail(f"the source commit {commit} doesn't come after {other['commit']}, of {other['version']}")
+        for other in (BEFORE_RELEASES, *(other["version"] for other in earlier)):
+            if not newer(version, other):
+                fail(f"the version {version} isn't higher than {other}")
+        said = f"release {version}"
+    # Before the first release, nobody installs by the address of the release repository.
+    if old:
+        check_delivered(dist, base)
+        # After the merge main moves to the sha without force. Going back puts a new commit there instead.
+        if not back and not ancestor("main", new["sha"], dist):
+            fail(f"{new['sha']} doesn't come after main of the release repository, so write the release again")
+    print(f"check: {said}, built from {commit}")
 
 
 def source_clone(commit, directory):
@@ -205,7 +242,7 @@ def main():
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             work = Path(directory)
             dist = work / "dist.git"
-            subprocess.run(["git", "clone", "-q", "--bare", "--single-branch", "--branch", "main", new["url"], str(dist)], check=True)
+            subprocess.run(["git", "clone", "-q", "--bare", new["url"], str(dist)], check=True)
             if args.what == "pin":
                 check_pin(dist, new, old, base)
             elif args.what == "tree":

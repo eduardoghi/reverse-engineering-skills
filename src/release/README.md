@@ -27,7 +27,10 @@ marketplace at it. `.github/workflows/release.yml` runs the tests and the check 
    `candidate` of an abandoned release, push with `--force`.
 2. Open a pull request that changes only the `sha` in `.claude-plugin/marketplace.json`, to the one that
    `release.py` printed. Both `Release` checks have to pass, and the log of `pin` shows the version and
-   the source commit to compare with what `release.py` printed.
+   the source commit to compare with what `release.py` printed. `pin` takes the `sha` from `main` or
+   `candidate` of the release repository, and its `marketplace.json` has to name the same marketplace and
+   plugin as the one here, from `./plugin`. It also fails while `main` there has something that was never
+   installed from here.
 3. Merge it. That is the moment when users of this repository's address can update.
 4. Move `main` of the release repository to the same commit, with the `sha` of the release:
 
@@ -173,9 +176,20 @@ Open a pull request that sets the `sha` of the earlier release, with this line i
 Rollback-to: X.Y.Z
 ```
 
-The check builds the earlier release again as usual. Users get the lower version with the update commands
-above, and whoever doesn't run them stays on the bad one. The repository of releases keeps the bad commit,
-the source on `main` keeps the change, and the next release needs a version higher than the bad one.
+The check builds the earlier release again as usual. After the merge, put the files of that release in a new
+commit on `main` of the release repository, for the users of its address. `SHA` is the `sha` of the earlier
+release, and `COMMIT` what `commit-tree` prints:
+
+```sh
+git clone --bare URL ../dist.git
+git -C ../dist.git commit-tree -p main -m "release: back to X.Y.Z" "SHA^{tree}"
+git -C ../dist.git push origin COMMIT:main
+```
+
+Users get the lower version with the update commands above, and whoever doesn't run them stays on the bad
+one. The repository of releases keeps the bad commit, the source on `main` keeps the change, and the next
+release needs a version higher than the bad one. `pin` refuses a release that was written before the new
+commit, so write it again.
 
 Don't rewrite the `main` branch of the release repository. Its commits are what installations fetch.
 
