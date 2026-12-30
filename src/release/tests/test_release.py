@@ -11,7 +11,7 @@ import sys
 import time
 import unittest
 
-from repositories import RELEASE, ROOT, Repositories
+from repositories import MARKETPLACE, RELEASE, ROOT, Repositories
 
 
 class Release(Repositories):
@@ -19,7 +19,7 @@ class Release(Repositories):
         result = self.release("0.2.0")
         listed = self.git("ls-tree", "-r", "-z", "main", cwd=self.dist).split("\0")
         modes = {entry.split("\t")[1]: entry.split(" ")[0] for entry in listed if entry}
-        self.assertEqual(modes, {**dict.fromkeys(("README.md", *("plugin/" + name for name in (
+        self.assertEqual(modes, {**dict.fromkeys(("README.md", MARKETPLACE, *("plugin/" + name for name in (
             ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".gitattributes", "LICENSE", "README.md", "SHA256SUMS", "bin/tool.cmd", "bin/native/release.json",
             "skills/é a/SKILL.md", "src/go-inspect/THIRD-PARTY-NOTICES", "src/go-inspect/build.py", "src/go-inspect/main.txt",
             "src/native/build.py"))), "100644"),
@@ -38,7 +38,45 @@ class Release(Repositories):
         self.assertEqual(result["sums"], hashlib.sha256(sums).hexdigest())
         self.assertEqual({row.split("  ", 1)[1]: row.split("  ", 1)[0] for row in sums.decode().splitlines()},
                          {name.removeprefix("plugin/"): hashlib.sha256(self.published(name)).hexdigest()
-                          for name in modes if name not in ("README.md", "plugin/SHA256SUMS")})
+                          for name in modes if name.startswith("plugin/") and name != "plugin/SHA256SUMS"})
+
+    def test_marketplace_of_the_release_repository(self):
+        marketplace = {"name": "market", "owner": {"name": "é"}, "plugins": [{"name": "plugin", "source": "./", "description": "a"}]}
+        pinned = {"source": "git-subdir", "url": "https://example.invalid/x.git", "path": "plugin", "sha": "0" * 40}
+        for version, source in (("0.2.0", "./"), ("0.3.0", pinned)):
+            marketplace["plugins"][0]["source"] = source
+            self.commit({MARKETPLACE: json.dumps(marketplace)})
+            self.release(version)
+            marketplace["plugins"][0]["source"] = "./plugin"
+            self.assertEqual(self.published(MARKETPLACE).decode(), json.dumps(marketplace, indent=4, ensure_ascii=False) + "\n")
+        self.assertIn(b"only holds releases", self.published("README.md"))
+
+    def test_waits_in_the_candidate_branch(self):
+        def rev(name):
+            return self.git("rev-parse", name, cwd=self.dist)
+
+        def parents(name):
+            return self.git("log", "-1", "--format=%P", name, cwd=self.dist)
+
+        # Before the first release there is no main, and an abandoned candidate is replaced.
+        for version in ("0.2.0", "0.2.1"):
+            sha = self.release(version, push=False)["sha"]
+            self.assertEqual((rev("candidate"), parents(sha)), (sha, ""))
+            self.assertEqual(self.git("for-each-ref", "--format=%(refname)", cwd=self.dist), "refs/heads/candidate")
+        first = self.release("0.3.0")["sha"]
+        for version in ("0.5.0", "0.4.0"):
+            sha = self.release(version, push=False)["sha"]
+            self.assertEqual((rev("main"), rev("candidate"), parents(sha)), (first, sha, first))
+
+    def test_versions_grow_after_going_back(self):
+        first = self.release("0.2.0")["sha"]
+        self.release("0.4.0")
+        back = self.git("commit-tree", "-p", "main", "-m", "back", first + "^{tree}", cwd=self.dist)
+        self.git("update-ref", "refs/heads/main", back, cwd=self.dist)
+        for version in ("0.3.0", "0.4.0"):
+            p = self.run_tool("release.py", "--version", version, "--dist", str(self.dist))
+            self.assertIn("has to be higher than 0.4.0", p.stderr)
+        self.assertEqual(self.git("log", "-1", "--format=%P", self.release("0.5.0")["sha"], cwd=self.dist), back)
 
     def test_same_tree_from_other_settings(self):
         first = self.release("0.2.0")
@@ -149,7 +187,8 @@ class ThisRepository(Repositories):
                            env={k: v for k, v in self.env.items() if k != "GIT_CONFIG_GLOBAL"} | {
                                "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
-        names = {row.split("  ", 1)[1] for row in self.published("plugin/SHA256SUMS").decode().splitlines()}
+        self.assertEqual(json.loads(self.published(MARKETPLACE, "candidate"))["plugins"][0]["source"], "./plugin")
+        names = {row.split("  ", 1)[1] for row in self.published("plugin/SHA256SUMS", "candidate").decode().splitlines()}
         self.assertFalse([name for name in names if name.startswith(("tests/", ".github/", "src/release/", "src/bpl-xref/tests/"))])
         tracked = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", "HEAD", "bin", "skills", "ghidra_scripts", "LICENSE"],
                                  cwd=ROOT, check=True, capture_output=True).stdout.decode().split("\0")[:-1]

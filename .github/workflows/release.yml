@@ -10,6 +10,7 @@ jobs:
   check:
     name: Release (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +42,23 @@ jobs:
         if: steps.pin.outputs.release == 'true'
         run: |
           python -m pip install --only-binary=:all: -r requirements-test.txt
+      # The suite fails when a test is skipped, and the ones of bpl-xref need its toolchain and its crates.
+      - name: Select the pinned bpl-xref Rust toolchain
+        if: steps.pin.outputs.release == 'true'
+        working-directory: src/bpl-xref
+        shell: python
+        run: |
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          channel = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+          subprocess.run(["rustup", "toolchain", "install", channel, "--profile", "minimal",
+                          "--component", "rustfmt", "--component", "clippy"], check=True)
+      - name: Download the bpl-xref crates
+        if: steps.pin.outputs.release == 'true'
+        working-directory: src/bpl-xref
+        run: cargo fetch --locked
       - name: Run the full suite on the published files
         if: steps.pin.outputs.release == 'true'
         run: python src/release/check.py suite

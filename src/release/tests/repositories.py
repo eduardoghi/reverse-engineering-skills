@@ -129,10 +129,14 @@ class Repositories(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.source / "src" / "release" / name), *args], cwd=self.dir, env=self.env,
                               capture_output=True, text=True, encoding="utf-8")
 
-    def release(self, version, dist=None):
+    def release(self, version, dist=None, push=True):
+        """Write a release, and with push move main to it, as the maintainer does at the end of a publication."""
         p = self.run_tool("release.py", "--version", version, "--dist", str(dist or self.dist))
         self.assertEqual(p.returncode, 0, p.stderr)
-        return dict(row.split() for row in p.stdout.splitlines())
+        result = dict(row.split() for row in p.stdout.splitlines())
+        if push:
+            self.git("update-ref", "refs/heads/main", result["sha"], cwd=dist or self.dist)
+        return result
 
     def published(self, path, rev="main"):
         return subprocess.run(["git", "show", f"{rev}:{path}"], cwd=self.dist, env=self.env, check=True, capture_output=True).stdout
