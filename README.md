@@ -119,8 +119,8 @@ and game files. New skills get added as they're needed.
   writing what it read. Reads, records, scans and output are
   metered against budgets proportional to the size of the file, including what the standard library
   parsers read, as the `golang-reverse` skill details. The installed plugin has it built for Linux and
-  Windows on x86-64. In a clone of this repository, on macOS and on ARM, build it as described under
-  Setup. `bin/go-inspect` runs that executable and never builds or downloads anything.
+  Windows on x86-64. In a clone of the development repository, and in any copy on macOS or ARM, build it
+  as described under Setup. `bin/go-inspect` runs that executable and never builds or downloads anything.
 
 The Python scripts other than `bpl-xref` write UTF-8 on every system, unless `PYTHONIOENCODING` asks for
 another encoding, and exit with status 141 when the reader of the output, such as `head`, stops early.
@@ -129,16 +129,22 @@ another encoding, and exit with status 141 when the reader of the output, such a
 
 There are two repositories:
 
-- [reverse-engineering-skills](https://github.com/eduardoghi/reverse-engineering-skills), this one, is where the
+- [reverse-engineering-skills](https://github.com/eduardoghi/reverse-engineering-skills) is where the
   development happens. It has the source, the tests, the issues and the pull requests, and no executables.
 - [reverse-engineering-skills-dist](https://github.com/eduardoghi/reverse-engineering-skills-dist) only holds the
-  releases. Each one has the plugin as it was in a commit of this repository, plus the executables of `go-inspect`
-  for Linux and Windows on x86-64. Nothing is developed there.
+  releases. Each one has the plugin as it was in a commit of the development repository, plus the executables of
+  `go-inspect` for Linux and Windows on x86-64. Nothing is developed there.
 
-Install the plugin from the release repository, as below. A copy that was installed from the address of this
-repository still works and gets the same releases with the same update commands, so there is no need to change it.
-A change here reaches an installed plugin only with the next release. The oldest versions that installing was tried
-with are Claude Code 2.1.223 and Codex 0.131.0.
+Install the plugin from the release repository, as below. A copy that was installed from the address of the
+development repository still works and gets the same releases with the same update commands, so there is no need to
+install it again. A change in development reaches an installed plugin only with the next release.
+
+In Codex, a copy from before the first release can be in a directory named after its version, such as `0.1.0`. The
+update moves it to one named `local`, so a `PATH` with the old directory has to be changed that one time.
+
+The oldest versions that installing from the release repository was tried with are Claude Code 2.1.223 and Codex
+0.131.0. From the address of the development repository, a Claude Code older than 2.1.288 with a Git older than 2.39
+can install the plugin incompletely, so update one of them or change to the release repository.
 
 ### Codex
 
@@ -184,8 +190,11 @@ In a new Codex session, type `$` to select a skill such as `reverse-engineering-
 standard library and pins its toolchain in `go.mod`. The installed plugin has it built for Linux and
 Windows on x86-64, with nothing else to do. Build it, with Go 1.21 or later on `PATH`, in these cases:
 
-- in a clone of this repository, once and again after `go-inspect` changes
-- on macOS or on ARM, in the folder of the installed plugin, after installing it and after each update
+- in a clone of the development repository, once and again after `go-inspect` changes
+- in any copy on macOS or ARM, after installing the plugin and after each update
+
+Without the executable, `go-inspect` prints this command with the full path of the installed copy. On Windows, use
+`python` in place of `python3`:
 
 ```sh
 python3 src/go-inspect/build.py
@@ -297,6 +306,7 @@ foreach ($s in 'java-decompile', 'delphi-bpl', 'binary-diff', 'binary-patch', 'b
 }
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (($userPath -split ';') -notcontains "$PWD\bin") { [Environment]::SetEnvironmentVariable('Path', "$userPath;$PWD\bin", 'User') }
+python src\go-inspect\build.py
 ```
 
 Open a new terminal for the `PATH` change to take effect.
@@ -321,9 +331,11 @@ codex plugin add reverse-engineering-skills@reverse-engineering-skills
 
 When a release is bad, the usual update commands bring its replacement, which can be a newer release or an earlier
 one put back. 0.3.0 is the first release that can be installed from the release repository, so there is none before it
-to put back. If it has to be withdrawn before another one exists, only the address of this repository goes back,
-to the files of `main` here without executables. A copy from the release repository stays on the withdrawn release
-until a newer one is published. To leave it sooner, change to the address of this repository:
+to put back. If it has to be withdrawn before another one exists, the address of the development repository goes back
+to installing the files of its own `main` branch, without executables, and the usual update commands bring them to the
+copies installed from there. A copy from the release repository stays on the withdrawn release until a newer one is
+published. To leave it sooner, change to the address of the development repository. This helps only once the release is
+withdrawn there, because until then both addresses install the same one:
 
 ```sh
 claude plugin marketplace remove reverse-engineering-skills
@@ -337,8 +349,9 @@ codex plugin marketplace add eduardoghi/reverse-engineering-skills
 codex plugin add reverse-engineering-skills@reverse-engineering-skills
 ```
 
-While the releases are withdrawn, `go-inspect` has to be built on every system, in the folder of the installed
-plugin. `src/release/README.md` has the steps for the maintainer.
+While the release is withdrawn, a copy from there has no executables, so `go-inspect` has to be built on every system.
+The steps for the maintainer are in
+[src/release/README.md](https://github.com/eduardoghi/reverse-engineering-skills/blob/main/src/release/README.md).
 
 ### Skills that need Linux
 
