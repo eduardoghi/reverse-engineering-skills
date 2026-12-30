@@ -244,8 +244,8 @@ assert mu.reg_read(UC_X86_REG_EBX) == 0x11111111
 
 - `count` ends a run after that many instructions, which is what stops an endless loop. Keep it far above what the code
   needs, since a low one cuts a loop short. Don't use `timeout` for this. Its timer thread asks for the stop only once,
-  a request that comes before the emulation is under way is lost, and then `emu_start` never returns, not even with a
-  `count` as well. A longer `timeout` only makes that rarer.
+  a request that comes before the emulation is under way is lost, and then `emu_start` never returns. With a hook
+  such as `fake` in place, not even a `count` beside it helps. A longer `timeout` only makes that rarer.
 - When the cave replays a prologue, the stack after it differs from the entry by the size of the pushes
   and of `add esp, N`, and `ebp` has changed. Assert those exact values instead of the entry values.
 - To catch leaks, give the hooked allocator and string routines a model with reference counts and

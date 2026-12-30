@@ -143,7 +143,7 @@ class SkillText(unittest.TestCase):
         self.assertFalse(self.returned(mu))
 
     def test_count_stops_without_an_error_and_timeout_lets_code_end(self):
-        # unicorn can lose the stop of a timeout, which a count can't make up for, so only code that ends has one.
+        # unicorn can lose the stop of a timeout, and a count doesn't help beside the hook of the harness, so only code that ends has one.
         for code, limits, finishes in ((COUNTDOWN, {"count": 100}, False),
                                        (COUNTDOWN, {"count": 1_000_000}, True),
                                        (COUNTDOWN, {"timeout": 60_000_000}, True),
