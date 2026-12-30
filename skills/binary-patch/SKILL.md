@@ -236,14 +236,16 @@ for target in results:
 mu.reg_write(UC_X86_REG_EBX, 0x11111111)   # and esi, edi, ebp
 mu.mem_write(STACK - 4, struct.pack('<I', RET))
 mu.reg_write(UC_X86_REG_ESP, STACK - 4)
-mu.emu_start(CAVE, RET, count=500)
+mu.emu_start(CAVE, RET, count=1_000_000)
 assert mu.reg_read(UC_X86_REG_EIP) == RET  # a run that count stops raises no error
 assert mu.reg_read(UC_X86_REG_ESP) == STACK
 assert mu.reg_read(UC_X86_REG_EBX) == 0x11111111
 ```
 
-- A `count` that is too low cuts a loop short, and passing it makes unicorn run a hook on every instruction. For code
-  with loops leave it out and pass `timeout`, in microseconds, to stop an endless one. Neither stop raises an error.
+- `count` ends a run after that many instructions, which is what stops an endless loop. Keep it far above what the code
+  needs, since a low one cuts a loop short. Don't use `timeout` for this. Its timer thread asks for the stop only once,
+  a request that comes before the emulation is under way is lost, and then `emu_start` never returns. A longer `timeout`
+  only makes that rarer.
 - When the cave replays a prologue, the stack after it differs from the entry by the size of the pushes
   and of `add esp, N`, and `ebp` has changed. Assert those exact values instead of the entry values.
 - To catch leaks, give the hooked allocator and string routines a model with reference counts and
