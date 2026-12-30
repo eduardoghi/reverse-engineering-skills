@@ -20,7 +20,7 @@ value, whether it was read from the file or inferred.
 ## Setup
 
 - `go-inspect`. The installed plugin has it built for Linux and Windows on x86-64. In a clone of the
-  repository, and in any copy on macOS or ARM, build it, and again after each update. The build needs Go 1.21 or later, whose `go`
+  development repository, and in any copy on macOS or ARM, build it, and again after each update. The build needs Go 1.21 or later, whose `go`
   command fetches the toolchain pinned in `src/go-inspect/go.mod` and checks it against the Go
   checksum database. `bin/go-inspect` runs the executable for the current platform and never builds
   or downloads anything itself.
