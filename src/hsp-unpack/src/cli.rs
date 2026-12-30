@@ -70,11 +70,11 @@ be read. It can be a file written as stored, an archive left out because no star
 runs, an instruction with a problem, an unknown opcode, an invalid reference or a string that the
 bytecode refers to outside DS.
 
-A warning in stderr doesn't change the code. It tells that the encoding of a text or a name isn't
-sure, that extract gave a file another name, that the program may not run the archive chosen with
---archive, that an official runtime wouldn't start the start.ax of an archive without one, that no
-file of the archive has some of its bytes, or that opcodes belong to a plug-in, whose DLL alone
-tells what they do.
+A warning in stderr doesn't change the code, unless stderr refuses it, which gives 2. It tells that
+the encoding of a text or a name isn't sure, that extract gave a file another name, that the program
+may not run the archive chosen with --archive, that an official runtime wouldn't start the start.ax
+of an archive without one, that no file of the archive has some of its bytes, or that opcodes belong
+to a plug-in, whose DLL alone tells what they do.
 ";
 
 pub enum Request {

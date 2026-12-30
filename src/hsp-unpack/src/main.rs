@@ -23,14 +23,14 @@ mod text;
 mod tokens;
 mod validate;
 
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use crate::archive::Archive;
 use crate::ax::Script;
 use crate::cli::{Action, Command, Encodings, Request};
-use crate::common::{complain, escape_os, output_failed, usage_error, write_file};
+use crate::common::{complain, escape_os, message_lost, output_failed, usage_error, write_file};
 use crate::disasm::Disassembly;
 use crate::error::{Failure, INTERRUPTED_CODE, Result, not_written};
 use crate::output::Output;
@@ -48,17 +48,23 @@ fn main() -> ExitCode {
         Ok(Request::Version) => format!("{TOOL} {}\n", env!("CARGO_PKG_VERSION")),
         Err(message) => return usage_error(TOOL, cli::USAGE, &message),
     };
-    match io::stdout().write_all(text.as_bytes()) {
+    match common::stdout().and_then(|mut out| out.write_all(text.as_bytes())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => output_failed(TOOL, &error, FAILURE),
     }
 }
 
 fn run(command: &Command) -> ExitCode {
-    let mut out = Output::new(BufWriter::with_capacity(64 << 10, io::stdout().lock()));
+    let stdout = match common::stdout() {
+        Ok(stdout) => stdout,
+        Err(error) => return output_failed(TOOL, &error, FAILURE),
+    };
+    let mut out = Output::new(BufWriter::with_capacity(64 << 10, stdout));
     let done = read(command, &mut out);
     // What was read before an error comes out before its message.
     match out.flush().and(done) {
+        // A warning can be the only sign that something is off.
+        Ok(()) if message_lost() => ExitCode::from(FAILURE),
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Output(error)) => output_failed(TOOL, &error, FAILURE),
         Err(Failure::Interrupted) => {

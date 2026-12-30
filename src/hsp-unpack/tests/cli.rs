@@ -353,3 +353,67 @@ fn a_name_that_is_not_utf8_and_a_pipe_are_read() {
         "{directory}"
     );
 }
+
+/// Streams that take nothing, which are a file only open for reading and, where there is one,
+/// `/dev/full`.
+fn refusing(folder: &std::path::Path) -> Vec<fs::File> {
+    let read_only = folder.join("read-only");
+    fs::write(&read_only, b"").unwrap();
+    let mut streams = vec![fs::File::open(read_only).unwrap()];
+    if cfg!(target_os = "linux") {
+        streams.push(fs::File::options().write(true).open("/dev/full").unwrap());
+    }
+    streams
+}
+
+#[test]
+fn an_output_that_takes_nothing_is_a_failure() {
+    let folder = folder("no-output");
+    let file = folder.join("a.dpm");
+    fs::write(&file, archive(&[("b", b"content")])).unwrap();
+    let file = file.to_str().unwrap();
+    for args in [&["list", file][..], &["--help"], &["--version"]] {
+        for stdout in refusing(&folder) {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_hsp-unpack"));
+            let (code, _, err) = run(command.args(args).stdout(stdout));
+            assert!(
+                code == Some(2) && err.starts_with("hsp-unpack: can't write the output: "),
+                "{args:?} {code:?} {err}"
+            );
+        }
+    }
+}
+
+/// A warning can be the only sign that something is off, so 0 doesn't stay when stderr refuses it.
+#[test]
+fn a_warning_that_stderr_refuses_is_a_failure() {
+    let folder = folder("no-warning");
+    let file = folder.join("a.dpm");
+    let data = [archive(&[("b", b"content")]), b"end".to_vec()].concat();
+    fs::write(&file, data).unwrap();
+    let (code, list, err) = run(&mut tool(&["list"], &file));
+    assert!(
+        code == Some(0) && err.contains("in none of its files"),
+        "{err}"
+    );
+    for stderr in refusing(&folder) {
+        let listed = stderr.try_clone().unwrap();
+        let (code, out, _) = run(tool(&["list"], &file).stderr(listed));
+        assert_eq!((code, &out), (Some(2), &list));
+        let mut extract = tool(&["extract"], &file);
+        let (code, _, _) = run(extract.arg(folder.join("files")).stderr(stderr));
+        assert_eq!(code, Some(2));
+    }
+    // A stream that the caller closed isn't one that refuses.
+    #[cfg(unix)]
+    {
+        let mut shell = Command::new("sh");
+        shell.args([
+            "-c",
+            "exec \"$0\" \"$@\" 2>&-",
+            env!("CARGO_BIN_EXE_hsp-unpack"),
+        ]);
+        let (code, out, _) = run(shell.arg("list").arg(&file));
+        assert_eq!((code, out), (Some(0), list));
+    }
+}
