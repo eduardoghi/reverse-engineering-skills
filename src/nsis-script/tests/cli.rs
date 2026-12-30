@@ -313,3 +313,16 @@ fn names_are_escaped_in_messages() {
     assert_eq!(code, Some(2));
     assert!(stderr.ends_with("caf\\udce9\\u001b.exe: no NSIS header found\n"));
 }
+
+#[test]
+fn an_output_that_is_only_for_reading_is_an_error() {
+    let script = write("script", &stored(&header(&[EXEC, RETURN], 97)));
+    let read_only = write("read-only", b"");
+    for argument in [script.as_os_str(), "--help".as_ref(), "--version".as_ref()] {
+        let stdout = std::fs::File::open(&read_only).unwrap();
+        let output = command(&[argument]).stdout(stdout).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{argument:?}");
+        let message = b"nsis-script: can't write the output: ";
+        assert!(output.stderr.starts_with(message), "{argument:?}");
+    }
+}
