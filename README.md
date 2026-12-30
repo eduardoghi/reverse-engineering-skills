@@ -118,24 +118,27 @@ and game files. New skills get added as they're needed.
   can't be read or the function table counts another number of functions than the program, after
   writing what it read. Reads, records, scans and output are
   metered against budgets proportional to the size of the file, including what the standard library
-  parsers read, as the `golang-reverse` skill details. It is written in Go, so build
-  it once as described under Setup. `bin/go-inspect` runs that executable and never builds or
-  downloads anything.
+  parsers read, as the `golang-reverse` skill details. The installed plugin has it built for Linux and
+  Windows on x86-64. In a clone of this repository, on macOS and on ARM, build it as described under
+  Setup. `bin/go-inspect` runs that executable and never builds or downloads anything.
 
 The Python scripts other than `bpl-xref` write UTF-8 on every system, unless `PYTHONIOENCODING` asks for
 another encoding, and exit with status 141 when the reader of the output, such as `head`, stops early.
 
 ## Setup
 
-The plugin is installed from
-[reverse-engineering-skills-dist](https://github.com/eduardoghi/reverse-engineering-skills-dist), a repository
-that only holds the releases of this one. The source, the issues and the pull requests stay here. The oldest
-versions that this was tried with are Claude Code 2.1.223 and Codex 0.131.0.
+There are two repositories:
 
-A copy that was installed from the address of this repository, `eduardoghi/reverse-engineering-skills`, keeps
-receiving releases. To move it to the new address, remove the marketplace with
-`claude plugin marketplace remove reverse-engineering-skills` or
-`codex plugin marketplace remove reverse-engineering-skills`, then add it and install the plugin as below.
+- [reverse-engineering-skills](https://github.com/eduardoghi/reverse-engineering-skills), this one, is where the
+  development happens. It has the source, the tests, the issues and the pull requests, and no executables.
+- [reverse-engineering-skills-dist](https://github.com/eduardoghi/reverse-engineering-skills-dist) only holds the
+  releases. Each one has the plugin as it was in a commit of this repository, plus the executables of `go-inspect`
+  for Linux and Windows on x86-64. Nothing is developed there.
+
+Install the plugin from the release repository, as below. A copy that was installed from the address of this
+repository still works and gets the same releases with the same update commands, so there is no need to change it.
+A change here reaches an installed plugin only with the next release. The oldest versions that installing was tried
+with are Claude Code 2.1.223 and Codex 0.131.0.
 
 ### Codex
 
@@ -178,9 +181,11 @@ In a new Codex session, type `$` to select a skill such as `reverse-engineering-
 ### go-inspect
 
 `go-inspect` is a compiled program. Its source is in `src/go-inspect`, a Go module that uses only the
-standard library and pins its toolchain in `go.mod`. The releases of the plugin have it built for Linux and
-Windows on x86-64. In a clone, or on another system, build it once after installing or updating it, with
-Go 1.21 or later on `PATH`:
+standard library and pins its toolchain in `go.mod`. The installed plugin has it built for Linux and
+Windows on x86-64, with nothing else to do. Build it, with Go 1.21 or later on `PATH`, in these cases:
+
+- in a clone of this repository, once and again after `go-inspect` changes
+- on macOS or on ARM, in the folder of the installed plugin, after installing it and after each update
 
 ```sh
 python3 src/go-inspect/build.py
@@ -296,6 +301,45 @@ if (($userPath -split ';') -notcontains "$PWD\bin") { [Environment]::SetEnvironm
 
 Open a new terminal for the `PATH` change to take effect.
 
+### Recover an installation
+
+When an update fails or the installed copy looks damaged, remove the marketplace, which also removes the plugin,
+and install it again. This is also how to change between the two addresses, because both have the same marketplace
+name:
+
+```sh
+claude plugin marketplace remove reverse-engineering-skills
+claude plugin marketplace add eduardoghi/reverse-engineering-skills-dist
+claude plugin install reverse-engineering-skills@reverse-engineering-skills
+```
+
+```sh
+codex plugin marketplace remove reverse-engineering-skills
+codex plugin marketplace add eduardoghi/reverse-engineering-skills-dist --sparse .claude-plugin --sparse plugin
+codex plugin add reverse-engineering-skills@reverse-engineering-skills
+```
+
+When a release is bad, the usual update commands bring its replacement, which can be a newer release or an earlier
+one put back. 0.3.0 is the first release that can be installed from the release repository, so there is none before it
+to put back. If it has to be withdrawn before another one exists, only the address of this repository goes back,
+to the files of `main` here without executables. A copy from the release repository stays on the withdrawn release
+until a newer one is published. To leave it sooner, change to the address of this repository:
+
+```sh
+claude plugin marketplace remove reverse-engineering-skills
+claude plugin marketplace add eduardoghi/reverse-engineering-skills
+claude plugin install reverse-engineering-skills@reverse-engineering-skills
+```
+
+```sh
+codex plugin marketplace remove reverse-engineering-skills
+codex plugin marketplace add eduardoghi/reverse-engineering-skills
+codex plugin add reverse-engineering-skills@reverse-engineering-skills
+```
+
+While the releases are withdrawn, `go-inspect` has to be built on every system, in the folder of the installed
+plugin. `src/release/README.md` has the steps for the maintainer.
+
 ### Skills that need Linux
 
 `wine-debugging` and `native-memory-tracing` only work on a Linux host, since they rely on Wine, `perf`,
@@ -365,7 +409,7 @@ Requirements for `installer-triage`:
 
 Requirements for `go-inspect` and `golang-reverse`:
 
-- Go 1.21 or later to build `go-inspect` once (see above), and Python 3 for `bin/go-inspect`
+- Go 1.21 or later where `go-inspect` has to be built (see above), and Python 3 for `bin/go-inspect`
 - Ghidra 12.2 or newer to read the code, with `ghidra_scripts/ApplyNames.java`
 
 Requirements for `binary-diff`:
