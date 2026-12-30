@@ -142,13 +142,16 @@ class SkillText(unittest.TestCase):
         self.run_code(mu, COUNTDOWN, count=100)
         self.assertFalse(self.returned(mu))
 
-    def test_count_stops_without_an_error(self):
-        for code, count, finishes in ((COUNTDOWN, 100, False),
-                                      (COUNTDOWN, 1_000_000, True),
-                                      (ENDLESS, 1_000_000, False)):
-            with self.subTest(code=code, count=count):
+    def test_count_and_timeout_stop_without_an_error(self):
+        # unicorn can lose the stop of a timeout, so the endless code has a count too.
+        for code, limits, finishes in ((COUNTDOWN, {"count": 100}, False),
+                                       (COUNTDOWN, {"count": 1_000_000}, True),
+                                       (COUNTDOWN, {"timeout": 60_000_000}, True),
+                                       (ENDLESS, {"count": 1_000_000}, False),
+                                       (ENDLESS, {"count": 1_000_000, "timeout": 1000}, False)):
+            with self.subTest(code=code, limits=limits):
                 mu = self.harness(RETURN)["mu"]
-                self.run_code(mu, code, count=count)
+                self.run_code(mu, code, **limits)
                 self.assertEqual(self.returned(mu), finishes)
 
     def test_the_control_word_decides_the_precision(self):
