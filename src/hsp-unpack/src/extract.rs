@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::archive::{Archive, Entry, MAX_SCRIPT};
 use crate::common::{escape_os, is_device, write_file};
 use crate::error::{Failure, Result, not_written};
+use crate::interrupt;
 use crate::output::Output;
 use crate::proof::{self, Proof, Stream, Tried};
 use crate::scramble::{self, Table};
@@ -63,9 +64,8 @@ pub fn extract(
             "the files of the archive overlap and add up to more than the whole file".into(),
         );
     }
-    // Without a handler, an interruption would leave a file cut in the middle. A second one changes
-    // nothing, because `timeout` sends two at once.
-    let _ = ctrlc::try_set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
+    // Without a handler, an interruption would leave a file cut in the middle.
+    interrupt::listen(&INTERRUPTED);
     fs::create_dir_all(folder).map_err(not_written(folder))?;
     let (mut taken, mut tried) = (HashMap::new(), Tried::default());
     let (mut kept, mut moved) = (Vec::new(), Vec::new());

@@ -12,6 +12,8 @@ mod common;
 mod disasm;
 mod error;
 mod extract;
+#[path = "../../native/common/interrupt.rs"]
+mod interrupt;
 mod mnemonics;
 mod output;
 mod proof;
