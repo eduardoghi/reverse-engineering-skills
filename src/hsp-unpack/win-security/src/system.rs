@@ -115,7 +115,9 @@ pub fn has_no_security(error: &io::Error) -> bool {
 
 /// Creates a file that isn't there, to be written, renamed and discarded, and shares it with nobody.
 /// With `security`, it has that owner and that access from the start, gets no access from the folder,
-/// and can take another access list. `attributes` are the ones of the file.
+/// and can take another access list, unless an entry of its own denies that. `attributes` are the ones
+/// of the file. NTFS lets others read a file whose list doesn't let its creator write it, however it
+/// is shared.
 ///
 /// It may still not get them, as on a file system without them, so what it got has to be read back.
 /// Windows also takes only some attributes here, and `set_attributes` gives the others.
@@ -128,8 +130,10 @@ pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> 
         lpSecurityDescriptor: pointer.unwrap_or(ptr::null_mut()),
         bInheritHandle: 0,
     };
-    // Windows grants what is asked for in the call that creates a file, whatever its access list says,
-    // so nothing has to be opened again later.
+    // Windows grants what is asked for in the call that creates a file even when its access list
+    // doesn't allow it, so nothing has to be opened again later. It can leave `WRITE_DAC` out when an
+    // entry of the list denies it, as where another one is for OWNER RIGHTS, without which the owner
+    // of a file can change its list all the same.
     let rights = GENERIC_READ | GENERIC_WRITE | DELETE;
     let rights = rights | if security.is_some() { WRITE_DAC } else { 0 };
     // A link that is there is a name that is taken, and not one to create the target of.

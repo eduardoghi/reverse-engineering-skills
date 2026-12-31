@@ -5,8 +5,9 @@
 //!
 //! The new content of a file that is replaced can be as private as the old one. So the temporary file
 //! is created with the owner and the access list of the old file, and what it has is read back before
-//! anything is written to it. An old file whose owner or access list a new one can't get is left as
-//! it was.
+//! anything is written to it. Where Windows takes no descriptor for a new file, it has what the folder
+//! gives, which has to be what the old one has. An old file whose owner or access list a new one can't
+//! get is left as it was.
 //!
 //! The temporary file stays open and shared with nobody until it has its name, and it is renamed and
 //! removed by its handle. So nobody opens it before it is in place, and no other file is taken for
@@ -46,6 +47,7 @@ const ATTRIBUTE_COMPRESSED: u32 = 0x800;
 const ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
 /// The hidden, system and not content indexed attributes, which the new file gets.
 const KEPT_ATTRIBUTES: u32 = 0x2 | 0x4 | 0x2000;
+const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_INVALID_OWNER: i32 = 1307;
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 /// What a message calls the part of the security of a file that isn't its owner.
@@ -55,7 +57,7 @@ pub struct Folder {
     /// DIR without links.
     path: PathBuf,
     /// The file that keeps DIR from being empty, which goes away when it is closed.
-    _guard: File,
+    guard: File,
     /// DIR and the folders above it.
     _held: Vec<File>,
 }
@@ -103,7 +105,7 @@ impl Folder {
         }
         Ok(Self {
             path,
-            _guard: guard,
+            guard,
             _held: held,
         })
     }
@@ -155,13 +157,28 @@ impl Folder {
         let path = self.path.join(name);
         let security = old.and_then(|old| old.security.as_ref());
         let attributes = old.map_or(0, |old| old.found.attributes & KEPT_ATTRIBUTES);
-        let created = create_new(&path, security, attributes);
-        let file = created.map_err(|error| match error.raw_os_error() {
-            Some(ERROR_INVALID_OWNER) => not_kept("owner", error),
-            Some(ERROR_PRIVILEGE_NOT_HELD) => not_kept(ACCESS, error),
-            _ => error,
-        })?;
-        let made = old.map_or(Ok(()), |old| prepare(&file, old));
+        let mut file = create_temporary(&path, security, attributes)?;
+        let mut is_given = old.map_or(Ok(true), |old| give_list(&file, old));
+        if let (Ok(false), Some(security)) = (&is_given, security) {
+            // Windows left `WRITE_DAC` out of the handle, as it does where the list of the old one
+            // denies it. So another file is created, which in addition lets who extracts change the
+            // list, until it gets the one of the old file. The lock was created without a
+            // descriptor, so its owner tells who that is.
+            discard(&file)?;
+            drop(file);
+            let own = win_security::security(&self.guard)?;
+            let asked = own.and_then(|own| security.letting_change_access(&own));
+            file = create_temporary(&path, asked.as_ref().or(Some(security)), attributes)?;
+            is_given = old.map_or(Ok(true), |old| give_list(&file, old));
+        }
+        let made = is_given.and_then(|is_given| match old {
+            Some(_) if !is_given => {
+                let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED);
+                Err(not_kept(ACCESS, denied))
+            }
+            Some(old) => prepare(&file, old),
+            None => Ok(()),
+        });
         match made.and_then(|()| file.try_clone()) {
             Ok(made) => Ok((file, Made(made))),
             Err(error) => {
@@ -239,21 +256,47 @@ fn create_guard(folder: &Path, next: &Cell<u32>) -> io::Result<File> {
     Ok(guard)
 }
 
-/// Gives an empty file what the old one has and `create_new` doesn't give, and sees that it has it.
-/// It was created with every entry of the access list as its own, and gets the list as it is, with
-/// the marks of what came from the folder.
-fn prepare(file: &File, old: &Old) -> io::Result<()> {
-    if let Some(old) = &old.security {
-        let given = give_access(file, old);
-        #[cfg(test)]
-        let given = tests::fail_if_asked("list", given);
-        // FAT can tell an access list and take none. What the file has is compared below.
-        if let Err(error) = given
-            && !has_no_security(&error)
-        {
-            return Err(not_kept(ACCESS, error));
-        }
+/// Creates a temporary file with the owner and the access of `security`, or with what the folder
+/// gives where Windows takes no descriptor, as in a folder that denies the files in it the change of
+/// their list.
+fn create_temporary(path: &Path, security: Option<&Security>, attributes: u32) -> io::Result<File> {
+    let mut created = create_new(path, security, attributes);
+    let is_denied = |error: &io::Error| error.raw_os_error() == Some(ERROR_ACCESS_DENIED);
+    if security.is_some() && created.as_ref().is_err_and(is_denied) {
+        created = create_new(path, None, attributes);
     }
+    created.map_err(|error| match error.raw_os_error() {
+        Some(ERROR_INVALID_OWNER) => not_kept("owner", error),
+        Some(ERROR_PRIVILEGE_NOT_HELD) => not_kept(ACCESS, error),
+        _ => error,
+    })
+}
+
+/// Gives an empty file the access list of the old one as it is, with the marks of what came from the
+/// folder. It was created with every entry of that list as its own, or with what the folder gives,
+/// which can be the list already. `false` when its handle isn't let do that.
+fn give_list(file: &File, old: &Old) -> io::Result<bool> {
+    let Some(old) = &old.security else {
+        return Ok(true);
+    };
+    let has_it = || matches!(security(file), Ok(Some(now)) if now == *old);
+    if has_it() {
+        return Ok(true);
+    }
+    let given = give_access(file, old);
+    #[cfg(test)]
+    let given = tests::fail_if_asked("list", given);
+    match given {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) && !has_it() => Ok(false),
+        // FAT can tell an access list and take none. What the file has is compared by `prepare`.
+        Err(error) if !has_no_security(&error) => Err(not_kept(ACCESS, error)),
+        _ => Ok(true),
+    }
+}
+
+/// Gives an empty file what else the old one has and `create_new` doesn't give, and sees that it has
+/// that and the owner and the access list.
+fn prepare(file: &File, old: &Old) -> io::Result<()> {
     let (now, before) = (file.metadata()?.file_attributes(), old.found.attributes);
     // Windows doesn't take each of them when it creates a file.
     let missing = before & KEPT_ATTRIBUTES & !now;
@@ -1090,6 +1133,47 @@ mod tests {
         assert_eq!(told, "D:(A;;FA;;;BA)(A;;FA;;;SY)", "{held:?}");
         let expected = "access [(0 0 1f01ff S-1-5-32-544)(0 0 1f01ff S-1-5-18)]";
         assert!(format!("{held:?}").ends_with(expected), "{held:?}");
+    }
+
+    #[test]
+    fn an_access_list_that_denies_changing_it_is_kept() {
+        let scratch = Scratch::new("denied");
+        // Without an entry for OWNER RIGHTS, the owner of a file can change its list whatever it
+        // denies.
+        icacls(&scratch.out, &["/grant"], &["*S-1-3-4:(OI)(CI)F"]);
+        let deny = |path: &Path, rights: &str| {
+            icacls(path, &["/deny"], &[&format!("*S-1-1-0:{rights}")]);
+        };
+        // Of the file itself, and of one that takes nothing from its folder.
+        let own = scratch.old("own");
+        deny(&own, "(WDAC)");
+        let protected = scratch.old("protected");
+        icacls(&protected, &["/inheritance:d"], &[]);
+        deny(&protected, "(WDAC)");
+        for path in [&own, &protected] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let before = security_at(path);
+            scratch.publish(name, "new").unwrap();
+            assert_eq!(security_at(path), before, "{name}");
+            assert_eq!(text_of(path), "new");
+        }
+
+        // Of the folder, which gives it to each file and takes no descriptor for a new one. A file
+        // with just what the folder gives is replaced, and one with more is left.
+        let other = scratch.old("other");
+        restrict(&other);
+        deny(&scratch.out, "(OI)(CI)(WDAC)");
+        let inherited = scratch.old("inherited");
+        let before = [&inherited, &other].map(|path| security_at(path));
+        scratch.publish("inherited", "new").unwrap();
+        let message = error(scratch.publish("other", "new"));
+        assert!(message.contains(ACCESS), "{message}");
+        assert_eq!([&inherited, &other].map(|path| security_at(path)), before);
+        assert_eq!([text_of(&inherited), text_of(&other)], ["new", "old"]);
+        assert_eq!(
+            names(&scratch.out),
+            ["inherited", "other", "own", "protected"]
+        );
     }
 
     #[test]
