@@ -6,6 +6,12 @@
 //! A file is replaced with `ReplaceFileW`, which keeps its access list, creation time and named
 //! streams, but not its owner. Windows doesn't promise that it is atomic, so it always gets a
 //! backup name, and the old file goes back to its name when it fails.
+//!
+//! The temporary file has the access list that DIR gives a new file until `ReplaceFileW`, which can
+//! let more people read it than the old file did.
+//!
+//! A volume where Windows doesn't tell the final path of a folder, as some RAM disks and network
+//! shares, isn't written to.
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
@@ -13,6 +19,7 @@ use std::io;
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use winsafe::guard::CloseHandleGuard;
 use winsafe::{HFILE, MoveFileEx, ReplaceFile, co};
 
 use super::{changed, create_free};
@@ -38,30 +45,42 @@ pub struct Folder {
 
 /// The regular file that is replaced.
 pub struct Old {
-    /// Its volume and index.
+    /// What Windows told about it before anything was written.
+    found: Found,
+    /// Open without asking for anything, which `ReplaceFileW` allows, so no other file gets its
+    /// identity while the new one is written.
+    _held: CloseHandleGuard<HFILE>,
+}
+
+/// Which file one is, and what changes when it is written to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Found {
+    /// The volume and the index.
     identity: (u32, u64),
+    size: u64,
+    written: (u32, u32),
     attributes: u32,
 }
 
 impl Folder {
     pub fn open(path: &Path, next: &Cell<u32>) -> io::Result<Self> {
-        let path = fs::canonicalize(path)?;
+        Self::lock(fs::canonicalize(path)?, next)
+    }
+
+    /// Holds the folder at `path`, which has no links, and the folders above it.
+    fn lock(path: PathBuf, next: &Cell<u32>) -> io::Result<Self> {
         let mut on_the_way: Vec<_> = path.ancestors().collect();
         on_the_way.reverse();
         // Each one is looked at once the one above can't change.
         let held = on_the_way
             .into_iter()
-            .map(hold)
+            .map(|folder| hold(folder, folder == path))
             .collect::<io::Result<_>>()?;
-        let (_, guard) = create_free(next, "lock", |name| {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .access_mode(GENERIC_WRITE | DELETE)
-                .share_mode(0)
-                .custom_flags(FLAG_DELETE_ON_CLOSE)
-                .open(path.join(name))
-        })?;
+        let guard = create_guard(&path, next)?;
+        // Nothing on the way can change from here on, so this tells whether it did before.
+        if fs::canonicalize(&path)? != path {
+            return Err(moved_on_the_way());
+        }
         Ok(Self {
             path,
             _guard: guard,
@@ -97,16 +116,14 @@ impl Folder {
         let found = file.metadata()?;
         check_is_file(&found)?;
         drop(file);
-        Ok(Some(Old {
-            identity: identity(&path)?,
-            attributes: found.file_attributes() & KEPT_ATTRIBUTES,
-        }))
+        let (found, held) = look(&path)?;
+        Ok(Some(Old { found, _held: held }))
     }
 
     pub fn create(&self, name: &str, old: Option<&Old>) -> io::Result<File> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true).share_mode(0);
-        let attributes = old.map_or(0, |old| old.attributes);
+        let attributes = old.map_or(0, |old| old.found.attributes & KEPT_ATTRIBUTES);
         if attributes != 0 {
             options.attributes(attributes);
         }
@@ -127,32 +144,30 @@ impl Folder {
         };
         let path = self.path.join(name);
         let is_unchanged = match fs::symlink_metadata(&path) {
-            Ok(now) => now.is_file() && identity(&path)? == old.identity,
+            Ok(now) => now.is_file() && look(&path)?.0 == old.found,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
         if !is_unchanged {
             return Err(changed());
         }
-        self.replace(temporary, name, next)
+        self.replace(temporary, name, old, next)
     }
 
     fn place_new(&self, temporary: &str, name: &str) -> io::Result<()> {
         let (from, to) = (self.path.join(temporary), self.path.join(name));
-        let (from, to) = (text(&from)?, text(&to)?);
-        // Without the flag that replaces, a name that is taken is refused.
-        MoveFileEx(from, Some(to), co::MOVEFILE::default()).map_err(|error| {
-            if error == co::ERROR::ALREADY_EXISTS || error == co::ERROR::FILE_EXISTS {
+        move_new(&from, &to).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
                 changed()
             } else {
-                system_error(error)
+                error
             }
         })
     }
 
-    fn replace(&self, temporary: &str, name: &str, next: &Cell<u32>) -> io::Result<()> {
+    fn replace(&self, temporary: &str, name: &str, old: Old, next: &Cell<u32>) -> io::Result<()> {
         // `ReplaceFileW` would take over a backup that exists, so its name has to be free.
-        let (backup, ()) = create_free(next, "bak", |backup| {
+        let (backup, ()) = create_free(next, "old", |backup| {
             match fs::symlink_metadata(self.path.join(backup)) {
                 Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -166,24 +181,8 @@ impl Folder {
         );
         let flags = co::REPLACEFILE::default();
         match ReplaceFile(text(&to)?, text(&from)?, Some(text(&aside)?), flags) {
-            Ok(()) => fs::remove_file(&aside).map_err(|error| {
-                let message = format!(
-                    "the new file is in place, but the old one stays as {backup}, since it can't \
-                     be removed: {error}"
-                );
-                io::Error::new(error.kind(), message)
-            }),
-            Err(error) => {
-                let failed = system_error(error);
-                // One of the failures leaves the old file under the backup name.
-                let is_gone = fs::symlink_metadata(&to)
-                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
-                if is_gone && fs::rename(&aside, &to).is_err() {
-                    let message = format!("{failed}. The old file is now {backup}");
-                    return Err(io::Error::new(failed.kind(), message));
-                }
-                Err(failed)
-            }
+            Ok(()) => discard(&aside, old),
+            Err(error) => Err(put_back(&aside, &to, system_error(error))),
         }
     }
 
@@ -193,24 +192,86 @@ impl Folder {
 }
 
 /// Holds a folder open. While it is, nobody can rename or delete it.
-fn hold(path: &Path) -> io::Result<File> {
+fn hold(path: &Path, is_output: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .share_mode(SHARE_READ_AND_WRITE)
         .custom_flags(FLAG_BACKUP_SEMANTICS | FLAG_OPEN_REPARSE_POINT);
     // Windows only keeps others away from what is opened to be read or written. Someone who can't
-    // list a folder above DIR still holds it, and then what is held below it keeps it in place.
-    let file = options
-        .clone()
-        .read(true)
-        .open(path)
-        .or_else(|_| options.access_mode(0).open(path))?;
+    // list a folder above DIR still holds it, and then what is held below it keeps it in place. Any
+    // other failure, as of a folder that someone has open to delete, isn't got around.
+    let file = match options.clone().read(true).open(path) {
+        Err(error) if !is_output && error.kind() == io::ErrorKind::PermissionDenied => {
+            options.access_mode(0).open(path)
+        }
+        opened => opened,
+    }?;
     if !file.metadata()?.is_dir() {
-        return Err(io::Error::other(
-            "a folder on the way to DIR became a link or a file",
-        ));
+        return Err(moved_on_the_way());
     }
     Ok(file)
+}
+
+fn moved_on_the_way() -> io::Error {
+    io::Error::other("a folder on the way to DIR became a link or a file")
+}
+
+/// Makes a file in the folder, which keeps it from being empty and goes away when it is closed.
+fn create_guard(folder: &Path, next: &Cell<u32>) -> io::Result<File> {
+    let (_, guard) = create_free(next, "lock", |name| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | DELETE)
+            .share_mode(0)
+            .custom_flags(FLAG_DELETE_ON_CLOSE)
+            .open(folder.join(name))
+    })?;
+    Ok(guard)
+}
+
+/// Removes the backup of a file that was replaced, if it is that file.
+fn discard(backup: &Path, old: Old) -> io::Result<()> {
+    let is_old = look(backup).map(|(found, _)| found.identity == old.found.identity);
+    // Let go of it, so that its name can be removed.
+    drop(old);
+    let (kind, why) = match is_old {
+        Ok(true) => match fs::remove_file(backup) {
+            Ok(()) => return Ok(()),
+            Err(error) => (error.kind(), format!("it can't be removed: {error}")),
+        },
+        Ok(false) => (io::ErrorKind::Other, "it isn't the old file".to_owned()),
+        Err(error) => (error.kind(), format!("it can't be looked at: {error}")),
+    };
+    let message = format!(
+        "the new file is in place, but {} stays, since {why}",
+        name_of(backup)
+    );
+    Err(io::Error::new(kind, message))
+}
+
+/// `ReplaceFileW` can fail with the old file already under the backup name. It gets its own name
+/// back, unless another file took it, and then the error says where it is.
+fn put_back(backup: &Path, to: &Path, failed: io::Error) -> io::Error {
+    let is_absent =
+        fs::symlink_metadata(backup).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    if is_absent || move_new(backup, to).is_ok() {
+        return failed;
+    }
+    let message = format!("{failed}. The old file is now {}", name_of(backup));
+    io::Error::new(failed.kind(), message)
+}
+
+/// Renames a file to a name that is free.
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    // Without the flag that replaces, a name that is taken is refused.
+    let flags = co::MOVEFILE::default();
+    MoveFileEx(text(from)?, Some(text(to)?), flags).map_err(system_error)
+}
+
+fn name_of(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 
 fn check_is_file(found: &fs::Metadata) -> io::Result<()> {
@@ -229,8 +290,8 @@ fn check_is_file(found: &fs::Metadata) -> io::Result<()> {
     Err(io::Error::other(message))
 }
 
-/// The volume and the index of a file, without following a link.
-fn identity(path: &Path) -> io::Result<(u32, u64)> {
+/// What Windows tells about a file, without following a link, and the handle that told it.
+fn look(path: &Path) -> io::Result<(Found, CloseHandleGuard<HFILE>)> {
     let share = co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE;
     let (file, _) = HFILE::CreateFile(
         text(path)?,
@@ -245,7 +306,16 @@ fn identity(path: &Path) -> io::Result<(u32, u64)> {
     )
     .map_err(system_error)?;
     let found = file.GetFileInformationByHandle().map_err(system_error)?;
-    Ok((found.dwVolumeSerialNumber, found.nFileIndex()))
+    let found = Found {
+        identity: (found.dwVolumeSerialNumber, found.nFileIndex()),
+        size: found.nFileSize(),
+        written: (
+            found.ftLastWriteTime.dwLowDateTime,
+            found.ftLastWriteTime.dwHighDateTime,
+        ),
+        attributes: found.dwFileAttributes.raw(),
+    };
+    Ok((found, file))
 }
 
 /// The calls of `winsafe` take a path as text.
@@ -368,6 +438,66 @@ mod tests {
         drop(output);
         assert_eq!(names(&scratch.out), [""; 0]);
         fs::rename(&parent, parent.with_extension("moved")).unwrap();
+    }
+
+    #[test]
+    fn a_held_folder_can_not_be_renamed_even_when_it_is_empty() {
+        let scratch = Scratch::new("hold");
+        let moved = scratch.root.join("moved");
+        let held = hold(&scratch.out, true).unwrap();
+        assert!(
+            fs::rename(&scratch.out, &moved).is_err(),
+            "moved while held"
+        );
+        drop(held);
+        fs::rename(&scratch.out, &moved).unwrap();
+    }
+
+    #[test]
+    fn the_guard_alone_keeps_the_folder_from_being_empty_and_from_moving() {
+        let scratch = Scratch::new("guard");
+        let moved = scratch.root.join("moved");
+        let guard = create_guard(&scratch.out, &Cell::new(0)).unwrap();
+        let held = names(&scratch.out);
+        assert!(held.len() == 1 && held[0].ends_with(".lock"), "{held:?}");
+        let removed = fs::remove_file(scratch.out.join(&held[0]));
+        assert!(removed.is_err(), "the guard was removed");
+        assert!(
+            fs::rename(&scratch.out, &moved).is_err(),
+            "moved while held"
+        );
+        drop(guard);
+        assert_eq!(names(&scratch.out), [""; 0]);
+        fs::rename(&scratch.out, &moved).unwrap();
+    }
+
+    /// Someone who has DIR open to delete it can, so there is nothing to hold.
+    #[test]
+    fn a_folder_that_another_has_open_to_delete_is_refused() {
+        let scratch = Scratch::new("deleting");
+        let _other = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_READ_AND_WRITE | 0x4)
+            .custom_flags(FLAG_BACKUP_SEMANTICS)
+            .open(&scratch.out)
+            .unwrap();
+        // 32 is ERROR_SHARING_VIOLATION.
+        let done = Output::open(&scratch.out).map(drop);
+        assert_eq!(done.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(names(&scratch.out), [""; 0]);
+    }
+
+    /// A path that no longer is the one of the folder, here only by its letters, is what the second
+    /// look at it refuses.
+    #[test]
+    fn a_path_that_is_not_the_final_one_once_it_is_held_is_refused() {
+        let scratch = Scratch::new("final");
+        let path = fs::canonicalize(&scratch.out).unwrap();
+        let other = PathBuf::from(path.to_str().unwrap().to_uppercase());
+        assert_ne!(other, path);
+        let done = super::Folder::lock(other, &Cell::new(0)).map(drop);
+        assert_eq!(error(done), moved_on_the_way().to_string());
+        super::Folder::lock(path, &Cell::new(0)).unwrap();
     }
 
     #[test]
@@ -518,10 +648,75 @@ mod tests {
         assert_eq!(text_of(&old), "someone");
 
         let gone = scratch.old("gone");
-        let done = scratch.publish_with("gone", |_| fs::remove_file(&gone));
+        let done = scratch.publish_with("gone", |_| {
+            fs::rename(&gone, scratch.root.join("gone-aside"))
+        });
         assert_eq!(error(done), changed);
         assert!(!gone.exists(), "a removed file was put back");
         assert_eq!(names(&scratch.out), ["new", "old"]);
+    }
+
+    #[test]
+    fn a_file_that_is_written_to_meanwhile_is_left_alone() {
+        let scratch = Scratch::new("written");
+        let old = scratch.old("old");
+        let done = scratch.publish_with("old", |_| {
+            let mut file = OpenOptions::new().append(true).open(&old)?;
+            file.write_all(b", and more")
+        });
+        assert_eq!(error(done), changed().to_string());
+        assert_eq!(text_of(&old), "old, and more");
+
+        let done = scratch.publish_with("old", |_| {
+            run("attrib", &["+H".as_ref(), old.as_os_str()]);
+            Ok(())
+        });
+        assert_eq!(error(done), changed().to_string());
+        assert_eq!(text_of(&old), "old, and more");
+        assert_eq!(names(&scratch.out), ["old"]);
+    }
+
+    #[test]
+    fn a_backup_gets_its_name_back_or_is_named_in_the_error() {
+        let scratch = Scratch::new("back");
+        let (backup, to) = (scratch.out.join("backup"), scratch.out.join("to"));
+        let failed = || io::Error::other("the call failed");
+
+        // The call left everything in place.
+        assert_eq!(
+            put_back(&backup, &to, failed()).to_string(),
+            "the call failed"
+        );
+
+        fs::write(&backup, "old").unwrap();
+        assert_eq!(
+            put_back(&backup, &to, failed()).to_string(),
+            "the call failed"
+        );
+        assert_eq!(names(&scratch.out), ["to"]);
+        assert_eq!(text_of(&to), "old");
+
+        fs::write(&backup, "older").unwrap();
+        let message = "the call failed. The old file is now backup";
+        assert_eq!(put_back(&backup, &to, failed()).to_string(), message);
+        assert_eq!((&*text_of(&backup), &*text_of(&to)), ("older", "old"));
+    }
+
+    #[test]
+    fn only_a_backup_that_is_the_old_file_is_removed() {
+        let scratch = Scratch::new("discard");
+        let next = Cell::new(0);
+        let folder = super::Folder::open(&scratch.out, &next).unwrap();
+        let held = |name: &str| folder.existing(name, &scratch.input).unwrap().unwrap();
+
+        let old = scratch.old("old");
+        let other = scratch.old("other");
+        let message = "the new file is in place, but other stays, since it isn't the old file";
+        assert_eq!(error(discard(&other, held("old"))), message);
+        assert!(other.exists() && old.exists());
+
+        discard(&old, held("old")).unwrap();
+        assert!(!old.exists(), "the backup stayed");
     }
 
     /// The last look at the destination comes before `ReplaceFileW`, which has its own way to open
@@ -533,13 +728,17 @@ mod tests {
         fs::write(&outside, "outside").unwrap();
         let next = Cell::new(0);
         let folder = super::Folder::open(&scratch.out, &next).unwrap();
+        let replaced = scratch.old("old");
+        let old = folder.existing("old", &scratch.input).unwrap().unwrap();
+        fs::rename(&replaced, scratch.root.join("aside")).unwrap();
+        let mut old = Some(old);
         for name in ["new", "old"] {
             link(&scratch.out.join(name), &outside);
             let temporary = format!("temporary-{name}");
             fs::write(scratch.out.join(&temporary), "new").unwrap();
             let done = match name {
                 "new" => folder.place_new(&temporary, name),
-                _ => folder.replace(&temporary, name, &next),
+                _ => folder.replace(&temporary, name, old.take().unwrap(), &next),
             };
             assert_eq!(
                 text_of(&outside),
