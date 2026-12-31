@@ -21,7 +21,8 @@
 //! that led to nothing are kept for the next searches, since who asks changes only what its own
 //! branches, tables and frames lead to. A function with an instruction at one of them looks at all
 //! of it again. The ones that a function which runs gets to past no call are kept too, so many
-//! branches of one function read its bytes once.
+//! branches of one function read its bytes once. A search that tells the limits of all the ways
+//! neither takes nor leaves these, since they say nothing of the other ways to an address.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -102,7 +103,8 @@ pub(super) struct Back {
     seen: Points,
     /// The ones of the searches before that found nothing and that nothing cut.
     dead: Points,
-    /// The addresses that something which runs gets to past no call, for any search.
+    /// The addresses that something which runs gets to past no call, for the searches that do not
+    /// tell the limits.
     live: BTreeSet<Va>,
     /// Whether this search takes these as known.
     recalls: bool,
@@ -143,8 +145,16 @@ impl Back {
         self.run.binary_search_by(|one| at.cmp(one)).is_ok()
     }
 
+    /// Whether an earlier search found that something which runs gets to `at` past no call.
+    fn lives(&self, at: Va) -> bool {
+        !self.tells && self.live.contains(&at)
+    }
+
     /// Keeps that the code gets from `start`, in the run, to its end.
     fn keep(&mut self, start: Va, budget: &mut Budget) -> crate::Result<()> {
+        if self.tells {
+            return Ok(());
+        }
         let mut at = start;
         loop {
             budget.work(search_work(self.live.len()) + search_work(self.run.len()))?;
@@ -211,7 +221,7 @@ impl Analysis<'_, '_> {
         (back.cut, back.left) = (None, None);
         back.recalls = !self.is_among_the_dead(places, back)?;
         let (mut certain, mut last, mut own) = (false, 0, false);
-        'items: while let Some(way) = back.queues.iter().position(|queue| !queue.is_empty()) {
+        while let Some(way) = back.queues.iter().position(|queue| !queue.is_empty()) {
             let Some(item) = back.queues[way].pop() else {
                 break;
             };
@@ -241,7 +251,6 @@ impl Analysis<'_, '_> {
                     return Ok(reached);
                 }
                 certain |= back.adds(reached);
-                continue;
             }
             for next in 0..back.starts.len() {
                 match self.ask_start(back.starts[next], back)? {
@@ -254,7 +263,6 @@ impl Analysis<'_, '_> {
                             return Ok(reached);
                         }
                         certain |= back.adds(reached);
-                        continue 'items;
                     }
                     other => _ = back.adds(other),
                 }
@@ -321,7 +329,7 @@ impl Analysis<'_, '_> {
         // An instruction that comes right before one of these starts at most this far.
         while here > 0 && back.run[back.run.len() - 1].0 - here < MAX_INSTRUCTION {
             // Nothing before an address that something gets to tells more.
-            let live = way & PAST == 0 && back.live.contains(&back.run[back.run.len() - 1]);
+            let live = way & PAST == 0 && back.lives(back.run[back.run.len() - 1]);
             if live || self.budget().used().work > back.most {
                 break;
             }
@@ -402,7 +410,7 @@ impl Analysis<'_, '_> {
             }
             self.budget().push(&mut back.starts, at)?;
         }
-        let live = Some(low).filter(|low| back.live.contains(low));
+        let live = Some(low).filter(|&low| back.lives(low));
         let told = live.or(back.told.first().copied());
         Ok(told.or_else(|| entries.iter().copied().find(|&at| back.runs(at))))
     }

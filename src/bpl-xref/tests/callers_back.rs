@@ -492,3 +492,37 @@ fn the_order_of_the_sites_of_a_case_changes_no_answer() {
         assert_eq!(says, claims, "{}{}", alone[0], alone[1]);
     }
 }
+
+/// `E0` jumps to the call of `X` and to `E.a`, a branch of a function with a jump through a table,
+/// one from its middle and the other from its end. What gets to its end is more than a search may
+/// look at, and so is the flow of `E0`. The list needs only the way from `E0`, and the map tells the
+/// limit also when `E1` goes to `E.a` for certain.
+#[test]
+fn a_map_that_is_partial_and_a_list_of_callers_take_nothing_from_each_other() {
+    let work = CfgResource::FlowWork;
+    for (middle, end, state) in [("P", "J", JUMPED), ("J", "P", limited(work))] {
+        let program = format!(
+            "{F}; align; D0: ret; align; E: cmp eax, 1; E.a: ja D0; S: table eax TS; A: ret; B: ret
+             align; TS: dd A B; align; J0: ret; J: jmp E.a; {NAMED}; {APART}
+             E0: nop 45000; jz {middle}; nop 45000; jmp {end}; align; E1: jmp J; align; Z: ret"
+        );
+        let (data, labels) = file(&program);
+        let at = |label: &str| Va(u64::from(labels[label]));
+        let sites = [("S".to_owned(), at("S"))];
+        for order in ["case", "callers", "case callers", "callers case"] {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            for asked in order.split(' ') {
+                if asked == "callers" {
+                    let found = analysis.callers(at("X")).unwrap().state();
+                    assert_eq!(found, state, "{order}, {middle}");
+                    continue;
+                }
+                let report = run_case(&mut Vec::new(), &mut analysis, &sites).unwrap();
+                let limit = Some(Exhaustion::Cfg(work));
+                assert_eq!(report.unsearched_cause, limit, "{order}, {middle}");
+            }
+        }
+    }
+}

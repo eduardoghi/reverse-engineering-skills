@@ -2441,7 +2441,8 @@ start that only a call or a jump gives is not examined, so for an address that a
 is one of those too. So is a branch into a caller that does not count as certain above, as one that
 comes only after a `call` in a function whose flow leaves another path open, or one in such a
 function that nothing certain gets to, and so is the running of a flow that is not exact into what
-comes after it.
+comes after it. A path that ends in bytes that are no instruction leaves the flow open too, as when
+the other arm of a test before the branch has data after a `call` that does not return.
 
 The reasons are looked for in that order, from the cheapest, and the first one ends the search, with
 the branches asked by lots of 128. So an open list has some callers, or none that were looked for. A
@@ -2558,9 +2559,10 @@ answers depend on the set of addresses and the budget, not on their order.
   so the line of `evidence:`, the count and the status are the same ones. A flow that a
   limit cut and that has no such bytes counts for nothing, and neither does a branch that
   is certain and that no limit touches, since that map proves nothing of who else gets to
-  its jump. When a limit left open whether the branch runs, or another way to it, the limit
-  is told also if the branch is certain by a way that the search found. A map that
-  already names a limit of its own flow is not searched.
+  its jump. When a limit left open whether the branch runs, or another way to it, or cut the
+  flow of a function that gets to it, the limit is told also if the branch is certain by a
+  way that the search found. A map that already names a limit of its own flow is not
+  searched.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every

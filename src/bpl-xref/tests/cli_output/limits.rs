@@ -412,25 +412,35 @@ fn a_limit_that_lets_no_one_into_a_map_of_a_partial_flow_is_not_told() {
 
 /// `O` has an exact flow and only reads its own table. In the same row of addresses is the one of
 /// `F`, which leads to the jump at `C` and whose limit hides that. The jump may be right after `F`
-/// or far from it, past other starts.
+/// or far from it, past other starts. A start that runs for certain has a limit like any other one,
+/// and so does what jumps to it. The name of a method tells of a start, and so may its first bytes.
 #[test]
 fn a_table_next_to_the_one_that_a_limit_cut_does_not_hide_the_limit() {
     let open = "ended before the image was searched for other ways into 0x";
     let others = "P0: ret; int3 7; P1: ret; int3 7; P2: ret; int3 7; P3: ret; int3 7;";
     let far = format!("{others} C: nop 4; jmp S; int3 7;");
-    for (near, far) in [("C: jmp S;", others), ("", &far)] {
+    let framed = format!("{others} align; C: db 55 8b ec; nop 4; jmp S; int3 7;");
+    let method = "@Unit@F$qqrv";
+    for (start, near, far) in [
+        ("F", "C: jmp S;", others),
+        ("F", "", &far),
+        ("F", "", &framed),
+        (method, "C: jmp S;", others),
+        (method, "", &far),
+        (method, "", &framed),
+    ] {
         for tables in [
             "TC: dd G H; TA: dd 2 C",
             "TA: dd 2 C; TC: dd G H",
             "TC: dd G H; int3 8; TA: dd 2 C",
         ] {
             let program = format!(
-                "F: cmp ecx, 1; ja D; nop 32; table ecx TA; {near} D: ret; int3 7;
+                "{start}: cmp ecx, 1; ja D; nop 32; table ecx TA; {near} D: ret; int3 7;
                  N: cmp eax, 1; ja D; S: table eax TB; A: ret; B: ret; int3 7;
                  O: cmp eax, 1; ja E; table eax TC; E: ret; G: ret; H: ret; int3 7;
                  {far} TB: dd A B; int3 8; {tables}"
             );
-            let exports = ["F", "N", "O", "P0", "P1", "P2", "P3"];
+            let exports = [start, "N", "O", "P0", "P1", "P2", "P3"];
             let sites = [("S", open, Some("BoundSearch"))];
             check("next to a table", &program, &exports, &sites);
         }
