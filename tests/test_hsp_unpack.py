@@ -397,6 +397,11 @@ class Decoding(unittest.TestCase):
 
 
 class Commands(ToolCase):
+    def test_version_says_which_one_runs(self):
+        code, out, err = self.run_tool("--version")
+        self.assertEqual((code, err), (0, ""))
+        self.assertRegex(out.replace("\r\n", "\n"), r"\Ahsp-unpack (\(Python\)|[0-9.]+ \(Rust\))\n\Z")
+
     def sample(self):
         plain = script([("BASSMOD.dll", ["BASSMOD_Init", "BASSMOD_Free"]), ("R2RJUCE.dll", ["GetMD5A"])], ["Input your name", "Generate"])
         return program([("bg.bmp", b"BM" + bytes(50)), ("start.ax", plain)], encrypted=["start.ax"]), plain

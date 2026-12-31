@@ -19,7 +19,9 @@ it also rules out reading the target with an interpreter started from inside its
 
 ## Setup
 
-- `bin/inno-unpack`, `bin/nsis-script` and `bin/hsp-unpack`, Python 3 standard library only
+- `bin/nsis-script`, Python 3 standard library only
+- `bin/inno-unpack`, Python 3 standard library only
+- `bin/hsp-unpack`, Python 3 standard library only
 - `pefile` for the checks on binaries
 - `xxhash` to verify files from a modified build, `pycryptodome` for decrypting anything large
 - `capstone` when a finding needs reading machine code, and `delphi-bpl` or `binary-diff` to go deeper
