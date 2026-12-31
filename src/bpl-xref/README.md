@@ -3174,9 +3174,10 @@ interface of the files, so such a call has candidates and no target.
   - `called-start`, about the second examination, which is below;
   - the hypotheses of the values and of the reach, such as `abi-assumed` for `AbiAssumed` ([Local
     dataflow](#local-dataflow)).
-- An answer is about the executions that enter at the start of the function that it names and
-  reach the call, and supposes what every one does ([Local dataflow](#local-dataflow)). When every path to it has a call before that may not return, the answer says so
-  there (`returns`). When another function may have the call too, the text says `reached from
+- An answer is about every execution that goes through the call. What the register has is read from
+  the start of the function that the answer names, which the text gives as `read from 0x...`, and
+  supposes what every answer does ([Local dataflow](#local-dataflow)). When every path to the call
+  has one before that may not return, the answer says so there (`returns`). When another function may have the call too, the text says `reached from
   0x..., not proven exclusive (...)`, as `case` does, and the level stays. When two functions are
   known to have it, the answer names none and is `unknown`.
 - The function counts as the only one against the starts before the call that the claim

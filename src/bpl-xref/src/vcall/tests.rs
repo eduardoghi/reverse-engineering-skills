@@ -816,9 +816,9 @@ fn a_call_that_two_functions_reach_has_no_owner() {
     assert!(written(&file, &[site], true).contains("\"function\": null"));
 }
 
-/// The same with the other function out of the search. The level holds for the
-/// executions that enter at the function named, and the answer says that and
-/// why there may be others, in the text and in the JSON.
+/// The same with the other function out of the search. The answer says
+/// where the call was read from and why another function may have it, in the text
+/// and in the JSON.
 #[test]
 fn a_function_not_proven_the_only_one_is_said_beside_the_level() {
     let Entered {
@@ -831,7 +831,7 @@ fn a_function_not_proven_the_only_one_is_said_beside_the_level() {
     );
     let text = written(&file, &[site], false);
     let level = format!(
-        "    evidence: candidate for executions that enter at 0x{start:08x}; assumes known-addresses; \
+        "    evidence: candidate read from 0x{start:08x}; assumes known-addresses; \
          missing base-definition\n"
     );
     assert!(text.contains(&level), "{text}");
@@ -850,7 +850,7 @@ fn a_function_not_proven_the_only_one_is_said_beside_the_level() {
     let file = app.package.build();
     let text = written(&file, &[site], false);
     let owner = format!(
-        "    evidence: conditional for executions that enter at 0x{start:08x}; assumes known-addresses\n    function 0x{start:08x}\n"
+        "    evidence: conditional read from 0x{start:08x}; assumes known-addresses\n    function 0x{start:08x}\n"
     );
     assert!(text.contains(&owner), "{text}");
     let json = written(&file, &[site], true);
@@ -1219,7 +1219,7 @@ fn the_text_and_the_json_show_every_assumption() {
     let file = app.package.build();
     let text = written(&file, &[site], false);
     assert!(text.contains(
-        " and pass calls that may not return (returns); assumes abi-assumed, known-addresses\n"
+        ", past calls that may not return (returns); assumes abi-assumed, known-addresses\n"
     ));
     let json = written(&file, &[site], true);
     for line in [

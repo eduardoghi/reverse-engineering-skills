@@ -1320,7 +1320,7 @@ fn a_flow_that_a_limit_cuts_ends_vcall_with_2() {
         let file = File::new("rounds", &package.build());
         let (status, stdout, stderr) = told(&file, &["vcall", "{file}", &format!("{call:x}")]);
         let answer = if tables == 10 {
-            "evidence: candidate for "
+            "evidence: candidate read from "
         } else {
             "no owner was found for this address"
         };

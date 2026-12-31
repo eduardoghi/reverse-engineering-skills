@@ -17,17 +17,17 @@
 //! of it. A supposition is shown with the claim that needs it, the
 //! answer or the table that its object was read from.
 //!
-//! Three things of an answer are not suppositions. It speaks only of the
-//! executions that enter at the start of the function that it names, and of
-//! those that reach the call, which `reach` says when a call that may not
-//! return comes before. It takes the tables and the code as the files have
-//! them, so a program that writes over them is outside of it, even when the
-//! function of the call does it.
+//! Three things of an answer are not suppositions. It speaks of every execution
+//! that goes through the call, read from the start of the function that it
+//! names, and `reach` says when a call that may not return comes before. It
+//! takes the tables and the code as the files have them, so a program that
+//! writes over them is outside of it, even when the function of the call does
+//! it.
 //!
 //! The words for the function are those of `case`. When another function may
 //! have the call too, the answer says why beside the level, which stays, since
-//! it holds for the executions that enter at the function named. When two of
-//! them are known to have it, none is named and the answer is `unknown`.
+//! it was read from the start of the function named. When two of them are known
+//! to have it, none is named and the answer is `unknown`.
 //!
 //! A caller may refuse suppositions ([`VcallOptions::accepted`]). What rests
 //! on a refused one is taken away and named as missing, so refusing only

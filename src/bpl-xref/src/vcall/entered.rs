@@ -1,7 +1,7 @@
 //! Whether the file shows a way to a call past the start of its function.
 //!
-//! An answer holds for the executions that enter at the start of the function
-//! that it names, and the registers of its call are read from there. So the
+//! The registers of a call are read from the start of the function that its
+//! answer names, and the answer is about every execution of the call. So the
 //! code around the function is looked at for each answer that names targets
 //! ([`Analysis::entries_to`]), once for each function. An answer without
 //! targets states nothing of the register, and none is looked for.

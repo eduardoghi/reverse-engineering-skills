@@ -680,8 +680,8 @@ to one of them for sure only when `open` is empty, that is, when the line of the
 targets does not say that more may exist. `candidate` lists what the call may
 reach, without a proof that it reaches any of it. `unknown` has no table to look
 at, or one of a known class without the slot, and `incomplete` ran out of a
-quota. Every answer is about the executions that enter at the start of the
-function that it names and reach the call. When another function may have the
+quota. Every answer is about each execution that goes through the call, read
+from the start of the function that it names. When another function may have the
 call too, the answer says why.
 
 Inside a class constructor every answer that says something of the register

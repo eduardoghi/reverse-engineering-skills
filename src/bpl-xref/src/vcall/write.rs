@@ -384,10 +384,10 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
     // What the level holds for comes before anything else on its line.
     write!(out, "    evidence: {}", answer.level.as_str())?;
     if let Some(Function { start, .. }) = facts.function {
-        write!(out, " for executions that enter at 0x{:08x}", start.0)?;
+        write!(out, " read from 0x{:08x}", start.0)?;
         if !facts.reach.is_empty() {
             let reach = list(facts.reach.iter().map(Hypothesis::as_str));
-            write!(out, " and pass calls that may not return ({reach})")?;
+            write!(out, ", past calls that may not return ({reach})")?;
         }
     }
     let assumed = list(answer.assumed.names());
