@@ -6,7 +6,6 @@ nothing of the tool itself runs. Elsewhere only the text of the wrappers is chec
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +16,9 @@ from pathlib import Path
 
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 BIN = Path(__file__).resolve().parent.parent / "bin"
-EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "native" / "example" / "bin" / "example-tool.cmd"
+EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "native" / "example" / "bin" / "example-tool"
+# The default backend of a tool in Rust, unless it is listed here, as one that goes back to Python would be.
+DEFAULT, OTHER_DEFAULTS = "rust-or-python", {}
 
 
 def in_rust(name):
@@ -59,18 +60,19 @@ class Text(unittest.TestCase):
                 # and misses one that is cut in two.
                 self.assertLessEqual(len(text), 512)
 
-    def test_a_tool_in_rust_has_the_launcher_of_the_example(self):
-        """tests/native_example.py tests that launcher. Only the names and the default backend differ."""
-        def plain(text):
-            return re.sub(rb'native_default=[a-z-]+"', b'native_default="', text)
-
-        for path in BIN.glob("*.cmd"):
-            if in_rust(path.stem):
-                with self.subTest(path.stem):
-                    variable = path.stem.upper().replace("-", "_").encode()
-                    expected = EXAMPLE.read_bytes().replace(b"EXAMPLE_TOOL", variable)
-                    expected = expected.replace(b"example-tool", path.stem.encode())
-                    self.assertEqual(plain(path.read_bytes()), plain(expected))
+    def test_a_tool_in_rust_has_the_launchers_of_the_example(self):
+        """tests/native_example.py tests those launchers. Only the names and the default backend differ."""
+        launchers = [path for path in BIN.glob("*.cmd") if in_rust(path.stem)]
+        launchers += [path for path in BIN.iterdir()
+                      if path.is_file() and not path.suffix and b"/src/native/launch.sh" in path.read_bytes()]
+        for path in launchers:
+            with self.subTest(path.name):
+                name, default = path.stem, OTHER_DEFAULTS.get(path.stem, DEFAULT)
+                expected = EXAMPLE.with_name(EXAMPLE.name + path.suffix).read_bytes()
+                expected = expected.replace(b"launch example-tool rust ", f"launch example-tool {default} ".encode())
+                expected = expected.replace(b'native_default=rust"', f'native_default={default}"'.encode())
+                expected = expected.replace(b"EXAMPLE_TOOL", name.upper().replace("-", "_").encode())
+                self.assertEqual(path.read_bytes(), expected.replace(b"example-tool", name.encode()))
 
 
 if os.name == "nt":
