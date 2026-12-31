@@ -99,6 +99,12 @@ impl HypothesisSet {
         self.0 == 0
     }
 
+    /// Whether nothing else than [`Hypothesis::PrivateFrame`] is supposed. The dataflow lists that
+    /// one when no address of the frame got out, so the code of the function does not contradict it.
+    pub(in crate::dataflow) const fn is_of_the_frame(self) -> bool {
+        self.is_subset(HypothesisSet::of(Hypothesis::PrivateFrame))
+    }
+
     pub const fn len(self) -> u32 {
         self.0.count_ones()
     }

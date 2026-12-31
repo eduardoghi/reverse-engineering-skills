@@ -20,7 +20,11 @@
 //! only supposed to keep a register, a write through it is of the object of the reader when
 //! nothing changed the register between the two. Both have the same value then, whatever it is.
 //! For the place that an object was loaded from, that is only looked for in one block. A value
-//! that is known only under one is no write that says something.
+//! that is known only under one is no write that says something. [`Hypothesis::PrivateFrame`] alone
+//! is none of these ([`HypothesisSet::is_of_the_frame`]). It holds while no address of the frame
+//! got out, which already tells where an object is not.
+//!
+//! [`Hypothesis::PrivateFrame`]: crate::dataflow::Hypothesis::PrivateFrame
 
 use std::cell::Cell;
 
@@ -615,14 +619,14 @@ impl Read<'_> {
                 size: mem.size,
                 by: op as u32,
                 by_index,
-                sure: base.values.is_empty(),
+                sure: base.values.is_of_the_frame(),
             };
             let place = self.below_stack(place, closing, meter)?;
             touch.place = Some(self.without_addition(place, closing, meter)?);
         }
         touch.sure = mem.size != 0
             && happens(what)
-            && (!matches!(src, Some(Src::Reg(_))) || stored.values.is_empty());
+            && (!matches!(src, Some(Src::Reg(_))) || stored.values.is_of_the_frame());
         Ok(Some(touch))
     }
 
@@ -676,7 +680,7 @@ impl Read<'_> {
             })?;
         }
         Ok(match value.kind() {
-            Kind::Const(number) if value.hypotheses().is_empty() => Some(number),
+            Kind::Const(number) if value.hypotheses().is_of_the_frame() => Some(number),
             _ => None,
         })
     }
@@ -809,13 +813,16 @@ impl Read<'_> {
             }
             Ok(())
         })?;
-        Ok(match value {
-            Some(value) if value.hypotheses().is_empty() => match value.kind() {
-                Kind::Const(value) => Some(WrittenValue::Address(value)),
-                _ => Some(WrittenValue::Unknown),
-            },
-            _ => None,
-        })
+        Ok(value.and_then(|value| match value.kind() {
+            Kind::Const(number) if value.hypotheses().is_of_the_frame() => {
+                Some(WrittenValue::Address(number))
+            }
+            // It can be a value that the frame kept.
+            _ => value
+                .hypotheses()
+                .is_empty()
+                .then_some(WrittenValue::Unknown),
+        }))
     }
 
     /// Whether the origins of the definitions of `value` say all that is known of it.
@@ -937,7 +944,7 @@ impl Read<'_> {
         for (site, origin) in origins {
             let is_cell = match origin {
                 Origin::Cell { .. } => true,
-                Origin::Held { entry, .. } if entry.values.is_empty() => continue,
+                Origin::Held { entry, .. } if entry.values.is_of_the_frame() => continue,
                 Origin::Held { .. } | Origin::Stored { .. } | Origin::Unfollowed(_) => false,
                 _ => continue,
             };
@@ -1001,7 +1008,7 @@ impl Read<'_> {
             return Ok(None);
         }
         let [_, stored] = self.look(before, closing, meter)?;
-        let is_one = matches!(stored.from, Definitions::One(_)) && stored.values.is_empty();
+        let is_one = matches!(stored.from, Definitions::One(_)) && stored.values.is_of_the_frame();
         Ok(is_one.then_some(stored))
     }
 
@@ -1077,7 +1084,7 @@ impl Read<'_> {
                 disp: place.disp.wrapping_add(step),
                 by: op as u32,
                 by_index: false,
-                sure: from.values.is_empty(),
+                sure: from.values.is_of_the_frame(),
                 ..place
             };
         }
@@ -1104,7 +1111,7 @@ impl Read<'_> {
                 disp: place.disp.wrapping_add(disp),
                 by: op as u32,
                 by_index: false,
-                sure: from.values.is_empty(),
+                sure: from.values.is_of_the_frame(),
                 ..place
             },
             _ => place,
@@ -1269,10 +1276,12 @@ impl Ways<'_, '_> {
     /// frame kept what the function received.
     fn root(&self, site: DefSite, meter: &mut FlowMeter<'_, '_>) -> Result<DefSite, Stop> {
         Ok(match self.origin(site, meter)? {
-            Some(Origin::Held { entry, .. }) if entry.values.is_empty() => match entry.from {
-                Definitions::One(entry) => entry,
-                _ => site,
-            },
+            Some(Origin::Held { entry, .. }) if entry.values.is_of_the_frame() => {
+                match entry.from {
+                    Definitions::One(entry) => entry,
+                    _ => site,
+                }
+            }
             _ => site,
         })
     }
@@ -1286,9 +1295,10 @@ impl Ways<'_, '_> {
     ) -> Result<Option<(Spot, bool)>, Stop> {
         Ok(match self.origin(site, meter)? {
             Some(Origin::Load { base, disp }) => match base.from {
-                Definitions::One(from) => {
-                    Some(((self.root(from, meter)?, disp), base.values.is_empty()))
-                }
+                Definitions::One(from) => Some((
+                    (self.root(from, meter)?, disp),
+                    base.values.is_of_the_frame(),
+                )),
                 _ => None,
             },
             _ => None,
@@ -1372,7 +1382,7 @@ impl Ways<'_, '_> {
     ) -> Result<bool, Stop> {
         self.room.found.clear();
         self.room.through.clear();
-        let near = (!base.values.is_empty()).then_some(op);
+        let near = (!base.values.is_of_the_frame()).then_some(op);
         let Definitions::One(base) = base.from else {
             return Ok(false);
         };

@@ -760,6 +760,44 @@ fn a_repeated_write_of_one_dword_denies_the_class() {
     }
 }
 
+/// What the function received and kept in its frame is still that after a write in the object.
+#[test]
+fn an_object_kept_in_the_frame_can_be_denied() {
+    // push ebp; mov ebp, esp; sub esp, 8; mov [ebp-4], eax; mov eax, [ebp-4]; `write`;
+    // mov eax, [ebp-4]; the call by the table; leave
+    let made = |write: Vec<Code<'static>>| {
+        let start = &[
+            0x55, 0x8b, 0xec, 0x83, 0xec, 8, 0x89, 0x45, 0xfc, 0x8b, 0x45, 0xfc,
+        ];
+        let read = Bytes(&[0x8b, 0x45, 0xfc]);
+        [
+            vec![Bytes(start)],
+            write,
+            vec![read, TABLE, BY_EDX, Bytes(&[0xc9]), RET],
+        ]
+        .concat()
+    };
+    assert_denied("by the place", |cells| {
+        made(put_table(cells.vmts[2]).to_vec())
+    });
+    // mov ecx, address; mov [ebp-8], ecx; mov dword [eax+4], 0; mov ecx, [ebp-8]; mov [eax], ecx
+    let by_places = |at: u32| {
+        let between = &[
+            0x89, 0x4d, 0xf8, 0xc7, 0x40, 4, 0, 0, 0, 0, 0x8b, 0x4d, 0xf8, 0x89, 0x08,
+        ];
+        made(vec![Address(0xb9, at), Bytes(between)])
+    };
+    assert_denied("both by places", |cells| by_places(cells.vmts[2]));
+    let assumed = ["declared-types", "private-locals"];
+    assert_kept("the same class", &assumed, &[0, 1], |cells| {
+        by_places(cells.vmts[0])
+    });
+    assert_kept("another field", &assumed, &[0, 1], |cells| {
+        // mov dword [eax+4], address
+        made(vec![Bytes(&[0xc7, 0x40]), Address(4, cells.vmts[2])])
+    });
+}
+
 /// A `push` writes in the object when ESP got an address there.
 #[test]
 fn a_push_in_the_object_denies_its_class() {
