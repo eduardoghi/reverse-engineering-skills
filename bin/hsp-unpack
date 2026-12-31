@@ -1793,6 +1793,13 @@ def is_changed(before, now):
     return any(getattr(before, field) != getattr(now, field) for field in CHANGE_FIELDS)
 
 
+def is_recent(release):
+    """Whether the files without a name of this Linux get the umask. Before 6.0 they didn't on a file system without
+    ACLs, which would leave a new file more open than one written under its name."""
+    major = release.split(".")[0]
+    return major.isdigit() and int(major) >= 6
+
+
 def write_all(descriptor, data):
     view = memoryview(data)
     while view:
@@ -1892,28 +1899,47 @@ class OutputFolder:
         """The descriptor and the state of the file at name, or None if there is none."""
         try:
             # Looked at before it is opened, since opening a device can act on it.
-            self._require_file(self._stat(name), path)
+            self._require_replaced(self._stat(name), path)
         except FileNotFoundError:
             return None
         # Without creating or cutting it, this asks for what writing over it would, which a read-only file, one of
-        # another user and a running program refuse.
-        old = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=self.folder)
+        # another user and a running program refuse. A pipe that took the place of the file doesn't block.
+        try:
+            old = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=self.folder)
+        except BlockingIOError:
+            # Another program has a lease on it, as a file server does, and has to give it up.
+            if not hasattr(os, "O_PATH"):
+                raise
+            old = self._open_leased(name, path)
         try:
             info = os.fstat(old)
-            self._require_file(info, path)
+            self._require_replaced(info, path)
             if os.path.samestat(info, self.source):
                 raise input_as_output(path)
-            if is_planted(os.fstat(self.folder), info, os.geteuid()):
-                raise not_written_over(path, "a file of another user in a shared sticky folder")
         except BaseException:
             os.close(old)
             raise
         return old, info
 
+    def _require_replaced(self, info, path):
+        self._require_file(info, path)
+        if is_planted(os.fstat(self.folder), info, os.geteuid()):
+            raise not_written_over(path, "a file of another user in a shared sticky folder")
+
+    def _open_leased(self, name, path):
+        """Open a file for writing once its lease is given up, as writing in place waits for. The file is found first
+        without opening it, so nothing that takes its place, such as a pipe, is waited for."""
+        found = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=self.folder)
+        try:
+            self._require_file(os.fstat(found), path)
+            return os.open(f"/proc/self/fd/{found}", os.O_WRONLY | os.O_NOCTTY)
+        finally:
+            os.close(found)
+
     def _write_unnamed(self, name, path, data):
         """Write a new file that has no name until it is complete, so a kill leaves nothing of it. Return False where
-        there is no such file, such as on NFS, vfat, a kernel before 3.11 or without /proc."""
-        if not hasattr(os, "O_TMPFILE"):
+        there is no such file, such as on NFS, vfat, Linux before 6.0 or without /proc."""
+        if not hasattr(os, "O_TMPFILE") or not is_recent(os.uname().release):
             return False
         try:
             new = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o666, dir_fd=self.folder)

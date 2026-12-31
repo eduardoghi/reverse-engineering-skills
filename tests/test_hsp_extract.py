@@ -154,6 +154,9 @@ class StepCase(ExtractCase):
 
 
 
+HAS_UNNAMED_FILES = hasattr(os, "O_TMPFILE") and hsp.is_recent(os.uname().release)
+
+
 def without_unnamed_files():
     """Act as a system without O_TMPFILE, where a new file is written under a temporary name."""
     if not hasattr(os, "O_TMPFILE"):
@@ -185,6 +188,13 @@ class Rules(unittest.TestCase):
             with self.subTest(mode=oct(mode), folder=folder_owner, file=file_owner, user=user):
                 folder = SimpleNamespace(st_mode=mode, st_uid=folder_owner)
                 self.assertIs(hsp.is_planted(folder, SimpleNamespace(st_uid=file_owner), user), planted)
+
+    def test_files_without_a_name_need_linux_6(self):
+        for release, recent in (("6.0.0", True), ("7.3.8-arch1-1", True), ("10.1", True), ("5.19.17", False),
+                                ("5.15.167.4-microsoft-standard-WSL2", False), ("4.18.0-553.el8.x86_64", False),
+                                ("", False), ("unknown", False)):
+            with self.subTest(release):
+                self.assertIs(hsp.is_recent(release), recent)
 
     def test_every_change_of_a_file_is_seen(self):
         before = dict.fromkeys(("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns",
@@ -382,6 +392,29 @@ if os.name != "nt":
             self.file.write_bytes(OLD)
             self.assertEqual(self.extract()[0], 0)
             self.assertEqual(self.file.read_bytes(), NEW)
+
+        if sys.platform == "linux":
+            def test_file_with_a_lease_is_replaced_once_it_is_given_up(self):
+                self.file.write_bytes(OLD)
+                # A read lease, which opening to write breaks, as a file server has on a file that a client reads.
+                code = ("import fcntl, os, signal, sys\n"
+                        "signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGIO])\n"
+                        "file = os.open(sys.argv[1], os.O_RDONLY)\n"
+                        "fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_RDLCK)\n"
+                        "print('leased', flush=True)\n"
+                        "signal.sigwait([signal.SIGIO])\n"
+                        "fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_UNLCK)\n"
+                        "print('given up', flush=True)\n")
+                holder = subprocess.Popen([sys.executable, "-c", code, str(self.file)], stdout=subprocess.PIPE, text=True)
+                self.addCleanup(holder.wait)
+                self.addCleanup(holder.stdout.close)
+                self.addCleanup(holder.kill)
+                self.assertEqual(holder.stdout.readline(), "leased\n")
+                status, _, err = self.extract()
+                self.assertEqual((status, err), (0, ""))
+                self.assertEqual(holder.stdout.readline(), "given up\n")
+                self.assertEqual(self.file.read_bytes(), NEW)
+                self.assert_no_leftover()
 
         def test_folder_given_through_a_link_is_followed(self):
             link = self.base / "link"
@@ -615,6 +648,24 @@ if hasattr(os, "listxattr"):
                 self.assertEqual(self.inside()[0], 0)
             self.assertEqual(os.getxattr(self.file, "user.given-by-the-folder"), b"yes")
 
+        if hasattr(os, "O_PATH"):
+            def test_pipe_that_takes_the_place_of_a_leased_file_is_not_waited_for(self):
+                self.file.write_bytes(OLD)
+                real = os.open
+
+                def leased(path, flags, *args, **kwargs):
+                    if path == "b.bin" and flags & os.O_NONBLOCK:
+                        self.file.unlink()
+                        os.mkfifo(self.file)
+                        raise BlockingIOError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+                    return real(path, flags, *args, **kwargs)
+
+                with mock.patch.object(hsp.os, "open", leased):
+                    result = self.inside()
+                self.assert_refused(result)
+                self.assertIn("a pipe", result[2])
+                self.assert_no_leftover()
+
         def test_temporary_name_that_cannot_be_removed_ends_with_2(self):
             real = os.unlink
 
@@ -769,7 +820,7 @@ if hasattr(os, "listxattr"):
                     "sys.exit(hsp.main())\n")
             for number, is_new in ((signal.SIGTERM, False), (signal.SIGHUP, False), (signal.SIGKILL, False),
                                    (signal.SIGTERM, True), (signal.SIGKILL, True)):
-                if is_new and not hasattr(os, "O_TMPFILE"):
+                if is_new and not HAS_UNNAMED_FILES:
                     continue
                 with self.subTest(number.name, is_new=is_new):
                     out = Path(tempfile.mkdtemp(dir=self.base))
@@ -789,9 +840,18 @@ if hasattr(os, "listxattr"):
                     self.assertRegex(left[0], r"^\.hsp-unpack-\d+-0\.part$")
 
 
-if hasattr(os, "O_TMPFILE"):
+if HAS_UNNAMED_FILES:
     class UnnamedFileSteps(StepCase):
         """New files without a name, on Linux. They don't run the executable."""
+
+        def test_old_linux_writes_a_new_file_under_a_temporary_name(self):
+            seen = []
+            old = os.uname_result(("Linux", "host", "5.15.0", "#1", "x86_64"))
+            with mock.patch.object(hsp.os, "uname", return_value=old), \
+                    self.before(hsp.os, "write", lambda: seen.extend(os.listdir(self.out))):
+                self.assertEqual(self.inside()[0], 0)
+            self.assertEqual(seen, [f".hsp-unpack-{os.getpid()}-0.part"])
+            self.assertEqual(os.listdir(self.out), ["b.bin"])
 
         def test_new_file_has_no_name_while_it_is_written(self):
             seen = []
