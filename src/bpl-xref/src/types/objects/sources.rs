@@ -246,7 +246,7 @@ impl Objects<'_> {
         trace: &Trace,
         asked: usize,
         budget: &mut Budget,
-    ) -> Result<Option<(Va, HypothesisSet)>> {
+    ) -> Result<Option<(Va, Option<HypothesisSet>)>> {
         let why = TypeEvidence::Unknown(Unknown::ChangedPlace);
         let (true, Ok(value)) = (self.get(asked).evidence() == why, &trace.asked()[asked]) else {
             return Ok(None);

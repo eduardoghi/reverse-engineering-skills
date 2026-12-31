@@ -211,6 +211,8 @@ fn a_number_left_by_an_unknown_stack_pointer_leaves_nothing_supposed() {
     ] {
         let (seen, text, cut) = around(&[UNKNOWN_CALL], &code, &[]);
         assert_eq!((seen.level, cut), (level, 0), "{code:02x?} {text}");
+        let told = text.contains(" writes at a place of the frame that is not known, and may");
+        assert_eq!(told, level == "candidate", "{text}");
     }
     // more values than a summary holds
     let far = (0..=MOST_LEFT as u32).map(|at| (KEPT + 4 * at, 5));

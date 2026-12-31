@@ -473,7 +473,7 @@ pub(super) enum Needs {
     Interface(&'static str),
     /// Nothing gives it one, since the callee of the call at the address left another value in the
     /// place of the frame that it came from, if the hypotheses hold.
-    Left(Va, HypothesisSet),
+    Left(Va, Option<HypothesisSet>),
     /// This, which has a pass of its own.
     Later(Open),
     /// A quota left it unread.

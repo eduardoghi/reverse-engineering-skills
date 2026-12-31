@@ -354,19 +354,22 @@ impl Second {
                     continue;
                 }
                 Needs::Left(call, rests) => {
-                    let rests = Assumptions {
-                        values: rests,
+                    let assumed = Assumptions {
+                        values: rests.unwrap_or(crate::dataflow::HypothesisSet::EMPTY),
                         ..Assumptions::default()
                     };
-                    let under = match rests.is_empty() {
+                    let under = match assumed.is_empty() {
                         true => String::new(),
-                        false => format!("under {}, ", super::joined(rests.names())),
+                        false => format!("under {}, ", super::joined(assumed.names())),
                     };
-                    let text = format!(
-                        "{under}the call at 0x{:08x} left another value in the frame, where the \
-                         object was",
-                        call.0
-                    );
+                    let what = match rests {
+                        Some(_) => "left another value in the frame, where the object was",
+                        None => {
+                            "writes at a place of the frame that is not known, and may have \
+                             changed where the object was"
+                        }
+                    };
+                    let text = format!("{under}the call at 0x{:08x} {what}", call.0);
                     let text = tracer.trace.push_text(&text, analysis.budget())?;
                     self.sites[one.at].1 = Outcome::Told(text);
                     continue;

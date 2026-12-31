@@ -12,6 +12,7 @@
 //! | a push or a call with an unknown ESP | stays, with `StackBelowLocals`, unless the function gave its space back |
 //! | a call whose callee leaves a known value there | [`LocalSite::Left`] |
 //! | a call whose callee leaves more than its summary holds | [`LocalSite::Cut`] |
+//! | a call whose callee writes above its arguments, by an ESP that nobody can tell | [`LocalSite::Lost`] |
 //! | a write through an address that is not of the frame, or a call | [`LocalSite::Touched`] when exposed, and otherwise stays, with `PrivateLocals` |
 //! | a call, after a push wrote it | [`LocalSite::Touched`], since it may be an argument |
 //! | a handler starts | [`LocalSite::HandlerEntry`] |
@@ -83,6 +84,9 @@ pub(crate) enum LocalSite {
     /// The callee of the call at the address may have changed it, in a place that the limit left out
     /// of its summary. The address has 32 bits, as in `Left`.
     Cut(u32, CfgResource),
+    /// The callee of the call at the address may have changed it, since it writes in the stack of the
+    /// function, which does not know its own ESP there. The address has 32 bits, as in `Left`.
+    Lost(u32),
     /// The instruction at the address may have changed some of them.
     Touched(Va),
 }
@@ -444,6 +448,7 @@ impl<'a> Frame<'a> {
                 EventKind::Call { cut: Some(by), .. } => {
                     site = LocalSite::Cut(at.0 as u32, by);
                 }
+                EventKind::Call { anywhere: true, .. } => site = LocalSite::Lost(at.0 as u32),
                 _ => {}
             }
         }

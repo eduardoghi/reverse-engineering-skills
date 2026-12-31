@@ -238,7 +238,7 @@ impl Track {
             LocalSite::Stored(va, _) | LocalSite::Touched(va) => {
                 self.ran.get(&known.sites[&va]).map(|&(at, ..)| at)
             }
-            LocalSite::Left(va, _) | LocalSite::Cut(va, _) => {
+            LocalSite::Left(va, _) | LocalSite::Cut(va, _) | LocalSite::Lost(va) => {
                 let site = known.sites[&Va(va.into())];
                 self.ran.get(&site).map(|&(at, ..)| at)
             }
