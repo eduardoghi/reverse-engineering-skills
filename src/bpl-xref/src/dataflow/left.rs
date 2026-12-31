@@ -4,7 +4,7 @@
 //! denies that when, on every path to every return, the last value of a place is a known number or
 //! something that it received, with a known number added to it.
 //! The places are the dwords at a distance from what a register or a stack argument had at the
-//! entry, and from ESP above the return address.
+//! entry, and from ESP above the return address. A wider write is one in each of its dwords.
 //!
 //! What may have changed a place takes it out. That is a call, a write through an address that is
 //! not told by the same register or argument, one of other than a whole dword, one that may not
@@ -69,7 +69,7 @@ pub enum Put {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Write {
     pub disp: i32,
-    /// How many bytes it changes, the fewest when the paths differ.
+    /// How many bytes it changes from there, in each dword the fewest when the paths differ.
     pub size: u8,
     /// The dword that it leaves. `None` when it is one of some numbers, no dword, or what an
     /// instruction that only writes puts there.
@@ -167,6 +167,44 @@ struct Touch {
     /// The load that gave the address of a place of [`Received::Record`], if that is what it read,
     /// and the one that gave a value of it.
     records: [Option<u32>; 2],
+}
+
+impl Touch {
+    /// It by the dwords that it changes for certain, each one a place, so that another write over one
+    /// of them leaves the others. One that may not change them stays whole.
+    fn dwords(self) -> impl Iterator<Item = Self> {
+        let place = self.place.filter(|_| self.value.is_some());
+        let size = if place.is_some() { self.size } else { 0 };
+        let dwords = (0..size.max(1)).step_by(DWORD.into());
+        dwords.map(move |from| match place {
+            Some(Place { base, disp }) => {
+                let disp = disp.wrapping_add(from.into());
+                Self {
+                    place: Some(Place { base, disp }),
+                    size: DWORD.min(size - from),
+                    ..self
+                }
+            }
+            None => self,
+        })
+    }
+}
+
+/// The most places that `op` writes in, by its dwords.
+fn most_places(op: &Op) -> usize {
+    let size = match *op {
+        _ if !touches(op) => return 0,
+        Op::Store { mem, .. }
+        | Op::XchgMem { mem, .. }
+        | Op::Generic {
+            store: Some(mem), ..
+        }
+        | Op::Pop {
+            store: Some(mem), ..
+        } => mem.size,
+        _ => DWORD,
+    };
+    usize::from(size.div_ceil(DWORD).max(1))
 }
 
 /// What the writes of known values leave in a place.
@@ -282,7 +320,7 @@ pub(super) fn left(
     sets: &Sets,
     summaries: &[CallSummary],
 ) -> Result<Left, Exhaustion> {
-    let stores = program.ops.iter().filter(|op| touches(op)).count();
+    let stores = program.ops.iter().map(most_places).sum::<usize>();
     charge_budget(budget, program.ops.len() as u64)?;
     if stores == 0 {
         return Ok(Left::NOTHING);
@@ -322,7 +360,7 @@ pub(super) fn left(
                 if touches(op)
                     && let Some(touch) = touch(&state, &near, op, site, at as u32, &mut cx)?
                 {
-                    touched.push(touch);
+                    touched.extend(touch.dwords());
                 }
                 near.step(&state, op);
                 transfer::apply(&mut state, op, site, &mut cx)?;
@@ -335,6 +373,7 @@ pub(super) fn left(
                 return Ok(Left::NOTHING);
             }
         }
+        debug_assert!(touched.len() <= stores, "more places than were reserved");
         records.settle(budget, &mut touched)?;
         let mut places: Vec<Place> = Vec::with_capacity(stores);
         let known = touched.iter().filter(|touch| touch.value.is_some());
@@ -380,6 +419,16 @@ pub(super) fn left(
             let count = usize::from(left.count);
             debug_assert!(count == 0 || left.base == place.base);
             left.base = place.base;
+            // The next bytes of a write that tells no value, as of a wider one, are of the same.
+            if let Some(last) = left.writes[..count].last_mut()
+                && last.value.is_none()
+                && value.is_none()
+                && i64::from(last.disp) + i64::from(last.size) == i64::from(place.disp)
+                && let Some(all) = last.size.checked_add(size)
+            {
+                last.size = all;
+                continue;
+            }
             if count == MOST_LEFT {
                 left.cut = Some(CEILING);
                 break;

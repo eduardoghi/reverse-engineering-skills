@@ -2714,6 +2714,75 @@ fn a_body_tells_what_it_only_writes_by_esp_and_by_ebp() {
     assert_eq!(left(&paths.concat()), least);
 }
 
+/// A write of more than a dword leaves each of its dwords, whatever another write does to the others,
+/// and the order of the paths says nothing.
+#[test]
+fn a_body_tells_each_dword_of_a_wider_write() {
+    let left = |bytes: &[&[u8]]| {
+        let left = one(&mut Pe::new(), CALLEE, &bytes.concat()).summary().left;
+        assert_eq!(left.cut(), None);
+        let writes = left.writes().iter();
+        writes
+            .map(|one| (one.disp, one.size, one.value))
+            .collect::<Vec<_>>()
+    };
+    let movq: &[u8] = &[0x66, 0x0f, 0xd6, 0x40, 8]; // movq [eax+8], xmm0
+    let dword: &[u8] = &[0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    let second: &[u8] = &[0xc7, 0x40, 12, 5, 0, 0, 0]; // mov dword [eax+12], 5
+    let ret: &[u8] = &[0xc3];
+    let cases: [(&str, &[&[u8]], Vec<_>); 5] = [
+        ("a dword after it", &[movq, dword, ret], vec![(8, 8, None)]),
+        (
+            "a byte after it",
+            // mov byte [eax+8], 0
+            &[movq, &[0xc6, 0x40, 8, 0], ret],
+            vec![(8, 1, None), (12, 4, None)],
+        ),
+        (
+            "a load after it",
+            // mov ecx, [edx]; mov [eax+8], ecx
+            &[movq, &[0x8b, 0x0a, 0x89, 0x48, 8], ret],
+            vec![(12, 4, None)],
+        ),
+        (
+            "16 bytes",
+            // movups [eax+8], xmm0
+            &[&[0x0f, 0x11, 0x40, 8], ret],
+            vec![(8, 16, None)],
+        ),
+        (
+            "10 bytes",
+            // fstp tbyte [eax+8]
+            &[&[0xdb, 0x78, 8], ret],
+            vec![(8, 10, None)],
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        assert_eq!(left(bytes), expected, "{name}");
+    }
+    // test edx, edx; je over the first one and a jmp over the other
+    let either = |one: &[&[u8]], other: &[&[u8]]| {
+        let (one, other) = (one.concat(), other.concat());
+        let over = [0x85, 0xd2, 0x74, one.len() as u8 + 2];
+        left(&[&over, &one, &[0xeb, other.len() as u8], &other, ret])
+    };
+    for (other, expected) in [
+        (&[dword][..], vec![(8, 4, None)]),
+        (&[dword, second], vec![(8, 8, None)]),
+    ] {
+        assert_eq!(either(&[movq], other), expected);
+        assert_eq!(either(other, &[movq]), expected);
+    }
+    // A number next to it keeps its own size.
+    let after: &[u8] = &[0x66, 0x0f, 0xd6, 0x40, 12]; // movq [eax+12], xmm0
+    let number = (8, 4, Some(Put::Number(5)));
+    assert_eq!(left(&[dword, after, ret]), [number, (12, 8, None)]);
+    // movups [eax+disp], xmm0, over more dwords than a routine is told to leave
+    let store = |at: u32| [&[0x0f, 0x11, 0x80][..], &(16 * at).to_le_bytes()].concat();
+    let many: Vec<u8> = (0..15).flat_map(store).collect();
+    assert_eq!(left(&[&many, ret]), [(0, 240, None)]);
+}
+
 /// A write by `fs` that is of no exception frame of the flow keeps the body from being exact. What
 /// it leaves is told when it returns with no frame linked.
 #[test]
