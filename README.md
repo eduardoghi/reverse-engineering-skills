@@ -122,8 +122,8 @@ and game files. New skills get added as they're needed.
   Windows on x86-64. In a clone of the development repository, and in any copy on macOS or ARM, build it
   as described under Setup. `bin/go-inspect` runs that executable and never builds or downloads anything.
 
-The Python scripts other than `bpl-xref` write UTF-8 on every system, unless `PYTHONIOENCODING` asks for
-another encoding, and exit with status 141 when the reader of the output, such as `head`, stops early.
+The scripts other than `bpl-xref` write UTF-8 on every system, and exit with status 141 when the reader of the
+output, such as `head`, stops early. Those in Python take another encoding from `PYTHONIOENCODING`.
 
 ## Setup
 
@@ -132,8 +132,8 @@ There are two repositories:
 - [reverse-engineering-skills](https://github.com/eduardoghi/reverse-engineering-skills) is where the
   development happens. It has the source, the tests, the issues and the pull requests, and no executables.
 - [reverse-engineering-skills-dist](https://github.com/eduardoghi/reverse-engineering-skills-dist) only holds the
-  releases. Each one has the plugin as it was in a commit of the development repository, plus the executables of
-  `go-inspect` for Linux and Windows on x86-64. Nothing is developed there.
+  releases. Each one has the plugin as it was in a commit of the development repository, plus the executables that
+  it runs on Linux and Windows on x86-64, which `bin/native/release.json` lists. Nothing is developed there.
 
 Install the plugin from the release repository, as below. A copy that was installed from the address of the
 development repository still works and gets the same releases with the same update commands, so there is no need to
@@ -291,10 +291,9 @@ bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
 
 #### Windows
 
-Windows runs a script by its extension and ignores the `#!` line, so each script in `bin/` has a `.cmd` next to
-it that runs it with `python` (or `bash`, for `java-decompile`). The scripts run by name once `bin\` is on
-`PATH`, which the plugin already does. They need `python` on `PATH` for Python 3, and `java-decompile` needs Git
-Bash. Paths with spaces work when a wrapper runs by name or from a program. Through `cmd /c`, put the
+Windows runs a script by its extension and ignores the `#!` line, so each tool in `bin/` has a `.cmd` next to
+it that runs it. The tools run by name once `bin\` is on `PATH`, which the plugin already does. Those in Python
+need `python` on `PATH` for Python 3, and `java-decompile` needs Git Bash. Paths with spaces work when a wrapper runs by name or from a program. Through `cmd /c`, put the
 whole command in a second pair of quotes, as in `cmd /s /c ""C:\some dir\bin\go-inspect.cmd" info "C:\a b\app.exe""`,
 because `cmd /c` drops the first and the last quote of the line otherwise.
 
@@ -396,8 +395,9 @@ Requirements for `delphi-bpl`:
 Requirements for `unreal-engine`:
 
 - The .NET 10 SDK to build CUE4Parse and the small exporter the skill shows
-- `kismet-trace`, below, and `ue-locres` and `ue-save`, which need only Python 3. `ue-save` needs the
-  Oodle library the exporter downloads for Oodle-compressed saves
+- `ue-locres`, which needs only Python 3
+- `kismet-trace`, below
+- `ue-save`, which needs only Python 3, and the Oodle library the exporter downloads for Oodle-compressed saves
 
 Requirements for `dotnet-decompile`:
 
@@ -419,7 +419,11 @@ Requirements for `inno-unpack`:
 - Optional, `xxhash` to verify the files of a modified build, which are otherwise written but reported
   as not verified
 
-Requirements for `nsis-script` and `hsp-unpack`:
+Requirements for `nsis-script`:
+
+- Python 3, standard library only
+
+Requirements for `hsp-unpack`:
 
 - Python 3, standard library only
 
