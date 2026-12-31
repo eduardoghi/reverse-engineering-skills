@@ -14,8 +14,8 @@ use windows_sys::Win32::Security::{
     RevertToSelf,
 };
 
-/// Whether the tests may make accounts, which a variable says. In CI it has to be there, so that they
-/// are never left out without anyone seeing it.
+/// Whether the tests may change the machine, as with accounts and virtual disks, which a variable says.
+/// In CI it has to be there, so that they are never left out without anyone seeing it.
 pub fn are_allowed() -> bool {
     let is_set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let is_allowed = is_set("HSP_UNPACK_ACCOUNT_TESTS");

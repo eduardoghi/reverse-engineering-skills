@@ -71,22 +71,30 @@ gives a new file stays. In a user namespace, an owner or group that isn't mapped
 a file, and two of them look the same. DIR is opened once, so swapping it or a folder above it
 sends no file elsewhere, and extract ends with 2 when DIR moved.
 
-On Windows, a replaced file keeps its owner, group, ACL, integrity label, hidden, system and not
-indexed attributes, compression, streams and creation time, or isn't replaced. Its new content is
-written to a temporary file that has that owner and ACL from the start and that nobody else can open
-until it is in place, so nobody who is kept out of the old one can read it. Windows only lets a file
-belong to who extracts or to a group that can own files, as an elevated administrator has, so a file
-of someone else is refused even when it can be written to, and so is a file of Administrators
-without elevation. A file that Windows encrypts (EFS) is refused too, and so is one that isn't
-encrypted in a folder that is, since the new one would be. The audit entries are the ones that the
-folder gives. The process trust labels, the access filters, the extended attributes of NTFS, the
-object identifier, the short name and attributes such as archive, temporary, offline and pinned
-aren't kept or can change. None of this is told. DIR and the folders above it can't be renamed while
-extract runs, and a folder for which Windows gives no final path, as on some RAM disks and network
-shares, is refused.
+On Windows, a replaced file keeps its owner, group, DACL, hidden, system and not indexed attributes,
+compression, streams and creation time, or isn't replaced. Its new content is written to a temporary
+file that has that owner and DACL from the start and that nobody else can open until it is in place,
+so nobody who is kept out of the old one can read it. Windows only lets a file belong to who extracts
+or to a group that can own files, as an elevated administrator has, so a file of someone else is
+refused even when it can be written to, and so is a file of Administrators without elevation. A file
+that Windows encrypts (EFS) is refused too, and so is one that isn't encrypted in a folder that is,
+since the new one would be. The extended attributes of NTFS, the object identifier, the short name and
+attributes such as archive, temporary, offline and pinned aren't kept or can change. None of this is
+told. DIR and the folders above it can't be renamed while extract runs, and a folder for which Windows
+gives no final path, as on some RAM disks and network shares, is refused.
 
-An owner or content of the old file that changes right before the replacement ends extract with 2,
-with the new file in place, and so does an old file that Windows doesn't tell about any more then.
+A file with a SACL is refused, since its audit entries can't be read without a privilege. That is also
+one with an integrity label, as in AppData\\LocalLow and each that a process of low integrity made, and
+one with the audit entries that the folder gives. The SACL is seen on NTFS, on ReFS and on a share of
+Windows, while a Samba server doesn't show it, so there the audit entries are lost and not told.
+Deleting such a file lets extract write it, but the new one only gets what the folder gives, which can
+open a restricted file to others, and the owner, DACL and streams of the old one are gone.
+
+An owner, a SACL or content of the old file that changes right before the replacement ends extract
+with 2, with the new file in place, and so does an old file that Windows doesn't tell about any more
+then. FAT, exFAT, some network folders and others don't replace a file that is open, so there the old
+file is looked at for the last time right before it is closed, and a change between that and the
+replacement is lost and not told.
 
 After SIGKILL or a loss of power, a .hsp-unpack-*.part file can be left where a file was being
 replaced, and for a new file too where the system has no file without a name. It can be deleted. On

@@ -9,6 +9,10 @@
 //! gives, which has to be what the old one has. An old file whose owner or access list a new one can't
 //! get is left as it was.
 //!
+//! The audit entries take a privilege to read and to give, which isn't asked for. Without it, NTFS, ReFS
+//! and a share of Windows still tell that a file has a list for them. An old file with one is left as it
+//! was, since a new one only gets the audit entries of the folder. Samba doesn't tell.
+//!
 //! The temporary file stays open and shared with nobody until it has its name, and it is renamed and
 //! removed by its handle. So nobody opens it before it is in place, and no other file is taken for
 //! it. `ReplaceFileW` isn't used, because it adds what the folder gives now to the access list of the
@@ -146,6 +150,11 @@ impl Folder {
             return Err(in_the_way("a file that Windows encrypts"));
         }
         let security = security(&held).map_err(|error| not_kept(ACCESS, error))?;
+        if let Some(security) = &security
+            && security.can_be_audited()
+        {
+            return Err(may_be_audited(security));
+        }
         Ok(Some(Old {
             found,
             security,
@@ -280,7 +289,7 @@ fn give_list(file: &File, old: &Old) -> io::Result<bool> {
     let Some(old) = &old.security else {
         return Ok(true);
     };
-    let has_it = || matches!(security(file), Ok(Some(now)) if now == *old);
+    let has_it = || matches!(security(file), Ok(Some(now)) if now.is_same_access(old));
     if has_it() {
         return Ok(true);
     }
@@ -377,12 +386,18 @@ fn place_new(file: &File, path: &Path) -> io::Result<()> {
 fn place_over(file: &File, path: &Path, old: Old) -> io::Result<io::Result<()>> {
     match rename(file, path, Over::Open) {
         // As on FAT and on a network share. There the old file can't be open, not even here.
-        Err(error) if is_not_supported(&error) => {
-            drop(old);
-            rename(file, path, Over::Closed).map(Ok)
-        }
+        Err(error) if is_not_supported(&error) => place_over_closed(file, path, old).map(Ok),
         placed => placed.map(|()| check_last_moment(file, &old)),
     }
+}
+
+/// Puts a file in the place of the old one where that can't be open. Once it is closed nothing is known
+/// about it any more, so what changes from here on is lost and not told. The last look is right before,
+/// which leaves only the calls that close the old file and rename the new one.
+fn place_over_closed(file: &File, path: &Path, old: Old) -> io::Result<()> {
+    check_is_unchanged(path, &old)?;
+    drop(old);
+    rename(file, path, Over::Closed)
 }
 
 /// Between the last look at the old file and the exchange, someone could still change it. `file` is in
@@ -397,17 +412,21 @@ fn check_last_moment(file: &File, old: &Old) -> io::Result<()> {
     let is_kept = match &now {
         Ok(now) if *now == old.security => true,
         Ok(Some(now)) => {
+            // The audit entries that the old one got meanwhile can't be read, so they are lost.
             let given = give_access(file, now).and_then(|()| security(file));
-            given.is_ok_and(|given| given.as_ref() == Some(now))
+            !now.can_be_audited()
+                && given.is_ok_and(|given| given.is_some_and(|given| given.is_same_access(now)))
         }
         Ok(None) => false,
         // It is told below.
         Err(_) => true,
     };
     let problem = match (is_kept, now, found) {
-        (false, ..) => "the owner or the access list of the old one changed right before, and the \
-                        new one doesn't have that"
-            .to_owned(),
+        (false, ..) => {
+            "the owner, the access list or the audit entries of the old one changed right \
+                        before, and the new one doesn't have that"
+                .to_owned()
+        }
         (_, Err(error), _) | (_, _, Err(error)) => {
             format!("Windows doesn't tell whether the old one changed right before ({error})")
         }
@@ -426,7 +445,7 @@ fn check_has_access_of(new: &File, old: Option<&Security>) -> io::Result<()> {
     let new = security(new).map_err(|error| not_kept(ACCESS, error))?;
     let what = match (&new, old) {
         (None, None) => return Ok(()),
-        (Some(new), Some(old)) if new == old => return Ok(()),
+        (Some(new), Some(old)) if new.is_same_access(old) => return Ok(()),
         (Some(new), Some(old)) if !new.has_owner_of(old) => "owner",
         _ => ACCESS,
     };
@@ -465,6 +484,23 @@ fn check_attributes(new: u32, old: u32) -> io::Result<()> {
 
 fn another() -> io::Error {
     io::Error::other("Windows gave it another")
+}
+
+/// The refusal of a file whose list can have audit entries. One that looks empty has them, but for one
+/// without any that ReFS can keep, and nothing tells of one with a label.
+fn may_be_audited(security: &Security) -> io::Error {
+    if security.has_labels() {
+        io::Error::other(
+            "the old one has an integrity label, a resource attribute or a central policy, and then \
+             Windows doesn't tell without a privilege whether it has audit entries too, which a new \
+             file can't keep, so the old one stays",
+        )
+    } else {
+        not_kept(
+            "audit entries",
+            io::Error::other("reading them takes a privilege"),
+        )
+    }
 }
 
 fn check_is_file(found: &fs::Metadata) -> io::Result<()> {
@@ -631,6 +667,33 @@ mod tests {
         dotnet(&format!(
             "$parts = 'Owner,Group,Access'; \
              [IO.File]::GetAccessControl('{}', $parts).GetSecurityDescriptorSddlForm($parts)",
+            path.display()
+        ))
+    }
+
+    /// An audit entry of a file itself, for who writes to it.
+    const OWN_AUDIT: &str = "S:(AU;SAFA;WD;;;BU)";
+    /// An audit entry that a folder gives to each file made in it.
+    const FOLDER_AUDIT: &str = "S:(AU;OICISAFA;FA;;;WD)";
+
+    /// Gives a file or a folder these audit entries, which takes an administrator. .NET turns the
+    /// privilege on for it.
+    fn audit(kind: &str, path: &Path, entries: &str) {
+        let class = if kind == "File" { "File" } else { "Directory" };
+        dotnet(&format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $new = New-Object Security.AccessControl.{class}Security; \
+             $new.SetSecurityDescriptorSddlForm('{entries}', 'Audit'); \
+             [IO.{class}]::SetAccessControl('{}', $new)",
+            path.display()
+        ));
+    }
+
+    /// The audit entries of a file, which the code under test never sees.
+    fn audited(path: &Path) -> String {
+        dotnet(&format!(
+            "$ErrorActionPreference = 'Stop'; \
+             [IO.File]::GetAccessControl('{}', 'Audit').GetSecurityDescriptorSddlForm('Audit')",
             path.display()
         ))
     }
@@ -1055,7 +1118,7 @@ mod tests {
         let scratch = Scratch::new("access");
         let own = own_name();
         let grant = format!("{own}:F");
-        let cases: [(&str, &[&str]); 8] = [
+        let cases: [(&str, &[&str]); 7] = [
             ("all of the folder", &[]),
             ("one more", &["/grant", "*S-1-1-0:(R)"]),
             ("one denied", &["/deny", "*S-1-5-7:(R)"]),
@@ -1064,7 +1127,6 @@ mod tests {
                 &["/inheritance:r", "/grant:r", &grant],
             ),
             ("copied from the folder", &["/inheritance:d"]),
-            ("a low label", &["/setintegritylevel", "Low"]),
             ("owned by the user", &["/setowner", &own]),
             ("owned by administrators", &["/setowner", "*S-1-5-32-544"]),
         ];
@@ -1208,6 +1270,72 @@ mod tests {
         assert_eq!(names(&scratch.out), ["closed", "open"]);
     }
 
+    /// Whoever replaces the file can't read its audit entries, and a new one only gets the ones of the
+    /// folder. This needs an administrator, to give them and to read them back.
+    #[test]
+    fn a_file_that_can_be_audited_stays_with_its_audit_entries() {
+        if !accounts::are_allowed() {
+            return;
+        }
+        let scratch = Scratch::shared("audit");
+        let user = account("audit");
+        let grant = format!("{}:(OI)(CI)M", user.name());
+        icacls(&scratch.out, &["/grant"], &[&grant]);
+        let low = |path: &Path| icacls(path, &["/setintegritylevel", "Low"], &[]);
+        let plain = scratch.root.join("plain");
+        fs::write(&plain, "old").unwrap();
+        // The folder gives nothing yet, so this one has only its own.
+        let own = scratch.old("own");
+        audit("File", &own, OWN_AUDIT);
+        audit("Folder", &scratch.out, FOLDER_AUDIT);
+        scratch.old("of the folder");
+        low(&scratch.old("with a label"));
+        let both = scratch.old("own with a label");
+        audit("File", &both, OWN_AUDIT);
+        low(&both);
+        let mut failures = Vec::new();
+        let olds = ["own", "of the folder", "with a label", "own with a label"];
+        for name in olds {
+            let old = scratch.out.join(name);
+            let before = (audited(&old), sddl(&old));
+            assert!(before.0.contains("(AU;"), "{name}: {before:?}");
+            let done = scratch.publish(name, "new");
+            let after = (audited(&old), sddl(&old));
+            let expected = if name.ends_with("label") {
+                "the old one has an integrity label, a resource attribute or a central policy"
+            } else {
+                "a new file can't keep the audit entries of the old one"
+            };
+            let is_told = matches!(&done, Err(error) if error.to_string().starts_with(expected));
+            if !is_told || after != before || text_of(&old) != "old" {
+                failures.push(format!("{name}: {done:?}\n  {before:?}\n  {after:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+        // An account without the privilege is refused in the same way, also for a file of its own.
+        let done = user.run(|| {
+            fs::write(scratch.out.join("user"), "old")?;
+            scratch.publish("user", "new")
+        });
+        let message = error(done.unwrap());
+        assert!(message.contains("the audit entries"), "{message}");
+        assert_eq!(text_of(&scratch.out.join("user")), "old");
+
+        // A file that has none is replaced, and gets the ones of the folder, as a new one does.
+        let moved = scratch.out.join("without");
+        fs::rename(&plain, &moved).unwrap();
+        assert_eq!(audited(&moved), "");
+        for name in ["without", "new"] {
+            scratch.publish(name, "new").unwrap();
+            let path = scratch.out.join(name);
+            assert!(audited(&path).contains("(AU;ID"), "{name}");
+            assert_eq!(text_of(&path), "new");
+        }
+        let left = names(&scratch.out);
+        assert_eq!(left.len(), olds.len() + 3, "{left:?}");
+    }
+
     #[test]
     fn an_owner_that_can_not_be_given_leaves_the_old_file() {
         let scratch = Scratch::new("system");
@@ -1233,17 +1361,22 @@ mod tests {
     fn a_change_of_the_owner_or_the_access_list_meanwhile_is_seen() {
         let scratch = Scratch::new("access-changes");
         let own = own_name();
-        let changes: [&[&str]; 3] = [
+        let changes: [&[&str]; 4] = [
             &["/grant", "*S-1-1-0:(R)"],
             &["/inheritance:d"],
             &["/setowner", "*S-1-5-18"],
+            &["audit"],
         ];
         let mut failures = Vec::new();
         for change in changes {
             let old = scratch.old("old");
             icacls(&old, &["/setowner", &own], &[]);
             let done = scratch.publish_with("old", |mut file| {
-                icacls(&old, change, &[]);
+                if change == ["audit"] {
+                    audit("File", &old, OWN_AUDIT);
+                } else {
+                    icacls(&old, change, &[]);
+                }
                 file.write_all(b"new")
             });
             let is_seen = matches!(&done, Err(error) if error.to_string() == changed().to_string());
@@ -1280,8 +1413,12 @@ mod tests {
         }
 
         fn place(self) -> io::Result<io::Result<()>> {
+            self.place_by(place_over)
+        }
+
+        fn place_by<T>(self, place: fn(&File, &Path, Old) -> io::Result<T>) -> io::Result<T> {
             let path = self.folder.path.join("old");
-            let placed = place_over(&self.file, &path, self.old);
+            let placed = place(&self.file, &path, self.old);
             if placed.is_err() {
                 self.folder.remove("temporary", &self.made).unwrap();
             }
@@ -1313,14 +1450,23 @@ mod tests {
     #[test]
     fn a_change_at_the_last_moment_that_is_lost_is_told() {
         let scratch = Scratch::new("late-lost");
-        for what in ["owner or the access list", "content"] {
+        let security = "owner, the access list or the audit entries";
+        for (change, what) in [
+            ("owner", security),
+            ("audit entries", security),
+            ("label", security),
+            ("content", "content"),
+        ] {
             let old = scratch.old("old");
             let ready = Ready::new(&scratch);
-            if what == "content" {
-                let mut file = OpenOptions::new().append(true).open(&old).unwrap();
-                file.write_all(b", and more").unwrap();
-            } else {
-                icacls(&old, &["/setowner", "*S-1-5-18"], &[]);
+            match change {
+                "owner" => icacls(&old, &["/setowner", "*S-1-5-18"], &[]),
+                "audit entries" => audit("File", &old, OWN_AUDIT),
+                "label" => icacls(&old, &["/setintegritylevel", "Low"], &[]),
+                _ => {
+                    let mut file = OpenOptions::new().append(true).open(&old).unwrap();
+                    file.write_all(b", and more").unwrap();
+                }
             }
             let message = error(ready.place().unwrap());
             let expected = format!("the new file is in place, but the {what} of the old one");
@@ -1328,6 +1474,35 @@ mod tests {
             assert_eq!(text_of(&old), "new", "{message}");
             fs::remove_file(&old).unwrap();
         }
+    }
+
+    /// Where a file that is open can't be replaced, nothing can be given or told after the exchange.
+    #[test]
+    fn a_change_before_the_old_file_is_closed_leaves_it() {
+        let scratch = Scratch::new("late-closed");
+        let changes = ["owner", "access list", "audit entries", "label", "content"];
+        for change in changes {
+            let old = scratch.old("old");
+            let ready = Ready::new(&scratch);
+            match change {
+                "owner" => icacls(&old, &["/setowner", "*S-1-5-18"], &[]),
+                "access list" => icacls(&old, &["/grant", "*S-1-1-0:(R)"], &[]),
+                "audit entries" => audit("File", &old, OWN_AUDIT),
+                "label" => icacls(&old, &["/setintegritylevel", "Low"], &[]),
+                _ => fs::write(&old, "newer work").unwrap(),
+            }
+            let (before, held) = (text_of(&old), security_at(&old));
+            let message = error(ready.place_by(place_over_closed));
+            assert_eq!(message, changed().to_string(), "{change}");
+            assert_eq!(text_of(&old), before, "{change}");
+            assert!(security_at(&old) == held, "{change}");
+            assert_eq!(names(&scratch.out), ["old"], "{change}");
+            fs::remove_file(&old).unwrap();
+        }
+        let old = scratch.old("old");
+        Ready::new(&scratch).place_by(place_over_closed).unwrap();
+        assert_eq!(text_of(&old), "new");
+        assert_eq!(names(&scratch.out), ["old"]);
     }
 
     /// The new file may then have an access list that the old one no longer had.
