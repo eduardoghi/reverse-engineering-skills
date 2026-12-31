@@ -107,7 +107,9 @@ and game files. New skills get added as they're needed.
   official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
   a given offset. Each command also exits with 2 when its output lacks something, such as a file that had to
   be written as stored or an instruction that it couldn't read, after giving all the rest.
-  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key.
+  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key. A file
+  that is already in the output folder is replaced only when the new one is complete, keeping its
+  permissions and attributes, and a link or a special file there is refused.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,
@@ -540,6 +542,16 @@ and the resulting CS address. Label operands resolve through OT. Module calls, D
 references resolve through the AX tables. COM methods are identified by their interface and slot.
 Loop back edges that depend on the active runtime loop and jumps through variables have no direct
 static target in the listing.
+
+`extract` writes each file beside its destination and gives it the name only when it is complete, so a
+failure or an interruption leaves what was there as it was. This needs write permission in the output
+folder, and room for the old and the new file at once. The new file keeps the permissions, owner,
+group, extended attributes and ACL of the one it replaces, and on Windows its ACL, hidden and system
+attributes, named streams and creation time. When one of these can't be kept, `extract` stops with
+status 2 and the old file stays. Other hard links to the old file keep its content. A link, a junction,
+a pipe, a socket, a device or a folder with the name of a file is refused too, as is the file being
+read. The output folder is opened once, so a link put in its place later isn't followed.
+`extract --help` tells what a killed extraction leaves behind.
 
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
