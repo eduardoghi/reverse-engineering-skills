@@ -1457,3 +1457,29 @@ fn a_file_past_the_size_limit_is_an_error_that_leaves_no_temporary_folder() {
     assert!(message.contains("File too large"), "{message}");
     assert_eq!(left, [""; 0]);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_the_system_refuses_is_not_damage_in_the_installer() {
+    const SIZE: usize = 1 << 25;
+    // Stored pieces of 64 KiB in LZMA2, after the property for a dictionary of 32 MiB.
+    let mut stream = vec![26];
+    for index in 0..SIZE >> 16 {
+        stream.extend([if index == 0 { 1 } else { 2 }, 0xFF, 0xFF]);
+        stream.resize(stream.len() + (1 << 16), 7);
+    }
+    stream.push(0);
+    let files = [File {
+        compressed: true,
+        chunk_size: stream.len() as u64,
+        ..file("a", 0, SIZE as u64)
+    }];
+    let chunks = [&b"zlb\x1a"[..], &stream].concat();
+    let data = program_with(&files, &chunks, false, &[], 0);
+    let limit = ulimit("-v 30000");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let (code, message, left) = extract_under("memory", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert_eq!(message, "inno-unpack: not enough memory for this installer");
+    assert_eq!(left, [""; 0]);
+}

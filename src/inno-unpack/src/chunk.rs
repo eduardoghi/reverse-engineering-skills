@@ -6,7 +6,7 @@ use chacha20::XChaCha20;
 use chacha20::cipher::StreamCipher;
 use lzma_rust2::{Lzma2Reader, LzmaReader};
 
-use crate::error::{Error, Result, fail};
+use crate::error::{Error, NOT_ENOUGH_MEMORY, Result, fail};
 use crate::layout::Method;
 use crate::source::Source;
 
@@ -129,8 +129,11 @@ impl<'a> Opened<'a> {
     }
 }
 
-/// What a decoder says about bad data.
+/// What a decoder says about bad data, or about memory that it didn't get, which says nothing about the data.
 pub fn corrupt(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return Error::Other(NOT_ENOUGH_MEMORY.to_owned());
+    }
     Error::Installer(if error.kind() == io::ErrorKind::UnexpectedEof {
         "a chunk ends before the files it holds".to_owned()
     } else {
