@@ -1,7 +1,7 @@
 //! The reading that tells whether a routine may link a frame, over routines assembled here.
 
 use super::*;
-use crate::cfg::{CfgLimits, CfgResource, FlowCache, FlowOptions};
+use crate::cfg::{CfgLimits, CfgResource, DECODE_WORK, FlowCache, FlowOptions};
 use crate::{Budget, ClassIndex, ExportTable, ImportTable, Limits};
 
 #[allow(clippy::duplicate_mod)]
@@ -801,20 +801,28 @@ fn a_look_for_the_routine_of_a_handler_is_paid() {
     );
 }
 
-/// What the flow of a routine with `frames` finally frames and `reads` loads of `fs:[esi]` costs to
-/// look for a link that it leaves, and the looks among its frames. Each load is by `fs` or, with the
-/// same length, by `ds`. The routine links another frame and takes it out.
-fn looked(frames: u32, reads: usize, by_fs: bool) -> (u64, u64) {
-    let load = [if by_fs { 0x64 } else { 0x3e }, 0x8b, 0x06];
+/// `mov eax, fs:[esi]`, and the same by `ds`, with the same length.
+const LOAD_BY_FS: [u8; 3] = [0x64, 0x8b, 0x06];
+const LOAD_BY_DS: [u8; 3] = [0x3e, 0x8b, 0x06];
+
+/// Gives `ask` the flow of a routine with `frames` finally frames. It runs `apart`, which is a block
+/// of its own, and the frames. Then it links another one, runs `linked` and takes it out.
+fn with_frames<T>(
+    frames: u32,
+    apart: &[u8],
+    linked: &[u8],
+    ask: impl FnOnce(&PeView<'_>, &Flow) -> T,
+) -> T {
     let write = |routine: u32| {
-        let mut code = Vec::new();
+        // jmp to the next instruction
+        let mut code = [apart, &[0xeb, 0]].concat();
         for _ in 0..frames {
             code.extend(frame(code.len() as u32, &[], &[], routine, &TO_THE_BODY));
         }
         // push dword fs:[0]
         code.extend([0x64, 0xff, 0x35, 0, 0, 0, 0]);
         code.extend(LINK);
-        code.extend(load.repeat(reads));
+        code.extend(linked);
         code.extend(UNLINK);
         code.extend(RET);
         code
@@ -840,26 +848,84 @@ fn looked(frames: u32, reads: usize, by_fs: bool) -> (u64, u64) {
         .unwrap();
     assert_eq!(flow.exception_frames.len(), frames as usize);
     assert_ne!(flow.metrics.frame_orphans, 0);
-    crate::LOOKED.set(0);
-    let before = budget.session_work();
-    let walk = &mut Walk::default();
-    assert!(!returns_linked(&mut budget, &image, flow, walk).unwrap());
-    (budget.session_work() - before, crate::LOOKED.get())
+    ask(&image, flow)
 }
 
-/// An instruction that goes through `fs` is looked for among all the frames of the flow, and that is
-/// paid for by the frames.
+/// What it costs to look for a link that the routine of [`with_frames`] leaves, and the looks among
+/// its frames.
+fn looked(frames: u32, apart: &[u8], linked: &[u8]) -> (u64, u64) {
+    with_frames(frames, apart, linked, |image, flow| {
+        let mut own = Budget::default();
+        let mut budget = CfgBudget::new(&mut own, CfgLimits::default());
+        crate::LOOKED.set(0);
+        let links = returns_linked(&mut budget, image, flow, &mut Walk::default());
+        assert!(!links.unwrap());
+        (budget.session_work(), crate::LOOKED.get())
+    })
+}
+
+/// An instruction that goes through `fs` is looked for among all the frames of the flow, and each of
+/// the two readings of its block pays one unit for four frames.
 #[test]
 fn the_looks_among_the_frames_are_paid() {
-    for (frames, reads) in [(4, 200), (8, 200), (8, 400)] {
-        let (paid, looks) = looked(frames, reads, true);
-        let (alone, few) = looked(frames, reads, false);
-        let more = looks - few;
-        assert!(more >= u64::from(frames) * reads as u64, "{frames} {reads}");
-        // An instruction is looked for twice at most.
-        assert!(
-            2 * FRAMES_PER_UNIT * (paid - alone) >= more,
+    for (frames, reads) in [(4, 200), (5, 200), (8, 200), (8, 400)] {
+        let (paid, looks) = looked(frames, &[], &LOAD_BY_FS.repeat(reads));
+        let (alone, few) = looked(frames, &[], &LOAD_BY_DS.repeat(reads));
+        let (each, reads) = (u64::from(frames), reads as u64);
+        assert!(looks - few >= each * reads, "{frames} {reads}");
+        assert_eq!(
+            paid - alone,
+            2 * reads * each.div_ceil(4),
             "{frames} {reads}"
         );
     }
+}
+
+/// Each reading pays for the looks of a block before it decodes the block, where they are made.
+#[test]
+fn the_looks_among_the_frames_are_paid_before() {
+    let reads = 7;
+    let mut payments = Vec::new();
+    with_frames(8, &[], &LOAD_BY_FS.repeat(reads), |image, flow| {
+        let mut paid = 0;
+        // A session with less than the next payment stops before it.
+        for work in 0.. {
+            let mut own = Budget::default();
+            let limits = CfgLimits {
+                session_work: work,
+                ..CfgLimits::default()
+            };
+            let mut budget = CfgBudget::new(&mut own, limits);
+            let links = returns_linked(&mut budget, image, flow, &mut Walk::default());
+            if budget.session_work() != paid {
+                payments.push(budget.session_work() - paid);
+                paid = budget.session_work();
+            }
+            match links {
+                Ok(links) => {
+                    assert!(!links);
+                    break;
+                }
+                Err(CfgError::Exhausted(CfgResource::SessionWork)) => {}
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    });
+    // Besides the loads, the block has the push of the link, the link, what takes it out and the ret,
+    // which is the only one without fs. Eight frames are two units.
+    let reads = reads as u64;
+    let (looks, decode) = (2 * (reads + 3), DECODE_WORK * (reads + 4));
+    let before = payments.windows(2).filter(|pair| **pair == [looks, decode]);
+    assert_eq!(before.count(), 2, "{payments:?}");
+}
+
+/// A block without the prefix of `fs` is read once and has no looks to pay for, and one with it is
+/// read twice. Both readings pay for the bytes.
+#[test]
+fn a_block_without_fs_is_read_once() {
+    let of = |code: &[u8]| looked(5, code, &[]).0;
+    // mov eax, 65h; mov eax, 64h; and mov al, 65h; each with the jump that ends the block
+    let (plain, named) = (of(&[0xb8, 0x65, 0, 0, 0]), of(&[0xb8, 0x64, 0, 0, 0]));
+    assert_eq!(named - plain, 2 * DECODE_WORK + 2 * 2);
+    assert_eq!(plain - of(&[0xb0, 0x65]), 2 * 3);
 }

@@ -12,20 +12,11 @@ mod locate_images;
 
 use locate_images::{BASE, Pe, TEXT_RVA};
 
-/// The facts of a routine that jumps to another one from `count` places, and the looks that they
+/// The facts of the routine `code`, with another one at the offset `other`, and the looks that they
 /// took.
-fn with_tails(count: usize) -> (BodyFacts, u64) {
-    let other = 9 * count as u32 + 1;
-    let mut code = Vec::new();
-    for at in 0..count as u32 {
-        // dec ecx; jnz past the jump; nop; jmp to the other
-        code.extend([0x49, 0x75, 0x06, 0x90, 0xe9]);
-        let next = 9 * at + 9;
-        code.extend((other - next).to_le_bytes());
-    }
-    code.extend([0xc3, 0xc3]);
+fn facts_of(code: &[u8], other: u32) -> (BodyFacts, u64) {
     let mut pe = Pe::new();
-    pe.code(TEXT_RVA, &code);
+    pe.code(TEXT_RVA, code);
     pe.export("@Unit1@Start$qqrv", TEXT_RVA);
     pe.export("@Unit1@Other$qqrv", TEXT_RVA + other);
     let data = pe.build();
@@ -47,6 +38,26 @@ fn with_tails(count: usize) -> (BodyFacts, u64) {
     (facts, crate::LOOKED.get())
 }
 
+/// `jmp` from the offset `at` to the offset `to`.
+fn jump(at: usize, to: u32) -> Vec<u8> {
+    let next = at as u32 + 5;
+    [&[0xe9][..], &(to - next).to_le_bytes()].concat()
+}
+
+/// The facts of a routine that jumps to another one from `count` places, and the looks that they
+/// took.
+fn with_tails(count: usize) -> (BodyFacts, u64) {
+    let other = 9 * count as u32 + 1;
+    let mut code = Vec::new();
+    for _ in 0..count {
+        // dec ecx; jnz past the jump; nop; jmp to the other
+        code.extend([0x49, 0x75, 0x06, 0x90]);
+        code.extend(jump(code.len(), other));
+    }
+    code.extend([0xc3, 0xc3]);
+    facts_of(&code, other)
+}
+
 /// Each block that ends the routine is looked for among the references of the flow by a search, so
 /// four times the jumps take little more than four times the looks.
 #[test]
@@ -58,5 +69,25 @@ fn the_jumps_out_of_a_routine_are_searched() {
     });
     for pair in looks.windows(2) {
         assert!(pair[1] < 5 * pair[0], "{looks:?}");
+    }
+}
+
+/// Only the block that ends with a jump to other code is one, whatever the blocks around it end with.
+#[test]
+fn a_jump_out_of_a_routine_is_the_one_of_its_block() {
+    // jmp eax, and ud2
+    let others: [&[u8]; 2] = [&[0xff, 0xe0], &[0x0f, 0x0b]];
+    for end in others {
+        let other = 3 + 5 + 3 + end.len() as u32 + 5;
+        let mut code = vec![0x49, 0x75, 0x05];
+        // The jump is all of its block, and the block after it starts with dec ecx; jnz past `end`.
+        code.extend(jump(code.len(), other));
+        code.extend([0x49, 0x75, end.len() as u8]);
+        code.extend(end);
+        // The other end is next to this jump.
+        code.extend(jump(code.len(), other));
+        code.push(0xc3);
+        let (facts, _) = facts_of(&code, other);
+        assert_eq!((facts.tails, facts.other_exits), (2, 1), "{end:x?}");
     }
 }

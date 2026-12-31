@@ -343,7 +343,8 @@ fn a_callee_that_writes_by_one_of_many_records_pays_for_each() {
         let (few, many) = (of(records, 4), of(records, 32));
         let more = 28 * records as u64;
         assert_eq!(many.1 - few.1, more, "{records}");
-        assert!(many.0 - few.0 >= 2 * more, "{records}");
+        // A write pays for one more than its looks at the records, and its place for one in each.
+        assert_eq!(many.0 - few.0, 2 * more + 28, "{records}");
     }
 }
 
