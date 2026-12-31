@@ -41,6 +41,8 @@ if os.name == "nt":
     LIMIT = 60  # seconds, only so that a test that goes wrong doesn't hang
     GENERIC_READ, FILE_APPEND_DATA, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES = 0x80000000, 0x4, 0x1, 0x80
     DENIED, NOT_FOUND, SHARING_VIOLATION = 5, 2, 32
+    WRITE_DAC = 0x40000
+    LOCAL_SERVICE = "S-1-5-19"  # an owner that neither the tests nor their accounts are
     OWNER, GROUP, DACL = 1, 2, 4
     # The owner, the group, the DACL, the integrity label, the resource attributes and the central policy.
     READABLE = OWNER | GROUP | DACL | 0x10 | 0x20 | 0x40
@@ -57,6 +59,10 @@ if os.name == "nt":
 
     class StreamData(ctypes.Structure):
         _fields_ = [("size", ctypes.c_int64), ("name", ctypes.c_wchar * 296)]
+
+    class Privilege(ctypes.Structure):  # TOKEN_PRIVILEGES with one of them
+        _fields_ = [("count", wintypes.DWORD), ("low", wintypes.DWORD), ("high", wintypes.LONG),
+                    ("attributes", wintypes.DWORD)]
 
     class UserInfo(ctypes.Structure):  # USER_INFO_1
         _fields_ = [("name", wintypes.LPWSTR), ("password", wintypes.LPWSTR), ("password_age", wintypes.DWORD),
@@ -94,6 +100,10 @@ if os.name == "nt":
         (kernel32, "FindNextStreamW", boolean, handle, pointer),
         (kernel32, "FindClose", boolean, handle),
         (kernel32, "LocalFree", pointer, pointer),
+        (kernel32, "GetCurrentProcess", handle),
+        (advapi32, "OpenProcessToken", boolean, handle, dword, pointer),
+        (advapi32, "LookupPrivilegeValueW", boolean, text, text, pointer),
+        (advapi32, "AdjustTokenPrivileges", boolean, handle, boolean, pointer, dword, pointer, pointer),
         (advapi32, "GetFileSecurityW", boolean, text, dword, pointer, dword, pointer),
         (advapi32, "SetFileSecurityW", boolean, text, dword, pointer),
         (advapi32, "ConvertSecurityDescriptorToStringSecurityDescriptorW", boolean, pointer, dword, dword, pointer,
@@ -349,11 +359,39 @@ if os.name == "nt":
             self.check_each_is_the_same_after({f"{level} label": [self.icacls("/setintegritylevel", level[0].upper())]
                                                for level in ("low", "medium", "high")})
 
-        def test_list_that_denies_changing_it_is_refused(self):
-            # The new file is created with such a list, and Windows then denies giving it the marks of the old one. So
-            # the tool refuses, although writing over the file in place would work.
+        def test_list_that_denies_changing_it_is_kept(self):
+            def deny(path, rights="(WDAC)"):
+                self.command("icacls", str(path), "/deny", f"*S-1-1-0:{rights}")
+
+            # Of the file itself, of one that takes nothing from its folder, and of its folder, which gives it to each
+            # file and takes no descriptor for a new one. The list also has an entry for OWNER RIGHTS, without which the
+            # owner of a file can change its list whatever it denies.
+            for case in ("own", "protected", "of the folder"):
+                with self.subTest(case):
+                    folder = self.base / case
+                    folder.mkdir()
+                    self.command("icacls", str(folder), "/grant", "*S-1-3-4:(OI)(CI)F")
+                    if case == "of the folder":
+                        deny(folder, "(OI)(CI)(WDAC)")
+                    file = folder / "b.bin"
+                    file.write_bytes(OLD)
+                    if case == "protected":
+                        self.command("icacls", str(file), "/inheritance:d")
+                    if case != "of the folder":
+                        deny(file)
+                    before = metadata(file)
+                    self.assertRegex(before[0], r"\(D;[A-Z]*;WD;;;WD\)")  # everyone is denied WRITE_DAC
+                    code, _, err = self.finish(self.start(target=folder))
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(file.read_bytes(), NEW)
+                    self.assertEqual(metadata(file), before)
+                    self.assert_no_leftover(folder)
+
+        def test_folder_that_denies_changing_lists_is_refused_when_it_gives_another_list(self):
+            # Windows takes no descriptor for a new file there, so it can only have what the folder gives.
             self.file.write_bytes(OLD)
-            self.command("icacls", str(self.file), "/deny", "*S-1-1-0:(WDAC)")
+            self.command("icacls", str(self.file), "/grant", "*S-1-5-32-545:(R)")
+            self.command("icacls", str(self.out), "/deny", "*S-1-1-0:(OI)(CI)(WDAC)")
             before = metadata(self.file)
             result = self.finish(self.start())
             self.assert_refused(result)
@@ -395,8 +433,8 @@ if os.name == "nt":
         """A local account without any privilege. Its password is only held here, and is never printed nor put in the
         arguments of a process."""
 
-        def __init__(self):
-            self.name = f"hspt-{os.getpid():x}"  # names of accounts have up to 20 characters
+        def __init__(self, role=""):
+            self.name = f"hspt-{os.getpid():x}{role}"  # names of accounts have up to 20 characters
             # A letter of each kind, a digit and a sign, as the rules for passwords ask.
             self._password = "Aa1!" + secrets.token_hex(24)
             info = UserInfo(self.name, self._password, 0, 1, None, None, 0x10001, None)  # USER_PRIV_USER, never expires
@@ -458,6 +496,30 @@ if os.name == "nt":
                 out.seek(0)
                 err.seek(0)
                 return status.value, out.read().decode(errors="replace"), err.read().decode(errors="replace")
+
+    @contextlib.contextmanager
+    def restore_privilege():
+        """SeRestorePrivilege enabled in this process and in the ones that it starts, which an elevated administrator
+        can do, and which lets a file be given to another owner."""
+        token = wintypes.HANDLE()
+        # TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY
+        check(advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x28, ctypes.byref(token)))
+        wanted = Privilege(count=1)
+        check(advapi32.LookupPrivilegeValueW(None, "SeRestorePrivilege", ctypes.byref(wanted, Privilege.low.offset)))
+
+        def set_to(attributes):
+            wanted.attributes = attributes
+            done = advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(wanted), 0, None, None)
+            code = ctypes.get_last_error()  # ERROR_NOT_ALL_ASSIGNED comes with success
+            if not done or code:
+                raise ctypes.WinError(code)
+
+        try:
+            set_to(2)  # SE_PRIVILEGE_ENABLED
+            yield
+            set_to(0)
+        finally:
+            kernel32.CloseHandle(token)
 
     class Watcher:
         """Tries all the time, as another account, to open the files of a folder and their data streams."""
@@ -745,6 +807,101 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(self.file.read_bytes(), OLD)
             self.assertEqual(metadata(self.file), before)
             self.assert_no_leftover()
+
+        def file_of_another_owner(self, reader, name, denies, owner=LOCAL_SERVICE):
+            """self.file, in a folder of its own, as one of owner that reader may read and the other account may not.
+            With denies, its list also denies everyone the change of it. An owner of None leaves it to who runs the
+            tests, with an entry for OWNER RIGHTS, without which that one could change the list all the same."""
+            self.out = self.base / name
+            self.out.mkdir()
+            self.command("icacls", str(self.out), "/inheritance:r", "/grant:r",
+                         f"{os.environ['USERNAME']}:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
+            self.file = self.out / "b.bin"
+            self.file.write_bytes(OLD)
+            self.add_pause_stream(self.file)
+            # A list with entries of the folder, which a new file doesn't have before it is given the list.
+            self.command("icacls", str(self.file), "/grant", f"{reader.name}:R")
+            if denies:
+                self.command("icacls", str(self.file), "/deny", "*S-1-1-0:(WDAC)")
+            if owner is None:
+                self.command("icacls", str(self.file), "/grant", "*S-1-3-4:F")
+            else:
+                self.command("icacls", str(self.file), "/setowner", f"*{owner}")
+                self.assertIn("O:LS", sddl(self.file))
+            self.assertEqual(reader.code(self.file), 0)
+            self.assertEqual(self.other.code(self.file), DENIED)
+            return metadata(self.file)
+
+        def test_temporary_file_of_another_owner_is_closed_to_others_until_it_is_in_place(self):
+            reader = Account("r")
+            self.addCleanup(reader.remove)
+            with restore_privilege():
+                for name, denies in (("plain", False), ("denies its change", True)):
+                    with self.subTest(name):
+                        before = self.file_of_another_owner(reader, name, denies)
+                        held = self.pause(self.file)
+                        process = self.start()
+                        held.wait(process)  # the new file has its content and the list of the old one
+                        temporary, = self.temporary_files()
+                        self.assertEqual(reader.code(temporary), SHARING_VIOLATION)
+                        self.assertEqual(self.other.code(temporary), DENIED)
+                        for account in (reader, self.other):
+                            self.assertEqual(account.code(temporary, WRITE_DAC), DENIED)
+                        held.release()
+                        code, _, err = self.finish(process)
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(self.file.read_bytes(), NEW)
+                        self.assertEqual(metadata(self.file), before)
+                        self.assert_no_leftover()
+
+        def test_temporary_file_of_another_owner_is_closed_to_others_from_each_creation_on(self):
+            """The Python code in the test process, to try right after each call that creates a temporary file, at its
+            first write and right before the rename."""
+            reader = Account("r")
+            self.addCleanup(reader.remove)
+            api = hsp.windows_api()
+            # Windows lets who has the privilege change the list of the file that it creates, so only without it a second
+            # file is needed.
+            for name, denies, owner, privilege, files in (
+                    ("plain", False, LOCAL_SERVICE, restore_privilege, 1),
+                    ("denies its change", True, LOCAL_SERVICE, restore_privilege, 1),
+                    ("denies its change to who extracts", True, None, contextlib.nullcontext, 2)):
+                with self.subTest(name), privilege():
+                    before = self.file_of_another_owner(reader, name, denies, owner)
+                    created, later = [], []
+
+                    def look(path):
+                        return (reader.code(path), self.other.code(path), reader.code(path, WRITE_DAC),
+                                self.other.code(path, WRITE_DAC))
+
+                    def create(path, access, share, security, disposition, *rest):
+                        made = api.CreateFileW(path, access, share, security, disposition, *rest)
+                        if security and path.endswith(".part") and made != hsp.INVALID_HANDLE:
+                            created.append(look(path))
+                        return made
+
+                    def rename(found, information, *arguments):
+                        if information == hsp.FILE_RENAME_INFO_EX:
+                            later.append(look(next(self.out.glob(".hsp-unpack-*.part"))))
+                        return api.SetFileInformationByHandle(found, information, *arguments)
+
+                    def write():
+                        later.append(look(next(self.out.glob(".hsp-unpack-*.part"))))
+
+                    changed = type(api)(**{**vars(api), "CreateFileW": create,
+                                           "SetFileInformationByHandle": rename})
+                    with mock.patch.object(hsp, "windows_api", lambda: changed), \
+                            self.before(hsp.os, "write", write):
+                        code, _, err = self.inside()
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(metadata(self.file), before)
+                    self.assertEqual(len(created), files)
+                    for read_by_reader, read_by_other, *changed_by in created:
+                        self.assertIn(read_by_reader, (SHARING_VIOLATION, DENIED))
+                        self.assertIn(read_by_other, (SHARING_VIOLATION, DENIED))
+                        self.assertEqual(changed_by, [DENIED, DENIED])
+                    # With the list of the old one, only that the file is shared with nobody keeps the reader out.
+                    self.assertEqual(later, [(SHARING_VIOLATION, DENIED, DENIED, DENIED)] * 2)
 
         def test_account_without_access_to_the_folder_keeps_the_file(self):
             for name in ("may not add files", "may not open it"):

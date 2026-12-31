@@ -323,6 +323,12 @@ class WindowsRules(unittest.TestCase):
         written = hsp.descriptor_to_create(hsp.parse_security(labeled))
         self.assertEqual([written[struct.unpack_from("<I", written, at)[0]] for at in (12, 16)], [4, 2])
 
+    def test_list_to_create_with_where_changing_it_is_denied_only_adds_that_for_one(self):
+        old = hsp.parse_security(self.sample())
+        asked = hsp.letting_change_access(old, ADMINISTRATORS_SID)
+        self.assertEqual(asked.access, (ace(0, 0, 0x40000, ADMINISTRATORS_SID), *old.access))
+        self.assertEqual(asked._replace(access=old.access), old)
+
     def test_access_list_is_given_alone_and_as_it_is(self):
         for marks in (0, 0x1000, 0x400, 0x1400):
             with self.subTest(marks=hex(marks)):
@@ -1503,17 +1509,20 @@ if os.name == "nt":
                 ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
                 return 0
 
-            # A protected DACL without the mark of inheritance is what the creation alone gives.
+            # As on a file system that takes no list at all, where a new file has what the folder gives, as the old one.
+            api = hsp.windows_api()
+
+            def created(path, access, share, security, *rest):
+                return api.CreateFileW(path, access, share, None, *rest)
+
             self.file.write_bytes(OLD)
-            security = self.security(self.file)
-            closed = security._replace(access=hsp.own_entries(security.access), protected=True, inherited=False)
-            with self.opened(self.file, hsp.READ_CONTROL | hsp.WRITE_DAC) as (folder, file):
-                folder._give_access(file, closed, str(self.file))
-            with self.calls(SetKernelObjectSecurity=refused):
+            before = self.security(self.file)
+            with self.calls(CreateFileW=created, SetKernelObjectSecurity=refused):
                 code, _, err = self.inside()
             self.assertEqual(code, 0, err)
-            self.assertTrue(hsp.is_same_security(self.security(self.file), closed))
+            self.assertTrue(hsp.is_same_security(self.security(self.file), before))
             self.file.unlink()
+            # A new file is otherwise created with the entries of the old one as its own, and no mark.
             self.file.write_bytes(OLD)
             with self.calls(SetKernelObjectSecurity=refused):
                 result = self.inside()

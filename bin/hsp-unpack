@@ -2205,6 +2205,14 @@ def descriptor_to_create(security):
     return security_bytes(control, security.owner, security.group, labels, access)
 
 
+def letting_change_access(security, sid):
+    """security with one more entry before the others, which lets sid change the DACL and nothing else. A file is created
+    with it where the DACL of security denies that. The other entries stay, so that whoever creates the file is let write
+    it, without which NTFS lets others read a file however it is shared."""
+    entry = struct.pack("<BBHI", 0, 0, 8 + len(sid), WRITE_DAC) + sid
+    return security._replace(access=(entry, *security.access))
+
+
 def descriptor_of_access(security):
     """The DACL alone as it is, with what it says about the folder, which SetKernelObjectSecurity gives unchanged."""
     control = SE_DACL_PRESENT
@@ -2461,7 +2469,8 @@ class WindowsOutputFolder:
     @contextlib.contextmanager
     def _temporary(self, shown, security=None, attributes=0):
         """An empty file of the folder under a name that nothing has, which nobody else can open. With security, it has
-        that owner and access from its creation. It is removed at the end, by its handle, unless _rename gave it a
+        that owner and access from its creation, or has what the folder gives where Windows takes no descriptor, so it
+        needs _prepare before anything is written. It is removed at the end, by its handle, unless _rename gave it a
         name."""
         ctypes = self.ctypes
 
@@ -2479,9 +2488,13 @@ class WindowsOutputFolder:
             try:
                 for number in range(TEMPORARY_TRIES):
                     new.path = self.root + TEMPORARY_NAME.format(os.getpid(), number, "part")
-                    new.descriptor, code = self._try_open(opened, new.path, access, share=SHARE_NONE,
-                                                          flags=attributes | FLAG_OPEN_REPARSE_POINT,
-                                                          disposition=CREATE_NEW, security=given)
+                    how = dict(share=SHARE_NONE, flags=attributes | FLAG_OPEN_REPARSE_POINT, disposition=CREATE_NEW)
+                    new.descriptor, code = self._try_open(opened, new.path, access, security=given, **how)
+                    if code == ERROR_ACCESS_DENIED and given is not None:
+                        # As in a folder that denies the files in it the change of their list. The file then has what the
+                        # folder gives, which _prepare compares with the old one.
+                        given = None
+                        new.descriptor, code = self._try_open(opened, new.path, access, **how)
                     if not code:
                         break
                     if code == ERROR_INVALID_OWNER:  # the owner of the old file
@@ -2547,8 +2560,7 @@ class WindowsOutputFolder:
                 security = self._security(held, shown)
             except OSError as error:
                 raise not_kept(shown, "access list", error) from error
-            with self._temporary(shown, security, before.attributes & KEPT_ATTRIBUTES) as new:
-                self._prepare(new.descriptor, security, before.attributes, shown)
+            with self._prepared(shown, security, before.attributes) as new:
                 write_all(new.descriptor, data)
                 self._copy_streams(path, new, held, before, shown)
                 self._give_creation_time(new.descriptor, created, shown)
@@ -2564,12 +2576,35 @@ class WindowsOutputFolder:
                 if code:
                     raise self._error(path, code)
 
+    @contextlib.contextmanager
+    def _prepared(self, shown, security, attributes):
+        """A temporary file that is like the old one in all but content, named streams and creation time, before anything
+        is written to it."""
+        with self._temporary(shown, security, attributes & KEPT_ATTRIBUTES) as new:
+            if self._prepare(new.descriptor, security, attributes, shown):
+                yield new
+                return
+        # Windows left WRITE_DAC out of the handle, as it does where the DACL of the old one denies it. So another file
+        # is created, which in addition lets who extracts change the DACL, until it gets the one of the old file. The
+        # owner of a file that takes nothing from the old one tells who that is.
+        with self._temporary(shown) as other:
+            own = self._security(other.descriptor, shown).owner
+        with self._temporary(shown, letting_change_access(security, own), attributes & KEPT_ATTRIBUTES) as new:
+            if not self._prepare(new.descriptor, security, attributes, shown):
+                raise not_kept(shown, "access list", self.ctypes.WinError(ERROR_ACCESS_DENIED))
+            yield new
+
     def _prepare(self, new, security, attributes, shown):
-        """Give the empty new file what its creation doesn't, and refuse it unless it is then like the old one."""
+        """Give the empty new file what its creation doesn't, and refuse it unless it is then like the old one. False,
+        without the rest, when its handle isn't let give it the DACL of the old one."""
         if security:
             try:
-                self._give_access(new, security, shown)  # entries that repeat are given once when a file is created
+                # A file that was created without a descriptor can have the list already, and no WRITE_DAC.
+                if not is_same_security(self._security(new, shown), security):
+                    self._give_access(new, security, shown)
             except OSError as error:
+                if getattr(error, "winerror", None) == ERROR_ACCESS_DENIED and security.access is not None:
+                    return False
                 raise not_kept(shown, "access list", error) from error
         now = self._tell(new, shown)[0].attributes
         missing = attributes & KEPT_ATTRIBUTES & ~now  # CreateFileW doesn't take each of them
@@ -2583,6 +2618,7 @@ class WindowsOutputFolder:
                                             0, self.ctypes.byref(returned), None):
                 raise not_kept(shown, "compression", self.ctypes.WinError(self.ctypes.get_last_error()))
         self._require_like(new, security, attributes, shown)
+        return True
 
     def _require_like(self, new, security, attributes, shown):
         """Refuse a new file that doesn't have the owner, the access and the attributes of the old one."""
