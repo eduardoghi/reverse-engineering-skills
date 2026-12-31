@@ -2575,10 +2575,13 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
     let called = with_call(&eax, &ret).summary().left;
     assert!(called.is_empty());
     // push ebx; mov ebx, eax; the call; mov dword [ebx+8], 5; pop ebx; ret, where the address rests
-    // on the convention of the call
+    // on the convention of the call, as every position of the caller does
     let by_ebx = [0xc7, 0x43, 8, 5, 0, 0, 0, 0x5b, 0xc3];
     let supposed = with_call(&[0x53, 0x8b, 0xd8], &by_ebx).summary().left;
-    assert!(supposed.is_empty());
+    assert_eq!(
+        (supposed.base(), supposed.writes().len()),
+        (Received::Register(EAX), 1)
+    );
     // the routine called may leave another record there
     let after = [&load[..], &record, &ret].concat();
     assert!(with_call(&[], &after).summary().left.is_empty());

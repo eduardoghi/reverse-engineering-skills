@@ -8,8 +8,10 @@
 //! What may have changed a place takes it out. That is a call, a write through an address that is
 //! not told by the same register or argument, one of other than a whole dword, one that may not
 //! happen and one of a value that is not known, so a body that puts back what was there leaves
-//! nothing. An address or a value that holds only under a hypothesis is not known. The frame of
-//! the body, the variables of the module and the block of the thread are other places.
+//! nothing. An address or a value that holds only under a hypothesis is not known, unless it is one
+//! that every caller supposes of its own frame after the call, as that the routines called follow
+//! the convention. The frame of the body, the variables of the module and the block of the thread
+//! are other places.
 //!
 //! # In the frame of the caller
 //!
@@ -31,6 +33,10 @@ pub const MOST_LEFT: usize = 32;
 const PLACES: usize = 512;
 /// What both are told as.
 const CEILING: CfgResource = CfgResource::Dataflow;
+/// What a caller supposes of every position of its frame after the call too. An address or a value may
+/// rest on it, since without it the caller has no answer to deny.
+const SHARED: HypothesisSet =
+    HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame);
 /// How many of them each search follows.
 const BATCH: usize = u64::BITS as usize;
 
@@ -433,11 +439,11 @@ fn touch(state: &State, op: &Op, block: u32, sets: &Sets) -> Option<Touch> {
     // No caller has the frame in the block of the thread.
     if let (Spot::Thread(at), rests) = transfer::place(state, mem, sets)
         && transfer::thread_block(at, mem.size)
-        && rests.is_empty()
+        && rests.is_subset(SHARED)
     {
         return None;
     }
-    let known = transfer::address(state, mem, sets).filter(|(_, rests)| rests.is_empty());
+    let known = transfer::address(state, mem, sets).filter(|(_, rests)| rests.is_subset(SHARED));
     let Some((address, _)) = known else {
         return Some(anywhere);
     };
@@ -461,7 +467,7 @@ fn touch(state: &State, op: &Op, block: u32, sets: &Sets) -> Option<Touch> {
         Some(Src::Reg(view)) if view.part == Part::Full => {
             let value = state.reg(view.reg);
             match value.kind() {
-                Kind::Const(number) if value.hypotheses().is_empty() => Some(number),
+                Kind::Const(number) if value.hypotheses().is_subset(SHARED) => Some(number),
                 _ => None,
             }
         }
@@ -637,9 +643,7 @@ pub(crate) fn written(
     // What every position of the caller rests on after the call. An address that rests on anything
     // else would take a value away by a name that it does not have.
     let stack = state.reg(ESP).hypotheses().union(summary.stack_hypotheses);
-    let shared = stack
-        .with(Hypothesis::AbiAssumed)
-        .with(Hypothesis::PrivateFrame);
+    let shared = stack.union(SHARED);
     let known = |value: Value| match value.kind() {
         Kind::Entry { reg: ESP, delta } if value.hypotheses().is_subset(shared) => {
             Some((delta, value.hypotheses()))

@@ -340,6 +340,35 @@ fn a_routine_leaves_a_number_however_it_gets_there() {
     }
 }
 
+/// After a call of its own a routine still knows its frame, a saved register and what it keeps there
+/// under the convention, which the caller supposes too. It does not know its ESP, and a call after
+/// the write may put back what was there.
+#[test]
+fn a_routine_that_calls_another_leaves_a_number_after_the_call() {
+    let call = [0xff, 0xd2]; // call edx
+    let write = [0xc7, 0x45, KEPT as u8 + 4, 5, 0, 0, 0]; // mov dword [ebp+20h], 5
+    let framed = |code: &[&[u8]]| {
+        let leave = [0x8b, 0xe5, 0x5d, 0xc3];
+        [&[0x55, 0x8b, 0xec][..], &code.concat(), &leave].concat()
+    };
+    // push ebx; mov ebx, 5; the call; mov [ebp+20h], ebx; mov ebx, [ebp-4]
+    let kept = framed(&[
+        &[0x53, 0xbb, 5, 0, 0, 0],
+        &call,
+        &[0x89, 0x5d, 0x20, 0x8b, 0x5d, 0xfc],
+    ]);
+    let by_esp = [&call[..], &stores([(KEPT, 5)])].concat();
+    for (code, level) in [
+        (framed(&[&call, &write]), "candidate"),
+        (kept, "candidate"),
+        (framed(&[&write, &call]), "conditional"),
+        (by_esp, "conditional"),
+    ] {
+        let (seen, text, cut) = after(&code);
+        assert_eq!((seen.level, cut), (level, 0), "{code:02x?} {text}");
+    }
+}
+
 /// A routine that calls nothing and leaves ESP where nobody can tell may leave it over the frame of
 /// its caller, where the caller writes next. That takes away only what a write by the stack may
 /// change.
