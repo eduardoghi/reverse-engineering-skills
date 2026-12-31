@@ -296,7 +296,16 @@ it that runs it with `python` (or `bash`, for `java-decompile`). The scripts run
 `PATH`, which the plugin already does. They need `python` on `PATH` for Python 3, and `java-decompile` needs Git
 Bash. Paths with spaces work when a wrapper runs by name or from a program. Through `cmd /c`, put the
 whole command in a second pair of quotes, as in `cmd /s /c ""C:\some dir\bin\go-inspect.cmd" info "C:\a b\app.exe""`,
-because `cmd /c` drops the first and the last quote of the line otherwise. On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
+because `cmd /c` drops the first and the last quote of the line otherwise.
+
+A wrapper takes `python` and `bash` from `PATH` only. cmd would look first in the current directory, which can
+hold files under analysis. Two cases are left. A `PATH` with `.` or another relative directory still leads there.
+And when cmd looks for the wrapper itself, because you typed `bpl-xref` or another program ran it through a shell,
+a `bpl-xref` in the current directory with any extension of `PATHEXT`, such as `.exe` or `.bat`, runs in place of
+ours. PowerShell doesn't look there, and cmd stops looking there when your own environment has
+`NoDefaultCurrentDirectoryInExePath`.
+
+On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
 used because symbolic links need administrator rights or Developer Mode:
 
 ```powershell

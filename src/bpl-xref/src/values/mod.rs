@@ -33,6 +33,7 @@
 //! result register of its calls ([`answer::present_work`]).
 
 mod answer;
+mod definition;
 mod query;
 #[cfg(test)]
 mod tests;
@@ -41,6 +42,8 @@ pub use answer::{
     Atom, Atoms, Evidence, NotAnalyzed, Symbol, SymbolKind, TopCause, Value, ValueAnswer,
 };
 pub(crate) use answer::{Resolve, present, present_work};
+pub use definition::{DefEvidence, DefinitionAnswer, DefinitionQuery, Load};
+pub(crate) use definition::{answer_definitions, unasked};
 pub use query::{Location, Point, ValueQuery, Width};
 
 use crate::PeView;
@@ -54,8 +57,8 @@ use crate::cfg::{
 pub(crate) use crate::dataflow::points::Buffers;
 use crate::dataflow::points::{self, Finder, Located, Position, Read, Reads, Wanted};
 use crate::dataflow::{
-    self, DataflowOptions, DataflowResult, DegradeCause, EBP, FlowEvidence, Gpr, HypothesisSet,
-    KeptAtReturns, Observe, Part, SET_ATOMS, Solution, VisitOrder,
+    self, DataflowOptions, DataflowResult, DefinitionStats, DegradeCause, EBP, FlowEvidence, Gpr,
+    HypothesisSet, KeptAtReturns, Observe, Part, SET_ATOMS, Solution, VisitOrder,
 };
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, Instruction};
@@ -132,6 +135,7 @@ pub(crate) struct ValueSession {
     /// Whether the parent already paid for the next entry of `refused`.
     slot: bool,
     pub(crate) stats: ValueStats,
+    pub(crate) definitions: DefinitionStats,
     /// The calls of a function that still need preparation.
     calls: Vec<CallRef>,
     /// The stubs of the try/finally frames of a function.
@@ -145,6 +149,7 @@ impl ValueSession {
             refused: BTreeMap::new(),
             slot: false,
             stats: ValueStats::default(),
+            definitions: DefinitionStats::default(),
             calls: Vec::new(),
             stubs: Vec::new(),
         }
@@ -455,11 +460,25 @@ fn answer(
         let work = cfg.session_work();
         let prepared = session
             .effects
-            .prepare(image, index, imports, cache, cfg, &session.calls)
+            .prepare(
+                image,
+                index,
+                tables.exports,
+                imports,
+                cache,
+                cfg,
+                &session.calls,
+            )
             .and_then(|()| {
-                session
-                    .effects
-                    .prepare_handlers(image, index, imports, cache, cfg, &session.stubs)
+                session.effects.prepare_handlers(
+                    image,
+                    index,
+                    tables.exports,
+                    imports,
+                    cache,
+                    cfg,
+                    &session.stubs,
+                )
             });
         session.stats.prepare_work += cfg.session_work() - work;
         prepared?;
@@ -580,7 +599,7 @@ pub(crate) fn analyse(
     }
     let mut observer = Fused {
         finder: Finder::new(vas, located),
-        reader: BodyReader::new(flow),
+        reader: BodyReader::new(cfg, image, flow),
         replayed: false,
         proof: None,
     };
@@ -650,15 +669,19 @@ pub(crate) fn analyse(
     // the analysis made, and is read again for a call otherwise.
     if reader.complete() {
         let needs_dataflow = reader.needs_dataflow();
-        let facts = reader.finish()?;
+        let facts = reader.finish(cfg)?;
         let found = match proof {
             Some(Ok(found)) => found,
             _ => None,
         };
-        if !needs_dataflow || proof.is_some_and(|proof| proof.is_ok()) {
+        if let Ok(facts) = facts
+            && (!needs_dataflow || proof.is_some_and(|proof| proof.is_ok()))
+        {
             let facts = crate::abi::with_proof(flow, facts, found);
             session.effects.keep_body(image, flow, facts, cfg);
         }
+    } else {
+        reader.discard(cfg);
     }
     Ok(match analysed? {
         (DataflowResult::Exact(solution), Some(formed)) => match formed? {
@@ -968,14 +991,8 @@ fn points_into(
             continue;
         };
         let point = states[at].ok_or(CfgError::Internal("a placed point without state"))?;
-        let side = match query.point {
-            Point::Before(_) => Ok(point.before),
-            Point::After(_) if continues(control) => Ok(point.after),
-            Point::AfterCall(_) if calls(control) => Ok(point.after),
-            Point::AfterCall(_) => Err(NotAnalyzed::NotCall),
-            _ => Err(NotAnalyzed::OnBranch),
-        };
-        let registers = match side {
+        let side = follows(query.point, control);
+        let registers = match side.map(|after| if after { point.after } else { point.before }) {
             _ if !query.location.is_valid() => {
                 out.push(not(NotAnalyzed::InvalidRegister));
                 continue;
@@ -1025,6 +1042,18 @@ fn points_into(
         out.push(answer);
     }
     Ok(Ok(()))
+}
+
+/// Whether `point` is the one after its instruction, which passes the control as `control` says,
+/// or why the point does not exist.
+fn follows(point: Point, control: FlowControl) -> Result<bool, NotAnalyzed> {
+    match point {
+        Point::Before(_) => Ok(false),
+        Point::After(_) if continues(control) => Ok(true),
+        Point::AfterCall(_) if calls(control) => Ok(true),
+        Point::AfterCall(_) => Err(NotAnalyzed::NotCall),
+        Point::After(_) => Err(NotAnalyzed::OnBranch),
+    }
 }
 
 /// Whether the instruction is a call.

@@ -15,8 +15,15 @@
 //!   body that disagree, or the body and the table disagreeing, give an unknown stack. A `ret`
 //!   of the body also contradicts the table or the name when the body has tails and proves no
 //!   count. A name that does not admit the count of the body or the table, exact or as a range,
-//!   is overruled and the conflict is counted. A count from the table carries `RtlMeasured`,
-//!   from the body nothing, from the name `AbiAssumed`.
+//!   is overruled and the conflict is counted. A count of the body rests on where its returns
+//!   leave ESP (`body::ReturnStack`). It carries nothing when that is proven,
+//!   `AbiBodyUnderAbi` when it is proven under the convention for the calls of the body, and
+//!   `AbiAssumed` when only those calls leave it in doubt. The table comes before these last
+//!   two. A body that moves ESP by an amount that is not known gives no count and sets the name
+//!   aside, which only tells the arguments, but not the table, which has the bytes of the
+//!   routine. One that leaves ESP at another place contradicts both, which is counted
+//!   (`Conflicts::BODY_STACK`). A count from the table carries `RtlMeasured`, from
+//!   the name `AbiAssumed`.
 //! - flow. `NoReturn` only from the body (`body::BodyFacts::no_return`). Nothing here proves
 //!   that a call returns, so `Returns` is never given.
 //! - registers. EBX, ESI, EDI or EBP that the body or the table shows written while the routine
@@ -29,6 +36,9 @@
 //!   the convention for its calls (`kept_under_abi`) gives `Preservation::BodyProvenUnderAbi`.
 //!   The rest is `Assumed`. [`EffectStats`] counts the registers a row measured kept that the
 //!   body also proves kept, those it does not prove, and those where the two disagree.
+//! - frame. A body that shows the routine reading the EBP it receives
+//!   (`body::BodyFacts::caller_frame`) works in the frame of its caller. Any other routine is
+//!   taken not to, under the convention.
 //! - result. Always EAX. No source states that a routine has no result.
 //!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
@@ -59,8 +69,9 @@
 
 use std::collections::BTreeMap;
 
-use super::body::{BodyFacts, BodyRefusal, SAVED, read_body, read_work};
+use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
+use super::signature::constructed_class;
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
     CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, Flow, FlowCache, FlowOptions,
@@ -72,9 +83,9 @@ use crate::dataflow::{
     EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution, StackDelta,
 };
 use crate::locate::Exhaustion;
-use crate::symbols::{ImportTable, ImportTarget};
+use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::x86::GprMask;
-use crate::{ExportKind, ImageId, PeView, Rva, Va};
+use crate::{Budget, ExportKind, ImageId, PeView, Rva, Va};
 
 /// Where a field of an effect comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,6 +95,9 @@ pub enum EffectEvidence {
     RtlTable { measured: bool, independent: bool },
     /// The body of the callee in the image.
     BodyProven,
+    /// The body of the callee, under the convention for the calls that it makes. Only the
+    /// stack has it, since a register states it in its [`Preservation`].
+    BodyUnderAbi,
     /// The decorated name of the callee.
     DecoratedName(SigCompleteness),
     /// Only the register convention.
@@ -120,6 +134,8 @@ pub struct Fields {
     pub preserved: [Sourced<Option<Preservation>>; 4],
     pub stack: Sourced<StackDelta>,
     pub flow: Sourced<CallFlow>,
+    /// Whether the callee works in the frame of its caller (`body::BodyFacts::caller_frame`).
+    pub caller_frame: Sourced<bool>,
 }
 
 /// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
@@ -136,6 +152,7 @@ impl Fields {
         preserved: [Sourced::new(Some(Preservation::Assumed), EffectEvidence::AbiAssumed); 4],
         stack: Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown),
         flow: Sourced::new(CallFlow::MayNotReturn, EffectEvidence::Unknown),
+        caller_frame: Sourced::new(false, EffectEvidence::AbiAssumed),
     };
 
     /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
@@ -153,6 +170,7 @@ impl Fields {
             (StackDelta::Unknown, _) => HypothesisSet::EMPTY,
             (_, EffectEvidence::RtlTable { .. }) => HypothesisSet::of(Hypothesis::RtlMeasured),
             (_, EffectEvidence::BodyProven) => HypothesisSet::EMPTY,
+            (_, EffectEvidence::BodyUnderAbi) => HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
             (_, _) => HypothesisSet::of(Hypothesis::AbiAssumed),
         };
         CallSummary {
@@ -162,6 +180,7 @@ impl Fields {
             stack: self.stack.value,
             flow: self.flow.value,
             stack_hypotheses,
+            caller_frame: self.caller_frame.value,
         }
     }
 
@@ -194,6 +213,7 @@ impl Fields {
             preserved,
             stack: same(self.stack, other.stack, StackDelta::Unknown),
             flow: same(self.flow, other.flow, CallFlow::MayNotReturn),
+            caller_frame: same(self.caller_frame, other.caller_frame, true),
         }
     }
 
@@ -211,6 +231,7 @@ impl Fields {
                 .all(|(mine, theirs)| theirs.value.is_none() || mine == theirs)
             && (other.stack.value == StackDelta::Unknown || self.stack == other.stack)
             && (other.flow.value == CallFlow::MayNotReturn || self.flow == other.flow)
+            && (other.caller_frame.value || self.caller_frame == other.caller_frame)
     }
 }
 
@@ -287,6 +308,9 @@ impl Conflicts {
     pub const TABLE_NAME: u8 = 8;
     /// The body writes a callee-saved register with no instruction that may restore it.
     pub const BODY_REGISTERS: u8 = 16;
+    /// A normal return of the body does not find its return address where the call left it, or
+    /// two paths of the body leave ESP at different places.
+    pub const BODY_STACK: u8 = 32;
 
     pub fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
@@ -339,7 +363,8 @@ impl CallEffect {
     /// The summary the dataflow reads, the only one that [`EffectCache::analyse`],
     /// [`EffectCache::audit`] and the dataflow of the value queries use. An effect that a quota
     /// refused gives the default, whatever its name and the table say, since with more budget its
-    /// body could contradict them.
+    /// body could contradict them. It is the one of the target, and
+    /// [`CallSummary::at`] gives the one of a call to it.
     pub fn summary(&self) -> CallSummary {
         if self.refusal().is_some() {
             ConservativeEffects::SUMMARY
@@ -362,6 +387,18 @@ pub fn target_of(call: &CallRef) -> Target {
     }
 }
 
+/// The bytes that a body removes, with the source that where its returns find the stack gives
+/// the count.
+fn count_of_body(facts: &BodyFacts) -> Option<(u16, EffectEvidence)> {
+    let source = match facts.stack {
+        ReturnStack::Proven => EffectEvidence::BodyProven,
+        ReturnStack::UnderAbi => EffectEvidence::BodyUnderAbi,
+        ReturnStack::Assumed => EffectEvidence::AbiAssumed,
+        ReturnStack::Unknown | ReturnStack::Conflict => return None,
+    };
+    facts.pops.map(|pops| (pops, source))
+}
+
 /// Combines the sources of one target into its fields, by the rules of the module.
 pub fn combine(
     table: Option<&RtlRow>,
@@ -375,7 +412,6 @@ pub fn combine(
         _ => None,
     };
     let table_pops = table.and_then(|row| row.pops);
-    let body_pops = body.and_then(|facts| facts.pops);
     let returns_disagree = body.is_some_and(|facts| facts.pops_conflict);
     // the body contradicts a count when its returns disagree or remove another one
     let contradicts = |count: u16| {
@@ -387,22 +423,30 @@ pub fn combine(
     if returns_disagree {
         conflicts |= Conflicts::BODY_RETURNS;
     }
+    let stack = body.map(|facts| facts.stack);
+    if stack == Some(ReturnStack::Conflict) {
+        conflicts |= Conflicts::BODY_STACK;
+    }
+    let body_pops = body.and_then(count_of_body);
+    // a name tells the arguments, and nothing of a block that the body moves ESP over
+    let moved = body.is_some_and(|facts| {
+        facts.stack == ReturnStack::Unknown && facts.stack_writes == StackWrites::Other
+    });
     let unknown = Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown);
     fields.stack = match (body_pops, table_pops, name_pops) {
-        _ if returns_disagree => unknown,
-        (Some(proved), Some(measured), _) if proved != measured => {
+        _ if returns_disagree || conflicts & Conflicts::BODY_STACK != 0 => unknown,
+        (Some((proved, _)), Some(measured), _) if proved != measured => {
             conflicts |= Conflicts::TABLE_BODY;
             unknown
         }
-        (Some(proved), _, _) => {
-            Sourced::new(StackDelta::CalleePops(proved), EffectEvidence::BodyProven)
-        }
+        (Some((proved, source @ EffectEvidence::BodyProven)), _, _)
+        | (Some((proved, source)), None, _) => Sourced::new(StackDelta::CalleePops(proved), source),
         (None, Some(measured), _) if contradicts(measured) => {
             conflicts |= Conflicts::TABLE_BODY;
             unknown
         }
-        (None, Some(measured), _) => Sourced::new(StackDelta::CalleePops(measured), TABLE),
-        (None, None, Some(bytes)) if !contradicts(bytes) => Sourced::new(
+        (_, Some(measured), _) => Sourced::new(StackDelta::CalleePops(measured), TABLE),
+        (None, None, Some(bytes)) if !moved && !contradicts(bytes) => Sourced::new(
             StackDelta::CalleePops(bytes),
             EffectEvidence::DecoratedName(SigCompleteness::Complete),
         ),
@@ -426,6 +470,9 @@ pub fn combine(
         && facts.no_return
     {
         fields.flow = Sourced::new(CallFlow::NoReturn, EffectEvidence::BodyProven);
+    }
+    if body.is_some_and(|facts| facts.caller_frame) {
+        fields.caller_frame = Sourced::new(true, EffectEvidence::BodyProven);
     }
     let body_unrestored = body.map_or(0, |facts| saved_bits(facts.unrestored));
     if body_unrestored != 0 {
@@ -733,19 +780,24 @@ impl EffectCache {
     /// charge, no target is prepared again. A quota of one flow or of the live memory refuses
     /// the body of its target alone, which keeps an entry with that quota, and the preparation
     /// goes on with the next target. Errors other than quotas are inconsistencies of the image and
-    /// the flows. `image`, `index` and `imports` must be of one image, the same in every call,
-    /// or the call fails with `CfgError::ImageMismatch` and prepares nothing.
+    /// the flows. `image`, `index`, `exports` and `imports` must be of one image, the same in
+    /// every call, or the call fails with `CfgError::ImageMismatch` and prepares nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare<'a>(
         &mut self,
         image: &'a PeView<'a>,
         index: &CodeIndex<'a>,
+        exports: &ExportTable<'a>,
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         calls: &[CallRef],
     ) -> Result<(), CfgError> {
         let id = image.id();
-        if id != index.image_id() || id != imports.image_id() || *self.image.get_or_insert(id) != id
+        if id != index.image_id()
+            || id != exports.image_id()
+            || id != imports.image_id()
+            || *self.image.get_or_insert(id) != id
         {
             return Err(CfgError::ImageMismatch);
         }
@@ -753,7 +805,15 @@ impl EffectCache {
             if self.refused.is_some() {
                 return Ok(());
             }
-            self.prepare_target(image, index, imports, flows, budget, target_of(call))?;
+            self.prepare_target(
+                image,
+                index,
+                exports,
+                imports,
+                flows,
+                budget,
+                target_of(call),
+            )?;
         }
         Ok(())
     }
@@ -780,17 +840,22 @@ impl EffectCache {
     /// evidence. The five bytes of each stub (parent work) and the bytes of its entry (parent
     /// memory) are charged here, and a quota that refuses them ends the preparation as a
     /// cumulative quota does in [`EffectCache::prepare`], with the same image checks.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_handlers<'a>(
         &mut self,
         image: &'a PeView<'a>,
         index: &CodeIndex<'a>,
+        exports: &ExportTable<'a>,
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         stubs: &[u32],
     ) -> Result<(), CfgError> {
         let id = image.id();
-        if id != index.image_id() || id != imports.image_id() || *self.image.get_or_insert(id) != id
+        if id != index.image_id()
+            || id != exports.image_id()
+            || id != imports.image_id()
+            || *self.image.get_or_insert(id) != id
         {
             return Err(CfgError::ImageMismatch);
         }
@@ -820,7 +885,15 @@ impl EffectCache {
             };
             self.stubs.insert(stub, target);
             if let Some(target) = target {
-                self.prepare_target(image, index, imports, flows, budget, Target::Local(target))?;
+                self.prepare_target(
+                    image,
+                    index,
+                    exports,
+                    imports,
+                    flows,
+                    budget,
+                    Target::Local(target),
+                )?;
             }
         }
         Ok(())
@@ -863,10 +936,12 @@ impl EffectCache {
 
     /// Prepares `target` as [`EffectCache::prepare`] prepares the target of a call, when it
     /// needs preparation and has none.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_target<'a>(
         &mut self,
         image: &'a PeView<'a>,
         index: &CodeIndex<'a>,
+        exports: &ExportTable<'a>,
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
@@ -884,7 +959,7 @@ impl EffectCache {
             return Ok(());
         }
         self.stats.bytes += entry;
-        match self.compute(image, index, imports, flows, budget, target)? {
+        match self.compute(image, index, exports, imports, flows, budget, target)? {
             Ok(effect) => {
                 self.stats.targets += 1;
                 self.entries.insert(key, effect);
@@ -908,10 +983,12 @@ impl EffectCache {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute<'a>(
         &mut self,
         image: &'a PeView<'a>,
         index: &CodeIndex<'a>,
+        exports: &ExportTable<'a>,
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
@@ -933,9 +1010,12 @@ impl EffectCache {
             if matches!(target, Target::Local(_)) {
                 effect.body = BodyInfo::Thunk;
             }
-            let name = match imports.by_slot(Rva(slot)).map(|(_, import)| import.target) {
-                Some(ImportTarget::Name { name, .. }) => name,
-                Some(ImportTarget::Ordinal(_)) => {
+            let (module, name) = match imports
+                .by_slot(Rva(slot))
+                .map(|(module, import)| (module, import.target))
+            {
+                Some((module, ImportTarget::Name { name, .. })) => (module, name),
+                Some((_, ImportTarget::Ordinal(_))) => {
                     effect.name = NameInfo::Ordinal;
                     return Ok(Ok(effect));
                 }
@@ -944,7 +1024,9 @@ impl EffectCache {
             if let Some(row) = rtl_table::row(name) {
                 effect.table = TableInfo::Unverified(row);
             }
-            match self.name_info(name, budget) {
+            let class =
+                |class: &[u8], budget: &mut Budget| imports.imports_name(module, class, budget);
+            match self.name_info(name, class, budget) {
                 Ok(info) => effect.name = info,
                 Err(exhaustion) => return Ok(Err(exhaustion)),
             }
@@ -959,11 +1041,14 @@ impl EffectCache {
         };
         let va = Va(image.image_base().0 + u64::from(rva));
         // names at the target, the weakest completeness and the join of their stacks
-        let exports = index.exports();
-        let first = exports.partition_point(|export| export.va < va);
+        let functions = index.exports();
+        let first = functions.partition_point(|export| export.va < va);
         let mut info = NameInfo::None;
         let mut row = None;
-        for export in exports[first..].iter().take_while(|export| export.va == va) {
+        for export in functions[first..]
+            .iter()
+            .take_while(|export| export.va == va)
+        {
             // one unit per name walked, the names that say nothing included
             if let Err(error) = budget.parent_mut().work(1) {
                 return Ok(Err(quota(error)));
@@ -974,7 +1059,9 @@ impl EffectCache {
             if let Some(found) = rtl_table::row(export.name) {
                 row = Some(found);
             }
-            let next = match self.name_info(export.name, budget) {
+            let class =
+                |class: &[u8], budget: &mut Budget| Ok(exports.by_name(class, budget)?.is_some());
+            let next = match self.name_info(export.name, class, budget) {
                 Ok(next) => next,
                 Err(exhaustion) => return Ok(Err(exhaustion)),
             };
@@ -1091,14 +1178,14 @@ impl EffectCache {
         };
         effect.conflicts = conflicts;
         effect.self_kind = name_self(effect.name);
-        let pops = facts.and_then(|facts| facts.pops);
+        let count = facts.as_ref().and_then(count_of_body);
         if let (
-            Some(pops),
+            Some((pops, source)),
             Some(Sourced {
                 value: SelfKind::Ambiguous,
                 ..
             }),
-        ) = (pops, effect.self_kind)
+        ) = (count, effect.self_kind)
         {
             let exports = index.exports();
             let first = exports.partition_point(|export| export.va < va);
@@ -1127,28 +1214,42 @@ impl EffectCache {
                 });
             }
             if let Some(kind) = settled.filter(|&kind| kind != SelfKind::Ambiguous) {
-                effect.self_kind = Some(Sourced::new(kind, EffectEvidence::BodyProven));
+                effect.self_kind = Some(Sourced::new(kind, source));
             }
         }
         Ok(effect)
     }
 
+    /// What `name` tells. The one of a constructor does not tell whether its owner is a class or
+    /// a record, and `has_vmt` answers it, given the name of the VMT, only when the two readings
+    /// remove different counts. Only a class has a VMT to name.
     fn name_info(
         &mut self,
         name: &[u8],
+        has_vmt: impl FnOnce(&[u8], &mut Budget) -> crate::Result<bool>,
         budget: &mut CfgBudget<'_>,
     ) -> Result<NameInfo, Exhaustion> {
         self.stats.names += 1;
-        match signature(name, budget.parent_mut()) {
-            Ok(signature) => Ok(NameInfo::Signature {
-                completeness: signature.completeness(),
-                stack: signature.stack(),
-                helper: signature.helper(),
-                self_kind: signature.self_kind(),
-            }),
-            Err(Stop::Bound) => Ok(NameInfo::Bound),
-            Err(Stop::Budget(error)) => Err(Exhaustion::Cfg(CfgStop::Budget(error).resource())),
+        let quota = |error| Exhaustion::Cfg(CfgStop::Budget(error).resource());
+        let budget = budget.parent_mut();
+        let signature = match signature(name, budget) {
+            Ok(signature) => signature,
+            Err(Stop::Bound) => return Ok(NameInfo::Bound),
+            Err(Stop::Budget(error)) => return Err(quota(error)),
+        };
+        let mut stack = signature.stack();
+        if let Some(of_class) = signature.class_stack()
+            && let Some(vmt) = constructed_class(name, budget).map_err(quota)?
+            && has_vmt(vmt, budget).map_err(quota)?
+        {
+            stack = of_class;
         }
+        Ok(NameInfo::Signature {
+            completeness: signature.completeness(),
+            stack,
+            helper: signature.helper(),
+            self_kind: signature.self_kind(),
+        })
     }
 }
 

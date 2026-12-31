@@ -11,7 +11,9 @@
 //! - `function 0x...`, the text of the Python reference, only for an
 //!   exclusive owner.
 //! - `reached from 0x..., not proven exclusive` when an exact flow from that
-//!   start holds the site and another start could hold it too.
+//!   start holds the site and another start could hold it too. When the only
+//!   doubt is where a jump table that holds the site ends, the line goes on
+//!   with `(the table at 0x... may end before it)`.
 //! - `owners disagree (0x... or 0x...)` for two starts of the same strength.
 //! - `probably in 0x... (... flow, not verified)` when only weak flows hold
 //!   it.
@@ -33,7 +35,7 @@ use std::mem::size_of;
 use super::{PROLOGUE, budgeted_format, budgeted_safe_bytes, write_line};
 use crate::analysis::{Analysis, AnalysisError, Attribution, Enumeration, Refusal, WorkSummary};
 use crate::cfg::CfgResource;
-use crate::claim::{AddressClaim, Link, OperandClaim, OperandSite, OwnerClaim, Weakness};
+use crate::claim::{AddressClaim, Gap, Link, OperandClaim, OperandSite, OwnerClaim, Weakness};
 use crate::locate::Exhaustion;
 use crate::strings::{StringCatalog, budgeted_sort, for_each_section_bytes, in_code};
 use crate::symbols::{ExportKind, classify_export_name};
@@ -604,11 +606,30 @@ fn functions(
 
 /// The owner line of a claim, before it is formatted.
 enum OwnerLine {
-    Function { start: Va, stub: Option<Va> },
-    Reached { start: Va, stub: Option<Va> },
-    Disagree { first: Va, second: Va },
-    Probable { start: Va, flow: &'static str },
-    NotDetermined { quota: &'static str },
+    Function {
+        start: Va,
+        stub: Option<Va>,
+    },
+    Reached {
+        start: Va,
+        stub: Option<Va>,
+    },
+    /// The jump table at `table` holds the site and may end before it.
+    ReachedInTable {
+        start: Va,
+        table: Va,
+    },
+    Disagree {
+        first: Va,
+        second: Va,
+    },
+    Probable {
+        start: Va,
+        flow: &'static str,
+    },
+    NotDetermined {
+        quota: &'static str,
+    },
 }
 
 fn owner_line(owner: OwnerClaim) -> Option<OwnerLine> {
@@ -621,6 +642,12 @@ fn owner_line(owner: OwnerClaim) -> Option<OwnerLine> {
             start,
             stub: stub(link),
         },
+        OwnerClaim::Reached {
+            start,
+            link: Link::Flow,
+            gap: Gap::TableEnd { table },
+            ..
+        } => OwnerLine::ReachedInTable { start, table },
         OwnerClaim::Reached { start, link, .. } => OwnerLine::Reached {
             start,
             stub: stub(link),
@@ -685,7 +712,7 @@ impl OwnerLine {
             OwnerLine::Function { stub: None, .. } => 24,
             OwnerLine::Function { stub: Some(_), .. } => 72,
             OwnerLine::Reached { stub: None, .. } => 48,
-            OwnerLine::Reached { stub: Some(_), .. } => 96,
+            OwnerLine::Reached { stub: Some(_), .. } | OwnerLine::ReachedInTable { .. } => 96,
             OwnerLine::Disagree { .. } => 48,
             OwnerLine::Probable { .. } => 64,
             OwnerLine::NotDetermined { .. } => 48,
@@ -719,6 +746,12 @@ impl fmt::Display for OwnerLine {
                 f,
                 "in the stub of an exception frame of 0x{:08x} at 0x{:08x}, not proven exclusive",
                 start.0, handler.0
+            ),
+            OwnerLine::ReachedInTable { start, table } => write!(
+                f,
+                "reached from 0x{:08x}, not proven exclusive \
+                 (the table at 0x{:08x} may end before it)",
+                start.0, table.0
             ),
             OwnerLine::Disagree { first, second } => write!(
                 f,
@@ -808,6 +841,10 @@ mod tests {
             OwnerLine::Reached {
                 start,
                 stub: Some(other),
+            },
+            OwnerLine::ReachedInTable {
+                start,
+                table: other,
             },
             OwnerLine::Disagree {
                 first: start,
@@ -958,6 +995,16 @@ mod tests {
                     gap,
                 },
                 "in the stub of an exception frame of 0x00401000 at 0x00401080, not proven exclusive",
+            ),
+            (
+                OwnerClaim::Reached {
+                    start,
+                    strength: Strength::Weak,
+                    link: Link::Flow,
+                    gap: Gap::TableEnd { table: other },
+                },
+                "reached from 0x00401000, not proven exclusive \
+                 (the table at 0x00401080 may end before it)",
             ),
             (
                 OwnerClaim::Conflict {

@@ -211,6 +211,7 @@ fn main() {
                 .prepare(
                     &image,
                     &index,
+                    &exports,
                     &imports,
                     &mut effects_flows,
                     &mut effects_cfg,
@@ -222,6 +223,7 @@ fn main() {
                 .prepare_handlers(
                     &image,
                     &index,
+                    &exports,
                     &imports,
                     &mut effects_flows,
                     &mut effects_cfg,

@@ -8,6 +8,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
+use super::address_map::AddressMap;
 use super::exceptions::FrameSet;
 use super::overlap;
 use super::rtl::Mark;
@@ -32,6 +33,12 @@ impl StructureState {
 
     fn has_active(&self) -> bool {
         self.tables.active().next().is_some() || self.frames.active().next().is_some()
+    }
+
+    /// Records of every family and what they hold, one unit each to read or to
+    /// compare.
+    pub(super) fn items(&self) -> u64 {
+        self.tables.items() + self.frames.items()
     }
 
     /// Records of every family, active or rejected.
@@ -89,7 +96,117 @@ pub(super) struct Resolution {
     pub records: Vec<Decoded>,
     pub kept: Vec<bool>,
     pub excluded: Vec<bool>,
+    /// Every candidate is known to be kept.
+    whole: bool,
     bytes: u64,
+}
+
+/// How many decoded instructions each enabled family may read, kept or not.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Candidates {
+    pub table_sites: usize,
+    pub frame_sites: usize,
+    /// Direct jumps that the flow follows, which the frames read.
+    pub jumps: usize,
+    /// Instructions with a way into the flow ([`Decoded::way_in`]), which the
+    /// tables read.
+    pub ways: usize,
+}
+
+impl Candidates {
+    fn of(record: &Decoded, options: FlowOptions) -> [bool; 4] {
+        [
+            options.include_jump_tables && record.table().is_some(),
+            options.include_exceptions && record.mark == Mark::FrameOpen,
+            options.include_exceptions && record.jumps(),
+            options.include_jump_tables && record.way_in().is_some(),
+        ]
+    }
+
+    pub fn add(&mut self, record: &Decoded, options: FlowOptions) {
+        let [table, frame, jump, way] = Self::of(record, options);
+        self.table_sites += usize::from(table);
+        self.frame_sites += usize::from(frame);
+        self.jumps += usize::from(jump);
+        self.ways += usize::from(way);
+    }
+
+    fn remove(&mut self, record: &Decoded, options: FlowOptions) {
+        let [table, frame, jump, way] = Self::of(record, options);
+        self.table_sites -= usize::from(table);
+        self.frame_sites -= usize::from(frame);
+        self.jumps -= usize::from(jump);
+        self.ways -= usize::from(way);
+    }
+
+    fn structures(&self) -> usize {
+        self.table_sites + self.frame_sites
+    }
+}
+
+/// The addresses of the kept instructions that the tables ask about. They are
+/// where the instructions start and the ways into them, which a bound chain
+/// must not contain. The ways in are the entry of the flow, the targets of its
+/// transfers and structures, and the other addresses that its instructions
+/// hold ([`Decoded::other_entry`]).
+pub(super) enum Addresses {
+    /// One bit for each byte of the flow.
+    Maps {
+        entries: AddressMap,
+        starts: AddressMap,
+    },
+    /// Whether each candidate is a way in. The starts are searched in the
+    /// resolution.
+    Marks(Vec<bool>),
+}
+
+/// Where an address is among the kept instructions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum KeptAt {
+    Start,
+    /// Past the first byte of an instruction.
+    Inside,
+    Outside,
+}
+
+/// What one pass over the kept set collects for the families that read it.
+/// `addresses` is empty without a table site, and `jumps` without a frame.
+pub(super) struct KeptScan {
+    /// Candidates that are table sites.
+    pub tables: Vec<usize>,
+    /// Candidates that open a frame.
+    pub frames: Vec<usize>,
+    /// `(target, site)` of every direct jump, sorted, which a finally body may
+    /// be entered from after its `push CONT`.
+    pub jumps: Vec<(u32, u32)>,
+    pub addresses: Addresses,
+    bytes: u64,
+}
+
+impl KeptScan {
+    /// Whether the candidate at `index` is a way into the kept instructions.
+    pub(super) fn is_entry(&self, resolution: &Resolution, index: usize) -> bool {
+        match &self.addresses {
+            Addresses::Maps { entries, .. } => entries.contains(resolution.keys[index]),
+            Addresses::Marks(marks) => marks[index],
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether every scan builds the maps, instead of the form that it would
+    /// choose.
+    static MAPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `body` with every scan on the maps or on the marks.
+#[cfg(test)]
+pub(super) fn with_maps<T>(maps: bool, body: impl FnOnce() -> T) -> T {
+    MAPS.with(|cell| cell.set(Some(maps)));
+    let result = body();
+    MAPS.with(|cell| cell.set(None));
+    result
 }
 
 /// Longest x86 instruction. A kept instruction that covers or precedes an
@@ -105,18 +222,6 @@ impl Resolution {
             .rev()
             .take_while(|&candidate| self.keys[candidate] >= floor)
             .find(|&candidate| self.kept[candidate])
-    }
-
-    /// The kept instruction whose bytes contain `rva`.
-    pub(super) fn covering(&self, rva: u32) -> Option<usize> {
-        let floor = rva.saturating_sub(MAX_INSTRUCTION_BYTES);
-        let below = self.keys.partition_point(|&key| key <= rva);
-        (0..below)
-            .rev()
-            .take_while(|&candidate| self.keys[candidate] >= floor)
-            .find(|&candidate| {
-                self.kept[candidate] && rva < self.records[candidate].end(self.keys[candidate])
-            })
     }
 }
 
@@ -142,6 +247,7 @@ impl Builder<'_, '_, '_> {
 
     fn run_rounds(&mut self, decoder: &mut Decoder<'_>, kind: WorkKind, history: &mut Vec<u64>) {
         let mut current = StructureState::default();
+        let mut current_summary = current.summary();
         let mut rounds = 0u32;
         loop {
             rounds += 1;
@@ -153,7 +259,7 @@ impl Builder<'_, '_, '_> {
             }
             // Without a structure candidate nothing can be recognized, and
             // the explored set is still the closure of the entry alone.
-            if !self.structural_roots && !self.has_structure_candidate() {
+            if !self.structural_roots && self.candidates.structures() == 0 {
                 return;
             }
             let (mut next, resolution) = match self.recognize_round(&current, decoder) {
@@ -163,7 +269,7 @@ impl Builder<'_, '_, '_> {
                     return self.abandon(current);
                 }
             };
-            let compared = current.records().max(next.records()) as u64;
+            let compared = current.items().max(next.items());
             if let Err(stop) = self
                 .budget
                 .charge_reserved_work(compared.saturating_mul(STATE_COMPARE_WORK))
@@ -181,12 +287,18 @@ impl Builder<'_, '_, '_> {
                 return;
             }
             self.release_resolution(resolution);
+            if let Err(stop) = self.budget.charge_reserved_work(next.items()) {
+                self.stop(stop);
+                self.drop_state(next);
+                return self.abandon(current);
+            }
             let summary = next.summary();
             if rounds >= MAX_RECOVERY_ROUNDS || history.contains(&summary) {
                 self.reduce(current, next, decoder);
                 return;
             }
-            history.push(current.summary());
+            history.push(current_summary);
+            current_summary = summary;
             self.drop_state(current);
             if let Err(stop) = self.set_structure_reserve(&next) {
                 self.stop(stop);
@@ -194,15 +306,6 @@ impl Builder<'_, '_, '_> {
             }
             current = next;
         }
-    }
-
-    /// Whether the explored set holds a candidate of an enabled structure.
-    fn has_structure_candidate(&self) -> bool {
-        let tables = self.options.include_jump_tables;
-        let frames = self.options.include_exceptions;
-        self.decoded.values().any(|record| {
-            (tables && record.table().is_some()) || (frames && record.mark == Mark::FrameOpen)
-        })
     }
 
     /// Ends recovery without structures after a quota stop. The final
@@ -233,7 +336,7 @@ impl Builder<'_, '_, '_> {
     /// Monotonic reduction. `R` starts as the records equal in the last two
     /// states and only loses records, so it ends in at most `|R| + 1` steps.
     /// If it does not settle, no structure is kept.
-    fn reduce(
+    pub(super) fn reduce(
         &mut self,
         previous: StructureState,
         next: StructureState,
@@ -274,6 +377,12 @@ impl Builder<'_, '_, '_> {
                 }
             };
             narrowed.drop_unconfirmed();
+            if let Err(stop) = self.budget.charge_reserved_work(narrowed.items()) {
+                self.release_resolution(resolution);
+                self.drop_state(narrowed);
+                self.stop(stop);
+                return self.abandon(reduced);
+            }
             if narrowed == reduced {
                 self.drop_state(narrowed);
                 return self.settle_final(reduced, resolution);
@@ -285,7 +394,7 @@ impl Builder<'_, '_, '_> {
         self.abandon(reduced);
     }
 
-    fn enqueue_roots(&mut self, state: &StructureState) {
+    pub(super) fn enqueue_roots(&mut self, state: &StructureState) {
         for target in state.targets() {
             if target >= self.start_rva && target < self.end_rva {
                 self.structural_roots = true;
@@ -296,7 +405,7 @@ impl Builder<'_, '_, '_> {
 
     /// Resolution with the structures of `current`, and the structures
     /// recognized from its kept set.
-    fn recognize_round(
+    pub(super) fn recognize_round(
         &mut self,
         current: &StructureState,
         decoder: &mut Decoder<'_>,
@@ -314,6 +423,190 @@ impl Builder<'_, '_, '_> {
         }
     }
 
+    /// What the families read of the kept set. The one pass, the maps and what
+    /// it holds are charged before them, and so is the search that marks each
+    /// way in when there is no map.
+    ///
+    /// The maps grow with the distance between the blocks. They are built when
+    /// clearing them costs at most the pass over the instructions or the
+    /// searches that they save, one for each way in and one more for each
+    /// target, which the check of its table asks about.
+    pub(super) fn scan_kept(
+        &mut self,
+        resolution: &Resolution,
+        current: &StructureState,
+    ) -> Result<KeptScan, CfgStop> {
+        let Candidates {
+            table_sites,
+            frame_sites,
+            jumps,
+            ways,
+        } = self.candidates;
+        let jumps = if frame_sites > 0 { jumps } else { 0 };
+        let pass =
+            (resolution.keys.len() as u64 + current.items()).saturating_mul(STRUCTURE_SCAN_WORK);
+        let (mut words, mut marks) = (0, 0);
+        if table_sites > 0 {
+            let last = resolution.keys.last().copied().unwrap_or(0);
+            words = AddressMap::words(self.start_rva, last.saturating_add(1));
+            let searches = (1 + ways as u64 + 2 * current.items())
+                .saturating_mul(search_work(resolution.keys.len()));
+            let maps = 2 * words <= pass.max(searches);
+            #[cfg(test)]
+            let maps = MAPS.with(std::cell::Cell::get).unwrap_or(maps);
+            if !maps {
+                (words, marks) = (0, resolution.keys.len());
+            }
+        }
+        let bytes = 2 * AddressMap::bytes(words)
+            + (marks
+                + (table_sites + frame_sites) * size_of::<usize>()
+                + jumps * size_of::<(u32, u32)>()) as u64;
+        self.temp_reserve(bytes)?;
+        let work = pass.saturating_add(2 * words);
+        if let Err(stop) = self.budget.charge_reserved_work(work) {
+            self.temp_release(bytes);
+            return Err(stop);
+        }
+        let mut scan = KeptScan {
+            tables: Vec::with_capacity(table_sites),
+            frames: Vec::with_capacity(frame_sites),
+            jumps: Vec::with_capacity(jumps),
+            addresses: if words > 0 {
+                Addresses::Maps {
+                    entries: AddressMap::new(self.start_rva, words),
+                    starts: AddressMap::new(self.start_rva, words),
+                }
+            } else {
+                Addresses::Marks(vec![false; marks])
+            },
+            bytes,
+        };
+        match self.fill_scan(&mut scan, resolution, current) {
+            Ok(()) => Ok(scan),
+            Err(stop) => {
+                self.drop_scan(scan);
+                Err(stop)
+            }
+        }
+    }
+
+    fn fill_scan(
+        &mut self,
+        scan: &mut KeptScan,
+        resolution: &Resolution,
+        current: &StructureState,
+    ) -> Result<(), CfgStop> {
+        let tables = self.candidates.table_sites > 0;
+        let frames = self.candidates.frame_sites > 0;
+        for (index, (&key, record)) in resolution.keys.iter().zip(&resolution.records).enumerate() {
+            if !resolution.kept[index] {
+                continue;
+            }
+            if tables {
+                if let Addresses::Maps { starts, .. } = &mut scan.addresses {
+                    starts.insert(key);
+                }
+                if let Some(target) = record.way_in() {
+                    self.enter(scan, resolution, target)?;
+                }
+                if record.table().is_some() {
+                    scan.tables.push(index);
+                }
+            }
+            if frames {
+                if record.mark == Mark::FrameOpen {
+                    scan.frames.push(index);
+                }
+                if record.jumps()
+                    && let Some(target) = record.followed_branch()
+                {
+                    scan.jumps.push((target, key));
+                }
+            }
+        }
+        if tables {
+            for target in current.targets().chain([self.start_rva]) {
+                self.enter(scan, resolution, target)?;
+            }
+        }
+        scan.jumps.sort_unstable();
+        Ok(())
+    }
+
+    /// Records `target` as a way into the instructions.
+    fn enter(
+        &mut self,
+        scan: &mut KeptScan,
+        resolution: &Resolution,
+        target: u32,
+    ) -> Result<(), CfgStop> {
+        match &mut scan.addresses {
+            Addresses::Maps { entries, .. } => entries.insert(target),
+            Addresses::Marks(marks) => {
+                let keys = &resolution.keys;
+                if keys.last().is_none_or(|&last| target > last) || target < self.start_rva {
+                    return Ok(());
+                }
+                self.budget.charge_reserved_work(search_work(keys.len()))?;
+                if let Ok(index) = keys.binary_search(&target) {
+                    marks[index] = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where `address` is among the kept instructions, which do not overlap.
+    /// The last one that starts before it is the only one that may hold it.
+    pub(super) fn kept_at(
+        &mut self,
+        resolution: &Resolution,
+        scan: &KeptScan,
+        address: u32,
+    ) -> Result<KeptAt, CfgStop> {
+        let keys = &resolution.keys;
+        let search = search_work(keys.len());
+        let below = if let Addresses::Maps { starts, .. } = &scan.addresses {
+            if starts.contains(address) {
+                return Ok(KeptAt::Start);
+            }
+            let Some(below) = starts.last_before(address, MAX_INSTRUCTION_BYTES) else {
+                return Ok(KeptAt::Outside);
+            };
+            self.budget.charge_reserved_work(search)?;
+            keys.binary_search(&below).ok()
+        } else {
+            self.budget.charge_reserved_work(search)?;
+            let after = keys.partition_point(|&key| key <= address);
+            let near = |index: &usize| address - keys[*index] < MAX_INSTRUCTION_BYTES;
+            let Some(last) = after.checked_sub(1).filter(near) else {
+                return Ok(KeptAt::Outside);
+            };
+            if resolution.kept[last] && keys[last] == address {
+                return Ok(KeptAt::Start);
+            }
+            self.budget
+                .charge_reserved_work(u64::from(MAX_INSTRUCTION_BYTES))?;
+            (0..after)
+                .rev()
+                .take_while(near)
+                .find(|&index| resolution.kept[index])
+        };
+        let holds = below.is_some_and(|it| resolution.records[it].end(keys[it]) > address);
+        Ok(if holds {
+            KeptAt::Inside
+        } else {
+            KeptAt::Outside
+        })
+    }
+
+    pub(super) fn drop_scan(&mut self, scan: KeptScan) {
+        let bytes = scan.bytes;
+        drop(scan);
+        self.temp_release(bytes);
+    }
+
     /// Every enabled family, recognized from the kept set of `resolution`.
     fn recognize_state(
         &mut self,
@@ -321,28 +614,35 @@ impl Builder<'_, '_, '_> {
         current: &StructureState,
         decoder: &mut Decoder<'_>,
     ) -> Result<StructureState, CfgStop> {
-        let tables = if self.options.include_jump_tables {
-            self.recognize_tables(resolution, current, decoder)?
-        } else {
-            TableSet::default()
-        };
-        let frames = if self.options.include_exceptions {
-            match self.recognize_frames(resolution, &current.frames) {
-                Ok(frames) => frames,
-                Err(stop) => {
-                    self.drop_table_set(tables);
-                    return Err(stop);
-                }
-            }
-        } else {
-            FrameSet::default()
-        };
-        let mut state = StructureState { tables, frames };
+        if self.candidates.structures() == 0 {
+            return Ok(StructureState::default());
+        }
+        let scan = self.scan_kept(resolution, current)?;
+        let recognized = self.recognize_scanned(resolution, current, &scan, decoder);
+        self.drop_scan(scan);
+        let mut state = recognized?;
         if let Err(stop) = self.structure_conflicts(&mut state) {
             self.drop_state(state);
             return Err(stop);
         }
         Ok(state)
+    }
+
+    fn recognize_scanned(
+        &mut self,
+        resolution: &Resolution,
+        current: &StructureState,
+        scan: &KeptScan,
+        decoder: &mut Decoder<'_>,
+    ) -> Result<StructureState, CfgStop> {
+        let tables = self.recognize_tables(resolution, &current.tables, scan, decoder)?;
+        match self.recognize_frames(resolution, &current.frames, scan) {
+            Ok(frames) => Ok(StructureState { tables, frames }),
+            Err(stop) => {
+                self.drop_table_set(tables);
+                Err(stop)
+            }
+        }
     }
 
     pub(super) fn structure(&mut self, state: &StructureState) -> Result<Structure, CfgStop> {
@@ -351,13 +651,27 @@ impl Builder<'_, '_, '_> {
         structure.bytes = (structure.successors.capacity() * size_of::<(u32, u32)>()
             + structure.ranges.capacity() * size_of::<(u32, u32, u32)>())
             as u64;
-        if let Err(stop) = filled {
+        let sorted = filled
+            .and_then(|()| self.sort_unless_sorted(&mut structure.successors))
+            .and_then(|()| self.sort_unless_sorted(&mut structure.ranges));
+        if let Err(stop) = sorted {
             self.release_structure(structure);
             return Err(stop);
         }
-        structure.successors.sort_unstable();
-        structure.ranges.sort_unstable();
         Ok(structure)
+    }
+
+    /// Sorts `items`, which often are in order already. The comparison of each
+    /// one with the next, and the sort when it runs, are charged before them.
+    pub(super) fn sort_unless_sorted<T: Ord>(&mut self, items: &mut [T]) -> Result<(), CfgStop> {
+        if items.len() < 2 {
+            return Ok(());
+        }
+        self.budget.charge_reserved_work(items.len() as u64)?;
+        if items.is_sorted() {
+            return Ok(());
+        }
+        self.sort_paid(items)
     }
 
     fn fill_structure(
@@ -436,7 +750,7 @@ impl Builder<'_, '_, '_> {
 
     /// Records of `left` equal in `right`. The memory is charged before the
     /// vectors are built, from the size of `left`.
-    fn intersect(
+    pub(super) fn intersect(
         &mut self,
         left: &StructureState,
         right: &StructureState,
@@ -494,6 +808,7 @@ impl Builder<'_, '_, '_> {
         let mut resolution = Resolution {
             kept: vec![false; count],
             excluded: vec![false; count],
+            whole: false,
             keys,
             records,
             bytes,
@@ -522,36 +837,59 @@ impl Builder<'_, '_, '_> {
             budget: self.budget,
             temp_bytes: &mut self.temp_bytes,
         };
-        overlap::resolve(
+        resolution.whole = overlap::resolve(
             &input,
             &mut resolution.excluded,
             &mut resolution.kept,
             &mut host,
-        )
+        )?;
+        Ok(())
     }
 
     /// Removes unreachable candidates and records rejected ones, as the
-    /// resolution without structures does.
+    /// resolution without structures does. The two passes and the insertions
+    /// are charged before they run, and a set that is kept whole needs none.
     pub(super) fn apply_resolution(&mut self, resolution: Resolution) -> Result<(), CfgStop> {
-        let rejected = resolution
-            .excluded
-            .iter()
-            .zip(&resolution.kept)
-            .filter(|&(&excluded, _)| excluded)
-            .count() as u64;
-        let result = self.temp_reserve(rejected.saturating_mul(REJECTED_BYTES));
-        if result.is_ok() {
-            for index in 0..resolution.keys.len() {
-                if resolution.excluded[index] {
-                    self.rejected.insert(resolution.keys[index]);
-                }
-                if !resolution.kept[index] {
-                    self.decoded.remove(&resolution.keys[index]);
-                }
-            }
-            self.metrics.overlap_conflicts = u32::try_from(rejected).unwrap_or(u32::MAX);
-        }
+        let result = self.apply_kept(&resolution);
         self.release_resolution(resolution);
         result
+    }
+
+    pub(super) fn apply_kept(&mut self, resolution: &Resolution) -> Result<(), CfgStop> {
+        // The candidates are the decoded instructions, in the same order.
+        debug_assert_eq!(self.decoded.len(), resolution.keys.len());
+        if resolution.whole {
+            self.metrics.overlap_conflicts = 0;
+            return Ok(());
+        }
+        let passes = (resolution.keys.len() as u64).saturating_mul(2);
+        // `finish` holds this work for every flow, as the first pass of the
+        // resolution.
+        if self.budget.finishing() {
+            self.budget.charge_work(passes, WorkKind::Construction)?;
+        } else {
+            self.budget.charge_reserved_work(passes)?;
+        }
+        let rejected = resolution.excluded.iter().filter(|&&out| out).count();
+        if rejected > 0 {
+            self.budget
+                .charge_reserved_work(rejected as u64 * search_work(rejected))?;
+        }
+        self.temp_reserve((rejected as u64).saturating_mul(REJECTED_BYTES))?;
+        let mut verdicts = resolution.kept.iter().zip(&resolution.excluded);
+        let (candidates, options) = (&mut self.candidates, self.options);
+        let rejected_keys = &mut self.rejected;
+        self.decoded.retain(|&key, record| {
+            let (keep, exclude) = verdicts.next().map_or((false, false), |(&k, &e)| (k, e));
+            if exclude {
+                rejected_keys.insert(key);
+            }
+            if !keep {
+                candidates.remove(record, options);
+            }
+            keep
+        });
+        self.metrics.overlap_conflicts = u32::try_from(rejected).unwrap_or(u32::MAX);
+        Ok(())
     }
 }

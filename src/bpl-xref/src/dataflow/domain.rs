@@ -54,18 +54,7 @@ use std::collections::HashMap;
 
 use super::hypotheses::HypothesisSet;
 use crate::hash_bytes::table_bytes;
-
-/// Register indexes, in the order of `crate::x86::GprMask`.
-pub type Gpr = u8;
-pub const EAX: Gpr = 0;
-pub const EBX: Gpr = 1;
-pub const ECX: Gpr = 2;
-pub const EDX: Gpr = 3;
-pub const ESI: Gpr = 4;
-pub const EDI: Gpr = 5;
-pub const ESP: Gpr = 6;
-pub const EBP: Gpr = 7;
-pub const GPRS: usize = 8;
+pub use crate::semantics::ops::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Part, ShiftOp};
 
 /// Largest number of atoms of a set.
 pub const SET_ATOMS: usize = 4;
@@ -766,34 +755,6 @@ pub(crate) fn shift(op: ShiftOp, a: Kind, count: u32) -> Kind {
         ShiftOp::Shl => bits((m << count) | ((1u32 << count) - 1), v << count),
         ShiftOp::Shr => bits((m >> count) | !(u32::MAX >> count), v >> count),
         ShiftOp::Sar => bits(((m as i32) >> count) as u32, ((v as i32) >> count) as u32),
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ShiftOp {
-    Shl,
-    Shr,
-    Sar,
-}
-
-/// The register view that an instruction reads or writes.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Part {
-    Full,
-    Low16,
-    Low8,
-    High8,
-}
-
-impl Part {
-    /// Mask of the field in the 32-bit register and its shift.
-    pub(crate) fn field(self) -> (u32, u32) {
-        match self {
-            Part::Full => (u32::MAX, 0),
-            Part::Low16 => (0xffff, 0),
-            Part::Low8 => (0xff, 0),
-            Part::High8 => (0xff00, 8),
-        }
     }
 }
 

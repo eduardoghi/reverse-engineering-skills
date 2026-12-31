@@ -6,7 +6,7 @@ use std::mem::size_of;
 
 use bpl_xref::cfg::{
     CfgBudget, CfgError, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus, InstructionAt,
-    MAX_BLOCK_INSTRUCTIONS, RedecodeKind, Visit,
+    MAX_BLOCK_INSTRUCTIONS, RedecodeKind, Unfollowed, UnresolvedReason, Visit,
 };
 use bpl_xref::locate::{
     Coverage, DataEvidence, DecodedAt, Exhaustion, Locator, MAX_BATCH_FLOWS, Owner, Place, Symbol,
@@ -561,6 +561,49 @@ fn locate_profile_recovers_structures_and_only_it_is_exhaustive() {
             .unwrap();
         assert_eq!(flow.status, FlowStatus::Complete);
         assert!(!flow.exhaustive(), "{options:?}");
+    }
+}
+
+/// A jump to another function is something that a flow does not follow, and
+/// yet leaves it exhaustive, unless the flow has something else.
+#[test]
+fn a_flow_that_leaves_for_another_function_is_still_exhaustive() {
+    const OTHER: u32 = TEXT_RVA + 0x40;
+    let other = Unfollowed::OtherFunction;
+    let far_jump = Unfollowed::Reference(UnresolvedReason::FarBranch);
+    // jmp 0x1b:0.
+    let far = [0xea, 0, 0, 0, 0, 0x1b, 0];
+    let ends: [(&str, &[u8], Unfollowed); 4] = [
+        ("ret", &[0xc3], other),
+        ("jmp OTHER", &[0xeb, 0x3c], other),
+        ("into; ret", &[0xce, 0xc3], Unfollowed::Trap),
+        ("jmp far", &far, far_jump),
+    ];
+    for (text, end, unfollowed) in ends {
+        let mut pe = Pe::new();
+        // je OTHER, and `end`.
+        pe.code(TEXT_RVA, &[&[0x74, 0x3e], end].concat());
+        pe.code(OTHER, &[0xc3]);
+        pe.export("@Unit@Other$qqrv", OTHER);
+        let data = pe.build();
+        let (indexes, mut parent) = parse(&data);
+        let index = code_index(&indexes, &mut parent);
+        let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let flow = cache
+            .get(
+                &indexes.view,
+                &index,
+                &indexes.imports,
+                va(TEXT_RVA),
+                FlowOptions::LOCATE,
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(flow.status, FlowStatus::Complete, "{text}");
+        assert_eq!(flow.unfollowed(), Some(unfollowed), "{text}");
+        assert_eq!(flow.exhaustive(), unfollowed == other, "{text}");
     }
 }
 

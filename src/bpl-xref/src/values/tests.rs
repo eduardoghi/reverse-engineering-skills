@@ -201,6 +201,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             .prepare(
                 &indexed.view,
                 &indexed.index,
+                &indexed.exports,
                 &indexed.imports,
                 &mut cache,
                 &mut cfg,
@@ -369,6 +370,7 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
         session_a.effects.prepare(
             &b.view,
             &b.index,
+            &b.exports,
             &b.imports,
             &mut cache,
             &mut cfg,
@@ -390,7 +392,15 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
     let mut fresh = ValueSession::new();
     fresh
         .effects
-        .prepare(&a.view, &a.index, &a.imports, &mut cache, &mut cfg, &[])
+        .prepare(
+            &a.view,
+            &a.index,
+            &a.exports,
+            &a.imports,
+            &mut cache,
+            &mut cfg,
+            &[],
+        )
         .unwrap();
     assert!(!fresh.effects.keep_body(&b.view, &flow_b, facts, &mut cfg));
     let mut buffers = Buffers {
@@ -1267,6 +1277,29 @@ fn classified_image(
     }
     assert!(hints < DATA + DATA_SIZE);
     (data, slot_rvas, addresses, starts)
+}
+
+/// The search for an import of one module reads every import of it, and pays for its looks.
+#[test]
+fn the_search_for_an_import_reaches_every_import_of_its_module() {
+    for imports in [1, 2, 200] {
+        let (data, ..) = classified_image(imports, 1, 2);
+        let mut parent = Budget::default();
+        let view = PeView::parse(&data, &mut parent).unwrap();
+        let table = ImportTable::parse(&view, &mut parent).unwrap();
+        for index in 0..=imports {
+            let name = format!("F{index:05}");
+            for (module, given) in [("synth.DLL", true), ("SYNTH.dl", false)] {
+                let mut budget = Budget::default();
+                crate::LOOKED.with(|looked| looked.set(0));
+                let found = table
+                    .imports_name(module.as_bytes(), name.as_bytes(), &mut budget)
+                    .unwrap();
+                assert_eq!(found, given && index < imports, "{module} {name}");
+                assert!(crate::LOOKED.with(std::cell::Cell::get) <= budget.used().work);
+            }
+        }
+    }
 }
 
 /// The classification of a number pays, before it runs, for every

@@ -7,13 +7,18 @@
 //! `DataRange` to the next round.
 
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
-use iced_x86::{Code, ConditionCode, FlowControl, Mnemonic};
+use iced_x86::{Code, FlowControl};
 
-use super::rounds::{MAX_INSTRUCTION_BYTES, Resolution, StructureState};
+use super::bound::{Masked, Step, Walk, bounds_something};
+use super::rounds::{KeptAt, KeptScan, MAX_INSTRUCTION_BYTES, Resolution};
 use super::*;
+use crate::code_index::sort_bound;
+use crate::semantics::ops::{Gpr, gpr};
+use crate::strings::budgeted_sort;
 use crate::symbols::{Relocations, TableState as RelocationState};
-use crate::x86::{CodeSize, Instruction, MemorySize, OperandKind, Register};
+use crate::x86::{CodeSize, Instruction, OperandKind, Register};
 use crate::{AddressRegion, Budget, ImageId, PeView, Rva};
 
 /// Address and index of a `jmp [index*4+disp32]` without a base register.
@@ -297,6 +302,11 @@ impl TableSet {
             .retain(|record| record.reason.is_some() || record.confirmed);
     }
 
+    /// Records and targets, one unit each to read or to compare.
+    pub(super) fn items(&self) -> u64 {
+        (self.records.len() + self.targets.len()) as u64
+    }
+
     /// Temporary bytes charged for the set.
     pub(super) fn bytes(&self) -> u64 {
         self.bytes
@@ -321,13 +331,6 @@ struct Bound {
     selector: Register,
 }
 
-enum Phase {
-    /// Walking back from the jump to the conditional branch.
-    BeforeBranch,
-    /// Between the conditional branch and its comparison.
-    AfterBranch { inclusive: bool, default_rva: u32 },
-}
-
 impl Builder<'_, '_, '_> {
     pub(super) fn drop_table_set(&mut self, set: TableSet) {
         let bytes = set.bytes;
@@ -342,6 +345,8 @@ impl Builder<'_, '_, '_> {
         left: &TableSet,
         right: &TableSet,
     ) -> Result<TableSet, CfgStop> {
+        let searches = left.records.len() as u64 * search_work(right.records.len());
+        self.budget.charge_reserved_work(searches + left.items())?;
         let bytes = (left.records.len() * size_of::<TableRecord>() + left.targets.len() * 4) as u64;
         self.temp_reserve(bytes)?;
         let mut result = TableSet {
@@ -353,60 +358,27 @@ impl Builder<'_, '_, '_> {
         Ok(result)
     }
 
-    /// Recognizes every kept table site against the kept set.
+    /// Recognizes the kept table sites of `scan` against the kept set.
     pub(super) fn recognize_tables(
         &mut self,
         resolution: &Resolution,
-        current: &StructureState,
+        current: &TableSet,
+        scan: &KeptScan,
         decoder: &mut Decoder<'_>,
     ) -> Result<TableSet, CfgStop> {
-        let candidates = resolution.keys.len() as u64;
-        self.budget
-            .charge_reserved_work(candidates.saturating_mul(STRUCTURE_SCAN_WORK))?;
-        let site_count = (0..resolution.keys.len())
-            .filter(|&index| resolution.kept[index] && resolution.records[index].table().is_some())
-            .count();
-        let set = TableSet::default();
-        if site_count == 0 {
-            return Ok(set);
+        if scan.tables.is_empty() {
+            return Ok(TableSet::default());
         }
-        let sites_bytes = (site_count * size_of::<usize>()) as u64;
-        self.temp_reserve(sites_bytes)?;
-        let mut sites = Vec::with_capacity(site_count);
-        sites.extend((0..resolution.keys.len()).filter(|&index| {
-            resolution.kept[index] && resolution.records[index].table().is_some()
-        }));
-        let set = self.recognize_sites(resolution, current, decoder, &sites, set);
-        drop(sites);
-        self.temp_release(sites_bytes);
-        set
-    }
-
-    fn recognize_sites(
-        &mut self,
-        resolution: &Resolution,
-        current: &StructureState,
-        decoder: &mut Decoder<'_>,
-        sites: &[usize],
-        mut set: TableSet,
-    ) -> Result<TableSet, CfgStop> {
-        let incoming = self.incoming(resolution, current)?;
-        let relocations = match self.budget.take_relocations(self.image) {
-            Ok(relocations) => relocations,
-            Err(stop) => {
-                drop(incoming.0);
-                self.temp_release(incoming.1);
-                return Err(stop);
-            }
-        };
+        let mut set = TableSet::default();
+        let relocations = self.budget.take_relocations(self.image)?;
         let mut result = Ok(());
-        for &index in sites {
+        for &index in &scan.tables {
             let site = resolution.keys[index];
             let first = set.targets.len();
             let outcome = self.read_site(
                 resolution,
                 index,
-                &incoming.0,
+                scan,
                 &relocations,
                 decoder,
                 &mut set.targets,
@@ -434,61 +406,14 @@ impl Builder<'_, '_, '_> {
             }
         }
         self.budget.return_relocations(relocations);
-        drop(incoming.0);
-        self.temp_release(incoming.1);
         set.bytes = set.data_bytes();
         if let Err(stop) =
-            result.and_then(|()| self.check_conflicts(resolution, &current.tables, &mut set))
+            result.and_then(|()| self.check_conflicts(resolution, current, scan, &mut set))
         {
             self.drop_table_set(set);
             return Err(stop);
         }
         Ok(set)
-    }
-
-    /// Instructions that some kept instruction, structure or the entry
-    /// reaches by a transfer, sorted. A bound chain must not contain them.
-    /// They include the targets of the jumps and calls that leave for another
-    /// function, when they lie between the instructions of the flow.
-    fn incoming(
-        &mut self,
-        resolution: &Resolution,
-        current: &StructureState,
-    ) -> Result<(Vec<u32>, u64), CfgStop> {
-        let mut targets = Vec::new();
-        let mut bytes = 0u64;
-        let mut push = |builder: &mut Self, target: u32| {
-            push_accounted(&mut targets, target, builder.budget, &mut bytes)
-        };
-        let mut result = push(self, self.start_rva);
-        let within = self.start_rva..=resolution.keys.last().copied().unwrap_or(0);
-        for index in 0..resolution.keys.len() {
-            if result.is_err() {
-                break;
-            }
-            if !resolution.kept[index] {
-                continue;
-            }
-            let record = &resolution.records[index];
-            let left_for = || record.left_for().filter(|target| within.contains(target));
-            if let Some(target) = record.followed_branch().or_else(left_for) {
-                result = push(self, target);
-            }
-        }
-        for target in current.targets() {
-            if result.is_ok() {
-                result = push(self, target);
-            }
-        }
-        if let Err(stop) = result {
-            drop(targets);
-            self.budget.release_temp(bytes, FaultSite::JumpTables);
-            return Err(stop);
-        }
-        self.temp_bytes = self.temp_bytes.saturating_add(bytes);
-        targets.sort_unstable();
-        targets.dedup();
-        Ok((targets, bytes))
     }
 
     fn redecode(
@@ -518,7 +443,7 @@ impl Builder<'_, '_, '_> {
         &mut self,
         resolution: &Resolution,
         index: usize,
-        incoming: &[u32],
+        scan: &KeptScan,
         relocations: &RelocationIndex,
         decoder: &mut Decoder<'_>,
         out: &mut Vec<u32>,
@@ -527,7 +452,7 @@ impl Builder<'_, '_, '_> {
         let Some(form) = resolution.records[index].table() else {
             return Ok(Err(UnresolvedReason::JumpTableNoBound));
         };
-        let bound = match self.bound_chain(resolution, index, form, incoming, decoder)? {
+        let bound = match self.bound_chain(resolution, index, form, scan, decoder)? {
             Ok(bound) => bound,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -603,9 +528,12 @@ impl Builder<'_, '_, '_> {
             if !matches!(self.image.code_class(va), crate::CodeClass::Code) {
                 return Ok(Err(UnresolvedReason::JumpTableTargetInvalid));
             }
-            push_accounted(out, rva.0, self.budget, &mut self.temp_bytes)?;
+            // Entries in a row often share their target.
+            if out[first..].last() != Some(&rva.0) {
+                push_accounted(out, rva.0, self.budget, &mut self.temp_bytes)?;
+            }
         }
-        out[first..].sort_unstable();
+        self.sort_paid(&mut out[first..])?;
         let mut write = first;
         for read in first..out.len() {
             if write == first || out[read] != out[write - 1] {
@@ -634,6 +562,13 @@ impl Builder<'_, '_, '_> {
         }))
     }
 
+    /// Sorts `items`, with the comparisons of the worst case charged before.
+    pub(super) fn sort_paid<T: Ord>(&mut self, items: &mut [T]) -> Result<(), CfgStop> {
+        let units = sort_bound(items.len()).map_err(CfgStop::Budget)?;
+        self.budget.charge_reserved_work(units)?;
+        budgeted_sort(items, self.budget.parent_mut(), |_, _| 0, T::cmp).map_err(CfgStop::Budget)
+    }
+
     fn data_rva(&self, va: u32) -> Option<u32> {
         self.image.va_to_rva(Va(u64::from(va))).map(|rva| rva.0)
     }
@@ -646,15 +581,13 @@ impl Builder<'_, '_, '_> {
         resolution: &Resolution,
         site_index: usize,
         form: TableForm,
-        incoming: &[u32],
+        scan: &KeptScan,
         decoder: &mut Decoder<'_>,
     ) -> Result<Result<Bound, UnresolvedReason>, CfgStop> {
-        let mut needed = form.index;
-        // Narrow register that a zero extension widened into `needed`.
-        let mut narrow: Option<Register> = None;
-        let mut index_table: Option<(u32, u32)> = None;
-        let mut low_byte_load = false;
-        let mut phase = Phase::BeforeBranch;
+        let Some(index) = gpr(form.index) else {
+            return Ok(Err(UnresolvedReason::JumpTableNoBound));
+        };
+        let mut walk = Walk::new(index);
         let mut current = site_index;
         // The chain counts the jump itself.
         for step in 1..MAX_BOUND_CHAIN {
@@ -670,146 +603,40 @@ impl Builder<'_, '_, '_> {
             // Before the branch, a stop is ambiguous only when the rest of
             // the chain shows bound evidence for the selector.
             let remaining = MAX_BOUND_CHAIN - step;
-            let before_branch = matches!(phase, Phase::BeforeBranch);
-            if incoming.binary_search(&current_rva).is_ok() {
-                return self.stopped(
-                    before_branch,
-                    resolution,
-                    previous,
-                    needed,
-                    remaining,
-                    decoder,
-                );
+            if scan.is_entry(resolution, current) {
+                return self.stopped(&walk, resolution, previous, remaining, decoder);
             }
             let Some(instruction) = self.redecode(decoder, previous_rva)? else {
                 return Ok(Err(UnresolvedReason::JumpTableNoBound));
             };
             current = previous;
-            match phase {
-                Phase::BeforeBranch => {
-                    if instruction.flow == FlowControl::ConditionalBranch {
-                        let inclusive = match instruction.condition {
-                            ConditionCode::a => true,
-                            ConditionCode::ae => false,
-                            _ => return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound)),
-                        };
-                        let Some(default_rva) = record.target else {
-                            return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
-                        };
-                        phase = Phase::AfterBranch {
-                            inclusive,
-                            default_rva,
-                        };
-                        continue;
-                    }
-                    if instruction.flow != FlowControl::Next {
-                        return self
-                            .stopped(true, resolution, previous, needed, remaining, decoder);
-                    }
-                    if !writes_selector(&instruction, needed, narrow) {
-                        continue;
-                    }
-                    match transfer(&instruction, needed) {
-                        // A narrow selector is tracked through one widening
-                        // of one register only.
-                        Transfer::Copy(_) | Transfer::Widen(_) if narrow.is_some() => {
-                            return self
-                                .stopped(true, resolution, previous, needed, remaining, decoder);
-                        }
-                        Transfer::Copy(source) => needed = source,
-                        Transfer::Widen(source) => {
-                            narrow = Some(source);
-                            needed = source.full_register32();
-                        }
-                        Transfer::IndexLoad {
-                            source,
-                            table,
-                            low_byte,
-                        } => {
-                            if index_table.is_some() || narrow.is_some_and(is_high_byte) {
-                                return self.stopped(
-                                    true, resolution, previous, needed, remaining, decoder,
-                                );
-                            }
-                            index_table = Some((table, current_rva.saturating_sub(4)));
-                            low_byte_load = low_byte;
-                            narrow = None;
-                            needed = source;
-                        }
-                        Transfer::Mask(mask) => {
-                            if index_table.is_some()
-                                || narrow.is_some()
-                                || !self.fills_mask(
-                                    resolution,
-                                    previous,
-                                    Masked::new(needed, mask),
-                                    remaining - 1,
-                                    decoder,
-                                )?
-                            {
-                                return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
-                            }
-                            return Ok(Ok(Bound {
-                                count: u64::from(mask) + 1,
-                                default_rva: 0,
-                                index: None,
-                                chain_start: previous_rva,
-                                selector: needed,
-                            }));
-                        }
-                        Transfer::Other => {
-                            return self
-                                .stopped(true, resolution, previous, needed, remaining, decoder);
-                        }
-                    }
+            match walk.step(&instruction, current_rva, record.target) {
+                Step::Above => {}
+                Step::Lost => {
+                    return self.stopped(&walk, resolution, previous, remaining, decoder);
                 }
-                Phase::AfterBranch {
-                    inclusive,
-                    default_rva,
-                } => {
-                    if instruction.mnemonic == Mnemonic::Cmp {
-                        let operands = instruction.operands();
-                        let (
-                            Some(OperandKind::Register(compared)),
-                            Some(OperandKind::Immediate { value, .. }),
-                        ) = (
-                            operands.first().map(|operand| operand.kind),
-                            operands.get(1).map(|operand| operand.kind),
-                        )
-                        else {
-                            return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
-                        };
-                        if compared.full_register32() != needed.full_register32() {
-                            return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
-                        }
-                        // A comparison of part of the register bounds only that
-                        // part, unless the jump uses its zero extension.
-                        if !compared.is_gpr32() && narrow != Some(compared) {
-                            return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
-                        }
-                        let value = mask_to_width(value, compared);
-                        let count = if inclusive {
-                            u64::from(value) + 1
-                        } else {
-                            u64::from(value)
-                        };
-                        if width_bounds(count, compared, narrow) || (low_byte_load && count > 256) {
-                            return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
-                        }
-                        return Ok(Ok(Bound {
-                            count,
-                            default_rva,
-                            index: index_table,
-                            chain_start: previous_rva,
-                            selector: compared,
-                        }));
-                    }
-                    if instruction.flow != FlowControl::Next
-                        || instruction.access.modified_flags() != 0
-                        || writes_selector(&instruction, needed, narrow)
-                    {
+                Step::Ambiguous => return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound)),
+                Step::Masked(mask) => {
+                    let value = Masked::new(walk.reg(), mask);
+                    if !self.fills_mask(resolution, previous, value, remaining - 1, decoder)? {
                         return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
                     }
+                    return Ok(Ok(Bound {
+                        count: u64::from(mask) + 1,
+                        default_rva: 0,
+                        index: None,
+                        chain_start: previous_rva,
+                        selector: walk.selector(),
+                    }));
+                }
+                Step::Compared(compared) => {
+                    return Ok(Ok(Bound {
+                        count: compared.count,
+                        default_rva: compared.default,
+                        index: compared.index,
+                        chain_start: previous_rva,
+                        selector: compared.selector,
+                    }));
                 }
             }
         }
@@ -836,7 +663,7 @@ impl Builder<'_, '_, '_> {
         for left in (0..=steps).rev() {
             let current_rva = resolution.keys[current];
             if current_rva == self.start_rva {
-                return Ok(value.is_cut(4));
+                return Ok(value.cuts_register());
             }
             if left == 0 {
                 break;
@@ -862,19 +689,18 @@ impl Builder<'_, '_, '_> {
 
     /// The reason of a chain that stopped at `from` without a bound. After
     /// the bounding branch, or when the rest of the fallthrough chain holds
-    /// bound evidence for `selector`, the bound is ambiguous. Otherwise the
+    /// bound evidence for the selector, the bound is ambiguous. Otherwise the
     /// site has no bound.
     fn stopped(
         &mut self,
-        before_branch: bool,
+        walk: &Walk,
         resolution: &Resolution,
         from: usize,
-        selector: Register,
         steps: u32,
         decoder: &mut Decoder<'_>,
     ) -> Result<Result<Bound, UnresolvedReason>, CfgStop> {
-        let evidence =
-            !before_branch || self.bound_evidence(resolution, from, selector, steps, decoder)?;
+        let evidence = !walk.before_branch()
+            || self.bound_evidence(resolution, from, walk.reg(), steps, decoder)?;
         Ok(Err(if evidence {
             UnresolvedReason::JumpTableAmbiguousBound
         } else {
@@ -883,14 +709,13 @@ impl Builder<'_, '_, '_> {
     }
 
     /// Whether the fallthrough chain from `from` back, for at most `steps`
-    /// kept instructions, holds evidence of a bound for `selector`, which is
-    /// a conditional branch, a `cmp` or `test` of the selector or an `and` of
-    /// it with an immediate.
+    /// kept instructions, holds evidence of a bound for `reg`
+    /// ([`bounds_something`]).
     fn bound_evidence(
         &mut self,
         resolution: &Resolution,
         from: usize,
-        selector: Register,
+        reg: Gpr,
         steps: u32,
         decoder: &mut Decoder<'_>,
     ) -> Result<bool, CfgStop> {
@@ -902,17 +727,7 @@ impl Builder<'_, '_, '_> {
             let Some(instruction) = self.redecode(decoder, resolution.keys[current])? else {
                 return Ok(false);
             };
-            let first = instruction.operands().first().map(|operand| operand.kind);
-            let on_selector = matches!(first, Some(OperandKind::Register(register))
-                if register.full_register32() == selector.full_register32());
-            let immediate = matches!(
-                instruction.operands().get(1).map(|operand| operand.kind),
-                Some(OperandKind::Immediate { .. })
-            );
-            if on_selector
-                && (matches!(instruction.mnemonic, Mnemonic::Cmp | Mnemonic::Test)
-                    || (instruction.mnemonic == Mnemonic::And && immediate))
-            {
+            if bounds_something(&instruction, reg) {
                 return Ok(true);
             }
             let Some(previous) = resolution.previous_kept(current) else {
@@ -932,10 +747,11 @@ impl Builder<'_, '_, '_> {
     /// Conflicts that need the whole state. Tables against each other,
     /// against kept instructions and against their own chain, and targets
     /// inside kept instructions, failed decodes or table data.
-    fn check_conflicts(
+    pub(super) fn check_conflicts(
         &mut self,
         resolution: &Resolution,
         current: &TableSet,
+        scan: &KeptScan,
         set: &mut TableSet,
     ) -> Result<(), CfgStop> {
         let records = set.records.len() as u64;
@@ -953,19 +769,29 @@ impl Builder<'_, '_, '_> {
             self.temp_release(bytes);
             return Err(stop);
         }
-        self.mark_conflicts(resolution, current, set);
+        let marked = self.mark_conflicts(resolution, current, scan, set);
         self.temp_release(bytes);
-        Ok(())
+        marked
     }
 
-    fn mark_conflicts(&self, resolution: &Resolution, current: &TableSet, set: &mut TableSet) {
+    /// Every sort and search is charged before it.
+    fn mark_conflicts(
+        &mut self,
+        resolution: &Resolution,
+        current: &TableSet,
+        scan: &KeptScan,
+        set: &mut TableSet,
+    ) -> Result<(), CfgStop> {
+        let key_search = search_work(resolution.keys.len());
         let mut ranges: Vec<(u32, u8, u32, usize)> = Vec::with_capacity(set.records.len() * 2);
         for (position, record) in set.records.iter().enumerate() {
             for (start, end, kind) in record.ranges().into_iter().flatten() {
                 ranges.push((start, kind as u8, end, position));
             }
         }
-        ranges.sort_unstable();
+        self.sort_paid(&mut ranges)?;
+        // One pass over the ranges, and one more to the end of each group.
+        self.budget.charge_reserved_work(2 * ranges.len() as u64)?;
         // Intersecting ranges reject both tables unless they have the same
         // base and kind, which is one shared table read with each site's
         // bound. A range meets another group when an earlier group reaches
@@ -974,16 +800,21 @@ impl Builder<'_, '_, '_> {
         let mut earlier_end = 0u32;
         let mut group_end = 0u32;
         let mut group = None;
+        let mut next = 0;
         for index in 0..ranges.len() {
             let (start, kind, end, position) = ranges[index];
             if group != Some((start, kind)) {
                 earlier_end = earlier_end.max(group_end);
                 group = Some((start, kind));
                 group_end = 0;
+                while ranges
+                    .get(next)
+                    .is_some_and(|&(other, other_kind, _, _)| (other, other_kind) == (start, kind))
+                {
+                    next += 1;
+                }
             }
             group_end = group_end.max(end);
-            let next = ranges
-                .partition_point(|&(other, other_kind, _, _)| (other, other_kind) <= (start, kind));
             if earlier_end > start
                 || ranges
                     .get(next)
@@ -1000,6 +831,8 @@ impl Builder<'_, '_, '_> {
                 record.reject(UnresolvedReason::JumpTableOverlap);
                 continue;
             }
+            self.budget
+                .charge_reserved_work(key_search + search_work(current.records.len()))?;
             let site_end = resolution
                 .keys
                 .binary_search(&record.site)
@@ -1019,14 +852,16 @@ impl Builder<'_, '_, '_> {
                     && previous.index_rva == record.index_rva
                     && previous.entries == record.entries
             });
-            let conflict = record
-                .ranges()
-                .into_iter()
-                .flatten()
-                .any(|(start, end, _)| {
-                    let own = record.chain_rva < end && start < site_end;
-                    own || (persisted && intersects_kept(resolution, start, end))
-                });
+            let mut conflict = false;
+            for (start, end, _) in record.ranges().into_iter().flatten() {
+                conflict |= record.chain_rva < end && start < site_end;
+                if persisted && !conflict {
+                    self.budget.charge_reserved_work(2 * key_search)?;
+                    let near = near_range(resolution, start, end);
+                    self.budget.charge_reserved_work(near.len() as u64)?;
+                    conflict = any_kept_past(resolution, near, start);
+                }
+            }
             if conflict {
                 record.reject(UnresolvedReason::JumpTableOverlap);
             }
@@ -1042,10 +877,12 @@ impl Builder<'_, '_, '_> {
                 (start, reach_end)
             })
             .collect();
-        let in_data = |target: u32| {
-            let below = prefix.partition_point(|&(start, _)| start <= target);
-            below > 0 && prefix[below - 1].1 > target
+        // Whether the data that starts up to `last` reaches past `first`.
+        let in_data = |first: u32, last: u32| {
+            let below = prefix.partition_point(|&(start, _)| start <= last);
+            below > 0 && prefix[below - 1].1 > first
         };
+        let range_search = search_work(prefix.len());
         let mut verdicts = Vec::with_capacity(set.records.len());
         for record in &set.records {
             if record.reason.is_some() {
@@ -1054,21 +891,33 @@ impl Builder<'_, '_, '_> {
             }
             let mut all_kept = true;
             let mut invalid = false;
-            for &target in set.targets(record) {
+            // Targets are sorted, so most tables have none near the data.
+            let targets = set.targets(record);
+            self.budget.charge_reserved_work(range_search)?;
+            let near_data = targets
+                .first()
+                .zip(targets.last())
+                .is_some_and(|(&first, &last)| in_data(first, last));
+            for &target in targets {
                 if target < self.start_rva || target >= self.end_rva {
                     continue;
                 }
-                let inside = resolution
-                    .covering(target)
-                    .is_some_and(|index| resolution.keys[index] != target);
-                if in_data(target) || inside || self.failed.contains_key(&target) {
+                if near_data {
+                    self.budget.charge_reserved_work(range_search)?;
+                }
+                // The bytes of a kept instruction decode.
+                let at = self.kept_at(resolution, scan, target)?;
+                let kept = at == KeptAt::Start;
+                let misplaced = !kept && {
+                    self.budget
+                        .charge_reserved_work(search_work(self.failed.len()))?;
+                    at == KeptAt::Inside || self.failed.contains_key(&target)
+                };
+                if (near_data && in_data(target, target)) || misplaced {
                     invalid = true;
                     break;
                 }
-                all_kept &= resolution
-                    .keys
-                    .binary_search(&target)
-                    .is_ok_and(|index| resolution.kept[index]);
+                all_kept &= kept;
             }
             if invalid {
                 verdicts.push((Some(UnresolvedReason::JumpTableTargetInvalid), false));
@@ -1083,6 +932,7 @@ impl Builder<'_, '_, '_> {
                 record.confirmed = confirmed;
             }
         }
+        Ok(())
     }
 }
 
@@ -1108,238 +958,24 @@ fn table_bytes<'a>(
         .ok_or(UnresolvedReason::JumpTableTruncated)
 }
 
-pub(super) fn intersects_kept(resolution: &Resolution, start: u32, end: u32) -> bool {
-    let first = resolution
-        .keys
+/// Candidates that may hold bytes of `[start, end)`.
+fn near_range(resolution: &Resolution, start: u32, end: u32) -> Range<usize> {
+    let keys = &resolution.keys;
+    let first = keys
         .partition_point(|&key| key < start.saturating_sub(MAX_INSTRUCTION_BYTES))
         .saturating_sub(1);
-    (first..resolution.keys.len())
-        .take_while(|&index| resolution.keys[index] < end)
-        .any(|index| {
-            resolution.kept[index] && resolution.records[index].end(resolution.keys[index]) > start
-        })
+    first..keys.partition_point(|&key| key < end).max(first)
 }
 
-/// Whether `instruction` may change the selector. While the selector is the
-/// zero extension of an 8-bit register, a `mov` into the other 8-bit half of
-/// the same register leaves it intact. `mov` has no implicit destination.
-fn writes_selector(instruction: &Instruction, needed: Register, narrow: Option<Register>) -> bool {
-    if !instruction.access.write_gpr.contains(needed) {
-        return false;
-    }
-    let Some(narrow) = narrow.filter(|narrow| narrow.is_gpr8()) else {
-        return true;
-    };
-    let destination = instruction.operands().first().map(|operand| operand.kind);
-    !(instruction.mnemonic == Mnemonic::Mov
-        && matches!(destination, Some(OperandKind::Register(register))
-            if register.is_gpr8()
-                && register != narrow
-                && register.full_register32() == narrow.full_register32()))
-}
-
-/// Immediate of a comparison, as the compared width sees it.
-fn mask_to_width(value: u32, register: Register) -> u32 {
-    match register.size() {
-        1 => value & 0xff,
-        2 => value & 0xffff,
-        _ => value,
-    }
-}
-
-/// Whether the zero extension that reads the selector from `narrow` keeps it
-/// from taking each of the `count` values that the comparison of `compared`
-/// admits, or is what limits it. The extension keeps the values of a 32-bit
-/// register only while they fit the low part that it reads, and never when it
-/// reads a high byte. A comparison of `narrow` itself with its largest value
-/// excludes none.
-fn width_bounds(count: u64, compared: Register, narrow: Option<Register>) -> bool {
-    narrow.is_some_and(|narrow| {
-        let values = 1u64 << (narrow.size() * 8);
-        if compared == narrow {
-            count == values
-        } else {
-            count > values || is_high_byte(narrow)
-        }
+/// Whether a kept instruction of `candidates` ends past `start`.
+fn any_kept_past(resolution: &Resolution, mut candidates: Range<usize>, start: u32) -> bool {
+    candidates.any(|index| {
+        resolution.kept[index] && resolution.records[index].end(resolution.keys[index]) > start
     })
 }
 
-/// The value that `and register, 2^k-1` cuts, followed back from the mask.
-/// The mask bounds the selector, but its count is the size of a table only
-/// when every value that it admits may reach it, which a test before the mask
-/// or a value with less than `k` free bits prevents.
-struct Masked {
-    /// 32-bit register that holds the value.
-    register: Register,
-    /// How many of its low bits decide the masked value.
-    bits: u32,
-}
-
-impl Masked {
-    fn new(register: Register, mask: u32) -> Self {
-        Self {
-            register,
-            bits: mask.count_ones(),
-        }
-    }
-
-    /// Whether the mask cuts some bit of a value of `size` bytes in the
-    /// register. A mask that keeps the whole value is a zero extension, and
-    /// the width bounds it. The low bits of the stack pointer are not free.
-    fn is_cut(&self, size: usize) -> bool {
-        self.register != Register::ESP && (self.bits as usize) < size * 8
-    }
-
-    /// Steps back over `instruction`, which runs right before. False when it
-    /// may leave out some pattern of the bits that count.
-    fn step_above(&mut self, instruction: &Instruction) -> bool {
-        // `bound` traps when a value is out of the limits in memory, and a
-        // division when the quotient does not fit. The value may be a copy,
-        // so the registers that they read do not matter.
-        if instruction.flow != FlowControl::Next
-            || matches!(
-                instruction.mnemonic,
-                Mnemonic::Bound | Mnemonic::Div | Mnemonic::Idiv
-            )
-        {
-            return false;
-        }
-        if !instruction.access.write_gpr.contains(self.register) {
-            return true;
-        }
-        let operands = instruction.operands();
-        let destination = operands.first().map(|operand| operand.kind);
-        if destination != Some(OperandKind::Register(self.register)) {
-            return false;
-        }
-        match (
-            instruction.mnemonic,
-            operands.get(1).map(|operand| operand.kind),
-        ) {
-            (
-                Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx,
-                Some(OperandKind::Register(source)),
-            ) if source.is_gpr() && !is_high_byte(source) && self.is_cut(source.size()) => {
-                self.register = source.full_register32();
-            }
-            (Mnemonic::Lea, Some(OperandKind::Memory(memory)))
-                if memory.base.is_gpr32() && memory.index == Register::None =>
-            {
-                self.register = memory.base;
-            }
-            (Mnemonic::Shr | Mnemonic::Sar, Some(OperandKind::Immediate { value, .. })) => {
-                self.bits += value & 0x1f;
-            }
-            (Mnemonic::Add | Mnemonic::Sub, Some(OperandKind::Immediate { .. }))
-            | (Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Neg | Mnemonic::Not, None) => {}
-            _ => return false,
-        }
-        true
-    }
-}
-
-fn is_high_byte(register: Register) -> bool {
-    matches!(
-        register,
-        Register::AH | Register::CH | Register::DH | Register::BH
-    )
-}
-
-enum Transfer {
-    /// `mov needed, source`, both 32-bit registers.
-    Copy(Register),
-    /// `movzx needed, source` from an 8-bit or 16-bit register.
-    Widen(Register),
-    /// A byte read from an index table addressed by `source`.
-    IndexLoad {
-        source: Register,
-        table: u32,
-        low_byte: bool,
-    },
-    /// `and needed, 2^k-1`.
-    Mask(u32),
-    Other,
-}
-
-/// How an instruction that writes the selector derives it.
-fn transfer(instruction: &Instruction, needed: Register) -> Transfer {
-    let operands = instruction.operands();
-    let (Some(destination), Some(source)) = (
-        operands.first().map(|operand| operand.kind),
-        operands.get(1).map(|operand| operand.kind),
-    ) else {
-        return Transfer::Other;
-    };
-    let OperandKind::Register(destination) = destination else {
-        return Transfer::Other;
-    };
-    if destination.full_register32() != needed.full_register32() || operands.len() != 2 {
-        return Transfer::Other;
-    }
-    match (instruction.mnemonic, source) {
-        (Mnemonic::Mov, OperandKind::Register(source))
-            if destination.is_gpr32() && source.is_gpr32() =>
-        {
-            Transfer::Copy(source)
-        }
-        (Mnemonic::Movzx, OperandKind::Register(source))
-            if destination.is_gpr32() && (source.is_gpr8() || source.is_gpr16()) =>
-        {
-            Transfer::Widen(source)
-        }
-        (Mnemonic::Movzx, OperandKind::Memory(memory)) if destination.is_gpr32() => {
-            index_load(memory, false).map_or(Transfer::Other, |(source, table)| {
-                Transfer::IndexLoad {
-                    source,
-                    table,
-                    low_byte: false,
-                }
-            })
-        }
-        // The low byte of the register that addresses the index table. Its
-        // upper bits stay those of the selector, zero when it fits a byte.
-        (Mnemonic::Mov, OperandKind::Memory(memory))
-            if matches!(
-                destination,
-                Register::AL | Register::CL | Register::DL | Register::BL
-            ) =>
-        {
-            match index_load(memory, true) {
-                Some((source, table)) if source == destination.full_register32() => {
-                    Transfer::IndexLoad {
-                        source,
-                        table,
-                        low_byte: true,
-                    }
-                }
-                _ => Transfer::Other,
-            }
-        }
-        (Mnemonic::And, OperandKind::Immediate { value, .. }) if destination.is_gpr32() => {
-            if value != u32::MAX && (value & value.wrapping_add(1)) == 0 {
-                Transfer::Mask(value)
-            } else {
-                Transfer::Other
-            }
-        }
-        _ => Transfer::Other,
-    }
-}
-
-/// `byte [source + disp32]` with one register and scale 1.
-fn index_load(memory: crate::x86::MemoryOperand, _low_byte: bool) -> Option<(Register, u32)> {
-    if memory.size != MemorySize::UInt8
-        || memory.address_size != CodeSize::Code32
-        || memory.segment_prefix != Register::None
-    {
-        return None;
-    }
-    let register = match (memory.base, memory.index) {
-        (base, Register::None) if base.is_gpr32() => base,
-        (Register::None, index) if index.is_gpr32() && memory.scale == 1 => index,
-        _ => return None,
-    };
-    Some((register, memory.displacement))
+pub(super) fn intersects_kept(resolution: &Resolution, start: u32, end: u32) -> bool {
+    any_kept_past(resolution, near_range(resolution, start, end), start)
 }
 
 /// Bound of a jump table read from a straight run of instructions.
@@ -1385,13 +1021,12 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
     let Some(form) = table_form(jump) else {
         return Err(UnresolvedReason::JumpTableNoBound);
     };
-    let mut needed = form.index;
-    let mut narrow: Option<Register> = None;
-    let mut index_table: Option<(u32, u32)> = None;
-    let mut low_byte_load = false;
-    let mut phase = Phase::BeforeBranch;
+    let Some(index) = gpr(form.index) else {
+        return Err(UnresolvedReason::JumpTableNoBound);
+    };
+    let mut walk = Walk::new(index);
     let mut current = run.len() - 1;
-    let bound = loop {
+    let (count, bound) = loop {
         let step = (run.len() - current) as u32;
         if step >= MAX_BOUND_CHAIN {
             return Err(UnresolvedReason::JumpTableNoBound);
@@ -1405,157 +1040,67 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
         {
             return Err(UnresolvedReason::JumpTableNoBound);
         }
-        let remaining = MAX_BOUND_CHAIN - step;
-        let stopped = |before_branch: bool, needed: Register| {
-            if !before_branch || run_bound_evidence(run, previous, needed, remaining) {
-                UnresolvedReason::JumpTableAmbiguousBound
-            } else {
-                UnresolvedReason::JumpTableNoBound
-            }
+        // The run keeps the target as an address, not an RVA.
+        let target = match instruction.operands().first().map(|operand| operand.kind) {
+            Some(OperandKind::NearBranch { target, .. }) => Some(target),
+            _ => None,
         };
-        let current_va = run[current].address.0 as u32;
-        current = previous;
-        match phase {
-            Phase::BeforeBranch => {
-                if instruction.flow == FlowControl::ConditionalBranch {
-                    let inclusive = match instruction.condition {
-                        ConditionCode::a => true,
-                        ConditionCode::ae => false,
-                        _ => return Err(UnresolvedReason::JumpTableAmbiguousBound),
-                    };
-                    let Some(OperandKind::NearBranch { target, .. }) =
-                        instruction.operands().first().map(|operand| operand.kind)
-                    else {
-                        return Err(UnresolvedReason::JumpTableAmbiguousBound);
-                    };
-                    // The run keeps the target as an address, not an RVA.
-                    phase = Phase::AfterBranch {
-                        inclusive,
-                        default_rva: target,
-                    };
-                    continue;
-                }
-                if instruction.flow != FlowControl::Next {
-                    return Err(stopped(true, needed));
-                }
-                if !writes_selector(instruction, needed, narrow) {
-                    continue;
-                }
-                match transfer(instruction, needed) {
-                    Transfer::Copy(_) | Transfer::Widen(_) if narrow.is_some() => {
-                        return Err(stopped(true, needed));
-                    }
-                    Transfer::Copy(source) => needed = source,
-                    Transfer::Widen(source) => {
-                        narrow = Some(source);
-                        needed = source.full_register32();
-                    }
-                    Transfer::IndexLoad {
-                        source,
-                        table,
-                        low_byte,
-                    } => {
-                        if index_table.is_some() || narrow.is_some_and(is_high_byte) {
-                            return Err(stopped(true, needed));
-                        }
-                        index_table = Some((table, current_va.saturating_sub(4)));
-                        low_byte_load = low_byte;
-                        narrow = None;
-                        needed = source;
-                    }
-                    Transfer::Mask(mask) => {
-                        if index_table.is_some() || narrow.is_some() {
-                            return Err(UnresolvedReason::JumpTableAmbiguousBound);
-                        }
-                        break RunBound {
-                            count: mask.saturating_add(1),
-                            default_va: None,
-                            index: None,
-                            chain: previous,
-                            selector: needed,
-                        };
-                    }
-                    Transfer::Other => return Err(stopped(true, needed)),
-                }
-            }
-            Phase::AfterBranch {
-                inclusive,
-                default_rva,
-            } => {
-                if instruction.mnemonic == Mnemonic::Cmp {
-                    let operands = instruction.operands();
-                    let (
-                        Some(OperandKind::Register(compared)),
-                        Some(OperandKind::Immediate { value, .. }),
-                    ) = (
-                        operands.first().map(|operand| operand.kind),
-                        operands.get(1).map(|operand| operand.kind),
-                    )
-                    else {
-                        return Err(UnresolvedReason::JumpTableAmbiguousBound);
-                    };
-                    if compared.full_register32() != needed.full_register32()
-                        || (!compared.is_gpr32() && narrow != Some(compared))
-                    {
-                        return Err(UnresolvedReason::JumpTableAmbiguousBound);
-                    }
-                    let value = mask_to_width(value, compared);
-                    let count = if inclusive {
-                        u64::from(value) + 1
+        match walk.step(instruction, run[current].address.0 as u32, target) {
+            Step::Above => current = previous,
+            Step::Lost => {
+                return Err(
+                    if run_bound_evidence(run, previous, walk.reg(), MAX_BOUND_CHAIN - step) {
+                        UnresolvedReason::JumpTableAmbiguousBound
                     } else {
-                        u64::from(value)
-                    };
-                    if width_bounds(count, compared, narrow) || (low_byte_load && count > 256) {
-                        return Err(UnresolvedReason::JumpTableAmbiguousBound);
-                    }
-                    if count > u64::from(MAX_TABLE_ENTRIES) {
-                        return Err(UnresolvedReason::JumpTableTooLarge);
-                    }
-                    break RunBound {
-                        count: count as u32,
-                        default_va: Some(default_rva),
-                        index: index_table,
+                        UnresolvedReason::JumpTableNoBound
+                    },
+                );
+            }
+            Step::Ambiguous => return Err(UnresolvedReason::JumpTableAmbiguousBound),
+            Step::Masked(mask) => {
+                break (
+                    u64::from(mask) + 1,
+                    RunBound {
+                        count: 0,
+                        default_va: None,
+                        index: None,
                         chain: previous,
-                        selector: compared,
-                    };
-                }
-                if instruction.flow != FlowControl::Next
-                    || instruction.access.modified_flags() != 0
-                    || writes_selector(instruction, needed, narrow)
-                {
-                    return Err(UnresolvedReason::JumpTableAmbiguousBound);
-                }
+                        selector: walk.selector(),
+                    },
+                );
+            }
+            Step::Compared(compared) => {
+                break (
+                    compared.count,
+                    RunBound {
+                        count: 0,
+                        default_va: Some(compared.default),
+                        index: compared.index,
+                        chain: previous,
+                        selector: compared.selector,
+                    },
+                );
             }
         }
     };
-    if bound.count == 0 {
+    if count == 0 {
         return Err(UnresolvedReason::JumpTableAmbiguousBound);
     }
-    if bound.count > MAX_TABLE_ENTRIES {
+    if count > u64::from(MAX_TABLE_ENTRIES) {
         return Err(UnresolvedReason::JumpTableTooLarge);
     }
-    Ok(bound)
+    Ok(RunBound {
+        count: count as u32,
+        ..bound
+    })
 }
 
 /// `Builder::bound_evidence` over a run, from position `from` back.
-fn run_bound_evidence(run: &[Instruction], from: usize, selector: Register, steps: u32) -> bool {
+fn run_bound_evidence(run: &[Instruction], from: usize, reg: Gpr, steps: u32) -> bool {
     let mut current = from;
     for _ in 0..steps {
         let instruction = &run[current];
-        if instruction.flow == FlowControl::ConditionalBranch {
-            return true;
-        }
-        let first = instruction.operands().first().map(|operand| operand.kind);
-        let on_selector = matches!(first, Some(OperandKind::Register(register))
-            if register.full_register32() == selector.full_register32());
-        let immediate = matches!(
-            instruction.operands().get(1).map(|operand| operand.kind),
-            Some(OperandKind::Immediate { .. })
-        );
-        if on_selector
-            && (matches!(instruction.mnemonic, Mnemonic::Cmp | Mnemonic::Test)
-                || (instruction.mnemonic == Mnemonic::And && immediate))
-        {
+        if bounds_something(instruction, reg) {
             return true;
         }
         let Some(previous) = current.checked_sub(1) else {
@@ -1667,6 +1212,7 @@ pub(crate) fn run_table(
         meets((rva, rva + 1), table_range)
             || index_range.is_some_and(|range| meets((rva, rva + 1), range))
     };
+    let run_start = run.first().and_then(|first| rva_of(first.address.0));
     let inside_run = |rva: u32| {
         run.iter().any(|instruction| {
             rva_of(instruction.address.0)
@@ -1684,9 +1230,14 @@ pub(crate) fn run_table(
         let Some(rva) = image.va_to_rva(va) else {
             return Ok(Err(UnresolvedReason::JumpTableTargetInvalid));
         };
+        // Only an address between the instructions of the run may be inside one.
+        let near = run_start.is_none_or(|start| start <= rva.0) && rva.0 < site_end;
+        if near {
+            budget.work(run.len() as u64)?;
+        }
         if !matches!(image.code_class(va), crate::CodeClass::Code)
             || in_tables(rva.0)
-            || inside_run(rva.0)
+            || (near && inside_run(rva.0))
         {
             return Ok(Err(UnresolvedReason::JumpTableTargetInvalid));
         }

@@ -15,7 +15,7 @@ use crate::locate::Exhaustion;
 
 /// The summaries of the calls, those of the lattice, a callee that removes nothing, one that
 /// removes an unknown amount, and ones that remove some arguments.
-fn callees() -> Vec<CallSummary> {
+pub(super) fn callees() -> Vec<CallSummary> {
     let mut callees = summaries();
     for (stack, flow) in [
         (StackDelta::CalleePops(0), CallFlow::Returns),
@@ -54,7 +54,7 @@ fn target(random: &mut u64, keys: &[i32]) -> i32 {
 /// A random reached state over `keys`. ESP and EBP are mostly frame addresses at or next to a
 /// key, and the list holds none, some, half or every key, with values of every kind, mostly
 /// `Top` and `TopF` when it is full, as after a write at an unknown place.
-fn state_on(random: &mut u64, keys: &[i32]) -> State {
+pub(super) fn state_on(random: &mut u64, keys: &[i32]) -> State {
     let mut state = State::entry();
     for reg in 0..GPRS {
         if xorshift(random).is_multiple_of(2) {
@@ -123,6 +123,7 @@ fn mem(base: u8, disp: i32, size: u8) -> Mem {
         size,
         bit: NO_REG,
         segment: false,
+        prefixed: false,
         disp: disp as u32,
     }
 }
@@ -130,7 +131,7 @@ fn mem(base: u8, disp: i32, size: u8) -> Mem {
 /// A random operation on `state`, which mostly reads or writes the stack at or next to a key,
 /// through ESP, through EBP or through another register, of every size, or moves ESP, or
 /// calls.
-fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
+pub(super) fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
     let base = [ESP, ESP, EBP, EBX][below(random, 4) as usize];
     let at = match state.reg(base).kind() {
         domain::Kind::Entry { reg: ESP, delta } => delta,
@@ -223,7 +224,7 @@ fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
 }
 
 /// Applies `op` with the transfers on the lists, without ranks or with them, paying to `pay`.
-fn apply(
+pub(super) fn apply(
     state: &mut State,
     op: &Op,
     keys: &[i32],
