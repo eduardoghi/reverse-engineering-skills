@@ -327,7 +327,7 @@ fn interrupt(trap: &str, signal: &str) -> (Option<i32>, String, bool) {
             .status();
         assert!(interrupt.unwrap().success());
     }
-    // The tool notices the signal in a thread of its own. Without the pauses, a busy machine can write
+    // The tool can notice the signal in a thread of its own. Without the pauses, a busy machine can write
     // the whole file before that thread runs.
     let (mut read, mut part) = (0, vec![0; 1 << 16]);
     loop {
