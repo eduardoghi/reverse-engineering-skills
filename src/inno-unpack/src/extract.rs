@@ -794,6 +794,17 @@ fn publish<'a>(jobs: &'a [Job], results: &Results, publisher: &mut Publisher<'a>
     Ok(())
 }
 
+/// Lets the signals end the program again, once nothing is left incomplete. A failure of the work stands. A signal that
+/// came while they were held interrupts a work that didn't fail, since it doesn't come again.
+fn release(held: &Hold, done: Result<()>) -> Result<()> {
+    let was_signalled = held.release();
+    done?;
+    if was_signalled {
+        return Err(Error::Interrupted);
+    }
+    Ok(())
+}
+
 /// Extracts the files that match one of the patterns, or all of them.
 pub fn extract(
     setup: &Setup,
@@ -842,12 +853,9 @@ pub fn extract(
     });
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
     // What is left to say can wait for a reader, so a signal ends that too.
-    let was_signalled = held.release();
+    let end = release(&held, done.and(cleaned));
     publisher.report_mismatches();
-    done.and(cleaned)?;
-    if was_signalled {
-        return Err(Error::Interrupted);
-    }
+    end?;
     publisher.complain(setup, &plan, only.is_empty())?;
     let (written, root) = (publisher.written.len(), shown(&root.path));
     let (skipped, failed) = (publisher.skipped, publisher.failed);
@@ -874,6 +882,40 @@ pub fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs itself again after a shell that ignores SIGHUP, since a test can't do that to itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_that_came_while_held_interrupts_a_work_that_did_not_fail() {
+        const CHILD: &str = "END_AFTER_A_SIGNAL";
+        const EXPECTED: i32 = 3;
+        if std::env::var_os(CHILD).is_some() {
+            interrupt::listen(&INTERRUPTED);
+            let held = Hold::new(&INTERRUPTED);
+            let before = release(&held, Ok(()));
+            held.again();
+            signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+            let failed = release(&held, Err(Error::Other("full".to_owned())));
+            let whole = release(&held, Ok(()));
+            let is_expected = matches!(
+                (before, failed, whole),
+                (Ok(()), Err(Error::Other(_)), Err(Error::Interrupted))
+            );
+            std::process::exit(if is_expected { EXPECTED } else { 1 });
+        }
+        let name = "a_signal_that_came_while_held_interrupts_a_work_that_did_not_fail";
+        // The name of this test without the one of the crate, as the harness takes it.
+        let path = module_path!().split_once("::").map_or("", |(_, path)| path);
+        let status = std::process::Command::new("sh")
+            .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{path}::{name}")])
+            .env(CHILD, "")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(EXPECTED));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

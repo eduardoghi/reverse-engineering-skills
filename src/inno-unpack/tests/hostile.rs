@@ -1046,12 +1046,15 @@ fn waiting(trap: &str, on_stdout: bool) {
     assert_eq!(wait_until(&mut child.0, is_waiting), None, "{case}");
     assert_eq!(names_in(&out), ["first", "user.txt"], "{case}");
     send("-TERM", child.0.id());
-    let taken = trap.is_empty().then(|| {
-        std::thread::spawn(move || {
+    // The end that reads stays open, on one side or the other, until the program ends.
+    let taken = if !trap.is_empty() {
+        None
+    } else {
+        Some(std::thread::spawn(move || {
             let mut taken = Vec::new();
             reader.read_to_end(&mut taken).map(|_| taken)
-        })
-    });
+        }))
+    };
     let status = wait_until(&mut child.0, || false).unwrap();
     let ended = (status.code(), status.signal());
     if let Some(taken) = taken {
@@ -1078,6 +1081,58 @@ fn a_program_that_waits_for_a_reader_is_ended_as_without_a_handler() {
         for on_stdout in [true, false] {
             waiting(trap, on_stdout);
         }
+    }
+}
+
+/// The temporary folder can't be made, and the message about that waits for a reader. The signals were already held for
+/// the folder, so this way out has to release them too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_without_a_temporary_folder_is_ended_while_it_says_so() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    let folder = Folder::new("no-staging");
+    let path = folder.write("setup.exe", &two_wrong_hashes());
+    let out = folder.0.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::create_dir(out.join("probe")).is_ok() {
+        eprintln!("skipped, this user writes to a folder that is only for reading");
+        return;
+    }
+    for trap in ["", "trap '' HUP;"] {
+        let (mut reader, writer) = full_pipe();
+        let mut command = shell(trap);
+        command.arg("extract").args([&path, &out]);
+        command.stdout(std::process::Stdio::null()).stderr(writer);
+        let mut child = Running(command.spawn().unwrap());
+        // It keeps the end of the pipe that writes until it is dropped.
+        drop(command);
+        let wchan = format!("/proc/{}/wchan", child.0.id());
+        let is_waiting = || fs::read_to_string(&wchan).is_ok_and(|at| at.contains("pipe_write"));
+        assert_eq!(wait_until(&mut child.0, is_waiting), None, "{trap}");
+        send("-TERM", child.0.id());
+        // The end that reads stays open, on one side or the other, until the program ends.
+        let taken = if !trap.is_empty() {
+            None
+        } else {
+            Some(std::thread::spawn(move || {
+                let mut taken = Vec::new();
+                reader.read_to_end(&mut taken).map(|_| taken)
+            }))
+        };
+        let status = wait_until(&mut child.0, || false).unwrap();
+        let ended = (status.code(), status.signal());
+        if let Some(taken) = taken {
+            assert_eq!(ended, (Some(2), None), "{trap}");
+            let taken = String::from_utf8(taken.join().unwrap().unwrap()).unwrap();
+            let said = taken.trim_start_matches('x');
+            assert!(said.contains("/out: Permission denied"), "{said}");
+        } else {
+            assert_eq!(ended, (None, Some(15)), "{trap}");
+        }
+        assert!(names_in(&out).is_empty(), "{trap}");
     }
 }
 
