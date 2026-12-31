@@ -21,10 +21,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CREATE_NEW,
-    CreateFileW, DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_RENAME_INFO, FileDispositionInfo, FileIdInfo, FileRenameInfo, FileRenameInfoEx,
-    FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    SetFileInformationByHandle, WRITE_DAC,
+    CreateFileW, DELETE, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FileBasicInfo, FileDispositionInfo, FileIdInfo,
+    FileRenameInfo, FileRenameInfoEx, FileStreamInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
@@ -49,6 +49,9 @@ const REPLACE: u32 = 0x1;
 const POSIX: u32 = 0x2;
 /// The attributes of a file, in what `CreateFileW` takes together with its own flags.
 const ATTRIBUTES: u32 = 0x7FFF;
+/// The attributes that a program can set in a file that is there. The others, as the one of a
+/// compressed file, change in their own ways.
+const SETTABLE: u32 = 0x3127;
 
 /// Which file of the machine one is, by its volume and its number there. It is only sure while a
 /// handle to the file is open.
@@ -115,6 +118,8 @@ fn has_no_security(error: &io::Error) -> bool {
 /// and can take another access list. `attributes` are the ones of the file.
 ///
 /// It may still not get them, as on a file system without them, so what it got has to be read back.
+/// Windows also gives entries of the list that repeat only once, and takes only some attributes here,
+/// which `give_access` and `set_attributes` don't do.
 pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> io::Result<File> {
     let path = wide(path)?;
     let mut descriptor = security.map(|security| aligned(&security.for_new_file()));
@@ -277,12 +282,22 @@ pub fn discard(file: &File) -> io::Result<()> {
     tell(file, FileDispositionInfo, &[1])
 }
 
+/// Sets these attributes in a file that `create_new` made, and clears the others that can be set. The
+/// ones that can't stay as they are.
+pub fn set_attributes(file: &File, attributes: u32) -> io::Result<()> {
+    // Windows leaves the times that are zero here as they are.
+    let mut bytes = vec![0; size_of::<FILE_BASIC_INFO>()];
+    let at = offset_of!(FILE_BASIC_INFO, FileAttributes);
+    put(&mut bytes, at, attributes & SETTABLE);
+    tell(file, FileBasicInfo, &bytes)
+}
+
 /// Changes something about an open file. `bytes` are the structure of the class.
 fn tell(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, bytes: &[u8]) -> io::Result<()> {
     let words = aligned(bytes);
     // SAFETY: the handle is open. `words` is aligned to 8 bytes, stays there during the call, which
-    // only reads it, and has at least the bytes that the call is told. The two callers give the
-    // structure of the class, and the size of the name in one of them doesn't lead out of it.
+    // only reads it, and has at least the bytes that the call is told. The callers give the
+    // structure of the class, and the size of the name in `rename` doesn't lead out of it.
     check(unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
@@ -436,8 +451,13 @@ mod tests {
         let system = list(&[entry(0, 0, 0x1F_01FF, SYSTEM)]);
         let empty = list(&[]);
         let label = list(&[low_label(0)]);
-        // More than fits in the first buffer.
-        let long = list(&vec![entry(0, 0, 0x12_0089, EVERYONE); 100]);
+        // More than fits in the first buffer. Each one is of another SID, since Windows gives equal
+        // entries once.
+        let other = |number: u8| {
+            let sid = [1, 1, 0, 0, 0, 0, 0, 5, number, 1, 0, 0];
+            entry(0, 0, 0x12_0089, &sid)
+        };
+        let long = list(&(0..100).map(other).collect::<Vec<_>>());
         for (name, labels, access) in [
             ("one", &[][..], &system[..]),
             ("empty", &[], &empty),
@@ -480,16 +500,31 @@ mod tests {
     fn an_access_list_is_given_as_another_file_has_it() {
         let folder = Folder::new("exact");
         let mut failures = Vec::new();
-        for (name, change) in [
+        let olds = [
             ("inherited", &[][..]),
             ("one more", &["/grant", "*S-1-1-0:(W)"]),
             ("its own", &["/inheritance:d"]),
-        ] {
+            ("repeated", &[]),
+        ];
+        for (name, change) in olds {
             let path = folder.file(name);
             if !change.is_empty() {
                 let done = Command::new("icacls").arg(&path).args(change).output();
                 let done = done.unwrap();
                 assert!(done.status.success(), "icacls failed: {done:?}");
+            }
+            if name == "repeated" {
+                // Creating a file would give the equal entries once, so the old one gets them later.
+                let all = entry(0, 0, 0x1F_01FF, EVERYONE);
+                let access = list(&[all.clone(), entry(0, 0, 0x1F_01FF, SYSTEM), all]);
+                let bytes = descriptor(4, [&[], &[], &[], &access]);
+                let asked = Security::parse(&bytes).unwrap();
+                fs::remove_file(&path).unwrap();
+                let file = create_new(&path, Some(&asked), 0).unwrap();
+                give_access(&file, &asked).unwrap();
+                let got = format!("{:?}", security_of(&file));
+                let expected = "[(0 0 1f01ff S-1-1-0)(0 0 1f01ff S-1-5-18)(0 0 1f01ff S-1-1-0)]";
+                assert!(got.ends_with(&format!("access {expected}")), "{got}");
             }
             let old = security_of(&open(&path));
             for over in [Over::Closed, Over::Open] {
@@ -632,5 +667,21 @@ mod tests {
             let attributes = file.metadata().unwrap().file_attributes();
             assert_eq!(attributes & COMPRESSED != 0, is_compressed);
         }
+    }
+
+    #[test]
+    fn attributes_are_set_and_the_rest_of_the_file_stays() {
+        const COMPRESSED: u32 = 0x800;
+        let folder = Folder::new("attributes");
+        let file = create_new(&folder.0.join("file"), None, 0x2).unwrap();
+        compress(&file, true).unwrap();
+        let before = file.metadata().unwrap();
+        // Hidden, system and not content indexed.
+        set_attributes(&file, before.file_attributes() | 0x2006).unwrap();
+        let after = file.metadata().unwrap();
+        let got = after.file_attributes();
+        assert_eq!(got & (0x2006 | COMPRESSED), 0x2006 | COMPRESSED, "{got:#x}");
+        assert_eq!(after.creation_time(), before.creation_time());
+        assert_eq!(after.last_write_time(), before.last_write_time());
     }
 }

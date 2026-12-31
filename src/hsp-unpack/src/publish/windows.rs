@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use win_security::{
     Identity, Over, Security, compress, create_new, discard, give_access, identity,
-    is_not_supported, rename, security, streams,
+    is_not_supported, rename, security, set_attributes, streams,
 };
 
 use super::{changed, create_free, not_kept};
@@ -44,7 +44,7 @@ const READ_ATTRIBUTES: u32 = 0x80;
 const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const ATTRIBUTE_COMPRESSED: u32 = 0x800;
 const ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
-/// The hidden, system and not content indexed attributes, which the new file is created with.
+/// The hidden, system and not content indexed attributes, which the new file gets.
 const KEPT_ATTRIBUTES: u32 = 0x2 | 0x4 | 0x2000;
 const ERROR_INVALID_OWNER: i32 = 1307;
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
@@ -246,12 +246,14 @@ fn prepare(file: &File, old: &Old) -> io::Result<()> {
     if let Some(old) = &old.security {
         give_access(file, old).map_err(|error| not_kept(ACCESS, error))?;
     }
-    let is_compressed = |attributes: u32| attributes & ATTRIBUTE_COMPRESSED != 0;
-    let (is_now, is_compressed) = (
-        is_compressed(file.metadata()?.file_attributes()),
-        is_compressed(old.found.attributes),
-    );
-    if is_now != is_compressed {
+    let (now, before) = (file.metadata()?.file_attributes(), old.found.attributes);
+    // Windows doesn't take each of them when it creates a file.
+    let missing = before & KEPT_ATTRIBUTES & !now;
+    if missing != 0 {
+        set_attributes(file, now | missing).map_err(|error| not_kept("attributes", error))?;
+    }
+    if (now ^ before) & ATTRIBUTE_COMPRESSED != 0 {
+        let is_compressed = before & ATTRIBUTE_COMPRESSED != 0;
         compress(file, is_compressed).map_err(|error| not_kept("compression", error))?;
     }
     check_has_access_of(file, old.security.as_ref())?;
@@ -273,7 +275,10 @@ fn copy_streams(from: &Path, to: &Path, file: &File, old: &Old) -> io::Result<()
         if identity(&from)? != old.found.identity {
             return Err(changed());
         }
-        let to = OpenOptions::new().write(true).create_new(true).open(to);
+        let mut options = OpenOptions::new();
+        // Windows can refuse to open a hidden file to write by its path when this isn't said.
+        options.attributes(old.found.attributes & KEPT_ATTRIBUTES);
+        let to = options.write(true).create_new(true).open(to);
         io::copy(&mut from, &mut to.map_err(failed)?).map_err(failed)?;
     }
     if streams(&old.held).map_err(failed)? != found {
@@ -381,8 +386,14 @@ fn check_attributes(new: u32, old: u32) -> io::Result<()> {
             return Err(not_kept(what, another()));
         }
     }
-    if old & KEPT_ATTRIBUTES & !new != 0 {
-        return Err(not_kept("attributes", another()));
+    for (attribute, what) in [
+        (0x2, "hidden attribute"),
+        (0x4, "system attribute"),
+        (0x2000, "not content indexed attribute"),
+    ] {
+        if old & attribute & !new != 0 {
+            return Err(not_kept(what, another()));
+        }
     }
     Ok(())
 }
@@ -541,6 +552,20 @@ mod tests {
              [IO.File]::GetAccessControl('{}', $parts).GetSecurityDescriptorSddlForm($parts)",
             path.display()
         ))
+    }
+
+    /// The access list as icacls saves it. What .NET tells isn't always just what the file holds, as
+    /// about whether a list is protected that has no entry of the folder and no mark.
+    fn saved_sddl(path: &Path) -> String {
+        let saved = std::env::temp_dir().join(format!("saved-{}.acl", std::process::id()));
+        icacls(path, &["/save", saved.to_str().unwrap()], &[]);
+        let bytes = fs::read(&saved).unwrap();
+        fs::remove_file(&saved).unwrap();
+        let (units, _) = bytes.as_chunks();
+        let units: Vec<_> = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+        // The first line is the name of the file.
+        let text = String::from_utf16_lossy(&units);
+        text.lines().nth(1).unwrap_or_default().to_owned()
     }
 
     fn security_at(path: &Path) -> Security {
@@ -1024,8 +1049,10 @@ mod tests {
         give_access(&file, &security).unwrap();
         file.write_all(&content).unwrap();
         drop(file);
-        let told = sddl(path);
-        assert!(told.ends_with("D:(A;;FA;;;BA)(A;;FA;;;SY)"), "{told}");
+        let (told, held) = (saved_sddl(path), security_at(path));
+        assert_eq!(told, "D:(A;;FA;;;BA)(A;;FA;;;SY)", "{held:?}");
+        let expected = "access [(0 0 1f01ff S-1-5-32-544)(0 0 1f01ff S-1-5-18)]";
+        assert!(format!("{held:?}").ends_with(expected), "{held:?}");
     }
 
     #[test]
@@ -1149,10 +1176,11 @@ mod tests {
         for change in changes {
             let ready = Ready::new(&scratch);
             icacls(&old, change, &[]);
-            let before = sddl(&old);
+            let (before, held) = (sddl(&old), security_at(&old));
             let done = ready.place();
             let after = sddl(&old);
-            if !matches!(done, Ok(Ok(()))) || after != before || text_of(&old) != "new" {
+            let is_same = after == before && security_at(&old) == held;
+            if !matches!(done, Ok(Ok(()))) || !is_same || text_of(&old) != "new" {
                 failures.push(format!("{change:?}: {done:?}\n  {before}\n  {after}"));
             }
         }
@@ -1419,7 +1447,7 @@ mod tests {
         let reader = account("unmarked");
         let (restricted, open) = (scratch.old("restricted"), scratch.old("open"));
         restrict_without_marks(&restricted);
-        let before = sddl(&restricted);
+        let (before, told) = (security_at(&restricted), saved_sddl(&restricted));
         assert_eq!(try_to_read(&reader, &open), Ok(()), "the open file");
         assert_eq!(try_to_read(&reader, &restricted), Err(Some(5)));
 
@@ -1448,9 +1476,9 @@ mod tests {
             let mut failures = Vec::new();
             for round in 0..ROUNDS {
                 let done = scratch.publish("restricted", &format!("new {round}"));
-                let after = sddl(&restricted);
+                let after = security_at(&restricted);
                 if done.is_err() || after != before {
-                    failures.push(format!("round {round}: {done:?}, {after} for {before}"));
+                    failures.push(format!("round {round}: {done:?}, {after:?} for {before:?}"));
                 }
             }
             is_done.store(true, Ordering::Relaxed);
@@ -1468,6 +1496,7 @@ mod tests {
             "{watched:?}"
         );
         assert!(watched.iter().all(|seen| !seen.is_empty()));
+        assert_eq!(saved_sddl(&restricted), told);
         let last = format!("new {}", ROUNDS - 1);
         assert_eq!(text_of(&restricted), last);
         assert_eq!(try_to_read(&reader, &restricted), Err(Some(5)));
