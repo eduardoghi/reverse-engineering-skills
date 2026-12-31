@@ -1,0 +1,430 @@
+//! Who a file belongs to and who can open it, read from the bytes of a security descriptor.
+//!
+//! Windows gives and takes a descriptor in the self-relative format, whose bytes [MS-DTYP] fixes in
+//! 2.4.6 (`SECURITY_DESCRIPTOR`), 2.4.5 (`ACL`), 2.4.4.1 (`ACE_HEADER`) and 2.4.2.2 (`SID`). Every
+//! offset and size in it is checked here, so what `for_new_file` writes points only inside itself.
+
+use std::fmt;
+
+const DACL_PRESENT: u16 = 0x0004;
+const SACL_PRESENT: u16 = 0x0010;
+const DACL_PROTECTED: u16 = 0x1000;
+const SELF_RELATIVE: u16 = 0x8000;
+/// The entry came from the folder.
+const INHERITED: u8 = 0x10;
+const REVISION: u8 = 1;
+const HEADER: usize = 20;
+const LIST_HEADER: usize = 8;
+
+/// The owner, the group, the access list and the integrity label of a file, with its resource
+/// attributes and its central policy. What Windows audits isn't here, since reading that takes a
+/// privilege.
+///
+/// Two are equal when they say the same, also about what is inherited from the folder.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Security {
+    owner: Vec<u8>,
+    group: Vec<u8>,
+    /// `None` lets everyone do everything, and an empty list lets nobody do anything.
+    access: Option<List>,
+    /// Whether the access list takes nothing from the folder.
+    is_protected: bool,
+    /// The entries that aren't about access. Whether they are inherited isn't kept.
+    labels: Option<List>,
+}
+
+#[derive(Clone)]
+struct List {
+    revision: u8,
+    entries: Vec<Vec<u8>>,
+}
+
+/// The revision only tells which kinds of entry there can be, and Windows may write another one.
+impl PartialEq for List {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for List {}
+
+impl Security {
+    /// Reads a self-relative descriptor, and returns `None` if a part of it isn't whole.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let control = u16_at(bytes, 2)?;
+        if *bytes.first()? != REVISION || control & SELF_RELATIVE == 0 {
+            return None;
+        }
+        let list = |is_present, at| match u32_at(bytes, at)? {
+            0 => Some(None),
+            _ if control & is_present == 0 => Some(None),
+            start => List::parse(bytes.get(start..)?).map(Some),
+        };
+        let labels = list(SACL_PRESENT, 12)?;
+        Some(Self {
+            owner: sid(bytes, u32_at(bytes, 4)?)?,
+            group: sid(bytes, u32_at(bytes, 8)?)?,
+            access: list(DACL_PRESENT, 16)?,
+            is_protected: control & DACL_PROTECTED != 0,
+            labels: labels
+                .map(|labels| labels.as_own())
+                .filter(|labels| !labels.entries.is_empty()),
+        })
+    }
+
+    /// Whether both let the same people do the same, wherever the entries came from.
+    pub fn is_as_closed_as(&self, other: &Self) -> bool {
+        let entries = |one: &Self| one.access.as_ref().map(List::as_own);
+        (&self.owner, &self.group, &self.labels) == (&other.owner, &other.group, &other.labels)
+            && entries(self) == entries(other)
+    }
+
+    /// Whether both have the same owner.
+    pub fn has_owner_of(&self, other: &Self) -> bool {
+        self.owner == other.owner
+    }
+
+    /// The descriptor to create a file with, so that it gets this access and nothing of the folder.
+    pub(crate) fn for_new_file(&self) -> Vec<u8> {
+        // Without DACL_PROTECTED the entries that the folder gives would be added, and Windows could
+        // leave out the ones marked as inherited.
+        let mut control = SELF_RELATIVE | DACL_PRESENT | DACL_PROTECTED;
+        if self.labels.is_some() {
+            control |= SACL_PRESENT;
+        }
+        let list = |list: &Option<List>| list.as_ref().map_or_else(Vec::new, List::to_bytes);
+        let access = self.access.as_ref().map(List::as_own);
+        let parts = [
+            self.owner.clone(),
+            self.group.clone(),
+            list(&self.labels),
+            list(&access),
+        ];
+        let mut bytes = vec![REVISION, 0];
+        bytes.extend(control.to_le_bytes());
+        let mut end = HEADER;
+        for part in &parts {
+            // What isn't there has no offset, which for the access list lets everyone in.
+            let start = if part.is_empty() { 0 } else { end };
+            bytes.extend((start as u32).to_le_bytes());
+            end += part.len();
+        }
+        bytes.extend(parts.concat());
+        bytes
+    }
+}
+
+impl List {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let mut left = bytes.get(LIST_HEADER..usize::from(u16_at(bytes, 2)?))?;
+        let mut entries = Vec::new();
+        for _ in 0..u16_at(bytes, 4)? {
+            let size = usize::from(u16_at(left, 2)?);
+            // An entry has at least its kind, flags and size, and the next one starts aligned.
+            if size < 4 || size % 4 != 0 {
+                return None;
+            }
+            let (entry, rest) = left.split_at_checked(size)?;
+            entries.push(entry.to_vec());
+            left = rest;
+        }
+        let revision = *bytes.first()?;
+        Some(Self { revision, entries })
+    }
+
+    /// The same entries, as the ones of the file itself.
+    fn as_own(&self) -> Self {
+        let mut own = self.clone();
+        for flags in own.entries.iter_mut().filter_map(|entry| entry.get_mut(1)) {
+            *flags &= !INHERITED;
+        }
+        own
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let entries = self.entries.concat();
+        // Both numbers fit, as they did in the list that this was read from.
+        let numbers = [LIST_HEADER + entries.len(), self.entries.len(), 0];
+        let numbers = numbers.map(|number| (number as u16).to_le_bytes());
+        [&[self.revision, 0], numbers.as_flattened(), &entries].concat()
+    }
+}
+
+/// The SID at an offset, where 0 stands for none.
+fn sid(bytes: &[u8], at: usize) -> Option<Vec<u8>> {
+    if at == 0 {
+        return Some(Vec::new());
+    }
+    let bytes = bytes.get(at..)?;
+    let size = 8 + 4 * usize::from(*bytes.get(1)?);
+    Some(bytes.get(..size)?.to_vec())
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    let bytes = bytes.get(at..)?.first_chunk()?;
+    Some(u16::from_le_bytes(*bytes))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let bytes = bytes.get(at..)?.first_chunk()?;
+    usize::try_from(u32::from_le_bytes(*bytes)).ok()
+}
+
+/// For the messages of the tests.
+impl fmt::Debug for Security {
+    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(to, "owner {}", SidText(&self.owner))?;
+        write!(to, ", group {}", SidText(&self.group))?;
+        match &self.access {
+            None => write!(to, ", access for everyone")?,
+            Some(list) => write!(to, ", access {list:?}")?,
+        }
+        if self.is_protected {
+            write!(to, ", protected")?;
+        }
+        match &self.labels {
+            None => Ok(()),
+            Some(labels) => write!(to, ", labels {labels:?}"),
+        }
+    }
+}
+
+/// Each entry as its kind, flags and rights in hexadecimal and its SID, which is there in the simple
+/// kinds.
+impl fmt::Debug for List {
+    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries = self.entries.iter().map(|entry| {
+            let (kind, flags) = (entry.first(), entry.get(1));
+            let rights = u32_at(entry, 4).unwrap_or_default();
+            let sid = SidText(entry.get(8..).unwrap_or_default());
+            let [kind, flags] = [kind, flags].map(|byte| byte.copied().unwrap_or_default());
+            format!("({kind:x} {flags:x} {rights:x} {sid})")
+        });
+        to.write_str("[")?;
+        entries
+            .into_iter()
+            .try_for_each(|entry| to.write_str(&entry))?;
+        to.write_str("]")
+    }
+}
+
+/// A SID as `S-1-5-32-544`.
+struct SidText<'a>(&'a [u8]);
+
+impl fmt::Display for SidText<'_> {
+    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some((head, numbers)) = self.0.split_first_chunk::<8>() else {
+            return to.write_str("none");
+        };
+        let [revision, _, authority @ ..] = head;
+        let authority = authority
+            .iter()
+            .fold(0, |all, byte| all << 8 | u64::from(*byte));
+        write!(to, "S-{revision}-{authority}")?;
+        let mut numbers = numbers.as_chunks::<4>().0.iter();
+        numbers.try_for_each(|number| write!(to, "-{}", u32::from_le_bytes(*number)))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const SYSTEM: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+    pub(crate) const EVERYONE: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    const LOW: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 16, 0, 16, 0, 0];
+
+    /// An entry that says something of a SID.
+    pub(crate) fn entry(kind: u8, flags: u8, rights: u32, sid: &[u8]) -> Vec<u8> {
+        let size = (8 + sid.len()) as u8;
+        [&[kind, flags, size, 0], &rights.to_le_bytes()[..], sid].concat()
+    }
+
+    /// A label that keeps programs of a lower level from writing.
+    pub(crate) fn low_label(flags: u8) -> Vec<u8> {
+        entry(0x11, flags, 1, LOW)
+    }
+
+    pub(crate) fn list(entries: &[Vec<u8>]) -> Vec<u8> {
+        let (revision, entries) = (2, entries.to_vec());
+        List { revision, entries }.to_bytes()
+    }
+
+    /// A descriptor with these parts, where an empty one isn't there, in the order that Windows
+    /// writes them.
+    pub(crate) fn descriptor(control: u16, parts: [&[u8]; 4]) -> Vec<u8> {
+        let [owner, group, labels, access] = parts;
+        let mut bytes = vec![1, 0];
+        bytes.extend((control | SELF_RELATIVE).to_le_bytes());
+        // The two lists come first.
+        let mut end = HEADER;
+        let mut starts = [labels, access, owner, group].map(|part| {
+            let start = if part.is_empty() { 0 } else { end };
+            end += part.len();
+            start as u32
+        });
+        starts.rotate_left(2);
+        bytes.extend(starts.map(u32::to_le_bytes).as_flattened());
+        bytes.extend([labels, access, owner, group].concat());
+        bytes
+    }
+
+    const LISTS: u16 = DACL_PRESENT | SACL_PRESENT;
+
+    /// A file with one entry of its own, one from the folder and a label from the folder.
+    fn sample() -> Vec<u8> {
+        let access = [entry(1, 0, 2, EVERYONE), entry(0, INHERITED, 1, EVERYONE)];
+        let labels = list(&[low_label(INHERITED)]);
+        descriptor(LISTS, [SYSTEM, EVERYONE, &labels, &list(&access)])
+    }
+
+    fn parse(bytes: &[u8]) -> Security {
+        Security::parse(bytes).unwrap()
+    }
+
+    #[test]
+    fn a_descriptor_is_read_as_windows_writes_it() {
+        let text = format!("{:?}", parse(&sample()));
+        let expected = "owner S-1-5-18, group S-1-1-0, access [(1 0 2 S-1-1-0)(0 10 1 S-1-1-0)], \
+                        labels [(11 0 1 S-1-16-4096)]";
+        assert_eq!(text, expected);
+        // What isn't marked as present isn't there, whatever its offset says.
+        let mut absent = sample();
+        absent[2..4].copy_from_slice(&SELF_RELATIVE.to_le_bytes());
+        let text = format!("{:?}", parse(&absent));
+        assert_eq!(text, "owner S-1-5-18, group S-1-1-0, access for everyone");
+    }
+
+    #[test]
+    fn a_new_file_gets_the_same_access_and_nothing_of_the_folder() {
+        let old = parse(&sample());
+        let new = parse(&old.for_new_file());
+        assert!(new.is_as_closed_as(&old), "{new:?} for {old:?}");
+        assert!(new.is_protected);
+        assert_ne!(new, old);
+        assert_eq!(
+            format!("{:?}", new.access.unwrap()),
+            "[(1 0 2 S-1-1-0)(0 0 1 S-1-1-0)]"
+        );
+    }
+
+    /// The first lets everyone in and the second nobody, so one must never become the other.
+    #[test]
+    fn no_access_list_and_an_empty_one_are_told_apart() {
+        let none = parse(&descriptor(DACL_PRESENT, [SYSTEM, SYSTEM, &[], &[]]));
+        let empty = parse(&descriptor(DACL_PRESENT, [SYSTEM, SYSTEM, &[], &list(&[])]));
+        assert_ne!(none, empty);
+        assert!(!none.is_as_closed_as(&empty) && !empty.is_as_closed_as(&none));
+        for security in [none, empty] {
+            let bytes = security.for_new_file();
+            assert!(parse(&bytes).is_as_closed_as(&security), "{security:?}");
+            // Without this mark, Windows would take the list of the folder.
+            assert_ne!(u16_at(&bytes, 2).unwrap() & DACL_PRESENT, 0);
+        }
+    }
+
+    #[test]
+    fn every_difference_is_seen() {
+        let base = parse(&sample());
+        let access = |entries: &[Vec<u8>]| {
+            let labels = list(&[low_label(0)]);
+            parse(&descriptor(
+                LISTS,
+                [SYSTEM, EVERYONE, &labels, &list(entries)],
+            ))
+        };
+        let (deny, allow) = (entry(1, 0, 2, EVERYONE), entry(0, INHERITED, 1, EVERYONE));
+        assert_eq!(base, access(&[deny.clone(), allow.clone()]));
+        for other in [
+            access(&[allow.clone(), deny.clone()]),
+            access(std::slice::from_ref(&deny)),
+            access(&[deny.clone(), entry(0, INHERITED, 3, EVERYONE)]),
+            access(&[deny.clone(), entry(0, INHERITED, 1, SYSTEM)]),
+            access(&[deny.clone(), entry(0, INHERITED | 8, 1, EVERYONE)]),
+            Security {
+                labels: None,
+                ..base.clone()
+            },
+            Security {
+                owner: EVERYONE.to_vec(),
+                ..base.clone()
+            },
+            Security {
+                group: SYSTEM.to_vec(),
+                ..base.clone()
+            },
+        ] {
+            assert!(!other.is_as_closed_as(&base), "{other:?} for {base:?}");
+            assert_ne!(other, base);
+        }
+        // These let the same people in, but not as the folder says.
+        for other in [
+            access(&[deny, entry(0, 0, 1, EVERYONE)]),
+            Security {
+                is_protected: true,
+                ..base.clone()
+            },
+        ] {
+            assert!(other.is_as_closed_as(&base), "{other:?} for {base:?}");
+            assert_ne!(other, base);
+        }
+        let other = Security {
+            owner: EVERYONE.to_vec(),
+            ..base.clone()
+        };
+        assert!(base.has_owner_of(&base) && !base.has_owner_of(&other));
+    }
+
+    #[test]
+    fn a_list_that_is_not_whole_is_refused() {
+        let read = |list: &[u8]| {
+            let bytes = descriptor(DACL_PRESENT, [SYSTEM, SYSTEM, &[], list]);
+            Security::parse(&bytes).map(|security| format!("{:?}", security.access.unwrap()))
+        };
+        let list = list(&[entry(0, 0, 1, EVERYONE)]);
+        assert_eq!(read(&list).unwrap(), "[(0 0 1 S-1-1-0)]");
+        // The size of the list, the number of its entries and the size of the entry.
+        for (at, values) in [(2, &[0, 7, 8, 24][..]), (4, &[2]), (10, &[0, 3, 18, 24])] {
+            for value in values {
+                let mut wrong = list.clone();
+                wrong[at] = *value;
+                assert_eq!(read(&wrong), None, "{value} at {at}");
+            }
+        }
+        // Room that no entry uses isn't an entry.
+        let roomy = [&[2, 0, 36, 0], &list[4..], &[0; 8]].concat();
+        assert_eq!(read(&roomy), read(&list));
+        let mut other = descriptor(DACL_PRESENT, [SYSTEM, SYSTEM, &[], &list]);
+        other[0] = 2;
+        assert!(Security::parse(&other).is_none(), "another revision");
+        let mut other = descriptor(DACL_PRESENT, [SYSTEM, SYSTEM, &[], &list]);
+        other[3] &= 0x7F;
+        assert!(Security::parse(&other).is_none(), "with pointers");
+    }
+
+    /// Whatever the bytes are, reading them doesn't fail in another way, and what is written from
+    /// them can be read, so it points only inside itself.
+    #[test]
+    fn bytes_that_are_not_a_descriptor_are_refused() {
+        let whole = sample();
+        for size in 0..whole.len() {
+            assert!(Security::parse(&whole[..size]).is_none(), "{size} bytes");
+        }
+        let (mut read, mut refused) = (0, 0);
+        for at in 0..whole.len() {
+            for value in 0..=u8::MAX {
+                let mut bytes = whole.clone();
+                bytes[at] = value;
+                match Security::parse(&bytes) {
+                    None => refused += 1,
+                    Some(security) => {
+                        let new = parse(&security.for_new_file());
+                        assert!(new.is_as_closed_as(&security), "{value} at {at}");
+                        read += 1;
+                    }
+                }
+            }
+        }
+        assert!(read > 1000 && refused > 1000, "{read} and {refused}");
+    }
+}

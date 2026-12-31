@@ -41,12 +41,16 @@ what is there and refuse an executable that was built from another version or pu
 
 The crate has its own `Cargo.lock`, a `rust-toolchain.toml` with an exact version and an empty `[workspace]` table.
 The directory has the name of the executable. The shared code is included with a path, because a dependency by path
-would put the directory of the build into the executable:
+from another directory would put the directory of the build into the executable:
 
 ```rust
 #[path = "../../native/common/mod.rs"]
 mod common;
 ```
+
+What can't be a module, as code with `unsafe` for a tool that forbids it, is a crate inside the directory of the tool,
+as `src/hsp-unpack/win-security`. Cargo then names it by its path from the tool, the scripts here take it as part of
+the tool, and its tests and lints need `--workspace`.
 
 ```toml
 [package.metadata.native]

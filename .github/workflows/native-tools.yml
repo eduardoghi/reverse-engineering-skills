@@ -65,13 +65,18 @@ jobs:
                           "--component", "clippy", "--target", os.environ["CARGO_BUILD_TARGET"]], check=True)
       - name: Check the formatting
         working-directory: src/${{ matrix.tool }}
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: Run Clippy
         working-directory: src/${{ matrix.tool }}
-        run: cargo clippy --locked --all-targets -- -D warnings
+        # A tool can have a crate of its own inside, which is another member of its workspace.
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run the Rust tests
         working-directory: src/${{ matrix.tool }}
-        run: cargo test --locked
+        env:
+          # Some tests of hsp-unpack make local accounts on Windows and remove them. They need an administrator
+          # and only run where this says that the machine may be changed.
+          HSP_UNPACK_ACCOUNT_TESTS: ${{ matrix.tool == 'hsp-unpack' && matrix.os == 'windows-latest' && '1' || '' }}
+        run: cargo test --locked --workspace
       - name: Build from two directories and compare
         run: python src/native/build.py ${{ matrix.tool }} --verify
       - name: Check the third-party notices
