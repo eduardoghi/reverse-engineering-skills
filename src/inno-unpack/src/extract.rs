@@ -23,6 +23,7 @@ use crate::destination::{
 };
 use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
+use crate::interrupt::{self, Hold};
 use crate::layout::Method;
 use crate::output::{Output, fold_char, utf16};
 use crate::report::{
@@ -347,6 +348,9 @@ fn is_about_the_name(error: &io::Error) -> bool {
 }
 
 /// Gives the complete files their names, in order.
+///
+/// It says nothing while it does, because a write to stderr can wait for as long as nothing reads it, and the staging
+/// folder is still there.
 struct Publisher<'a> {
     staging: &'a Path,
     root: &'a Path,
@@ -354,6 +358,9 @@ struct Publisher<'a> {
     written: HashSet<Arc<Path>>,
     numbered: HashSet<Arc<Path>>,
     changed: HashSet<Arc<Path>>,
+    /// The names that have a file with a wrong hash, or would have had it, in order, and whether it was kept. The plan
+    /// holds the names, so this stays small however many there are.
+    mismatched: Vec<(&'a Target, bool)>,
     skipped: usize,
     failed: usize,
     kept: usize,
@@ -374,6 +381,7 @@ impl<'a> Publisher<'a> {
             written: HashSet::new(),
             numbered: HashSet::new(),
             changed: HashSet::new(),
+            mismatched: Vec::new(),
             skipped: 0,
             failed: 0,
             kept: 0,
@@ -384,14 +392,7 @@ impl<'a> Publisher<'a> {
         }
     }
 
-    fn publish(&mut self, job: &Job, outcome: &Outcome) -> Result<()> {
-        let root = self.root;
-        let report = |what, target: &Target| {
-            complain(
-                TOOL,
-                &format!("{what}\t{}", shown(&root.join(&target.path))),
-            );
-        };
+    fn publish(&mut self, job: &'a Job, outcome: &Outcome) -> Result<()> {
         let matches = match outcome {
             Outcome::Complete { matches } => *matches,
             Outcome::Locked => {
@@ -412,14 +413,24 @@ impl<'a> Publisher<'a> {
         if !matches {
             self.failed += 1;
             self.kept += kept.len();
-            for target in kept {
-                report("hash mismatch, kept because Setup doesn't check it", target);
-            }
-            for target in removed {
-                report("hash mismatch, removed", target);
-            }
+            let kept = kept.into_iter().map(|target| (target, true));
+            let removed = removed.into_iter().map(|target| (target, false));
+            self.mismatched.extend(kept.chain(removed));
         }
         Ok(())
+    }
+
+    /// Says which files have a wrong hash, one line each, in the order in which they were published.
+    fn report_mismatches(&self) {
+        for &(target, kept) in &self.mismatched {
+            let what = if kept {
+                "hash mismatch, kept because Setup doesn't check it"
+            } else {
+                "hash mismatch, removed"
+            };
+            let path = shown(&self.root.join(&target.path));
+            complain(TOOL, &format!("{what}\t{path}"));
+        }
     }
 
     /// Publishes a file under each of its names and returns the ones that the system takes.
@@ -764,7 +775,7 @@ fn first(block: &mut [u8], left: u64) -> &mut [u8] {
 type Results = mpsc::Receiver<(usize, Result<Outcome>)>;
 
 /// Publishes the files in order while other threads finish them in any other, up to the first error.
-fn publish(jobs: &[Job], results: &Results, publisher: &mut Publisher) -> Result<()> {
+fn publish<'a>(jobs: &'a [Job], results: &Results, publisher: &mut Publisher<'a>) -> Result<()> {
     // Finished files that wait for an earlier one.
     let mut waiting = BTreeMap::new();
     for job in jobs {
@@ -783,6 +794,17 @@ fn publish(jobs: &[Job], results: &Results, publisher: &mut Publisher) -> Result
     Ok(())
 }
 
+/// Lets the signals end the program again, once nothing is left incomplete. A failure of the work stands. A signal that
+/// came while they were held interrupts a work that didn't fail, since it doesn't come again.
+fn release(held: &Hold, done: Result<()>) -> Result<()> {
+    let was_signalled = held.release();
+    done?;
+    if was_signalled {
+        return Err(Error::Interrupted);
+    }
+    Ok(())
+}
+
 /// Extracts the files that match one of the patterns, or all of them.
 pub fn extract(
     setup: &Setup,
@@ -796,7 +818,7 @@ pub fn extract(
         return fail("the data isn't inside the EXE, this needs setup-1.bin");
     }
     // Without a handler, an interruption would leave the temporary directory behind.
-    let _ = ctrlc::try_set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
+    interrupt::listen(&INTERRUPTED);
     let threads = threads.unwrap_or_else(|| {
         let available = thread::available_parallelism();
         available.map_or(1, |count| count.get().min(THREADS))
@@ -804,6 +826,8 @@ pub fn extract(
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
     let plan = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &plan.jobs)?;
+    // Until the staging folder is gone, a signal doesn't end the program by itself.
+    let held = Hold::new(&INTERRUPTED);
     let staging = staging_folder(&root.path).map_err(at(&root.path))?;
     let pool = Pool {
         setup,
@@ -828,7 +852,10 @@ pub fn extract(
         done
     });
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
-    done.and(cleaned)?;
+    // What is left to say can wait for a reader, so a signal ends that too.
+    let end = release(&held, done.and(cleaned));
+    publisher.report_mismatches();
+    end?;
     publisher.complain(setup, &plan, only.is_empty())?;
     let (written, root) = (publisher.written.len(), shown(&root.path));
     let (skipped, failed) = (publisher.skipped, publisher.failed);
@@ -855,6 +882,40 @@ pub fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs itself again after a shell that ignores SIGHUP, since a test can't do that to itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_that_came_while_held_interrupts_a_work_that_did_not_fail() {
+        const CHILD: &str = "END_AFTER_A_SIGNAL";
+        const EXPECTED: i32 = 3;
+        if std::env::var_os(CHILD).is_some() {
+            interrupt::listen(&INTERRUPTED);
+            let held = Hold::new(&INTERRUPTED);
+            let before = release(&held, Ok(()));
+            held.again();
+            signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+            let failed = release(&held, Err(Error::Other("full".to_owned())));
+            let whole = release(&held, Ok(()));
+            let is_expected = matches!(
+                (before, failed, whole),
+                (Ok(()), Err(Error::Other(_)), Err(Error::Interrupted))
+            );
+            std::process::exit(if is_expected { EXPECTED } else { 1 });
+        }
+        let name = "a_signal_that_came_while_held_interrupts_a_work_that_did_not_fail";
+        // The name of this test without the one of the crate, as the harness takes it.
+        let path = module_path!().split_once("::").map_or("", |(_, path)| path);
+        let status = std::process::Command::new("sh")
+            .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{path}::{name}")])
+            .env(CHILD, "")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(EXPECTED));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
