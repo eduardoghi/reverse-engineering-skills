@@ -15,14 +15,14 @@ mod text;
 mod unpack;
 
 use std::ffi::OsString;
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
 use lexopt::prelude::*;
 
-use crate::common::{complain, escape, escape_os, output_failed, usage_error};
+use crate::common::{complain, escape, escape_os, message_lost, output_failed, usage_error};
 use crate::error::{Error, Result};
 use crate::input::Input;
 use crate::output::Output;
@@ -89,7 +89,8 @@ goes on. A struct that doesn't even start as a list of fields is marked (not a
 tagged property list: ...) and doesn't change the code, since Unreal writes some
 structs in its own way. Neither does a text with UTF-16 that isn't valid, such as
 one cut in the middle of a character. It shows U+FFFD there, and a line on stderr
-counts those texts.
+counts those texts. When stderr refuses a message, 0 becomes 1, since the message can
+be the only sign of something missing.
 ";
 
 /// What the command line asks for.
@@ -127,6 +128,8 @@ fn tool() -> ExitCode {
         Err(message) => return usage_error(TOOL, USAGE, &message),
     };
     match done {
+        // A message can be the only sign that something is missing.
+        Ok(()) if message_lost() => ExitCode::from(FAILURE),
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Write(error)) => output_failed(TOOL, &error, FAILURE),
         Err(Error::Malformed(message) | Error::Fatal(message)) => {
@@ -192,7 +195,8 @@ fn run(command: &Command) -> Result<()> {
     let len = save.len();
     match &command.action {
         Action::Props { depth } => {
-            let mut out = Output::new(BufWriter::with_capacity(64 << 10, io::stdout().lock()));
+            let stdout = common::stdout().map_err(Error::Write)?;
+            let mut out = Output::new(BufWriter::with_capacity(64 << 10, stdout));
             let listed = props::print(&mut save, len, *depth, &mut out);
             // What was read before an error comes out before its message.
             let listed = out.flush().and(listed);
@@ -214,7 +218,9 @@ fn run(command: &Command) -> Result<()> {
 }
 
 fn print(text: &str) -> Result<()> {
-    let mut stdout = io::stdout().lock();
-    let written = stdout.write_all(text.as_bytes());
-    written.and_then(|()| stdout.flush()).map_err(Error::Write)
+    let written = common::stdout().and_then(|mut out| {
+        out.write_all(text.as_bytes())?;
+        out.flush()
+    });
+    written.map_err(Error::Write)
 }
