@@ -487,8 +487,9 @@ if os.name == "nt":
 
         def __init__(self, role=""):
             self.name = f"hspt-{os.getpid():x}{role}"  # names of accounts have up to 20 characters
-            # A letter of each kind, a digit and a sign, as the rules for passwords ask.
-            self._password = "Aa1!" + secrets.token_hex(24)
+            # A letter of each kind, a digit and a sign, as the rules for passwords ask. They also refuse one with a part
+            # of the name when it has three characters or more, so no three are together.
+            self._password = "A!a1-" + secrets.token_bytes(24).hex("-")
             info = UserInfo(self.name, self._password, 0, 1, None, None, 0x10001, None)  # USER_PRIV_USER, never expires
             code = netapi32.NetUserAdd(None, 1, ctypes.byref(info), None)
             if code:
