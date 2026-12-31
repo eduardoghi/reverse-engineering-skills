@@ -738,7 +738,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 start, weakness, ..
             } => {
                 facts.lacks = facts.lacks.with(Missing::ExactFlow);
-                facts.limit = weakness.limit();
+                facts.limit = weakness.limit().or(claim.cut);
                 Some(format!(
                     "the flow of 0x{:08x} is partial ({})",
                     start.0,
@@ -757,7 +757,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                     text.push_str(LEFT_OUT);
                 }
                 self.error(at, &text, analysis.budget())?;
-                self.trace.sites[at].1.facts = Err(limit);
+                self.trace.sites[at].1.facts = Err(limit.or(claim.cut));
                 return Ok(None);
             }
             OwnerClaim::NotCode(_) | OwnerClaim::NotAnalyzed { .. } => None,

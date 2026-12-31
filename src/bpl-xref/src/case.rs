@@ -128,8 +128,7 @@ use crate::cfg::{
     search_work, table_form,
 };
 use crate::claim::{
-    AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause, fixed_limit,
-    is_fixed,
+    AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause, is_fixed,
 };
 use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
@@ -508,10 +507,7 @@ fn limit_behind(weakness: Weakness) -> Option<Exhaustion> {
 
 /// The first limit that no budget changes that ended `flow` or a reference of it.
 fn limit_in(flow: &Flow) -> Option<Exhaustion> {
-    let of_references = || flow.unresolved.iter().find_map(|edge| edge.limit);
-    fixed_limit(flow.status)
-        .or_else(of_references)
-        .map(Exhaustion::Cfg)
+    flow.first_limit().map(Exhaustion::Cfg)
 }
 
 /// Answers for the sites of one query. A site asked more than once has one
@@ -2997,8 +2993,8 @@ fn write_ways<W: Write>(out: &mut W, map: &CaseMap, owner: Option<Va>) -> io::Re
         Ways::NotSearched { stretch, cause } => {
             write!(
                 out,
-                "    evidence: the budget {} ended before the image was searched for other ways into ",
-                exhaustion_text(*cause)
+                "    evidence: the {} ended before the image was searched for other ways into ",
+                exhaustion_kind_text(*cause)
             )?;
             if stretch.is_empty() {
                 write!(out, "the code between the test and the jump")?;

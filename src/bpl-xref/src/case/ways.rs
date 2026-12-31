@@ -10,8 +10,10 @@
 use super::{CaseEvidence, CaseMap, CaseOutcome, parent_error};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::{Doubt, FlowPlaces, WayIn, WayKind};
-use crate::cfg::{CfgBudget, CfgError, CfgResource, RedecodeKind, WorkKind, search_work};
-use crate::claim::flow_doubt;
+use crate::cfg::{
+    CfgBudget, CfgError, CfgResource, QuotaKind, RedecodeKind, WorkKind, search_work,
+};
+use crate::claim::{FlowDoubt, flow_doubt};
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
@@ -71,15 +73,16 @@ pub(super) type Unsearched = Option<(u64, Exhaustion)>;
 /// Searches the image for the ways into each map of `distinct` that an exact
 /// flow gives, and says in it what was found. A map whose bound comes from every
 /// path loses it when the image shows a way in or when what it supposes is not in
-/// `accepted`. Once a quota stops one search the others are not made, and what
-/// was found before it stands.
+/// `accepted`. Once a quota whose count only grows stops one search the others are
+/// not made, and what was found before it stands. A limit of one flow leaves open
+/// only the maps that need that flow.
 pub(super) fn search(
     analysis: &mut Analysis<'_, '_>,
     distinct: &mut [Option<CaseOutcome>],
     accepted: ProgramSet,
 ) -> Result<Unsearched, AnalysisError> {
-    let mut stopped = None;
-    let mut unsearched = 0;
+    let mut ended = None;
+    let mut unsearched: Unsearched = None;
     let mut read = Read::default();
     for outcome in distinct {
         let Some(CaseOutcome::Map(map)) = outcome else {
@@ -89,19 +92,16 @@ pub(super) fn search(
             continue;
         };
         let mut stretch = Vec::new();
-        let ways = match stopped {
-            Some(_) => None,
-            None => {
-                let (ways, cause) =
-                    ways_of(analysis, &mut read, map, owner, accepted, &mut stretch)?;
-                stopped = cause;
-                ways
-            }
+        let (ways, stopped) = match ended {
+            Some(_) => (None, ended),
+            None => ways_of(analysis, &mut read, map, owner, accepted, &mut stretch)?,
         };
+        ended = stopped.filter(|cause| cause.kind() == QuotaKind::Cumulative);
         map.ways = match (ways, stopped) {
             (Some(ways), _) => ways,
             (None, Some(cause)) => {
-                unsearched += 1;
+                let (count, first) = unsearched.unwrap_or((0, cause));
+                unsearched = Some((count + 1, ended.unwrap_or(first)));
                 Ways::NotSearched { stretch, cause }
             }
             (None, None) => unreachable!("a search ends with an answer or by a quota"),
@@ -118,9 +118,7 @@ pub(super) fn search(
             });
         }
     }
-    Ok(stopped
-        .filter(|_| unsearched > 0)
-        .map(|cause| (unsearched, cause)))
+    Ok(unsearched)
 }
 
 /// The start whose exact flow gives the map, the first one when there are
@@ -255,7 +253,8 @@ fn ways_of(
         }
         // One that is certain, and of no start of the map, needs nothing else.
         if !found.iter().any(|way| way.confirmed) {
-            stopped = stopped.or(cut);
+            let left = || found[before..].iter().find_map(|way| way.cut);
+            stopped = stopped.or(cut).or_else(left);
         }
         if stopped.is_some() {
             break;
@@ -344,9 +343,13 @@ fn push(
     pushed.map_err(|error| parent_error(&error))
 }
 
-/// Built again under a spent quota, a flow may give less than it gave to the
-/// map.
-const SPENT: AnalysisError = AnalysisError::Flow(CfgError::Exhausted(CfgResource::ParentWork));
+/// The quota under which a flow that was built again gives less than it gave to the map.
+fn spent(doubt: FlowDoubt) -> CfgError {
+    CfgError::Exhausted(match doubt {
+        FlowDoubt::Budget(cause) => cause,
+        FlowDoubt::Weak(_) => CfgResource::ParentWork,
+    })
+}
 
 /// Adds to `stretch` the code between the tests and the jump of `map`, which has
 /// one start, and reads the places of its flow, unless they are the last ones
@@ -381,16 +384,13 @@ fn place(
             flows.get(cache, cfg, start)?
         };
         cfg.charge_work(flow.unresolved.len() as u64 + 1, WorkKind::Query)?;
-        if flow_doubt(flow).is_some() {
-            return Ok(false);
+        if let Some(doubt) = flow_doubt(flow) {
+            return Err(spent(doubt));
         }
         let places = read.places.read(image, flow, cfg.parent_mut());
-        places.map_err(|error| parent_error(&error))?;
-        Ok(true)
+        places.map_err(|error| parent_error(&error))
     })?;
-    if !exact.map_err(AnalysisError::Flow)? {
-        return Err(SPENT);
-    }
+    exact.map_err(AnalysisError::Flow)?;
     read.of = Some((start, extended));
     Ok(())
 }
@@ -415,9 +415,10 @@ fn place_of_start(
         cfg.charge_work(searches + doubt, WorkKind::Query)?;
         let tables = &flow.jump_tables;
         let table = tables.binary_search_by_key(&rva, |table| table.site_rva);
-        let Some(at) = table.ok().filter(|_| flow_doubt(flow).is_none()) else {
-            return Ok(false);
-        };
+        if let Some(doubt) = flow_doubt(flow) {
+            return Err(spent(doubt));
+        }
+        let at = table.map_err(|_| CfgError::Exhausted(CfgResource::ParentWork))?;
         if let Ok(of) = bounds.binary_search_by_key(&rva, |bound| bound.site_rva) {
             region(image, cfg, &bounds[of].stretch, stretch)?;
         } else {
@@ -426,12 +427,9 @@ fn place_of_start(
             push(cfg, stretch, range)?;
         }
         let places = read.places.read(image, flow, cfg.parent_mut());
-        places.map_err(|error| parent_error(&error))?;
-        Ok(true)
+        places.map_err(|error| parent_error(&error))
     })?;
-    if !placed.map_err(AnalysisError::Flow)? {
-        return Err(SPENT);
-    }
+    placed.map_err(AnalysisError::Flow)?;
     read.of = Some((start, true));
     Ok(())
 }

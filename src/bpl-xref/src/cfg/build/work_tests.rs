@@ -140,6 +140,7 @@ fn frames(count: usize) -> FrameSet {
             link: START,
             link_end: START,
             reason: None,
+            limit: None,
             kind: None,
             flags: 0,
             cont_issue: false,

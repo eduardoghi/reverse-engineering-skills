@@ -90,9 +90,10 @@ listed! {
         /// No code outside of the examined flows runs into a function or into one
         /// of its callers, whether it falls into them, jumps past their start or
         /// begins to decode inside an instruction, which may be one of the function
-        /// itself or of another examined flow. A flow is examined when its
-        /// start is in the index of the starts and near enough before the
-        /// address, so code that the index does not have is never examined. One
+        /// itself or of another examined flow. For each address the flows of the 4
+        /// nearest starts of the index before it are examined. Code that the index does
+        /// not have never is, but for a routine that a certain call goes to, which is
+        /// looked for among the 4 nearest addresses that the bytes of a call go to. One
         /// that only a call or a jump gives ([`Supposition::CalledStart`]) is not
         /// examined for an address that another flow holds. Of an examined flow that
         /// is not exact, only a jump that it gets to counts as known, when it leaves

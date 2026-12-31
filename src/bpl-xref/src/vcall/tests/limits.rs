@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::cfg::{
-    CfgResource, FLOW_LIMIT, MAX_FLOW_BLOCKS, MAX_FLOW_EDGES, MAX_FRAME_DEPTH, MAX_RECOVERY_ROUNDS,
-    MAX_TABLE_ENTRIES,
+    CfgResource, FLOW_LIMIT, MAX_FLOW_BLOCKS, MAX_FLOW_EDGES, MAX_FRAME_DEPTH, MAX_ON_ENTRIES,
+    MAX_RECOVERY_ROUNDS, MAX_TABLE_ENTRIES,
 };
 
 /// `ja` to the address after its four bytes, and `jmp [ecx*4+table]`.
@@ -27,6 +27,22 @@ fn enough() -> Budget {
     })
 }
 
+/// The last band of a chain that needs one round of repairs more than there are.
+const REPAIRS: u32 = 17;
+
+/// The routines of the exception frames of [`pass`], exported.
+fn routines(package: &mut Package) -> [u32; 2] {
+    let names = [
+        "@System@@HandleFinally$qqrv",
+        "@System@@HandleOnException$qqrv",
+    ];
+    names.map(|name| {
+        let at = package.method();
+        package.export(name, at);
+        at
+    })
+}
+
 /// Writes at `at` the distance to the next byte.
 fn close(package: &mut Package, at: u32) {
     package.patch(at, package.here() - (at + 4));
@@ -34,7 +50,7 @@ fn close(package: &mut Package, at: u32) {
 }
 
 /// Adds code that goes on to what comes after it, whose flow passes the limit `by`.
-fn pass(package: &mut Package, finally: u32, by: CfgResource) {
+fn pass(package: &mut Package, [finally, on_exception]: [u32; 2], by: CfgResource) {
     match by {
         CfgResource::Blocks => {
             // jmp to the next one
@@ -110,17 +126,65 @@ fn pass(package: &mut Package, finally: u32, by: CfgResource) {
                 package.patch(after, package.here());
             }
         }
+        CfgResource::OverlapRepairs => {
+            // Each round brings back the first instruction of one more band. je to the
+            // second and to the third one of each band; jmp over them
+            let mut inside = Vec::new();
+            for band in (0..=REPAIRS).rev() {
+                for at in [1, 2] {
+                    package.put(&[0x0f, 0x84]);
+                    inside.push((package.dword(0), band, at));
+                }
+            }
+            package.put(&[0xe9]);
+            let over = package.dword(0);
+            let first = package.here();
+            for band in (0..=REPAIRS).rev() {
+                // mov al, 0c2h over ret imm16 over jmp to the next band, which is the one
+                // before this one. The band 0 has int3 for the mov
+                let next = if band == REPAIRS { 4 * band + 4 } else { 0xf8 };
+                let first = if band == 0 { 0xcc } else { 0xb0 };
+                package.put(&[first, 0xc2, 0xeb, next as u8]);
+            }
+            package.put(&[0xcc; 4]);
+            for (field, band, at) in inside {
+                let to = first + 4 * (REPAIRS - band) + at;
+                package.patch(field, to - (field + 4));
+                package.leave_unrelocated(field);
+            }
+            close(package, over);
+        }
+        CfgResource::OnEntries => {
+            // xor eax, eax; push ebp; push handler; push fs:[eax]; mov fs:[eax], esp
+            package.put(&[0x33, 0xc0, 0x55, 0x68]);
+            let handler = package.dword(0);
+            package.put(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
+            // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; jmp over
+            package.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0xe9]);
+            let over = package.dword(0);
+            package.patch(handler, package.here());
+            package.put(&[0xe9]);
+            package.dword(on_exception.wrapping_sub(package.here() + 4));
+            package.dword(MAX_ON_ENTRIES + 1);
+            let handled = package.here() + 8 * (MAX_ON_ENTRIES + 1);
+            for _ in 0..=MAX_ON_ENTRIES {
+                package.pointer(finally);
+                package.pointer(handled);
+            }
+            package.put(&[0xc3]);
+            close(package, over);
+        }
         other => unreachable!("{other:?}"),
     }
 }
 
 /// An exported function with a call through the VMT of a leaf before and after the code of
 /// [`pass`], and both sites.
-fn passing(app: &mut App, finally: u32, by: Option<CfgResource>) -> [u32; 2] {
+fn passing(app: &mut App, routines: [u32; 2], by: Option<CfgResource>) -> [u32; 2] {
     let call = [Address(0xba, app.leaf.vmt), BY_EDX];
     let (_, before) = app.function(&call);
     if let Some(by) = by {
-        pass(&mut app.package, finally, by);
+        pass(&mut app.package, routines, by);
     }
     app.package.put(&[0xba]);
     app.package.pointer(app.leaf.vmt);
@@ -140,13 +204,14 @@ fn a_limit_that_cuts_the_flow_is_told() {
         (CfgResource::Edges, [false, false], 1),
         (CfgResource::RecoveryRounds, [true, true], 2),
         (CfgResource::ExceptionDepth, [true, false], 2),
+        (CfgResource::OverlapRepairs, [true, true], 2),
+        (CfgResource::OnEntries, [true, true], 2),
     ];
     for (by, held, count) in cases {
         let mut app = App::new();
-        let finally = app.package.method();
-        app.package.export("@System@@HandleFinally$qqrv", finally);
-        let whole = passing(&mut app, finally, None);
-        let cut = passing(&mut app, finally, Some(by));
+        let routines = routines(&mut app.package);
+        let whole = passing(&mut app, routines, None);
+        let cut = passing(&mut app, routines, Some(by));
         let file = built(app);
         let sites = [whole, cut].concat();
         let run = ask_within(&[&file], &sites, &VcallOptions::default(), &mut enough());
@@ -183,6 +248,102 @@ fn a_limit_that_cuts_the_flow_is_told() {
     }
 }
 
+/// A table with too many entries, whose jump is only a path left open for the status of the
+/// flow, may lead to the calls of its function, before it and after it. The limit is told unless a
+/// `jmp eax` leaves that flow open as well. The start of the function may be one that only a call
+/// gives.
+#[test]
+fn a_table_above_the_entries_is_told_when_nothing_else_leaves_the_flow_open() {
+    for (named, last, register, told) in [
+        (true, MAX_TABLE_ENTRIES, false, true),
+        (false, MAX_TABLE_ENTRIES, false, true),
+        (false, 0, false, false),
+        (true, MAX_TABLE_ENTRIES, true, false),
+        (true, 0, false, false),
+    ] {
+        let mut app = App::new();
+        let leaf = app.leaf.vmt;
+        let package = &mut app.package;
+        // Constants that end as no function does, so that only the call gives the start.
+        package.align();
+        package.put(b"\x0bABCDEFGHIJK");
+        // push ebp; mov ebp, esp
+        let start = package.put(&[0x55, 0x8b, 0xec, 0xba]);
+        package.pointer(leaf);
+        // call [edx+4]
+        let before = package.put(&[0xff, 0x52, 4]);
+        if register {
+            // test eax, eax; je over the jmp eax
+            package.put(&[0x85, 0xc0, 0x74, 2, 0xff, 0xe0]);
+        }
+        // cmp ecx, last; ja over the jump
+        package.put(&[0x81, 0xf9]);
+        package.dword(last);
+        package.put(&[0x77, 7]);
+        package.put(&BY_TABLE);
+        let table = package.dword(0);
+        package.put(&[0xc3, 0xba]);
+        package.pointer(leaf);
+        let after = package.put(&[0xff, 0x52, 4]);
+        let out = package.put(&[0xc3]);
+        package.align();
+        package.patch(table, package.here());
+        for _ in 0..=last {
+            package.pointer(out);
+        }
+        if named {
+            package.export("@Unit@Cut$qqrv", start);
+        } else {
+            app.function(&[Call(start)]);
+        }
+        let file = built(app);
+        let run = ask_within(
+            &[&file],
+            &[before, after],
+            &VcallOptions::default(),
+            &mut enough(),
+        );
+        let limit = Exhaustion::Cfg(CfgResource::TableEntries);
+        let limited = Cut {
+            sites: 2,
+            lowest: Some((Va(before.into()), limit)),
+            quotas: vec![(limit, 2)],
+        };
+        let shown = format!("{named} {last} {register} {:?}", run.answers);
+        assert_eq!(
+            run.report.limited,
+            if told { limited } else { Cut::default() },
+            "{shown}"
+        );
+        assert!(run.answers[1].is_err(), "{shown}");
+    }
+}
+
+/// The limit of the instructions of a block only splits it, and the flow goes on, so a call past
+/// it keeps its answer.
+#[test]
+fn a_block_that_a_limit_splits_leaves_nothing_out() {
+    for count in [1, 100, 1000, 4000, 4090, 5000] {
+        let mut app = App::new();
+        let nops = [0x90].repeat(count);
+        let call = [
+            Address(0xba, app.leaf.vmt),
+            Bytes(&nops),
+            BY_EDX,
+            Bytes(&[0xc3]),
+        ];
+        let (_, site) = app.function(&call);
+        let run = ask(&[&app.package.build()], &[site], &VcallOptions::default());
+        let seen = run.answers[0].as_ref().unwrap();
+        assert_eq!(
+            (seen.level, seen.form),
+            ("proven", "class-table"),
+            "{count}"
+        );
+        assert_eq!(run.report.limited, Cut::default());
+    }
+}
+
 /// A routine that a limit cut before it links a frame does not show that it returns without one,
 /// and the handler of that frame may come back into who calls it with another table. The function
 /// has no answer then, called directly or by another routine, as it has none when the link is seen.
@@ -195,16 +356,16 @@ fn a_limit_that_hides_a_linked_frame_leaves_no_answer() {
         Some(CfgResource::Edges),
         Some(CfgResource::RecoveryRounds),
         Some(CfgResource::ExceptionDepth),
+        Some(CfgResource::OverlapRepairs),
     ];
     for by in cuts {
         let mut app = App::new();
         let (leaf, base) = (app.leaf.vmt, app.base.vmt);
-        let finally = app.package.method();
-        app.package.export("@System@@HandleFinally$qqrv", finally);
+        let routines = routines(&mut app.package);
         // pop ecx
         let (linker, _) = app.function(&[Bytes(&[0x59])]);
         if let Some(by) = by {
-            pass(&mut app.package, finally, by);
+            pass(&mut app.package, routines, by);
         }
         app.package.put(&[0x68]);
         let handler = app.package.dword(0);
@@ -227,13 +388,13 @@ fn a_limit_that_hides_a_linked_frame_leaves_no_answer() {
         let Some(by) = by else {
             assert_eq!(seen.level, "unknown");
             assert_eq!(seen.missing, ["exact-flow"]);
-            assert_eq!(run.report.incomplete, Cut::default());
+            assert_eq!(run.report.limited, Cut::default());
             continue;
         };
         assert_eq!((seen.level, seen.form), ("incomplete", "unknown"), "{by:?}");
         let limit = Exhaustion::Cfg(by);
         let lowest = Some((Va(site.into()), limit));
-        assert_eq!(run.report.incomplete.lowest, lowest);
+        assert_eq!(run.report.limited.lowest, lowest);
         let json = written_within(&file, &[site], true, &mut enough());
         assert!(json.contains(&format!("\"quota\": \"{by:?}\"")), "{json}");
     }
@@ -245,9 +406,8 @@ fn a_limit_that_hides_a_linked_frame_leaves_no_answer() {
 fn a_quota_and_a_limit_of_one_call_are_both_told() {
     let by = CfgResource::RecoveryRounds;
     let mut app = App::new();
-    let finally = app.package.method();
-    app.package.export("@System@@HandleFinally$qqrv", finally);
-    let [site, _] = passing(&mut app, finally, Some(by));
+    let routines = routines(&mut app.package);
+    let [site, _] = passing(&mut app, routines, Some(by));
     let file = app.package.build();
     // The text of a site is paid for each time that it is asked. This quota gives the flow all that
     // it takes from a whole run, and it does not pay for the text of this many copies.
@@ -278,4 +438,64 @@ fn a_quota_and_a_limit_of_one_call_are_both_told() {
     let json = written_within(&file, &copies, true, &mut short());
     assert_eq!(json.matches(&named(quota)).count(), copies.len());
     assert!(!json.contains(&named(limit)));
+}
+
+/// A routine that lacks only the code past a table that a limit refused does not show that it
+/// links no frame. The answer is the one of the whole flow when the table fits, and that limit is
+/// told unless a `jmp eax` leaves the flow of the routine open as well.
+#[test]
+fn a_limit_at_one_table_of_a_routine_called_leaves_no_answer() {
+    let table = CfgResource::TableEntries;
+    let on = CfgResource::OnEntries;
+    for (last, clauses, register, told) in [
+        (1, 1, false, None),
+        (MAX_TABLE_ENTRIES, 1, false, Some(table)),
+        (1, MAX_ON_ENTRIES + 1, false, Some(on)),
+        (MAX_TABLE_ENTRIES, 1, true, None),
+        (1, MAX_ON_ENTRIES + 1, true, None),
+    ] {
+        let mut app = App::new();
+        let routines = routines(&mut app.package);
+        let leaf = app.leaf.vmt;
+        let package = &mut app.package;
+        package.align();
+        let start = package.here();
+        if clauses > MAX_ON_ENTRIES {
+            pass(package, routines, on);
+        }
+        if register {
+            // test eax, eax; je over the jmp eax
+            package.put(&[0x85, 0xc0, 0x74, 2, 0xff, 0xe0]);
+        }
+        // cmp ecx, last; ja over the jump
+        package.put(&[0x81, 0xf9]);
+        package.dword(last);
+        package.put(&[0x77, 7]);
+        package.put(&BY_TABLE);
+        let table = package.dword(0);
+        let out = package.put(&[0xc3]);
+        package.align();
+        package.patch(table, package.here());
+        for _ in 0..=last {
+            package.pointer(out);
+        }
+        package.export("@Unit@Routine$qqrv", start);
+        // push ebp; mov ebp, esp; the call; mov esp, ebp; pop ebp; ret
+        let enter = Bytes(&[0x55, 0x8b, 0xec]);
+        let leave = Bytes(&[0x8b, 0xe5, 0x5d, 0xc3]);
+        let call = [enter, Call(start), Address(0xba, leaf), BY_EDX, leave];
+        let (_, site) = app.function(&call);
+        let file = built(app);
+        let run = ask_within(&[&file], &[site], &VcallOptions::default(), &mut enough());
+        let seen = run.answers[0].as_ref().unwrap();
+        let shown = format!("{last} {clauses} {register} {seen:?}");
+        let Some(by) = told else {
+            assert_ne!(seen.level, "incomplete", "{shown}");
+            assert_eq!(run.report.limited, Cut::default(), "{shown}");
+            continue;
+        };
+        assert_eq!(seen.level, "incomplete", "{shown}");
+        let lowest = Some((Va(site.into()), Exhaustion::Cfg(by)));
+        assert_eq!(run.report.limited.lowest, lowest, "{shown}");
+    }
 }

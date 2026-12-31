@@ -2398,20 +2398,27 @@ list is closed only when all of these hold.
   read as code, get to the part past no `jmp`, no `ret` and no instruction of the caller, as from
   padding or from the middle of the instruction before it. Who goes farther back into the middle of
   an instruction, and from there runs into the part, is not seen. A named or relocated address there
-  may be of data, as of a string, so it counts only when an exact flow has an instruction at it. The
-  dwords of a jump table that the flow of the caller recognizes do not count, nor do the two `push`
-  that give an address of an exception frame to the RTL, nor does an address that is another caller
-  by the same branch, nor the start of a block from which the edges of the flow do not lead to the
-  branch. Any other dword with the address of such a table than the operand of its jump leaves the
-  list open too when the table leads to the middle, since who has it, or who the caller gives it to,
-  may jump by the table. A jump counts when it is certain to be an instruction, of an exact flow or
-  of one that is not exact only because it leaves paths open. The start of that second flow has to
-  be one that the image itself tells of, and some path has to get to the jump past no call. The
-  other bytes of a jump are what `indexed-owners` speaks of. A jump does not count when the flow of
-  another caller by the same branch follows it, since the registers that it brings are read there.
-  The function itself is held to this when it goes back to its own start. The bytes of a `call` to
-  the middle do not count inside another instruction of an exact flow, which `indexed-owners` says
-  that nothing decodes otherwise.
+  may be of data, as of a string, so it counts only when an exact flow has an instruction at it or
+  has a `call` by the dword with the address. An export there with only an ordinal counts too, since
+  no name tells that it is data. The dwords of a jump table that the flow of the caller recognizes
+  do not count, nor do the two `push` that give an address of an exception frame to the RTL, nor
+  does an address that is another caller by the same branch, nor the start of a block from which the
+  edges of the flow do not lead to the branch. Any other dword with the address of such a table than
+  the operand of its jump leaves the list open too when the table leads to the middle, since who has
+  it, or who the caller gives it to, may jump by the table. A jump counts when it is certain to be
+  an instruction, of an exact flow or of one that is not exact only because it leaves paths open.
+  The start of that second flow has to be one that the image itself tells of, and some path has to
+  get to the jump past no call. A `call` that is itself certain tells of a start too, also of one
+  that the index does not have, as the one of a short routine without a prologue. It is looked for
+  among the 4 nearest addresses before the jump that the bytes of a `call` go to. The other bytes of
+  a jump are what `indexed-owners` speaks of. A jump does not count when the flow of another caller
+  by the same branch follows it, since the registers that it brings are read there. The function
+  itself is held to this when it goes back to its own start. The bytes of a `call` to the middle do
+  not count inside another instruction of an exact flow, which `indexed-owners` says that nothing
+  decodes otherwise.
+- No one that is certain to goes to one of the 64 bytes before the function and from there runs into
+  it, as from its padding or from the middle of the instruction before it (`entered-before`).
+  `indexed-owners` speaks of any other.
 
 A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
 accept that. `known-addresses` is that only the code of the executable sections runs, and that it
@@ -2420,20 +2427,24 @@ condition, `loop` or `jecxz`) or a relocated address. Code in a section of data 
 far branch, `xbegin` and an address that the code computes or that no relocation shows, as one that
 `push` and `ret` go to, are not looked for. Nor is a table of the function that another one reads
 from an address out of the table, as `jmp [table - 4 + eax*4]`. `indexed-owners` is that no code
-outside of the examined flows, which code that the index does not have never is, runs into the
-function or into one of its callers, whether it falls into them, jumps past their start or begins to
-decode inside an instruction. That instruction may be one of the function itself, as a `call` whose
-four bytes of distance have the ones of a `loop`. The flow of a start that only a call or a jump
-gives is not examined, so for an address that another flow holds it is one of those too. So is a
-jump of an examined flow that is not exact, unless it counts as certain above, and so is the running
-of such a flow into what comes after it.
+outside of the examined flows runs into the function or into one of its callers, whether it falls
+into them, jumps past their start or begins to decode inside an instruction. That instruction may be
+one of the function itself, as a `call` whose four bytes of distance have the ones of a `loop`. For
+each address the flows of the 4 nearest starts of the index before it are examined. Code that the
+index does not have never is, but for the routines of the certain calls above. The flow of a start
+that only a call or a jump gives is not examined, so for an address that another flow holds it is
+one of those too. So is a jump of an examined flow that is not exact, unless it counts as certain
+above, and so is the running of such a flow into what comes after it.
 
 The reasons are looked for in that order, from the cheapest, and the first one ends the search, with
 the branches asked by lots of 128. So an open list has some callers, or none that were looked for. A
 quota gives `Refused` and never a shorter list, closed or open, also when it only weakened a flow or
 when another branch of the lot has a reason. So does a fixed limit of one flow that the search
-reads, as the one of its blocks, which no budget changes. An answer is kept for the session, unless
-a quota shared by the session refused it.
+reads, as the one of its blocks, which no budget changes (`Flow::first_limit`), but only when
+nothing else opens the list. A `jmp eax` in the flow that the limit cut opens it too. The span is a
+limit only for a jump that stays in the section, since a flow ends there anyway. A way into a caller
+that a quota or a limit left open counts only when it goes on to the branch. An answer is kept for
+the session, unless a quota shared by the session refused it.
 
 `Analysis::received` says what a function receives in EAX, EDX or ECX, by the value of the
 register before each branch of its closed list of callers. Each part names the caller and the
@@ -2496,8 +2507,8 @@ answers depend on the set of addresses and the budget, not on their order.
   has too, and [Callers](#callers) says what each one supposes. The addresses
   are the first and the last byte of the code between the tests and the jump,
   where who goes in may bring another value. It starts past the first byte of
-  the comparison or of the mask, since any value may get there, or at a jump by
-  another table that bounds the value. `known-addresses` is in every such map.
+  the `cmp`, the `test`, the `and` or the `mov` that bounds the value, since any
+  value may get there, or at a jump by another table that bounds it. `known-addresses` is in every such map.
   `indexed-owners` is there when the image shows something that may go into that
   code and is not certain to. It may be the bytes of a branch in no exact flow,
   in the middle of another instruction, of the function itself or of another
@@ -2516,7 +2527,8 @@ answers depend on the set of addresses and the budget, not on their order.
   by no edge of the flow, which is a name, the loader, a relocated address or a
   near direct branch that is certain (`Analysis::ways_into`). Who goes to one of
   the 64 bytes before a part of that code counts when the bytes from there on
-  run into it, as [Callers](#callers) says. When there is one, what the line
+  run into it, and so does the jump of a routine that a certain `call` goes to, as
+  [Callers](#callers) says. When there is one, what the line
   assumes is false. A map bounded by every path is then refused, and the refusal
   says who goes in. A map bounded by a comparison or a mask stays, with that as
   a line of `evidence:` in place of this one. The jumps of the other starts of
@@ -2527,8 +2539,9 @@ answers depend on the set of addresses and the budget, not on their order.
 - The search is the last work of the command, so it takes nothing from any answer. When
   the budget ends before it, or when a fixed limit cuts short a flow that the search
   reads, the map says so in a line of `evidence:`, one line on stderr counts these
-  maps, and the exit status is 2. A way in that is certain and was
-  found before the budget ended still counts.
+  maps, and the exit status is 2. A budget of the whole command leaves the maps after it
+  unsearched too, and a limit or the work of one flow only the maps that need that flow.
+  A way in that is certain and was found before the budget ended still counts.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every
@@ -2650,6 +2663,8 @@ limit that ended the search for the jump itself, or else of the first limit met:
   did, no number of rounds settles them, and that is no limit;
 - `BlockInstructions` when the steps on the selector before the `cmp` go through the
   4,096 instructions of a block. The map says that the arithmetic is unknown;
+- `OnEntries` when the `on` table of an exception frame has more than the entries that
+  a flow reads, and its handlers may lead to the site;
 - `Instructions`, `Blocks`, `Edges`, `Span` and `ExceptionDepth` when the flow of a
   start near the site stopped there. It is also `Span` when every known start before
   the site is farther than a flow goes.
@@ -2942,13 +2957,16 @@ interface of the files, so such a call has candidates and no target.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
   only narrow it. It also names the limit of a single flow (blocks, edges, span, recovery rounds,
-  overlap repairs, exception depth) that cut the flow of the function of a call, whose level is `unknown`.
+  overlap repairs, exception depth, entries of a jump table or of an `on` table, search for the
+  bound of a table) that cut the flow of the function of a call, whose level is `unknown`, or a flow
+  that leaves open who calls a function. A limit found after another reason is named only when the code, as a
+  `jmp eax`, does not keep that flow from being exact as well.
 - A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
   is counted on standard error with the limit, and the exit status is 2. Fewer sites in a run do not
-  change that. A caller whose flow a limit cut is not counted, since the answer says that it lacks
-  a caller or the type. A routine called whose flow a limit cut leaves the answer `incomplete`
-  ([Local dataflow](#local-dataflow)). Neither the text nor the JSON says which calls without a
-  function are in that count, and the line gives only the lowest address of all that it counts.
+  change that. So is one whose answer could be narrower if a limit did not leave open who calls a
+  function. A routine called whose flow a limit cut leaves the answer `incomplete` ([Local
+  dataflow](#local-dataflow)). Neither the text nor the JSON says which calls without a function
+  are in that count, and the line gives only the lowest address of all that it counts.
 - After all of that, the second examination ([Location queries](#location-queries)) looks for the
   function of each
   site that has none, and what it finds goes through all of the above. It supposes `called-start`,

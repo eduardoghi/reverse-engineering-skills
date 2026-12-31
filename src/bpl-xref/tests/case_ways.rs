@@ -5,7 +5,8 @@
 use bpl_xref::analysis::Analysis;
 use bpl_xref::callers::WayKind;
 use bpl_xref::case::{CaseOptions, CaseOutcome, SUPPOSED, Ways, run_case_with};
-use bpl_xref::cfg::CfgLimits;
+use bpl_xref::cfg::{CfgLimits, CfgResource};
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::program::{ProgramSet, Supposition};
 use bpl_xref::{Budget, Limits, PeView, Va};
 
@@ -414,6 +415,35 @@ fn a_call_in_a_flow_that_a_quota_cut_short_is_not_only_assumed_away() {
     }
 }
 
+/// The search reads the flow of the map again. When the work of the session ends then, that
+/// is the quota that the answer names.
+#[test]
+fn the_quota_that_ends_while_a_flow_is_read_again_is_the_one_told() {
+    for bound in BOTH {
+        let data = switch(bound).build();
+        let mut told = 0;
+        for session_work in (0..12_000).step_by(20) {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut limits = CfgLimits::for_budget(&budget, u64::from(view.image_size()));
+            // The flow does not stay in the cache.
+            limits.cache_live_bytes = 5_000;
+            limits.session_work = session_work;
+            let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+            let sites = [("site".to_owned(), Va(BASE + u64::from(G + jump_of(bound))))];
+            let options = CaseOptions::default();
+            let report = run_case_with(&mut Vec::new(), &mut analysis, &sites, options).unwrap();
+            if let Some(CaseOutcome::Map(map)) = report.outcomes().next()
+                && let Ways::NotSearched { cause, .. } = map.ways
+            {
+                assert_eq!(cause, Exhaustion::Cfg(CfgResource::SessionWork));
+                told += 1;
+            }
+        }
+        assert!(told > 10, "{told}");
+    }
+}
+
 /// A damaged table may have a name there.
 #[test]
 fn a_damaged_table_of_exports_adds_what_is_assumed() {
@@ -725,5 +755,110 @@ fn a_jump_into_an_instruction_of_another_start_of_the_map_is_a_way_in() {
             other => panic!("{other:?}"),
         };
         assert_eq!(shown, enters, "{}", answer.text);
+    }
+}
+
+/// The last case is `call L; ret`, with `L: jmp` to the jump of the switch. No start of
+/// the index has L, and the function that has the call is the one of the map.
+#[test]
+fn a_routine_that_the_function_calls_goes_into_its_stretch() {
+    for bound in BOTH {
+        let build = |called: bool| {
+            let mut pe = switch(bound);
+            let (last, routine) = (G + 0x31, G + 0x60);
+            let target = if called { routine } else { routine + 0x10 };
+            pe.code(last, &near(&[0xe8], last, target))
+                .code(last + 5, &[0xc3]);
+            pe.code(routine, &near(&[0xe9], routine, G + jump_of(bound)))
+                .code(routine + 0x10, &[0xc3]);
+            pe.pointer(TABLE + 12, last);
+            pe
+        };
+        let shown = |answer: &Answer| match &answer.outcome {
+            CaseOutcome::Map(map) => matches!(map.ways, Ways::Shown(_)),
+            outcome => matches!(
+                outcome,
+                CaseOutcome::Entered {
+                    ways: Ways::Shown(_),
+                    ..
+                }
+            ),
+        };
+        let called = answer(&build(true), bound);
+        assert!(shown(&called), "{}", called.text);
+        let not = answer(&build(false), bound);
+        assert_eq!(assumes(&not), Some("known-addresses, indexed-owners"));
+    }
+}
+
+/// The last case is a call to the jump of the switch, with other starts nearer to it than
+/// the one of the function.
+#[test]
+fn a_call_of_the_function_goes_into_its_stretch() {
+    for bound in BOTH {
+        let last = G + 0x200;
+        let mut pe = switch(bound);
+        for start in (G + 0x100..last).step_by(0x20) {
+            pe.export(&format!("@Unit@S{start:x}$qqrv"), start)
+                .code(start, &[0xc3]);
+        }
+        pe.code(last, &near(&[0xe8], last, G + jump_of(bound)))
+            .code(last + 5, &[0xc3]);
+        pe.pointer(TABLE + 12, last);
+        let answer = answer(&pe, bound);
+        assert_eq!(assumes(&answer), None, "{}", answer.text);
+    }
+}
+
+/// Two switches, each one in a function of its own. A function that a limit cuts short
+/// has the bytes of a jump into the first one, whose search then tells the limit. The
+/// second one needs nothing of it.
+#[test]
+fn a_limit_of_one_flow_stops_only_the_search_that_needs_it() {
+    const FAR: u32 = 0x10000;
+    let bound = Bound::Chain;
+    let at = G + 0x400;
+    let mut pe = switch(bound);
+    // The second one, as the first.
+    pe.export("@Unit@Second$qqrv", at);
+    pe.code(
+        at,
+        &[
+            0x8b, 0x44, 0x24, 4, 0x0f, 0x1f, 0, 0x83, 0xf8, 3, 0x77, 0x24,
+        ],
+    );
+    let (jump, table) = (at + JUMP, at + 0x40);
+    pe.code(jump, &[0xff, 0x24, 0x85]).pointer(jump + 3, table);
+    pe.code(at + 0x30, &[0xc3]);
+    for entry in 0..4 {
+        pe.pointer(table + 4 * entry, at + 0x30);
+    }
+    pe.export("@Unit@Large$qqrv", FAR);
+    for (blocks, limited) in [(1_000, false), (33_000, true)] {
+        let mut code = [0x74, 0].repeat(blocks);
+        code.extend(near(&[0xe9], FAR + code.len() as u32, G + JUMP));
+        let data = with_section(pe.build(), FAR, &code, 0x80_0000, CODE);
+        let sites = [G + JUMP, jump].map(|rva| ("site".to_owned(), Va(BASE + u64::from(rva))));
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let options = CaseOptions::default();
+        let report = run_case_with(&mut Vec::new(), &mut analysis, &sites, options).unwrap();
+        let ways: Vec<_> = report
+            .outcomes()
+            .map(|outcome| match outcome {
+                CaseOutcome::Map(map) => map.ways.clone(),
+                outcome => panic!("{outcome:?}"),
+            })
+            .collect();
+        assert_eq!(report.unsearched, u64::from(limited));
+        match &ways[0] {
+            Ways::NotSearched { cause, .. } => {
+                assert!(limited);
+                assert_eq!(*cause, Exhaustion::Cfg(CfgResource::Blocks));
+            }
+            ways => assert!(!limited && matches!(ways, Ways::Shown(_)), "{ways:?}"),
+        }
+        assert!(matches!(ways[1], Ways::Supposed { .. }), "{:?}", ways[1]);
     }
 }

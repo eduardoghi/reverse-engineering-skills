@@ -358,6 +358,7 @@ fn two_flows_hold_a_jump_that_one_of_them_reads() {
             weakened: None,
             extendable: false,
             limit: None,
+            cut: None,
         };
         let readings = Vec::from_iter(readers.iter().map(|&start| Reading {
             jump: 0,
@@ -661,6 +662,7 @@ fn a_union_pays_for_each_pass_over_its_lists() {
         weakened: None,
         extendable: true,
         limit: None,
+        cut: None,
     };
     for counts in [[1, 1], [6, 1], [99, 100]] {
         let mut readings = Vec::from_iter([first, second].into_iter().zip(counts).map(

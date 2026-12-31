@@ -53,6 +53,8 @@ fn candidate(via: Via, reliable: bool, open: Option<UnresolvedReason>, says: Say
         contested: false,
         limit: None,
         of_the_jump: false,
+        cut: None,
+        besides: false,
         says,
         operand: None,
     }

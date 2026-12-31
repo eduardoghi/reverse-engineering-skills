@@ -14,7 +14,7 @@ use iced_x86::{ConditionCode, FlowControl, Mnemonic};
 
 use super::budget::{FaultSite, LoanError, parent_resource};
 use super::*;
-use crate::claim::budget_cause;
+use crate::claim::{budget_cause, fixed_limit};
 use crate::code_index::{CodeIndex, StartEvidence};
 use crate::symbols::{ImportSlot, ImportTable};
 use crate::x86::{
@@ -287,7 +287,7 @@ struct Builder<'a, 'b, 'c> {
     end_rva: u32,
     /// The end comes from `max_span`, not from the section end.
     span_limited: bool,
-    /// Where the section of the start ends.
+    /// The end of the section, which no larger span gets past.
     section_end: u32,
     decoded: BTreeMap<u32, Decoded>,
     failed: BTreeMap<u32, Failure>,
@@ -332,6 +332,8 @@ struct Builder<'a, 'b, 'c> {
     /// Push candidates examined for finally continuations.
     #[cfg(test)]
     continuation_probes: u64,
+    /// What `finish` puts in [`Flow::limit`].
+    limit: Option<CfgResource>,
     /// Asked to make room when the final transfer is refused.
     make_room: Option<MakeRoom<'b>>,
     budget: &'b mut CfgBudget<'c>,
@@ -459,6 +461,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             reverse_pending: false,
             #[cfg(test)]
             continuation_probes: 0,
+            limit: None,
             make_room: None,
             budget,
         }
@@ -1049,6 +1052,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             note_finish_loss(reason);
         }
         let mut flow = Flow::empty(key, FlowStatus::Partial(reason));
+        flow.limit = self.limit.or(flow.limit);
         flow.metrics = self.metrics;
         flow.overlap_resolution = self.overlap_resolution();
         self.decoded = BTreeMap::new();
@@ -1073,6 +1077,16 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         flow
     }
 
+    /// Keeps the first reason in `status`, and the first limit that no budget changes
+    /// in [`Flow::limit`], also behind another reason.
+    fn mark_partial(&mut self, status: &mut FlowStatus, reason: PartialReason) {
+        let reason = FlowStatus::Partial(reason);
+        self.limit = self.limit.or(fixed_limit(reason));
+        if *status == FlowStatus::Complete {
+            *status = reason;
+        }
+    }
+
     fn finish(mut self, key: FlowKey) -> Flow {
         self.budget.begin_finish();
         let construction_before = self.budget.stats().construction_work;
@@ -1091,10 +1105,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             Some(reason) => FlowStatus::Partial(reason),
             None => FlowStatus::Complete,
         };
+        self.limit = fixed_limit(status);
         let resolved = self.resolve_final();
         self.budget.release_work_reserve();
         match resolved {
-            Ok(Some(reason)) => mark_partial(&mut status, reason),
+            Ok(Some(reason)) => self.mark_partial(&mut status, reason),
             Ok(None) => {}
             Err(stop) => return self.empty_result(key, resource_reason(stop)),
         }
@@ -1109,10 +1124,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         // else the flow lacks.
         if self.unrepaired {
             let limit = CfgResource::OverlapRepairs;
-            mark_partial(&mut status, PartialReason::Resource(limit));
+            self.mark_partial(&mut status, PartialReason::Resource(limit));
         }
         if self.unsettled {
-            mark_partial(
+            self.mark_partial(
                 &mut status,
                 PartialReason::Resource(CfgResource::RecoveryRounds),
             );
@@ -1256,7 +1271,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             note_finish_loss(reason);
         }
         if truncated_blocks {
-            mark_partial(
+            self.mark_partial(
                 &mut status,
                 block_failure.unwrap_or(PartialReason::Resource(CfgResource::Blocks)),
             );
@@ -1308,7 +1323,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         edge_failure = Some(resource_reason(stop));
                         break 'blocks;
                     }
-                    mark_partial(&mut status, PartialReason::StructuralConflict);
+                    self.mark_partial(&mut status, PartialReason::StructuralConflict);
                 }
                 if let Some(kind) = decoded.call_kind() {
                     if let Err(stop) = self.budget.charge_work(CALL_WORK, WorkKind::Construction) {
@@ -1372,7 +1387,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                                 edge_failure = Some(resource_reason(stop));
                                 break 'blocks;
                             }
-                            mark_partial(&mut status, partial);
+                            self.mark_partial(&mut status, partial);
                         }
                     }
                     Mark::NoReturn | Mark::FrameLink | Mark::FinallyReturn | Mark::None => {}
@@ -1409,7 +1424,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                             break 'blocks;
                         }
                         if let Some(partial) = partial {
-                            mark_partial(&mut status, partial);
+                            self.mark_partial(&mut status, partial);
                         }
                     }
                 }
@@ -1457,7 +1472,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                             reason,
                             UnresolvedReason::TargetFunction | UnresolvedReason::FarBranch
                         ) {
-                            mark_partial(&mut status, PartialReason::UnresolvedTarget);
+                            self.mark_partial(&mut status, PartialReason::UnresolvedTarget);
                         }
                     } else if let Some(target) = last.target {
                         add_spec(target, kind, condition);
@@ -1514,7 +1529,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     edge_failure = Some(resource_reason(stop));
                     break 'blocks;
                 }
-                mark_partial(&mut status, partial);
+                self.mark_partial(&mut status, partial);
             }
             let local_edges = &local_edges[..local_edge_count];
             let table_targets = self.table_targets(last_start, &last);
@@ -1537,7 +1552,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     edge_failure = Some(resource_reason(stop));
                     break 'blocks;
                 }
-                mark_partial(&mut status, partial);
+                self.mark_partial(&mut status, partial);
             }
             if last.mark == Mark::NoReturn {
                 block.flags |= BLOCK_NORETURN_CALL;
@@ -1593,7 +1608,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         edge_failure = Some(resource_reason(stop));
                         break 'blocks;
                     }
-                    mark_partial(&mut status, partial);
+                    self.mark_partial(&mut status, partial);
                 }
             }
             let all_edges = local_edges
@@ -1726,7 +1741,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             status = FlowStatus::Partial(PartialReason::StructuralConflict);
         }
         if normalized.deferred {
-            mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
+            self.mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
         }
 
         let descriptors = self.table_descriptors(&blocks, &block_index).and_then(
@@ -1758,6 +1773,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let mut flow = Flow {
             key,
             status,
+            limit: self.limit,
             blocks,
             edges: out_edges,
             calls,
@@ -2303,12 +2319,6 @@ thread_local! {
     /// resource, and counts the payments.
     pub(crate) static REFUSE_PAYMENT: std::cell::Cell<(Option<u64>, CfgResource, u64)> =
         const { std::cell::Cell::new((None, CfgResource::FlowWork, 0)) };
-}
-
-fn mark_partial(status: &mut FlowStatus, reason: PartialReason) {
-    if *status == FlowStatus::Complete {
-        *status = FlowStatus::Partial(reason);
-    }
 }
 
 fn resource_reason(stop: CfgStop) -> PartialReason {

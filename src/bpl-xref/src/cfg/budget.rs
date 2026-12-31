@@ -108,6 +108,8 @@ pub enum CfgResource {
     /// Instructions of one basic block (`MAX_BLOCK_INSTRUCTIONS`). A longer one is
     /// split.
     BlockInstructions,
+    /// Entries of the `on` table of one exception frame (`MAX_ON_ENTRIES`).
+    OnEntries,
 }
 
 /// How a quota behaves once it refused a charge, by how its budget counts
@@ -149,7 +151,8 @@ impl CfgResource {
             | Self::BoundSearch
             | Self::TableEntries
             | Self::OverlapRepairs
-            | Self::BlockInstructions => QuotaKind::PerOperation,
+            | Self::BlockInstructions
+            | Self::OnEntries => QuotaKind::PerOperation,
         }
     }
 }

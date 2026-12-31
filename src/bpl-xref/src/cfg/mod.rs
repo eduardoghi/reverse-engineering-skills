@@ -28,6 +28,7 @@ pub use redecode::{BlockWalk, InstructionAt, RangeWalk, RedecodeKind, Visit};
 
 use std::cmp::{Ordering, Reverse};
 
+use crate::claim::fixed_limit;
 use crate::{ImageId, Rva, Va};
 
 pub const FLOW_LIMIT: u32 = 0x40000;
@@ -676,6 +677,10 @@ pub enum OverlapResolution {
 pub struct Flow {
     pub key: FlowKey,
     pub status: FlowStatus,
+    /// The first limit of a single flow that no budget changes that ended this one, as
+    /// the one of its blocks. `status` has only the first reason of any kind. The limit
+    /// that ended one reference is in [`UnresolvedEdge::limit`].
+    pub limit: Option<CfgResource>,
     pub blocks: Vec<BasicBlock>,
     pub edges: Vec<Edge>,
     pub calls: Vec<CallRef>,
@@ -819,10 +824,19 @@ impl Flow {
         (self.unresolved.len() as u64).saturating_mul(search_work(self.calls.len()))
     }
 
+    /// The first limit that no budget changes that left something out, [`Flow::limit`]
+    /// or the one of a reference. A flow with one is never exact. Reads each reference
+    /// once.
+    pub fn first_limit(&self) -> Option<CfgResource> {
+        let of_references = || self.unresolved.iter().find_map(|edge| edge.limit);
+        self.limit.or_else(of_references)
+    }
+
     pub(crate) fn empty(key: FlowKey, status: FlowStatus) -> Self {
         Self {
             key,
             status,
+            limit: fixed_limit(status),
             blocks: Vec::new(),
             edges: Vec::new(),
             calls: Vec::new(),

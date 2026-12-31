@@ -17,6 +17,7 @@ use table_images::*;
 #[derive(Debug)]
 struct Out {
     status: FlowStatus,
+    limit: Option<CfgResource>,
     blocks: Vec<BasicBlock>,
     edges: Vec<Edge>,
     unresolved: Vec<UnresolvedEdge>,
@@ -102,6 +103,7 @@ fn build_with(data: &[u8], start: u32, options: FlowOptions, limits: Option<CfgL
         .unwrap();
     let out = Out {
         status: lease.status,
+        limit: lease.first_limit(),
         blocks: lease.blocks.clone(),
         edges: lease.edges.clone(),
         unresolved: lease.unresolved.clone(),
@@ -480,6 +482,7 @@ fn bound_above_the_limit_is_too_large() {
     let data = image(&text, None);
     let flow = build(&data, true);
     assert_eq!(flow.reasons(), vec![UnresolvedReason::JumpTableTooLarge]);
+    assert_eq!(flow.limit, Some(CfgResource::TableEntries));
 }
 
 #[test]
@@ -492,6 +495,7 @@ fn table_past_the_section_is_truncated() {
     let data = image(&text, None);
     let flow = build(&data, true);
     assert_eq!(flow.reasons(), vec![UnresolvedReason::JumpTableTruncated]);
+    assert_eq!(flow.limit, None);
 }
 
 #[test]
@@ -719,6 +723,23 @@ fn oscillating_tables_are_left_unsettled() {
     assert_eq!(flow.metrics.recovery_rounds, 3);
 }
 
+/// The last instruction of the section takes bytes after its end, which no span has.
+#[test]
+fn an_instruction_past_the_end_of_the_section_is_under_no_limit() {
+    let end = TEXT_RAW as u32 - 0x10;
+    let mut text = Text::new();
+    // test eax, eax; je <the last byte>; ret
+    text.at(TEXT_RVA, &[0x85, 0xc0, 0x0f, 0x84]);
+    text.at(TEXT_RVA + 4, &(end - 1 - 8).to_le_bytes());
+    text.at(TEXT_RVA + 8, &[0xc3]);
+    text.at(TEXT_RVA + end - 1, &[0xb8; 0x10]);
+    let mut data = image(&text, None);
+    put32(&mut data, OPTIONAL + 96 + 16 * 8 + 8, end);
+    let flow = build(&data, true);
+    assert_eq!(flow.reasons(), vec![UnresolvedReason::InvalidInstruction]);
+    assert_eq!(flow.limit, None);
+}
+
 #[test]
 fn table_target_outside_the_span_is_unresolved() {
     let (text, _) = dense(3, 0x77, 4);
@@ -737,6 +758,14 @@ fn table_target_outside_the_span_is_unresolved() {
         .filter_map(|edge| edge.target())
         .collect();
     assert_eq!(outside, vec![0x1080, 0x1081, 0x1082, 0x1083]);
+    assert_eq!(flow.limit, Some(CfgResource::Span));
+    // `jmp` to below the start, which no span reaches.
+    let mut text = Text::new();
+    text.at(0x1000, &[0xc3]);
+    text.at(0x1010, &[0xeb, 0xee]);
+    let below = build_with(&image(&text, None), 0x1010, options, None);
+    assert_eq!(below.reasons(), vec![UnresolvedReason::OutsideSpan]);
+    assert_eq!(below.limit, None);
     assert!(matches!(flow.status, FlowStatus::Partial(_)));
 }
 
@@ -872,11 +901,11 @@ fn bound_chain_holds_at_most_max_bound_chain_instructions() {
         build(&image(&text, None), true)
     };
     let limit = bpl_xref::cfg::MAX_BOUND_CHAIN;
-    assert_eq!(chain(limit - 3).jump_tables.len(), 1);
-    assert_eq!(
-        chain(limit - 2).reasons(),
-        vec![UnresolvedReason::JumpTableNoBound]
-    );
+    let whole = chain(limit - 3);
+    assert_eq!((whole.jump_tables.len(), whole.limit), (1, None));
+    let cut = chain(limit - 2);
+    assert_eq!(cut.reasons(), vec![UnresolvedReason::JumpTableNoBound]);
+    assert_eq!(cut.limit, Some(CfgResource::BoundSearch));
 }
 
 #[test]

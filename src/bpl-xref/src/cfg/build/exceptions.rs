@@ -111,6 +111,8 @@ pub(super) struct FrameRecord {
     pub link_end: u32,
     /// Why the frame has no edges.
     pub reason: Option<UnresolvedReason>,
+    /// The limit behind `reason`, which does not name it.
+    pub limit: Option<CfgResource>,
     pub kind: Option<FrameKind>,
     /// `FRAME_*` flags of the descriptor.
     pub flags: u8,
@@ -141,6 +143,7 @@ impl FrameRecord {
             link: site + form.link_offset,
             link_end: site + form.len,
             reason: None,
+            limit: None,
             kind: None,
             flags: FRAME_REGION_APPROX,
             cont_issue: false,
@@ -857,6 +860,14 @@ impl<'a> Builder<'a, '_, '_> {
             [a, b, c, d, ..] => u32::from_le_bytes([a, b, c, d]),
             _ => return Ok(Err(UnresolvedReason::ExceptionTable)),
         };
+        let region = self.image.region(Rva(table));
+        let fits = |count: u32| {
+            let size = 4 + 8 * u64::from(count);
+            matches!(region, Some(AddressRegion::File { available, .. }) if u64::from(available) >= size)
+        };
+        if count > MAX_ON_ENTRIES && fits(count) {
+            record.limit = Some(CfgResource::OnEntries);
+        }
         if count == 0 || count > MAX_ON_ENTRIES {
             return Ok(Err(UnresolvedReason::ExceptionTable));
         }
@@ -1450,7 +1461,10 @@ impl Builder<'_, '_, '_> {
                     PartialReason::StructuralConflict,
                 )),
                 Some(reason) => Some((
-                    edge(record.handler, reason),
+                    UnresolvedEdge {
+                        limit: record.limit,
+                        ..edge(record.handler, reason)
+                    },
                     PartialReason::UnresolvedTarget,
                 )),
                 None if record.cont_issue => Some((

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::Limits;
-use crate::cfg::CfgLimits;
+use crate::cfg::{CfgLimits, CfgResource};
 
 #[allow(clippy::duplicate_mod)]
 #[path = "../../tests/support/constructor_images.rs"]
@@ -113,7 +113,11 @@ fn doubts_of(data: &[u8], part: &[(u32, u32)]) -> Vec<(u32, u32, u32, Doubt)> {
 }
 
 fn ways(pe: &Pe) -> Ways {
-    let (searched, ways) = ways_of(&pe.build(), &PART);
+    ways_in(pe, PART[0])
+}
+
+fn ways_in(pe: &Pe, part: (u32, u32)) -> Ways {
+    let (searched, ways) = ways_of(&pe.build(), &[part]);
     assert_eq!((searched.pointers, searched.tables), (Pointers::Read, true));
     ways
 }
@@ -235,6 +239,64 @@ fn a_call_that_is_certain_is_found_after_one_that_is_not() {
     assert_eq!(ways(&pe), [called(0x1080, false), called(0x1100, true)]);
 }
 
+/// A larger quota may give another answer and no budget changes a fixed limit, so the
+/// quota is told whichever comes first.
+#[test]
+fn a_quota_is_told_before_a_fixed_limit() {
+    let quota = Exhaustion::Cfg(CfgResource::FlowWork);
+    let [blocks, edges] = [CfgResource::Blocks, CfgResource::Edges].map(Exhaustion::Cfg);
+    for (causes, told) in [
+        ([blocks, quota], quota),
+        ([quota, blocks], quota),
+        ([blocks, edges], blocks),
+    ] {
+        let mut doubts = Doubts::default();
+        causes.into_iter().for_each(|cause| doubts.stop(cause));
+        assert_eq!(doubts.stopped, Some(told));
+    }
+}
+
+/// The function calls the address right after the call, as one that reads where it is
+/// does. That says nothing of the calls after it.
+#[test]
+fn a_call_to_the_next_instruction_hides_no_other_call() {
+    let own = (G + 10, WayKind::Called, G + 5, true);
+    let next = (G + 10, G + 11);
+    let shape = || {
+        let mut pe = image();
+        pe.code(G + 5, &[0xe8, 0, 0, 0, 0, 0xc3]);
+        pe
+    };
+    assert_eq!(ways_in(&shape(), next), [own]);
+    for (at, found) in [(0x1100, 1), (0x1300, 2)] {
+        let mut pe = shape();
+        pe.export("@Unit@Other$qqrv", at)
+            .code(at, &long(&[0xe8], at, G + 10))
+            .code(at + 5, &[0xc3]);
+        let other = (G + 10, WayKind::Called, at, true);
+        assert_eq!(ways_in(&pe, next), [own, other][2 - found..]);
+    }
+}
+
+/// The function has a call into the part, far from its start and near others.
+#[test]
+fn a_far_call_of_the_function_is_certain() {
+    let (part, far) = (G + 8, G + 0x200);
+    let mut pe = image();
+    // test eax, eax; je to the call; nop; ret
+    pe.code(G, &[0x85, 0xc0])
+        .code(G + 2, &long(&[0x0f, 0x84], G + 2, far))
+        .code(part, &[0x90, 0xc3]);
+    for start in (G + 0x100..far).step_by(0x10) {
+        pe.export(&format!("@Unit@S{start:x}$qqrv"), start)
+            .code(start, &[0xc3]);
+    }
+    pe.code(far, &long(&[0xe8], far, part))
+        .code(far + 5, &[0xc3]);
+    let own = (part, WayKind::Called, far, true);
+    assert_eq!(ways_in(&pe, (part, part + 2)), [own]);
+}
+
 #[test]
 fn a_short_jump_to_the_end_of_the_part_is_no_way_in() {
     for (relative, enters) in [(0xe7, true), (0xe8, false)] {
@@ -298,11 +360,11 @@ fn a_quota_that_cuts_short_the_flow_around_a_branch_is_told() {
             let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
             let mut found = Vec::new();
             match search(&mut analysis, &PART, &mut found) {
-                Ok(searched) if searched.cut.is_none() => {
+                Ok(_) if found.iter().all(|way| way.cut.is_none()) => {
                     assert!(found.len() == 1 && found[0].confirmed, "{flow_work}");
                 }
                 Ok(_) => {
-                    assert!(opcode == 0xe8 && found.len() == 1 && !found[0].confirmed);
+                    assert!(found.len() == 1 && !found[0].confirmed);
                     told += 1;
                 }
                 Err(Stop::Quota(_)) => told += 1,
@@ -431,11 +493,13 @@ fn a_jump_by_which_a_flow_leaves_its_span_is_certain() {
     assert_eq!(named([0x74, 2, 0xff, 0xd0, 0x90, 0x90]), certain);
     // The call is in another block, before `je +0`.
     assert_eq!(named([0xff, 0xd0, 0x74, 0, 0x90, 0x90]), bytes);
-    // Only a call tells of the start, whose prologue is the one of a function.
+    // Only a call tells of the start, whose prologue is the one of a function. No flow
+    // has the call before the function that holds it has a name.
     let mut pe = image([0x55, 0x8b, 0xec, 0x90, 0x90, 0x90]);
     pe.code(0x1100, &[&long(&[0xe8], 0x1100, at)[..], &[0xc3]].concat());
-    pe.export("@Unit@Far$qqrv", 0x1100);
     assert_eq!(ways(&pe), bytes);
+    pe.export("@Unit@Far$qqrv", 0x1100);
+    assert_eq!(ways(&pe), certain);
     let mut data = pe.build();
     put32(&mut data, OPTIONAL + 16, at);
     assert_eq!(ways_of(&data, &PART).1, certain);
@@ -718,11 +782,22 @@ fn a_quota_never_puts_in_doubt_who_gets_to_the_part() {
     for (which, limit) in limits.into_iter().enumerate() {
         let enough = (0..100_000).find(|&value| {
             let found = run(limit, value);
+            let whole = found.as_ref().is_some_and(|found| *found == [named]);
+            // Without a doubt, but with the quota that left it open.
+            let open = |found: &Vec<WayIn>| {
+                let [way] = found[..] else { return false };
+                let same = WayIn {
+                    confirmed: true,
+                    cut: None,
+                    ..way
+                };
+                way.cut.is_some() && !way.confirmed && same == named
+            };
             assert!(
-                found.as_ref().is_none_or(|found| *found == [named]),
+                whole || found.as_ref().is_none_or(open),
                 "{which} {value}: {found:x?}"
             );
-            found.is_some()
+            whole
         });
         assert!(enough.is_some_and(|value| value > 0), "{which}: {enough:?}");
     }
@@ -959,6 +1034,7 @@ fn a_quota_leaves_the_ways_found_before_it() {
         from: None,
         confirmed: true,
         doubt: None,
+        cut: None,
     };
     let run = |limits: Limits| {
         let mut budget = Budget::new(limits);

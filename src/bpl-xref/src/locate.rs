@@ -368,10 +368,12 @@ pub(crate) enum Again<S> {
     Owner(AddressClaim<S>),
     /// It adds none, and had nothing left to look at or nothing to find.
     /// `extendable` when some flow that it read refused a table for its bound,
-    /// and `limit` is the first one that no budget changes that cut one short.
+    /// `limit` is the first one that no budget changes that cut one short and `cut` is
+    /// [`AddressClaim::cut`].
     Nothing {
         extendable: bool,
         limit: Option<Exhaustion>,
+        cut: Option<Exhaustion>,
     },
     /// A quota kept it from being made whole, so an owner may be hidden.
     Cut(Exhaustion),
@@ -381,8 +383,9 @@ pub(crate) enum Again<S> {
 enum Told {
     Cut(Exhaustion),
     /// It gives no owner. Whether some flow that it read refused a table for its
-    /// bound, and the first limit that cut one short ([`Seen::limit`]).
-    Nothing(bool, Option<Exhaustion>),
+    /// bound, the first limit that cut one short ([`Seen::limit`]) and
+    /// [`AddressClaim::cut`].
+    Nothing(bool, Option<Exhaustion>, Option<Exhaustion>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,6 +428,10 @@ struct Seen {
     /// refused its extension, when what is past that one could change what the
     /// flow says of the address ([`Seen::may_change`]).
     limit: Option<CfgResource>,
+    /// [`Flow::first_limit`].
+    cut: Option<CfgResource>,
+    /// Something in the code leaves a path of the flow open whatever the limits are.
+    besides: bool,
     fact: Fact,
     /// The operand field that starts at the address inside the instruction
     /// that holds it, for the claims of operand sites.
@@ -456,6 +463,8 @@ fn unseen() -> Seen {
         bounded: false,
         of_the_jump: None,
         limit: None,
+        cut: None,
+        besides: false,
         fact: Fact::Pending,
         operand: None,
     }
@@ -1150,6 +1159,7 @@ impl<'a> Locator<'a> {
         answers.extend(queries.iter().map(|_| Again::Nothing {
             extendable: false,
             limit: None,
+            cut: None,
         }));
         let again = self.second_examination(
             cache,
@@ -1161,7 +1171,11 @@ impl<'a> Locator<'a> {
             &mut |at, told| {
                 answers[at] = match told {
                     Told::Cut(cause) => Again::Cut(cause),
-                    Told::Nothing(extendable, limit) => Again::Nothing { extendable, limit },
+                    Told::Nothing(extendable, limit, cut) => Again::Nothing {
+                        extendable,
+                        limit,
+                        cut,
+                    },
                 };
             },
         )?;
@@ -1706,7 +1720,9 @@ impl<'a> Locator<'a> {
                 Some(cause) => Told::Cut(cause),
                 None => {
                     let limit = seen().find_map(|seen| seen.limit).map(Exhaustion::Cfg);
-                    Told::Nothing(seen().any(|seen| seen.extendable), limit)
+                    let cut = seen().find_map(|seen| seen.cut.filter(|_| !seen.besides));
+                    let extendable = seen().any(|seen| seen.extendable);
+                    Told::Nothing(extendable, limit, cut.map(Exhaustion::Cfg))
                 }
             };
             if let Ok(at) = planned.binary_search_by_key(&item.va, |other| other.va) {
@@ -1863,16 +1879,21 @@ impl<'a> Locator<'a> {
         };
         // Read with the references that the reliability already paid for.
         let mut open = None;
-        let mut lacks_bound = false;
-        let whole = claim::fixed_limit(flow.status);
+        let (mut lacks_bound, mut besides) = (false, false);
+        let mut cut = flow.limit;
         if charged.is_ok() {
             for edge in &flow.unresolved {
                 if claim::opens(edge.reason) {
                     open.get_or_insert(edge.reason);
+                    besides |= !claim::left_by_a_limit(edge);
                 }
+                cut = cut.or(edge.limit);
                 lacks_bound |= edge.reason.lacks_bound();
             }
         }
+        // More rounds may settle any of its paths.
+        let rounds = [CfgResource::RecoveryRounds, CfgResource::OverlapRepairs];
+        besides &= !flow.limit.is_some_and(|limit| rounds.contains(&limit));
         let extendable =
             lacks_bound && claim::budget_cause(flow.status, flow.overlap_resolution).is_none();
         let record = |planned: &mut [Planned], member: &Member, reliability, fact, operand| {
@@ -1881,9 +1902,11 @@ impl<'a> Locator<'a> {
             seen.reliability = reliability;
             seen.open = open;
             seen.extendable = extendable;
+            seen.cut = cut;
+            seen.besides = besides;
             seen.fact = fact;
             let past = past.filter(|_| seen.may_change());
-            seen.limit = seen.of_the_jump.or(whole).or(past);
+            seen.limit = seen.of_the_jump.or(flow.limit).or(past);
             seen.operand = operand;
         };
         let reliability = match charged.and_then(|()| flow_reliability(flow, start.evidence)) {
@@ -2178,7 +2201,8 @@ fn shared_quota(resource: CfgResource) -> bool {
         | CfgResource::BoundSearch
         | CfgResource::TableEntries
         | CfgResource::OverlapRepairs
-        | CfgResource::BlockInstructions => false,
+        | CfgResource::BlockInstructions
+        | CfgResource::OnEntries => false,
     }
 }
 
@@ -2360,6 +2384,8 @@ fn with_evidence<T>(
         contested: false,
         limit: None,
         of_the_jump: false,
+        cut: None,
+        besides: false,
         says: Says::NotCovered,
         operand: None,
     }; 2 * MAX_CANDIDATES];
@@ -2382,6 +2408,8 @@ fn with_evidence<T>(
             contested: seen.contested,
             limit: seen.limit,
             of_the_jump: seen.of_the_jump.is_some(),
+            cut: seen.cut,
+            besides: seen.besides,
             says,
             operand: seen.operand,
         };
@@ -2505,6 +2533,8 @@ mod tests {
             bounded: false,
             of_the_jump: None,
             limit: None,
+            cut: None,
+            besides: false,
         };
         let mut item = Planned {
             va: Va(0x40_1010),
@@ -2535,6 +2565,8 @@ mod tests {
                 bounded: false,
                 of_the_jump: None,
                 limit: None,
+                cut: None,
+                besides: false,
             };
         }
         item
@@ -2582,8 +2614,8 @@ mod tests {
         assert!(size_of::<AddressClaim<OperandClaim>>() <= size_of::<DecodedAt>());
         // The stub of a frame fits in the planning entry, and the operand
         // field adds one word per candidate.
-        assert_eq!(size_of::<Seen>(), 104);
-        assert_eq!(size_of::<Planned>(), 456);
+        assert_eq!(size_of::<Seen>(), 112);
+        assert_eq!(size_of::<Planned>(), 488);
     }
 
     #[test]

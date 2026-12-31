@@ -1403,10 +1403,10 @@ fn run_case_command(
     }
     if let Some(cause) = report.unsearched_cause {
         answer.missing(format_args!(
-            "bpl-xref: case: {} of {} sites whose other ways in were not searched for (budget {})",
+            "bpl-xref: case: {} of {} sites whose other ways in were not searched for ({})",
             report.unsearched,
             report.distinct,
-            exhaustion_text(cause)
+            exhaustion_kind_text(cause)
         ))?;
     }
     Ok(answer)

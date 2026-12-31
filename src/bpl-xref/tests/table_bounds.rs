@@ -13,11 +13,13 @@ use bpl_xref::case::{
     CaseEvidence, CaseMap, CaseOptions, CaseOutcome, case_maps, case_maps_with, run_case,
 };
 use bpl_xref::cfg::{
-    CfgBudget, CfgLimits, FlowCache, FlowOptions, MAX_BOUND_CHAIN, Unfollowed, UnresolvedReason,
+    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, MAX_BOUND_CHAIN, Unfollowed,
+    UnresolvedReason,
 };
 use bpl_xref::claim::Weakness;
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::fingerprint::{Cause, Fingerprint, Fingerprinter};
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::{
     Budget, CallsOptions, ClassIndex, ExportTable, ImportTable, PeView, Va, calls_command,
 };
@@ -139,7 +141,8 @@ fn values(data: &[u8], site: u32) -> Option<u32> {
             assert_eq!(reason, UnresolvedReason::JumpTableAmbiguousBound);
             None
         }
-        CaseOutcome::NotRecovered { .. } => None,
+        CaseOutcome::NotRecovered { .. }
+        | CaseOutcome::NotAnalyzed(Exhaustion::Cfg(CfgResource::BoundSearch)) => None,
         other => panic!("{other:?}"),
     }
 }

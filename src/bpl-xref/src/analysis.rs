@@ -1012,11 +1012,16 @@ impl<'a, 'p> Analysis<'a, 'p> {
                     Again::Nothing {
                         extendable: false,
                         limit: None,
+                        cut: None,
                     } => {}
-                    Again::Nothing { extendable, limit } => {
+                    Again::Nothing {
+                        extendable,
+                        limit,
+                        cut,
+                    } => {
                         for &(_, at) in positions {
                             let claim = &mut claims.claims[at as usize];
-                            *claim = claim.read(extendable, limit);
+                            *claim = claim.read(extendable, limit, cut);
                         }
                     }
                     Again::Cut(cause) => cut_address(claims, positions, cause),

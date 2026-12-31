@@ -1216,7 +1216,8 @@ impl EffectCache {
             read: None,
             flow: Some(effect.links_frame),
         };
-        if cut_by_quota(flow).is_none()
+        let cut = cut_by_quota(budget, flow)?;
+        if cut.is_none()
             && let Err(exhaustion) = self.keep_link(rva, told, budget)
         {
             return Ok(Err(exhaustion));
@@ -1235,7 +1236,7 @@ impl EffectCache {
         self.stats.body_redecode += budget.redecode_work() - redecode;
         // what a limit cut of the flow may link a frame
         if let Err(BodyRefusal::NotExact(_)) = body
-            && let Some(cut) = cut_by_quota(flow)
+            && let Some(cut) = cut
         {
             body = Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut)));
         }
@@ -1420,7 +1421,7 @@ impl EffectCache {
         self.stats.flow_work += budget.session_work() - work;
         let flow = flow?;
         let linked = self.search_link(budget, image, flow)?;
-        if let Some(resource) = cut_by_quota(flow).filter(|_| !linked) {
+        if !linked && let Some(resource) = cut_by_quota(budget, flow)? {
             return Ok(Err(Exhaustion::Cfg(resource)));
         }
         let told = Link {

@@ -37,10 +37,11 @@
 
 use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, CfgStop, Edge, FLOW_LIMIT,
-    Flow, FlowStatus, PartialReason, RedecodeKind, UnresolvedReason, Visit, WorkKind, finally_body,
-    goes_on, is_finally_stub, is_trap, opening_handler, search_work, starts_a_function, table_form,
+    Flow, FlowStatus, PartialReason, RedecodeKind, UnresolvedEdge, UnresolvedReason, Visit,
+    WorkKind, finally_body, goes_on, is_finally_stub, is_trap, opening_handler, search_work,
+    starts_a_function, table_form,
 };
-use crate::claim::budget_cause;
+use crate::claim::{budget_cause, left_by_a_limit, opens};
 use crate::code_index::CodeIndex;
 use crate::locate::Exhaustion;
 use crate::symbols::ImportTable;
@@ -691,7 +692,7 @@ pub(crate) fn returns_linked<'a>(
     if !lacks_a_continuation && !may_link_somewhere(budget, image, flow)? {
         return Ok(false);
     }
-    if let Some(resource) = cut_by_quota(flow) {
+    if let Some(resource) = cut_by_quota(budget, flow)? {
         return Err(CfgError::Exhausted(resource));
     }
     // the ways of a flow that lacks some cannot show that each one unlinks
@@ -720,15 +721,28 @@ fn lacks_a_continuation(budget: &mut CfgBudget<'_>, flow: &Flow) -> Result<bool,
         .any(|edge| edge.reason == UnresolvedReason::FinallyContinuation))
 }
 
-/// The quota that cut `flow`, for a flow that lacks what it did not pay for.
-pub(super) fn cut_by_quota(flow: &Flow) -> Option<CfgResource> {
-    match flow.status {
-        FlowStatus::Partial(PartialReason::Resource(resource)) => Some(resource),
-        status => match budget_cause(status, flow.overlap_resolution) {
-            Some(Exhaustion::Cfg(resource)) => Some(resource),
-            _ => None,
-        },
+/// The quota or the limit that cut `flow`, for a flow that lacks what it did not pay for. A
+/// limit that ended only one reference, as a table above the entries, counts when it left all the
+/// paths that are open. The references of a partial flow are charged first.
+pub(super) fn cut_by_quota(
+    budget: &mut CfgBudget<'_>,
+    flow: &Flow,
+) -> Result<Option<CfgResource>, CfgError> {
+    if let FlowStatus::Partial(PartialReason::Resource(resource)) = flow.status {
+        return Ok(Some(resource));
     }
+    if let Some(Exhaustion::Cfg(resource)) = budget_cause(flow.status, flow.overlap_resolution) {
+        return Ok(Some(resource));
+    }
+    if flow.status == FlowStatus::Complete {
+        return Ok(None);
+    }
+    budget.charge_work(2 * flow.unresolved.len() as u64, WorkKind::Query)?;
+    let besides = |edge: &UnresolvedEdge| opens(edge.reason) && !left_by_a_limit(edge);
+    Ok(match flow.unresolved.iter().any(besides) {
+        true => None,
+        false => flow.first_limit(),
+    })
 }
 
 /// Whether some write of `flow` may link, with nothing known of the ways into its block.
