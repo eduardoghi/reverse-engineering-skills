@@ -2383,7 +2383,7 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
     // the base, and the distance and the value of the only write
     type Leaves = (Received, Option<(i32, Option<u32>)>);
     let nothing: Leaves = (Received::Register(ESP), None);
-    let cases: [(&str, Vec<u8>, Leaves); 28] = [
+    let cases: [(&str, Vec<u8>, Leaves); 29] = [
         (
             "a register",
             [&eax[..], &ret].concat(),
@@ -2403,6 +2403,18 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
                 0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0x89, 0x02, 0x8b, 0x4c, 0x24, 4, 0x89, 0x48, 8,
                 0xc3,
             ],
+            nothing,
+        ),
+        // mov [esp+4], eax; mov [edx], ecx; mov ecx, [esp+4]; mov dword [ecx+8], 5, where the second
+        // store may be over the EAX
+        (
+            "an address under a hypothesis",
+            [
+                &[0x89, 0x44, 0x24, 4, 0x89, 0x0a, 0x8b, 0x4c, 0x24, 4][..],
+                &record,
+                &ret,
+            ]
+            .concat(),
             nothing,
         ),
         // mov byte [eax+8], 5
@@ -2614,6 +2626,13 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
             (MOST_LEFT, count > MOST_LEFT)
         );
     }
+    // on both sides of EAX, the nearest ones are told
+    let around = |at: i32| [&[0xc7, 0x80][..], &(4 * at).to_le_bytes(), &[5, 0, 0, 0]].concat();
+    let body = [(-20..20).flat_map(around).collect(), ret.to_vec()].concat();
+    let left = one(&mut Pe::new(), CALLEE, &body).summary().left;
+    let mut places: Vec<_> = left.writes().iter().map(|one| one.disp / 4).collect();
+    places.sort_unstable();
+    assert_eq!(places, (-16..16).collect::<Vec<_>>());
 }
 
 // A restore needs the entry value at every normal return. The dataflow of the body proves it

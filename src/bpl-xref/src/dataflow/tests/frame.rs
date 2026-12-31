@@ -140,6 +140,30 @@ fn a_record_that_the_body_may_have_changed_is_not_the_one_of_its_entry() {
     }
 }
 
+/// A write in the block of the thread is out of every frame only when its offset rests on nothing
+/// that a caller does not suppose too.
+#[test]
+fn a_write_at_a_supposed_offset_of_the_thread_may_be_in_the_frame() {
+    // mov dword [esp+4], 14h; mov [edx], ecx; mov ecx, [esp+4]; mov dword [eax+8], 5;
+    // mov fs:[ecx], eax; ret
+    const PUT: &[u8] = &[0xc7, 0x44, 0x24, 4, 0x14, 0, 0, 0];
+    const STORE: &[u8] = &[0x89, 0x0a];
+    const FIVE: &[u8] = &[0xc7, 0x40, 8, 5, 0, 0, 0];
+    let after = [
+        &[0x8b, 0x4c, 0x24, 4][..],
+        FIVE,
+        &[0x64, 0x89, 0x01],
+        &[0xc3],
+    ];
+    let sure = [&[PUT][..], &after].concat();
+    // The store may be over the number.
+    let supposed = [&[PUT, STORE][..], &after].concat();
+    assert_eq!(
+        [sure, supposed].map(|code| left_by(&[&code], &[vec![]]).0),
+        [1, 0]
+    );
+}
+
 /// The events of one block after `push ebp`, `mov ebp, esp` and `sub esp, 32`, by operation of
 /// `code`.
 fn framed(code: &[&[u8]], summaries: Vec<CallSummary>) -> Vec<Vec<Event>> {
