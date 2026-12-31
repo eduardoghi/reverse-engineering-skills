@@ -3,7 +3,7 @@
 use super::super::domain::{self, EAX, EBP, EBX, ECX, EDX, ESI, ESP, Kind, OriginKind, Value};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
-use super::super::left::{Left, Received, Write, Wrote};
+use super::super::left::{Left, Put, Received, Write};
 use super::super::state::State;
 use super::super::transfer;
 use super::lattice::op;
@@ -28,6 +28,7 @@ fn callee(evidence: Preservation, stack: HypothesisSet) -> CallSummary {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: crate::dataflow::GivesBack::Unknown,
+        uses: GprMask(0),
     }
 }
 
@@ -523,7 +524,8 @@ fn what_a_callee_leaves_lists_what_its_address_rests_on() {
     let keys = [-12, -10, -4];
     let write = Write {
         disp: 0,
-        what: Wrote::Number(5),
+        size: 4,
+        value: Some(Put::Number(5)),
     };
     let left = Left::of(Received::Register(EBP), &[write], false);
     let shared = HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame);
@@ -564,7 +566,8 @@ fn what_a_callee_leaves_by_an_argument_lists_what_the_stack_pointer_rests_on() {
     let keys = [-16, -12];
     let write = Write {
         disp: 0,
-        what: Wrote::Number(5),
+        size: 4,
+        value: Some(Put::Number(5)),
     };
     let mut state = State::entry();
     state.regs[usize::from(ESP)] = Value::entry(ESP, -16).assuming(BODY);

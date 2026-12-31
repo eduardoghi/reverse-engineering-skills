@@ -40,7 +40,7 @@ use super::{
 use crate::cfg::search_work;
 use crate::dataflow::domain::{EAX, EBP, ECX, EDX, ESP, GPRS};
 use crate::dataflow::solve::Meter;
-use crate::dataflow::{CallSummary, FlowMeter, Received, Stop, left};
+use crate::dataflow::{CallSummary, FlowMeter, Put, Received, Stop, left};
 use crate::semantics::ops::{Also, View};
 use crate::sorting::{sort_by_key, sort_held};
 use crate::{Budget, Va};
@@ -208,11 +208,14 @@ fn received_by(summary: &CallSummary) -> Option<usize> {
 fn number_left(summary: &CallSummary, disp: i32) -> Option<(usize, u32)> {
     let which = received_by(summary)?;
     let mut writes = summary.left.writes().iter();
-    let number = match disp {
-        0 => writes.next().filter(|write| write.disp == 0)?.value()?,
-        _ => writes.find(|write| write.disp == disp)?.value()?,
-    };
-    Some((which, number))
+    let write = match disp {
+        0 => writes.next().filter(|write| write.disp == 0),
+        _ => writes.find(|write| write.disp == disp),
+    }?;
+    match write.value? {
+        Put::Number(number) => Some((which, number)),
+        Put::Received(..) => None,
+    }
 }
 
 /// The number that a routine leaves in an object if `needs` hold, where the reader has it by what
@@ -509,8 +512,14 @@ fn happens(op: &Op) -> bool {
         | Op::Push { .. }
         | Op::PushAll { .. } => true,
         Op::Generic {
-            incomplete, also, ..
-        } => !incomplete && also != Also::MayStore,
+            incomplete,
+            also,
+            store,
+            ..
+        } => {
+            let repeats = matches!(also, Also::Steps(_)) && store.is_some_and(|mem| mem.size == 0);
+            !incomplete && !repeats && also != Also::MayStore
+        }
         _ => false,
     }
 }
@@ -1586,7 +1595,7 @@ impl Read<'_> {
             if let Some(argument) = by_argument(summary) {
                 let mut writes = summary.left.writes().iter();
                 let number = writes.find(|write| write.disp == disp);
-                let Some(number) = number.and_then(|write| write.value()) else {
+                let Some(Put::Number(number)) = number.and_then(|write| write.value) else {
                     return Ok(None);
                 };
                 let same = self.has_argument((at, argument), (op, base), closing, meter)?;

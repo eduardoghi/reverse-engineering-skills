@@ -131,7 +131,7 @@ use crate::claim::{
     AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause, is_fixed,
 };
 use crate::code_index::{CodeIndex, sort_bound};
-use crate::dataflow::DegradeCause;
+use crate::dataflow::{DegradeCause, Hypothesis};
 use crate::locate::{Coverage, Exhaustion, Place};
 use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
@@ -2327,6 +2327,14 @@ pub fn degrade_text(cause: DegradeCause) -> String {
         DegradeCause::ReturnsElsewhere => {
             "it or a routine that it calls may return to another address than the one after the call"
                 .to_owned()
+        }
+        DegradeCause::HandlerReplaced(hypotheses) => {
+            let text = "it writes another handler over the one of an exception frame that it links";
+            let names = hypotheses.iter().map(Hypothesis::as_str);
+            match names.collect::<Vec<_>>().join(", ") {
+                names if names.is_empty() => text.to_owned(),
+                names => format!("under {names}, {text}"),
+            }
         }
     }
 }

@@ -51,6 +51,8 @@
 //!   included. The convention stays assumed for a body that only leaves the EBP it received
 //!   to a routine that it calls or jumps to, or that takes the saved one from the stack in
 //!   another way, such as `push ebp; pop eax` or a read through ESP.
+//! - `uses` holds the registers of EAX, ECX and EDX whose entry value the block of the entry reads,
+//!   which every execution of the body does. A `push` may only make room, and does not count.
 //! - `kept` and `kept_under_abi` come from the dataflow of the body, every call of it under
 //!   `ConservativeEffects`, which [`read_body`] runs and an analysis of the flow itself runs on
 //!   the program it already decoded (`with_proof`). The facts are the same either way. A
@@ -91,6 +93,10 @@ pub const SAVED: [Register; 4] = [Register::EBX, Register::ESI, Register::EDI, R
 
 /// The bit of EBP in a `crate::x86::GprMask`.
 const EBP_BIT: u16 = 1 << crate::dataflow::EBP;
+
+/// The bits of the three registers that every call may change.
+const VOLATILE: u16 =
+    1 << crate::dataflow::EAX | 1 << crate::dataflow::ECX | 1 << crate::dataflow::EDX;
 
 /// How a body changes ESP other than by its calls and returns.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -204,6 +210,9 @@ pub struct BodyFacts {
     /// No instruction writes in memory but by a push below the return address, and nothing else
     /// runs before the body returns.
     pub writes_nothing: bool,
+    /// EAX, ECX and EDX that the block of the entry reads before it writes them, other than to push
+    /// them, so the body uses what it receives there.
+    pub uses: GprMask,
     pub instructions: u64,
 }
 
@@ -618,10 +627,9 @@ pub(crate) struct BodyReader<'f> {
     ebp_as_data: bool,
     /// EBP has what the body received, or a word of the stack, at this point of the block.
     popped: bool,
-    /// Whether an instruction puts a number in memory, or a register, through a register.
-    writes: [bool; 2],
-    /// Whether an instruction gives a number to a register or to the stack.
-    numbers: bool,
+    /// Whether an instruction puts in memory, through a register, a register, a number or a value
+    /// of its own.
+    writes: bool,
     /// Bytes that the instructions of the block moved ESP up by so far, from the last address that
     /// EBP gave it if any. The calls do not count, since nothing that a body writes after one is
     /// certain.
@@ -639,6 +647,8 @@ pub(crate) struct BodyReader<'f> {
     ends: [u8; STARTS.len()],
     /// The block of the entry of the flow.
     entry: Option<usize>,
+    /// The bits of EAX, ECX and EDX that the block of the entry did not write yet.
+    fresh: u16,
 }
 
 impl<'f> BodyReader<'f> {
@@ -681,8 +691,7 @@ impl<'f> BodyReader<'f> {
             to_frame: false,
             ebp_as_data: false,
             popped: false,
-            writes: [false; 2],
-            numbers: false,
+            writes: false,
             raised: 0,
             pushes_above: false,
             stores: false,
@@ -692,6 +701,7 @@ impl<'f> BodyReader<'f> {
             entry: image
                 .va_to_rva(flow.key.start)
                 .and_then(|rva| flow.block_starts().binary_search(&rva.0).ok()),
+            fresh: VOLATILE,
         }
     }
 
@@ -712,6 +722,21 @@ impl<'f> BodyReader<'f> {
             self.popped = self.entry == Some(at);
             self.raised = 0;
         }
+        if self.entry == Some(at) {
+            if instruction.mnemonic != Mnemonic::Push {
+                self.facts.uses.0 |= instruction.access.read_gpr.0 & self.fresh;
+            }
+            // What comes after a call reads what the callee left.
+            let calls = matches!(
+                instruction.flow,
+                FlowControl::Call | FlowControl::IndirectCall
+            );
+            self.fresh = if calls {
+                0
+            } else {
+                self.fresh & !all_writes(instruction)
+            };
+        }
         let (writes, restores) = saved_writes(instruction);
         self.read |= saved_reads(instruction);
         self.incomplete += u32::from(!is_described(instruction));
@@ -727,10 +752,7 @@ impl<'f> BodyReader<'f> {
             self.popped = matches!(instruction.mnemonic, M::Pop | M::Popad | M::Leave);
         }
         self.ebp_as_data |= sets_ebp_as_data(instruction);
-        if let Some(number) = writes_through(instruction) {
-            self.writes[usize::from(!number)] = true;
-        }
-        self.numbers |= gives_a_number(instruction);
+        self.writes |= writes_through(instruction);
         self.facts.writes_result |= instruction.access.write_gpr.contains(Register::EAX);
         let sets = sets_result(instruction);
         self.facts.sets_result |= sets;
@@ -829,9 +851,7 @@ impl<'f> BodyReader<'f> {
 
     /// Whether the body may leave a known value in what it received.
     fn leaves(&self) -> bool {
-        let [number, register] = self.writes;
-        let pushes = self.pushes_above || self.facts.stack_writes == StackWrites::Other;
-        number || (register || pushes) && self.numbers
+        self.writes || self.pushes_above || self.facts.stack_writes == StackWrites::Other
     }
 
     /// Whether every block of the flow was read to its end.
@@ -1161,9 +1181,9 @@ fn writes_memory(instruction: &Instruction) -> bool {
         || (instruction.access.implicit_memory().iter()).any(|one| writes(one.access))
 }
 
-/// Whether `instruction` puts in memory, through a register, a number or a value of its own. `Some`
-/// also when it puts a register there, which may have a number.
-fn writes_through(instruction: &Instruction) -> Option<bool> {
+/// Whether `instruction` puts in memory, through a register, a register, a number or a value of its
+/// own.
+fn writes_through(instruction: &Instruction) -> bool {
     use Mnemonic as M;
     let mut writes = None;
     for operand in instruction.operands() {
@@ -1171,36 +1191,18 @@ fn writes_through(instruction: &Instruction) -> Option<bool> {
             continue;
         };
         if operand.access == OpAccess::Read {
-            return None;
+            return false;
         }
         if (memory.base, memory.index) != (Register::None, Register::None) {
             writes = Some(operand.access);
         }
     }
-    let access = writes?;
+    let Some(access) = writes else {
+        return false;
+    };
     match instruction.mnemonic {
-        M::Mov | M::Xchg => Some(has_immediate(instruction)),
-        _ if access == OpAccess::Write => Some(true),
-        M::Stosd => Some(false),
-        _ => None,
-    }
-}
-
-fn has_immediate(instruction: &Instruction) -> bool {
-    let mut operands = instruction.operands().iter();
-    operands.any(|operand| matches!(operand.kind, OperandKind::Immediate { .. }))
-}
-
-/// Whether `instruction` may give a number to a register or to the stack, by an immediate, as the
-/// zero of `xor eax, eax` or as an address without registers.
-fn gives_a_number(instruction: &Instruction) -> bool {
-    use Mnemonic as M;
-    match (instruction.mnemonic, instruction.operands()) {
-        (M::Xor | M::Sub, [one, other]) if one.kind == other.kind => true,
-        (M::Lea, [_, address]) => matches!(address.kind, OperandKind::Memory(memory)
-            if memory.base == Register::None && memory.index == Register::None),
-        (M::Mov | M::Push | M::And | M::Or, _) => has_immediate(instruction),
-        _ => false,
+        M::Mov | M::Xchg | M::Stosd => true,
+        _ => access == OpAccess::Write,
     }
 }
 
@@ -1265,15 +1267,21 @@ fn saved_reads(instruction: &Instruction) -> u16 {
     (access.read_gpr.0 | access.conditional_read_gpr.0) & saved.0
 }
 
+/// Bits of the registers that `instruction` may write any part of.
+fn all_writes(instruction: &Instruction) -> u16 {
+    let access = &instruction.access;
+    access.write_gpr.0
+        | access.write_gpr8.0
+        | access.write_gpr16.0
+        | access.write_gpr32.0
+        | access.conditional_write_gpr.0
+}
+
 /// Bits of the callee-saved registers that `instruction` writes, and of those it writes with a
 /// value that may come from memory.
 fn saved_writes(instruction: &Instruction) -> (u16, u16) {
     let access = &instruction.access;
-    let any = access.write_gpr.0
-        | access.write_gpr8.0
-        | access.write_gpr16.0
-        | access.write_gpr32.0
-        | access.conditional_write_gpr.0;
+    let any = all_writes(instruction);
     let mut saved = GprMask::default();
     for register in SAVED {
         saved.insert(register);

@@ -199,6 +199,43 @@ fn a_load_finds_what_last_changed_its_position() {
             &["7 = 5"],
             &[abi, private, up],
         ),
+        // The code shows which address of the frame comes back.
+        (
+            "mov [0x404000], address above; mov esi, [0x404000]; mov [esi], ecx",
+            "c745f005000000 8d5df4 891d00404000 8b3500404000 890e",
+            &["7 = 5"],
+            &[private, up],
+        ),
+        (
+            "the same, and sub esi, 4",
+            "c745f005000000 8d5df4 891d00404000 8b3500404000 83ee04 890e",
+            &["12 touches"],
+            &[],
+        ),
+        (
+            "the same, and sub esi, 4; mov [esi+4], ecx",
+            "c745f005000000 8d5df4 891d00404000 8b3500404000 83ee04 894e04",
+            &["7 = 5"],
+            &[private, up],
+        ),
+        (
+            "the same, and add esi, eax",
+            "c745f005000000 8d5df4 891d00404000 8b3500404000 01c6 890e",
+            &["12 touches"],
+            &[],
+        ),
+        (
+            "lea eax, address above; call gives; sub eax, 4; mov [eax], ecx",
+            "c745f005000000 8d45f4 gives 83e804 8908",
+            &["11 touches"],
+            &[abi],
+        ),
+        (
+            "call known; pop ecx until the position; push 9",
+            "c745f005000000 lost 59 59 59 59 6a09",
+            &["13 touches"],
+            &[abi],
+        ),
         (
             "mov gs:[20], eax",
             "c745f005000000 65a314000000",
@@ -614,6 +651,7 @@ fn watch(sample: &Sample, asked: &[u32]) -> Watch {
         solved,
         notes,
         events: &events,
+        shown: &[],
     };
     let space = Space::of(code, &mut meter).unwrap();
     let classes = classes::classes(code, &space, &mut meter).unwrap();

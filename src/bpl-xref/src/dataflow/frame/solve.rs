@@ -41,14 +41,14 @@ use std::collections::BinaryHeap;
 use super::classes::{Class, Code, Step};
 use super::events::{Event, EventKind, Mover, Spot, Written};
 use super::exposure::{BATCH, Exposed, Pass};
-use super::space::Space;
+use super::space::{Given, Space};
 use crate::Va;
 use crate::cfg::{CfgResource, search_work, sort_work};
 use crate::dataflow::defs::{self, Asked, DEFINITIONS, DefSite, Defined, Definitions};
 use crate::dataflow::domain::{ESP, GPRS, Gpr, Part};
 use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
 use crate::dataflow::points::Located;
-use crate::dataflow::solve::{self, Meter, Program, VisitOrder};
+use crate::dataflow::solve::{self, Meter, Program, VisitOrder, argument_bit, changed_at};
 use crate::dataflow::state::{defer, spend};
 use crate::dataflow::transfer::{Op, Src};
 use crate::locate::Exhaustion;
@@ -509,10 +509,12 @@ struct Point<'s> {
     step: &'s Step<'s, Class>,
     exposed: &'s Exposed,
     /// The function gave back what is below this offset.
-    given: i64,
+    given: Given,
     wanders: bool,
     /// What the areas that the function clears rest on.
     cleanup: HypothesisSet,
+    /// The arguments that the operation changes, as [`solve::Changes`] has them.
+    changed: u32,
 }
 
 impl Point<'_> {
@@ -542,7 +544,7 @@ impl Point<'_> {
 
     /// The same past a push or a call with an unknown ESP.
     fn above(&self, position: i32) -> Option<Rest> {
-        let kept = !self.wanders && i64::from(position) >= self.given;
+        let kept = !self.wanders && i64::from(position) >= self.given.below;
         kept.then(|| Rest::NOTHING.supposing(Supposition::StackBelowLocals))
     }
 
@@ -581,6 +583,9 @@ impl Point<'_> {
                     regs,
                     ..
                 } => {
+                    if argument_bit(position, 4) & self.changed != 0 {
+                        return Change::Define(0, own);
+                    }
                     let through = regs != 0 && argument(position);
                     let own = own.assuming(Hypothesis::PrivateFrame);
                     Change::Keep(if through {
@@ -589,13 +594,32 @@ impl Point<'_> {
                         own
                     })
                 }
-                Spot::Through { regs, forward, .. } => {
-                    let mut used = (0..GPRS).filter(|&reg| regs & 1 << reg != 0);
-                    let mine = used.any(|reg| self.step.before[reg] != Class::Foreign);
+                Spot::Through { regs, from, .. } => {
+                    let used = (0..GPRS).filter(|&reg| regs & 1 << reg != 0);
+                    let class = used.map(|reg| self.step.before[reg]);
+                    let class = class.fold(Class::Foreign, Class::join);
                     let left = self.exposed.positions | self.exposed.spared != 0;
-                    if mine || (!forward && left) {
+                    let up = from.is_some_and(|from| from >= 0);
+                    let hit = match (class, from) {
+                        (Class::Near(near), Some(from)) => covers(near.wrapping_add(from), size),
+                        // It may be any address of the frame, above or below its block.
+                        (Class::Astray, _) => true,
+                        _ => false,
+                    };
+                    if !class.foreign() || hit || (!up && left) {
                         return Change::Define(0, own);
                     }
+                    // Nothing shows that it stayed in its block.
+                    let moved = left && class != Class::Foreign;
+                    let own = if moved {
+                        own.supposing(Supposition::UpwardBlocks)
+                    } else {
+                        own
+                    };
+                    let keep = |rest: Option<Rest>, by: fn(Rest) -> Change| match rest {
+                        Some(rest) => by(rest.union(own)),
+                        None => Change::Define(0, own),
+                    };
                     keep(self.private(position, bit), Change::Keep)
                 }
                 Spot::Thread(_) => Change::Keep(Rest::NOTHING),
@@ -627,10 +651,12 @@ impl Point<'_> {
                 from,
                 to: Some(to),
                 by,
-            } if by != Mover::Call && from.is_none_or(|from| from < to) => match at < to.into() {
-                true => Change::Define(0, own),
-                false => Change::Keep(own),
-            },
+            } if !matches!(by, Mover::Call(_)) && from.is_none_or(|from| from < to) => {
+                match at < to.into() {
+                    true => Change::Define(0, own),
+                    false => Change::Keep(own),
+                }
+            }
             EventKind::Stack { .. }
             | EventKind::Read { .. }
             | EventKind::Exit { .. }
@@ -745,6 +771,10 @@ impl Loads {
                         given,
                         wanders: frame.wanders,
                         cleanup: frame.pass.cleanup_hypotheses(),
+                        changed: match program.changes.is_empty() {
+                            true => 0,
+                            false => changed_at(&program.changes, program.sites[step.op as usize]),
+                        },
                     };
                     let id = operation(blocks, step.op);
                     for event in step.events {

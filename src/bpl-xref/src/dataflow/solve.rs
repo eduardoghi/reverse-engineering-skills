@@ -39,14 +39,16 @@ use std::collections::BinaryHeap;
 use super::DegradeCause;
 use super::defs::FirstDwords;
 use super::domain::{
-    Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT,
+    Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, HYPOTHESES, Kind, Sets, VALUE_HEIGHT,
     Value,
 };
-use super::effects::CallSummary;
+use super::effects::{CallSummary, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::records;
+use super::shown::{self, offset};
 use super::state::{Keys, MAX_KEYS, State, search_work};
 use super::transfer::{
-    self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, apply, known_esp, load,
+    self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, Src, apply, known_esp, load,
 };
 use crate::cfg::{CfgBudget, WorkKind, sort_work};
 use crate::locate::Exhaustion;
@@ -97,6 +99,17 @@ pub(crate) struct Succ {
     pub exceptional: bool,
 }
 
+/// The incoming arguments that the function writes over through an address that it received, when a
+/// call of its own gives it the address of one, against [`Hypothesis::NoAlias`]. Each has the RVA of
+/// the instruction that writes, in order, and the arguments as [`argument_bit`] has them.
+pub(crate) type Changes = Vec<(u32, u32)>;
+
+/// The arguments that `changes` has for the instruction at `site`.
+pub(crate) fn changed_at(changes: &[(u32, u32)], site: u32) -> u32 {
+    let at = changes.binary_search_by_key(&site, |&(at, _)| at);
+    at.map_or(0, |at| changes[at].1)
+}
+
 /// The micro-operations and successors of one flow. `sites` holds the RVA of
 /// the instruction of each operation, and `first_dwords` says which ones can
 /// write the table of an object.
@@ -109,6 +122,7 @@ pub(crate) struct Program {
     pub entry: u32,
     pub summaries: Vec<CallSummary>,
     pub first_dwords: FirstDwords,
+    pub changes: Changes,
 }
 
 impl Program {
@@ -126,33 +140,48 @@ impl Program {
 
     /// The state after the operations of `block` from `entry`, uniting into
     /// `seen` the hypotheses of the state at every point, the frame pointer
-    /// that its handlers receive, under its hypothesis, and whether the return
-    /// that ends it goes elsewhere ([`is_elsewhere`]) or one of its calls may
-    /// ([`may_change_the_return`]). The copy of the entry is paid to `cx` before
-    /// it runs.
+    /// that its handlers receive, under its hypothesis, and into `noted` what it
+    /// does with known addresses and into `given` what its calls receive of them
+    /// ([`Fixpoint::given`]). The copy of the entry is paid to `cx` before it runs.
     pub(crate) fn exit_seen(
         &self,
         block: &Block,
         entry: &State,
         cx: &mut Cx<'_>,
         seen: &mut HypothesisSet,
-    ) -> Result<(State, Option<Value>, bool), Exhaustion> {
+        noted: &mut Noted,
+        given: &mut [Pointed],
+    ) -> Result<(State, Option<Value>), Exhaustion> {
         let mut state = transfer::start(entry, cx)?;
         *seen = seen.union(state.hypotheses());
         let mut saved = None;
-        let mut elsewhere = false;
+        *noted = Noted::default();
+        let mut pushed = Vec::new();
         for (at, (op, &site)) in self.ops(block).iter().zip(self.sites(block)).enumerate() {
             if block.saves_ebp == Some(at as u32) {
                 let handler = HypothesisSet::of(Hypothesis::EbpHandler);
                 saved = Some(state.reg(EBP).assuming(handler));
+                noted.ebp = Some(state.reg(EBP));
             }
             if matches!(op, Op::Ret { .. }) && block.return_pop.is_some() {
                 let address = load(&state, Mem::stack(0, 4), site, cx)?;
-                elsewhere |= is_elsewhere(address, cx.arena.sets());
+                noted.elsewhere |= is_elsewhere(address, cx.arena.sets());
             }
             if matches!(op, Op::Call { .. }) {
-                elsewhere |= may_change_the_return(&state);
+                noted.elsewhere |= may_change_the_return(&state);
             }
+            noted.note(&state, op, at, cx.summaries, cx.arena.sets());
+            if !pushed.is_empty() {
+                (cx.pay)(pushed.len() as u64)?;
+                overwrite(&state, op, &mut pushed);
+            }
+            if let Op::Call { summary } = *op {
+                if let Some(given) = given.get_mut(summary as usize) {
+                    *given = Pointed::of(&state, &pushed);
+                }
+                pushed.clear();
+            }
+            pushed.extend(pushed_address(&state, op));
             apply(&mut state, op, site, cx)?;
             *seen = seen.union(if touches_memory(op) {
                 state.hypotheses()
@@ -160,8 +189,345 @@ impl Program {
                 regs_hypotheses(&state)
             });
         }
-        Ok((state, saved, elsewhere))
+        Ok((state, saved))
     }
+}
+
+/// What a block does with addresses of the frame that rest on no hypothesis, and which blocks the
+/// searches of [`super::records`] and [`super::shown`] have to read again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Noted {
+    /// The return that ends it goes elsewhere ([`is_elsewhere`]), or a routine that it calls may
+    /// change where that one returns ([`may_change_the_return`]).
+    pub elsewhere: bool,
+    pub through: Through,
+    /// It may leave an address in a variable or get one back from a callee.
+    pub source: bool,
+    /// It reads `fs:[0]`, but for the push that opens a record.
+    pub first: bool,
+    /// The operation, from 1, that last pushed what `fs:[0]` has, 0 for none.
+    chain: u32,
+    /// It writes at ESP while ESP is not known.
+    pub blind: bool,
+    /// The operation of the block, from 1, that first writes `fs:[0]` or calls a routine that works
+    /// in this frame, 0 for none.
+    pub links: u32,
+    /// The lowest offset that it writes at, or may write at by an index of a known range, but for the
+    /// pushes.
+    pub low: i32,
+    /// The end of the highest position that it pushes in.
+    pub high: i32,
+    /// EBP where [`Block::saves_ebp`] says.
+    pub ebp: Option<Value>,
+}
+
+impl Default for Noted {
+    fn default() -> Self {
+        Self {
+            elsewhere: false,
+            through: Through::default(),
+            source: false,
+            first: false,
+            chain: 0,
+            blind: false,
+            links: 0,
+            low: i32::MAX,
+            high: i32::MIN,
+            ebp: None,
+        }
+    }
+}
+
+impl Noted {
+    /// Notes `op`, the one at `index` of its block, which runs in `state`.
+    pub(super) fn note(
+        &mut self,
+        state: &State,
+        op: &Op,
+        index: usize,
+        summaries: &[CallSummary],
+        sets: &Sets,
+    ) {
+        let mut links = false;
+        shown::writes(op, |mem, _| {
+            let pushed = matches!(op, Op::Push { .. } | Op::PushAll { .. });
+            let base = state.regs.get(usize::from(mem.base)).copied();
+            let at = match base.map(Value::kind) {
+                Some(Kind::Entry { reg: ESP, delta }) if mem.index == NO_REG => Some(delta),
+                _ => None,
+            };
+            if mem.base == ESP && at.is_none() {
+                self.blind = true;
+            } else if let Some(at) = at {
+                let at = at.wrapping_add(mem.disp as i32);
+                if pushed {
+                    self.high = self.high.max(at.wrapping_add(mem.size.into()));
+                } else {
+                    self.low = self.low.min(at);
+                }
+            } else {
+                // Whatever the address rests on, every argument rests on it too after the write.
+                let received = |reg: Gpr| {
+                    let value = *state.regs.get(usize::from(reg))?;
+                    match value.kind() {
+                        Kind::Entry { reg, delta } if reg != ESP => Some((reg, delta)),
+                        Kind::Arg { delta, .. } => Some((ESP, delta)),
+                        _ => None,
+                    }
+                };
+                if let Some((low, ..)) = shown::spread(state, mem) {
+                    self.low = self.low.min(i32::try_from(low).unwrap_or(i32::MAX));
+                }
+                let size = if records::repeats(state, op).is_some() {
+                    1
+                } else {
+                    mem.size
+                };
+                if let Some(((reg, delta), more)) = shown::based(state, mem, received) {
+                    self.through.add(reg, delta.wrapping_add(more), size);
+                }
+                match transfer::place(state, mem, sets).0 {
+                    Place::Thread(Some(0)) => links = true,
+                    Place::Frame(at) => self.low = self.low.min(at),
+                    _ => {}
+                }
+            }
+        });
+        match *op {
+            Op::Call { summary } => {
+                let summary = summaries.get(summary as usize).unwrap_or(&UNKNOWN_CALL);
+                links |= summary.caller_frame;
+            }
+            Op::Move {
+                src: Src::Load(mem),
+                ..
+            } if mem.segment == Segment::Fs => {
+                self.first |= transfer::place(state, mem, sets).0 == Place::Thread(Some(0));
+            }
+            Op::Push {
+                src: Some(Src::Load(mem)),
+                ..
+            } if mem.segment == Segment::Fs => {
+                self.first |= self.chain != 0;
+                self.chain = index as u32 + 1;
+            }
+            _ => {}
+        }
+        if links && self.chain == index as u32 {
+            self.chain = 0;
+        }
+        self.source |= shown::is_source(state, op, summaries);
+        if links && self.links == 0 {
+            self.links = index as u32 + 1;
+        }
+    }
+
+    /// Whether it reads `fs:[0]` for something other than a record that it opens at once.
+    pub(crate) fn takes_first(&self) -> bool {
+        self.first || self.chain != 0
+    }
+}
+
+/// Bytes from an address that a word is at, counted from [`WORDS_BEFORE`] words before it.
+const WORDS_BEFORE: i64 = 8;
+
+/// The bit of the word at `bytes` from an address, 0 for a word too far from it.
+fn word_bit(bytes: i64) -> u32 {
+    let word = bytes.div_euclid(4) + WORDS_BEFORE;
+    u32::try_from(word).map_or(0, |word| 1u32.checked_shl(word).unwrap_or(0))
+}
+
+/// The words that a function writes from each address that it received, by the register that brought
+/// it, with ESP for the ones that came in the stack.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Through([u32; GPRS]);
+
+impl Through {
+    fn add(&mut self, reg: Gpr, bytes: i32, size: u8) {
+        let from = i64::from(bytes);
+        for at in (from.div_euclid(4)..).take_while(|at| 4 * at < from + i64::from(size)) {
+            self.0[usize::from(reg)] |= word_bit(4 * at);
+        }
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self(std::array::from_fn(|reg| self.0[reg] | other.0[reg]))
+    }
+}
+
+/// How far the addresses that a routine receives are from its first argument, in words, one bit each
+/// ([`word_bit`]), by the register that brings them, with ESP for the ones in the stack. One that is
+/// too far is in none.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct Pointed([u32; GPRS]);
+
+impl Pointed {
+    /// What the callee has, by the registers and by the `pushed` positions, each with the address
+    /// that is there.
+    fn of(state: &State, pushed: &[(i32, i32)]) -> Self {
+        let mut given = Self::default();
+        let Some(esp) = offset(state.reg(ESP)) else {
+            return given;
+        };
+        for reg in (0..GPRS as Gpr).filter(|&reg| reg != ESP && reg != EBP) {
+            given.add(reg, offset(state.reg(reg)), esp);
+        }
+        for &(_, value) in pushed.iter().filter(|&&(at, _)| at >= esp) {
+            given.add(ESP, Some(value), esp);
+        }
+        given
+    }
+
+    fn add(&mut self, reg: Gpr, at: Option<i32>, esp: i32) {
+        let bytes = at.map(|at| i64::from(at) - i64::from(esp));
+        let bytes = bytes.filter(|bytes| bytes % 4 == 0);
+        self.0[usize::from(reg)] |= bytes.map_or(0, word_bit);
+    }
+
+    /// The addresses that a routine which writes `through` them would change one of its `arguments`
+    /// with, one bit each as [`argument_bit`] has them.
+    pub(crate) fn changing(arguments: u32, through: Through) -> Self {
+        let bits = |bits: u32| (0..u32::BITS).filter(move |bit| bits & 1 << bit != 0);
+        Self(through.0.map(|words| {
+            let mut from = 0;
+            for word in bits(words) {
+                for argument in bits(arguments) {
+                    let word = i64::from(word) - WORDS_BEFORE;
+                    from |= word_bit(4 * (i64::from(argument) - word));
+                }
+            }
+            from
+        }))
+    }
+
+    pub(crate) const NONE: Self = Self([0; GPRS]);
+
+    pub(crate) const fn union(self, other: Self) -> Self {
+        let mut all = self;
+        let mut reg = 0;
+        while reg < GPRS {
+            all.0[reg] |= other.0[reg];
+            reg += 1;
+        }
+        all
+    }
+
+    /// The arguments that a routine which receives these addresses changes when it writes `through`
+    /// them, one bit each as [`argument_bit`] has them.
+    fn changed(self, through: Through) -> u32 {
+        let mut changed = 0;
+        for (given, written) in self.0.into_iter().zip(through.0) {
+            for word in (0..u32::BITS).filter(|bit| given & 1 << bit != 0) {
+                // Both are counted from `WORDS_BEFORE` words before.
+                let first = i64::from(word) - 2 * WORDS_BEFORE;
+                changed |= if first < 0 {
+                    written.checked_shr(-first as u32).unwrap_or(0)
+                } else {
+                    written.checked_shl(first as u32).unwrap_or(0)
+                };
+            }
+        }
+        changed
+    }
+
+    /// Whether one of the addresses is one of `changing`.
+    pub(crate) fn reaches(self, changing: Self) -> bool {
+        let mut both = self.0.iter().zip(changing.0);
+        both.any(|(one, other)| one & other != 0)
+    }
+}
+
+/// The bit of the argument at `at` for a callee whose first one is at `esp`.
+pub(crate) fn argument_bit(at: i32, esp: i32) -> u32 {
+    let from = i64::from(at) - i64::from(esp);
+    if from % 4 == 0 && (0..4 * i64::from(u32::BITS)).contains(&from) {
+        1 << (from / 4)
+    } else {
+        0
+    }
+}
+
+/// The position of the frame that `op` puts an address of the frame in, by ESP, and that address,
+/// when it may be the one of an argument of a call to come.
+fn pushed_address(state: &State, op: &Op) -> Option<(i32, i32)> {
+    let (mem, src) = match *op {
+        Op::Push {
+            delta: -4,
+            src: Some(Src::Reg(src)),
+        } => (Mem::stack(-4, 4), src),
+        Op::Store {
+            mem,
+            src: Src::Reg(src),
+        } if mem.size == 4 && mem.base == ESP && mem.index == NO_REG => (mem, src),
+        _ => return None,
+    };
+    let value = offset(state.reg(src.reg))?;
+    let at = offset(state.reg(ESP))?.wrapping_add(mem.disp as i32);
+    // The first argument is here or below, so one too far from here is too far from it.
+    let far = 4 * (i64::from(u32::BITS) - WORDS_BEFORE);
+    (i64::from(value) - i64::from(at) < far).then_some((at, value))
+}
+
+/// Takes out of `pushed` what `op` may write over.
+fn overwrite(state: &State, op: &Op, pushed: &mut Vec<(i32, i32)>) {
+    shown::writes(op, |mem, _| {
+        let base = state.regs.get(usize::from(mem.base));
+        match base.copied().and_then(offset) {
+            Some(base) if mem.index == NO_REG && mem.size != 0 => {
+                let from = i64::from(base) + i64::from(mem.disp as i32);
+                let end = from + i64::from(mem.size);
+                pushed.retain(|&(at, _)| end <= at.into() || i64::from(at) + 4 <= from);
+            }
+            _ => pushed.clear(),
+        }
+    });
+}
+
+/// The [`Changes`] of `program`, whose calls at `own` of its list are to itself. It reads again only
+/// the blocks that write one of the arguments whose address those calls give.
+pub(super) fn changes(
+    code: shown::Code<'_>,
+    own: impl Iterator<Item = usize>,
+    meter: &mut dyn Meter,
+) -> Result<Changes, Exhaustion> {
+    let shown::Code {
+        program,
+        fixpoint,
+        sets,
+    } = code;
+    let given = own.fold(Pointed::default(), |all, call| {
+        all.union(fixpoint.given[call])
+    });
+    if given == Pointed::default() {
+        return Ok(Changes::new());
+    }
+    meter.charge(2 * program.blocks.len() as u64)?;
+    let writes = |&at: &usize| given.changed(fixpoint.notes[at].through) != 0;
+    let blocks = (0..program.blocks.len()).filter(writes);
+    let most = blocks
+        .clone()
+        .map(|at| program.blocks[at].ops as usize)
+        .sum();
+    let states = fixpoint.entry.iter().map(State::heap_bytes).sum::<u64>() + sets.bytes();
+    meter.hold(states + (most * size_of::<(u32, u32)>()) as u64)?;
+    let mut changes = Changes::with_capacity(most);
+    for at in blocks {
+        let first = program.blocks[at].first_op;
+        shown::walk(code, at, meter, |op, site, state, _| {
+            let mut one = Noted::default();
+            let (index, op) = ((op - first) as usize, &program.ops[op as usize]);
+            one.note(state, op, index, &program.summaries, sets);
+            let arguments = given.changed(one.through);
+            match changes.last_mut() {
+                _ if arguments == 0 => {}
+                Some(last) if last.0 == site => last.1 |= arguments,
+                _ => changes.push((site, arguments)),
+            }
+            Ok(())
+        })?;
+    }
+    changes.sort_unstable();
+    Ok(changes)
 }
 
 /// Whether a return that finds `address` may go to a known place that is not
@@ -333,6 +699,10 @@ pub(crate) struct Fixpoint {
     /// value (`Value::BOT`) where a return of the block, or one of a routine that
     /// it calls, goes elsewhere ([`StackCheck::returns_elsewhere`]).
     pub exit_esp: Vec<Value>,
+    /// What each block does with known addresses.
+    pub notes: Vec<Noted>,
+    /// For each call, the arguments whose address the callee receives.
+    pub given: Vec<Pointed>,
     /// Counts of phase 2.
     pub counts: Counts,
     pub phases: PhaseCounts,
@@ -408,6 +778,10 @@ pub(crate) fn xorshift(seed: &mut u64) -> u64 {
 pub(crate) struct Phase {
     pub entry: Vec<State>,
     pub exit_esp: Vec<Value>,
+    /// What each block does with known addresses.
+    pub notes: Vec<Noted>,
+    /// [`Fixpoint::given`].
+    pub given: Vec<Pointed>,
     pub counts: Counts,
     pub hypotheses: HypothesisSet,
     pub peak_bytes: u64,
@@ -438,6 +812,8 @@ pub(crate) fn iterate(
     let n = program.blocks.len();
     let mut entry = vec![State::UNREACHED; n];
     let mut exit_esp = vec![Value::BOT; n];
+    let mut notes = vec![Noted::default(); n];
+    let mut given = vec![Pointed::default(); summaries.len()];
     let mut visits = vec![0u32; n];
     let mut queued = vec![false; n];
     let mut queue = BinaryHeap::with_capacity(n);
@@ -474,7 +850,8 @@ pub(crate) fn iterate(
         counts.block_visits += 1;
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
-        let (exit, saved, elsewhere) = {
+        let mut noted = Noted::default();
+        let (exit, saved) = {
             let mut pay = |units| {
                 charge(&mut *meter, &mut counts.work, units)?;
                 counts.positions += units;
@@ -483,13 +860,26 @@ pub(crate) fn iterate(
             let mut cx = Cx {
                 summaries,
                 keys,
+                changes: &program.changes,
                 arena: Arena::Building(sets),
                 pay: &mut pay,
                 ranks: ranks.as_ref(),
             };
-            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses)?
+            program.exit_seen(
+                block,
+                &entry[at],
+                &mut cx,
+                &mut hypotheses,
+                &mut noted,
+                &mut given,
+            )?
         };
-        exit_esp[at] = if elsewhere { Value::BOT } else { exit.reg(ESP) };
+        notes[at] = noted;
+        exit_esp[at] = if noted.elsewhere {
+            Value::BOT
+        } else {
+            exit.reg(ESP)
+        };
         // The sets that the visit made count even if no successor changes.
         let now = held(heap, sets);
         peak = peak.max(now);
@@ -550,6 +940,8 @@ pub(crate) fn iterate(
     Ok(Phase {
         entry,
         exit_esp,
+        notes,
+        given,
         counts,
         hypotheses,
         peak_bytes: peak,
@@ -592,6 +984,7 @@ fn find_keys(
         let mut cx = Cx {
             summaries,
             keys: &[],
+            changes: &program.changes,
             arena: Arena::Reading(sets),
             pay: &mut pay,
             ranks: None,
@@ -724,6 +1117,8 @@ pub(crate) fn solve_with(
     Ok(Fixpoint {
         entry: second.entry,
         exit_esp: second.exit_esp,
+        notes: second.notes,
+        given: second.given,
         counts: second.counts,
         phases,
         hypotheses: second.hypotheses,
@@ -736,8 +1131,12 @@ pub struct StackCheck {
     /// Returns whose ESP is known and is not the entry ESP.
     pub unbalanced_returns: u32,
     /// Blocks with a return that finds a known address other than the one that
-    /// the function received, or with a call that gives an address below ESP.
+    /// the function received, or with a call that gives an address below ESP,
+    /// and one more when [`super::shown`] follows such an address to a call.
     pub returns_elsewhere: u32,
+    /// The function replaces the handler of one of its records, by an address that rests on these
+    /// hypotheses.
+    pub handler_replaced: Option<HypothesisSet>,
     /// Blocks with two normal predecessors whose final ESP are known and
     /// differ.
     pub conflicting_joins: u32,
@@ -751,6 +1150,8 @@ impl StackCheck {
     pub fn conflict(&self) -> Option<DegradeCause> {
         if self.returns_elsewhere > 0 {
             Some(DegradeCause::ReturnsElsewhere)
+        } else if let Some(hypotheses) = self.handler_replaced {
+            Some(DegradeCause::HandlerReplaced(hypotheses))
         } else if self.unbalanced_returns > 0 || self.conflicting_joins > 0 {
             Some(DegradeCause::StackConflict)
         } else {
@@ -823,6 +1224,7 @@ pub(crate) fn solver_bytes(blocks: u64) -> u64 {
         + size_of::<Reverse<(u64, u32)>>()
         + 2 * size_of::<u64>()
         + 3 * size_of::<bool>()
+        + size_of::<Noted>()
         + size_of::<u32>()
         + size_of::<(u32, u32)>()
         + size_of::<Option<Kind>>()

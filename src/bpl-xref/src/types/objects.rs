@@ -619,6 +619,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                 let held = self.found(trace, entry, budget)?;
                 step.add(held.under(Basis {
                     reach,
+                    changers: trace.changers(site, budget)?,
                     ..Basis::FILES
                 }));
             }
@@ -636,6 +637,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                 step.add(held.under(Basis {
                     reach,
                     program,
+                    changers: trace.changers(site, budget)?,
                     ..Basis::FILES
                 }));
             }

@@ -3414,7 +3414,11 @@ changes no position. Any other store through `fs:`, and every access through
 `gs:`, whose segment is flat on a 64-bit Windows, may reach any position.
 Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
-the incoming arguments under `NoAlias`. Positions left below ESP become unknown. Which ones those are
+the incoming arguments under `NoAlias`. A function that calls itself with the
+address of an argument of that call, and writes through it, has no value where
+one would list `NoAlias`, and the search of `vcall` in the callers compares that
+address with the arguments that the type rests on. It tells apart the addresses
+from 32 bytes below the first argument to 92 above it. Positions left below ESP become unknown. Which ones those are
 rests on the hypotheses of ESP, and the value of a position that stays does
 not list them. If the real ESP is above it, only the system writes there on
 its own, for an exception or an asynchronous call, since the next `push` or
@@ -3428,6 +3432,46 @@ The hypothesis also covers that nothing changed the word on the stack, and
 that the function reaches `TryFinallyExit` with the EBP that the frame saved,
 since that routine runs the finally body with the EBP of its caller. A
 handler that serves more than one frame joins what each of them saved.
+
+`dataflow/records.rs` looks for the code that shows the contrary, over the
+fixed point. A write of the function over the EBP of a record that is linked,
+or `TryFinallyExit` with an EBP that is not known to be the one of the record, leaves
+the handlers without EBP, and the function is solved again. A write over the
+word of the handler makes the function `Degraded` with `HandlerReplaced`,
+since a handler then runs without an edge. So does one over the link of a
+record, because the exceptions get to the handler of the one outside it, which
+may be of a caller, through the link. A write is seen when its address is
+one of the frame or one that `dataflow/shown.rs` follows. An address that rests
+on hypotheses counts only over a record whose place, or what is there after a
+call, rests on them too, and `HandlerReplaced` gives them. `EbpHandler` always
+counts, as in a write by EBP after a handler comes back. A call writes what the
+body of its callee leaves for certain (`dataflow/left.rs`), by an address of the
+frame that it receives or by `fs:[0]`, over every record that is linked where
+only some of the paths link one. A callee whose summary is cut may leave more than it says, so the flow
+is `Incomplete` while a record is linked. These writes count too:
+
+- all the bytes of a `rep movs` or `rep stos` with a known count, and what the block writes
+  by the EDI that a string instruction leaves, with the direction flag clear;
+- a write by an address of the frame plus an index whose highest bits are known, over every
+  record that some value of the index reaches;
+- a write by what `fs:[0]` gave where only some of the paths link a record, over every record
+  that is linked;
+- a write by an address that the function put in a variable before a call, as if the callee did
+  not change the variable.
+
+Any other write keeps the hypothesis of the record. The search and the pass share a
+ceiling of `1024 * instructions + 4096` units per flow, apart from the one of
+the dataflow (`CfgResource::Dataflow`). A flow that gets to it is `Incomplete`. The
+records are looked at in lots of 64, one lot at a time, so the memory of the
+search, which counts toward the ceiling of the dataflow, is linear in the blocks.
+
+`dataflow/shown.rs` follows the addresses of the frame that come back to the
+function, from the first record of `fs:[0]`, from a variable at a known address
+or from a callee whose body gives back the EAX that it received. The variable
+has the address only while the write of it is the last one on every path, with
+no call in between, but for the records above, and no write through a pointer
+that is not known. What is added to the address counts when it is a number with
+no hypothesis.
 
 A value kept in a position across a call, or across a write through a pointer
 that is not a frame address, lists `PrivateFrame`, printed `private-locals`.
@@ -3478,7 +3522,8 @@ frames and jump tables, without frame orphans, traps or a jump or return to
 another code segment, and whose final states agree on the stack pointer and have no return that finds a known address
 other than the one that the function received (`ReturnsElsewhere`), nor a call that gives in a
 register other than EBP an address below ESP, where the routine called has the address of its return and may
-write over it (the same cause); a weak flow
+write over it (the same cause). One that `dataflow/shown.rs` follows to there counts when the body of
+the routine uses that register; a weak flow
 is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
 rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,
@@ -3528,7 +3573,10 @@ execution that comes back from that handler. The frames are these:
 
 - a frame that is linked without a write through `fs`;
 - one that is linked inside a recognized frame, where the write looks like its unlinking;
-- one whose handler is replaced after it is linked;
+- one whose handler, or whose link to a frame outside it, is replaced after it is linked by a write
+  that the search of `dataflow/records.rs` does not take to it. That is one by an index of no known
+  range, by a register with different addresses on different paths, by ESP inside a handler or by a
+  pointer that nothing in the function shows. The other writes refuse the function;
 - one that a called routine opens, unless the function unlinks it outside of the recognized
   frames. In the code of the Microsoft compiler another called routine unlinks it.
 
@@ -3822,9 +3870,16 @@ An answer lists the hypotheses of the dataflow that it rests on and four supposi
   of the callee as a whole, so what a register that it never writes has rests on it too. A position
   that a callee is seen to leave with another value has that value, and nothing is supposed of it.
 - `upward-blocks`, that a block given away starts at its address, grows up and does not get to the
-  saved EBP. Then an address that left does not reach the positions below it.
+  saved EBP. Then an address that left does not reach the positions below it. The same is taken of a
+  pointer that comes back to the function, from the memory or from a callee, and that the function
+  moves. Where the code shows which address of the frame such a pointer is, a write through it
+  reaches the position or not, and nothing is taken for granted. After the function adds a number
+  that the code does not tell, or in a loop that moves it, a write through it reaches every position.
+  That is so of what `dataflow/shown.rs` follows.
 - `stack-below-locals`, that while ESP is unknown the stack is below every position that the
-  function still reads.
+  function still reads. The `pop` and the `add esp` of the function count from the last place where
+  ESP was known, with what a callee removes when its body says so, and a loop that only raises it
+  gives everything back.
 - `cleanup-bounds`, that each call in a `finally` of the function that goes on to its epilogue, to a
   routine of the RTL that clears strings, interfaces and the like, takes whole variables. Then a
   block given away does not get to a variable that is cleared above it, nor past the end of what is

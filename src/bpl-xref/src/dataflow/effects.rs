@@ -113,6 +113,8 @@ pub struct CallSummary {
     /// What its body shows that it gives back in EAX. A constructor that gives back a class made no
     /// object.
     pub gives_eax: GivesBack,
+    /// EAX, ECX and EDX that the body of the callee uses as it receives them.
+    pub uses: GprMask,
 }
 
 /// What a body shows that every return has in EAX.
@@ -179,10 +181,13 @@ impl CallSummary {
             self.caller_frame = true;
             self.clobbers.0 |= 1 << EBX | 1 << ESI | 1 << EDI;
             self.writes_nothing = false;
+            self.gives_eax = GivesBack::Unknown;
         }
         if call.goes_to_the_next() {
             self.stack = StackDelta::Unknown;
             self.stack_hypotheses = HypothesisSet::EMPTY;
+            self.gives_eax = GivesBack::Unknown;
+            self.uses = GprMask(0);
         }
         self
     }
@@ -228,6 +233,7 @@ impl ConservativeEffects {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: GivesBack::Unknown,
+        uses: GprMask(0),
     };
 }
 
@@ -254,4 +260,5 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     writes_nothing: false,
     moves_stack: false,
     gives_eax: GivesBack::Unknown,
+    uses: GprMask(0),
 };

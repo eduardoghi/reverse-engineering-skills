@@ -237,6 +237,7 @@ impl Solution {
             solved,
             notes,
             events: &events,
+            shown: &self.shown,
         };
         let space = Space::of(code, meter)?;
         let classes = classes::classes(code, &space, meter)?;

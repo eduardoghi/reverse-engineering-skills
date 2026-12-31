@@ -57,6 +57,7 @@ use super::domain::{
 use super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::left;
+use super::solve::{argument_bit, changed_at};
 use super::state::{Keys, State, overwritten, search_work, spend};
 use crate::locate::Exhaustion;
 use crate::semantics::ops;
@@ -70,6 +71,7 @@ use crate::x86::Instruction;
 pub(crate) struct Cx<'a> {
     pub summaries: &'a [CallSummary],
     pub keys: &'a Keys,
+    pub changes: &'a [(u32, u32)],
     pub arena: Arena<'a>,
     /// Receives, before each step on the positions runs, the work it may do, one unit per
     /// key or listed position that it reads, compares, copies or moves. A refusal stops the
@@ -613,7 +615,29 @@ pub(crate) fn apply(
 ) -> Result<(), Exhaustion> {
     let esp = state.reg(ESP);
     step(state, op, site, cx)?;
-    prune(state, esp, cx)
+    prune(state, esp, cx)?;
+    change(state, site, cx)
+}
+
+/// Loses the arguments that the instruction at `site` changes, as [`super::solve::Changes`] says.
+fn change(state: &mut State, site: u32, cx: &mut Cx<'_>) -> Result<(), Exhaustion> {
+    if cx.changes.is_empty() || cx.keys.is_empty() || !state.reached() {
+        return Ok(());
+    }
+    (cx.pay)(search_work(cx.changes.len()))?;
+    let changed = changed_at(cx.changes, site);
+    if changed == 0 {
+        return Ok(());
+    }
+    (cx.pay)(below_work(cx.keys, cx.ranks, 0))?;
+    let (keys, frame) = (cx.keys, state.escaped());
+    let arguments = below(keys, cx.ranks, 0)..keys.len();
+    state.rewrite(keys, arguments, &mut cx.pay, |index, old| {
+        match argument_bit(keys[index], 4) & changed {
+            0 => old,
+            _ => Value::any(frame, old.hypotheses()),
+        }
+    })
 }
 
 fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) -> Result<(), Exhaustion> {
@@ -1172,9 +1196,7 @@ pub(crate) fn call(
         let near = below(from)..below(to);
         (cx.pay)(work(from) + work(to))?;
         let sets = cx.arena.sets();
-        let new = one
-            .value
-            .map_or(Value::top(HypothesisSet::EMPTY), Value::constant);
+        let new = one.value.unwrap_or(Value::top(HypothesisSet::EMPTY));
         // As the store of the caller itself in `store`.
         let rests = written.hypotheses;
         state.rewrite(keys, near, &mut cx.pay, |index, old| {
@@ -1250,6 +1272,7 @@ pub(crate) fn apply_test(
         let mut cx = Cx {
             summaries,
             keys,
+            changes: &[],
             arena: Arena::Building(sets),
             pay: &mut |_| Ok(()),
             ranks: None,

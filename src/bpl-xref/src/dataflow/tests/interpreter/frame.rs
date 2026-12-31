@@ -89,6 +89,7 @@ fn frame_sample(random: &mut Random) -> Sample {
 fn events_of(sample: &Sample, fixpoint: &Fixpoint, sets: &Sets) -> Events {
     let solved = Solved {
         summaries: &sample.program.summaries,
+        changes: &sample.program.changes,
         states: &fixpoint.entry,
         keys: &fixpoint.keys,
         sets,
@@ -134,14 +135,16 @@ impl Step<'_> {
             Spot::Through {
                 regs,
                 outside,
-                forward,
+                from,
             } => {
                 let mut one = (0..GPRS).filter(|&reg| regs & 1 << reg != 0);
-                let above = match (one.next(), one.next()) {
-                    (Some(reg), None) => access.address.wrapping_sub(self.before[reg]) as i32 >= 0,
+                let starts = match (one.next(), one.next(), from) {
+                    (Some(reg), None, Some(from)) => {
+                        access.address == self.before[reg].wrapping_add(from as u32)
+                    }
                     _ => true,
                 };
-                !(outside && access.write && access.in_frame) && (above || !forward)
+                !(outside && access.write && access.in_frame) && starts
             }
             Spot::Thread(offset) => {
                 let from = access.address.wrapping_sub(THREAD);
@@ -574,6 +577,7 @@ fn the_events_tell_what_the_transfer_does_to_the_positions() {
         let keys = &fixpoint.keys;
         let mut cx = Cx {
             summaries: &program.summaries,
+            changes: &program.changes,
             keys,
             arena: Arena::Reading(&sets),
             pay: &mut |_| Ok(()),

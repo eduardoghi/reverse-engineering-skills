@@ -75,6 +75,7 @@ pub(crate) fn census(
         let mut cx = Cx {
             summaries: &solution.summaries,
             keys,
+            changes: &solution.changes,
             arena: Arena::Reading(solution.sets()),
             pay: &mut |_| Ok(()),
             ranks: None,

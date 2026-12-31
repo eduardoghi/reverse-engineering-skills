@@ -163,6 +163,7 @@ impl Replaced {
             let mut cx = Cx {
                 summaries,
                 keys,
+                changes: &program.changes,
                 arena: Arena::Reading(sets),
                 pay: &mut pay,
                 ranks: None,
@@ -498,7 +499,7 @@ fn saves(state: &State, op: &Op, sets: &Sets) -> u8 {
             store: Some(mem),
             reads,
             untracked: false,
-            also: Also::Nothing | Also::Fills | Also::MayStore,
+            also: Also::Nothing | Also::Fills | Also::Steps(_) | Also::MayStore,
             load,
             ..
         } if load.is_none_or(|load| load == mem) => (0..8)

@@ -4,7 +4,7 @@ use std::fmt;
 
 use super::Type;
 use crate::dataflow::Unfollowed;
-use crate::dataflow::{DegradeCause, HypothesisSet};
+use crate::dataflow::{DegradeCause, HypothesisSet, Pointed};
 use crate::listed::listed;
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -79,6 +79,9 @@ pub struct Basis {
     /// Those of reaching the point, as in [`crate::values::Evidence`].
     pub reach: HypothesisSet,
     pub program: ProgramSet,
+    /// The addresses that a caller of the function would give for `NoAlias` to be false of an
+    /// argument that the type comes from.
+    pub(crate) changers: Pointed,
 }
 
 impl Basis {
@@ -87,6 +90,7 @@ impl Basis {
         values: HypothesisSet::EMPTY,
         reach: HypothesisSet::EMPTY,
         program: ProgramSet::EMPTY,
+        changers: Pointed::NONE,
     };
 
     pub const fn on(program: ProgramSet) -> Self {
@@ -101,6 +105,7 @@ impl Basis {
             values: self.values.union(other.values),
             reach: self.reach.union(other.reach),
             program: self.program.union(other.program),
+            changers: self.changers.union(other.changers),
         }
     }
 
@@ -214,6 +219,8 @@ pub enum Unknown {
 }
 
 /// How far a type may be trusted.
+// An answer is copied, so no part of it is in a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypeEvidence {
     /// The type holds for the flow of the function. Who states something of an
@@ -467,6 +474,21 @@ impl TypeAnswer {
             TypeEvidence::Candidate { missing, .. } => Some(missing),
             _ => None,
         }
+    }
+
+    /// The addresses that deny the type when a caller of the function gives one of them.
+    pub(crate) fn changers(&self) -> Pointed {
+        self.basis().changers
+    }
+
+    /// The same answer for another function, whose callers do not have those addresses.
+    pub(crate) fn past_the_call(mut self) -> Self {
+        if let TypeEvidence::Proven(basis) | TypeEvidence::Candidate { basis, .. } =
+            &mut self.evidence
+        {
+            basis.changers = Pointed::NONE;
+        }
+        self
     }
 
     /// What the type rests on, nothing without one.

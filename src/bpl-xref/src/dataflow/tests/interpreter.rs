@@ -48,7 +48,7 @@ use super::super::domain::{
 };
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
-use super::super::left::{LEFT_PLACES, Left, Received, Write, Wrote};
+use super::super::left::{LEFT_PLACES, Left, Put, Received, Write};
 use super::super::points::{self, Position, Read};
 use super::super::solve::{
     self, Block, Fixpoint, Program, Succ, Unmetered, VisitOrder, state_height, xorshift,
@@ -396,7 +396,12 @@ fn summary(random: &mut Random) -> CallSummary {
         left: Left::NOTHING,
         writes_nothing: false,
         moves_stack: false,
-        gives_eax: crate::dataflow::GivesBack::Unknown,
+        // Apart, so that the other draws do not depend on it.
+        gives_eax: match Random(random.0 ^ 0x5be0_cd19_137e_2179).coin(6) {
+            true => crate::dataflow::GivesBack::Received,
+            false => crate::dataflow::GivesBack::Unknown,
+        },
+        uses: GprMask(0),
     }
 }
 
@@ -1405,10 +1410,10 @@ impl Machine {
             let value = random.imm32();
             self.write(at, 4, value, false, true);
         }
-        for (at, size, value, frame) in left {
+        for (at, size, value, [frame, own]) in left {
             for from in (0..size).step_by(4) {
                 let (at, size) = (at.wrapping_add(from), (size - from).min(4));
-                self.write(at, size, value, false, frame);
+                self.write(at, size, value, frame, own);
             }
         }
         self.in_callee = false;
@@ -1460,34 +1465,50 @@ impl Machine {
         true
     }
 
-    /// Where the callee leaves the values of `summary`, with their bytes, and whether that is by an
-    /// address of the frame.
-    fn left(&mut self, summary: &CallSummary, random: &mut Random) -> Vec<(u32, u32, u32, bool)> {
+    /// Where the callee leaves the values of `summary`, with their bytes, and whether each value and
+    /// each place is by an address of the frame.
+    fn left(
+        &mut self,
+        summary: &CallSummary,
+        random: &mut Random,
+    ) -> Vec<(u32, u32, u32, [bool; 2])> {
         let esp = usize::from(ESP);
         let entry = self.regs[esp].wrapping_sub(4);
-        self.in_callee = true;
-        let (base, frame) = match summary.left.base() {
-            Received::Register(ESP) => (entry, self.frame[esp]),
-            Received::Register(reg) => {
-                let reg = usize::from(reg);
-                (self.regs[reg], self.frame[reg])
-            }
-            Received::Argument(at) => self.read(entry.wrapping_add(at as u32), 4, random),
-            Received::Record => (0, false),
+        let mut received = |from: Received, random: &mut Random| {
+            self.in_callee = true;
+            let (value, frame) = match from {
+                Received::Register(ESP) => (entry, self.frame[esp]),
+                Received::Register(reg) => {
+                    let reg = usize::from(reg);
+                    (self.regs[reg], self.frame[reg])
+                }
+                Received::Argument(at) => self.read(entry.wrapping_add(at as u32), 4, random),
+                Received::Record => (0, false),
+            };
+            self.in_callee = false;
+            (value, frame)
         };
-        self.in_callee = false;
+        let (base, own) = received(summary.left.base(), random);
         let writes = summary.left.writes().iter();
-        let leave = |write: &Write, random: &mut Random| {
+        let mut leave = |write: &Write, random: &mut Random| {
             let at = base.wrapping_add(write.disp as u32);
-            let value = write.value().unwrap_or_else(|| random.imm32());
-            (at, u32::from(write.size()), value, frame)
+            let (value, frame) = match write.value {
+                Some(Put::Number(number)) => (number, false),
+                Some(Put::Received(from, more)) => {
+                    let (value, frame) = received(from, random);
+                    (value.wrapping_add(more as u32), frame)
+                }
+                None => (random.imm32(), false),
+            };
+            (at, u32::from(write.size), value, [frame, own])
         };
         let mut out: Vec<_> = writes.map(|write| leave(write, random)).collect();
         if summary.left.cut().is_some() && !out.is_empty() {
             let disp = 4 * random.below(12) as i32 - 24;
             let any = Write {
                 disp,
-                what: Wrote::Other(4),
+                size: 4,
+                value: None,
             };
             out.insert(0, leave(&any, random));
         }
@@ -1831,12 +1852,19 @@ fn check_fixpoint(
                 machine.check(&state, keys, sets, broken, random)?;
                 checked += 1;
                 machine.site = site;
-                if !machine.step(instruction, &program.summaries, &mut call, broken, random) {
+                let mut summaries = program.summaries.clone();
+                if let transfer::Op::Call { summary } = *op
+                    && let Some(summary) = summaries.get_mut(summary as usize)
+                {
+                    *summary = summary.supposed_in(&state, keys);
+                }
+                if !machine.step(instruction, &summaries, &mut call, broken, random) {
                     alive = false;
                     break;
                 }
                 let mut cx = Cx {
                     summaries: &program.summaries,
+                    changes: &program.changes,
                     keys,
                     arena: Arena::Reading(sets),
                     pay: &mut |_| Ok(()),
@@ -1930,6 +1958,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: crate::dataflow::GivesBack::Unknown,
+        uses: GprMask(0),
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
     let mut sets = Sets::default();
@@ -1999,12 +2028,22 @@ fn left(random: &mut Random) -> Left {
     let mut writes: Vec<Write> = Vec::new();
     for _ in 0..random.below(5) {
         let disp = first + 4 * random.below(6) as i32;
-        let what = match random.below(7) {
-            0..4 => Wrote::Number(random.imm32()),
-            at => Wrote::Other([4, 1, 8][at as usize - 4]),
+        let (size, value) = match random.below(8) {
+            0 => (4, None),
+            1 => (1, None),
+            2 => (8, None),
+            3 | 4 => {
+                let from = match random.coin(2) {
+                    true => Received::Register(random.below(8) as u8),
+                    false => Received::Argument(4 + 4 * random.below(2) as i32),
+                };
+                let more = 4 * random.below(3) as i32 - 4;
+                (4, Some(Put::Received(from, more)))
+            }
+            _ => (4, Some(Put::Number(random.imm32()))),
         };
         if writes.iter().all(|other| other.disp != disp) {
-            writes.push(Write { disp, what });
+            writes.push(Write { disp, size, value });
         }
     }
     Left::of(base, &writes, random.coin(6))

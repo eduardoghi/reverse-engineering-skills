@@ -65,8 +65,9 @@ pub(crate) enum Spot {
         regs: u8,
         /// The dataflow proves the address out of the frame, under the hypotheses of the event.
         outside: bool,
-        /// The access starts at the address in the registers or above it and has a fixed size.
-        forward: bool,
+        /// Where the access starts from the address in the registers, `None` when that or its size is
+        /// not known.
+        from: Option<i32>,
     },
     /// At this offset of the block of the thread, `None` when it is not known. A write through
     /// `fs:` that may be past the block is at [`Spot::Unknown`].
@@ -128,7 +129,8 @@ pub(crate) enum Mover {
     Step(i32),
     /// To a place given by EBP.
     Frame,
-    Call,
+    /// By a callee, which removes at least this many bytes.
+    Call(i32),
     Other,
 }
 
@@ -383,6 +385,7 @@ pub(crate) struct Solved<'a> {
     /// The entry state of each block.
     pub states: &'a [State],
     pub keys: &'a Keys,
+    pub changes: &'a [(u32, u32)],
     pub sets: &'a Sets,
 }
 
@@ -392,6 +395,7 @@ impl<'a> Solved<'a> {
             summaries: &solution.summaries,
             states: &solution.states,
             keys: &solution.keys,
+            changes: &solution.changes,
             sets: &solution.sets,
         }
     }
@@ -412,6 +416,7 @@ pub(crate) fn read(
         summaries,
         states,
         keys,
+        changes,
         sets,
     } = solved;
     let room = room(program, states);
@@ -441,6 +446,7 @@ pub(crate) fn read(
             let mut cx = Cx {
                 summaries,
                 keys,
+                changes,
                 arena: Arena::Reading(sets),
                 pay: &mut pay,
                 ranks: ranks.as_ref(),
@@ -544,8 +550,8 @@ fn mask(reg: u8) -> u8 {
     if usize::from(reg) < GPRS { 1 << reg } else { 0 }
 }
 
-/// Whether the access starts at the registers of its address or above them.
-fn forward(state: &State, mem: Mem) -> bool {
+/// How far from the registers of its address the access starts.
+fn from(state: &State, mem: Mem) -> Option<i32> {
     let index = match mem.index {
         NO_REG => Some(0),
         // The hypotheses of the index are among those of the address.
@@ -555,7 +561,8 @@ fn forward(state: &State, mem: Mem) -> bool {
         },
     };
     // A bit offset leaves the size at zero.
-    mem.size != 0 && index.is_some_and(|index| index.wrapping_add(mem.disp) as i32 >= 0)
+    let index = index.filter(|_| mem.size != 0);
+    index.map(|index| index.wrapping_add(mem.disp) as i32)
 }
 
 fn full(reg: Gpr) -> View {
@@ -612,14 +619,16 @@ fn mover(state: &State, op: &Op, summaries: &[CallSummary]) -> Option<Mover> {
             src: Src::Reg(from),
             ..
         } if from == full(EBP) => Mover::Frame,
-        Op::Call { summary }
-            if summaries
-                .get(summary as usize)
-                .is_some_and(|summary| summary.moves_stack) =>
-        {
-            Mover::Other
-        }
-        Op::Call { .. } => Mover::Call,
+        Op::Call { summary } => match summaries.get(summary as usize) {
+            Some(summary) if summary.moves_stack => Mover::Other,
+            Some(summary) => Mover::Call(match summary.stack {
+                StackDelta::CalleePops(bytes) if summary.stack_hypotheses.is_empty() => {
+                    bytes.into()
+                }
+                _ => 0,
+            }),
+            None => Mover::Call(0),
+        },
         _ => Mover::Other,
     })
 }
@@ -665,7 +674,7 @@ impl Reader<'_> {
                 let spot = Spot::Through {
                     regs: mask(mem.base) | mask(mem.index) | mask(mem.bit),
                     outside,
-                    forward: forward(state, mem),
+                    from: from(state, mem),
                 };
                 let memory = if outside {
                     state.memory

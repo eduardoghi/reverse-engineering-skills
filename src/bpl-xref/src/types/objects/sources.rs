@@ -67,6 +67,7 @@ impl Objects<'_> {
             values: asked.read.values,
             reach: asked.reach,
             program: asked.program,
+            ..Basis::FILES
         };
         let mut found = NOTHING;
         let mut entries = Vec::new();
@@ -95,6 +96,7 @@ impl Objects<'_> {
                     basis = basis.union(Basis {
                         values: entry.values,
                         reach: *reach,
+                        changers: trace.changers(site, budget)?,
                         ..Basis::FILES
                     });
                     self.reach(&mut reached, entry.sites(), budget)?;
@@ -113,6 +115,7 @@ impl Objects<'_> {
                         values: value.values,
                         reach,
                         program,
+                        changers: trace.changers(site, budget)?,
                     });
                     if nil {
                         found = found.join(TypeAnswer::proven(Type::NIL, Basis::FILES));

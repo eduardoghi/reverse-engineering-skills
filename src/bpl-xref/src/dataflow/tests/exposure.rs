@@ -10,8 +10,10 @@ use super::super::frame::classes::{self, Class, Classes, Code, Map, Values};
 use super::super::frame::cleanup::{Cleanup, Managing};
 use super::super::frame::events::{self, Events, Solved};
 use super::super::frame::exposure::{BATCH, Exposed, Exposure, Pass};
-use super::super::frame::space::{self, Space};
+use super::super::frame::space::{self, Given, Space};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
+use super::super::records;
+use super::super::shown::Known;
 use super::super::solve::{self, Fixpoint, Program, Unmetered, VisitOrder};
 use super::super::state::SPENT;
 use super::super::transfer::{Op, Segment, Src};
@@ -22,7 +24,7 @@ use crate::cfg::{ExceptionFrame, FrameKind, NO_PARENT, search_work, sort_work};
 use crate::semantics::notes::Note;
 use crate::test_alloc;
 use crate::x86::GprMask;
-use Class::{Foreign, Leftover, Own};
+use Class::{Astray, Foreign, Leftover, Moved, Near, Own};
 
 /// `push ebp`, `mov ebp, esp`, three pushes and 16 bytes of locals, so that EBP is 4 below the
 /// entry and ESP 32.
@@ -61,6 +63,10 @@ fn code(text: &str) -> (Vec<Vec<u8>>, Vec<CallSummary>) {
                 ..known
             }),
             "lost" => Some(ConservativeEffects::SUMMARY),
+            "gives" => Some(CallSummary {
+                gives_eax: crate::dataflow::GivesBack::Received,
+                ..known
+            }),
             "links" => Some(CallSummary {
                 stack: StackDelta::LinksFrame,
                 ..ConservativeEffects::SUMMARY
@@ -143,6 +149,7 @@ pub(super) struct Solution<'s> {
     pub frames: Vec<ExceptionFrame>,
     pub events: Events,
     pub cleanup: Cleanup,
+    shown: Vec<Known>,
 }
 
 impl<'s> Solution<'s> {
@@ -155,6 +162,8 @@ impl<'s> Solution<'s> {
         let mut sets = Sets::default();
         let order = VisitOrder::ReversePostorder;
         let fixpoint = solve::solve(&sample.program, order, &mut Unmetered, &mut sets).unwrap();
+        let program = &sample.program;
+        let found = records::search(program, None, &fixpoint, &sets, &mut Unmetered).unwrap();
         let mut solution = Solution {
             sample,
             sets,
@@ -163,8 +172,8 @@ impl<'s> Solution<'s> {
             frames: frames_of(&sample.program),
             events: Events::default(),
             cleanup: Cleanup::default(),
+            shown: found.registers,
         };
-        let program = &sample.program;
         let (solved, frames) = (solution.solved(), &solution.frames);
         let events = events::read(
             program,
@@ -187,6 +196,7 @@ impl<'s> Solution<'s> {
     fn solved(&self) -> Solved<'_> {
         Solved {
             summaries: &self.sample.program.summaries,
+            changes: &self.sample.program.changes,
             states: &self.fixpoint.entry,
             keys: &self.fixpoint.keys,
             sets: &self.sets,
@@ -199,6 +209,7 @@ impl<'s> Solution<'s> {
             solved: self.solved(),
             notes: &self.notes,
             events: &self.events,
+            shown: &self.shown,
         }
     }
 
@@ -237,7 +248,7 @@ fn study(sample: &Sample, locals: &[i32]) -> Vec<Option<Point>> {
                 before: step.before,
                 after: step.after,
                 exposed: *exposed,
-                given,
+                given: given.below,
             });
         });
     }
@@ -258,6 +269,7 @@ fn each_operation_gives_its_class() {
     let own = |reg: Gpr| (reg, Own);
     let foreign = |reg: Gpr| (reg, Foreign);
     let leftover = |reg: Gpr| (reg, Leftover);
+    let moved = |reg: Gpr| (reg, Moved);
     // The registers whose class changes.
     type Case<'a> = (&'a str, &'a str, &'a [(Gpr, Class)]);
     let cases: &[Case] = &[
@@ -304,7 +316,7 @@ fn each_operation_gives_its_class() {
         ("add ebx, eax", "01c3", &[own(EBX)]),
         ("add eax, ebx", "01d8", &[]),
         ("add ebx, dword ptr [ebp-8]", "035df8", &[own(EBX)]),
-        ("add ebx, dword ptr [ebp-12]", "035df4", &[]),
+        ("add ebx, dword ptr [ebp-12]", "035df4", &[moved(EBX)]),
         ("sub ebx, ecx", "29cb", &[own(EBX)]),
         ("add ecx, 4", "83c104", &[own(ECX)]),
         ("sub eax, eax", "29c0", &[foreign(EAX)]),
@@ -317,13 +329,13 @@ fn each_operation_gives_its_class() {
         ("and eax, eax", "21c0", &[]),
         ("cmp ebx, eax", "39c3", &[]),
         ("inc ecx", "41", &[own(ECX)]),
-        ("neg ebx", "f7db", &[]),
+        ("neg ebx", "f7db", &[moved(EBX)]),
         ("shl ecx, 2", "c1e102", &[own(ECX)]),
-        ("shl ebx, 2", "c1e302", &[]),
+        ("shl ebx, 2", "c1e302", &[moved(EBX)]),
         ("shl ebx, cl", "d3e3", &[own(EBX)]),
         ("lea ebx, [eax+4]", "8d5804", &[own(EBX)]),
         ("lea ebx, [esi+ecx*4]", "8d1c8e", &[own(EBX)]),
-        ("lea eax, [esi+edi*4]", "8d04be", &[foreign(EAX)]),
+        ("lea eax, [esi+edi*4]", "8d04be", &[moved(EAX)]),
         ("lea eax, [0x404000]", "8d0500404000", &[foreign(EAX)]),
         ("movzx ebx, al", "0fb6d8", &[own(EBX)]),
         ("movsx eax, bl", "0fbec3", &[foreign(EAX)]),
@@ -493,6 +505,123 @@ fn a_load_of_no_place_gives_what_the_function_keeps() {
         let text = format!("lost {text} 89e6 8b1e");
         assert_eq!(last(&text, -16).after[usize::from(EBX)], expected, "{name}");
     }
+}
+
+/// What the code shows of the addresses of the frame that come back, from a variable or from a
+/// callee, and what it does with them and with others. The offsets are from the entry, 4 above EBP.
+#[test]
+fn a_pointer_that_comes_back_has_the_offset_that_the_code_shows() {
+    // lea ebx, [ebp-12]; mov [0x404000], ebx; mov esi, [0x404000]
+    const PUTS: &str = "8d5df4 891d00404000";
+    const TAKES: &str = "8b3500404000";
+    let of = |text: &str| last(text, -16).after[usize::from(ESI)];
+    for (name, text, expected) in [
+        ("as it was", String::new(), Near(-16)),
+        ("add esi, 4", "83c604".into(), Near(-12)),
+        (
+            "sub esi, 4; dec esi; inc esi; inc esi",
+            "83ee04 4e 46 46".into(),
+            Near(-19),
+        ),
+        ("lea esi, [esi-8]", "8d76f8".into(), Near(-24)),
+        ("add esi, ecx", "01ce".into(), Astray),
+        ("shl esi, 1", "d1e6".into(), Astray),
+        ("lea esi, [esi+eax]", "8d3406".into(), Astray),
+        ("push esi; pop esi", "56 5e".into(), Near(-16)),
+    ] {
+        assert_eq!(of(&format!("{PUTS} {TAKES} {text}")), expected, "{name}");
+    }
+    // The load comes first.
+    assert_eq!(of(&format!("{TAKES} {PUTS}")), Foreign);
+    // lea ebx, [ebp-8]; mov [0x404000], ebx
+    assert_eq!(
+        of(&format!("{PUTS} 8d5df8 891d00404000 {TAKES}")),
+        Near(-12)
+    );
+    // A call and a write through another pointer may change the variable.
+    assert_eq!(of(&format!("{PUTS} known {TAKES}")), Foreign);
+    assert_eq!(of(&format!("{PUTS} 8903 {TAKES}")), Near(-16));
+    assert_eq!(of(&format!("{PUTS} 890f {TAKES}")), Foreign);
+    // mov [0x404004], ebx; mov bx, [0x404000]; mov esi, [ecx]
+    assert_eq!(of(&format!("8d5df4 891d04404000 {TAKES}")), Foreign);
+    assert_eq!(of(&format!("{PUTS} 668b3500404000")), Foreign);
+    assert_eq!(of(&format!("{PUTS} 31c9 8b31")), Foreign);
+    // mov byte ptr [0x404001], 0 and mov dword ptr [0x403ffe], 0 write over part of it.
+    assert_eq!(of(&format!("{PUTS} c6050140400000 {TAKES}")), Foreign);
+    assert_eq!(of(&format!("{PUTS} c705fe3f400000000000 {TAKES}")), Foreign);
+    // lea eax, [ebp-12]; call; mov esi, eax
+    assert_eq!(of("8d45f4 gives 89c6"), Near(-16));
+    assert_eq!(of("8d45f4 known 89c6"), Foreign);
+    assert_eq!(of(&format!("{PUTS} 8d45f4 known 89c6")), Foreign);
+    assert_eq!(of("8d4df4 gives 89c6"), Foreign);
+    // sub esi, 4 and add esi, 4, with nothing of the frame in it
+    assert_eq!(of("83ee04"), Moved);
+    assert_eq!(of("83c604"), Foreign);
+}
+
+/// What an operation does to a register counts in the next blocks too, also when no address of the
+/// frame gets to it.
+#[test]
+fn what_was_done_to_a_pointer_goes_on_to_the_next_block() {
+    let edges = [vec![(1, false)], vec![(2, false)], vec![]];
+    let of = |first: &str, second: &str| {
+        let texts = [&format!("FRAME {first}"), second, "90"];
+        let point = study(&blocks(&texts, &edges), &[]).pop().unwrap();
+        point.unwrap().before[usize::from(ESI)]
+    };
+    assert_eq!(of("90", "90"), Foreign);
+    assert_eq!(of("90", "83ee04"), Moved);
+    let given = "8d5df4 891d00404000 8b3500404000";
+    assert_eq!(of(given, "83c604"), Near(-12));
+    // One path has an address of the frame, and the other has none.
+    let edges = [
+        vec![(1, false), (2, false)],
+        vec![(2, false)],
+        vec![(3, false)],
+        vec![],
+    ];
+    let texts = ["FRAME", given, "83c604", "90"];
+    let point = study(&blocks(&texts, &edges), &[]).pop().unwrap();
+    assert_eq!(point.unwrap().before[usize::from(ESI)], Near(-12));
+    // The path that goes by the block between adds 4, and the other one does not.
+    let edges = [vec![(1, false), (2, false)], vec![(2, false)], vec![]];
+    let texts = [&format!("FRAME {given}"), "83c604", "90"];
+    let point = study(&blocks(&texts, &edges), &[]).pop().unwrap();
+    assert_eq!(point.unwrap().before[usize::from(ESI)], Astray);
+}
+
+/// `fs:[0]` has the record of the function only where every path links it.
+#[test]
+fn the_first_record_is_known_where_every_path_links_it() {
+    let shows = |texts: &[&str], edges: &[Vec<(u32, bool)>]| {
+        let points = study(&blocks(texts, edges), &[]);
+        let mut after = points.iter().flatten().map(|point| point.after);
+        after.any(|after| matches!(after[usize::from(ESI)], Near(_)))
+    };
+    let is_known = |ways: &[(u32, bool)]| {
+        let edges = [
+            ways.to_vec(),
+            vec![(3, false), (4, true)],
+            vec![(3, false)],
+            vec![],
+            vec![],
+        ];
+        // sub esp, 12, the room of a record, and mov esi, fs:[0]
+        let texts = ["FRAME", "OPEN", "83ec0c", "648b3500000000", "90"];
+        shows(&texts, &edges)
+    };
+    assert!(is_known(&[(1, false)]));
+    assert!(!is_known(&[(1, false), (2, false)]));
+    assert!(!is_known(&[(2, false)]));
+    // The first block runs again with the record still linked, and with ESP as at the entry. The
+    // first time that it runs, the record is one of a caller.
+    let edges = [
+        vec![(1, false)],
+        vec![(2, false), (3, true)],
+        vec![(0, false)],
+        vec![],
+    ];
+    assert!(!shows(&["648b3500000000", "OPEN", "83c40c", "90"], &edges));
 }
 
 /// How far the addresses that left reach a position at the end of a program.
@@ -1080,7 +1209,7 @@ fn the_register_that_a_program_writes_through_has_its_class() {
             "lea eax, [ebp-4]; mov dword ptr [0x404f00], eax; mov eax, dword ptr [0x404f00]; mov dword ptr [eax], 9",
             "8d45fc a3004f4000 a1004f4000 c70009000000",
             EAX,
-            Foreign,
+            Near(-8),
         ),
     ];
     for &(name, text, reg, expected) in cases {
@@ -1281,13 +1410,15 @@ fn a_read_of_what_a_lost_push_left_is_told() {
     // of what a callee kept there, and one through a pointer of no known place, which gets no
     // answer.
     let local = "83ec10 c745e005000000";
-    for text in [
-        "lost 83c410 6a09 8d65d4 8b4de0",
-        "8d75e0 lost 83c410 known 8b1e",
-        "known 8d75e0 01c6 lost 83c410 6a09 8b0e",
+    // After the call it gives back the 16 bytes, whatever the call took.
+    for (text, given) in [
+        ("lost 83c410 6a09 8d65d4 8b4de0", false),
+        ("8d75e0 lost 83c410 known 8b1e", true),
+        ("known 8d75e0 01c6 lost 83c410 6a09 8b0e", true),
     ] {
         let point = last(&format!("{local} {text}"), -32);
-        assert!(point.exposed.lost && point.given <= -36, "{text}");
+        assert!(point.exposed.lost, "{text}");
+        assert_eq!(point.given > -36, given, "{text}");
     }
     for start in [
         "lost OPEN 8d65d8 c745e005000000 lost CLOSE",
@@ -1401,6 +1532,21 @@ fn a_position_whose_space_was_given_back_is_told() {
         ),
         ("OPEN; CLOSE", "OPEN CLOSE", -32, true),
         ("OPEN; CLOSE", "OPEN CLOSE", -28, false),
+        // The pops after a call that may take none of what was there.
+        ("call lost; pop ecx", "lost 59", -28, true),
+        ("call lost; pop ecx", "lost 59", -24, false),
+        ("call lost; pop ecx; pop ecx", "lost 59 59", -24, true),
+        ("call lost; call cleans", "lost cleans", -24, true),
+        ("call lost; call cleans", "lost cleans", -20, false),
+        ("call lost; push 1; pop ecx", "lost 6a01 59", -28, false),
+        ("call lost; push 1; pop ecx", "lost 6a01 59", -32, true),
+        ("push 1; call lost; pop ecx", "6a01 lost 59", -28, false),
+        (
+            "call lost; mov esp, ecx; pop ecx",
+            "lost 89cc 59",
+            -28,
+            false,
+        ),
         // What a callee removes is not given back.
         (
             "push 1; push 2; call cleans",
@@ -1427,6 +1573,57 @@ fn a_position_whose_space_was_given_back_is_told() {
 fn space_that_goes_back_to_an_unknown_place_is_not_told() {
     let cases: &[(&str, &str, i32)] = &[
         (
+            "OPEN; push 1; OPEN; call lost; CLOSE; push 9",
+            "OPEN 6a01 OPEN lost CLOSE 6a09",
+            -32,
+        ),
+        (
+            "push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9",
+            "6a05 6a00 64ff3500000000 lost CLOSE 6a09",
+            -4,
+        ),
+        (
+            "OPEN; call lost; OPEN; CLOSE; push 9",
+            "OPEN lost OPEN CLOSE 6a09",
+            -32,
+        ),
+        (
+            "call lost; lea esp, [ebp-40]; OPEN; call lost; OPEN; CLOSE; push 9",
+            "lost 8d65d8 OPEN lost OPEN CLOSE 6a09",
+            -32,
+        ),
+        ("add esp, eax", "01c4", -100),
+        ("and esp, -16", "83e4f0", -16),
+        ("mov esp, ebx", "89dc", 8),
+        (
+            "call lost; mov ebp, ebx; mov esp, ebp",
+            "lost 89dd 89ec",
+            -28,
+        ),
+    ];
+    for &(name, text, local) in cases {
+        let point = last(&format!("{text} 6a09"), local);
+        assert!(point.given <= i64::from(local) - 4, "{name}, {local}");
+        assert!(point.exposed.lost, "{name}");
+    }
+}
+
+/// A callee that loses ESP may take nothing, and what the function removes after it is then where it
+/// was before.
+#[test]
+fn space_that_goes_back_after_a_call_that_may_take_nothing_is_told() {
+    let cases: &[(&str, &str, i32)] = &[
+        (
+            "push 0; push 0; call lost; OPEN; lea esp, [ebp-40]; call lost; CLOSE; push 9",
+            "6a00 6a00 lost OPEN 8d65d8 lost CLOSE 6a09",
+            -32,
+        ),
+        (
+            "push 5; push 0; push dword ptr fs:[0]; OPEN; CLOSE; call lost; CLOSE; push 9",
+            "6a05 6a00 64ff3500000000 OPEN CLOSE lost CLOSE 6a09",
+            -32,
+        ),
+        (
             "push 5; call lost; pop ecx; push 9",
             "6a05 lost 59 6a09",
             -32,
@@ -1447,11 +1644,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             -29,
         ),
         (
-            "OPEN; push 1; OPEN; call lost; CLOSE; push 9",
-            "OPEN 6a01 OPEN lost CLOSE 6a09",
-            -32,
-        ),
-        (
             "OPEN; push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9",
             "OPEN 6a05 6a00 64ff3500000000 lost CLOSE 6a09",
             -44,
@@ -1459,11 +1651,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
         (
             "push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9; OPEN; CLOSE",
             "6a05 6a00 64ff3500000000 lost CLOSE 6a09 OPEN CLOSE",
-            -32,
-        ),
-        (
-            "push 5; push 0; push dword ptr fs:[0]; OPEN; CLOSE; call lost; CLOSE; push 9",
-            "6a05 6a00 64ff3500000000 OPEN CLOSE lost CLOSE 6a09",
             -32,
         ),
         (
@@ -1475,11 +1662,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             "push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9",
             "6a05 6a00 64ff3500000000 lost CLOSE 6a09",
             -32,
-        ),
-        (
-            "push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9",
-            "6a05 6a00 64ff3500000000 lost CLOSE 6a09",
-            -4,
         ),
         (
             "push 5; call lost; CLOSE; push 9",
@@ -1502,16 +1684,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             -20,
         ),
         (
-            "OPEN; call lost; OPEN; CLOSE; push 9",
-            "OPEN lost OPEN CLOSE 6a09",
-            -32,
-        ),
-        (
-            "call lost; lea esp, [ebp-40]; OPEN; call lost; OPEN; CLOSE; push 9",
-            "lost 8d65d8 OPEN lost OPEN CLOSE 6a09",
-            -32,
-        ),
-        (
             "call lost; OPEN; CLOSE; push 9",
             "lost OPEN CLOSE 6a09",
             -32,
@@ -1521,22 +1693,9 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             "lost OPEN CLOSE 83c404",
             -28,
         ),
-        ("add esp, eax", "01c4", -100),
-        ("and esp, -16", "83e4f0", -16),
-        ("mov esp, ebx", "89dc", 8),
-        (
-            "call lost; mov ebp, ebx; mov esp, ebp",
-            "lost 89dd 89ec",
-            -28,
-        ),
         (
             "push 0; push 0; call lost; add esp, 8; OPEN; lea esp, [ebp-40]; call lost; CLOSE; push 9",
             "6a00 6a00 lost 83c408 OPEN 8d65d8 lost CLOSE 6a09",
-            -32,
-        ),
-        (
-            "push 0; push 0; call lost; OPEN; lea esp, [ebp-40]; call lost; CLOSE; push 9",
-            "6a00 6a00 lost OPEN 8d65d8 lost CLOSE 6a09",
             -32,
         ),
         (
@@ -1547,7 +1706,11 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
     ];
     for &(name, text, local) in cases {
         let point = last(&format!("{text} 6a09"), local);
-        assert!(point.given <= i64::from(local) - 4, "{name}, {local}");
+        assert!(
+            point.given > i64::from(local) - 4,
+            "{name}, {local}, {}",
+            point.given
+        );
         assert!(point.exposed.lost, "{name}");
     }
 }
@@ -1584,6 +1747,9 @@ fn a_join_has_what_each_path_gave_back() {
     assert!(points.iter().flatten().all(|point| point.given == i64::MIN));
     // So does one that pops as much as it pushes, once ESP is not known.
     assert!(!given_back(&["FRAME lost", "6a00 59", "57"], &edges, -28));
+    // One that pops more gives back all of it.
+    assert!(given_back(&["FRAME lost", "59", "57"], &edges, 1_000));
+    assert!(!given_back(&["FRAME lost", "90", "57"], &edges, -28));
     // With a known one, what the pop gives back is what the push takes again.
     assert!(given_back(&["FRAME", "6a00 59", "90"], &edges, -32));
     assert!(!given_back(&["FRAME", "6a00 59", "90"], &edges, -28));
@@ -1613,7 +1779,8 @@ fn the_record_of_a_constructor_takes_nothing_from_its_body() {
     let body = end(2);
     assert_eq!(reach(&body.exposed), Reach::Spared);
     assert_eq!(body.exposed.positions & 0b11, 0b10);
-    assert_eq!(body.given, i64::MIN);
+    // The closing pops from where ESP was before the call at the highest.
+    assert_eq!(body.given, -32);
     assert!(body.exposed.lost);
     assert_eq!(body.after[usize::from(EBX)], Foreign);
     for block in [3, 4] {
@@ -1734,11 +1901,19 @@ fn the_exposure_lists_what_it_rests_on() {
     assert_eq!(of(&format!("{clear} 8d65dc")), abi);
 }
 
+/// No path of [`random_program`] without a loop that only raises ESP gets here.
+const FAR: i64 = 1_000;
+
 /// What is given back at the entry of each block, from walks in any order until nothing rises.
-fn space_slowly(solution: &Solution<'_>, random: &mut Random) -> Vec<i64> {
+fn space_slowly(solution: &Solution<'_>, random: &mut Random) -> Vec<Given> {
     let code = solution.code();
     let program = code.program;
-    let mut entry = vec![i64::MIN; program.blocks.len()];
+    let nothing = Given {
+        below: i64::MIN,
+        esp: i64::MIN,
+    };
+    let mut entry = vec![nothing; program.blocks.len()];
+    entry[program.entry as usize].esp = 0;
     let mut left = solution.reached();
     while !left.is_empty() {
         let block = left.swap_remove(random.below(left.len() as u64) as usize);
@@ -1748,8 +1923,18 @@ fn space_slowly(solution: &Solution<'_>, random: &mut Random) -> Vec<i64> {
             given = space::after(given, event);
         }
         for succ in program.succs(&program.blocks[block]) {
-            if given > entry[succ.target as usize] {
-                entry[succ.target as usize] = given;
+            let old = entry[succ.target as usize];
+            let esp = match given.esp {
+                _ if succ.exceptional => i64::MIN,
+                esp if esp > FAR => i64::MAX,
+                esp => esp,
+            };
+            let new = Given {
+                below: old.below.max(given.below),
+                esp: old.esp.max(esp),
+            };
+            if new != old {
+                entry[succ.target as usize] = new;
                 left = solution.reached();
             }
         }
@@ -1774,28 +1959,39 @@ impl Values for Cells {
         class
     }
 
-    fn map(&self, value: Class, map: Map) -> Class {
+    fn map(&mut self, value: Class, map: Map) -> Class {
         match (map, value) {
-            (Map::Used, Leftover) => Own,
+            (Map::Same, _) => value,
             (Map::Left, Own) => Leftover,
+            (Map::Left, _) => value,
+            (_, Leftover) => Own,
+            (Map::Add(more), Near(offset)) => Near(offset + more),
+            (Map::Add(..0) | Map::Move, Foreign) => Moved,
+            (Map::Move, Near(_)) => Astray,
             _ => value,
         }
     }
 
     fn join(&mut self, one: Class, other: Class) -> Class {
-        one.max(other)
+        match (one, other) {
+            (Near(one), Near(other)) if one != other => Astray,
+            _ => one.max(other),
+        }
     }
 
     fn read(&mut self, cells: RangeInclusive<i32>) -> Class {
-        let held = cells.filter_map(|cell| self.held.get(&cell).copied());
-        held.max().unwrap_or(Foreign)
+        cells.fold(Foreign, |all, cell| {
+            let held = self.held.get(&cell).copied();
+            self.join(all, held.unwrap_or_default())
+        })
     }
 
     fn write(&mut self, cells: RangeInclusive<i32>, value: Class) {
         for cell in cells {
-            let held = self.held.entry(cell).or_default();
-            self.rose |= value > *held;
-            *held = value.max(*held);
+            let old = self.held.get(&cell).copied().unwrap_or_default();
+            let new = self.join(old, value);
+            self.rose |= new != old;
+            self.held.insert(cell, new);
         }
     }
 }
@@ -1832,8 +2028,9 @@ fn classes_slowly(
         for succ in program.succs(&program.blocks[block]) {
             let exit = if succ.exceptional { handler() } else { exit };
             for (held, class) in entry[succ.target as usize].iter_mut().zip(exit) {
-                rose |= class > *held;
-                *held = class.max(*held);
+                let new = cells.join(*held, class);
+                rose |= new != *held;
+                *held = new;
             }
         }
         if rose {
@@ -1878,13 +2075,19 @@ fn expose_slowly(
 
 /// A program of the forms that the pass tells apart.
 pub(super) fn random_program(random: &mut Random) -> Sample {
-    const PIECES: [&str; 83] = [
+    const PIECES: [&str; 88] = [
+        // lea ebx, [ebp-12]; mov [0x404000], ebx; mov esi, [0x404000]; mov esi, fs:[0]; sub esi, 4.
+        "8d5df4 891d00404000 8b3500404000",
+        "8d5df4 891d00404000",
+        "8b3500404000",
+        "648b3500000000",
+        "83ee04",
         // A record at an unknown place and mov ebx, [ebp-32], one of a constructor that is taken
         // out, and lea eax, [ebp-16], a call that may give it back and mov ecx, [ebx-16].
         "lost OPEN 8b5de0",
         "CREATE known UNLINK",
-        "8d45f0 known 89c3 OPEN 8b4bf0",
-        "8d45f0 known 89c3 OPEN 8b4bf0",
+        "8d45f0 gives 89c3 OPEN 8b4bf0",
+        "8d45f0 gives 89c3 OPEN 8b4bf0",
         "CREATE",
         "CREATE",
         "UNLINK",
@@ -2056,12 +2259,15 @@ fn the_classes_and_the_exposure_do_not_depend_on_the_order() {
         }
         for block in solution.reached() {
             let given = space.entry(block);
-            count("something given back", i32::try_from(given).is_ok());
+            count("something given back", i32::try_from(given.below).is_ok());
+            count("raised without end", given.esp == i64::MAX);
+            let near = |class: &Class| matches!(class, Near(_));
+            count("near", classes.entry(block).iter().any(near));
         }
         count("shared", space.shared());
     }
     eprintln!("{seen:?}");
-    assert_eq!(seen.len(), 5);
+    assert_eq!(seen.len(), 7);
     assert!(seen.values().all(|&count| count > 150), "{seen:?}");
 }
 
@@ -2228,7 +2434,9 @@ fn the_records_and_the_space_pay_for_their_sorts_and_bytes() {
         let events: usize = (0..count).map(|at| solution.events.of(at).len()).sum();
         let ways = 2 * sample.program.succs.len();
         let units = (2 * count + ways + events) as u64 + sort_work(ways);
-        assert_eq!(meter.units, units);
+        // The lowest offset of ESP reads the events and then takes each block once here.
+        let lowest = (2 * count + events + sample.program.succs.len()) as u64;
+        assert_eq!(meter.units, units + lowest);
     }
 }
 

@@ -25,7 +25,7 @@
 //! # Cost
 //!
 //! Two walks over the operations and the events, one to count the graph and one to build it, and
-//! at most two visits of each edge. The first walk pays for each value before it joins it, and
+//! at most five visits of each edge. The first walk pays for each value before it joins it, and
 //! what it paid, but for the edges, is the most of any later walk. An edge is paid when it is visited.
 
 use std::ops::RangeInclusive;
@@ -35,9 +35,10 @@ use super::space::Space;
 use crate::cfg::{search_work, sort_work};
 use crate::dataflow::domain::{EAX, EBP, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Part};
 use crate::dataflow::effects::{StackDelta, UNKNOWN_CALL};
+use crate::dataflow::shown::Known;
 use crate::dataflow::solve::{Meter, Program};
 use crate::dataflow::state::spend;
-use crate::dataflow::transfer::{BinOp, NO_REG, Op, Src, View, thread_variables};
+use crate::dataflow::transfer::{BinOp, NO_REG, Op, Src, UnOp, View, thread_variables};
 use crate::locate::Exhaustion;
 use crate::semantics::notes::Note;
 use crate::sorting::sort_held;
@@ -48,6 +49,13 @@ pub(crate) enum Class {
     /// No address of the frame, or one that comes from an address that already left.
     #[default]
     Foreign,
+    /// The same, with something done to it that may take it below its block.
+    Moved,
+    /// The same as [`Class::Moved`], and by some path it is the address of the frame at this offset,
+    /// which came back as `dataflow::shown` says. The offset counts what was added since.
+    Near(i32),
+    /// The same, at more than one offset or at one that the code does not tell.
+    Astray,
     /// It may be an address of the frame that the function did not put there for anyone, as what
     /// the end of a record leaves in ECX and EDX. A callee that gets it does not use it.
     Leftover,
@@ -63,15 +71,35 @@ pub(crate) enum Map {
     Used,
     /// The value stays in a register that a call may change.
     Left,
+    /// [`Map::Used`], with this number added.
+    Add(i32),
+    /// [`Map::Used`], with anything else done to it.
+    Move,
 }
 
 impl Class {
     fn map(self, map: Map) -> Class {
         match (map, self) {
-            (Map::Used, Class::Leftover) => Class::Own,
+            (Map::Used | Map::Add(_) | Map::Move, Class::Leftover) => Class::Own,
             (Map::Left, Class::Own) => Class::Leftover,
+            (Map::Add(..0) | Map::Move, Class::Foreign) => Class::Moved,
+            (Map::Add(more), Class::Near(offset)) => Class::Near(offset.wrapping_add(more)),
+            (Map::Move, Class::Near(_)) => Class::Astray,
             _ => self,
         }
+    }
+
+    /// The least class over both.
+    pub(super) fn join(self, other: Class) -> Class {
+        match (self, other) {
+            (Class::Near(one), Class::Near(other)) if one != other => Class::Astray,
+            _ => self.max(other),
+        }
+    }
+
+    /// Whether it is no address of the frame but one that already left.
+    pub(in crate::dataflow) fn foreign(self) -> bool {
+        self < Class::Leftover
     }
 }
 
@@ -83,6 +111,8 @@ pub(crate) struct Code<'a> {
     /// The note of each operation.
     pub notes: &'a [Note],
     pub events: &'a Events,
+    /// The registers with an address of the frame that came back, by the operation.
+    pub shown: &'a [Known],
 }
 
 impl Code<'_> {
@@ -99,7 +129,7 @@ pub(crate) trait Values {
     /// Whether `units` of work are paid. The walk stops where they are not.
     fn pay(&mut self, units: u64) -> bool;
     fn class(&self, class: Class) -> Self::Of;
-    fn map(&self, value: Self::Of, map: Map) -> Self::Of;
+    fn map(&mut self, value: Self::Of, map: Map) -> Self::Of;
     fn join(&mut self, one: Self::Of, other: Self::Of) -> Self::Of;
     /// What the function may have written in `cells`.
     fn read(&mut self, cells: RangeInclusive<i32>) -> Self::Of;
@@ -182,6 +212,17 @@ pub(crate) fn walk<V: Values>(
 ) -> [V::Of; GPRS] {
     let mut rest = code.events.of(block);
     let block = &code.program.blocks[block];
+    let mut shown = code.shown;
+    if !shown.is_empty() {
+        if !values.pay(search_work(shown.len())) {
+            return regs;
+        }
+        let first = shown.partition_point(|known| {
+            spend(1);
+            known.op < block.first_op
+        });
+        shown = &shown[first..];
+    }
     for op in block.first_op..block.first_op + block.ops {
         let count = rest.iter().take_while(|event| event.op == op).count();
         let events = &rest[..count];
@@ -189,7 +230,13 @@ pub(crate) fn walk<V: Values>(
             break;
         }
         spend(1 + count as u64);
-        let (after, loaded) = step(code, shared, op as usize, events, &regs, values);
+        let (mut after, loaded) = step(code, shared, op as usize, events, &regs, values);
+        while let Some((known, others)) = shown.split_first()
+            && known.op == op
+        {
+            after[usize::from(known.reg)] = values.class(Class::Near(known.at));
+            shown = others;
+        }
         see(&Step {
             op,
             events,
@@ -216,7 +263,7 @@ fn step<V: Values>(
     let foreign = values.class(Class::Foreign);
     let own = values.class(Class::Own);
     let mut after = *before;
-    let used = |values: &V, reg: Gpr| values.map(before[usize::from(reg)], Map::Used);
+    let used = |values: &mut V, reg: Gpr| values.map(before[usize::from(reg)], Map::Used);
     // A partial write keeps a part of what was there.
     let set = |values: &mut V, after: &mut [V::Of; GPRS], reg: Gpr, whole: bool, value: V::Of| {
         let kept = after[usize::from(reg)];
@@ -244,7 +291,7 @@ fn step<V: Values>(
             loaded = values.join(loaded, more);
         }
     }
-    let value_of = |values: &V, src: Src| match src {
+    let value_of = |values: &mut V, src: Src| match src {
         Src::Reg(view) => used(values, view.reg),
         Src::Load(_) => loaded,
         // The word of a segment register is no address.
@@ -304,23 +351,49 @@ fn step<V: Values>(
             BinOp::And | BinOp::Or if src == Src::Reg(dst) => {}
             BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor => {
                 let (one, other) = (used(values, dst.reg), value_of(values, src));
-                after[usize::from(dst.reg)] = values.join(one, other);
+                let both = values.join(one, other);
+                let map = match (op, src) {
+                    (BinOp::Add, Src::Imm(number)) if whole(dst) => Map::Add(number as i32),
+                    (BinOp::Sub, Src::Imm(number)) if whole(dst) => {
+                        Map::Add(number.wrapping_neg() as i32)
+                    }
+                    _ => Map::Move,
+                };
+                after[usize::from(dst.reg)] = values.map(both, map);
             }
         },
         Op::Shift { dst, count, .. } => {
             let (one, other) = (used(values, dst.reg), value_of(values, count));
-            after[usize::from(dst.reg)] = values.join(one, other);
+            let both = values.join(one, other);
+            after[usize::from(dst.reg)] = values.map(both, Map::Move);
         }
-        Op::Unary { dst, .. } => after[usize::from(dst.reg)] = used(values, dst.reg),
+        Op::Unary { op, dst } => {
+            let map = match op {
+                UnOp::Inc if whole(dst) => Map::Add(1),
+                UnOp::Dec if whole(dst) => Map::Add(-1),
+                _ => Map::Move,
+            };
+            let value = used(values, dst.reg);
+            after[usize::from(dst.reg)] = values.map(value, map);
+        }
         Op::Lea {
-            dst, base, index, ..
+            dst,
+            base,
+            index,
+            disp,
+            ..
         } => {
             let mut value = foreign;
             for reg in [base, index].into_iter().filter(|&reg| reg != NO_REG) {
                 let part = used(values, reg);
                 value = values.join(value, part);
             }
-            after[usize::from(dst)] = value;
+            let map = if index == NO_REG {
+                Map::Add(disp as i32)
+            } else {
+                Map::Move
+            };
+            after[usize::from(dst)] = values.map(value, map);
         }
         Op::SetCond { .. } | Op::Ret { .. } => {}
         Op::Xchg { a, b } => {
@@ -405,8 +478,8 @@ fn measure(code: Code<'_>, meter: &mut dyn Meter) -> Result<Size, Exhaustion> {
     for block in code.reached() {
         let events = code.events.of(block);
         let block = &code.program.blocks[block];
-        meter.charge(u64::from(block.ops) + events.len() as u64)?;
-        spend(u64::from(block.ops) + events.len() as u64);
+        meter.charge(u64::from(block.ops) + 2 * events.len() as u64)?;
+        spend(u64::from(block.ops) + 2 * events.len() as u64);
         for event in events {
             match event.kind {
                 EventKind::Read { spot, size: bytes } => {
@@ -505,18 +578,18 @@ impl Values for &Classes {
         class
     }
 
-    fn map(&self, value: Class, map: Map) -> Class {
+    fn map(&mut self, value: Class, map: Map) -> Class {
         value.map(map)
     }
 
     fn join(&mut self, one: Class, other: Class) -> Class {
         spend(1);
-        one.max(other)
+        one.join(other)
     }
 
     fn read(&mut self, cells: RangeInclusive<i32>) -> Class {
         let held = &self.held[listed(&self.cells, &cells)];
-        held.iter().copied().max().unwrap_or_default()
+        held.iter().fold(Class::Foreign, |all, &one| all.join(one))
     }
 
     fn write(&mut self, _cells: RangeInclusive<i32>, _value: Class) {}
@@ -530,16 +603,30 @@ struct Term {
 }
 
 impl Term {
-    /// The first three nodes are the classes themselves.
+    /// The first nodes are the classes themselves, but for [`Class::Near`], which is the node of
+    /// [`Class::Near`] at 0 with its offset added.
     const fn class(class: Class) -> Term {
-        Term {
-            node: class as u32,
-            map: Map::Same,
-        }
+        let (node, map) = match class {
+            Class::Foreign => (0, Map::Same),
+            Class::Near(offset) => (NEAR, Map::Add(offset)),
+            Class::Moved => (1, Map::Same),
+            Class::Astray => (3, Map::Same),
+            Class::Leftover => (4, Map::Same),
+            Class::Own => (5, Map::Same),
+        };
+        Term { node, map }
     }
 }
 
-const CONSTANTS: [Class; 3] = [Class::Foreign, Class::Leftover, Class::Own];
+const NEAR: u32 = 2;
+const CONSTANTS: [Class; 6] = [
+    Class::Foreign,
+    Class::Moved,
+    Class::Near(0),
+    Class::Astray,
+    Class::Leftover,
+    Class::Own,
+];
 
 struct Edge {
     to: u32,
@@ -549,6 +636,9 @@ struct Edge {
 }
 
 const NONE: u32 = u32::MAX;
+
+/// How often a class may rise.
+const RISES: usize = CONSTANTS.len() - 1;
 
 /// The graph, or only its size while `first` is empty.
 struct Graph<'a> {
@@ -564,6 +654,9 @@ struct Graph<'a> {
     /// The first edge of each node.
     first: Vec<u32>,
     edges: Vec<Edge>,
+    /// The class of each node, and those whose edges are still to be visited since it rose.
+    classes: Vec<Class>,
+    raised: Vec<u32>,
 }
 
 impl<'a> Graph<'a> {
@@ -578,6 +671,17 @@ impl<'a> Graph<'a> {
             count: 0,
             first: Vec::new(),
             edges: Vec::new(),
+            classes: Vec::new(),
+            raised: Vec::new(),
+        }
+    }
+
+    fn raise(&mut self, node: u32, class: Class) {
+        let old = &mut self.classes[node as usize];
+        let new = old.join(class);
+        if new != *old {
+            *old = new;
+            self.raised.push(node);
         }
     }
 
@@ -602,6 +706,8 @@ impl<'a> Graph<'a> {
                 map: from.map,
                 next: std::mem::replace(first, self.edges.len() as u32),
             });
+            // A node that never rises gives this.
+            self.raise(to as u32, Class::Foreign.map(from.map));
         }
     }
 
@@ -653,13 +759,32 @@ impl Values for Graph<'_> {
         Term::class(class)
     }
 
-    fn map(&self, value: Term, map: Map) -> Term {
-        match (CONSTANTS.get(value.node as usize), map) {
-            (Some(class), _) => Term::class(class.map(map)),
-            (None, Map::Same) => value,
-            // The last one alone tells, whatever came before it.
-            (None, Map::Used | Map::Left) => Term { map, ..value },
+    fn map(&mut self, value: Term, map: Map) -> Term {
+        if let Some(class) = CONSTANTS.get(value.node as usize) {
+            return Term::class(class.map(value.map).map(map));
         }
+        let map = match (value.map, map) {
+            (_, Map::Same) => value.map,
+            (Map::Add(_) | Map::Move, Map::Used) | (Map::Move, Map::Add(_)) => value.map,
+            (Map::Add(one), Map::Add(other)) => Map::Add(one.wrapping_add(other)),
+            // What the call leaves and what was added before it are apart.
+            (Map::Add(_) | Map::Move, Map::Left) => {
+                if !self.pay(1) {
+                    return value;
+                }
+                spend(1);
+                let node = self.nodes;
+                self.nodes += 1;
+                self.edge(value, node);
+                return Term {
+                    node: node as u32,
+                    map,
+                };
+            }
+            // Otherwise the last one alone tells, whatever came before it.
+            _ => map,
+        };
+        Term { map, ..value }
     }
 
     fn join(&mut self, one: Term, other: Term) -> Term {
@@ -745,7 +870,7 @@ pub(crate) fn classes(
     let (nodes, count, work) = (graph.nodes, graph.count, graph.work);
     size.work = work - count as u64;
     meter.charge(work)?;
-    let bytes = nodes * (size_of::<u32>() + size_of::<Class>() + 2 * size_of::<u32>())
+    let bytes = nodes * (size_of::<u32>() + size_of::<Class>() + RISES * size_of::<u32>())
         + count * size_of::<Edge>()
         + blocks * size_of::<[Class; GPRS]>()
         + read.len() * size_of::<Class>();
@@ -753,32 +878,32 @@ pub(crate) fn classes(
     let mut graph = Graph::new(blocks, &read, &mut *meter);
     graph.first = vec![NONE; nodes];
     graph.edges = Vec::with_capacity(count);
+    // A node rises at most five times, and each time its edges are visited.
+    graph.classes = vec![Class::Foreign; nodes];
+    graph.raised = Vec::with_capacity(RISES * nodes);
+    for (node, class) in (0..).zip(CONSTANTS) {
+        graph.raise(node, class);
+    }
     graph.build(code, shared);
     debug_assert_eq!((graph.nodes, graph.count), (nodes, count));
     debug_assert_eq!(graph.work, work);
-    let mut classes = vec![Class::Foreign; nodes];
-    let mut raised = Vec::with_capacity(2 * nodes);
-    for (node, class) in CONSTANTS.into_iter().enumerate() {
-        classes[node] = class;
-        raised.push(node as u32);
-    }
-    // A node rises at most twice, and each time its edges are visited.
-    while let Some(node) = raised.pop() {
+    while let Some(node) = graph.raised.pop() {
         graph.meter.charge(1)?;
         spend(1);
-        let (class, mut next) = (classes[node as usize], graph.first[node as usize]);
-        while let Some(edge) = graph.edges.get(next as usize) {
+        let (class, mut next) = (graph.classes[node as usize], graph.first[node as usize]);
+        while let Some(&Edge {
+            to,
+            map,
+            next: after,
+        }) = graph.edges.get(next as usize)
+        {
             graph.meter.charge(1)?;
             spend(1);
-            let new = class.map(edge.map);
-            let old = &mut classes[edge.to as usize];
-            if new > *old {
-                *old = new;
-                raised.push(edge.to);
-            }
-            next = edge.next;
+            graph.raise(to, class.map(map));
+            next = after;
         }
     }
+    let classes = &graph.classes;
     let entry = |block| {
         let mut entry: [Class; GPRS] =
             std::array::from_fn(|reg| classes[Graph::register(block, reg)]);

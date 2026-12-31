@@ -17,6 +17,7 @@
 //! finds leads to another one, the second one answers all the others that the function has,
 //! however long the chain is.
 
+use super::changers::Followed;
 use super::{
     DEFINITIONS, DefSite, Defined, Definitions, Effect, FUNCTION, Gpr, Held, Id, PLACES, Solved,
     handler, operation, step_work,
@@ -27,7 +28,7 @@ use crate::dataflow::domain::{Arena, EAX, EBP, EDX, ESP, Kind, Part};
 use crate::dataflow::frame::cleanup::{Managed, ManagedType, Managing, TypeAt};
 use crate::dataflow::frame::{Decoded, Few, Leaf, LocalRead, LocalSite, LocalStats, StoredFrom};
 use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
-use crate::dataflow::solve::{Meter, Program, STEP_WORK};
+use crate::dataflow::solve::{Meter, Pointed, Program, STEP_WORK};
 use crate::dataflow::state::{State, spend};
 use crate::dataflow::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Segment, Src};
 use crate::dataflow::{
@@ -298,6 +299,10 @@ pub(crate) struct Closing {
     pub(crate) written: Vec<Written>,
     /// Where a value written there that is not known can come from.
     pub(crate) sources: Vec<TableSource>,
+    /// The loads of the list that rest on `NoAlias` and that a caller can change, with the
+    /// addresses of the arguments that do it.
+    pub(crate) changers: Vec<(DefSite, Pointed)>,
+    pub(super) followed: Followed,
 }
 
 const UNREAD: (u32, u32) = (u32::MAX, 0);
@@ -355,6 +360,11 @@ impl Closing {
         self.seen[id as usize / 64] & 1 << (id % 64) != 0
     }
 
+    /// The number of the definition at `at` of the list.
+    pub(super) fn id(&self, at: usize) -> Id {
+        self.ids[at]
+    }
+
     /// Puts `id` in the list, with its origin still to be found.
     fn need(&mut self, id: Id, site: DefSite, budget: &mut Budget) -> crate::Result<()> {
         budget.work(1)?;
@@ -399,40 +409,54 @@ pub(super) fn close(
     }
     // What the writes add only says what they are, so nothing goes past a lost place for it.
     read.find_writes(closing, meter)?;
-    if closing.touches.is_empty() {
-        return Ok(());
-    }
-    read.follow(&mut at, false, closing, wants, meter)?;
-    let mut questions = Vec::new();
-    meter
-        .budget
-        .parent_mut()
-        .allocate(&mut questions, found.len())?;
-    questions.extend(found.iter().enumerate().map(|(at, found)| {
-        let read = found.as_ref().map(|found| Reaching {
-            from: found.definitions,
-            values: found.values,
-        });
-        (asked(at), read)
-    }));
-    let mut asked = &questions[..];
-    let mut from = 0;
-    loop {
-        let known = closing.origins.len();
-        read.match_writes(from, asked, closing, meter)?;
+    if !closing.touches.is_empty() {
         read.follow(&mut at, false, closing, wants, meter)?;
-        // What a write leaves can have been read from an object too.
-        meter.charge((closing.origins.len() - known) as u64)?;
-        let mut added = closing.origins[known..].iter();
-        if !added.any(|(_, origin)| matches!(origin, Origin::Load { .. })) {
-            break;
-        }
-        (asked, from) = (&[], known);
+        read.list_written(&mut at, found, asked, closing, wants, meter)?;
     }
-    read.list_sources(closing, meter)
+    read.find_changers(closing, meter)
 }
 
 impl Read<'_> {
+    /// Fills `closing` with the last writes of what the answers and the list read, from what
+    /// [`Read::find_writes`] found.
+    fn list_written(
+        &self,
+        at: &mut usize,
+        found: &[Option<Defined>],
+        asked: impl Fn(usize) -> u32,
+        closing: &mut Closing,
+        wants: &mut Wants<'_>,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        let mut questions = Vec::new();
+        meter
+            .budget
+            .parent_mut()
+            .allocate(&mut questions, found.len())?;
+        questions.extend(found.iter().enumerate().map(|(at, found)| {
+            let read = found.as_ref().map(|found| Reaching {
+                from: found.definitions,
+                values: found.values,
+            });
+            (asked(at), read)
+        }));
+        let mut asked = &questions[..];
+        let mut from = 0;
+        loop {
+            let known = closing.origins.len();
+            self.match_writes(from, asked, closing, meter)?;
+            self.follow(at, false, closing, wants, meter)?;
+            // What a write leaves can have been read from an object too.
+            meter.charge((closing.origins.len() - known) as u64)?;
+            let mut added = closing.origins[known..].iter();
+            if !added.any(|(_, origin)| matches!(origin, Origin::Load { .. })) {
+                break;
+            }
+            (asked, from) = (&[], known);
+        }
+        self.list_sources(closing, meter)
+    }
+
     /// Finds the origins of the definitions of the list from `at` on, those that this adds
     /// included. With `past` it notes the lost loads.
     fn follow(
@@ -492,7 +516,7 @@ impl Read<'_> {
         Ok(first + Id::from(reg))
     }
 
-    fn block_of(&self, op: usize, meter: &mut FlowMeter<'_, '_>) -> Result<usize, Stop> {
+    pub(super) fn block_of(&self, op: usize, meter: &mut FlowMeter<'_, '_>) -> Result<usize, Stop> {
         meter.charge(search_work(self.program.blocks.len()))?;
         let after = self.program.blocks.partition_point(|block| {
             spend(1);
@@ -900,6 +924,7 @@ impl Read<'_> {
         let mut cx = Cx {
             summaries: &self.program.summaries,
             keys: &self.solution.keys,
+            changes: &self.solution.changes,
             arena: Arena::Reading(&self.solution.sets),
             pay: &mut pay,
             ranks: None,
@@ -1166,7 +1191,7 @@ impl Position {
 
 /// What `op` reads when it loads a whole dword through a register that can have an address of the
 /// frame.
-fn of_frame(op: &Op) -> Option<Mem> {
+pub(super) fn of_frame(op: &Op) -> Option<Mem> {
     let Op::Move {
         src: Src::Load(mem),
         ..

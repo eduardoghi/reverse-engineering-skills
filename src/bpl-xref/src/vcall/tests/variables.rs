@@ -848,8 +848,8 @@ fn a_quota_in_the_uses_leaves_every_first_answer() {
             "{}",
             whole[1].0
         );
-        let refused = refusing(&["indexed-owners", "called-start", "declared-types"]).accepted;
-        let (first, _, before) = run(free, refused);
+        let refused_ones = refusing(&["indexed-owners", "called-start", "declared-types"]).accepted;
+        let (first, _, before) = run(free, refused_ones);
         assert_ne!(whole[1], first[1]);
         assert_ne!(whole[0], first[0]);
         for (all, by) in [(used.work, true), (used.memory_bytes, false)] {
@@ -869,18 +869,25 @@ fn a_quota_in_the_uses_leaves_every_first_answer() {
             };
             assert!(refused < all, "{refused} {all}");
             let mut unread = 0;
-            // The first answers fit in all of these.
+            let mut short = 0;
             let step = ((all - refused) / 700).max(1) as usize;
             for limit in (refused..all).step_by(step).chain([all]) {
                 let (cut, report, _) = run(limits(limit), accepted);
-                assert_eq!(report.incomplete.sites, 0, "{limit}");
+                if report.incomplete.sites != 0 {
+                    // What the flows may keep at a time depends on the quota too, and the first
+                    // answers do not fit in all of it either.
+                    let (_, first, _) = run(limits(limit), refused_ones);
+                    assert_ne!(first.incomplete.sites, 0, "{limit}");
+                    short += 1;
+                    continue;
+                }
                 for ((cut, whole), first) in cut.iter().zip(&whole).zip(&first) {
                     unread += u32::from(is_first(cut, whole, first, json));
                 }
                 assert!(cut[2].1.is_none(), "{limit}");
                 assert_eq!(limit == all, report.unread.sites == 0, "{limit}");
             }
-            assert!(unread > 20, "{unread}");
+            assert!(unread > 20 && short < 20, "{unread} {short}");
         }
     }
 }

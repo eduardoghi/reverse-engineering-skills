@@ -25,8 +25,8 @@ use crate::cfg::{
 use crate::dataflow::points::Located;
 use crate::dataflow::{
     Asked, Closing, DataflowResult, Defined, DefinitionBuffers, Definitions, DegradeCause, EAX,
-    FlowEvidence, GPRS, Gpr, Hypothesis, HypothesisSet, Listing, Past, Positions, Reaching,
-    Solution, Unobserved, Wants, most_loads,
+    FlowEvidence, GPRS, Gpr, Hypothesis, HypothesisSet, Listing, Past, Pointed, Positions,
+    Reaching, Solution, Unobserved, Wants, most_loads,
 };
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -318,9 +318,18 @@ pub(crate) fn trace_function(
             origins,
             written,
             sources,
+            changers,
             ..
         } = &mut buffers.closing;
-        run = (buffers.trace).refill(first.function, asked, origins, (written, sources), budget);
+        run = buffers.trace.refill(
+            first.function,
+            &points.given,
+            changers,
+            asked,
+            origins,
+            (written, sources),
+            budget,
+        );
     }
     Ok(
         run.map_err(|error| {
@@ -466,6 +475,22 @@ fn define(
     };
     let image = tables.image;
     let program = solution.program();
+    points.given.clear();
+    if list.is_some() {
+        let base = tables.image.image_base().0;
+        let each = 1 + search_work(flow.calls.len());
+        let paid = cfg.parent_mut().work(queries.len() as u64 * each);
+        let grown = paid.and_then(|()| grow(cfg.parent_mut(), &mut points.given, queries.len()));
+        if let Err(error) = grown {
+            return refused(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+        }
+        points
+            .given
+            .extend(queries.iter().map(|query| match query.point {
+                Point::Before(site) => solution.given_at(flow, (site.0 - base) as u32),
+                _ => Pointed::default(),
+            }));
+    }
     let stats = &mut session.locals;
     let effects = &session.effects;
     let types = |at| managed_type(image, tables.imports, at);

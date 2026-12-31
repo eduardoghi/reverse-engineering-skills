@@ -45,7 +45,7 @@ listed! {
         NoAlias = "no-alias",
         /// The RTL routine that runs a handler of an exception frame gives it the
         /// word that the function pushed as its EBP when it opened the frame, and
-        /// nothing changed that word. `TryFinallyExit` runs the finally body with
+        /// nothing that the code does not show changed that word. `TryFinallyExit` runs the finally body with
         /// the EBP of its caller, so the function also reaches it with the EBP
         /// that the frame saved. Only a routine known by its name, or by its bytes
         /// up to where it gives control to the handler, has it.

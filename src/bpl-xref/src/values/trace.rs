@@ -13,7 +13,7 @@ use super::definition::{DefEvidence, DefinitionQuery};
 use crate::abi::Target;
 use crate::cfg::search_work;
 use crate::dataflow::{
-    DefSite, DegradeCause, HypothesisSet, Origin, Reaching, Reader, TableSource, Written,
+    DefSite, DegradeCause, HypothesisSet, Origin, Pointed, Reaching, Reader, TableSource, Written,
 };
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -46,6 +46,9 @@ pub enum Refusal {
 pub struct Trace {
     function: Va,
     asked: Vec<std::result::Result<AskedValue, Refusal>>,
+    given: Vec<Pointed>,
+    /// By the definition, in order, with only the loads that have some.
+    changers: Vec<(DefSite, Pointed)>,
     /// In order and without repetition.
     origins: Vec<(DefSite, Origin)>,
     /// By what reads there.
@@ -86,6 +89,8 @@ impl Trace {
         Self {
             function: Va(0),
             asked: Vec::new(),
+            given: Vec::new(),
+            changers: Vec::new(),
             origins: Vec::new(),
             written: Vec::new(),
             sources: Vec::new(),
@@ -94,20 +99,29 @@ impl Trace {
 
     /// Takes the place of the list before with `origins`, one for each definition in it, and
     /// `written` with `sources`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn refill(
         &mut self,
         function: Va,
+        given: &[Pointed],
+        changers: &mut Vec<(DefSite, Pointed)>,
         asked: impl ExactSizeIterator<Item = std::result::Result<AskedValue, Refusal>>,
         origins: &mut Vec<(DefSite, Origin)>,
         (written, sources): (&mut Vec<Written>, &mut Vec<TableSource>),
         budget: &mut Budget,
     ) -> Result<()> {
         budget.sort(origins.len())?;
+        budget.sort(changers.len())?;
         budget.work(asked.len() as u64)?;
         self.function = function;
         self.asked.clear();
         super::grow(budget, &mut self.asked, asked.len())?;
         self.asked.extend(asked);
+        std::mem::swap(&mut self.changers, changers);
+        sort_by_key(&mut self.changers, budget, |&(site, _)| site)?;
+        self.given.clear();
+        super::grow(budget, &mut self.given, given.len())?;
+        self.given.extend_from_slice(given);
         std::mem::swap(&mut self.origins, origins);
         sort_by_key(&mut self.origins, budget, |&(site, _)| site)?;
         std::mem::swap(&mut self.written, written);
@@ -129,6 +143,8 @@ impl Trace {
         let mut trace = Self::empty();
         trace.refill(
             function,
+            &[],
+            &mut Vec::new(),
             asked.into_iter().map(Ok),
             &mut origins,
             (&mut Vec::new(), &mut Vec::new()),
@@ -183,6 +199,22 @@ impl Trace {
     /// The registers asked, in the order of the questions.
     pub fn asked(&self) -> &[std::result::Result<AskedValue, Refusal>] {
         &self.asked
+    }
+
+    /// The arguments whose address the callee receives, for the question at `at` right before a
+    /// call.
+    pub(crate) fn given(&self, at: usize) -> Pointed {
+        self.given.get(at).copied().unwrap_or_default()
+    }
+
+    /// The addresses that deny what `site`, a load, finds when a caller gives one of them.
+    pub(crate) fn changers(&self, site: DefSite, budget: &mut Budget) -> Result<Pointed> {
+        if self.changers.is_empty() {
+            return Ok(Pointed::NONE);
+        }
+        budget.work(search_work(self.changers.len()) + 1)?;
+        let at = self.changers.binary_search_by_key(&site, |&(of, _)| of);
+        Ok(at.map_or(Pointed::NONE, |at| self.changers[at].1))
     }
 
     /// Every definition that an answer can need, in order.
