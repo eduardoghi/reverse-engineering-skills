@@ -25,6 +25,7 @@ use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
 use crate::interrupt::{self, Hold};
 use crate::layout::Method;
+use crate::limits;
 use crate::output::{Output, fold_char, utf16};
 use crate::report::{
     FILE_DEST, FILE_DONTVERIFY, complain_after_end, complain_unused, is_uninstaller,
@@ -885,7 +886,7 @@ pub fn extract(
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
     let plan = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &plan.jobs)?;
-    let threads = threads.min(chunks.len());
+    let threads = limits::threads(threads.min(chunks.len()), MEMORY);
     // Until the staging folder is gone, a signal doesn't end the program by itself.
     let held = Hold::new(&INTERRUPTED);
     let staging = staging_folder(&root.path).map_err(at(&root.path))?;

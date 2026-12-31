@@ -1482,6 +1482,20 @@ fn descriptors_that_threads_run_out_of_are_enough_for_one() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_limit_on_the_address_space_takes_threads_away() {
+    let data = many(64, 1 << 16);
+    // In KiB. The first leaves no room for a thread, and the second for a few.
+    for space in ["-v 200000", "-v 600000"] {
+        let limit = ulimit(space);
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, left) = extract_under("space", &limit, &data, "64");
+        assert_eq!(code, Some(1), "{space} {message}");
+        assert_eq!(left.len(), 64, "{space}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn memory_that_the_system_refuses_is_not_damage_in_the_installer() {
     const SIZE: usize = 1 << 25;
     // Stored pieces of 64 KiB in LZMA2, after the property for a dictionary of 32 MiB.
