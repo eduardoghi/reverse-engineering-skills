@@ -76,6 +76,10 @@ impl ObjectReader<'_, '_, '_> {
                     bytes.take(at);
                     Some(self.is_table(image, at, alts, budget)?)
                 }
+                &WrittenValue::Number(number) => {
+                    bytes.take(number);
+                    Some(false)
+                }
                 &WrittenValue::Later { number, size } => {
                     bytes.take_any(number, size);
                     continue;

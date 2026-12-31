@@ -207,6 +207,15 @@ fn anything_else_in_the_place_of_the_table_denies_the_class_of_the_object() {
         // mov dword [eax], 0x401000
         after(&[Bytes(&[0xc7, 0x00, 0x00, 0x10, 0x40, 0x00])])
     });
+    assert_denied("a number, after a load that can have a table", |_| {
+        // mov ecx, [edx+ebx*4]; mov dword [eax], 0
+        after(&[Bytes(&[0x8b, 0x0c, 0x9a, 0xc7, 0x00, 0, 0, 0, 0])])
+    });
+    assert_denied("a number, with the table at hand", |cells| {
+        // mov ecx, address; mov dword [eax], 0
+        let zero = Bytes(&[0xc7, 0x00, 0, 0, 0, 0]);
+        after(&[Address(0xb9, cells.vmts[0]), zero])
+    });
     assert_denied("a value with too many definitions", |cells| {
         // mov ecx, address; four times test edx, edx; je past; mov ecx, another one. Then
         // mov [eax], ecx.

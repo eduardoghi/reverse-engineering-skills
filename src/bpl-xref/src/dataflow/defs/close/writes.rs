@@ -64,8 +64,10 @@ pub enum Reader {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WrittenValue {
-    /// A number that is an address of the image, or that the code calculated.
+    /// A number that is an address of the image, or can be one, or that the code calculated.
     Address(u32),
+    /// A number that the image says to be no address of it.
+    Number(u32),
     /// What a register had. Its definitions are in the list.
     Register(Reaching),
     /// Nothing that can be told, or not one whole dword at the start of the object.
@@ -953,8 +955,12 @@ impl Read<'_> {
         };
         let from = match written {
             _ if is_whole && matches!(self.program.ops[op], Op::Pop { .. }) => None,
-            Some(Src::Imm(value)) if is_whole && self.is_address(op, meter)? => {
-                return Ok(Some(WrittenValue::Address(value)));
+            Some(Src::Imm(value)) if is_whole => {
+                let is_none = self.relocations.required() == Some(true);
+                return Ok(Some(match is_none && !self.is_address(op, meter)? {
+                    true => WrittenValue::Number(value),
+                    false => WrittenValue::Address(value),
+                }));
             }
             Some(Src::Reg(view)) if is_whole && view.part == Part::Full => Some(view.reg),
             _ => return Ok(Some(WrittenValue::Unknown)),

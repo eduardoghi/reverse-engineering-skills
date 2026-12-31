@@ -880,8 +880,11 @@ any table, so it denies nothing. One that the function calculates in a way that 
 only be a table that it has at hand. So it denies the class when nothing in the function gives the
 table of one that the object may have, which is its address in the code, a dword of the file that has
 it, or a load before the write that may be of the first dword of an object. A write of part of the
-dword counts as such a value too, and so do two changes in place that undo each other. The list has
-these writes (`Trace::written` and `Trace::sources`), and only of a flow that shows every way.
+dword counts as such a value too, and so do two changes in place that undo each other. So does a
+copy that goes through a register that is not a general one, as by `movd`, `movq` or `fild`, and one
+that calculations give back as it was, as two `bswap` do. An object whose own table is put back that
+way may lose its class. The list has these writes (`Trace::written` and `Trace::sources`), and only
+of a flow that shows every way.
 
 What holds only under a hypothesis denies nothing, since one supposition cannot deny another. So the
 type stays when one way has no such write, when the address may be the table of a class that was not
