@@ -35,7 +35,7 @@ if os.name == "nt":
     import msvcrt
     from ctypes import wintypes
 
-    from test_hsp_extract import WindowsFiles
+    from test_hsp_extract import CREATED, WindowsFiles
 
     DISPOSABLE = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     LIMIT = 60  # seconds, only so that a test that goes wrong doesn't hang
@@ -399,6 +399,26 @@ if os.name == "nt":
             self.assertEqual(self.file.read_bytes(), OLD)
             self.assertEqual(metadata(self.file), before)
             self.assert_no_leftover()
+
+        def test_new_file_has_the_creation_time_before_it_is_in_place(self):
+            """The Python code in the test process, to look right before the rename. NTFS can give a name that is taken
+            again the creation time that it had, which would hide a time that wasn't given."""
+            self.file.write_bytes(OLD)
+            self.created(self.file, CREATED)
+            born = os.stat(self.file).st_birthtime_ns
+            api = hsp.windows_api()
+            seen = []
+
+            def rename(found, information, *arguments):
+                if information == hsp.FILE_RENAME_INFO_EX:
+                    seen.append(os.stat(next(self.out.glob(".hsp-unpack-*.part"))).st_birthtime_ns)
+                return api.SetFileInformationByHandle(found, information, *arguments)
+
+            changed = type(api)(**{**vars(api), "SetFileInformationByHandle": rename})
+            with mock.patch.object(hsp, "windows_api", lambda: changed):
+                code, _, err = self.inside()
+            self.assertEqual(code, 0, err)
+            self.assertEqual(seen, [born])
 
         def test_file_with_an_empty_access_list_is_refused(self):
             self.file.write_bytes(OLD)
