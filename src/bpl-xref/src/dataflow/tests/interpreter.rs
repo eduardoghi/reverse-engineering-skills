@@ -129,14 +129,14 @@ fn checked(update: impl FnOnce(&mut Checked)) {
     });
 }
 
-pub(super) struct Random(pub(super) u64);
+pub(in crate::dataflow) struct Random(pub(in crate::dataflow) u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
         xorshift(&mut self.0)
     }
 
-    pub(super) fn below(&mut self, n: u64) -> u64 {
+    pub(in crate::dataflow) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 

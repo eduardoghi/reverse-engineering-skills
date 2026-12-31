@@ -82,7 +82,29 @@ fn the_costs_of_what_a_body_leaves() {
         work(&[NUMBER, ONE, RET]),
         work(&[NUMBER, ONE, OTHER, RET]),
     ];
-    assert_eq!(costs, [(0, 13), (0, 15), (1, 42), (2, 60)]);
+    assert_eq!(costs, [(0, 13), (0, 15), (1, 48), (2, 82)]);
+}
+
+/// A body may write in many places, and each write is paid for by the searches of the places and
+/// not by every one of them.
+#[test]
+fn the_cost_of_a_write_does_not_grow_with_the_places() {
+    let work = |count: u32| {
+        // mov dword [eax+disp], 5
+        let store = |at: u32| [&[0xc7, 0x80][..], &(4 * at).to_le_bytes(), &[5, 0, 0, 0]].concat();
+        let stores: Vec<Vec<u8>> = (0..count).map(store).collect();
+        let code: Vec<&[u8]> = stores
+            .iter()
+            .map(Vec::as_slice)
+            .chain([&[0xc3][..]])
+            .collect();
+        left_by(&[&code], &[vec![]]).1 / u64::from(count)
+    };
+    // Past 512 there are no more places.
+    for count in [512, 1024, 4096] {
+        let each = work(count);
+        assert!(each < 128, "{count} writes, {each} units each");
+    }
 }
 
 /// A handler may start before any write of the block that it guards, so what that block leaves is

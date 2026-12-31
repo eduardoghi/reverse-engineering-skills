@@ -18,7 +18,7 @@ mod defs;
 mod engine;
 mod exposure;
 mod frame;
-mod interpreter;
+pub(super) mod interpreter;
 mod lattice;
 mod locals;
 mod order;

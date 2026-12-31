@@ -22,7 +22,7 @@
 use super::domain::{Arena, EAX, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::solve::{JOIN_WORK, STEP_WORK, charge_budget};
-use super::state::{Keys, State, search_work};
+use super::state::{Keys, State, search_work, spend};
 use super::transfer::{self, Also, Cx, Mem, NO_REG, Op, Place as Spot, Src, UNKNOWN_BASE, View};
 use super::{CallSummary, CfgBudget, Exhaustion, FaultSite, Program, StackDelta};
 use crate::cfg::{CfgResource, sort_work};
@@ -160,20 +160,64 @@ struct Touch {
     record: Option<u32>,
 }
 
-impl Touch {
-    /// What it does to the dword at `place`: nothing, or to leave a known value there or another.
-    fn on(&self, place: Place) -> Option<Option<u32>> {
-        let Some(own) = self.place.filter(|own| own.base == place.base) else {
-            return Some(None);
+/// What an operation does to the places, which are in the order of their base and distance.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reach {
+    block: u32,
+    /// The places of its base. It may change every other one.
+    own: (u16, u16),
+    /// Of those, the ones that it changes.
+    near: (u16, u16),
+    /// The one where it leaves a known value.
+    known: Option<u16>,
+}
+
+impl Reach {
+    fn of(touch: &Touch, places: &[Place]) -> Self {
+        let block = touch.block;
+        let Some(at) = touch.place else {
+            return Self {
+                block,
+                ..Self::default()
+            };
         };
-        let (one, other) = (i64::from(own.disp), i64::from(place.disp));
-        let apart = one + i64::from(self.size) <= other || other + 4 <= one;
-        if apart && self.size != 0 {
-            None
-        } else if one == other {
-            Some(self.value)
-        } else {
-            Some(None)
+        let before = |disp: i64| {
+            let least = |place: &Place| (place.base, i64::from(place.disp)) < (at.base, disp);
+            places.partition_point(|place| {
+                spend(1);
+                least(place)
+            }) as u16
+        };
+        let disp = i64::from(at.disp);
+        let own = (before(i64::MIN), before(i64::MAX));
+        let near = match touch.size {
+            0 => own,
+            size => (before(disp - 3), before(disp + i64::from(size))),
+        };
+        let known = touch
+            .value
+            .map(|_| before(disp))
+            .filter(|&found| places.get(usize::from(found)) == Some(&at));
+        Self {
+            block,
+            own,
+            near,
+            known,
+        }
+    }
+
+    /// Does it to `kept`, which has the places from `first` on.
+    fn apply(&self, kept: &mut Kept, first: usize) {
+        let bits = |(from, to): (u16, u16)| {
+            let below = |end: u16| match usize::from(end).saturating_sub(first) {
+                BATCH.. => u64::MAX,
+                end => (1 << end) - 1,
+            };
+            below(to) & !below(from)
+        };
+        kept.touch(!bits(self.own) | bits(self.near), false);
+        if let Some(at) = self.known {
+            kept.touch(bits((at, at + 1)), true);
         }
     }
 }
@@ -196,6 +240,8 @@ pub(super) fn left(
     let blocks = program.blocks.len() * (size_of::<Kept>() + size_of::<u32>());
     let room = stores * (size_of::<Touch>() + size_of::<Place>());
     let room = room + blocks + program.ops.len() * size_of::<u32>();
+    let each = size_of::<Option<Option<u32>>>() + size_of::<(Place, Option<u32>)>();
+    let room = room + stores * size_of::<Reach>() + stores.min(PLACES) * each;
     budget
         .reserve_temp(room as u64)
         .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
@@ -239,23 +285,54 @@ pub(super) fn left(
         let mut left = Left::NOTHING;
         left.cut = (places.len() > PLACES).then_some(CEILING);
         places.truncate(PLACES);
-        for places in places.chunks(BATCH) {
-            // Once to join the paths and once to list what is left.
-            charge_budget(budget, 2 * (places.len() * touched.len()) as u64)?;
-            let mut blocks = vec![Kept::default(); program.blocks.len()];
-            for touch in &touched {
-                let block = &mut blocks[touch.block as usize];
-                for (at, &place) in places.iter().enumerate() {
-                    if let Some(value) = touch.on(place) {
-                        block.touch(1 << at, value.is_some());
-                    }
-                }
+        charge_budget(budget, sort_work(places.len()))?;
+        places.sort_unstable_by_key(|place| (place.base, place.disp));
+        // The five searches of each one, and what it does to the places of a batch.
+        let batches = places.len().div_ceil(BATCH) as u64;
+        let each = 5 * search_work(places.len()) + batches;
+        charge_budget(budget, each * touched.len() as u64)?;
+        let mut reaches = Vec::with_capacity(stores);
+        // What the writes of a known value leave in each one, `Some(None)` when it is not the same,
+        // whether or not each write reaches a return.
+        let mut values: Vec<Option<Option<u32>>> = vec![None; places.len()];
+        for touch in &touched {
+            let reach = Reach::of(touch, &places);
+            if let Some(at) = reach.known {
+                let value = &mut values[usize::from(at)];
+                *value = Some(
+                    touch
+                        .value
+                        .filter(|_| value.is_none_or(|one| one == touch.value)),
+                );
             }
-            let kept = kept(budget, program, states, blocks, places.len())?;
-            settle(&touched, places, kept, &mut left);
-            if left.cut.is_some() && left.count != 0 {
+            reaches.push(reach);
+        }
+        let mut found: Vec<(Place, Option<u32>)> = Vec::with_capacity(places.len());
+        for (batch, some) in places.chunks(BATCH).enumerate() {
+            let first = batch * BATCH;
+            let mut blocks = vec![Kept::default(); program.blocks.len()];
+            for reach in &reaches {
+                reach.apply(&mut blocks[reach.block as usize], first);
+            }
+            let kept = kept(budget, program, states, blocks, some.len())?;
+            let left = (0..some.len()).filter(|at| kept >> at & 1 != 0);
+            found.extend(left.map(|at| (some[at], values[first + at].flatten())));
+        }
+        charge_budget(budget, sort_work(found.len()))?;
+        found.sort_unstable_by_key(|(place, _)| place.order());
+        for (place, value) in found {
+            let count = usize::from(left.count);
+            debug_assert!(count == 0 || left.base == place.base);
+            left.base = place.base;
+            if count == MOST_LEFT {
+                left.cut = Some(CEILING);
                 break;
             }
+            left.writes[count] = Write {
+                disp: place.disp,
+                value,
+            };
+            left.count += 1;
         }
         Ok(left)
     })();
@@ -567,31 +644,6 @@ fn kept(
     Ok(left.unwrap_or(0))
 }
 
-/// Adds to `left` the writes of the places of `kept`. A place has every value that some write leaves
-/// in it, whether or not that one reaches a return.
-fn settle(touched: &[Touch], places: &[Place], kept: u64, left: &mut Left) {
-    for (at, &place) in places.iter().enumerate() {
-        if kept >> at & 1 == 0 {
-            continue;
-        }
-        let count = usize::from(left.count);
-        debug_assert!(count == 0 || left.base == place.base);
-        left.base = place.base;
-        if count == MOST_LEFT {
-            left.cut = Some(CEILING);
-            return;
-        }
-        let writes = touched.iter().filter(|touch| touch.place == Some(place));
-        let mut values = writes.filter_map(|touch| touch.value);
-        let first = values.next();
-        left.writes[count] = Write {
-            disp: place.disp,
-            value: first.filter(|&first| values.all(|value| value == first)),
-        };
-        left.count += 1;
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// How many places of the frame of a caller were found.
@@ -695,4 +747,77 @@ pub(crate) fn written(
     #[cfg(test)]
     LEFT_PLACES.with(|count| count.set(count.get() + out.writes.iter().flatten().count()));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataflow::tests::interpreter::Random;
+
+    /// What `touch` does to the dword at `place`, read from the two alone. That is nothing, or to
+    /// leave a known value there or another.
+    fn on(touch: &Touch, place: Place) -> Option<bool> {
+        let Some(own) = touch.place.filter(|own| own.base == place.base) else {
+            return Some(false);
+        };
+        let written = i64::from(own.disp)..i64::from(own.disp) + i64::from(touch.size);
+        let dword = i64::from(place.disp)..i64::from(place.disp) + 4;
+        let apart = written.end <= dword.start || dword.end <= written.start;
+        match apart && touch.size != 0 {
+            true => None,
+            false => Some(own == place && touch.value.is_some()),
+        }
+    }
+
+    #[test]
+    fn the_places_of_a_write_are_the_ones_that_it_reaches() {
+        let bases = [
+            Received::Register(EAX),
+            Received::Argument(4),
+            Received::Record,
+        ];
+        let mut random = Random(7);
+        let mut seen = [0; 3];
+        for round in 0..300 {
+            let ends = [i32::MIN, -8, i32::MAX - 90];
+            let mut place = || Place {
+                base: bases[random.below(3) as usize],
+                disp: ends[random.below(3) as usize] + random.below(90) as i32,
+            };
+            let mut places: Vec<Place> = (0..1 + round % 150).map(|_| place()).collect();
+            let touches: Vec<Touch> = (0..40)
+                .map(|at| {
+                    let place = if at % 2 == 0 {
+                        places[at % places.len()]
+                    } else {
+                        place()
+                    };
+                    let size = [0, 1, 2, 4, 4, 8, 32][at % 7];
+                    Touch {
+                        block: 0,
+                        place: (at % 13 != 12).then_some(place),
+                        size,
+                        value: (size == 4 && places.contains(&place)).then_some(5),
+                        record: None,
+                    }
+                })
+                .collect();
+            places.sort_unstable_by_key(|place| (place.base, place.disp));
+            places.dedup();
+            for touch in &touches {
+                let reach = Reach::of(touch, &places);
+                for (batch, some) in places.chunks(BATCH).enumerate() {
+                    let mut kept = Kept::default();
+                    reach.apply(&mut kept, batch * BATCH);
+                    for (bit, &place) in some.iter().enumerate() {
+                        let has = |bits: u64| bits >> bit & 1 != 0;
+                        let told = has(kept.touched).then(|| has(kept.known));
+                        assert_eq!(told, on(touch, place), "{touch:?} at {place:?}");
+                        seen[told.map_or(0, |known| 1 + usize::from(known))] += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 1000), "{seen:?}");
+    }
 }
