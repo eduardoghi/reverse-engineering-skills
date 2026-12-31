@@ -3288,6 +3288,22 @@ interface of the files, so such a call has candidates and no target.
 - A site that is not such a call gets an error of its own, also after a quota ended, which is
   an answer.
 
+#### What only the Python command follows
+
+The `vcall` of the Python command also looks for the class of an object in these places, and this
+one does not:
+
+- a field of a record whose address the caller passes, by what the caller stored in it;
+- a field that the RTTI does not describe, by what the code of the files stores in it;
+- what a function gives back, by the value that it leaves in EAX at each `ret`;
+- an interface that `@IntfCopy`, `@IntfCast` or a function puts in a variable;
+- a variable of the function after a call of a nested procedure, by what that procedure does to it.
+
+The answer here is then a `candidate` with every class that has the slot, and `missing` has
+`object-type`, or it is `unknown` when the flow states nothing. These places are left for later and
+not dropped. The Python command shows the steps that give the class and not what they suppose, so
+check in the code a class that only it gives.
+
 ### Fingerprints
 
 `bpl-xref fingerprint FILE ADDR...` prints `v2:DIGEST  0xADDRESS[ NAME]` for
