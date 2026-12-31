@@ -180,6 +180,8 @@ enum Format {
 }
 
 pub struct Summary {
+    /// Sample records, with a copy of the user stack or not.
+    pub samples: u64,
     /// Samples lost while recording.
     pub lost: u64,
     /// Whether the data goes to its end, as far as the recording tells.
@@ -246,6 +248,7 @@ impl Recording {
         let mut records = Records {
             events: self.events,
             sink,
+            samples: 0,
             lost_records: 0,
             lost_samples: 0,
         };
@@ -282,6 +285,7 @@ impl Recording {
             return Err(DAMAGED.to_string());
         }
         Ok(Summary {
+            samples: records.samples,
             // The two count the same losses in different ways, so they aren't added.
             lost: records.lost_records.max(records.lost_samples),
             finished: whole && self.format != Format::Unfinished,
@@ -386,6 +390,7 @@ impl Events {
 struct Records<F> {
     events: Events,
     sink: F,
+    samples: u64,
     /// What the kernel says it dropped, and what perf says when it ends.
     lost_records: u64,
     lost_samples: u64,
@@ -399,6 +404,7 @@ impl<F: FnMut(Sample) -> Result<(), String>> Records<F> {
             RECORD_LOST_SAMPLES => self.lost_samples = self.lost_samples.saturating_add(field(0)?),
             RECORD_SAMPLE => {
                 let event = self.events.of(body).ok_or(DAMAGED)?;
+                self.samples += 1;
                 if event.sample_type & STACK_USER != 0 {
                     (self.sink)(event.sample(body).ok_or(DAMAGED)?)?;
                 }

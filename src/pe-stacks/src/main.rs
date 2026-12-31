@@ -37,10 +37,17 @@ fn read_recording(path: &Path, report: &mut Report) -> Result<(), String> {
         return Err("not a regular file".to_string());
     }
     let recording = Recording::open(File::open(path).map_err(|e| e.to_string())?)?;
-    let Summary { lost, finished } = recording.samples(|sample| report.add(sample))?;
+    let Summary {
+        samples,
+        lost,
+        finished,
+    } = recording.samples(|sample| report.add(sample))?;
     (report.lost, report.finished) = (lost, finished);
     if report.read == 0 && !finished {
         return Err(perfdata::DAMAGED.to_string());
+    }
+    if samples == 0 {
+        return Err("the recording has no sample".to_string());
     }
     if report.read == 0 {
         return Err("no sample has a copy of the user stack. Record with --call-graph=dwarf while the program is running".to_string());
