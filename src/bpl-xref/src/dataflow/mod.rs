@@ -97,7 +97,6 @@ pub(crate) use solve::Program;
 pub(crate) use solve::STEP_WORK;
 #[cfg(test)]
 pub(crate) use solve::xorshift;
-pub(crate) use transfer::may_keep_destination;
 /// Work that the replays for the points charged for the positions so far in this thread.
 #[cfg(test)]
 pub(crate) fn replayed() -> u64 {

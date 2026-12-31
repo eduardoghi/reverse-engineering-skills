@@ -16,10 +16,19 @@ pub enum Supposition {
     /// The image given for a module is the one that will be loaded under its
     /// name, and not another version of it.
     GivenModules,
+    /// A routine is what its name and its record in the RTTI say, and each
+    /// value is of the class that they declare. In the old compilers the name
+    /// of a static method is that of an instance method, and the routine is
+    /// not static. A class helper declares no data and no other class descends
+    /// from one, so a class with data is not one and neither is any above it.
+    /// The record of a generic method can have the address of another routine,
+    /// and it does not when neither a name nor another record of the routine
+    /// shows it.
+    Declared,
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 1] = [Supposition::GivenModules];
+    pub const ALL: [Supposition; 2] = [Supposition::GivenModules, Supposition::Declared];
 
     const fn bit(self) -> u16 {
         1 << self as u16
@@ -28,6 +37,7 @@ impl Supposition {
     pub fn as_str(self) -> &'static str {
         match self {
             Supposition::GivenModules => "given-modules",
+            Supposition::Declared => "declared-types",
         }
     }
 }
@@ -111,7 +121,9 @@ mod tests {
         assert_eq!(ProgramSet::EMPTY.union(given), given);
         assert_eq!(given.union(ProgramSet::EMPTY), given);
         assert!(ProgramSet::EMPTY.is_empty() && !given.is_empty());
-        assert_eq!(given.iter().collect::<Vec<_>>(), Supposition::ALL);
+        let both = given.union(ProgramSet::of(Supposition::Declared));
+        assert_eq!(both.iter().collect::<Vec<_>>(), Supposition::ALL);
+        assert!(given.is_subset(both) && !both.is_subset(given));
         assert_eq!(ProgramSet::EMPTY.iter().count(), 0);
         assert_eq!(format!("{given:?}"), "{GivenModules}");
         assert_eq!(Supposition::GivenModules.as_str(), "given-modules");

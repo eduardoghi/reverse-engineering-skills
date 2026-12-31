@@ -40,10 +40,10 @@ const RECENT_EVICTIONS: usize = 128;
 const RESOLVE_WORK: u64 = 2;
 /// Finish work kept aside per decoded instruction. It covers the linear
 /// part of `finish`, including the detection of overlaps, the first pass of
-/// their resolution and one search of the kept instructions for the address
-/// that each one holds. The rest of the resolution grows with candidates
-/// times conflicts, so no reserve per instruction bounds it, and it may only
-/// use the work above the reserve.
+/// their resolution and two searches of the kept instructions for each one that
+/// holds an address, to find what is there and to mark it. The rest of the
+/// resolution grows with candidates times conflicts, so no reserve per
+/// instruction bounds it, and it may only use the work above the reserve.
 const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
 /// Finish work kept aside per candidate for the greedy fallback while the
 /// candidates fit in 17 bits, and the least per candidate at any size.

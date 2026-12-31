@@ -104,7 +104,7 @@ The owner line says no more than the owner claim:
 | Owner claim | Line |
 | --- | --- |
 | `Exclusive` | `function 0x...`, the line of the Python reference |
-| `Reached` | `reached from 0x..., not proven exclusive` |
+| `Reached` | `reached from 0x..., not proven exclusive`, and `(the table at 0x... may end before it)` when that is the only doubt |
 | `Conflict` | `owners disagree (0x... or 0x...)` |
 | `Probable` | `probably in 0x... (partial flow, not verified)`, or a greedy, open or unreliable flow |
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
@@ -422,9 +422,7 @@ file-backed executable code. Import slots, zero-fill, padding without content,
 truncated regions and addresses outside executable sections are counted and reported
 on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
 function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
-for absent classes and types, and escape names from the file before writing. Virtual
-slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
-stage; call resolution is not implemented here.
+for absent classes and types, and escape names from the file before writing.
 
 ## Images and classes
 
@@ -464,7 +462,8 @@ open when:
 
 - `exported`, the class or one known to descend from it is imported or exported, by any address of
   its structure or by a cell with the address of its VMT, or the export table is damaged
-- `invalid-line`, a class of the images has a parent cell that names no class
+- `invalid-line`, a class of the images has a parent cell that names no class, or has no parent and
+  is not `TObject`, the only class of the language without one
 - `unseen-classes`, the relocations of an image are damaged, its file ends before the bytes that a
   section declares, or something in it has the shape of a class that `ClassIndex` does not have and
   a known class as its parent
@@ -475,14 +474,219 @@ these conditions at every byte that the file has for the headers and the section
 own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
 open.
 
-A closed list still supposes one thing of the images, which holds for the whole tool and which the
-answers do not repeat. Every class has the shape of a VMT in one of the two layouts, with its bytes
-in the file. The shape is a first cell with the address of the VMT, a name and a field for the
-parent, each of these dwords whole in the headers or in one section. So are the cell that the field
-for the parent leads to and each exported dword that has a VMT. What has that shape but no known
-class as its parent opens nothing, since any large image has such data. Under that condition a
+A closed list still supposes two things of the images, which hold for the whole tool and which the
+answers do not repeat. A class named `TObject` without a parent is the root, and not a class that
+lost its parent. Every class has the shape of a VMT in one of the two layouts, with its bytes in the
+file. The shape is a first cell with the address of the VMT, a name and a field for the parent, each
+of these dwords whole in the headers or in one section. So are the cell that the field for the
+parent leads to and each exported dword that has a VMT. What has that shape but no known class as
+its parent opens nothing, since any large image has such data. Under the condition on the shape a
 class that was not found but descends from a known one opens the list all the same, because the
 first one below the known class has it as its parent.
+
+## Slots of a VMT
+
+`SlotReader` lists the code that a call through a VMT can reach, that of an object or of a class
+reference. No command uses it yet. The caller says what it knows of the receiver and the offset
+that the call reads. The receiver is an exact class, a class or one below it, the class of an import
+that the images do not have or one below that, or any class. The methods of `TObject` are at
+negative offsets, between `vmtParent` and the VMT.
+
+An answer always says how complete its list is. `Closed` has every target, under the suppositions of
+the answer, the two conditions on the classes above and that nothing writes to a VMT while the
+program runs. `Refused` means that the quota ran out. The list has the first targets of the whole
+one, and the reasons seen until then are not given. `Open` gives the reasons why some may be
+missing, those of the lists of classes and these:
+
+- `class-not-given`, the class asked about is in a module that was not given, or the images do not
+  resolve its symbol, as when two of them are the same module, the symbol is ambiguous, the export
+  is forwarded or missing, or the table of exports is damaged
+- `other-modules`, any other module can have more classes, as when nothing is known of the receiver
+- `table-end-unknown`, the table does not end at a structure of its own class in its section, as
+  the compilers write it, so the slot may be past the end. Its target is listed with `bounded`
+  false, and what it holds may be no method
+- `unread-slot`, a slot does not hold the address of code, or an import may fill it
+
+A table of the VMT ends at the first structure after it, which has to be of the class itself and a
+whole number of slots away. A field of another class that points into the table leaves the end
+unknown. So does a field of its own, when it points inside a slot, which is never an end, or to the
+start of one, because the loader relocates that dword. In an image without relocations, or where a
+damaged table of them lacks that dword, only a field that points inside a slot is told apart, and
+the end supposes that none points to the start of a slot of its own VMT.
+
+A target is the address that the slot has, inside a section of code. That a routine starts there is
+not checked, but the call goes there all the same.
+
+`SlotAnswer::complete_under` gives the list only when it is closed and supposes no more than the
+caller accepts. An empty one means that no class that the receiver can have has the slot, so what is
+known of the receiver and the call contradict each other. An empty list can also come from images of
+different versions, and then no supposition of the answer says so.
+
+A slot of a package often holds a jump through an import, which `ImageSet::import_jump` follows to
+the method in the other image. The slots of the abstract methods hold one routine of the RTL, and
+`SlotReader::is_known_abstract` knows it by its symbol. An executable has the routine without a
+symbol, so there the answer `false` does not say that the method has a body.
+
+`SlotAnswer::lacking` counts the tables of the receiver that do not have the slot. When the list has
+targets too, the call says that the object is of a class that has it, as in a method that turns
+`Self` into a class below its own. A class has at least the slots of the one above it in the same
+image, so the end of a shorter table is not known.
+
+### Slots of an interface
+
+`InterfaceWorld` reads the interface types of the images, by address and never by name, with the line
+of each one up to the root, and the entries of the interface table of every class. With it a
+`SlotReader` also answers for a call through an interface, by its type or its GUID, or through any
+interface. Such a list is never closed, since any module can implement an interface.
+
+The slot of an interface holds a stub, and `Path` says what was read of it:
+
+- `Interface`, the stub takes the offset of the entry back from the interface pointer and jumps to
+  the method, so the call reaches a method of that object
+- `Virtual`, the stub makes the same adjustment and calls a virtual method, which is listed for the
+  class of the entry and for each one below it
+- `Unadjusted`, the stub jumps to this code with another object or without that adjustment, as when
+  a property gives the interface. The code is reached, but the file does not confirm the receiver
+- `Stub`, the code is not of a known form, and the target is the stub itself
+
+An entry has the interface of its GUID, whatever type the table names for it, as `GetInterface`
+looks it up. A `dispinterface` with that GUID has a line of its own, and counts only when no other
+type of the images declares the GUID. The type counts only for an entry without a GUID. A generic
+interface without a GUID has one type in each module that uses it, and a question about one does not
+list the entries of the other. Three reasons open the list besides those above:
+
+- `unknown-interface`, an entry may be of the interface asked about, but the images do not have its
+  type or a type of its line, or have only a `dispinterface` with its GUID, whose line is another
+  one, or it has no GUID and the table does not name its type
+- `method-table-missing`, a class gives the interface by a property and has no method table for it.
+  The call reads the table of the object that the property gives, which the list does not have
+- `unread-interfaces`, the interface table of some class cannot be read
+
+## Methods of the extended RTTI
+
+From Delphi 2010 on, the table of methods of a class has a second part with a record for each method
+that the compiler describes. `MethodWorld` reads it and finds the records of a routine by its
+address. No command uses it yet. A record gives the kind of the method, which is static, instance,
+class, constructor or destructor, and its entry gives the convention and where each parameter is,
+in a register or in the frame. Parameters whose places do not fit the format leave the entry without
+a signature.
+
+A table gives all its records or none, because a count or a size that is wrong puts everything after
+it out of place. The layout of Delphi 2 to 2007 has no second part. Delphi 2009 has the VMT of the
+later ones without it, and what follows its table is taken for a part only when each record leads to
+an entry that holds together, of code or of the one address in data that the linker of an executable
+gives to every method that it drops. Not every method has a record. The compiler describes the public and
+published ones by default, and a unit can ask for more or for none.
+
+## Types of values
+
+`Type` is what a value can be when it is an object, a class reference or an interface. It is a set of
+alternatives, each with its class exact or as the one that it descends from, and it says apart
+whether the value can be `nil`. A class is its VMT, or a symbol of its module when the module was not
+given, and an interface is the identity that `InterfaceWorld` gives it. No command uses the types
+yet.
+
+A `TypeAnswer` is a type with what it rests on, or the reason why there is none, and `level` puts it
+in one of five:
+
+- `Proven`, by the files and the code alone
+- `Conditional`, proven under the hypotheses of the values, those of reaching the point, or the
+  suppositions about the program that the answer lists
+- `Candidate`, which would be proven if what it lists as missing held
+- `Unknown`, with the reason
+- `Incomplete`, a quota stopped the work
+
+`assert_under` gives only a proof, and only to who accepts the hypotheses of its values and all that
+it supposes of the program. Those of reaching the point do not change the type, and go with the
+proof. `hint` also gives a candidate, with its evidence. What a candidate lacks is not one of the
+suppositions, so no proof can be made to list it. Of two statements that contradict each other, the
+one without a type says that it is not known, and not that the value is no object.
+
+The value that comes from one of two places has the alternatives of both and rests on what each one
+rests on. It is a candidate when one of them is, and without a type when one of them is. More
+alternatives than `MAX_ALTS` leave it without a type. An alternative that another one covers stays
+until the type is read with `reduced`, so the order of the joins does not change the answer. A type
+that was reduced is only to be read. Joining it again would give another answer at the limit and
+depend on the order. An alternative is covered only when the files show the descent without an
+import.
+
+`nil` says that the value can also be `nil`, and a type without it says that it cannot. Any caller
+can pass `nil`, so every value on entry has it, and only what proves that the value is not `nil`
+takes it away.
+
+`EntryReader` says what a routine receives in EAX and in which register its first declared parameter
+goes. That register has what it lacks and what it rests on too, even when nothing is said of EAX,
+and is read in the same way. The record of the routine in the extended RTTI decides when there is
+one. Otherwise its decorated names do, and the class is that of the VMT that the same image exports
+with the symbol of the name, so the methods of a record give no class:
+
+| routine | EAX |
+|---|---|
+| described as an instance method or a destructor | an object of the type of its `Self`, or of its class when the record has no type |
+| described as a class method | a class reference |
+| described as static | the first parameter, so nothing is said of it |
+| constructor, by the record or by the name | the object or a class reference |
+| destructor, by the name | an object |
+| named in the layout of Delphi 2 to 2007 | an object |
+| the same, with a class reference as the first parameter | the object or that class reference, since an instance method that takes a class has the same name |
+| named in the later layout, where class and static methods have no mark | the same, as a candidate that lacks `instance-method` |
+| method of a class helper, unless its record has the type | unknown |
+| described without a signature, as the compiler leaves a method that takes an open array | by the kind of the record, when the image exports the routine only as that method and with the `register` convention, and unknown when it exports no name |
+| constructor or destructor of a class and operator (`$bcctr$`, `$bcdtr$` and `_op_`), by the name | unknown |
+| any convention other than `register` | unknown |
+
+A record can have the address of another routine, as Delphi 2010 writes for a generic method. When
+the image exports names for the routine, only a record of the method of one of them counts, with the
+same kind, name and class of `Self`. The name of the method of a helper has the class of the helper
+instead, which is the one with the record, and the answer supposes `given-modules` when only another
+image shows that this class is a helper. When nothing given shows whether it is one, the routine is
+what the record says or what the names say, so the answer has both. Without a record that counts, or
+with more than one that differ and that every name can be of, the names alone decide. A record that
+is of one name and not of another says nothing of EAX, and neither do records that differ in a
+routine without a name. Their order does not matter. A record alone there has nothing to compare it
+with, in a package as in an executable, and no mark for a generic method is known in it. Then only
+`declared-types` covers it.
+
+Giving a module takes nothing from what the name of an import says of its routine, unless the module
+exports the routine with one more name, of another method.
+
+A method that takes a class first can take a different number of bytes from the stack in each of its
+two readings. When the effect of the call says which one the body proves (see Call effects), the
+caller passes it to `EntryReader`, and only that reading stays. In the later layout the body can
+only show that the method is static, because an object and the class of a class method take the same
+register.
+
+The layout of an image is the one that more of its classes fit. When as many fit the other, as in an
+image without classes, a name says only what it says in the later layout, and the body adds nothing.
+
+All of it supposes `declared-types`. The routine is what its name or its record says, and each value
+is of the declared class, which a cast or a routine in assembly can break. The names of Delphi 2005
+to 2007 do not tell a static method of a class from an instance one, and the supposition covers it.
+A routine of a module that was not given is of a class only when some image imports the VMT of that
+class. Otherwise it can be of a record, and the answer is a candidate that lacks `instance-method`,
+even when the name tells the kind.
+
+A class whose line leaves the images can be a helper. A helper declares no data and descends only
+from another helper, so each one has the size of `TClassHelperBase`, 20 bytes in the layout of
+Delphi 2 to 2007 and 24 in the later one, and a class of another size is a common one whatever its
+name and its line. A common class does not descend from a helper either, which `declared-types`
+supposes. So when a class below the same import has another size, none of that family is a helper.
+Otherwise the answer is a candidate that lacks `not-a-helper`. It supposes `given-modules` when only
+another image shows the size or the rest of the line. One more image can turn a candidate into a
+proof, and takes nothing from a proof that does not suppose `given-modules`, as long as the classes
+of each image are all of one layout. One with classes of both can take a proof back, and never makes
+a false one. A file that no compiler made can have a helper of another size, which is then taken for
+a common class.
+
+A common class can also be taken for a helper, and its module then takes the proof that the import
+alone gave. One case is a class of another unit with the name `TClassHelperBase` and that same size,
+in an image that does not export it, since the symbol of the export tells the two apart. The other is
+a class without data right below the true one, which only a helper is meant to be.
+
+The constructor of a helper of a record receives no flag in DL, as that of the record, so its first
+parameter is not in ECX. That register is not said when `Self` is of no class or of a type that
+cannot be read, nor when the class is a helper and the record does not have the type. When the class
+can be a helper, the register is a candidate that lacks `not-a-helper`.
 
 ## Borland names and Delphi signatures
 
@@ -490,11 +694,11 @@ first one below the known class has it as its parent.
 its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
 of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
 packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
-`%...%` templates). A method pointer is two stack dwords even when written `ynp`, as the
-`ret N` of those routines shows, and one pointer only by reference (`r`). Other pointers
-around `y` were not measured and make the name malformed. The name never codes the return
-type, so the signature has no result location, and the constructor of a class is the only
-routine said to return its object in EAX.
+`%...%` templates) and, in later ones, templates in the arguments of others. A method pointer is
+two stack dwords even when written `ynp`, as the `ret N` of those routines shows, and one pointer
+only by reference (`r`). Other pointers around `y` were not measured and make the name malformed.
+The name never codes the return type, so the signature has no result location, and the constructor
+of a class is the only routine said to return its object in EAX.
 
 Register parameters take EAX, EDX and ECX after Self and the constructor or destructor flag in
 DL. A location that depends on what the name does not say is `Loc::Unknown`. That covers named
@@ -1384,13 +1588,20 @@ one in, in a flow that is partial. `FlowMetrics` counts kept table sites (also
 with the option off), confirmed tables and recovery rounds.
 
 Rounds charge exploration as usual and charge in advance the resolution arrays,
-the recognizer scan, every re-decoded chain instruction, every table entry, the
-state comparison and every temporary vector. The other addresses that the kept
-instructions hold are in a list apart from the targets of the transfers. Its sort
-is charged in its worst case, and so is a search in it for each step of a chain.
-A flow that holds none pays for neither. The finish reserve grows with the
-tables of the state. The first round without a table site keeps the resolution
-without structures.
+one scan of the kept instructions for both families of structures, every
+re-decoded chain instruction, every table entry, the sorts of the tables in
+their worst case, the searches that check them, the comparison and the summary
+of the states and every temporary vector. While the explored set holds a table
+site, the scan fills two maps with one bit for each byte of the flow, and
+clearing 64 bits costs one unit. One map tells where the kept instructions start
+and the other which addresses are ways into them, so a step of a chain and the
+check of a target read one bit each. The maps grow with the distance between the
+blocks, so they are built only when clearing them costs at most the pass of the
+scan or the searches that would replace them. Otherwise each way in is searched
+in the instructions once and marked there, and each target is searched too. A
+resolution that keeps every instruction has nothing to remove and pays for no
+other pass. The finish reserve grows with the tables of the state. The first
+round without a table site keeps the resolution without structures.
 
 ### Exception frames
 
@@ -1888,7 +2099,11 @@ answers depend on the set of addresses and the budget, not on their order.
   cannot see the entry of either flow.
 - Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
-  same comparison, and its tables pass the checks of a recognized table. A
+  same comparison, alone or as the last bytes of a longer one, and its tables
+  pass the checks of a recognized table. Only a longer `cmp` that ends where the
+  found one ends contradicts it. When the real comparison is a `sub`, an `add` or
+  a `test`, or when an instruction between it and the `ja` has a constant that
+  ends like a `cmp`, the map read from the bytes may be wrong. A
   mask gives no map there, since a run does not show the entry of a function. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the
   qualifier of the Python reference.

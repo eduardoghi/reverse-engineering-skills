@@ -68,9 +68,9 @@ use crate::cfg::{
 };
 use crate::dataflow::{
     FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, flow_evidence, kept_at_returns,
-    may_keep_destination,
 };
 use crate::locate::Exhaustion;
+use crate::semantics::ops::may_keep_destination;
 use crate::x86::{FlowControl, GprMask, Instruction, Mnemonic, OpAccess, OperandKind, Register};
 
 /// Work of reading the edges and the unresolved references of one block or flow.

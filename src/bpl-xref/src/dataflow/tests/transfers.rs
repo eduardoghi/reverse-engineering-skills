@@ -123,6 +123,7 @@ fn mem(base: u8, disp: i32, size: u8) -> Mem {
         size,
         bit: NO_REG,
         segment: false,
+        prefixed: false,
         disp: disp as u32,
     }
 }
