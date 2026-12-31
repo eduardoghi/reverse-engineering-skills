@@ -656,6 +656,7 @@ impl<'f> BodyReader<'f> {
     /// block until [`BodyReader::finish`] or [`BodyReader::discard`]. A quota that refuses it refuses
     /// the facts at the end, and not the reading.
     pub(crate) fn new(budget: &mut CfgBudget<'_>, image: &PeView<'_>, flow: &'f Flow) -> Self {
+        debug_assert!(flow.unresolved.is_sorted_by_key(|edge| edge.site_rva));
         let untouched = BlockFrames {
             after: STARTS,
             taken: 0,
@@ -1153,11 +1154,20 @@ fn stack_writes(instruction: &Instruction) -> StackWrites {
     }
 }
 
-/// Whether the block ends with a jump to other code.
+/// Whether the block ends with a jump to other code. The references come in the order of their
+/// blocks, so the ones of a block follow each other.
 fn is_tail(flow: &Flow, start: u32, len: u16) -> bool {
     let end = start.saturating_add(u32::from(len));
-    let mut jumps = flow.unresolved.iter().filter(|edge| edge.is_jump_out());
-    jumps.any(|edge| (start..end).contains(&edge.site_rva))
+    let first = flow.unresolved.partition_point(|edge| {
+        crate::look();
+        edge.site_rva < start
+    });
+    let own = flow.unresolved[first..].iter();
+    let mut own = own.take_while(|edge| edge.site_rva < end);
+    own.any(|edge| {
+        crate::look();
+        edge.is_jump_out()
+    })
 }
 
 /// Whether every register and memory that `instruction` may change is known. The decoder has no
@@ -1304,3 +1314,7 @@ fn saved_writes(instruction: &Instruction) -> (u16, u16) {
     }) || !instruction.lists_its_changes();
     (writes, if reads_memory { writes } else { 0 })
 }
+
+#[cfg(test)]
+#[path = "body_tests.rs"]
+mod tests;
