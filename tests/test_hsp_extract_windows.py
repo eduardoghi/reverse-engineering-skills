@@ -288,44 +288,11 @@ if os.name == "nt":
             # The same point of the first and of the last replacement, so one handle left by each would be 199 more.
             self.assertLess(counts[1] - counts[0], 20, f"handles at the first and at the last file: {counts}")
 
-        def test_each_kind_of_owner_access_label_attribute_and_stream_is_the_same_after(self):
-            def icacls(*arguments):
-                return lambda path: self.command("icacls", str(path), *arguments)
+        def icacls(self, *arguments):
+            return lambda path: self.command("icacls", str(path), *arguments)
 
-            def on(*arguments):  # a program that takes the file last
-                return lambda path: self.command(*arguments, str(path))
-
-            def give(described, information):
-                return lambda path: set_security(path, described, information)
-
-            def add_streams(path):
-                for name, content in (("Zone.Identifier", b"[ZoneTransfer]\r\nZoneId=3\r\n"), ("note", b"kept" * 5000),
-                                      ("empty", b"")):
-                    self.write_stream(name, content, path)
-
-            probe = self.base / "probe"
-            probe.write_bytes(OLD)
-            user = subprocess.run("whoami /user /fo csv /nh", capture_output=True, timeout=LIMIT, check=True)
-            user = user.stdout.decode(errors="replace").strip().rsplit(",", 1)[1].strip('"')
-            # A new file belongs to the account or to the administrators, and this is the other of the two.
-            owner = "S-1-5-32-544" if f"O:{user}" in sddl(probe) else user
-            own_list = icacls("/inheritance:r", "/grant:r", "*S-1-5-32-544:F", "*S-1-5-18:F")
-            variants = {
-                "inherited": [],
-                "protected": [own_list],
-                "copied": [icacls("/inheritance:d")],
-                "no marks": [give("D:(A;;FA;;;SY)(A;;FA;;;BA)", DACL)],
-                "no list": [give("D:NO_ACCESS_CONTROL", DACL)],
-                "denies": [icacls("/deny", "*S-1-1-0:(X)")],
-                "own and denies": [own_list, icacls("/deny", "*S-1-5-32-546:(W)")],
-                "low label": [icacls("/setintegritylevel", "L")],
-                "medium label": [icacls("/setintegritylevel", "M")],
-                "high label": [icacls("/setintegritylevel", "H")],
-                "owner": [icacls("/setowner", f"*{owner}")],
-                "group": [give("G:BU", GROUP)],
-                "attributes": [on("compact", "/C", "/Q"), on("attrib", "+H", "+S", "+I")],
-                "streams": [add_streams],
-            }
+        def check_each_is_the_same_after(self, variants):
+            """Make a file for each name, apply its changes and extract over all."""
             before = {}
             for name, changes in variants.items():
                 path = self.out / name
@@ -343,6 +310,44 @@ if os.name == "nt":
                     self.assertEqual((self.out / name).read_bytes(), NEW)
                     self.assertEqual(metadata(self.out / name), before[name])
             self.assert_no_leftover()
+
+        def test_each_kind_of_owner_access_attribute_and_stream_is_the_same_after(self):
+            def on(*arguments):  # a program that takes the file last
+                return lambda path: self.command(*arguments, str(path))
+
+            def give(described, information):
+                return lambda path: set_security(path, described, information)
+
+            def add_streams(path):
+                for name, content in (("Zone.Identifier", b"[ZoneTransfer]\r\nZoneId=3\r\n"), ("note", b"kept" * 5000),
+                                      ("empty", b"")):
+                    self.write_stream(name, content, path)
+
+            probe = self.base / "probe"
+            probe.write_bytes(OLD)
+            user = subprocess.run("whoami /user /fo csv /nh", capture_output=True, timeout=LIMIT, check=True)
+            user = user.stdout.decode(errors="replace").strip().rsplit(",", 1)[1].strip('"')
+            # A new file belongs to the account or to the administrators, and this is the other of the two.
+            owner = "S-1-5-32-544" if f"O:{user}" in sddl(probe) else user
+            own_list = self.icacls("/inheritance:r", "/grant:r", "*S-1-5-32-544:F", "*S-1-5-18:F")
+            variants = {
+                "inherited": [],
+                "protected": [own_list],
+                "copied": [self.icacls("/inheritance:d")],
+                "no marks": [give("D:(A;;FA;;;SY)(A;;FA;;;BA)", DACL)],
+                "no list": [give("D:NO_ACCESS_CONTROL", DACL)],
+                "denies": [self.icacls("/deny", "*S-1-1-0:(X)")],
+                "own and denies": [own_list, self.icacls("/deny", "*S-1-5-32-546:(W)")],
+                "owner": [self.icacls("/setowner", f"*{owner}")],
+                "group": [give("G:BU", GROUP)],
+                "attributes": [on("compact", "/C", "/Q"), on("attrib", "+H", "+S", "+I")],
+                "streams": [add_streams],
+            }
+            self.check_each_is_the_same_after(variants)
+
+        def test_integrity_label_of_each_level_is_the_same_after(self):
+            self.check_each_is_the_same_after({f"{level} label": [self.icacls("/setintegritylevel", level[0].upper())]
+                                               for level in ("low", "medium", "high")})
 
         def test_list_that_denies_changing_it_is_refused(self):
             # The new file is created with such a list, and Windows then denies giving it the marks of the old one. So
