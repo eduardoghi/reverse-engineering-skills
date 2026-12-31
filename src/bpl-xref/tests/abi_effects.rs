@@ -2497,6 +2497,47 @@ fn a_body_that_calls_a_linker_leaves_nothing_before_a_jump() {
     }
 }
 
+/// The code where many routines only jump is read once, and what it leaves does not depend on
+/// whether a call goes to it before.
+#[test]
+fn the_code_that_many_routines_jump_to_is_read_once() {
+    const LONG: usize = 1_000;
+    let real = CALLEE + 0x200;
+    let asked = |body: &[u8], targets: &[u32]| {
+        let mut pe = Pe::new();
+        pe.export("@App@Real$qqrv", real);
+        pe.code(real, body);
+        for at in 0..8 {
+            let stub = CALLEE + 16 * at;
+            let to = real.wrapping_sub(stub + 5).to_le_bytes();
+            pe.code(stub, &[&[0xe9][..], &to].concat());
+        }
+        caller(&mut pe, targets);
+        let (effects, refused, work) = effects_and_work(&pe.build(), generous());
+        assert_eq!(refused, None);
+        (effects, work)
+    };
+    let five = [0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    let long = [&[0x90; LONG][..], &five, &[0xc3]].concat();
+    let stubs: Vec<_> = (0..8).map(|at| CALLEE + 16 * at).collect();
+    let (first, one) = asked(&long, &stubs[..1]);
+    let (all, eight) = asked(&long, &stubs);
+    assert!(one > LONG as u64, "{one}");
+    assert!((eight - one) / 7 < LONG as u64 / 2, "{one} {eight}");
+    for effect in &all {
+        assert_eq!(effect.summary().left, first[0].summary().left);
+        assert_eq!(effect.summary().left.writes().len(), 1);
+    }
+    // mov fs:[0], esp, which refuses what the code leaves
+    let link = [&[0x64, 0x89, 0x25, 0, 0, 0, 0][..], &five, &[0xc3]].concat();
+    for body in [&long, &link] {
+        let (stub, _) = asked(body, &[stubs[0], real, stubs[1]]);
+        let (direct, _) = asked(body, &[real, stubs[1], stubs[0]]);
+        let summaries = |list: &[CallEffect], order: [usize; 3]| order.map(|at| list[at].summary());
+        assert_eq!(summaries(&stub, [0, 1, 2]), summaries(&direct, [2, 0, 1]));
+    }
+}
+
 /// The writes of the callee `bytes` in what it received in EAX, each at its distance.
 fn left_by_eax(bytes: &[u8]) -> Vec<(i32, Option<u32>)> {
     let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
@@ -2625,7 +2666,7 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
         work(&[0x8b, 0xc1]),                // mov eax, ecx
         work(&[0xc7, 0x40, 8, 5, 0, 0, 0]), // mov dword [eax+8], 5
     ];
-    assert_eq!(costs, [291, 577]);
+    assert_eq!(costs, [292, 578]);
 }
 
 /// The returns have in EAX what the body received there only when each of them shows it.

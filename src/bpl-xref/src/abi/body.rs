@@ -244,11 +244,18 @@ pub(crate) fn left_before_jumps<'a>(
     image: &'a PeView<'a>,
     flow: &Flow,
 ) -> Result<Result<Left, BodyRefusal>, CfgError> {
+    if let Err(stop) = budget.charge_work(flow.blocks.len() as u64, WorkKind::Query) {
+        return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(
+            stop.resource(),
+        ))));
+    }
     let empty = flow.blocks.iter().any(|block| block.instruction_count == 0);
     if empty || evidence_before_jumps(flow) != FlowEvidence::Exact {
         return Ok(Ok(Left::NOTHING));
     }
     Ok(match read_facts(budget, image, flow)? {
+        // the registers that it keeps are not told
+        Ok(facts) if !facts.leaves => Ok(Left::NOTHING),
         Ok(facts) => prove_kept(budget, image, flow, facts)?.map(|facts| facts.left),
         Err(refusal) => Err(refusal),
     })
