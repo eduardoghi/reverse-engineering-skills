@@ -33,7 +33,6 @@ rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"
 # The only code of the tool with `unsafe`. It is here and not in src/native so that its path from this
 # file is the same everywhere, which the bytes of the executable depend on.
 win-security = { path = "win-security" }
-winsafe = { version = "=0.0.29", features = ["kernel"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 win-security = { path = "win-security", features = ["accounts"] }

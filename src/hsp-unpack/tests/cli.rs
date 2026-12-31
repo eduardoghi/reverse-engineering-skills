@@ -880,3 +880,94 @@ fn a_warning_that_stderr_refuses_is_a_failure() {
         assert_eq!((code, out), (Some(0), list));
     }
 }
+
+/// Runs a program of Windows, which has to work.
+#[cfg(windows)]
+fn windows(program: &str, path: &std::path::Path, args: &[&str]) {
+    let done = Command::new(program).arg(path).args(args).output().unwrap();
+    assert!(done.status.success(), "{program} {args:?} failed: {done:?}");
+}
+
+/// The temporary file of a restricted file has what the archive holds for it, so another person must
+/// not read what a program that was killed left of it.
+#[cfg(windows)]
+#[test]
+fn what_a_kill_leaves_is_as_closed_as_the_file_that_was_there() {
+    use std::io::{Read, Write};
+    use win_security::accounts::{self, Account};
+    // Large enough for the program to be still at it when it is killed.
+    const BIG: u64 = 1 << 28;
+    if !accounts::are_allowed() {
+        return;
+    }
+    // The other account can't reach the folder where the tests are built.
+    let drive = std::env::var("SystemDrive").unwrap();
+    let id = std::process::id();
+    let folder = PathBuf::from(format!(r"{drive}\hsp-unpack-tests-{id}-killed"));
+    fs::create_dir(&folder).unwrap();
+    let own = Command::new("whoami").output().unwrap().stdout;
+    let own = String::from_utf8(own).unwrap().trim().to_owned();
+    let (all, mine) = (format!("{own}:(OI)(CI)F"), format!("{own}:F"));
+    let everyone = "*S-1-1-0:(OI)(CI)(RX)";
+    windows(
+        "icacls",
+        &folder,
+        &["/inheritance:r", "/grant:r", &all, everyone],
+    );
+    let file = folder.join("a.dpm");
+    // The data of the only file is zeros that take no disk.
+    let mut data = archive(&[("restricted", b"")]);
+    data[16 + 28..16 + 32].copy_from_slice(&(BIG as u32).to_le_bytes());
+    let mut input = fs::File::create(&file).unwrap();
+    input.write_all(&data).unwrap();
+    input.set_len(data.len() as u64 + BIG).unwrap();
+    drop(input);
+    let out = folder.join("out");
+    fs::create_dir(&out).unwrap();
+    let (restricted, open) = (out.join("restricted"), out.join("open"));
+    fs::write(&open, "open").unwrap();
+
+    let temporary = || {
+        let entries = fs::read_dir(&out).unwrap().map(|entry| entry.unwrap());
+        let mut paths = entries.map(|entry| entry.path());
+        paths.find(|path| path.extension().is_some_and(|kind| kind == "part"))
+    };
+    let size = |path: &PathBuf| fs::metadata(path).map_or(0, |found| found.len());
+    // A program that ends before it is seen at work is started again.
+    let left = (0..20).find_map(|_| {
+        fs::write(&restricted, "old").unwrap();
+        windows(
+            "icacls",
+            &restricted,
+            &["/inheritance:r", "/grant:r", &mine],
+        );
+        let mut child = tool(&["extract"], &file).arg(&out).spawn().unwrap();
+        while child.try_wait().unwrap().is_none() {
+            if temporary().is_some_and(|path| size(&path) > 0) {
+                child.kill().unwrap();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        child.wait().unwrap();
+        temporary()
+    });
+    let left = left.unwrap();
+
+    let reader = Account::create(&format!("hspt-{id:x}-killed")).unwrap();
+    let read = |path: &PathBuf| {
+        let read = reader.run(|| {
+            let mut text = Vec::new();
+            fs::File::open(path).and_then(|file| file.take(4).read_to_end(&mut text))
+        });
+        read.unwrap().map_err(|error| error.raw_os_error())
+    };
+    // The account reads what it may in the same folder, and 5 is ERROR_ACCESS_DENIED.
+    assert_eq!(read(&open), Ok(4), "the open file");
+    assert_eq!(read(&restricted), Err(Some(5)), "the old file");
+    assert_eq!(read(&left), Err(Some(5)), "{}", left.display());
+    // Only its access list keeps it closed, since whoever ran the program reads it.
+    assert!(size(&left) > 0 && fs::File::open(&left).is_ok());
+    assert_eq!(fs::read(&restricted).unwrap(), b"old");
+    fs::remove_dir_all(&folder).unwrap();
+}

@@ -3,12 +3,15 @@
 //! A file is also held open inside DIR, which keeps it from being empty, since Windows can turn an
 //! empty folder into a junction. Files are then written by the path without links that this holds.
 //!
+//! The new content of a file that is replaced can be as private as the old one. So the temporary file
+//! is created with the owner and the access list of the old file, and what it got is read back before
+//! anything is written to it. An old file whose owner or access list a new one can't get is left as
+//! it was.
+//!
 //! A file is replaced with `ReplaceFileW`, which keeps its access list, creation time and named
 //! streams, but not its owner. Windows doesn't promise that it is atomic, so it always gets a
-//! backup name, and the old file goes back to its name when it fails.
-//!
-//! The temporary file has the access list that DIR gives a new file until `ReplaceFileW`, which can
-//! let more people read it than the old file did.
+//! backup name, and the old file goes back to its name when it fails. The backup is removed only once
+//! the new file is known to be the one that was written here and to have what the old one had.
 //!
 //! A volume where Windows doesn't tell the final path of a folder, as some RAM disks and network
 //! shares, isn't written to.
@@ -19,20 +22,27 @@ use std::io;
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use winsafe::guard::CloseHandleGuard;
-use winsafe::{HFILE, MoveFileEx, ReplaceFile, co};
+use win_security::{Identity, Security, create_new, identity, move_new, security};
 
-use super::{changed, create_free};
+use super::{changed, create_free, not_kept};
 
 const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
 const FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const DELETE: u32 = 0x0001_0000;
+const READ_CONTROL: u32 = 0x0002_0000;
+const READ_ATTRIBUTES: u32 = 0x80;
 const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
 /// The hidden, system and not content indexed attributes, which the new file is created with.
 const KEPT_ATTRIBUTES: u32 = 0x2 | 0x4 | 0x2000;
+const ERROR_INVALID_OWNER: i32 = 1307;
+const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+/// What a message calls the part of the security of a file that isn't its owner.
+const ACCESS: &str = "access list";
 
 pub struct Folder {
     /// DIR without links.
@@ -47,18 +57,19 @@ pub struct Folder {
 pub struct Old {
     /// What Windows told about it before anything was written.
     found: Found,
-    /// Open without asking for anything, which `ReplaceFileW` allows, so no other file gets its
-    /// identity while the new one is written.
-    held: CloseHandleGuard<HFILE>,
+    /// `None` on a file system that has no such thing.
+    security: Option<Security>,
+    /// Open only to be asked about, which `ReplaceFileW` allows, so no other file gets its identity
+    /// while the new one is written.
+    held: File,
 }
 
 /// Which file one is, and what changes when it is written to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Found {
-    /// The volume and the index.
-    identity: (u32, u64),
+    identity: Identity,
     size: u64,
-    written: (u32, u32),
+    written: u64,
     attributes: u32,
 }
 
@@ -107,27 +118,52 @@ impl Folder {
             check_is_file(&fs::metadata(&path)?)?;
         }
         // Without sharing, Windows refuses a file that is open, as the input is, and as a program
-        // that runs.
+        // that runs. The rights are the ones that `ReplaceFileW` needs, so a file that it would refuse
+        // is refused before anything is written.
         let file = OpenOptions::new()
-            .write(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
             .share_mode(0)
             .custom_flags(FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
-        let found = file.metadata()?;
-        check_is_file(&found)?;
+        check_is_file(&file.metadata()?)?;
+        // While `file` is open nobody can take its name, so this is the same file.
+        let held = look(&path)?;
         drop(file);
-        let (found, held) = look(&path)?;
-        Ok(Some(Old { found, held }))
+        let found = tell(&held)?;
+        if found.attributes & ATTRIBUTE_ENCRYPTED != 0 {
+            // The new content would be on the disk as it is until `ReplaceFileW` encrypts it.
+            return Err(in_the_way("a file that Windows encrypts"));
+        }
+        let security = security(&held).map_err(|error| not_kept(ACCESS, error))?;
+        Ok(Some(Old {
+            found,
+            security,
+            held,
+        }))
     }
 
+    /// Creates a temporary file. One that is for the place of `old` is as closed as it is from the
+    /// start.
     pub fn create(&self, name: &str, old: Option<&Old>) -> io::Result<File> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true).share_mode(0);
-        let attributes = old.map_or(0, |old| old.found.attributes & KEPT_ATTRIBUTES);
-        if attributes != 0 {
-            options.attributes(attributes);
+        let path = self.path.join(name);
+        let Some(old) = old else {
+            return create_new(&path, None, 0);
+        };
+        let attributes = old.found.attributes & KEPT_ATTRIBUTES;
+        let created = create_new(&path, old.security.as_ref(), attributes);
+        let file = created.map_err(|error| match error.raw_os_error() {
+            Some(ERROR_INVALID_OWNER) => not_kept("owner", error),
+            Some(ERROR_PRIVILEGE_NOT_HELD) => not_kept(ACCESS, error),
+            _ => error,
+        })?;
+        // Windows doesn't say when it gives a file something else than what was asked for.
+        if let Err(error) = check_is_as_closed(&file, old) {
+            drop(file);
+            // It is empty, and there is nothing more to do about a file that can't be removed.
+            let _ = fs::remove_file(&path);
+            return Err(error);
         }
-        options.open(self.path.join(name))
+        Ok(file)
     }
 
     pub fn commit(
@@ -138,20 +174,22 @@ impl Folder {
         old: Option<Old>,
         next: &Cell<u32>,
     ) -> io::Result<()> {
-        drop(file);
         let Some(old) = old else {
+            drop(file);
             return self.place_new(temporary, name);
         };
-        let path = self.path.join(name);
-        let is_unchanged = match fs::symlink_metadata(&path) {
-            Ok(now) => now.is_file() && look(&path)?.0 == old.found,
+        // While `file` is open nobody can take its name, so this is the same file.
+        let made = look(&self.path.join(temporary))?;
+        drop(file);
+        let is_unchanged = match look(&self.path.join(name)) {
+            Ok(now) => tell(&now)? == old.found && security(&now)? == old.security,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
         if !is_unchanged {
             return Err(changed());
         }
-        self.replace(temporary, name, old, next)
+        self.replace(temporary, &made, name, old, next)
     }
 
     fn place_new(&self, temporary: &str, name: &str) -> io::Result<()> {
@@ -165,7 +203,15 @@ impl Folder {
         })
     }
 
-    fn replace(&self, temporary: &str, name: &str, old: Old, next: &Cell<u32>) -> io::Result<()> {
+    /// `made` is the temporary file.
+    fn replace(
+        &self,
+        temporary: &str,
+        made: &File,
+        name: &str,
+        old: Old,
+        next: &Cell<u32>,
+    ) -> io::Result<()> {
         // `ReplaceFileW` would take over a backup that exists, so its name has to be free.
         let (backup, ()) = create_free(next, "old", |backup| {
             match fs::symlink_metadata(self.path.join(backup)) {
@@ -179,11 +225,14 @@ impl Folder {
             self.path.join(name),
             self.path.join(&backup),
         );
-        let flags = co::REPLACEFILE::default();
-        match ReplaceFile(text(&to)?, text(&from)?, Some(text(&aside)?), flags) {
-            Ok(()) => discard(&aside, old),
-            Err(error) => Err(put_back(&aside, &to, system_error(error))),
+        if let Err(error) = win_security::replace(&to, &from, &aside) {
+            return Err(put_back(&aside, &to, error));
         }
+        check_is_placed(&to, made, &aside)?;
+        if let Err(error) = check_is_kept(made, &old) {
+            return Err(undo(&from, &to, &aside, error));
+        }
+        discard(&aside, old)
     }
 
     pub fn remove(&self, name: &str) -> io::Result<()> {
@@ -233,8 +282,7 @@ fn create_guard(folder: &Path, next: &Cell<u32>) -> io::Result<File> {
 /// Removes the backup of a file that was replaced, if it is that file.
 fn discard(backup: &Path, old: Old) -> io::Result<()> {
     // Read again from the old file, since FAT can change the index of a file that is renamed.
-    let is_old = tell(&old.held)
-        .and_then(|now| look(backup).map(|(found, _)| found.identity == now.identity));
+    let is_old = is_file_at(backup, &old.held);
     // Let go of it, so that its name can be removed.
     drop(old);
     let (kind, why) = match is_old {
@@ -264,11 +312,86 @@ fn put_back(backup: &Path, to: &Path, failed: io::Error) -> io::Error {
     io::Error::new(failed.kind(), message)
 }
 
-/// Renames a file to a name that is free.
-fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    // Without the flag that replaces, a name that is taken is refused.
-    let flags = co::MOVEFILE::default();
-    MoveFileEx(text(from)?, Some(text(to)?), flags).map_err(system_error)
+/// Takes back a replacement that `ReplaceFileW` made. The new file goes back to its temporary name,
+/// and the old one to its own.
+fn undo(temporary: &Path, to: &Path, backup: &Path, failed: io::Error) -> io::Error {
+    match move_new(to, temporary) {
+        Ok(()) => put_back(backup, to, failed),
+        Err(error) => {
+            let message = format!(
+                "{failed}. But the new one is in place and can't be moved back: {error}. The old \
+                 file is now {}",
+                name_of(backup)
+            );
+            io::Error::new(failed.kind(), message)
+        }
+    }
+}
+
+/// Before anything is written, fails if the new file lets others in than the old one does.
+fn check_is_as_closed(new: &File, old: &Old) -> io::Result<()> {
+    let is_same = |new: &Security, old: &Security| new.is_as_closed_as(old);
+    check_security(new, old.security.as_ref(), is_same)?;
+    check_attributes(new.metadata()?.file_attributes(), old.found.attributes)
+}
+
+/// Once it is in place, fails if the new file doesn't have what the old one has now, also of what
+/// comes from the folder.
+fn check_is_kept(new: &File, old: &Old) -> io::Result<()> {
+    let now = security(&old.held).map_err(|error| not_kept(ACCESS, error))?;
+    check_security(new, now.as_ref(), Security::eq)?;
+    let [new, old] = [new, &old.held].map(|file| file.metadata().map(|now| now.file_attributes()));
+    let (new, old) = (new?, old?);
+    if new & ATTRIBUTE_ENCRYPTED != old & ATTRIBUTE_ENCRYPTED {
+        return Err(not_kept("encryption", another()));
+    }
+    check_attributes(new, old)
+}
+
+fn check_security(
+    new: &File,
+    old: Option<&Security>,
+    is_same: impl Fn(&Security, &Security) -> bool,
+) -> io::Result<()> {
+    let new = security(new).map_err(|error| not_kept(ACCESS, error))?;
+    let what = match (&new, old) {
+        (None, None) => return Ok(()),
+        (Some(new), Some(old)) if is_same(new, old) => return Ok(()),
+        (Some(new), Some(old)) if !new.has_owner_of(old) => "owner",
+        _ => ACCESS,
+    };
+    Err(not_kept(what, another()))
+}
+
+/// The folder can give a file more attributes, but none of the old ones may be missing.
+fn check_attributes(new: u32, old: u32) -> io::Result<()> {
+    if old & KEPT_ATTRIBUTES & !new != 0 {
+        return Err(not_kept("attributes", another()));
+    }
+    Ok(())
+}
+
+fn another() -> io::Error {
+    io::Error::other("Windows gave it another")
+}
+
+/// Fails if the file at `to` isn't `made`, which happens when someone swaps the temporary file once
+/// it is closed.
+fn check_is_placed(to: &Path, made: &File, backup: &Path) -> io::Result<()> {
+    if is_file_at(to, made).unwrap_or(false) {
+        return Ok(());
+    }
+    let message = format!(
+        "another program changed the output, so what is there isn't what was written. What was there \
+         before is now {}",
+        name_of(backup)
+    );
+    Err(io::Error::other(message))
+}
+
+/// Whether the file at a path is one that is open.
+fn is_file_at(path: &Path, file: &File) -> io::Result<bool> {
+    Ok(identity(&look(path)?)? == identity(file)?)
 }
 
 fn name_of(path: &Path) -> String {
@@ -288,50 +411,31 @@ fn check_is_file(found: &fs::Metadata) -> io::Result<()> {
     } else {
         "something that isn't a file"
     };
-    let message = format!("{kind} is there, which extract doesn't write over");
-    Err(io::Error::other(message))
+    Err(in_the_way(kind))
 }
 
-/// What Windows tells about a file, without following a link, and the handle that told it.
-fn look(path: &Path) -> io::Result<(Found, CloseHandleGuard<HFILE>)> {
-    let share = co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE;
-    let (file, _) = HFILE::CreateFile(
-        text(path)?,
-        co::GENERIC::default(),
-        Some(share),
-        None,
-        co::DISPOSITION::OPEN_EXISTING,
-        co::FILE_ATTRIBUTE::NORMAL,
-        Some(co::FILE_FLAG::OPEN_REPARSE_POINT | co::FILE_FLAG::BACKUP_SEMANTICS),
-        None,
-        None,
-    )
-    .map_err(system_error)?;
-    Ok((tell(&file)?, file))
+fn in_the_way(kind: &str) -> io::Error {
+    io::Error::other(format!("{kind} is there, which extract doesn't write over"))
+}
+
+/// Opens what is at a path, even if it is a link, only to ask about it. That gets in the way of
+/// nobody, and nobody can keep it from happening by having the file open.
+fn look(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(READ_CONTROL | READ_ATTRIBUTES)
+        .custom_flags(FLAG_OPEN_REPARSE_POINT | FLAG_BACKUP_SEMANTICS)
+        .open(path)
 }
 
 /// What Windows tells about an open file.
-fn tell(file: &HFILE) -> io::Result<Found> {
-    let found = file.GetFileInformationByHandle().map_err(system_error)?;
+fn tell(file: &File) -> io::Result<Found> {
+    let found = file.metadata()?;
     Ok(Found {
-        identity: (found.dwVolumeSerialNumber, found.nFileIndex()),
-        size: found.nFileSize(),
-        written: (
-            found.ftLastWriteTime.dwLowDateTime,
-            found.ftLastWriteTime.dwHighDateTime,
-        ),
-        attributes: found.dwFileAttributes.raw(),
+        identity: identity(file)?,
+        size: found.file_size(),
+        written: found.last_write_time(),
+        attributes: found.file_attributes(),
     })
-}
-
-/// The calls of `winsafe` take a path as text.
-fn text(path: &Path) -> io::Result<&str> {
-    path.to_str()
-        .ok_or_else(|| io::Error::other("the path isn't valid Unicode, so it can't be replaced"))
-}
-
-fn system_error(error: co::ERROR) -> io::Error {
-    io::Error::from_raw_os_error(error.raw() as i32)
 }
 
 /// These only run on Windows. They check what the module says that the handles and `ReplaceFileW`
@@ -341,10 +445,13 @@ mod tests {
     use std::io::Write;
     use std::os::windows::fs::{FileTimesExt, symlink_file};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, SystemTime};
 
+    use win_security::accounts::{self, Account};
+
     use super::*;
-    use crate::publish::Folder as Output;
+    use crate::publish::{Folder as Output, temporary_name};
 
     /// A folder of one test, with an input and an output folder, which is removed at the end.
     struct Scratch {
@@ -356,7 +463,23 @@ mod tests {
     impl Scratch {
         fn new(test: &str) -> Self {
             let name = format!("publish-{}-{test}", std::process::id());
-            let root = std::env::temp_dir().join(name);
+            Self::at(std::env::temp_dir().join(name))
+        }
+
+        /// One that other accounts can reach and read, which the temporary folder of an account
+        /// isn't.
+        fn shared(test: &str) -> Self {
+            let drive = std::env::var("SystemDrive").unwrap();
+            let name = format!("hsp-unpack-tests-{}-{test}", std::process::id());
+            let root = PathBuf::from(drive + r"\").join(name);
+            fs::create_dir(&root).unwrap();
+            let own = format!("{}:(OI)(CI)F", own_name());
+            let grants = [ADMINISTRATORS_ALL, &own, "*S-1-1-0:(OI)(CI)(RX)"];
+            icacls(&root, &["/inheritance:r", "/grant:r"], &grants);
+            Self::at(root)
+        }
+
+        fn at(root: PathBuf) -> Self {
             let (input, out) = (root.join("input"), root.join("parent").join("out"));
             fs::create_dir_all(&out).unwrap();
             fs::write(&input, "input").unwrap();
@@ -389,6 +512,74 @@ mod tests {
         }
     }
 
+    const ADMINISTRATORS_ALL: &str = "*S-1-5-32-544:(OI)(CI)F";
+
+    /// The account that runs the tests, as icacls takes it.
+    fn own_name() -> String {
+        run("whoami", &[]).trim().to_owned()
+    }
+
+    fn icacls(path: &Path, change: &[&str], who: &[&str]) {
+        let mut args = vec![path.as_os_str()];
+        args.extend(change.iter().chain(who).map(std::ffi::OsStr::new));
+        run("icacls", &args);
+    }
+
+    /// Leaves a file only to who runs the tests and to administrators.
+    fn restrict(path: &Path) {
+        let own = format!("{}:F", own_name());
+        let grants = ["*S-1-5-32-544:F", &own];
+        icacls(path, &["/inheritance:r", "/grant:r"], &grants);
+    }
+
+    /// What a script of Windows PowerShell prints. It may only use .NET, since the modules, as the
+    /// one of Get-Acl, aren't found when PowerShell 7 started the tests.
+    fn dotnet(script: &str) -> String {
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+        run("powershell", &args.map(std::ffi::OsStr::new))
+            .trim()
+            .to_owned()
+    }
+
+    /// The owner, the group and the access list of a file, asked without the code under test. An
+    /// entry of the folder has ID, and a list that takes none of them has P.
+    fn sddl(path: &Path) -> String {
+        dotnet(&format!(
+            "$parts = 'Owner,Group,Access'; \
+             [IO.File]::GetAccessControl('{}', $parts).GetSecurityDescriptorSddlForm($parts)",
+            path.display()
+        ))
+    }
+
+    fn security_at(path: &Path) -> Security {
+        let found = security(&look(path).unwrap()).unwrap();
+        found.unwrap_or_else(|| unreachable!("the folder of the tests has no security"))
+    }
+
+    /// The paths of the temporary files in a folder.
+    fn temporary_files(folder: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        let paths = entries.map(|entry| entry.path());
+        paths
+            .filter(|path| path.extension().is_some_and(|kind| kind == "part"))
+            .collect()
+    }
+
+    fn account(role: &str) -> Account {
+        // Names of accounts have up to 20 characters.
+        let name = format!("hspt-{:x}-{role}", std::process::id());
+        let made = Account::create(&name);
+        made.unwrap_or_else(|error| {
+            panic!("making the account {name} needs an administrator: {error}")
+        })
+    }
+
+    /// Tries to read a file as an account and gives the code of the error.
+    fn try_to_read(who: &Account, path: &Path) -> Result<(), Option<i32>> {
+        let opened = who.run(|| File::open(path)).unwrap();
+        opened.map(drop).map_err(|error| error.raw_os_error())
+    }
+
     fn names(folder: &Path) -> Vec<String> {
         let entries = fs::read_dir(folder).unwrap();
         let mut names: Vec<_> = entries
@@ -409,8 +600,11 @@ mod tests {
     /// Runs a program of Windows and returns what it printed.
     fn run(program: &str, args: &[&std::ffi::OsStr]) -> String {
         let done = Command::new(program).args(args).output().unwrap();
-        let out = String::from_utf8_lossy(&done.stdout).into_owned();
-        assert!(done.status.success(), "{program} failed: {out}");
+        let [out, err] = [done.stdout, done.stderr].map(|text| {
+            // What the programs of Windows print in the code page of the machine is only compared.
+            String::from_utf8_lossy(&text).into_owned()
+        });
+        assert!(done.status.success(), "{program} failed: {out}{err}");
         out
     }
 
@@ -742,9 +936,10 @@ mod tests {
             link(&scratch.out.join(name), &outside);
             let temporary = format!("temporary-{name}");
             fs::write(scratch.out.join(&temporary), "new").unwrap();
+            let made = look(&scratch.out.join(&temporary)).unwrap();
             let done = match name {
                 "new" => folder.place_new(&temporary, name),
-                _ => folder.replace(&temporary, name, old.take().unwrap(), &next),
+                _ => folder.replace(&temporary, &made, name, old.take().unwrap(), &next),
             };
             assert_eq!(
                 text_of(&outside),
@@ -776,7 +971,9 @@ mod tests {
         let file = OpenOptions::new().write(true).open(&old).unwrap();
         file.set_times(times).unwrap();
         drop(file);
-        run("attrib", &["+H".as_ref(), "+S".as_ref(), old.as_os_str()]);
+        run("compact", &["/C".as_ref(), "/Q".as_ref(), old.as_os_str()]);
+        let marks = ["+H", "+S", "+I"].map(std::ffi::OsStr::new);
+        run("attrib", &[&marks[..], &[old.as_os_str()]].concat());
         let access = run("icacls", &[old.as_os_str()]);
         assert!(access.contains("Everyone") || access.contains("(R)"));
 
@@ -785,10 +982,416 @@ mod tests {
         assert_eq!(text_of(&old), "new");
         let found = fs::metadata(&old).unwrap();
         assert_eq!(found.created().unwrap(), long_ago, "creation time");
-        assert_eq!(found.file_attributes() & 0x6, 0x6, "hidden and system");
+        // 0x800 is compressed, which `ReplaceFileW` keeps.
+        let (kept, got) = (KEPT_ATTRIBUTES | 0x800, found.file_attributes());
+        assert_eq!(got & kept, kept, "the attributes are {got:#x}");
         assert_eq!(text_of(&stream("Zone.Identifier")), zone);
         assert_eq!(text_of(&stream("note")), "kept");
         assert_eq!(run("icacls", &[old.as_os_str()]), access, "access list");
         assert_eq!(names(&scratch.out), ["old"]);
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_its_owner_and_access_list() {
+        let scratch = Scratch::new("access");
+        let own = own_name();
+        let grant = format!("{own}:F");
+        let cases: [(&str, &[&str]); 8] = [
+            ("all of the folder", &[]),
+            ("one more", &["/grant", "*S-1-1-0:(R)"]),
+            ("one denied", &["/deny", "*S-1-5-7:(R)"]),
+            (
+                "nothing of the folder",
+                &["/inheritance:r", "/grant:r", &grant],
+            ),
+            ("copied from the folder", &["/inheritance:d"]),
+            ("a low label", &["/setintegritylevel", "Low"]),
+            ("owned by the user", &["/setowner", &own]),
+            ("owned by administrators", &["/setowner", "*S-1-5-32-544"]),
+        ];
+        for (name, change) in cases {
+            let old = scratch.old(name);
+            if !change.is_empty() {
+                icacls(&old, change, &[]);
+            }
+            let (before, held) = (sddl(&old), security_at(&old));
+            let mut while_written = None;
+            let done = scratch.publish_with(name, |mut file| {
+                let found = temporary_files(&scratch.out);
+                while_written = Some((found.len(), security_at(&found[0]), sddl(&found[0])));
+                file.write_all(b"new")
+            });
+            done.unwrap_or_else(|error| panic!("{name}: {error}, for {before}"));
+            assert_eq!(text_of(&old), "new", "{name}");
+            assert_eq!(sddl(&old), before, "{name}, as .NET tells it");
+            assert_eq!(security_at(&old), held, "{name}");
+            let (count, given, told) = while_written.unwrap();
+            assert_eq!(count, 1, "{name}");
+            assert!(
+                given.is_as_closed_as(&held),
+                "{name}: the temporary file has {given:?}, and the old one {held:?}"
+            );
+            assert!(
+                told.contains("D:P") && !told.contains("ID;"),
+                "{name}: {told}"
+            );
+        }
+        assert_eq!(names(&scratch.out).len(), cases.len());
+    }
+
+    /// The descriptor of a file with this access list, which is empty or isn't there. Whoever makes
+    /// the file is its owner.
+    fn descriptor_with(list: &[u8]) -> Security {
+        // The revision, the marks for an access list and for this format, and where the owner, the
+        // group, the audit list and the access list start.
+        let mut bytes = vec![1, 0, 0x04, 0x80];
+        let start = if list.is_empty() { 0 } else { 20 };
+        bytes.extend([0, 0, 0, start].map(u32::to_le_bytes).as_flattened());
+        bytes.extend(list);
+        Security::parse(&bytes).unwrap()
+    }
+
+    #[test]
+    fn a_file_without_an_access_list_or_with_an_empty_one_is_not_opened_or_closed() {
+        let scratch = Scratch::new("none");
+        let open = scratch.out.join("open");
+        let made = create_new(&open, Some(&descriptor_with(&[])), 0).unwrap();
+        drop(made);
+        let before = security_at(&open);
+        assert!(
+            format!("{before:?}").contains("access for everyone"),
+            "{before:?}"
+        );
+        scratch.publish("open", "new").unwrap();
+        assert_eq!(security_at(&open), before);
+        assert_eq!(text_of(&open), "new");
+
+        // Nobody can write to this one, and only its owner can look at its access list.
+        let closed = scratch.out.join("closed");
+        let empty = descriptor_with(&[2, 0, 8, 0, 0, 0, 0, 0]);
+        drop(create_new(&closed, Some(&empty), 0).unwrap());
+        let before = security_at(&closed);
+        assert!(format!("{before:?}").contains("access []"), "{before:?}");
+        let done = scratch.publish("closed", "new");
+        assert_eq!(done.unwrap_err().raw_os_error(), Some(5), "closed");
+        assert_eq!(security_at(&closed), before);
+        assert_eq!(names(&scratch.out), ["closed", "open"]);
+    }
+
+    #[test]
+    fn an_owner_that_can_not_be_given_leaves_the_old_file() {
+        let scratch = Scratch::new("system");
+        let old = scratch.old("old");
+        icacls(&old, &["/setowner", "*S-1-5-18"], &[]);
+        let before = sddl(&old);
+        assert!(before.starts_with("O:SY"), "{before}");
+        let done = scratch.publish("old", "new");
+        // Someone with the privilege to restore files enabled can give it.
+        assert_eq!(sddl(&old), before, "{done:?}");
+        assert_eq!(names(&scratch.out), ["old"], "{done:?}");
+        if done.is_ok() {
+            assert_eq!(text_of(&old), "new");
+            return;
+        }
+        let message = error(done);
+        let expected = "a new file can't keep the owner of the old one";
+        assert!(message.starts_with(expected), "{message}");
+        assert_eq!(text_of(&old), "old");
+    }
+
+    #[test]
+    fn a_change_of_the_owner_or_the_access_list_meanwhile_is_seen() {
+        let scratch = Scratch::new("access-changes");
+        let own = own_name();
+        let changes: [&[&str]; 3] = [
+            &["/grant", "*S-1-1-0:(R)"],
+            &["/inheritance:d"],
+            &["/setowner", "*S-1-5-18"],
+        ];
+        for change in changes {
+            let old = scratch.old("old");
+            icacls(&old, &["/setowner", &own], &[]);
+            let done = scratch.publish_with("old", |mut file| {
+                icacls(&old, change, &[]);
+                file.write_all(b"new")
+            });
+            assert_eq!(error(done), changed().to_string(), "{change:?}");
+            assert_eq!(text_of(&old), "old", "{change:?}");
+            assert_eq!(names(&scratch.out), ["old"], "{change:?}");
+            fs::remove_file(&old).unwrap();
+        }
+    }
+
+    /// The rest of these begin right before `ReplaceFileW`, after the last look at the old file.
+    struct Ready {
+        folder: super::Folder,
+        old: Old,
+        temporary: PathBuf,
+        made: File,
+    }
+
+    impl Ready {
+        fn new(scratch: &Scratch) -> Self {
+            let folder = super::Folder::open(&scratch.out, &Cell::new(0)).unwrap();
+            let old = folder.existing("old", &scratch.input).unwrap().unwrap();
+            let mut file = folder.create("temporary", Some(&old)).unwrap();
+            file.write_all(b"new").unwrap();
+            let temporary = scratch.out.join("temporary");
+            let made = look(&temporary).unwrap();
+            Self {
+                folder,
+                old,
+                temporary,
+                made,
+            }
+        }
+
+        fn replace(self) -> io::Result<()> {
+            let next = Cell::new(100);
+            let Self { folder, old, .. } = self;
+            folder.replace("temporary", &self.made, "old", old, &next)
+        }
+    }
+
+    #[test]
+    fn an_access_list_that_changes_at_the_last_moment_is_the_one_that_stays() {
+        let scratch = Scratch::new("late-access");
+        let old = scratch.old("old");
+        let ready = Ready::new(&scratch);
+        icacls(&old, &["/grant", "*S-1-1-0:(R)"], &[]);
+        let before = sddl(&old);
+        ready.replace().unwrap();
+        assert_eq!(text_of(&old), "new");
+        assert_eq!(sddl(&old), before);
+        assert_eq!(names(&scratch.out), ["old"]);
+    }
+
+    /// `ReplaceFileW` doesn't keep the owner, so this shows that it is looked at after it too, and
+    /// that the replacement is taken back.
+    #[test]
+    fn an_owner_that_changes_at_the_last_moment_gives_the_old_file_back() {
+        let scratch = Scratch::new("late-owner");
+        let old = scratch.old("old");
+        let ready = Ready::new(&scratch);
+        let temporary = ready.temporary.clone();
+        icacls(&old, &["/setowner", "*S-1-5-18"], &[]);
+        let before = sddl(&old);
+        let message = error(ready.replace());
+        let expected = "a new file can't keep the owner of the old one";
+        assert!(message.starts_with(expected), "{message}");
+        assert_eq!(text_of(&old), "old", "{message}");
+        assert_eq!(sddl(&old), before, "{message}");
+        assert_eq!(text_of(&temporary), "new");
+        assert_eq!(names(&scratch.out), ["old", "temporary"]);
+    }
+
+    #[test]
+    fn a_replacement_that_can_not_be_taken_back_says_where_the_old_file_is() {
+        let scratch = Scratch::new("undo");
+        let [new, old, backup] = ["new", "old", "backup"].map(|name| scratch.old(name));
+        // The temporary name is taken again, so the new file can't go back to it.
+        let failed = io::Error::other("it differs");
+        let message = undo(&new, &old, &backup, failed).to_string();
+        assert!(
+            message.starts_with("it differs. But the new one is in place")
+                && message.ends_with("The old file is now backup"),
+            "{message}"
+        );
+        assert_eq!(names(&scratch.out), ["backup", "new", "old"]);
+    }
+
+    #[test]
+    fn a_temporary_file_that_is_swapped_is_not_taken_for_the_new_one() {
+        let scratch = Scratch::new("swapped");
+        let old = scratch.old("old");
+        let ready = Ready::new(&scratch);
+        let temporary = ready.temporary.clone();
+        fs::rename(&temporary, scratch.root.join("aside")).unwrap();
+        fs::write(&temporary, "someone").unwrap();
+        let message = error(ready.replace());
+        let backup = temporary_name(100, "old");
+        let expected =
+            "another program changed the output, so what is there isn't what was written";
+        assert!(
+            message.starts_with(expected) && message.ends_with(&backup),
+            "{message}"
+        );
+        assert_eq!(text_of(&scratch.out.join(&backup)), "old");
+        assert_eq!(text_of(&old), "someone");
+    }
+
+    #[test]
+    fn attributes_that_are_missing_are_seen_and_others_are_not_in_the_way() {
+        for (new, old, is_kept) in [
+            (0, 0, true),
+            (0x20, 0x80, true),
+            (0x2022, 0x2022, true),
+            // The folder can give a mark that the old file doesn't have.
+            (0x2020, 0x20, true),
+            (0x20, 0x22, false),
+            (0x2, 0x6, false),
+            (0x6, 0x2006, false),
+        ] {
+            let done = check_attributes(new, old);
+            assert_eq!(done.is_ok(), is_kept, "{new:#x} for {old:#x}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_windows_encrypts_is_refused() {
+        let scratch = Scratch::new("encrypted");
+        let old = scratch.old("old");
+        let made = Command::new("cipher").arg("/E").arg(&old).output().unwrap();
+        let attributes = fs::metadata(&old).unwrap().file_attributes();
+        if attributes & ATTRIBUTE_ENCRYPTED == 0 {
+            // Not every Windows can encrypt files. This isn't captured, so the log tells it.
+            let out = String::from_utf8_lossy(&made.stdout);
+            let _ = writeln!(
+                io::stderr(),
+                "NOT TESTED, cipher encrypts nothing here: {out}"
+            );
+            return;
+        }
+        let done = scratch.publish("old", "new");
+        let message = "a file that Windows encrypts is there, which extract doesn't write over";
+        assert_eq!(error(done), message);
+        assert_eq!(text_of(&old), "old");
+        assert_eq!(names(&scratch.out), ["old"]);
+    }
+
+    #[test]
+    fn a_long_path_and_a_name_outside_of_the_first_plane_are_replaced() {
+        let scratch = Scratch::new("long");
+        let parts = [(); 5].map(|()| "a".repeat(60));
+        let deep = scratch.out.join(parts.iter().collect::<PathBuf>());
+        fs::create_dir_all(&deep).unwrap();
+        let name = "\u{1f600}\u{65e5}.txt";
+        fs::write(deep.join(name), "old").unwrap();
+        let output = Output::open(&deep).unwrap();
+        let fill = |mut file: &File| file.write_all(b"new");
+        let done = output.publish(name, &scratch.input, |error| error, fill);
+        done.unwrap();
+        drop(output);
+        assert_eq!(text_of(&deep.join(name)), "new");
+        assert_eq!(names(&deep), [name]);
+    }
+
+    /// Other tests run beside this one and open files too, so only many handles are a leak.
+    #[test]
+    fn no_handle_stays_open() {
+        const ROUNDS: usize = 400;
+        let scratch = Scratch::new("handles");
+        scratch.old("old");
+        let id = std::process::id();
+        let script = format!("[Diagnostics.Process]::GetProcessById({id}).HandleCount");
+        let count = || dotnet(&script).parse::<usize>().unwrap();
+        let before = count();
+        for _ in 0..ROUNDS {
+            scratch.publish("old", "new").unwrap();
+            let done = scratch.publish_with("old", |_| Err(io::Error::other("the input ended")));
+            assert_eq!(error(done), "the input ended");
+            assert!(scratch.publish("old\0", "new").is_err());
+        }
+        let after = count();
+        assert!(
+            after < before + ROUNDS / 2,
+            "{before} handles before and {after} after {ROUNDS} rounds"
+        );
+    }
+
+    #[test]
+    fn another_account_never_opens_the_new_content_of_a_restricted_file() {
+        if !accounts::are_allowed() {
+            return;
+        }
+        let scratch = Scratch::shared("reader");
+        let reader = account("reader");
+        let (restricted, open) = (scratch.old("restricted"), scratch.old("open"));
+        restrict(&restricted);
+        // What makes the rest worth something: the account reaches the folder and reads there.
+        assert_eq!(try_to_read(&reader, &open), Ok(()), "the open file");
+        // 5 is ERROR_ACCESS_DENIED.
+        assert_eq!(try_to_read(&reader, &restricted), Err(Some(5)));
+
+        // It tries all the time on another thread, from before the temporary file is there, and
+        // also at known moments while it is written.
+        let is_done = AtomicBool::new(false);
+        let mut tried = Vec::new();
+        let (done, watched) = std::thread::scope(|scope| {
+            let watch = scope.spawn(|| {
+                let mut seen = std::collections::BTreeMap::new();
+                while !is_done.load(Ordering::Relaxed) {
+                    for name in fs::read_dir(&scratch.out).into_iter().flatten().flatten() {
+                        let path = name.path();
+                        if path != open && !path.extension().is_some_and(|kind| kind == "lock") {
+                            let kind = path.extension().map(|kind| kind.to_owned());
+                            *seen.entry((kind, try_to_read(&reader, &path))).or_insert(0) += 1;
+                        }
+                    }
+                }
+                seen
+            });
+            let done = scratch.publish_with("restricted", |mut file| {
+                for _ in 0..200 {
+                    let found = temporary_files(&scratch.out);
+                    tried.extend(found.iter().map(|path| try_to_read(&reader, path)));
+                    file.write_all(&[b'n'; 4096])?;
+                }
+                Ok(())
+            });
+            is_done.store(true, Ordering::Relaxed);
+            (done, watch.join().unwrap())
+        });
+        done.unwrap();
+        assert_eq!(tried, [Err(Some(5)); 200], "while it was written");
+        // 2 is ERROR_FILE_NOT_FOUND, of a name that is gone when it is opened. 32, of a file that is
+        // open, would say that only that kept the account out.
+        let is_expected = |code: &Result<(), _>| [Err(Some(5)), Err(Some(2))].contains(code);
+        assert!(
+            watched.keys().all(|(_, code)| is_expected(code)),
+            "{watched:?}"
+        );
+        assert_eq!(try_to_read(&reader, &restricted), Err(Some(5)));
+        assert_eq!(fs::metadata(&restricted).unwrap().len(), 200 * 4096);
+
+        // For the open file, only that nobody shares the temporary file is in the way.
+        let mut tried = None;
+        let done = scratch.publish_with("open", |_| {
+            tried = Some(try_to_read(&reader, &temporary_files(&scratch.out)[0]));
+            Ok(())
+        });
+        done.unwrap();
+        assert_eq!(tried, Some(Err(Some(32))));
+        assert_eq!(try_to_read(&reader, &open), Ok(()));
+    }
+
+    #[test]
+    fn an_account_without_privilege_does_not_take_the_file_of_another() {
+        if !accounts::are_allowed() {
+            return;
+        }
+        let scratch = Scratch::shared("writer");
+        let writer = account("writer");
+        let old = scratch.old("old");
+        let grant = format!("{}:(OI)(CI)M", writer.name());
+        icacls(&scratch.out, &["/grant"], &[&grant]);
+        let before = sddl(&old);
+        let written = writer.run(|| {
+            let opened = OpenOptions::new().append(true).open(&old).map(drop);
+            // Its own files are replaced as ever.
+            let own = scratch.out.join("own");
+            let own = fs::write(&own, "old").and_then(|()| scratch.publish("own", "new"));
+            (opened, own, scratch.publish("old", "new"))
+        });
+        let (opened, own, done) = written.unwrap();
+        opened.unwrap_or_else(|error| panic!("the account can't write to the file: {error}"));
+        own.unwrap_or_else(|error| panic!("the account can't replace its own file: {error}"));
+        assert_eq!(text_of(&scratch.out.join("own")), "new");
+        let message = error(done);
+        let expected = "a new file can't keep the owner of the old one";
+        assert!(message.starts_with(expected), "{message}");
+        assert_eq!(text_of(&old), "old");
+        assert_eq!(sddl(&old), before);
+        assert_eq!(names(&scratch.out), ["old", "own"]);
     }
 }

@@ -24,7 +24,7 @@ use rustix::fs::CWD;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, XattrFlags};
 use rustix::io::Errno;
 
-use super::changed;
+use super::{changed, not_kept};
 
 /// The attribute that holds the ACL of a file on Linux.
 const ACL: &CStr = c"system.posix_acl_access";
@@ -273,13 +273,6 @@ impl Folder {
     pub fn remove(&self, name: &str) -> io::Result<()> {
         Ok(rustix::fs::unlinkat(&self.dir, name, AtFlags::empty())?)
     }
-}
-
-/// The failure of a piece of the old file that the new one can't have.
-fn not_kept(what: &str, error: io::Error) -> io::Error {
-    let message =
-        format!("a new file can't keep the {what} of the old one ({error}), so the old one stays");
-    io::Error::new(error.kind(), message)
 }
 
 /// Whether two are the same file.

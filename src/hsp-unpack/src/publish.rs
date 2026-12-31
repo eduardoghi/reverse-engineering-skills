@@ -149,3 +149,10 @@ fn create_free<T>(
 fn changed() -> io::Error {
     io::Error::other("the output changed while it was written, so nothing was replaced")
 }
+
+/// The failure of a piece of the old file that the new one can't have.
+fn not_kept(what: &str, error: io::Error) -> io::Error {
+    let message =
+        format!("a new file can't keep the {what} of the old one ({error}), so the old one stays");
+    io::Error::new(error.kind(), message)
+}
