@@ -981,7 +981,7 @@ fn an_interruption_ends_the_program_even_if_nothing_takes_its_messages() {
 }
 
 /// Two files with a wrong hash, one that Setup doesn't check and one that it does.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn two_wrong_hashes() -> Vec<u8> {
     let files = [file("first", 0, 4), file("second", 8, 4)];
     let [first, second] = files;
@@ -1005,7 +1005,7 @@ fn names_in(folder: &std::path::Path) -> Vec<String> {
 }
 
 /// The lines that say what became of the two files, in the order of the installer.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn tells_both(said: &str) -> bool {
     let lines: Vec<_> = said.lines().collect();
     let removed = "inno-unpack: hash mismatch, removed\t";
