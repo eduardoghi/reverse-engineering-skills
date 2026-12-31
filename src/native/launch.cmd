@@ -17,7 +17,9 @@ exit /b 127
 
 :rust
 if not exist "%native_exe%" goto missing
-if exist "%native_exe%\" goto missing
+rem Not exist with a backslash at the end, which is true for a file in a folder mounted in a Windows container.
+for %%I in ("%native_exe%") do set "native_attributes=%%~aI"
+if "%native_attributes:~0,1%"=="d" goto missing
 rem An executable starts with MZ. The two letters can be anything in a damaged file, so cmd must not parse them.
 set "native_start="
 2>nul (set /p "native_start=" <"%native_exe%")
