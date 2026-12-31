@@ -6,11 +6,11 @@
 //! flow without an edge ([`DegradeCause::HandlerReplaced`]), and an EBP over another one leaves the
 //! handlers without it ([`Found::frames`]).
 //!
-//! A write goes to the record when its address is a known one of the frame, with no hypothesis, or
-//! one that [`super::shown`] follows, the one that `fs:[0]` has included. Any other pointer may go
-//! there too, and the answer keeps the hypothesis. A record whose place rests on a hypothesis is
-//! only reached by an address that `super::shown` follows, as the one that `fs:[0]` has is the one
-//! of the record wherever that is.
+//! A write goes to the record when its address is a known one of the frame, or one that
+//! [`super::shown`] follows, the one that `fs:[0]` has included. Any other pointer may go there too,
+//! and the answer keeps the hypothesis. After a call whose count of arguments is supposed the places
+//! of the frame rest on that. An address under a hypothesis goes to a record whose place, or what is
+//! there after the call, rests on it too, and to no other.
 //!
 //! `TryFinallyExit` runs the finally body of the last record with the EBP of the call, so an EBP there
 //! that is not the one of the record is a change too.
@@ -25,12 +25,12 @@
 
 use super::domain::{EBP, ECX, EDI, ESP, Kind, Part, Value};
 use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
-use super::shown::{self, Code, Known, Shown, based, frame_in, walk, writes};
+use super::shown::{self, Code, Known, Shown, based, walk, writes};
 use super::solve::{Fixpoint, Meter, Program, Succ};
 use super::state::State;
 use super::transfer::{self, BinOp, Mem, NO_REG, Op, Place, Segment, Src, View};
 use crate::cfg::{search_work, sort_work};
-use crate::dataflow::Sets;
+use crate::dataflow::{HypothesisSet, Sets};
 use crate::locate::Exhaustion;
 use crate::sorting::sort_held;
 
@@ -56,7 +56,7 @@ pub(crate) fn record_ceiling(instructions: u64) -> u64 {
 /// What [`search`] finds.
 #[derive(Debug, Default)]
 pub(super) struct Found {
-    pub handler: bool,
+    pub handler: Option<HypothesisSet>,
     /// The blocks that open the records whose EBP another one replaces.
     pub frames: Vec<u32>,
     /// [`Shown::below`] and [`Shown::registers`].
@@ -74,8 +74,8 @@ struct Record {
     /// `None` until a path gives it, for one that the dataflow does not place, as the ones inside a
     /// constructor.
     at: Option<i64>,
-    /// Its place rests on no hypothesis.
-    sure: bool,
+    /// What its place rests on.
+    hypotheses: HypothesisSet,
     /// The EBP that it keeps, `None` when nothing gives it back to a handler.
     ebp: Option<Value>,
 }
@@ -89,9 +89,11 @@ struct Lot<'a> {
     /// The records that are linked on some of the paths to a block and not on others, by their bits,
     /// once [`Lot::mix`] looked for them.
     mixed: u64,
-    handler: bool,
+    handler: Option<HypothesisSet>,
     /// The records whose EBP another one replaces, by their bits.
     frames: u64,
+    /// The writes of the block over a record, whose positions are paid once it is read.
+    searched: u64,
 }
 
 /// Where [`Look::First`] puts the record of a load that is not always the same one. No record is there.
@@ -157,7 +159,7 @@ pub(super) fn search(
             block: at as u32,
             op: block.first_op + block.ops - 1,
             at: known,
-            sure: known.is_some() && esp.hypotheses().is_empty(),
+            hypotheses: esp.hypotheses(),
             ebp: fixpoint.notes[at].ebp,
         });
     }
@@ -172,7 +174,7 @@ pub(super) fn search(
                     block: at as u32,
                     op,
                     at: Some(delta.into()),
-                    sure: state.reg(ESP).hypotheses().is_empty(),
+                    hypotheses: state.reg(ESP).hypotheses(),
                     ebp: Some(state.reg(EBP)),
                 });
             }
@@ -209,14 +211,16 @@ pub(super) fn search(
         below,
     } = shown::shown(code, &first, room, meter)?;
     let mut found = Found {
-        handler: false,
+        handler: None,
         frames: Vec::with_capacity(all.iter().map(|lot| lot.records.len()).sum()),
         below,
         registers,
     };
     for lot in &mut all {
         lot.look(code, &writes, meter)?;
-        found.handler |= lot.handler;
+        if let Some(under) = lot.handler {
+            found.handler = Some(least(found.handler, under));
+        }
         let changed = lot.records.iter().enumerate();
         let changed = changed.filter(|&(index, _)| lot.frames & 1 << index != 0);
         found.frames.extend(changed.map(|(_, record)| record.block));
@@ -261,8 +265,9 @@ impl<'a> Lot<'a> {
             entry: vec![Linked::default(); blocks],
             seen: vec![false; blocks],
             mixed: 0,
-            handler: false,
+            handler: None,
             frames: 0,
+            searched: 0,
         };
         while let Some(at) = queue.pop() {
             let at = at as usize;
@@ -446,7 +451,7 @@ impl<'a> Lot<'a> {
                     Look::Writes(shown) => {
                         let found = shown.binary_search_by_key(&index, |&(op, _)| op);
                         let shown = found.ok().map(|at| shown[at].1);
-                        self.see(state, &op, linked, shown);
+                        self.see(code, state, &op, linked, shown);
                     }
                 }
             }
@@ -484,13 +489,12 @@ impl<'a> Lot<'a> {
             }
             linked.low = esp.and_then(|esp| Some(esp + stepped(&op, &program.summaries)?));
             if let Some(own) = links {
-                if self.records[own].at.is_none() && linked.records != 0 {
+                if self.records[own].at.is_none()
+                    && let Some(last) = self.last(linked.records)
+                {
                     // As far from the one that it goes over as the path says.
-                    let sure = self
-                        .last(linked.records)
-                        .map(|last| self.records[last].sure);
+                    self.records[own].hypotheses = self.records[last].hypotheses;
                     self.records[own].at = linked.low;
-                    self.records[own].sure = sure == Some(true);
                 }
                 if let Some(at) = self.records[own].at {
                     linked.records |= 1 << own;
@@ -498,39 +502,94 @@ impl<'a> Lot<'a> {
                 }
             }
         })?;
+        let searched = std::mem::take(&mut self.searched);
+        meter.charge(2 * searched * search_work(code.fixpoint.keys.len()))?;
         Ok(linked)
     }
 
     /// Looks at what `op` writes while the records of `linked` are there. `shown` is where it writes
     /// when the dataflow does not say.
-    fn see(&mut self, state: &State, op: &Op, linked: Linked, shown: Option<i32>) {
+    ///
+    /// An address under a hypothesis denies only a record whose place rests on it too, or what is
+    /// there does after a call. The answer that supposes the one supposes the other.
+    fn see(&mut self, code: Code<'_>, state: &State, op: &Op, linked: Linked, shown: Option<i32>) {
         writes(op, |mem, src| {
-            let from = based(state, mem, |reg| frame_in(state, reg));
-            let from = from.map(|(from, more)| i64::from(from) + i64::from(more));
+            let from = based(state, mem, |reg| {
+                let value = *state.regs.get(usize::from(reg))?;
+                match value.kind() {
+                    Kind::Entry { reg: ESP, delta } => Some((delta, value.hypotheses())),
+                    _ => None,
+                }
+            });
+            let from = from.map(|((from, hypotheses), more)| {
+                (i64::from(from) + i64::from(more), Some(hypotheses))
+            });
             let plain = mem.index == NO_REG && mem.bit == NO_REG && mem.segment == Segment::Flat;
             let low = linked.low.filter(|_| {
                 let unknown = !matches!(state.reg(ESP).kind(), Kind::Entry { reg: ESP, .. });
                 plain && mem.base == ESP && unknown
             });
-            let at = from.or(low.map(|low| low + i64::from(mem.disp as i32)));
-            let sure = at.is_some();
-            let Some(at) = at.or(shown.map(i64::from)) else {
+            // How far it is from the last record is certain, whatever the place of that rests on.
+            let low = low.zip(self.last(linked.records));
+            let low = low.map(|(low, last)| {
+                let hypotheses = self.records[last].hypotheses;
+                (low + i64::from(mem.disp as i32), Some(hypotheses))
+            });
+            let shown = shown.map(|shown| (i64::from(shown), None));
+            let Some((at, hypotheses)) = from.or(low).or(shown) else {
                 return;
             };
             let value = match src {
                 Some(Src::Reg(view)) if view.part == Part::Full => Some(state.reg(view.reg)),
+                Some(Src::Imm(number)) => Some(Value::constant(number)),
                 _ => None,
             };
             let size = if repeats(state, op) { 1 } else { mem.size };
+            let reaches = |(index, record): (usize, &Record)| {
+                let start = record.at.filter(|_| linked.records & 1 << index != 0);
+                start
+                    .is_some_and(|start| at < start + END && at + i64::from(size) > start + HANDLER)
+            };
+            if !self.records.iter().enumerate().any(reaches) {
+                return;
+            }
+            self.searched += 1;
+            // The first position that it goes over, and what is there.
+            let keys = &code.fixpoint.keys;
+            let first = keys.partition_point(|&key| i64::from(key) + 4 <= at);
+            let there = keys.get(first).copied().map(i64::from);
+            let there = there.filter(|&key| key < at + i64::from(size));
+            let there = there.map(|key| (key, state.slot(first, keys)));
+            // The number that is there changes nothing, as the same handler.
+            let same = there.zip(value).is_some_and(|((key, there), value)| {
+                let whole = key == at && size == 4;
+                whole && matches!(value.kind(), Kind::Const(_)) && there.kind() == value.kind()
+            });
+            if same {
+                return;
+            }
+            let there = there.map_or(HypothesisSet::EMPTY, |(_, there)| there.hypotheses());
             let places = self.records.iter().enumerate();
-            let places = places.filter(|(_, record)| record.sure || !sure);
+            let places = places.filter(|(_, record)| {
+                let shared = record.hypotheses.union(there);
+                hypotheses.is_none_or(|hypotheses| hypotheses.is_subset(shared))
+            });
             let places = places.fold(0, |all, (index, _)| all | 1 << index);
-            self.over(at, size, linked.records & places, value);
+            let under = hypotheses.unwrap_or_default();
+            self.over(at, size, linked.records & places, value, under);
         });
     }
 
     /// Notes what `size` bytes written at `offset` of the frame change in the records `linked`.
-    fn over(&mut self, offset: i64, size: u8, linked: u64, value: Option<Value>) {
+    /// The address rests on `under`.
+    fn over(
+        &mut self,
+        offset: i64,
+        size: u8,
+        linked: u64,
+        value: Option<Value>,
+        under: HypothesisSet,
+    ) {
         for (index, record) in self.records.iter().enumerate() {
             let Some(at) = record.at.filter(|_| linked & 1 << index != 0) else {
                 continue;
@@ -539,7 +598,9 @@ impl<'a> Lot<'a> {
                 let word = at + word;
                 offset < word + 4 && offset + i64::from(size) > word
             };
-            self.handler |= over(HANDLER);
+            if over(HANDLER) {
+                self.handler = Some(least(self.handler, under));
+            }
             let same = offset == at + FRAME
                 && size == 4
                 && value
@@ -554,6 +615,11 @@ impl<'a> Lot<'a> {
         let linked = (0..self.records.len()).filter(|&index| linked & 1 << index != 0);
         linked.min_by_key(|&index| self.records[index].at)
     }
+}
+
+/// What to say that a change rests on, where another one was seen that rests on `old`. Either is enough.
+fn least(old: Option<HypothesisSet>, new: HypothesisSet) -> HypothesisSet {
+    old.filter(|old| old.is_subset(new)).unwrap_or(new)
 }
 
 /// Whether `op` is a string instruction that repeats a known count of times other than none, so it

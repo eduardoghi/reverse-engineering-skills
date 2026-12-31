@@ -5,7 +5,7 @@
 
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::CfgResource;
-use bpl_xref::dataflow::{DegradeCause, EBP, EBX, ESI, Gpr, Hypothesis};
+use bpl_xref::dataflow::{DegradeCause, EBP, EBX, ESI, Gpr, Hypothesis, HypothesisSet};
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::values::{Evidence, Location, Point, Value, ValueAnswer, ValueQuery};
 use bpl_xref::{Budget, PeView, Va};
@@ -22,8 +22,8 @@ use locate_images::{BASE, DATA_RVA, Pe, TEXT_RVA};
 const VARIABLE: [u8; 4] = ((BASE as u32) + DATA_RVA + 0x40).to_le_bytes();
 
 /// What the file says that `reg` has before `place`, in the function at `start`. The other routines
-/// return at once, but for `changes`, which leaves another EBP, and for `other`, which reads what it
-/// receives.
+/// return at once, but for `changes`, which leaves another EBP, for `other`, which reads what it
+/// receives, and for `far`, which goes on elsewhere.
 fn ask(code: &mut Code, place: &str, reg: Gpr) -> ValueAnswer {
     // lea ebp, [esp]; ret
     code.align().place("changes");
@@ -34,12 +34,16 @@ fn ask(code: &mut Code, place: &str, reg: Gpr) -> ValueAnswer {
         ("@System@@TryFinallyExit$qqrv", "exit"),
         ("@Unit1@Other$qqrv", "other"),
         ("@Unit1@Idle$qqrv", "idle"),
+        ("@Unit1@Far$qqrv", "far"),
     ];
     for (_, place) in names {
         code.align().place(place);
         if place == "other" {
             // test eax, edx; test ecx, ecx
             code.put(&[0x85, 0xd0, 0x85, 0xc9]);
+        } else if place == "far" {
+            // jmp [eax]
+            code.put(&[0xff, 0x20]);
         }
         code.put(&[0xc3]);
     }
@@ -65,10 +69,16 @@ fn ask(code: &mut Code, place: &str, reg: Gpr) -> ValueAnswer {
 /// A function with EBP as its frame and a record 36 bytes below it, with the handler at
 /// `[ebp-32]` and the EBP that it keeps at `[ebp-28]`. `body` runs while it is linked.
 fn guarded(body: impl FnOnce(&mut Code)) -> Code {
+    guarded_after(|_| {}, body)
+}
+
+/// The same, with `before` ahead of the opening of the record.
+fn guarded_after(before: impl FnOnce(&mut Code), body: impl FnOnce(&mut Code)) -> Code {
     let mut code = Code::default();
     // push ebp; mov ebp, esp; sub esp, 24
     code.place("start");
     code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
+    before(&mut code);
     opens_a_frame(&mut code, "handler");
     body(&mut code);
     // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; jmp next
@@ -99,7 +109,7 @@ fn frame(answer: ValueAnswer) -> Option<ValueAnswer> {
             Some(answer)
         }
         // A push of the same handler replaces it too.
-        Evidence::Degraded(DegradeCause::HandlerReplaced) => None,
+        Evidence::Degraded(DegradeCause::HandlerReplaced(_)) => None,
         Evidence::Degraded(_) => panic!("{answer:?}"),
         _ => None,
     }
@@ -222,7 +232,7 @@ fn only_the_writes_while_a_record_is_linked_change_it() {
 /// A function that writes another handler in the record has none in its flow for it.
 #[test]
 fn a_handler_that_the_code_replaces_refuses_the_function() {
-    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced);
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
     let cases: [Body; 4] = [
         // mov [esp+4], eax
         ("by ESP", |code| {
@@ -247,6 +257,103 @@ fn a_handler_that_the_code_replaces_refuses_the_function() {
             assert_eq!(answer.evidence(), replaced, "{name}");
         }
     }
+}
+
+/// After a call whose count of arguments is supposed, the record and what goes over it by ESP are in
+/// the same place under that hypothesis, and the answer says it.
+#[test]
+fn a_write_under_the_hypothesis_of_the_record_changes_it() {
+    fn far(code: &mut Code) {
+        code.call("far");
+    }
+    // lea ebx, [ebp-36], where the record is, or lea ebx, [esp] once it is
+    const BEFORE: &[u8] = &[0x8d, 0x5d, 0xdc];
+    const AFTER: &[u8] = &[0x8d, 0x1c, 0x24];
+    // mov [esp+4], eax; mov [ebx+4], eax
+    const BY_ESP: &[u8] = &[0x89, 0x44, 0x24, 4];
+    const BY_EBX: &[u8] = &[0x89, 0x43, 4];
+    let cases: [(&str, Code, bool); 8] = [
+        (
+            "both after the call",
+            guarded_after(far, |code| {
+                code.put(BY_ESP);
+            }),
+            true,
+        ),
+        (
+            "a call after the record",
+            guarded(|code| {
+                code.call("far").put(BY_ESP);
+            }),
+            true,
+        ),
+        (
+            "a register from after the record",
+            guarded_after(far, |code| {
+                code.put(AFTER).put(BY_EBX);
+            }),
+            true,
+        ),
+        (
+            "a register from before the call",
+            guarded_after(
+                |code| {
+                    code.put(BEFORE).call("far");
+                },
+                |code| {
+                    code.put(BY_EBX);
+                },
+            ),
+            true,
+        ),
+        (
+            "a call after the register",
+            guarded(|code| {
+                code.put(AFTER).call("far").put(BY_EBX);
+            }),
+            true,
+        ),
+        (
+            "a register from another block",
+            guarded_after(far, |code| {
+                // jmp to the next one
+                code.put(AFTER).put(&[0xeb, 0]).put(BY_EBX);
+            }),
+            true,
+        ),
+        (
+            "the same handler",
+            guarded_after(far, |code| {
+                // mov dword ptr [esp+4], handler
+                code.address(&[0xc7, 0x44, 0x24, 4], "handler");
+            }),
+            false,
+        ),
+        (
+            "the words around the record",
+            guarded_after(far, |code| {
+                // mov [esp-4], eax; mov [esp+12], eax
+                code.put(&[0x89, 0x44, 0x24, 0xfc, 0x89, 0x44, 0x24, 12]);
+            }),
+            false,
+        ),
+    ];
+    for (name, mut code, replaced) in cases {
+        let answer = ask(&mut code, "handled", EBP);
+        if let Evidence::Degraded(DegradeCause::HandlerReplaced(under)) = answer.evidence() {
+            assert!(
+                replaced && under.contains(Hypothesis::AbiAssumed),
+                "{name} {under:?}"
+            );
+        } else {
+            assert!(!replaced && frame(answer).is_some(), "{name}");
+        }
+    }
+    // mov [esp+8], eax, and the handler gets an EBP that is not known
+    let mut code = guarded_after(far, |code| {
+        code.put(&[0x89, 0x44, 0x24, 8]);
+    });
+    assert!(frame(ask(&mut code, "handled", EBP)).is_none());
 }
 
 /// Two records, and the write is over the EBP of the outer one, by EBP, or of the inner one, by the

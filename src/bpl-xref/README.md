@@ -3271,8 +3271,10 @@ or `TryFinallyExit` with an EBP that is not known to be the one of the record, l
 the handlers without EBP, and the function is solved again. A write over the
 word of the handler makes the function `Degraded` with `HandlerReplaced`,
 since a handler then runs without an edge. A write is seen when its address is
-one of the frame with no hypothesis, or one that `dataflow/shown.rs` follows.
-Any other one keeps the hypothesis. The search and the pass share a
+one of the frame or one that `dataflow/shown.rs` follows. An address that rests
+on hypotheses counts only over a record whose place, or what is there after a
+call, rests on them too, and `HandlerReplaced` gives them. Any other write keeps
+the hypothesis of the record. The search and the pass share a
 ceiling of `1024 * instructions + 4096` units per flow, apart from the one of
 the dataflow (`CfgResource::Dataflow`). A flow that gets to it is `Incomplete`.
 

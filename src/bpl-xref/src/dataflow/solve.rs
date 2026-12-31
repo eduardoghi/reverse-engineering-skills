@@ -1127,8 +1127,9 @@ pub struct StackCheck {
     /// the function received, or with a call that gives an address below ESP,
     /// and one more when [`super::shown`] follows such an address to a call.
     pub returns_elsewhere: u32,
-    /// Records of the function whose handler it replaces.
-    pub handlers_replaced: u32,
+    /// The function replaces the handler of one of its records, by an address that rests on these
+    /// hypotheses.
+    pub handler_replaced: Option<HypothesisSet>,
     /// Blocks with two normal predecessors whose final ESP are known and
     /// differ.
     pub conflicting_joins: u32,
@@ -1142,8 +1143,8 @@ impl StackCheck {
     pub fn conflict(&self) -> Option<DegradeCause> {
         if self.returns_elsewhere > 0 {
             Some(DegradeCause::ReturnsElsewhere)
-        } else if self.handlers_replaced > 0 {
-            Some(DegradeCause::HandlerReplaced)
+        } else if let Some(hypotheses) = self.handler_replaced {
+            Some(DegradeCause::HandlerReplaced(hypotheses))
         } else if self.unbalanced_returns > 0 || self.conflicting_joins > 0 {
             Some(DegradeCause::StackConflict)
         } else {

@@ -6,7 +6,7 @@
 use bpl_xref::abi::{BodyInfo, BodyRefusal, CallEffect, EffectCache, EffectStats, ReturnStack};
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions};
-use bpl_xref::dataflow::{DegradeCause, EDI, ESI, StackDelta};
+use bpl_xref::dataflow::{DegradeCause, EDI, ESI, HypothesisSet, StackDelta};
 use bpl_xref::values::{Evidence, Location, Point, Value, ValueAnswer, ValueQuery};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Va};
 
@@ -818,7 +818,7 @@ fn a_frame_of_its_own_with_another_handler_refuses_the_function() {
     closes_a_frame(&mut code, ["finally", "body", "next"]);
     code.put(&[0x8b, 0xe5, 0x5d, 0xc3]);
     runtime(&mut code);
-    let cause = DegradeCause::HandlerReplaced;
+    let cause = DegradeCause::HandlerReplaced(HypothesisSet::EMPTY);
     assert_eq!(edi(&code).evidence(), Evidence::Degraded(cause));
 }
 

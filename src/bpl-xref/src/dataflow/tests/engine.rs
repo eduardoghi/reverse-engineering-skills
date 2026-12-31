@@ -970,7 +970,7 @@ fn no_combination_turns_doubt_into_a_fact() {
                                                 cause,
                                                 DegradeCause::StackConflict
                                                     | DegradeCause::ReturnsElsewhere
-                                                    | DegradeCause::HandlerReplaced
+                                                    | DegradeCause::HandlerReplaced(_)
                                             ))
                                         }
                                         FlowEvidence::Incomplete(_) => panic!("{result:?}"),

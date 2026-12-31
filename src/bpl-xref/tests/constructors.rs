@@ -654,7 +654,7 @@ fn a_frame_of_a_called_routine_that_a_try_hides_refuses_the_function() {
 /// The function replaces the handler in the frame of a `try` of its own.
 #[test]
 fn a_handler_that_the_code_replaces_refuses_the_function() {
-    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced);
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
     refuses_for(replaced, &[true, false], |code| {
         // push ebx; push esi
         code.put(&[0x53, 0x56]);

@@ -189,8 +189,8 @@ pub enum DegradeCause {
     /// change where it returns.
     ReturnsElsewhere,
     /// The function writes another handler over the one of an exception record that it linked, so a
-    /// handler runs without an edge.
-    HandlerReplaced,
+    /// handler runs without an edge. The address of the write rests on these hypotheses.
+    HandlerReplaced(HypothesisSet),
 }
 
 /// What the flow alone allows the dataflow to state.
@@ -960,7 +960,7 @@ pub(crate) fn kept_at_returns(
                 cause:
                     cause @ (DegradeCause::StackConflict
                     | DegradeCause::ReturnsElsewhere
-                    | DegradeCause::HandlerReplaced),
+                    | DegradeCause::HandlerReplaced(_)),
                 ..
             },
             _,
@@ -1327,7 +1327,7 @@ fn analyse_under<'p, O: Observe, R>(
             let found = records::search(&program, created, &fixpoint, &sets, &mut apart)?;
             record_work = apart.spent;
             shown = found.registers;
-            stack.handlers_replaced = u32::from(found.handler);
+            stack.handler_replaced = found.handler;
             stack.returns_elsewhere += u32::from(found.below);
             let code = shown::Code {
                 program: &program,
