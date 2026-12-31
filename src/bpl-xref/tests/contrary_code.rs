@@ -5,7 +5,7 @@
 
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::CfgResource;
-use bpl_xref::dataflow::{DegradeCause, EBP, EBX, ESI, Gpr, Hypothesis, HypothesisSet};
+use bpl_xref::dataflow::{DegradeCause, EBP, EBX, ECX, ESI, Gpr, Hypothesis, HypothesisSet};
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::values::{Evidence, Location, Point, Value, ValueAnswer, ValueQuery};
 use bpl_xref::{Budget, PeView, Va};
@@ -25,6 +25,16 @@ const VARIABLE: [u8; 4] = ((BASE as u32) + DATA_RVA + 0x40).to_le_bytes();
 /// return at once, but for `changes`, which leaves another EBP, for `other`, which reads what it
 /// receives, and for `far`, which goes on elsewhere.
 fn ask(code: &mut Code, place: &str, reg: Gpr) -> ValueAnswer {
+    let [answer] = ask_each(code, [&[("start", place, reg)]]);
+    answer
+}
+
+/// What the file says of the last one of each list, when one session is asked for the lists of
+/// `requests` one after the other. Each one is a function, a place of it and a register.
+fn ask_each<const N: usize>(
+    code: &mut Code,
+    requests: [&[(&str, &str, Gpr)]; N],
+) -> [ValueAnswer; N] {
     // lea ebp, [esp]; ret
     code.align().place("changes");
     code.put(&[0x8d, 0x2c, 0x24, 0xc3]);
@@ -58,12 +68,15 @@ fn ask(code: &mut Code, place: &str, reg: Gpr) -> ValueAnswer {
     let view = PeView::parse(&data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
     let va = |place| Va(BASE + u64::from(code.at(place)));
-    let query = ValueQuery {
-        function: va("start"),
-        point: Point::Before(va(place)),
-        location: Location::Reg(reg),
-    };
-    analysis.values(&[query]).unwrap().answers.remove(0)
+    requests.map(|request| {
+        let queries = request.iter().map(|&(function, place, reg)| ValueQuery {
+            function: va(function),
+            point: Point::Before(va(place)),
+            location: Location::Reg(reg),
+        });
+        let queries: Vec<ValueQuery> = queries.collect();
+        analysis.values(&queries).unwrap().answers.pop().unwrap()
+    })
 }
 
 /// A function with EBP as its frame and a record 36 bytes below it, with the handler at
@@ -75,12 +88,18 @@ fn guarded(body: impl FnOnce(&mut Code)) -> Code {
 /// The same, with `before` ahead of the opening of the record.
 fn guarded_after(before: impl FnOnce(&mut Code), body: impl FnOnce(&mut Code)) -> Code {
     let mut code = Code::default();
+    guard(&mut code, before, body);
+    code
+}
+
+/// Puts it in `code`.
+fn guard(code: &mut Code, before: impl FnOnce(&mut Code), body: impl FnOnce(&mut Code)) {
     // push ebp; mov ebp, esp; sub esp, 24
     code.place("start");
     code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
-    before(&mut code);
-    opens_a_frame(&mut code, "handler");
-    body(&mut code);
+    before(code);
+    opens_a_frame(code, "handler");
+    body(code);
     // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; jmp next
     code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
     code.short(0xeb, "next");
@@ -90,7 +109,6 @@ fn guarded_after(before: impl FnOnce(&mut Code), body: impl FnOnce(&mut Code)) -
         .put(&[0x90]);
     // mov esp, ebp; pop ebp; ret
     code.place("next").put(&[0x8b, 0xe5, 0x5d, 0xc3]);
-    code
 }
 
 /// The answer about EBP, `None` for one that says nothing of it, as when another EBP replaces it.
@@ -962,4 +980,110 @@ fn an_argument_whose_address_a_register_gives_has_no_value() {
     assert!(itself(0, false));
     // The word above the argument, where the function keeps ESI.
     assert!(itself(4, true));
+}
+
+/// A routine leaves what it leaves whatever else was asked for. Its own analysis knows what the routines
+/// that it calls do, and the proof of what it keeps supposes only the convention.
+#[test]
+fn a_routine_leaves_the_same_whatever_was_asked_before() {
+    // `number` is `mov ebx, 7; ret`.
+    let image = |middle: &dyn Fn(&mut Code), start: &dyn Fn(&mut Code)| {
+        let mut code = Code::default();
+        code.place("middle");
+        middle(&mut code);
+        code.align().place("number");
+        code.put(&[0xbb, 7, 0, 0, 0, 0xc3]).align();
+        start(&mut code);
+        code
+    };
+    // push ebp; mov ebp, esp; push esi; push ebx; mov esi, 5; push 9; call middle; mov ecx, [esp]
+    let plain = |code: &mut Code| {
+        code.place("start");
+        code.put(&[0x55, 0x8b, 0xec, 0x56, 0x53, 0xbe, 5, 0, 0, 0, 0x6a, 9]);
+        code.call("middle").put(&[0x8b, 0x0c, 0x24]).place("back");
+        // mov ebx, [ebp-8]; mov esi, [ebp-4]; mov esp, ebp; pop ebp; ret
+        code.put(&[0x8b, 0x5d, 0xf8, 0x8b, 0x75, 0xfc]);
+        code.put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+    };
+    // The register has the record only by the convention, which `number` does not follow.
+    let replaces = |code: &mut Code| {
+        // push ebp; mov ebp, esp; push ebx
+        code.put(&[0x55, 0x8b, 0xec, 0x53]);
+        opens_a_frame(code, "its handler");
+        // mov ebx, esp; call number; mov [ebx+4], eax
+        code.put(&[0x8b, 0xdc]).call("number");
+        code.put(&[0x89, 0x43, 4]);
+        code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+        code.short(0xeb, "its end");
+        code.place("its handler").jump("any").place("its end");
+        // mov ebx, [ebp-4]; mov esp, ebp; pop ebp; ret
+        code.put(&[0x8b, 0x5d, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3]);
+    };
+    // `idle` does not use the address, and another routine may.
+    let below = |code: &mut Code| {
+        loads_it(puts_esp(code)).put(&[0x83, 0xe8, 4]);
+        code.call("idle").put(&[0xc3]);
+    };
+    // It gives back what it receives, by its argument, and is sure of its ESP at the call to itself
+    // only when it knows what `idle` does.
+    let changes = |code: &mut Code| {
+        // push ebp; mov ebp, esp; mov [ebp+8], eax; mov dword ptr [edx], 5; mov eax, [ebp+8]
+        code.put(&[0x55, 0x8b, 0xec, 0x89, 0x45, 8]);
+        code.put(&[0xc7, 2, 5, 0, 0, 0, 0x8b, 0x45, 8]);
+        // cmp dword ptr [variable], 0; je out; call idle; push 1; lea edx, [esp]; call middle
+        code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
+        code.short(0x74, "out").call("idle");
+        code.put(&[0x6a, 1, 0x8d, 0x14, 0x24]).call("middle");
+        // jmp to itself; mov esp, ebp; pop ebp; ret
+        code.put(&[0xeb, 0xfe]).place("out");
+        code.put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+    };
+    // mov eax, esp; push 9; call middle; pop ecx; mov [eax+4], ecx
+    let record = |code: &mut Code| {
+        let body = |code: &mut Code| {
+            code.put(&[0x8b, 0xc4, 0x6a, 9]).call("middle");
+            code.put(&[0x59, 0x89, 0x48, 4]);
+        };
+        guard(code, |_| {}, body);
+    };
+    let cases: [(&str, Code, &str, Gpr); 4] = [
+        (
+            "a handler that it replaces",
+            image(&replaces, &plain),
+            "back",
+            ECX,
+        ),
+        ("an address below ESP", image(&below, &plain), "back", ESI),
+        (
+            "an argument that it changes",
+            image(&changes, &record),
+            "handled",
+            EBP,
+        ),
+        (
+            "nothing",
+            image(
+                &|code| {
+                    code.call("idle").put(&[0xc3]);
+                },
+                &plain,
+            ),
+            "back",
+            ESI,
+        ),
+    ];
+    let mut others = Vec::new();
+    for (name, mut code, place, reg) in cases {
+        let (own, caller) = (("middle", "middle", EBP), ("start", place, reg));
+        let [alone] = ask_each(&mut code.clone(), [&[caller]]);
+        let [together] = ask_each(&mut code.clone(), [&[own, caller]]);
+        let [again, _] = ask_each(&mut code.clone(), [&[caller], &[own]]);
+        let [_, after] = ask_each(&mut code, [&[own], &[caller]]);
+        for (order, answer) in [("together", together), ("before", again), ("after", after)] {
+            if answer != alone {
+                others.push(format!("{name}, {order}: {answer:?}, alone {alone:?}"));
+            }
+        }
+    }
+    assert!(others.is_empty(), "{others:#?}");
 }

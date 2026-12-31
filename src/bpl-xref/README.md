@@ -3713,7 +3713,9 @@ is asked again only when they did that), and one decoding of the flow serves
 the program of the dataflow, the placement of the points and the reading of
 the body of the function, whose registers kept the same program proves with
 the effects of `ConservativeEffects` when the body needs the dataflow. A body
-is kept for its callers only with that proof. The exact solution stays with
+is kept for its callers only with that proof, which is the one that it gets when
+it is read for a caller, the search of the records and the second fixed point
+included, so what a session was asked before changes no answer. The exact solution stays with
 its flow in the cache, so a later query of the function decodes only the
 blocks of its points. A
 quota that refused the effect of one of the calls of a function, before its

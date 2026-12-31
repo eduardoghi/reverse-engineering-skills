@@ -890,7 +890,7 @@ impl EffectCache {
         frame: Option<ConstructorFrame>,
         options: DataflowOptions,
         observer: &mut O,
-        then: impl FnOnce(&mut CfgBudget<'p>, &dataflow::Program, &Solution, &mut O) -> R,
+        then: impl FnOnce(&mut CfgBudget<'p>, &mut dataflow::Program, &Solution, &mut O) -> R,
     ) -> Result<(DataflowResult, Option<R>), CfgError> {
         self.check(flow)?;
         let effects = Bound(self);

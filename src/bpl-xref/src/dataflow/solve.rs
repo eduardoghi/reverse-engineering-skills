@@ -799,10 +799,6 @@ fn held(entry_heap: u64, sets: &Sets) -> u64 {
 /// marks the loop heads.
 pub(crate) fn iterate(
     program: &Program,
-    Given {
-        summaries,
-        handlers,
-    }: Given<'_>,
     keys: &Keys,
     priority: &[u64],
     heads: &[bool],
@@ -813,7 +809,7 @@ pub(crate) fn iterate(
     let mut entry = vec![State::UNREACHED; n];
     let mut exit_esp = vec![Value::BOT; n];
     let mut notes = vec![Noted::default(); n];
-    let mut given = vec![Pointed::default(); summaries.len()];
+    let mut given = vec![Pointed::default(); program.summaries.len()];
     let mut visits = vec![0u32; n];
     let mut queued = vec![false; n];
     let mut queue = BinaryHeap::with_capacity(n);
@@ -858,7 +854,7 @@ pub(crate) fn iterate(
                 Ok(())
             };
             let mut cx = Cx {
-                summaries,
+                summaries: &program.summaries,
                 keys,
                 changes: &program.changes,
                 arena: Arena::Building(sets),
@@ -899,8 +895,7 @@ pub(crate) fn iterate(
             // handler runs only after the whole block.
             let havoc;
             let incoming = if succ.exceptional {
-                let ebp = saved.filter(|_| handlers);
-                havoc = State::havoc(exit.needs_return, ebp, keys);
+                havoc = State::havoc(exit.needs_return, saved, keys);
                 &havoc
             } else {
                 &exit
@@ -962,7 +957,6 @@ pub(crate) fn iterate(
 /// each read of it is charged before.
 fn find_keys(
     program: &Program,
-    summaries: &[CallSummary],
     phase: &Phase,
     sets: &Sets,
     meter: &mut dyn Meter,
@@ -982,7 +976,7 @@ fn find_keys(
         work += STEP_WORK * u64::from(block.ops);
         let mut pay = |units| charge(&mut **meter.borrow_mut(), &mut work, units);
         let mut cx = Cx {
-            summaries,
+            summaries: &program.summaries,
             keys: &[],
             changes: &program.changes,
             arena: Arena::Reading(sets),
@@ -1057,43 +1051,10 @@ pub(crate) fn solve(
     meter: &mut dyn Meter,
     sets: &mut Sets,
 ) -> Result<Fixpoint, Exhaustion> {
-    let given = Given {
-        summaries: &program.summaries,
-        handlers: true,
-    };
-    solve_with(program, given, order, meter, sets)
-}
-
-/// What the calls and the handlers of a program give, apart from its code.
-#[derive(Clone, Copy)]
-pub(crate) struct Given<'a> {
-    pub summaries: &'a [CallSummary],
-    /// Whether the handlers receive the frame pointer of
-    /// [`Block::saves_ebp`].
-    pub handlers: bool,
-}
-
-/// [`solve`] with other effects.
-pub(crate) fn solve_with(
-    program: &Program,
-    given: Given<'_>,
-    order: VisitOrder,
-    meter: &mut dyn Meter,
-    sets: &mut Sets,
-) -> Result<Fixpoint, Exhaustion> {
     let (priority, heads) = priorities(program, order, meter)?;
     let mut first_sets = Sets::default();
-    let first = iterate(
-        program,
-        given,
-        &[],
-        &priority,
-        &heads,
-        &mut first_sets,
-        meter,
-    )?;
-    let (keys, found_keys, key_work) =
-        find_keys(program, given.summaries, &first, &first_sets, meter)?;
+    let first = iterate(program, &[], &priority, &heads, &mut first_sets, meter)?;
+    let (keys, found_keys, key_work) = find_keys(program, &first, &first_sets, meter)?;
     let first_counts = first.counts;
     // Without positions the second phase would repeat the first, so its
     // fixed point is the first one.
@@ -1103,7 +1064,7 @@ pub(crate) fn solve_with(
     } else {
         drop(first);
         drop(first_sets);
-        iterate(program, given, &keys, &priority, &heads, sets, meter)?
+        iterate(program, &keys, &priority, &heads, sets, meter)?
     };
     let phases = PhaseCounts {
         first: first_counts,

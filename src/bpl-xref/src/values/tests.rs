@@ -223,11 +223,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             .effects
             .analyse(&mut cfg, &indexed.view, &flow, OPTIONS)
             .unwrap();
-        let DataflowResult::Exact(alone) = alone else {
-            panic!("not exact");
-        };
-        // The proof of the kept registers of the function itself does not search again.
-        let searched = alone.metrics().record_work;
+        assert!(matches!(alone, DataflowResult::Exact(_)));
         drop(alone);
         let dataflow_alone = cfg.stats().dataflow_work - before.dataflow_work;
 
@@ -287,7 +283,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         );
         assert_eq!(
             after.dataflow_work - before.dataflow_work,
-            dataflow_alone + proof - searched + steps * crate::dataflow::STEP_WORK + positions,
+            dataflow_alone + proof + steps * crate::dataflow::STEP_WORK + positions,
             "{points:x?}"
         );
         drop(analysed);

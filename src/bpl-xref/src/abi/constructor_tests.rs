@@ -773,7 +773,8 @@ fn analyse(
 ) -> DataflowResult {
     let options = DataflowOptions::default();
     let image = &indexed.image;
-    let done = |_: &mut CfgBudget<'_>, _: &dataflow::Program, _: &Solution, _: &mut Unobserved| ();
+    let done =
+        |_: &mut CfgBudget<'_>, _: &mut dataflow::Program, _: &Solution, _: &mut Unobserved| ();
     let mut observer = Unobserved;
     dataflow::analyse_with(
         budget,

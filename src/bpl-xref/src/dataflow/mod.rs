@@ -329,6 +329,8 @@ pub struct Solution {
     through: Through,
     /// The registers with an address of the frame that the values do not have, by the operation.
     shown: Vec<Known>,
+    /// [`Solved::unframed`].
+    unframed: bool,
     keys: Vec<i32>,
     sets: Sets,
     hypotheses: HypothesisSet,
@@ -976,21 +978,23 @@ pub(crate) fn kept_at_returns(
 /// [`kept_at_returns`] of the exact `flow` on `program`, which an exact
 /// analysis of it with other call effects decoded, so its blocks are not
 /// decoded again. `solution` is that analysis. When each of its calls has
-/// the conservative effect and no handler has the frame pointer of
-/// `EbpHandler`, its fixed point is the one of [`kept_at_returns`] and only
-/// the returns are replayed. Otherwise the work is charged as
+/// the conservative effect and no handler has or had the frame pointer of
+/// `EbpHandler`, it is the one of [`kept_at_returns`] and only the returns
+/// are replayed. Otherwise the program gets the conservative effects and is
+/// solved as there ([`solve_whole`]), and the work is charged as
 /// [`kept_at_returns`] charges it, the setup of the program included, so
-/// both meet the ceilings of the flow alike, and the temporary bytes of the
-/// solver are reserved before it runs.
+/// both meet the ceilings of the flow alike. The temporary bytes of the
+/// solver are reserved before it runs. The program is of no use after it.
 pub(crate) fn kept_in_program(
     budget: &mut CfgBudget<'_>,
     flow: &Flow,
-    program: &Program,
+    program: &mut Program,
     solution: &Solution,
     asks: Asks,
 ) -> Result<Option<KeptAtReturns>, Exhaustion> {
     let calls = solution.summaries.len();
-    let handlers = program.blocks.iter().any(|block| block.saves_ebp.is_some());
+    let handlers =
+        solution.unframed || program.blocks.iter().any(|block| block.saves_ebp.is_some());
     if !handlers
         && solution
             .summaries
@@ -1028,41 +1032,36 @@ pub(crate) fn kept_in_program(
         .budget
         .reserve_temp(temp)
         .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
-    let mut summaries = Vec::with_capacity(calls);
-    summaries.extend(
-        flow.calls
-            .iter()
-            .map(|call| ConservativeEffects::SUMMARY.at(call)),
-    );
     let mut sets = Sets::default();
     let run = (|| {
         meter.charge(setup_work(flow))?;
-        let fixpoint = solve::solve_with(
-            program,
-            solve::Given {
-                summaries: &summaries,
-                handlers: false,
-            },
-            VisitOrder::ReversePostorder,
-            &mut meter,
-            &mut sets,
-        )?;
-        let stack = solve::check_stack(program, &fixpoint, &mut meter)?;
-        if let Some(cause) = stack.conflict() {
+        program.summaries = Vec::with_capacity(calls);
+        let effects = flow.calls.iter();
+        let effects = effects.map(|call| ConservativeEffects::SUMMARY.at(call));
+        program.summaries.extend(effects);
+        program.changes = solve::Changes::new();
+        for block in &mut program.blocks {
+            block.saves_ebp = None;
+        }
+        let order = VisitOrder::ReversePostorder;
+        let solved = solve_whole(&mut meter, flow, program, None, order, &mut sets)?;
+        if let Some(cause) = solved.stack.conflict() {
             return Ok(nothing_kept(cause));
         }
         returns_kept(
             meter.budget,
             program,
-            &fixpoint.entry,
-            &fixpoint.keys,
+            &solved.fixpoint.entry,
+            &solved.fixpoint.keys,
             &sets,
-            &summaries,
+            &program.summaries,
             asks,
         )
         .map(Some)
     })();
-    drop((summaries, sets));
+    program.summaries = Vec::new();
+    program.changes = solve::Changes::new();
+    drop(sets);
     meter.budget.release_temp(temp, FaultSite::DataflowTemp);
     run
 }
@@ -1282,6 +1281,7 @@ impl Observe for Unobserved {
 /// [`analyse`], which also shows `observer` every instruction it decodes,
 /// and calls `then` with the program, the solution of an exact result and
 /// the observer, before the temporary memory of the program is released.
+/// Nothing reads the program after it, so it may change it.
 /// What `then` does it charges itself. The decoding and the work of the
 /// analysis are the same as without them. A constructor is analysed with the
 /// `frame` found in its flow, and its solution supposes what `frame` does.
@@ -1294,7 +1294,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     effects: &dyn CallEffects,
     options: DataflowOptions,
     observer: &mut O,
-    then: impl FnOnce(&mut CfgBudget<'p>, &Program, &Solution, &mut O) -> R,
+    then: impl FnOnce(&mut CfgBudget<'p>, &mut Program, &Solution, &mut O) -> R,
 ) -> Result<(DataflowResult, Option<R>), CfgError> {
     let judge = |flow: &Flow| evidence_with(flow, frame);
     analyse_under(
@@ -1313,7 +1313,7 @@ fn analyse_under<'p, O: Observe, R>(
     effects: &dyn CallEffects,
     options: DataflowOptions,
     observer: &mut O,
-    then: impl FnOnce(&mut CfgBudget<'p>, &Program, &Solution, &mut O) -> R,
+    then: impl FnOnce(&mut CfgBudget<'p>, &mut Program, &Solution, &mut O) -> R,
 ) -> Result<(DataflowResult, Option<R>), CfgError> {
     if flow.key.image_id != image.id() {
         return Err(CfgError::ImageMismatch);
@@ -1377,54 +1377,17 @@ fn analyse_under<'p, O: Observe, R>(
             summary.stack = StackDelta::LinksFrame;
             summary.stack_hypotheses = HypothesisSet::EMPTY;
         }
-        let mut fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
-        let mut stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
-        let mut shown = Vec::new();
-        let mut record_work = 0;
         let created = frame.and_then(|frame| frame.call_in(flow));
         let created = created.and_then(|call| {
             let site = flow.calls[call].site_rva;
             program.sites.binary_search(&site).ok().map(|at| at as u32)
         });
-        if stack.conflict().is_none() {
-            let mut apart = FlowMeter {
-                budget: &mut *meter.budget,
-                ceiling: records::record_ceiling(instructions),
-                spent: 0,
-                memory: meter.memory,
-            };
-            let found = records::search(&program, created, &fixpoint, &sets, &mut apart)?;
-            record_work = apart.spent;
-            shown = found.registers;
-            stack.handler_replaced = found.handler;
-            stack.returns_elsewhere += u32::from(found.below);
-            let code = shown::Code {
-                program: &program,
-                fixpoint: &fixpoint,
-                sets: &sets,
-            };
-            let start = (flow.key.start.0 - image.image_base().0) as u32;
-            let own = flow.calls.iter().enumerate();
-            let own = own.filter(|(_, call)| call.target() == Some(start));
-            let changes = solve::changes(code, own.map(|(at, _)| at), &mut meter)?;
-            let again = !found.frames.is_empty() || !changes.is_empty();
-            if stack.conflict().is_none() && again {
-                for &block in &found.frames {
-                    program.blocks[block as usize].saves_ebp = None;
-                }
-                // The program has one copy and the solution another one.
-                let bytes = 2 * changes.capacity() * size_of::<(u32, u32)>();
-                meter.memory = meter.memory.saturating_sub(bytes as u64);
-                program.changes = changes;
-                sets = Sets::default();
-                fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
-                stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
-            }
-        }
-        Ok((program, fixpoint, stack, shown, record_work))
+        let order = options.order;
+        let solved = solve_whole(&mut meter, flow, &mut program, created, order, &mut sets)?;
+        Ok((program, solved))
     })();
     let decode_work = meter.budget.redecode_work() - redecode_before;
-    let (mut program, fixpoint, stack, shown, record_work) = match run {
+    let (mut program, solved) = match run {
         Ok(run) => run,
         Err(stop) => {
             meter.budget.release_temp(temp, FaultSite::DataflowTemp);
@@ -1434,6 +1397,13 @@ fn analyse_under<'p, O: Observe, R>(
             };
         }
     };
+    let Solved {
+        fixpoint,
+        stack,
+        shown,
+        record_work,
+        unframed,
+    } = solved;
     let summaries = std::mem::take(&mut program.summaries);
     let cause = degraded.or(stack.conflict());
     let solve::Fixpoint {
@@ -1512,6 +1482,7 @@ fn analyse_under<'p, O: Observe, R>(
         changes,
         through,
         shown,
+        unframed,
         keys,
         sets,
         hypotheses,
@@ -1535,7 +1506,7 @@ fn analyse_under<'p, O: Observe, R>(
     };
     // The program stays in its temporary bytes until `then` returns.
     let after = match cause {
-        None => Some(then(meter.budget, &program, &solution, observer)),
+        None => Some(then(meter.budget, &mut program, &solution, observer)),
         Some(_) => None,
     };
     drop(program);
@@ -1552,6 +1523,81 @@ fn analyse_under<'p, O: Observe, R>(
         },
         after,
     ))
+}
+
+/// What [`solve_whole`] finds of a program.
+struct Solved {
+    fixpoint: solve::Fixpoint,
+    stack: StackCheck,
+    /// The registers with an address of the frame that the values do not have.
+    shown: Vec<Known>,
+    /// The work of the search of the records.
+    record_work: u64,
+    /// Some handler lost the frame pointer that the first fixed point gave it.
+    unframed: bool,
+}
+
+/// The fixed point of `program`, which is the one of `flow`, with what its code says of the stack.
+/// The program is solved again when it changes the EBP that a record has or one of its own arguments
+/// through a call to itself. `created` is the call that links the record of a constructor.
+///
+/// Each analysis goes through here, so the same calls give the same answer and meet the same
+/// ceilings whatever the function was asked for before.
+fn solve_whole(
+    meter: &mut FlowMeter<'_, '_>,
+    flow: &Flow,
+    program: &mut Program,
+    created: Option<u32>,
+    order: VisitOrder,
+    sets: &mut Sets,
+) -> Result<Solved, Exhaustion> {
+    let fixpoint = solve::solve(program, order, meter, sets)?;
+    let stack = solve::check_stack(program, &fixpoint, meter)?;
+    let mut solved = Solved {
+        fixpoint,
+        stack,
+        shown: Vec::new(),
+        record_work: 0,
+        unframed: false,
+    };
+    if stack.conflict().is_some() {
+        return Ok(solved);
+    }
+    let mut apart = FlowMeter {
+        budget: &mut *meter.budget,
+        ceiling: records::record_ceiling(program.ops.len() as u64),
+        spent: 0,
+        memory: meter.memory,
+    };
+    let found = records::search(program, created, &solved.fixpoint, sets, &mut apart)?;
+    solved.record_work = apart.spent;
+    solved.shown = found.registers;
+    solved.stack.handler_replaced = found.handler;
+    solved.stack.returns_elsewhere += u32::from(found.below);
+    let code = shown::Code {
+        program,
+        fixpoint: &solved.fixpoint,
+        sets,
+    };
+    let start = Some(flow.blocks[program.entry as usize].start_rva);
+    let own = flow.calls.iter().enumerate();
+    let own = own.filter(|(_, call)| call.target() == start);
+    let changes = solve::changes(code, own.map(|(at, _)| at), meter)?;
+    let again = !found.frames.is_empty() || !changes.is_empty();
+    if solved.stack.conflict().is_none() && again {
+        for &block in &found.frames {
+            let saved = program.blocks[block as usize].saves_ebp.take();
+            solved.unframed |= saved.is_some();
+        }
+        // The program has one copy and the solution another one.
+        let bytes = 2 * changes.capacity() * size_of::<(u32, u32)>();
+        meter.memory = meter.memory.saturating_sub(bytes as u64);
+        program.changes = changes;
+        *sets = Sets::default();
+        solved.fixpoint = solve::solve(program, order, meter, sets)?;
+        solved.stack = solve::check_stack(program, &solved.fixpoint, meter)?;
+    }
+    Ok(solved)
 }
 
 /// Properties of the fixed point of one flow, checked on the real flow.
