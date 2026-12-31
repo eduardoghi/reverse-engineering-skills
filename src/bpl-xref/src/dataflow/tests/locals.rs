@@ -200,6 +200,12 @@ fn a_load_finds_what_last_changed_its_position() {
             &[abi, private, up],
         ),
         (
+            "call known; pop ecx until the position; push 9",
+            "c745f005000000 lost 59 59 59 59 6a09",
+            &["13 touches"],
+            &[abi],
+        ),
+        (
             "mov gs:[20], eax",
             "c745f005000000 65a314000000",
             &["8 touches"],

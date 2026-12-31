@@ -41,7 +41,7 @@ use std::collections::BinaryHeap;
 use super::classes::{Class, Code, Step};
 use super::events::{Event, EventKind, Mover, Spot, Written};
 use super::exposure::{BATCH, Exposed, Pass};
-use super::space::Space;
+use super::space::{Given, Space};
 use crate::Va;
 use crate::cfg::{CfgResource, search_work, sort_work};
 use crate::dataflow::defs::{self, Asked, DEFINITIONS, DefSite, Defined, Definitions};
@@ -509,7 +509,7 @@ struct Point<'s> {
     step: &'s Step<'s, Class>,
     exposed: &'s Exposed,
     /// The function gave back what is below this offset.
-    given: i64,
+    given: Given,
     wanders: bool,
     /// What the areas that the function clears rest on.
     cleanup: HypothesisSet,
@@ -542,7 +542,7 @@ impl Point<'_> {
 
     /// The same past a push or a call with an unknown ESP.
     fn above(&self, position: i32) -> Option<Rest> {
-        let kept = !self.wanders && i64::from(position) >= self.given;
+        let kept = !self.wanders && i64::from(position) >= self.given.below;
         kept.then(|| Rest::NOTHING.supposing(Supposition::StackBelowLocals))
     }
 
@@ -627,10 +627,12 @@ impl Point<'_> {
                 from,
                 to: Some(to),
                 by,
-            } if by != Mover::Call && from.is_none_or(|from| from < to) => match at < to.into() {
-                true => Change::Define(0, own),
-                false => Change::Keep(own),
-            },
+            } if !matches!(by, Mover::Call(_)) && from.is_none_or(|from| from < to) => {
+                match at < to.into() {
+                    true => Change::Define(0, own),
+                    false => Change::Keep(own),
+                }
+            }
             EventKind::Stack { .. }
             | EventKind::Read { .. }
             | EventKind::Exit { .. }

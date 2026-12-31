@@ -128,7 +128,8 @@ pub(crate) enum Mover {
     Step(i32),
     /// To a place given by EBP.
     Frame,
-    Call,
+    /// By a callee, which removes at least this many bytes.
+    Call(i32),
     Other,
 }
 
@@ -612,14 +613,16 @@ fn mover(state: &State, op: &Op, summaries: &[CallSummary]) -> Option<Mover> {
             src: Src::Reg(from),
             ..
         } if from == full(EBP) => Mover::Frame,
-        Op::Call { summary }
-            if summaries
-                .get(summary as usize)
-                .is_some_and(|summary| summary.moves_stack) =>
-        {
-            Mover::Other
-        }
-        Op::Call { .. } => Mover::Call,
+        Op::Call { summary } => match summaries.get(summary as usize) {
+            Some(summary) if summary.moves_stack => Mover::Other,
+            Some(summary) => Mover::Call(match summary.stack {
+                StackDelta::CalleePops(bytes) if summary.stack_hypotheses.is_empty() => {
+                    bytes.into()
+                }
+                _ => 0,
+            }),
+            None => Mover::Call(0),
+        },
         _ => Mover::Other,
     })
 }

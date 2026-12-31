@@ -10,7 +10,7 @@ use super::super::frame::classes::{self, Class, Classes, Code, Map, Values};
 use super::super::frame::cleanup::{Cleanup, Managing};
 use super::super::frame::events::{self, Events, Solved};
 use super::super::frame::exposure::{BATCH, Exposed, Exposure, Pass};
-use super::super::frame::space::{self, Space};
+use super::super::frame::space::{self, Given, Space};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::solve::{self, Fixpoint, Program, Unmetered, VisitOrder};
 use super::super::state::SPENT;
@@ -237,7 +237,7 @@ fn study(sample: &Sample, locals: &[i32]) -> Vec<Option<Point>> {
                 before: step.before,
                 after: step.after,
                 exposed: *exposed,
-                given,
+                given: given.below,
             });
         });
     }
@@ -1281,13 +1281,15 @@ fn a_read_of_what_a_lost_push_left_is_told() {
     // of what a callee kept there, and one through a pointer of no known place, which gets no
     // answer.
     let local = "83ec10 c745e005000000";
-    for text in [
-        "lost 83c410 6a09 8d65d4 8b4de0",
-        "8d75e0 lost 83c410 known 8b1e",
-        "known 8d75e0 01c6 lost 83c410 6a09 8b0e",
+    // After the call it gives back the 16 bytes, whatever the call took.
+    for (text, given) in [
+        ("lost 83c410 6a09 8d65d4 8b4de0", false),
+        ("8d75e0 lost 83c410 known 8b1e", true),
+        ("known 8d75e0 01c6 lost 83c410 6a09 8b0e", true),
     ] {
         let point = last(&format!("{local} {text}"), -32);
-        assert!(point.exposed.lost && point.given <= -36, "{text}");
+        assert!(point.exposed.lost, "{text}");
+        assert_eq!(point.given > -36, given, "{text}");
     }
     for start in [
         "lost OPEN 8d65d8 c745e005000000 lost CLOSE",
@@ -1401,6 +1403,21 @@ fn a_position_whose_space_was_given_back_is_told() {
         ),
         ("OPEN; CLOSE", "OPEN CLOSE", -32, true),
         ("OPEN; CLOSE", "OPEN CLOSE", -28, false),
+        // The pops after a call that may take none of what was there.
+        ("call lost; pop ecx", "lost 59", -28, true),
+        ("call lost; pop ecx", "lost 59", -24, false),
+        ("call lost; pop ecx; pop ecx", "lost 59 59", -24, true),
+        ("call lost; call cleans", "lost cleans", -24, true),
+        ("call lost; call cleans", "lost cleans", -20, false),
+        ("call lost; push 1; pop ecx", "lost 6a01 59", -28, false),
+        ("call lost; push 1; pop ecx", "lost 6a01 59", -32, true),
+        ("push 1; call lost; pop ecx", "6a01 lost 59", -28, false),
+        (
+            "call lost; mov esp, ecx; pop ecx",
+            "lost 89cc 59",
+            -28,
+            false,
+        ),
         // What a callee removes is not given back.
         (
             "push 1; push 2; call cleans",
@@ -1427,6 +1444,57 @@ fn a_position_whose_space_was_given_back_is_told() {
 fn space_that_goes_back_to_an_unknown_place_is_not_told() {
     let cases: &[(&str, &str, i32)] = &[
         (
+            "OPEN; push 1; OPEN; call lost; CLOSE; push 9",
+            "OPEN 6a01 OPEN lost CLOSE 6a09",
+            -32,
+        ),
+        (
+            "push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9",
+            "6a05 6a00 64ff3500000000 lost CLOSE 6a09",
+            -4,
+        ),
+        (
+            "OPEN; call lost; OPEN; CLOSE; push 9",
+            "OPEN lost OPEN CLOSE 6a09",
+            -32,
+        ),
+        (
+            "call lost; lea esp, [ebp-40]; OPEN; call lost; OPEN; CLOSE; push 9",
+            "lost 8d65d8 OPEN lost OPEN CLOSE 6a09",
+            -32,
+        ),
+        ("add esp, eax", "01c4", -100),
+        ("and esp, -16", "83e4f0", -16),
+        ("mov esp, ebx", "89dc", 8),
+        (
+            "call lost; mov ebp, ebx; mov esp, ebp",
+            "lost 89dd 89ec",
+            -28,
+        ),
+    ];
+    for &(name, text, local) in cases {
+        let point = last(&format!("{text} 6a09"), local);
+        assert!(point.given <= i64::from(local) - 4, "{name}, {local}");
+        assert!(point.exposed.lost, "{name}");
+    }
+}
+
+/// A callee that loses ESP may take nothing, and what the function removes after it is then where it
+/// was before.
+#[test]
+fn space_that_goes_back_after_a_call_that_may_take_nothing_is_told() {
+    let cases: &[(&str, &str, i32)] = &[
+        (
+            "push 0; push 0; call lost; OPEN; lea esp, [ebp-40]; call lost; CLOSE; push 9",
+            "6a00 6a00 lost OPEN 8d65d8 lost CLOSE 6a09",
+            -32,
+        ),
+        (
+            "push 5; push 0; push dword ptr fs:[0]; OPEN; CLOSE; call lost; CLOSE; push 9",
+            "6a05 6a00 64ff3500000000 OPEN CLOSE lost CLOSE 6a09",
+            -32,
+        ),
+        (
             "push 5; call lost; pop ecx; push 9",
             "6a05 lost 59 6a09",
             -32,
@@ -1447,11 +1515,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             -29,
         ),
         (
-            "OPEN; push 1; OPEN; call lost; CLOSE; push 9",
-            "OPEN 6a01 OPEN lost CLOSE 6a09",
-            -32,
-        ),
-        (
             "OPEN; push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9",
             "OPEN 6a05 6a00 64ff3500000000 lost CLOSE 6a09",
             -44,
@@ -1459,11 +1522,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
         (
             "push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9; OPEN; CLOSE",
             "6a05 6a00 64ff3500000000 lost CLOSE 6a09 OPEN CLOSE",
-            -32,
-        ),
-        (
-            "push 5; push 0; push dword ptr fs:[0]; OPEN; CLOSE; call lost; CLOSE; push 9",
-            "6a05 6a00 64ff3500000000 OPEN CLOSE lost CLOSE 6a09",
             -32,
         ),
         (
@@ -1475,11 +1533,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             "push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9",
             "6a05 6a00 64ff3500000000 lost CLOSE 6a09",
             -32,
-        ),
-        (
-            "push 5; push 0; push dword ptr fs:[0]; call lost; CLOSE; push 9",
-            "6a05 6a00 64ff3500000000 lost CLOSE 6a09",
-            -4,
         ),
         (
             "push 5; call lost; CLOSE; push 9",
@@ -1502,16 +1555,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             -20,
         ),
         (
-            "OPEN; call lost; OPEN; CLOSE; push 9",
-            "OPEN lost OPEN CLOSE 6a09",
-            -32,
-        ),
-        (
-            "call lost; lea esp, [ebp-40]; OPEN; call lost; OPEN; CLOSE; push 9",
-            "lost 8d65d8 OPEN lost OPEN CLOSE 6a09",
-            -32,
-        ),
-        (
             "call lost; OPEN; CLOSE; push 9",
             "lost OPEN CLOSE 6a09",
             -32,
@@ -1521,22 +1564,9 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             "lost OPEN CLOSE 83c404",
             -28,
         ),
-        ("add esp, eax", "01c4", -100),
-        ("and esp, -16", "83e4f0", -16),
-        ("mov esp, ebx", "89dc", 8),
-        (
-            "call lost; mov ebp, ebx; mov esp, ebp",
-            "lost 89dd 89ec",
-            -28,
-        ),
         (
             "push 0; push 0; call lost; add esp, 8; OPEN; lea esp, [ebp-40]; call lost; CLOSE; push 9",
             "6a00 6a00 lost 83c408 OPEN 8d65d8 lost CLOSE 6a09",
-            -32,
-        ),
-        (
-            "push 0; push 0; call lost; OPEN; lea esp, [ebp-40]; call lost; CLOSE; push 9",
-            "6a00 6a00 lost OPEN 8d65d8 lost CLOSE 6a09",
             -32,
         ),
         (
@@ -1547,7 +1577,11 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
     ];
     for &(name, text, local) in cases {
         let point = last(&format!("{text} 6a09"), local);
-        assert!(point.given <= i64::from(local) - 4, "{name}, {local}");
+        assert!(
+            point.given > i64::from(local) - 4,
+            "{name}, {local}, {}",
+            point.given
+        );
         assert!(point.exposed.lost, "{name}");
     }
 }
@@ -1584,6 +1618,9 @@ fn a_join_has_what_each_path_gave_back() {
     assert!(points.iter().flatten().all(|point| point.given == i64::MIN));
     // So does one that pops as much as it pushes, once ESP is not known.
     assert!(!given_back(&["FRAME lost", "6a00 59", "57"], &edges, -28));
+    // One that pops more gives back all of it.
+    assert!(given_back(&["FRAME lost", "59", "57"], &edges, 1_000));
+    assert!(!given_back(&["FRAME lost", "90", "57"], &edges, -28));
     // With a known one, what the pop gives back is what the push takes again.
     assert!(given_back(&["FRAME", "6a00 59", "90"], &edges, -32));
     assert!(!given_back(&["FRAME", "6a00 59", "90"], &edges, -28));
@@ -1613,7 +1650,8 @@ fn the_record_of_a_constructor_takes_nothing_from_its_body() {
     let body = end(2);
     assert_eq!(reach(&body.exposed), Reach::Spared);
     assert_eq!(body.exposed.positions & 0b11, 0b10);
-    assert_eq!(body.given, i64::MIN);
+    // The closing pops from where ESP was before the call at the highest.
+    assert_eq!(body.given, -32);
     assert!(body.exposed.lost);
     assert_eq!(body.after[usize::from(EBX)], Foreign);
     for block in [3, 4] {
@@ -1734,11 +1772,19 @@ fn the_exposure_lists_what_it_rests_on() {
     assert_eq!(of(&format!("{clear} 8d65dc")), abi);
 }
 
+/// No path of [`random_program`] without a loop that only raises ESP gets here.
+const FAR: i64 = 1_000;
+
 /// What is given back at the entry of each block, from walks in any order until nothing rises.
-fn space_slowly(solution: &Solution<'_>, random: &mut Random) -> Vec<i64> {
+fn space_slowly(solution: &Solution<'_>, random: &mut Random) -> Vec<Given> {
     let code = solution.code();
     let program = code.program;
-    let mut entry = vec![i64::MIN; program.blocks.len()];
+    let nothing = Given {
+        below: i64::MIN,
+        esp: i64::MIN,
+    };
+    let mut entry = vec![nothing; program.blocks.len()];
+    entry[program.entry as usize].esp = 0;
     let mut left = solution.reached();
     while !left.is_empty() {
         let block = left.swap_remove(random.below(left.len() as u64) as usize);
@@ -1748,8 +1794,18 @@ fn space_slowly(solution: &Solution<'_>, random: &mut Random) -> Vec<i64> {
             given = space::after(given, event);
         }
         for succ in program.succs(&program.blocks[block]) {
-            if given > entry[succ.target as usize] {
-                entry[succ.target as usize] = given;
+            let old = entry[succ.target as usize];
+            let esp = match given.esp {
+                _ if succ.exceptional => i64::MIN,
+                esp if esp > FAR => i64::MAX,
+                esp => esp,
+            };
+            let new = Given {
+                below: old.below.max(given.below),
+                esp: old.esp.max(esp),
+            };
+            if new != old {
+                entry[succ.target as usize] = new;
                 left = solution.reached();
             }
         }
@@ -2056,12 +2112,13 @@ fn the_classes_and_the_exposure_do_not_depend_on_the_order() {
         }
         for block in solution.reached() {
             let given = space.entry(block);
-            count("something given back", i32::try_from(given).is_ok());
+            count("something given back", i32::try_from(given.below).is_ok());
+            count("raised without end", given.esp == i64::MAX);
         }
         count("shared", space.shared());
     }
     eprintln!("{seen:?}");
-    assert_eq!(seen.len(), 5);
+    assert_eq!(seen.len(), 6);
     assert!(seen.values().all(|&count| count > 150), "{seen:?}");
 }
 
@@ -2228,7 +2285,9 @@ fn the_records_and_the_space_pay_for_their_sorts_and_bytes() {
         let events: usize = (0..count).map(|at| solution.events.of(at).len()).sum();
         let ways = 2 * sample.program.succs.len();
         let units = (2 * count + ways + events) as u64 + sort_work(ways);
-        assert_eq!(meter.units, units);
+        // The lowest offset of ESP reads the events and then takes each block once here.
+        let lowest = (2 * count + events + sample.program.succs.len()) as u64;
+        assert_eq!(meter.units, units + lowest);
     }
 }
 

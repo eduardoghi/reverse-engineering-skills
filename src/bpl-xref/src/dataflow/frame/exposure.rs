@@ -35,7 +35,7 @@
 use super::classes::{Class, Classes, Code, Step};
 use super::cleanup::Cleanup;
 use super::events::{Event, EventKind, Received, Source, Spot, Way};
-use super::space::{self, Space};
+use super::space::{self, Given, Space};
 use crate::cfg::{search_work, sort_work};
 use crate::dataflow::domain::GPRS;
 use crate::dataflow::hypotheses::HypothesisSet;
@@ -391,7 +391,7 @@ impl<'a> Pass<'a> {
         exposure: &Exposure,
         block: usize,
         positions: &[i32],
-        mut see: impl FnMut(&Step<'_, Class>, &Exposed, i64),
+        mut see: impl FnMut(&Step<'_, Class>, &Exposed, Given),
     ) {
         let mut exposed = exposure.entry[block];
         let mut given = self.space.entry(block);

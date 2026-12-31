@@ -571,7 +571,7 @@ fn a_constructor_opens_a_record_with_its_call() {
             EventKind::Stack {
                 from: esp,
                 to: None,
-                by: Mover::Call,
+                by: Mover::Call(0),
             },
         ]
     };
@@ -898,7 +898,7 @@ fn the_moves_of_esp_tell_who_moved_it() {
             Mover::Other,
         ),
         ("enter 8, 0", &[0xc8, 8, 0, 0], None, Mover::Other),
-        ("call", CALL, None, Mover::Call),
+        ("call", CALL, None, Mover::Call(0)),
         ("bound eax, [ebx]", &[0x62, 0x03], None, Mover::Other),
     ] {
         assert_eq!(stack(&[bytes]), Some((Some(-36), to, by)), "{name}");
@@ -923,7 +923,7 @@ fn the_moves_of_esp_tell_who_moved_it() {
     assert_eq!(stack(&[CALL, &[0x29, 0xc4]]), other);
     let frame = Some((None, None, Mover::Frame));
     assert_eq!(stack(&[&[0x89, 0xdd], CALL, &[0x89, 0xec]]), frame);
-    assert_eq!(stack(&[CALL, CALL]), Some((None, None, Mover::Call)));
+    assert_eq!(stack(&[CALL, CALL]), Some((None, None, Mover::Call(0))));
 }
 
 /// The first program reads `fs:[0]` through ES. The selector went there by a push

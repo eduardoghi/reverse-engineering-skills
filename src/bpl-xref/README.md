@@ -3656,7 +3656,9 @@ An answer lists the hypotheses of the dataflow that it rests on and four supposi
 - `upward-blocks`, that a block given away starts at its address, grows up and does not get to the
   saved EBP. Then an address that left does not reach the positions below it.
 - `stack-below-locals`, that while ESP is unknown the stack is below every position that the
-  function still reads.
+  function still reads. The `pop` and the `add esp` of the function count from the last place where
+  ESP was known, with what a callee removes when its body says so, and a loop that only raises it
+  gives everything back.
 - `cleanup-bounds`, that each call in a `finally` of the function that goes on to its epilogue, to a
   routine of the RTL that clears strings, interfaces and the like, takes whole variables. Then a
   block given away does not get to a variable that is cleared above it, nor past the end of what is
