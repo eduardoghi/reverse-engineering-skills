@@ -83,6 +83,20 @@ pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
+/// Where the program prints. `io::Stdout` says that a write worked when standard output is only open for reading, and a
+/// file of its own says that it failed. It has no buffer.
+#[cfg(unix)]
+fn stdout() -> io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    io::stdout().as_fd().try_clone_to_owned().map(Into::into)
+}
+
+/// On Windows `io::Stdout` tells of that error, and only it writes UTF-8 to a console.
+#[cfg(not(unix))]
+fn stdout() -> io::Result<io::Stdout> {
+    Ok(io::stdout())
+}
+
 fn reader_stopped(error: &io::Error) -> bool {
     // Windows has more than one error for this, and Rust doesn't count this one as a broken pipe
     const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
@@ -123,7 +137,7 @@ fn run(mut parser: Parser) -> Result<u8> {
     let command = match parser.next()? {
         Some(Opt::Value(command)) => command.string()?,
         Some(Opt::Long("help") | Opt::Short('h')) => {
-            io::stdout().write_all(USAGE.as_bytes())?;
+            stdout()?.write_all(USAGE.as_bytes())?;
             return Ok(0);
         }
         Some(other) => return Err(other.unexpected().into()),
@@ -204,7 +218,7 @@ fn run(mut parser: Parser) -> Result<u8> {
             }
             Opt::Long("reads") if call => wanted.reads = true,
             Opt::Long("help") | Opt::Short('h') => {
-                io::stdout().write_all(USAGE.as_bytes())?;
+                stdout()?.write_all(USAGE.as_bytes())?;
                 return Ok(0);
             }
             other => return Err(other.unexpected().into()),
@@ -232,7 +246,7 @@ fn run(mut parser: Parser) -> Result<u8> {
     if let (true, Some(source)) = (diff, &source) {
         let limits = &options.limits;
         let (text, whole) = compared(&file, source, limits, read_names()?, only.as_deref(), limit)?;
-        io::stdout().write_all(text.as_bytes())?;
+        stdout()?.write_all(text.as_bytes())?;
         if !whole {
             let _ = writeln!(
                 io::stderr(),
@@ -249,18 +263,19 @@ fn run(mut parser: Parser) -> Result<u8> {
     let Some(addr) = addr else {
         return match open(options) {
             Ok(mut emu) => {
-                serve::serve(&mut emu, &mut io::stdin().lock(), &mut io::stdout().lock())?;
+                let output = &mut io::BufWriter::new(stdout()?);
+                serve::serve(&mut emu, &mut io::stdin().lock(), output)?;
                 Ok(0)
             }
             Err(e) => {
                 let line = serde_json::json!({ "error": e.to_string() });
-                io::stdout().write_all(format!("{line}\n").as_bytes())?;
+                stdout()?.write_all(format!("{line}\n").as_bytes())?;
                 Ok(2)
             }
         };
     };
     let (text, status) = call_once(&mut open(options)?, &addr, &wanted)?;
-    io::stdout().write_all(text.as_bytes())?;
+    stdout()?.write_all(text.as_bytes())?;
     Ok(status)
 }
 
