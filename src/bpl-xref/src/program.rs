@@ -17,7 +17,9 @@ listed! {
     #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub enum Supposition {
         /// The image given for a module is the one that will be loaded under its
-        /// name, and not another version of it.
+        /// name, and not another version of it. The files deny that when the
+        /// image lacks a symbol that another one imports from it, and one of the
+        /// two is not used then ([`crate::images::Mismatch`]).
         GivenModules = "given-modules",
         /// A routine is what its name and its record in the RTTI say, and each
         /// value is of the class or the interface that they declare. In the old

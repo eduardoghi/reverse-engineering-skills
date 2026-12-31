@@ -58,6 +58,7 @@ fn each_question_about_a_class_pays_for_its_searches() {
             class(&mut lib, &format!("T{n:04}"), first.cell);
         }
         lib.export("TF", first.vmt);
+        lib.export("None", first.vmt);
         for n in 0..many("exports") {
             lib.export(&format!("E{n:04}"), BASE + 0x1000 + n as u32);
         }

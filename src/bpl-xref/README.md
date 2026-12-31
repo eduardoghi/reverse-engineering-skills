@@ -36,18 +36,18 @@ The exit status says whether the answer is whole. The first row that holds gives
 `vcall` reads its addresses after its files, as the Python command does, so an address that is
 not hexadecimal ends it with 1.
 
-An answer lacks something when a quota or a limit ended before the whole of it, when a table
-or the resources of the file were read in part, when the file ends before the bytes that its
-sections declare, when a form that it names cannot be read, when `enum` or `vmt --names`
-skipped a structure, and when a literal, a class or a type was left out for its length or for
-letters outside ASCII and counted. What the command found is written before,
-and a line on standard error always says what is missing. A search that found nothing also
-ends with 2 when a part of it is missing, since the absence is not proven. A doubt that the
-answer itself describes, such as `ref?`, `probably`, `reached from`, `owners disagree`, a line
-of `evidence:` or `partial: open path`, is not a missing part. Neither is `nearest prologue` nor
-`no owner was found` in `calls`, `str` and `case`, though a limit of a single flow, such as the
-one of its edges, may have emptied the flow that held the address. Only `vcall` and `fingerprint`
-tell that limit.
+An answer lacks something when a quota or a limit ended before the whole of it, when a table or the
+resources of the file were read in part, when a file of `--with` was not used because it cannot be
+loaded with the others ([Images and classes](#images-and-classes)), when the file ends before the
+bytes that its sections declare, when a form that it names cannot be read, when `enum` or
+`vmt --names` skipped a structure, and when a literal, a class or a type was left out for its length
+or for letters outside ASCII and counted. What the command found is written before, and a line on
+standard error always says what is missing. A search that found nothing also ends with 2 when a part
+of it is missing, since the absence is not proven. A doubt that the answer itself describes, such as
+`ref?`, `probably`, `reached from`, `owners disagree`, a line of `evidence:` or
+`partial: open path`, is not a missing part. Neither is `nearest prologue` nor `no owner was found`
+in `calls`, `str` and `case`, though a limit of a single flow, such as the one of its edges, may
+have emptied the flow that held the address. Only `vcall` and `fingerprint` tell that limit.
 
 A quota or a limit that stops a command before its end, as `FILE: memory limit exceeded` or
 `FILE: file size limit exceeded` says on standard error, also ends it with 2, in every command
@@ -507,10 +507,22 @@ An import names a module, which is looked up without case among the names that t
 themselves in their export directories. An import that leads to no address of the set says why:
 
 - no image has the name of the module, or more than one has it
-- the module does not export the symbol, which only a complete export table can say
+- the module has no address for the symbol, which only a complete export table can say
 - the module exports the name more than once and not always at the same address
 - the module takes the symbol from another one, since forwarders are not followed
 - the export table is damaged where the symbol should be
+
+Windows does not load a program when a module lacks a symbol that is imported from it. So when the
+complete export table of an image lacks one that another image of the set imports, one of the two is
+not of that program, and it is left out (`ImageSet::mismatches`). The first image is the one asked
+about, so it always stays and the other one leaves. Windows loads what the imports of the first
+image lead to, straight or through others, so of one that they lead to and one that they do not, the
+latter leaves. Between two others nothing says which one is wrong, and both leave. Those pairs are
+taken in that order, and what is left is compared again after each kind. An import by ordinal counts
+as one by name when the ordinal is past those of the table. An empty ordinal between others does
+not, and neither does a symbol that the image takes from another module, which is not followed.
+Delay-loaded imports are not read, since a program loads without them. The imports from an image
+that left are those of a module that was not given.
 
 A cell is read from the file only when no import fills a byte of it, because the loader replaces
 what the file has there. When the import table is damaged, a lost import could fill any cell, so
@@ -2880,7 +2892,8 @@ interface of the files, so such a call has candidates and no target.
   refuses every one. What rests on it goes away and `missing` names it, so refusing only
   lowers an answer. These are the names, with the section that explains each one:
   - `given-modules`, that a module given with `--with` is the one that will be loaded ([Images and
-    classes](#images-and-classes));
+    classes](#images-and-classes)). Of two that cannot be loaded together at least one is not used,
+    standard error names both with the first symbol, and the exit status is 2;
   - `declared-types`, `published-field` and `plain-new-instance`, about the class of an object
     ([Types of values](#types-of-values) and [Objects of a function](#objects-of-a-function));
   - `constructor-frame`, about the flow of a class constructor, so without it `missing` has

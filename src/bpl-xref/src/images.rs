@@ -11,7 +11,9 @@
 //! ([`Unresolved`]), so a missing module is never taken for a missing symbol.
 //! What an import leads to supposes that the image given is the one that will
 //! be loaded, and the answer carries that supposition
-//! ([`Supposition::GivenModules`]).
+//! ([`Supposition::GivenModules`]). An image that lacks a symbol that another
+//! one imports from it cannot be loaded with that one, so the files deny the
+//! supposition and the set leaves such an image out ([`Mismatch`]).
 
 use crate::cfg::search_work;
 use crate::program::{ProgramSet, Supposing, Supposition};
@@ -55,7 +57,9 @@ pub struct ImageVa {
 pub enum Unresolved<'a> {
     ModuleMissing,
     ModuleAmbiguous,
-    /// The module was given and its complete export table lacks the symbol.
+    /// The complete export table of the module has no address for the symbol.
+    /// An image without an entry for it is not in the set ([`Mismatch`]), so
+    /// the entry is empty or the image imports from itself.
     NotExported,
     /// The module exports the name more than once and not always at the same
     /// address.
@@ -126,9 +130,35 @@ pub enum CellTarget<'a> {
     Unreadable,
 }
 
+/// Two of the images given that Windows does not load together, since `importer`
+/// imports from `module` symbols that its complete export table lacks. Both are
+/// positions in the images given.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mismatch<'a> {
+    pub module: usize,
+    pub importer: usize,
+    /// The imports that lead to nothing.
+    pub lacking: u32,
+    pub first: ImportTarget<'a>,
+    /// The one of the two that this does not leave out, if any.
+    pub kept: Option<usize>,
+}
+
+/// What tells the one of a mismatch that is wrong, the surest first.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Wrong {
+    /// The other one, since one of them is the first image.
+    NotFirst,
+    /// The one that the imports of the first image do not lead to.
+    Outside,
+    /// Nothing.
+    Either,
+}
+
 /// The images of one analysis.
 pub struct ImageSet<'a> {
     images: Vec<ImageTables<'a>>,
+    mismatches: Vec<Mismatch<'a>>,
 }
 
 impl<'a> ImageTables<'a> {
@@ -251,10 +281,18 @@ impl<'a> ImageTables<'a> {
 
 impl<'a> ImageSet<'a> {
     /// Reads the tables of `views`. An image with the bytes of an earlier one
-    /// is left out, so the first one keeps the position 0.
+    /// is left out, and so are those of a [`Mismatch`] but for the first image,
+    /// which keeps the position 0.
+    ///
+    /// The first image is the one asked about, so the other one of a mismatch
+    /// with it is wrong. Windows loads what its imports lead to, so of one that
+    /// they lead to and another that they do not, the latter is. Between two
+    /// others nothing says which one is, and both are left out.
     pub fn build(views: &[&'a PeView<'a>], budget: &mut Budget) -> Result<Self> {
         let mut images = Vec::new();
-        for &view in views {
+        // The position of each image in `views`.
+        let mut places = Vec::new();
+        for (place, &view) in views.iter().enumerate() {
             if view.kind() != PeKind::Pe32 {
                 return Err(Error::Malformed("image set requires PE32"));
             }
@@ -269,15 +307,168 @@ impl<'a> ImageSet<'a> {
                 links: Vec::new(),
             };
             budget.push(&mut images, tables)?;
+            budget.push(&mut places, place)?;
         }
-        for at in 0..images.len() {
-            images[at].links = link_modules(&images, at, budget)?;
+        let mut set = Self {
+            images,
+            mismatches: Vec::new(),
+        };
+        set.link(budget)?;
+        // A module that two images had may have only one now, whose symbols no
+        // import was compared with yet.
+        while set.part(&mut places, budget)? {
+            set.link(budget)?;
         }
-        Ok(Self { images })
+        Ok(set)
+    }
+
+    /// Takes from the set the images of its surest mismatches, and says whether
+    /// it had any. What is left is compared again, since the images that the
+    /// first one leads to may be others then. `places` has the position of each
+    /// image in those given.
+    fn part(&mut self, places: &mut Vec<usize>, budget: &mut Budget) -> Result<bool> {
+        let mut found = Vec::new();
+        self.find_mismatches(&mut found, budget)?;
+        if found.is_empty() {
+            return Ok(false);
+        }
+        let inside = self.reached(budget)?;
+        budget.work(2 * found.len() as u64)?;
+        let wrong = |one: &Mismatch<'_>| match (one.module, one.importer) {
+            (0, _) | (_, 0) => Wrong::NotFirst,
+            (module, importer) if inside[module] != inside[importer] => Wrong::Outside,
+            _ => Wrong::Either,
+        };
+        let surest = found.iter().map(wrong).min();
+        let mut denied = Vec::new();
+        budget.allocate(&mut denied, self.images.len())?;
+        denied.resize(self.images.len(), false);
+        for one in found.iter().filter(|one| Some(wrong(one)) == surest) {
+            let pair = [one.module, one.importer];
+            let kept = match wrong(one) {
+                Wrong::NotFirst => Some(0),
+                Wrong::Outside => pair.into_iter().find(|&at| inside[at]),
+                Wrong::Either => None,
+            };
+            for at in pair {
+                denied[at] |= Some(at) != kept;
+            }
+            let one = Mismatch {
+                module: places[one.module],
+                importer: places[one.importer],
+                kept: kept.map(|at| places[at]),
+                ..*one
+            };
+            if let ImportTarget::Name { name, .. } = one.first {
+                // A report has a copy of the name, whose text grows by doubling and can have
+                // four characters for a byte.
+                budget.work(name.len() as u64)?;
+                budget.reserve(8 * name.len() as u64)?;
+            }
+            budget.push(&mut self.mismatches, one)?;
+        }
+        let mut stays = denied.iter().map(|denied| !denied);
+        self.images.retain(|_| stays.next() == Some(true));
+        let mut stays = denied.iter().map(|denied| !denied);
+        places.retain(|_| stays.next() == Some(true));
+        Ok(true)
+    }
+
+    /// Whether the imports of the first image lead to each image, straight or
+    /// through those of others.
+    fn reached(&self, budget: &mut Budget) -> Result<Vec<bool>> {
+        let count = self.images.len();
+        let (mut reached, mut open) = (Vec::new(), Vec::new());
+        budget.allocate(&mut reached, count)?;
+        budget.allocate(&mut open, count)?;
+        reached.extend((0..count).map(|at| at == 0));
+        open.push(0);
+        while let Some(at) = open.pop() {
+            let links = &self.images[at].links;
+            budget.work(1 + links.len() as u64)?;
+            for link in links {
+                if let ModuleLink::Given(to) = *link
+                    && !std::mem::replace(&mut reached[to], true)
+                {
+                    open.push(to);
+                }
+            }
+        }
+        Ok(reached)
+    }
+
+    fn link(&mut self, budget: &mut Budget) -> Result<()> {
+        for at in 0..self.images.len() {
+            self.images[at].links = link_modules(&self.images, at, budget)?;
+        }
+        Ok(())
+    }
+
+    /// Adds to `found` each pair of images with imports of one that the other
+    /// one lacks, by their positions in the set.
+    fn find_mismatches(&self, found: &mut Vec<Mismatch<'a>>, budget: &mut Budget) -> Result<()> {
+        for (importer, tables) in self.images.iter().enumerate() {
+            let own = found.len();
+            for (_, import) in tables.imports.entries() {
+                budget.work(1)?;
+                let ModuleLink::Given(module) = tables.links[import.module_index()] else {
+                    continue;
+                };
+                if module == importer || !self.lacks(module, import.target, budget)? {
+                    continue;
+                }
+                budget.work((found.len() - own) as u64)?;
+                match found[own..].iter_mut().find(|one| one.module == module) {
+                    Some(one) => one.lacking += 1,
+                    None => {
+                        let one = Mismatch {
+                            module,
+                            importer,
+                            lacking: 1,
+                            first: import.target,
+                            kept: None,
+                        };
+                        budget.push(found, one)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the export table of an image has no entry for `target`, which
+    /// only a complete one can say. A symbol that it takes from another module
+    /// has one, and so has an ordinal between others that is empty, which
+    /// nothing says that Windows refuses.
+    fn lacks(&self, image: usize, target: ImportTarget<'_>, budget: &mut Budget) -> Result<bool> {
+        let exports = &self.images[image].exports;
+        if exports.status().state() != TableState::Complete {
+            return Ok(false);
+        }
+        match target {
+            ImportTarget::Ordinal(ordinal) => {
+                budget.work(exports.ordinal_work())?;
+                Ok(exports.by_ordinal(u32::from(ordinal)).is_none())
+            }
+            ImportTarget::Name { name, .. } => {
+                budget.work(search_work(exports.names().len()))?;
+                let mut found = false;
+                exports.visit_name(name, budget, |_, _| {
+                    found = true;
+                    Ok(false)
+                })?;
+                Ok(!found)
+            }
+        }
     }
 
     pub fn images(&self) -> &[ImageTables<'a>] {
         &self.images
+    }
+
+    /// Why images are not in the set, though they were given.
+    pub fn mismatches(&self) -> &[Mismatch<'a>] {
+        &self.mismatches
     }
 
     /// The address that `import`, of the image at `image`, has in the set.

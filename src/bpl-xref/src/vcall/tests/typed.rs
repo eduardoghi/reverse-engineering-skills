@@ -1241,7 +1241,7 @@ fn a_class_without_a_table_may_have_its_method_listed() {
         RET,
     ]);
     let file = app.package.build();
-    // Another version of the module, which does not export the class.
+    // Another version of the module, which does not export the class and so is not used.
     let mut other = Package::new("far.bpl");
     let method = other.method();
     other.export("@Far@Other$qqrv", method);
@@ -1272,7 +1272,7 @@ fn a_class_without_a_table_may_have_its_method_listed() {
     ] {
         let text = told(files);
         let end = match files.len() {
-            1 => "; give far.bpl with --with",
+            1 | 2 => "; give far.bpl with --with",
             _ => "",
         };
         let line = format!(

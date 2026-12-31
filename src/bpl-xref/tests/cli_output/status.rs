@@ -968,6 +968,41 @@ fn a_table_of_another_file_that_is_read_in_part_ends_vcall_with_2() {
     }
 }
 
+/// A file of `--with` that Windows does not load with the first one is not
+/// used, and the answers are those without it.
+#[test]
+fn a_module_that_lacks_an_imported_symbol_is_left_out_of_vcall() {
+    let mut probe = probe();
+    probe.package.import("lib.bpl", "Kept");
+    probe.package.import("lib.bpl", "Lost\u{1b}");
+    probe.package.import("lib.bpl", "Gone");
+    let first = File::new("left-first", &probe.package.build());
+    let with = |has: &[&str]| {
+        let mut library = Package::new("lib.bpl");
+        let code = library.method();
+        for name in has {
+            library.export(name, code);
+        }
+        File::new("left-library", &library.build())
+    };
+    let ask = |library: &File| {
+        let path = library.to_str().unwrap();
+        told(&first, &["vcall", "{file}", &probe.call, "--with", path])
+    };
+    let alone = told(&first, &["vcall", "{file}", &probe.call]);
+    assert_eq!((alone.0, alone.2.as_str()), (0, ""));
+    assert_eq!(ask(&with(&["Kept", "Lost\u{1b}", "Gone"])).0, 0);
+    let library = with(&["Kept"]);
+    let (status, stdout, stderr) = ask(&library);
+    assert_eq!((status, &stdout), (2, &alone.1));
+    let [module, importer] = [&library, &first].map(|file| file.to_str().unwrap());
+    let expected = format!(
+        "bpl-xref: vcall: {module} does not export 2 of the symbols that {importer} imports from \
+         it, the first one Lost\\x1b, so they cannot be loaded together and {module} was not used\n"
+    );
+    assert_eq!(stderr, expected);
+}
+
 /// A file that was not analysed gives no answer at all.
 #[test]
 fn a_file_that_is_not_analysed_ends_every_command_with_1() {

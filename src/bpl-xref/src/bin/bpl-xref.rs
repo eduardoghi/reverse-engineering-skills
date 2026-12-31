@@ -1409,14 +1409,26 @@ fn run_vcall_command<'p>(
     let report = write_output(|out| run_vcall(out, &views, &addresses, options, &mut budget))
         .map_err(|err| (path, Failure::Output(err)))?
         .map_err(about(path))?;
-    vcall_answer(paths().zip(&images), &report).map_err(|failure| (path, failure))
+    let files: Vec<_> = paths().zip(&images).collect();
+    vcall_answer(&files, &report).map_err(|failure| (path, failure))
 }
 
-fn vcall_answer<'a>(
-    files: impl IntoIterator<Item = (&'a Path, &'a PeView<'a>)>,
-    report: &VcallReport,
-) -> Result<Answer, Failure> {
-    let mut answer = Answer::about(files)?;
+fn vcall_answer(files: &[(&Path, &PeView<'_>)], report: &VcallReport) -> Result<Answer, Failure> {
+    let mut answer = Answer::about(files.iter().copied())?;
+    for one in &report.mismatches {
+        let name = |at: usize| shown(files[at].0.as_os_str());
+        let (module, importer) = (name(one.module), name(one.importer));
+        let unused = match one.kept {
+            Some(kept) if kept == one.module => format!("{importer} was not used"),
+            Some(_) => format!("{module} was not used"),
+            None => "neither was used".to_owned(),
+        };
+        answer.missing(format_args!(
+            "bpl-xref: vcall: {module} does not export {} of the symbols that {importer} imports \
+             from it, the first one {}, so they cannot be loaded together and {unused}",
+            one.lacking, one.first
+        ))?;
+    }
     answer.tables(&report.tables)?;
     if let Some(text) = unanswered(report) {
         answer.missing(format_args!("bpl-xref: vcall: {text}"))?;

@@ -77,8 +77,9 @@ use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
 use crate::sorting::sort_by_key;
+use crate::strings::safe_bytes;
 use crate::types::{self, MissingSet, ObjectReader};
-use crate::{Budget, Error, FileTables, PeView, Va};
+use crate::{Budget, Error, FileTables, ImportTarget, PeView, Va};
 
 mod entered;
 mod flows;
@@ -327,6 +328,22 @@ pub struct VcallReport {
     pub limited: Cut,
     /// The tables of every image, or none when a quota ended before them.
     pub tables: FileTables,
+    /// The images that do not go with the others and were not used.
+    pub mismatches: Vec<Unused>,
+}
+
+/// Two images that were given and do not go together
+/// ([`crate::images::Mismatch`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unused {
+    /// The positions in the images given.
+    pub module: usize,
+    pub importer: usize,
+    /// The one of the two that this does not leave out, if any.
+    pub kept: Option<usize>,
+    pub lacking: u32,
+    /// The first symbol, without the characters that a terminal obeys.
+    pub first: String,
 }
 
 /// The distinct sites that the quotas cut something of.
@@ -1041,6 +1058,19 @@ fn solve<T>(
         report.tables.add_exports(image.exports());
         report.tables.add_imports(image.imports());
         report.tables.add_relocations(image.classes());
+    }
+    for one in set.iter().flat_map(ImageSet::mismatches) {
+        // No more than the pairs of files of a command line.
+        report.mismatches.push(Unused {
+            module: one.module,
+            importer: one.importer,
+            kept: one.kept,
+            lacking: one.lacking,
+            first: match one.first {
+                ImportTarget::Name { name, .. } => safe_bytes(name),
+                ImportTarget::Ordinal(ordinal) => format!("#{ordinal}"),
+            },
+        });
     }
     then(report, &solved, &asked.places)
 }
