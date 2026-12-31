@@ -556,7 +556,8 @@ of btrfs, stays. The creation time and the file flags, such as the ones of `chat
 
 On Windows they are the owner, the ACL, the hidden and system attributes, the named streams and the creation
 time. The audit entries of the ACL, the integrity label, the primary group and the extended attributes of
-NTFS aren't kept or compared.
+NTFS aren't kept or compared. A file that Windows encrypts (EFS) is refused, since the new content would be on
+the disk in clear until the replacement.
 
 This is what the version in Python does. The one in Rust, in `src/hsp-unpack`, still writes in place and
 follows a link that is already in the output folder.

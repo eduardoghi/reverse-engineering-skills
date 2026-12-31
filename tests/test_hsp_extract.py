@@ -1057,6 +1057,34 @@ if os.name == "nt":
             self.assertIn("no final path", err)
             self.assertEqual(os.listdir(self.out), [])
 
+        def test_file_that_windows_encrypts_is_refused_before_anything_is_written(self):
+            self.file.write_bytes(OLD)
+            real = hsp.WindowsOutputFolder._attributes
+
+            def encrypted(folder, descriptor, path):
+                attributes, tag = real(folder, descriptor, path)
+                return attributes | hsp.ATTRIBUTE_ENCRYPTED, tag
+
+            # Not every Windows encrypts files, so the attribute is given to a common one here.
+            with mock.patch.object(hsp.WindowsOutputFolder, "_attributes", encrypted), \
+                    mock.patch.object(hsp.WindowsOutputFolder, "_create") as create:
+                result = self.inside()
+            self.assert_refused(result)
+            self.assertIn("a file that Windows encrypts", result[2])
+            create.assert_not_called()
+            self.assertEqual(self.file.read_bytes(), OLD)
+            self.assert_no_leftover()
+
+        def test_file_that_cipher_encrypted_is_refused(self):
+            self.file.write_bytes(OLD)
+            made = subprocess.run(["cipher", "/E", str(self.file)], capture_output=True, timeout=60)
+            if not os.stat(self.file).st_file_attributes & stat.FILE_ATTRIBUTE_ENCRYPTED:
+                self.skipTest(f"cipher encrypts nothing here: {made.stdout!r}")
+            result = self.extract()
+            self.assert_refused(result)
+            self.assertIn("a file that Windows encrypts", result[2])
+            self.assertEqual(self.file.read_bytes(), OLD)
+
         def test_old_file_that_changes_while_the_new_one_is_written_is_not_replaced(self):
             def append():
                 with open(self.file, "ab") as output:

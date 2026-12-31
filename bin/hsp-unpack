@@ -2102,7 +2102,7 @@ FILE_LIST_DIRECTORY, FILE_TRAVERSE, FILE_READ_ATTRIBUTES = 0x1, 0x20, 0x80
 SHARE_READ, SHARE_WRITE, SHARE_DELETE = 1, 2, 4
 CREATE_NEW, OPEN_EXISTING = 1, 3
 ATTRIBUTE_HIDDEN, ATTRIBUTE_SYSTEM, ATTRIBUTE_FOLDER, ATTRIBUTE_ARCHIVE = 0x2, 0x4, 0x10, 0x20
-ATTRIBUTE_NORMAL, ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_NOT_INDEXED = 0x80, 0x400, 0x2000
+ATTRIBUTE_NORMAL, ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_NOT_INDEXED, ATTRIBUTE_ENCRYPTED = 0x80, 0x400, 0x2000, 0x4000
 FLAG_OPEN_REPARSE_POINT, FLAG_BACKUP_SEMANTICS = 0x00200000, 0x02000000
 FILE_BASIC_INFO, FILE_ATTRIBUTE_TAG_INFO = 0, 9
 SE_FILE_OBJECT, OWNER_INFORMATION, DACL_INFORMATION, SE_DACL_PROTECTED = 1, 1, 4, 0x1000
@@ -2339,7 +2339,7 @@ class WindowsOutputFolder:
             temporary.is_renamed = True
 
     def _replace(self, path, shown, data):
-        """Replace a file with ReplaceFileW, which keeps its ACL, streams, creation time, compression and encryption."""
+        """Replace a file with ReplaceFileW, which keeps its ACL, streams, creation time and compression."""
         # The access that ReplaceFileW asks for, which a read-only file, a running program and a file that another
         # program holds refuse.
         old = self._open(path, GENERIC_READ | GENERIC_WRITE | DELETE)
@@ -2356,7 +2356,11 @@ class WindowsOutputFolder:
             held = self._open(path, FILE_READ_ATTRIBUTES)
             if not os.path.samestat(os.fstat(held), info):
                 raise changed_meanwhile(shown)
-            kept = self._attributes(old, shown)[0] & (ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM | ATTRIBUTE_NOT_INDEXED)
+            attributes = self._attributes(old, shown)[0]
+            if attributes & ATTRIBUTE_ENCRYPTED:
+                # The new content would be on the disk as it is until ReplaceFileW encrypts it.
+                raise not_written_over(shown, "a file that Windows encrypts")
+            kept = attributes & (ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM | ATTRIBUTE_NOT_INDEXED)
             with self._security(old, shown) as security:
                 os.close(old)
                 old = None
@@ -2510,9 +2514,9 @@ Nothing is written through a link, a junction, a pipe, a socket, a device or a f
 the name of a file. These aren't written over either: the file being read, a file that changes
 while its replacement is written, a mount point, and on Linux and macOS a file in a sticky folder
 that a group or everyone can write, when it belongs neither to who extracts nor to the owner of
-the folder. In a user namespace, an owner or group that isn't mapped can't be given to a file, and
-two of them look the same. A refusal, like any other failure, ends the extraction with status 2,
-and the files already complete stay.
+the folder, and on Windows a file that it encrypts (EFS). In a user namespace, an owner or group
+that isn't mapped can't be given to a file, and two of them look the same. A refusal, like any
+other failure, ends the extraction with status 2, and the files already complete stay.
 
 The folder is opened once, so a link put in its place isn't followed. If it was moved or replaced
 during the extraction, the status is 2 and the files are in the folder that was there at the
