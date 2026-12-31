@@ -542,6 +542,22 @@ pub(crate) fn may_keep_destination(mnemonic: Mnemonic) -> bool {
     matches!(mnemonic, M::Rdsspd | M::Tzcnt | M::Lzcnt | M::Sldt)
 }
 
+/// Whether a mask in a register says which parts of the memory `mnemonic` writes, though the decoder
+/// lists the write of all of them.
+fn masks_its_store(mnemonic: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(
+        mnemonic,
+        M::Maskmovq
+            | M::Maskmovdqu
+            | M::Vmaskmovdqu
+            | M::Vmaskmovps
+            | M::Vmaskmovpd
+            | M::Vpmaskmovd
+            | M::Vpmaskmovq
+    )
+}
+
 fn generic(instruction: &Instruction) -> Op {
     let access = &instruction.access;
     let repeated = repeated(instruction);
@@ -550,7 +566,7 @@ fn generic(instruction: &Instruction) -> Op {
     let mut store = None;
     let mut more_loads = false;
     let mut more_stores = false;
-    let mut may_store = false;
+    let mut may_store = masks_its_store(instruction.mnemonic);
     let mut add = |mem: Mem, access: OpAccess| {
         if reads(access) {
             match load {

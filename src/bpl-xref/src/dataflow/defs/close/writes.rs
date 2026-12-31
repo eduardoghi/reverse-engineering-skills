@@ -30,8 +30,8 @@ use std::cell::Cell;
 
 use super::{
     BinOp, Closing, DefSite, Definitions, Effect, Gpr, HypothesisSet, Id, Kind, Mem, NO_REG, Op,
-    Origin, PLACES, Part, Reaching, Read, Segment, Src, UNREAD, of_frame, operation, reads_of,
-    spend, step_work, transfer,
+    Origin, PLACES, Part, Reaching, Read, Segment, Src, UNREAD, Value, of_frame, operation,
+    reads_of, spend, step_work, transfer,
 };
 use crate::cfg::search_work;
 use crate::dataflow::domain::{EAX, EBP, ECX, EDX, ESP, GPRS};
@@ -77,8 +77,8 @@ pub enum TableSource {
     Address(u32),
     /// In the dword that it reads at a fixed address.
     Cell(Va),
-    /// In the first dword of an object, that the instruction there reads. It is the start of the
-    /// image when the code goes back, since then it can be before any other.
+    /// In the first dword of what can be an object, that the instruction there reads. It is the
+    /// start of the image when the code goes back, since then it can be before any other.
     Object(Va),
 }
 
@@ -758,14 +758,18 @@ impl Read<'_> {
                         budget.push(sources, TableSource::Cell(at))?;
                     }
                 }
-                None => {}
+                // It may read the first dword of an object.
+                None => {
+                    let site = Va(self.base + u64::from(site));
+                    budget.push(sources, TableSource::Object(site))?;
+                }
             }
         }
         Ok(())
     }
 
     /// What `touch` leaves in the first dword of its object, `None` when that is known only under
-    /// a hypothesis.
+    /// a hypothesis or can be any table.
     fn value_of(
         &self,
         touch: &Touch,
@@ -813,10 +817,15 @@ impl Read<'_> {
             }
             Ok(())
         })?;
+        let sets = &self.solution.sets;
+        let is_number = |value: &Value| matches!(value.kind(), Kind::Const(_));
         Ok(value.and_then(|value| match value.kind() {
             Kind::Const(number) if value.hypotheses().is_of_the_frame() => {
                 Some(WrittenValue::Address(number))
             }
+            // It comes from outside of the function, and can be any table.
+            Kind::Entry { .. } | Kind::Arg { .. } | Kind::Origin { .. } => None,
+            Kind::Set(id) if !sets.atoms(id).iter().all(is_number) => None,
             // It can be a value that the frame kept.
             _ => value
                 .hypotheses()

@@ -11,8 +11,9 @@ use crate::{Budget, Result, Va};
 impl ObjectReader<'_, '_, '_> {
     /// Whether the function wrote, on every way to `to`, in the first dword of `object`, which has
     /// the address of its table, and what it last wrote there is no table of a class that the
-    /// object can be of. What the files declare of the object ended there. A value that is not
-    /// known is taken for no such table when the function has none at hand.
+    /// object can be of. What the files declare of the object ended there. A value that comes from
+    /// outside of the function can be any table. One that the function makes and is not known is
+    /// taken for no such table when the function has none at hand.
     pub(super) fn is_overwritten(
         &self,
         image: usize,
@@ -35,7 +36,12 @@ impl ObjectReader<'_, '_, '_> {
         for one in written {
             let found = match &one.value {
                 &WrittenValue::Address(at) => Some(self.is_table(image, at, alts, budget)?),
-                WrittenValue::Register(read) => self.has_table(image, trace, read, alts, budget)?,
+                WrittenValue::Register(read) => {
+                    match self.has_table(image, trace, read, alts, budget)? {
+                        None => return Ok(false),
+                        found => found,
+                    }
+                }
                 WrittenValue::Unknown => None,
             };
             match found {

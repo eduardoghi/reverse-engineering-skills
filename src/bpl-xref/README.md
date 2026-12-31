@@ -875,12 +875,13 @@ a call only because it defines EAX, nor from the field that some other code writ
 What the files declare is not used when the function itself denies it (`Unknown::Overwritten`). That
 is so when what it writes last in the first dword of the object before the read, on every way to it,
 can be the table of no class that the object may have. A number or an address says by itself whether
-it can. A value that is not known does not, but correct code puts there only a table that it has at
-hand. So it denies the class when nothing in the function gives the table of one that the object may
-have, which is its address in the code, a dword of the file that has it, or a load of the first
-dword of another object before the write. A write of part of the dword counts as one of a value that
-is not known. The list has these writes (`Trace::written` and `Trace::sources`), and only of a flow
-that shows every way.
+it can. A value that the function received, loaded or got from a call and that is not known can be
+any table, so it denies nothing. One that the function calculates in a way that is not followed can
+only be a table that it has at hand. So it denies the class when nothing in the function gives the
+table of one that the object may have, which is its address in the code, a dword of the file that has
+it, or a load before the write that may be of the first dword of an object. A write of part of the
+dword counts as such a value too, and so do two changes in place that undo each other. The list has
+these writes (`Trace::written` and `Trace::sources`), and only of a flow that shows every way.
 
 What holds only under a hypothesis denies nothing, since one supposition cannot deny another. So the
 type stays when one way has no such write, when the address may be the table of a class that was not

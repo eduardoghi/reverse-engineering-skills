@@ -156,9 +156,9 @@ fn anything_else_in_the_place_of_the_table_denies_the_class_of_the_object() {
     assert_denied("an address of no table", |cells| {
         after(&put_table(cells.start))
     });
-    assert_denied("a value of which nothing is known", |_| {
-        // mov [eax], ecx
-        after(&[Bytes(&[0x89, 0x08])])
+    assert_denied("a value that the function calculates", |_| {
+        // lea ecx, [ecx+edx]; mov [eax], ecx
+        after(&[Bytes(&[0x8d, 0x0c, 0x11, 0x89, 0x08])])
     });
     assert_denied("half of a dword", |_| {
         // mov word [eax], 0x1234
@@ -208,11 +208,11 @@ fn anything_else_in_the_place_of_the_table_denies_the_class_of_the_object() {
         after(&[Bytes(&[0xc7, 0x00, 0x00, 0x10, 0x40, 0x00])])
     });
     assert_denied("a value with too many definitions", |cells| {
-        // Four times test edx, edx; je past; mov ecx, address. Then mov [eax], ecx.
-        let [put, address] = put_table(cells.vmts[2]);
-        let way = [Bytes(&[0x85, 0xd2, 0x74, 5]), Address(0xb9, cells.vmts[2])];
-        let last = [put, address, Bytes(&[0x89, 0x08])];
-        after(&[&way.repeat(4)[..], &last].concat())
+        // mov ecx, address; four times test edx, edx; je past; mov ecx, another one. Then
+        // mov [eax], ecx.
+        let first = Address(0xb9, cells.vmts[2]);
+        let way = [Bytes(&[0x85, 0xd2, 0x74, 5]), Address(0xb9, cells.start)];
+        after(&[&[first][..], &way.repeat(4), &[Bytes(&[0x89, 0x08])]].concat())
     });
     assert_denied("a calculated table", |cells| {
         // mov ecx, address; add ecx, 4; sub ecx, 4; mov [eax], ecx
@@ -257,6 +257,54 @@ fn a_known_value_denies_the_class_with_the_own_table_at_hand() {
     denied("a number in a register", &|_| {
         // mov ecx, 0x401000; mov [eax], ecx
         vec![Bytes(&[0xb9, 0x00, 0x10, 0x40, 0x00, 0x89, 0x08])]
+    });
+}
+
+/// A value that comes from outside of the function can be any table.
+#[test]
+fn a_value_from_outside_keeps_the_answer() {
+    let after = |first: &[Code<'static>]| [first, &[TABLE, BY_EDX, RET]].concat();
+    let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            after(&[&put_table(cells.vmts[2])[..], &code(cells)].concat())
+        });
+    };
+    // mov [eax], ecx
+    kept("what the function received", &|_| {
+        vec![Bytes(&[0x89, 0x08])]
+    });
+    // push ecx; pop dword [eax]
+    kept("what the function received, by the stack", &|_| {
+        vec![Bytes(&[0x51, 0x8f, 0x00])]
+    });
+    // push dword [ecx+4]; pop dword [eax]
+    kept("a field of it, by the stack", &|_| {
+        vec![Bytes(&[0xff, 0x71, 4, 0x8f, 0x00])]
+    });
+    // Four times test edx, edx; je past; mov ecx, address. Then mov [eax], ecx.
+    kept("one of many, with what the function received", &|cells| {
+        let way = [Bytes(&[0x85, 0xd2, 0x74, 5]), Address(0xb9, cells.vmts[2])];
+        [&way.repeat(4)[..], &[Bytes(&[0x89, 0x08])]].concat()
+    });
+    // mov ecx, [ecx+4]; mov [eax], ecx
+    kept("a field of it", &|_| {
+        vec![Bytes(&[0x8b, 0x49, 4, 0x89, 0x08])]
+    });
+    // mov ecx, [ecx+edx*4]; mov [eax], ecx
+    kept("one of a list", &|_| {
+        vec![Bytes(&[0x8b, 0x0c, 0x91, 0x89, 0x08])]
+    });
+    // mov ecx, fs:[0]; mov [eax], ecx
+    kept("one of the thread", &|_| {
+        vec![Bytes(&[0x64, 0x8b, 0x0d, 0, 0, 0, 0, 0x89, 0x08])]
+    });
+    let assumed = ["abi-assumed", "declared-types"];
+    assert_kept("what a routine gives back", &assumed, &[0, 1], |cells| {
+        // push ebx; mov ebx, eax; call; mov [ebx], eax; mov eax, ebx; the call; pop ebx
+        let save = Bytes(&[0x53, 0x8b, 0xd8]);
+        let put = Bytes(&[0x89, 0x03, 0x8b, 0xc3]);
+        let last = [TABLE, BY_EDX, Bytes(&[0x5b]), RET];
+        [&[save, Call(cells.start), put][..], &last].concat()
     });
 }
 
@@ -508,6 +556,17 @@ fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
         let maybe = Bytes(&[0x8b, 0xd0, 0x33, 0xc0, 0x0f, 0xb1, 0x0a, 0x8b, 0xc2]);
         after(&[ECX, Address(ECX_CELL, cells.other), maybe])
     });
+    // mov edi, eax; maskmovq mm0, mm1, which writes at EDI
+    // the same with xmm0 and xmm1
+    // vmaskmovps [eax], xmm1, xmm0
+    let masked: [&'static [u8]; 3] = [
+        &[0x8b, 0xf8, 0x0f, 0xf7, 0xc1],
+        &[0x8b, 0xf8, 0x66, 0x0f, 0xf7, 0xc1],
+        &[0xc4, 0xe2, 0x71, 0x2e, 0x00],
+    ];
+    for bytes in masked {
+        kept("a write by a mask", &|_| after(&[Bytes(bytes)]));
+    }
     kept(
         "a write by a register of which only a byte had something added",
         &|cells| {
@@ -1051,9 +1110,9 @@ fn a_table_without_a_relocation_is_none() {
     }
 }
 
-/// A cell that something can write may have what the file says or not.
+/// A cell that something can write may have any table.
 #[test]
-fn a_table_of_a_cell_that_can_change_can_only_be_the_one_of_the_file() {
+fn a_table_of_a_cell_is_known_when_nothing_can_change_it() {
     let level = |is_own: bool, flags: u32| {
         let made = method(|cells| {
             // mov ecx, [cell]; mov [eax], ecx
@@ -1064,8 +1123,8 @@ fn a_table_of_a_cell_that_can_change_can_only_be_the_one_of_the_file() {
         let change = |_: &Shapes, file: &mut [u8]| put32(file, SECTIONS + 36, flags);
         made.with(change).0.level
     };
-    for flags in [0x6000_0020, 0xe000_0020] {
-        assert_eq!(level(false, flags), "candidate");
+    for (flags, other) in [(0x6000_0020, "candidate"), (0xe000_0020, "conditional")] {
+        assert_eq!(level(false, flags), other);
         assert_eq!(level(true, flags), "conditional");
     }
 }
