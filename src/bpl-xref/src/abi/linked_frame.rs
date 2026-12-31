@@ -703,10 +703,11 @@ fn charge_a_look(budget: &mut CfgBudget<'_>) -> Result<(), CfgError> {
 
 /// Whether the routine of `flow` returns with a frame that it links, as one that has a trap or goes
 /// to another code segment is taken to, since what runs there may link. The bytes of each block and,
-/// of the ones that have the prefix of `fs`, the decoding and the buffers are charged before they
-/// run, and so is each walk of a block when some write may link. Nothing for a flow without frame
-/// orphans, unless it does not know where a finally body goes on, whose code may link. A flow that
-/// a quota or a fixed limit cut and that may return linked is refused with it.
+/// of the ones that have the prefix of `fs`, the looks among the frames of the flow, the decoding and
+/// the buffers are charged before they run. So is each walk of a block, with its looks, when some
+/// write may link. Nothing for a flow without frame orphans, unless it does not know where a finally
+/// body goes on, whose code may link. A flow that a quota or a fixed limit cut and that may return
+/// linked is refused with it.
 pub(crate) fn returns_linked<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,
