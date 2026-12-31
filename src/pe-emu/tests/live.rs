@@ -1701,6 +1701,16 @@ fn a_reader_that_stops_early_has_its_own_status() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_comparison_that_cannot_be_written_is_an_error() {
+    let s = setup();
+    let read_only = std::fs::File::open("/dev/null").expect("the device");
+    let (status, _, err) = tool_into(&s, "diff", &[], read_only);
+    assert_eq!(status, 2);
+    has(&err, "pe-emu: Bad file descriptor");
+}
+
+#[test]
 fn the_command_line_takes_the_process() {
     let mut s = setup();
     let (base, answer) = (s.base(), s.overlay() + TEXT + 0x40);

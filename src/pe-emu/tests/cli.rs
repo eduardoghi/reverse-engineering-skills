@@ -448,3 +448,48 @@ fn a_reader_that_stops_early_has_its_own_status() {
         assert_eq!((status, err.as_str()), (141, ""), "{args:?}");
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn an_output_that_cannot_be_written_is_an_error() {
+    // One function returns and the other faults
+    let path = file("refused.exe", &pe(&["c3", "a100000000 c3"]).build());
+    let path = path.to_str().expect("a path in UTF-8");
+    let mut refused = vec![("/dev/null", "Bad file descriptor")];
+    if cfg!(target_os = "linux") {
+        refused.push(("/dev/full", "No space left on device"));
+    }
+    for args in [
+        &["--help"][..],
+        &["call", "-h"],
+        &["call", path, "0x401000"],
+        &["call", path, "0x401040"],
+        &["serve", path],
+        &["serve", "no such file"],
+    ] {
+        for (to, message) in &refused {
+            // The first is open only for reading, and the other is full
+            let to = std::fs::File::options()
+                .read(true)
+                .write(*to == "/dev/full")
+                .open(to)
+                .unwrap();
+            let (status, _, err) = finish_into(program().args(args), to);
+            assert_eq!(status, 2, "{args:?}");
+            has(&err, &format!("pe-emu: {message}"));
+        }
+    }
+}
+
+/// Who closes the output doesn't want it.
+#[test]
+#[cfg(unix)]
+fn a_closed_output_is_not_an_error() {
+    let path = file("unwanted.exe", &pe(&["c3"]).build());
+    for args in ["--help", "call \"$1\" 0x401000", "serve \"$1\""] {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", &format!("exec \"$0\" {args} >&-")]);
+        shell.arg(env!("CARGO_BIN_EXE_pe-emu")).arg(&path);
+        assert_eq!(finish(&mut shell), (0, "".into(), "".into()), "{args}");
+    }
+}
