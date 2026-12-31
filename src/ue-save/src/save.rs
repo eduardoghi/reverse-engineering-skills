@@ -32,6 +32,10 @@ const MAX_BLOCKS: usize = 1 << 20;
 /// again as it is read.
 const MAX_KEPT: u64 = 16 << 20;
 
+/// The room for a zlib block starts at this and doubles as the data comes, so that a size that the
+/// stream doesn't hold is never filled.
+const FIRST_ROOM: usize = LEGACY_BLOCK as usize;
+
 #[derive(Clone, Copy)]
 struct Block {
     /// Where it is in the file, and how many bytes it takes there.
@@ -187,11 +191,7 @@ impl Save {
         let packed = self.input.bytes(at, packed as usize)?;
         let out = &mut self.window.data;
         if is_zlib(packed) {
-            let start = out.len();
-            out.resize(start + size as usize, 0);
-            // A slice of its own, because a block can't refer to the data of the one before.
-            let (_, out) = out.split_at_mut(start);
-            return inflate(&mut self.zlib, packed, out, at);
+            return inflate(&mut self.zlib, packed, out, size as usize, at);
         }
         let oodle = match (&self.oodle, &self.library) {
             (Some(oodle), _) => oodle,
@@ -267,13 +267,32 @@ fn is_zlib(block: &[u8]) -> bool {
     method & 0x0F == 8 && method >> 4 <= 7 && u16::from_be_bytes([method, flags]) % 31 == 0
 }
 
-/// Fills `out` with the zlib stream in `block`, which has to end with its checksum right where the
-/// block ends.
-fn inflate(zlib: &mut DecompressorOxide, block: &[u8], out: &mut [u8], at: u64) -> Result<()> {
+/// Adds to `out` the `size` bytes of the zlib stream in `block`, which has to end with its checksum
+/// right where the block ends.
+fn inflate(
+    zlib: &mut DecompressorOxide,
+    block: &[u8],
+    out: &mut Vec<u8>,
+    size: usize,
+    at: u64,
+) -> Result<()> {
     let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     zlib.init();
-    let (status, read, written) = decompress(zlib, block, out, 0, flags);
-    let size = out.len();
+    let start = out.len();
+    let (mut read, mut written, mut room) = (0, 0, size.min(FIRST_ROOM));
+    let status = loop {
+        out.resize(start + room, 0);
+        // A slice of its own, because a block can't refer to the data of the one before.
+        let (_, data) = out.split_at_mut(start);
+        let rest = block.get(read..).unwrap_or_default();
+        let (status, taken, added) = decompress(zlib, rest, data, written, flags);
+        read += taken;
+        written += added;
+        if status != TINFLStatus::HasMoreOutput || room == size {
+            break status;
+        }
+        room = size.min(2 * room);
+    };
     Err(match status {
         TINFLStatus::Done if written == size && read == block.len() => return Ok(()),
         TINFLStatus::Done | TINFLStatus::FailedCannotMakeProgress if written == size => {
@@ -285,4 +304,21 @@ fn inflate(zlib: &mut DecompressorOxide, block: &[u8], out: &mut [u8], at: u64) 
         TINFLStatus::Adler32Mismatch => malformed!("zlib block at {at} doesn't match its checksum"),
         _ => malformed!("zlib block at {at} is corrupt"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use miniz_oxide::deflate::compress_to_vec_zlib;
+
+    use super::*;
+
+    #[test]
+    fn room_is_made_only_for_data_that_comes() {
+        let packed = compress_to_vec_zlib(b"GVAS", 1);
+        let mut out = Vec::new();
+        let size = MAX_BLOCK as usize;
+        let error = inflate(&mut Box::default(), &packed, &mut out, size, 0).unwrap_err();
+        assert!(matches!(&error, Error::Malformed(reason) if reason.contains("doesn't hold")));
+        assert_eq!(out.len(), FIRST_ROOM);
+    }
 }
