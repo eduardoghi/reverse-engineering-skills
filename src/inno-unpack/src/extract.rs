@@ -18,14 +18,13 @@ use sha2::Digest as _;
 use crate::TOOL;
 use crate::chunk::{Opened, Place, corrupt};
 use crate::common::{complain, escape};
-use crate::destination::{
-    Names, Root, STAGING, glob, loses_name, normalized, safe_relative, shown,
-};
+use crate::destination::{Names, Root, STAGING, loses_name, normalized, safe_relative, shown};
 use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
+use crate::glob::{Folded, Glob};
 use crate::interrupt::{self, Hold};
 use crate::layout::Method;
-use crate::output::{Output, fold_char, utf16};
+use crate::output::{Output, utf16};
 use crate::report::{
     FILE_DEST, FILE_DONTVERIFY, complain_after_end, complain_unused, is_uninstaller,
 };
@@ -100,25 +99,10 @@ fn unchecked_data(setup: &Setup) -> Result<HashSet<usize>> {
 
 /// Decides what goes where, in the order of the data, before anything is written.
 fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'a>> {
-    let folded = |char| {
-        let separator = |char| {
-            if cfg!(windows) && char == '/' {
-                '\\'
-            } else {
-                char
-            }
-        };
-        fold_char(char).map(separator)
-    };
-    // Half of a pair stays what it is, because no pattern can ask for it.
-    let folded_unit = |char: std::result::Result<char, u16>| {
-        let half = char.err().map(u32::from);
-        char.into_iter().flat_map(folded).map(u32::from).chain(half)
-    };
-    let mut patterns: Vec<(&str, Vec<char>, bool)> = Vec::new();
+    let mut patterns: Vec<(&str, Glob, bool)> = Vec::new();
     for only in only {
         if patterns.iter().all(|(known, ..)| known != only) {
-            patterns.push((only, only.chars().flat_map(folded).collect(), false));
+            patterns.push((only, Glob::new(only), false));
         }
     }
     let mut external = 0;
@@ -141,10 +125,10 @@ fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'
             ));
         }
         if !patterns.is_empty() {
-            let name = utf16(entry.raw(FILE_DEST)).flat_map(folded_unit);
+            let name = Folded::new(entry.raw(FILE_DEST));
             let mut selected = false;
             for (_, pattern, matched) in &mut patterns {
-                if glob(pattern, name.clone()) {
+                if pattern.matches(name) {
                     (selected, *matched) = (true, true);
                 }
             }
