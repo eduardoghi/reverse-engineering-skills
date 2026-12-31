@@ -70,6 +70,11 @@ pub fn refuse<T>(text: impl Into<String>) -> io::Result<T> {
     Err(io::Error::other(text.into()))
 }
 
+/// Whether an error is about the machine, such as a disk that fails or too little memory, and not about the file.
+fn is_of_the_system(error: &io::Error) -> bool {
+    error.raw_os_error().is_some() || error.kind() == io::ErrorKind::OutOfMemory
+}
+
 pub fn u16_at(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(*data.get(at..)?.first_chunk()?))
 }
@@ -242,7 +247,7 @@ fn read_header(
                     );
                 }
                 Ok(plain) => found = Some(plain),
-                Err(error) if error.raw_os_error().is_some() => return Err(error),
+                Err(error) if is_of_the_system(&error) => return Err(error),
                 Err(_) => {}
             }
         }
@@ -305,7 +310,7 @@ fn decode(
         }
     };
     match plain {
-        Err(error) if error.raw_os_error().is_none() => refuse(
+        Err(error) if !is_of_the_system(&error) => refuse(
             "the header is corrupt, or only the installer can unpack it, so this may be a decoy",
         ),
         plain => plain,

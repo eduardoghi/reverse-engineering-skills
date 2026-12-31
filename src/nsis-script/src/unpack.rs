@@ -4,7 +4,7 @@
 //! then what it gives can depend on memory that the file doesn't tell. No compiler writes such a stream, so it gives
 //! nothing here.
 //!
-//! Every error that doesn't come from the system is about the stream.
+//! Every error that doesn't come from the system or from too little memory is about the stream.
 
 use std::io::{self, BufRead, Read};
 

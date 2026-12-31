@@ -288,14 +288,19 @@ fn a_stream_that_takes_nothing_gives_an_exit_code() {
     assert_eq!(status.code(), Some(2));
 }
 
-/// The end of the output with a limit on the memory that the program can ask for, in MiB. Going over it leaves none.
+/// Runs with a limit on the memory that the program can ask for, in MiB.
 #[cfg(target_os = "linux")]
-fn run_within(memory: usize, file: &Path) -> String {
+fn within(memory: usize, file: &Path) -> std::process::Output {
     let mut shell = Command::new("sh");
     let limit = format!("ulimit -v {} && exec \"$0\" \"$1\"", memory << 10);
     shell.args(["-c", &limit, env!("CARGO_BIN_EXE_nsis-script")]);
-    let output = shell.arg(file).output().unwrap();
-    let text = String::from_utf8(output.stdout).unwrap();
+    shell.arg(file).output().unwrap()
+}
+
+/// The last line of the output with that limit. Going over it leaves none.
+#[cfg(target_os = "linux")]
+fn run_within(memory: usize, file: &Path) -> String {
+    let text = String::from_utf8(within(memory, file).stdout).unwrap();
     text.lines().last().unwrap_or_default().to_owned()
 }
 
@@ -313,6 +318,28 @@ fn compressed_data_is_not_kept_in_memory() {
     let ends = [16, 48].map(|memory| run_within(memory, &path));
     std::fs::remove_file(&path).unwrap();
     assert_eq!(ends, ["", "1\tReturn"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn too_little_memory_is_not_a_corrupt_header() {
+    // LZMA that gives zeros for as long as it has zeros, with a dictionary as long as the header.
+    let size = 24 << 20;
+    let mut data = vec![0; 1 << 20];
+    data[..5].copy_from_slice(&[93, 0, 0, 128, 1]);
+    let packed = (data.len() as u32 | 1 << 31).to_le_bytes();
+    let path = write(
+        "zeros",
+        &installer(&[0; 512], size, &[&packed, &data[..]].concat()),
+    );
+    let messages = [40, 200].map(|memory| {
+        let output = within(memory, &path);
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8(output.stderr).unwrap()
+    });
+    std::fs::remove_file(&path).unwrap();
+    assert!(messages[0].contains("allocation"), "{}", messages[0]);
+    assert!(messages[1].contains("ANSI"), "{}", messages[1]);
 }
 
 #[cfg(target_os = "linux")]
