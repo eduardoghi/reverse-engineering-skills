@@ -12,6 +12,8 @@ mod engine;
 mod error;
 mod extract;
 mod filter;
+#[path = "../../native/common/interrupt.rs"]
+mod interrupt;
 mod layout;
 mod output;
 mod pe;

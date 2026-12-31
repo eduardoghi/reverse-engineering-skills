@@ -23,6 +23,7 @@ use crate::destination::{
 };
 use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
+use crate::interrupt;
 use crate::layout::Method;
 use crate::output::{Output, fold_char, utf16};
 use crate::report::{
@@ -796,7 +797,7 @@ pub fn extract(
         return fail("the data isn't inside the EXE, this needs setup-1.bin");
     }
     // Without a handler, an interruption would leave the temporary directory behind.
-    let _ = ctrlc::try_set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
+    interrupt::listen(&INTERRUPTED);
     let threads = threads.unwrap_or_else(|| {
         let available = thread::available_parallelism();
         available.map_or(1, |count| count.get().min(THREADS))
