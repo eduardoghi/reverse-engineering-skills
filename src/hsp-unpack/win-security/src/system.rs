@@ -514,7 +514,8 @@ mod tests {
                 assert!(done.status.success(), "icacls failed: {done:?}");
             }
             if name == "repeated" {
-                // Creating a file would give the equal entries once, so the old one gets them later.
+                // Windows keeps equal entries once, both here and when it creates a file, so no old file
+                // brings more of them.
                 let all = entry(0, 0, 0x1F_01FF, EVERYONE);
                 let access = list(&[all.clone(), entry(0, 0, 0x1F_01FF, SYSTEM), all]);
                 let bytes = descriptor(4, [&[], &[], &[], &access]);
@@ -523,7 +524,7 @@ mod tests {
                 let file = create_new(&path, Some(&asked), 0).unwrap();
                 give_access(&file, &asked).unwrap();
                 let got = format!("{:?}", security_of(&file));
-                let expected = "[(0 0 1f01ff S-1-1-0)(0 0 1f01ff S-1-5-18)(0 0 1f01ff S-1-1-0)]";
+                let expected = "[(0 0 1f01ff S-1-1-0)(0 0 1f01ff S-1-5-18)]";
                 assert!(got.ends_with(&format!("access {expected}")), "{got}");
             }
             let old = security_of(&open(&path));
