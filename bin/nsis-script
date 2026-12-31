@@ -722,6 +722,7 @@ def root_key(value, view=0):
 
 def main():
     parser = argparse.ArgumentParser(description="Print what an NSIS installer does without running it.")
+    parser.add_argument("--version", action="version", version="nsis-script (Python)", help="say which version runs and exit")
     parser.add_argument("file")
     parser.add_argument("--strings", action="store_true", help="also print the string table")
     args = parser.parse_args()

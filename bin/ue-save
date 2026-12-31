@@ -516,6 +516,7 @@ def main():
     head, tail = __doc__.split("\n\n", 1)
     ap = argparse.ArgumentParser(prog="ue-save", description=head, epilog=tail,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="ue-save (Python)", help="say which version runs and exit")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
     p = sub.add_parser("unpack", help="write the GVAS data of a compressed save")
     p.add_argument("file")

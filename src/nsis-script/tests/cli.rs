@@ -133,7 +133,7 @@ fn help_and_version_go_to_stdout() {
     let (code, stdout, stderr) = run(&["--help"]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.starts_with("usage: nsis-script [-h] [--version] [--strings] file\n"));
-    let version = concat!("nsis-script ", env!("CARGO_PKG_VERSION"), "\n");
+    let version = concat!("nsis-script ", env!("CARGO_PKG_VERSION"), " (Rust)\n");
     let expected = (Some(0), version.to_owned(), String::new());
     assert_eq!(run(&["--version"]), expected);
 }

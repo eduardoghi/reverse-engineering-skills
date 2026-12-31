@@ -617,6 +617,11 @@ class Limits(ToolCase):
 
 
 class Failures(ToolCase):
+    def test_version_says_which_one_runs(self):
+        code, out, err = self.run_tool(b"", "--version")
+        self.assertEqual((code, err), (0, ""))
+        self.assertRegex(out.replace("\r\n", "\n"), r"\Ansis-script (\(Python\)|[0-9.]+ \(Rust\))\n\Z")
+
     def test_not_an_installer(self):
         code, out, err = self.run_tool(b"MZ" + bytes(4096))
         self.assertEqual(code, 2)
