@@ -340,12 +340,18 @@ fn place_new(file: &File, path: &Path) -> io::Result<()> {
 fn place_over(file: &File, path: &Path, old: Old) -> io::Result<io::Result<()>> {
     match rename(file, path, Over::Open) {
         // As on FAT and on a network share. There the old file can't be open, not even here.
-        Err(error) if is_not_supported(&error) => {
-            drop(old);
-            rename(file, path, Over::Closed).map(Ok)
-        }
+        Err(error) if is_not_supported(&error) => place_over_closed(file, path, old).map(Ok),
         placed => placed.map(|()| check_last_moment(file, &old)),
     }
+}
+
+/// Puts a file in the place of the old one where that can't be open. Once it is closed nothing is known
+/// about it any more, so what changes from here on is lost and not told. The last look is right before,
+/// which leaves only the calls that close the old file and rename the new one.
+fn place_over_closed(file: &File, path: &Path, old: Old) -> io::Result<()> {
+    check_is_unchanged(path, &old)?;
+    drop(old);
+    rename(file, path, Over::Closed)
 }
 
 /// Between the last look at the old file and the exchange, someone could still change it. `file` is in
@@ -1307,8 +1313,12 @@ mod tests {
         }
 
         fn place(self) -> io::Result<io::Result<()>> {
+            self.place_by(place_over)
+        }
+
+        fn place_by<T>(self, place: fn(&File, &Path, Old) -> io::Result<T>) -> io::Result<T> {
             let path = self.folder.path.join("old");
-            let placed = place_over(&self.file, &path, self.old);
+            let placed = place(&self.file, &path, self.old);
             if placed.is_err() {
                 self.folder.remove("temporary", &self.made).unwrap();
             }
@@ -1364,6 +1374,35 @@ mod tests {
             assert_eq!(text_of(&old), "new", "{message}");
             fs::remove_file(&old).unwrap();
         }
+    }
+
+    /// Where a file that is open can't be replaced, nothing can be given or told after the exchange.
+    #[test]
+    fn a_change_before_the_old_file_is_closed_leaves_it() {
+        let scratch = Scratch::new("late-closed");
+        let changes = ["owner", "access list", "audit entries", "label", "content"];
+        for change in changes {
+            let old = scratch.old("old");
+            let ready = Ready::new(&scratch);
+            match change {
+                "owner" => icacls(&old, &["/setowner", "*S-1-5-18"], &[]),
+                "access list" => icacls(&old, &["/grant", "*S-1-1-0:(R)"], &[]),
+                "audit entries" => audit("File", &old, OWN_AUDIT),
+                "label" => icacls(&old, &["/setintegritylevel", "Low"], &[]),
+                _ => fs::write(&old, "newer work").unwrap(),
+            }
+            let (before, held) = (text_of(&old), security_at(&old));
+            let message = error(ready.place_by(place_over_closed));
+            assert_eq!(message, changed().to_string(), "{change}");
+            assert_eq!(text_of(&old), before, "{change}");
+            assert!(security_at(&old) == held, "{change}");
+            assert_eq!(names(&scratch.out), ["old"], "{change}");
+            fs::remove_file(&old).unwrap();
+        }
+        let old = scratch.old("old");
+        Ready::new(&scratch).place_by(place_over_closed).unwrap();
+        assert_eq!(text_of(&old), "new");
+        assert_eq!(names(&scratch.out), ["old"]);
     }
 
     /// The new file may then have an access list that the old one no longer had.

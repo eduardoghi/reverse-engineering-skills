@@ -595,7 +595,9 @@ that writes there while `extract` runs can still get in the way:
   with status 0. On Windows it can't open the temporary file to write, rename or remove it.
 - On Windows, an owner, a SACL or content that changes right before the replacement is told with status 2,
   with the new file in place, and so is an old file that can't be read again then. A DACL that changes then is
-  given to the new one.
+  given to the new one. On FAT, exFAT, some network folders and other places where Windows doesn't replace
+  a file that is open, the window is larger. The old file is looked at for the last time right before it is
+  closed, and a change between that and the replacement is lost without a message.
 
 An extraction that is killed, or a loss of power, can leave files in the folder, and so can a failure that
 names the file in its message:

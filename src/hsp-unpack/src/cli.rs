@@ -88,7 +88,9 @@ final path, as on some RAM disks and network shares, is refused.
 
 An owner, a SACL or content of the old file that changes right before the replacement ends extract
 with 2, with the new file in place, and so does an old file that Windows doesn't tell about any more
-then.
+then. FAT, exFAT, some network folders and others don't replace a file that is open, so there the old
+file is looked at for the last time right before it is closed, and a change between that and the
+replacement is lost and not told.
 
 After SIGKILL or a loss of power, a .hsp-unpack-*.part file can be left where a file was being
 replaced, and for a new file too where the system has no file without a name. It can be deleted. On
