@@ -1,8 +1,8 @@
 """Tests of what extract of hsp-unpack does to a folder that isn't empty.
 
 The classes that run the tool hold for the version in Rust too. src/hsp-unpack/Cargo.toml doesn't name this module
-among the tests of its executable, which has to behave the same first. StepCase and the classes made of it, and
-WindowsStates, run the code of the version in Python in this process, so they never tell anything about the executable.
+among the tests of its executable, which has to behave the same first. StepCase and the classes made of it, Rules and
+WindowsStates run the code of the version in Python in this process, so they never tell anything about the executable.
 """
 import contextlib
 import ctypes
@@ -154,6 +154,49 @@ class StepCase(ExtractCase):
 
 
 
+def without_unnamed_files():
+    """Act as a system without O_TMPFILE, where a new file is written under a temporary name."""
+    if not hasattr(os, "O_TMPFILE"):
+        return contextlib.nullcontext()
+    real = os.open
+
+    def refusing(path, flags, *args, **kwargs):
+        if flags & os.O_TMPFILE == os.O_TMPFILE:
+            raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))
+        return real(path, flags, *args, **kwargs)
+
+    return mock.patch.object(hsp.os, "open", refusing)
+
+
+class Rules(unittest.TestCase):
+    """What the code decides from the state of a file and of its folder, with values, so it runs everywhere."""
+
+    def test_file_that_someone_else_can_have_put_in_a_sticky_folder(self):
+        root, someone = 0, 1000
+        for mode, folder_owner, file_owner, user, planted in (
+            (0o41777, root, someone, root, True),
+            (0o41775, root, someone, root, True),
+            (0o41757, root, someone, root, True),
+            (0o41777, root, root, someone, False),  # of the owner of the folder
+            (0o41777, root, someone, someone, False),  # of the user
+            (0o41755, root, someone, root, False),  # nobody else can put a file there
+            (0o40777, root, someone, root, False),  # not sticky
+        ):
+            with self.subTest(mode=oct(mode), folder=folder_owner, file=file_owner, user=user):
+                folder = SimpleNamespace(st_mode=mode, st_uid=folder_owner)
+                self.assertIs(hsp.is_planted(folder, SimpleNamespace(st_uid=file_owner), user), planted)
+
+    def test_every_change_of_a_file_is_seen(self):
+        before = dict.fromkeys(("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns",
+                                "st_atime_ns"), 1)
+        self.assertFalse(hsp.is_changed(SimpleNamespace(**before), SimpleNamespace(**before)))
+        for field in before:
+            with self.subTest(field):
+                now = SimpleNamespace(**dict(before, **{field: 2}))
+                # Reading the file changes the time of access, and that is no change of it.
+                self.assertEqual(hsp.is_changed(SimpleNamespace(**before), now), field != "st_atime_ns")
+
+
 class ExtractionSteps(StepCase):
     def test_interruption_in_the_middle_of_a_file_keeps_the_old_one(self):
         self.file.write_bytes(OLD)
@@ -201,8 +244,10 @@ class ExtractionSteps(StepCase):
         names = [f".hsp-unpack-{os.getpid()}-{number}.part" for number in range(hsp.TEMPORARY_TRIES)]
         for name in names:
             (self.out / name).write_bytes(OLD)
+        self.file.write_bytes(OLD)
         self.assert_refused(self.inside())
-        self.assertEqual(sorted(os.listdir(self.out)), sorted(names))
+        self.assertEqual(self.file.read_bytes(), OLD)
+        self.assertEqual(sorted(os.listdir(self.out)), sorted([*names, "b.bin"]))
 
 
 class WindowsStates(ExtractCase):
@@ -332,6 +377,12 @@ if os.name != "nt":
                 self.assertTrue(stat.S_ISSOCK(os.lstat(self.file).st_mode))
             self.assert_no_leftover()
 
+        def test_own_file_in_a_sticky_folder_that_others_write_is_replaced(self):
+            os.chmod(self.out, 0o1777)
+            self.file.write_bytes(OLD)
+            self.assertEqual(self.extract()[0], 0)
+            self.assertEqual(self.file.read_bytes(), NEW)
+
         def test_folder_given_through_a_link_is_followed(self):
             link = self.base / "link"
             link.symlink_to(self.out)
@@ -429,6 +480,18 @@ if hasattr(os, "listxattr"):
             # A new file gets it, as before.
             self.assertIn("system.posix_acl_access", os.listxattr(self.out / "c"))
 
+        def test_new_file_gets_what_writing_it_under_its_name_would_give(self):
+            os.setxattr(self.out, "system.posix_acl_default", NAMED_ACL)
+            own = os.stat(self.out).st_gid
+            os.chown(self.out, -1, next((group for group in os.getgroups() if group not in (own, 65534)), own))
+            os.chmod(self.out, 0o2775)
+            written = self.out / "written"
+            written.write_bytes(b"")
+            self.assertEqual(self.extract()[0], 0)
+            for read in (lambda path: oct(os.stat(path).st_mode), lambda path: os.stat(path).st_gid,
+                         lambda path: os.getxattr(path, "system.posix_acl_access")):
+                self.assertEqual(read(self.file), read(written))
+
         def test_group_is_kept(self):
             self.file.write_bytes(OLD)
             own = os.stat(self.file).st_gid
@@ -478,12 +541,99 @@ if hasattr(os, "listxattr"):
                             mock.patch.object(hsp.os, "rename", swapping_rename)
                         with patch:
                             code, _, err = self.inside([("b.bin", NEW), ("c", b"new")], out)
-                        self.assertEqual(code, 0, err)
+                        self.assertEqual(code, 2, err)
+                        self.assertIn("moved or replaced", err)
                         real = moved / "out" if above else moved
                         self.assertEqual((real / "b.bin").read_bytes(), NEW)
                         self.assertEqual((real / "c").read_bytes(), b"new")
                         self.assertEqual(os.listdir(evil / "out"), ["b.bin"])
                         self.assertEqual((evil / "out" / "b.bin").read_bytes(), OLD)
+
+        def test_link_to_the_folder_that_is_changed_ends_with_2(self):
+            link, other = self.base / "link", self.base / "other"
+            other.mkdir()
+            link.symlink_to(self.out)
+
+            def retarget():
+                link.unlink()
+                link.symlink_to(other)
+
+            with self.before(hsp.os, "write", retarget):
+                code, out, err = self.inside(target=link)
+            self.assertEqual((code, out), (2, ""), err)
+            self.assertIn("moved or replaced", err)
+            self.assertEqual(self.file.read_bytes(), NEW)
+            self.assertEqual(os.listdir(other), [])
+
+        def test_old_file_that_changes_while_the_new_one_is_written_is_not_replaced(self):
+            def append():
+                with open(self.file, "ab") as output:
+                    output.write(b"more")
+
+            for what, change, content, mode in (("permissions", lambda: os.chmod(self.file, 0o600), OLD, 0o600),
+                                                ("content", append, OLD + b"more", 0o644)):
+                with self.subTest(what):
+                    self.file.write_bytes(OLD)
+                    os.chmod(self.file, 0o644)
+                    with self.before(hsp.os, "write", change):
+                        result = self.inside()
+                    self.assertIn("the output changed", result[2])
+                    self.assert_old_stays(result, content)
+                    self.assertEqual(oct(stat.S_IMODE(os.stat(self.file).st_mode)), oct(mode))
+
+        def test_file_that_someone_else_put_in_a_shared_sticky_folder_is_refused(self):
+            os.chmod(self.out, 0o1777)
+            self.file.write_bytes(OLD)
+            folder, real, user = os.stat(self.out), os.fstat, os.geteuid()
+
+            def of_another_owner(descriptor):
+                found = real(descriptor)
+                if not os.path.samestat(found, folder):
+                    return found
+                values = list(found)
+                values[stat.ST_UID] += 1
+                return os.stat_result(values)
+
+            # The file is of neither who extracts nor the owner of the folder.
+            with mock.patch.object(hsp.os, "fstat", of_another_owner), \
+                    mock.patch.object(hsp.os, "geteuid", return_value=user + 2):
+                result = self.inside()
+            self.assertIn("sticky folder", result[2])
+            self.assert_old_stays(result)
+
+        def test_what_else_the_folder_gives_a_new_file_stays(self):
+            self.file.write_bytes(OLD)
+            real = os.open
+
+            def with_an_attribute(path, flags, *args, **kwargs):
+                descriptor = real(path, flags, *args, **kwargs)
+                if flags & os.O_EXCL and str(path).endswith(".part"):
+                    os.setxattr(descriptor, "user.given-by-the-folder", b"yes")
+                return descriptor
+
+            with mock.patch.object(hsp.os, "open", with_an_attribute):
+                self.assertEqual(self.inside()[0], 0)
+            self.assertEqual(os.getxattr(self.file, "user.given-by-the-folder"), b"yes")
+
+        def test_temporary_name_that_cannot_be_removed_ends_with_2(self):
+            real = os.unlink
+
+            def refused(path, *args, **kwargs):
+                if str(path).startswith(".hsp-unpack-"):
+                    raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+                return real(path, *args, **kwargs)
+
+            with without_unnamed_files(), mock.patch.object(hsp.os, "unlink", refused):
+                code, _, err = self.inside()
+            self.assertEqual(code, 2, err)
+            self.assertIn("was left", err)
+            self.assertEqual(self.file.read_bytes(), NEW)
+
+        def test_system_without_unnamed_files_gets_new_files(self):
+            with without_unnamed_files():
+                self.assertEqual(self.inside()[0], 0)
+            self.assertEqual(os.listdir(self.out), ["b.bin"])
+            self.assertEqual(self.file.read_bytes(), NEW)
 
         def test_link_put_at_the_destination_while_it_is_written_is_not_followed(self):
             outside = self.base / "outside"
@@ -617,19 +767,68 @@ if hasattr(os, "listxattr"):
                     "os.write = killed\n"
                     "sys.argv[1:] = ['extract', *sys.argv[3:]]\n"
                     "sys.exit(hsp.main())\n")
-            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
-                with self.subTest(number.name):
+            for number, is_new in ((signal.SIGTERM, False), (signal.SIGHUP, False), (signal.SIGKILL, False),
+                                   (signal.SIGTERM, True), (signal.SIGKILL, True)):
+                if is_new and not hasattr(os, "O_TMPFILE"):
+                    continue
+                with self.subTest(number.name, is_new=is_new):
                     out = Path(tempfile.mkdtemp(dir=self.base))
-                    (out / "b.bin").write_bytes(OLD)
+                    if not is_new:
+                        (out / "b.bin").write_bytes(OLD)
                     path = self.write(program([("b.bin", NEW)]))
                     done = subprocess.run([sys.executable, "-c", code, TOOL, str(int(number)), path, str(out)],
                                           capture_output=True, timeout=60,
                                           preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
                     self.assertEqual(done.returncode, -number, done.stderr)
+                    if is_new:
+                        self.assertEqual(os.listdir(out), [])
+                        continue
                     self.assertEqual((out / "b.bin").read_bytes(), OLD)
                     left = [name for name in os.listdir(out) if name != "b.bin"]
                     self.assertEqual(len(left), 1)
                     self.assertRegex(left[0], r"^\.hsp-unpack-\d+-0\.part$")
+
+
+if hasattr(os, "O_TMPFILE"):
+    class UnnamedFileSteps(StepCase):
+        """New files without a name, on Linux. They don't run the executable."""
+
+        def test_new_file_has_no_name_while_it_is_written(self):
+            seen = []
+            with self.before(hsp.os, "write", lambda: seen.extend(os.listdir(self.out))):
+                self.assertEqual(self.inside()[0], 0)
+            self.assertEqual(seen, [])
+            self.assertEqual(self.file.read_bytes(), NEW)
+
+        def test_error_that_only_closing_tells_leaves_no_file(self):
+            duplicate, close, made = os.dup, os.close, []
+
+            def recorded(descriptor):
+                made.append(duplicate(descriptor))
+                return made[-1]
+
+            def failing(descriptor):
+                close(descriptor)
+                if made == [descriptor]:
+                    made.append(None)
+                    raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT))
+
+            with mock.patch.object(hsp.os, "dup", recorded), mock.patch.object(hsp.os, "close", failing):
+                self.assert_refused(self.inside())
+            self.assertEqual(os.listdir(self.out), [])
+
+        def test_without_the_folder_of_the_descriptors_a_temporary_name_is_used(self):
+            real = os.link
+
+            def without_proc(source, target, **folders):
+                if str(source).startswith("/proc/"):
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+                return real(source, target, **folders)
+
+            with mock.patch.object(hsp.os, "link", without_proc):
+                self.assertEqual(self.inside()[0], 0)
+            self.assertEqual(os.listdir(self.out), ["b.bin"])
+            self.assertEqual(self.file.read_bytes(), NEW)
 
 
 if os.name == "nt":
@@ -684,6 +883,42 @@ if os.name == "nt":
             self.assertEqual(self.file.read_bytes(), OLD)
             self.assert_no_leftover()
 
+        def owner(self, path):
+            script = (f"(Get-Acl -LiteralPath '{path}').GetOwner("
+                      f"[System.Security.Principal.SecurityIdentifier]).Value")
+            done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                                  timeout=60, check=True)
+            return done.stdout.decode().strip()
+
+        def test_owner_that_differs_from_the_one_of_a_new_file_is_kept(self):
+            self.file.write_bytes(OLD)
+            own = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, timeout=60, check=True)
+            user = own.stdout.decode(errors="replace").strip().rsplit(",", 1)[1].strip('"')
+            # The account and the administrators differ, so one of the two isn't who owns a new file.
+            default = self.owner(self.file)
+            other = user if default != user else "S-1-5-32-544"
+            self.command("icacls", str(self.file), "/setowner", f"*{other}")
+            self.assertEqual(self.owner(self.file), other)
+            code, _, err = self.extract()
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.file.read_bytes(), NEW)
+            self.assertEqual(self.owner(self.file), other, f"a new file gets {default}")
+
+        def test_owner_that_only_a_privilege_gives_is_kept_or_refuses(self):
+            self.file.write_bytes(OLD)
+            system = "S-1-5-18"
+            self.command("icacls", str(self.file), "/setowner", f"*{system}")
+            code, _, err = self.extract()
+            # With the privilege to restore files enabled, the owner can be given. It is never changed in silence.
+            self.assertEqual(self.owner(self.file), system, f"status {code}: {err}")
+            if code:
+                self.assertEqual(code, 2, err)
+                self.assertIn("owner", err)
+                self.assertEqual(self.file.read_bytes(), OLD)
+            else:
+                self.assertEqual(self.file.read_bytes(), NEW)
+            self.assert_no_leftover()
+
         def test_replacement_keeps_the_acl_attributes_streams_and_creation_time(self):
             self.file.write_bytes(OLD)
             # Everyone, by the number that every language of Windows has for it.
@@ -718,31 +953,28 @@ if os.name == "nt":
                 setattr(api, name, function)
             return mock.patch.object(hsp, "windows_api", lambda: api)
 
-        def test_folder_and_the_one_above_cannot_be_renamed_while_files_are_written(self):
+        def test_folder_and_the_one_above_cannot_be_renamed_while_a_file_is_written(self):
             out = self.base / "parent" / "out"
             out.mkdir(parents=True)
             api = hsp.windows_api()
             renamed, tried = [], []
 
-            def rename_first(function):
-                # When a file gets its name, no file of the folder is open, so only the held folder stands in the way.
-                def call(*args):
-                    for folder in (out, out.parent):
-                        tried.append(folder.name)
-                        try:
-                            os.rename(folder, f"{folder}-moved")
-                        except OSError:
-                            continue
-                        renamed.append(folder.name)
-                        os.rename(f"{folder}-moved", folder)
-                    return function(*args)
-                return call
+            def rename_first(*args):
+                # When a new file gets its name, no file of the folder is open, so only the held folder is in the way.
+                for folder in (out, out.parent):
+                    tried.append(folder.name)
+                    try:
+                        os.rename(folder, f"{folder}-moved")
+                    except OSError:
+                        continue
+                    renamed.append(folder.name)
+                    os.rename(f"{folder}-moved", folder)
+                return api.MoveFileExW(*args)
 
-            with self.calls(MoveFileExW=rename_first(api.MoveFileExW), ReplaceFileW=rename_first(api.ReplaceFileW)):
-                for data in (NEW, OLD):  # a new file and then a replaced one
-                    code, _, err = self.inside([("b.bin", data)], out)
-                    self.assertEqual(code, 0, err)
-            self.assertEqual(tried, ["out", "parent"] * 2)
+            with self.calls(MoveFileExW=rename_first):
+                code, _, err = self.inside(target=out)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(tried, ["out", "parent"])
             self.assertEqual(renamed, [], "the held folder didn't stop these from being renamed")
 
         def test_temporary_file_that_lands_elsewhere_is_refused(self):
@@ -757,12 +989,58 @@ if os.name == "nt":
                 self.assert_refused(self.inside())
             self.assertEqual(os.listdir(self.out), [])
 
-        def test_folder_without_a_final_path_is_written_with_a_warning(self):
+        def test_folder_without_a_final_path_is_refused(self):
             with mock.patch.object(hsp.WindowsOutputFolder, "_final_path", return_value=None):
                 code, _, err = self.inside()
-            self.assertEqual(code, 0, err)
-            self.assertIn("has no final path", err)
-            self.assertEqual(self.file.read_bytes(), NEW)
+            self.assertEqual(code, 2, err)
+            self.assertIn("no final path", err)
+            self.assertEqual(os.listdir(self.out), [])
+
+        def test_old_file_that_changes_while_the_new_one_is_written_is_not_replaced(self):
+            def append():
+                with open(self.file, "ab") as output:
+                    output.write(b"more")
+
+            def hide():
+                subprocess.run(["attrib", "+H", str(self.file)], check=True, capture_output=True, timeout=60)
+
+            for what, change, content in (("content", append, OLD + b"more"), ("attributes", hide, OLD)):
+                with self.subTest(what):
+                    self.file.unlink(missing_ok=True)
+                    self.file.write_bytes(OLD)
+                    with self.before(hsp.os, "write", change):
+                        result = self.inside()
+                    self.assert_refused(result)
+                    self.assertIn("the output changed", result[2])
+                    self.assertEqual(self.file.read_bytes(), content)
+                    self.assert_no_leftover()
+
+        def test_owner_that_the_new_file_cannot_be_created_with_refuses_the_replacement(self):
+            self.file.write_bytes(OLD)
+            api = hsp.windows_api()
+
+            def create(path, access, share, security, *rest):
+                if security:
+                    ctypes.set_last_error(1307)  # ERROR_INVALID_OWNER
+                    return hsp.INVALID_HANDLE
+                return api.CreateFileW(path, access, share, security, *rest)
+
+            with self.calls(CreateFileW=create):
+                result = self.inside()
+            self.assert_refused(result)
+            self.assertIn("keep the owner", result[2])
+            self.assertEqual(self.file.read_bytes(), OLD)
+            self.assert_no_leftover()
+
+        def test_owner_that_cannot_be_given_refuses_the_replacement(self):
+            self.file.write_bytes(OLD)
+            # ERROR_INVALID_OWNER, and two owners that are never the same.
+            with self.calls(EqualSid=lambda old, new: 0, SetSecurityInfo=lambda *args: 1307):
+                result = self.inside()
+            self.assert_refused(result)
+            self.assertIn("owner", result[2])
+            self.assertEqual(self.file.read_bytes(), OLD)
+            self.assert_no_leftover()
 
         def test_new_content_is_as_closed_as_the_old_file_while_it_is_written(self):
             subprocess.run(["icacls", str(self.out), "/grant", "*S-1-1-0:(OI)(CI)(R)"], check=True, capture_output=True)
@@ -813,7 +1091,7 @@ if os.name == "nt":
             api = hsp.windows_api()
 
             def replace(*args):
-                os.unlink(self.file)
+                os.rename(self.file, self.base / "moved")  # a file that is held open can't be removed at once
                 os.symlink(outside, self.file)
                 return api.ReplaceFileW(*args)
 
@@ -824,7 +1102,9 @@ if os.name == "nt":
 
         def test_what_appears_at_a_new_name_is_not_replaced(self):
             with self.before(hsp.os, "write", lambda: self.file.write_bytes(b"newer work")):
-                self.assert_refused(self.inside())
+                result = self.inside()
+            self.assert_refused(result)
+            self.assertIn("the output changed", result[2])
             self.assertEqual(self.file.read_bytes(), b"newer work")
             self.assert_no_leftover()
 
