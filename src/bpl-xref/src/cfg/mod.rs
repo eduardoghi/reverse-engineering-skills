@@ -343,6 +343,12 @@ impl CallRef {
     pub fn target(&self) -> Option<u32> {
         self.target_known.then_some(self.target_rva)
     }
+
+    /// Whether it is a `call rel32` to the instruction after it, by which code
+    /// gets its own address.
+    pub(crate) fn goes_to_the_next(&self) -> bool {
+        self.kind == CallKind::Local && self.target() == Some(self.site_rva.wrapping_add(5))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

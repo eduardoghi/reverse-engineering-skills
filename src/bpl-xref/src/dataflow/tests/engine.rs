@@ -2,7 +2,7 @@
 //! result, the facts at a point, and the quotas.
 
 use super::super::*;
-use crate::cfg::{BuildKind, CfgLimits, FlowLease, FlowOptions, search_work};
+use crate::cfg::{BuildKind, CallKind, CallRef, CfgLimits, FlowLease, FlowOptions, search_work};
 use crate::test_alloc;
 use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable};
 
@@ -1196,4 +1196,30 @@ fn the_locals_of_a_decoded_program_pay_only_for_the_pass() {
         );
     }
     assert!(parts > 0);
+}
+
+/// The word that such a call pushed is still there, whatever the code at its target does with the
+/// stack before its `ret`.
+#[test]
+fn nothing_comes_back_from_a_call_to_the_next_instruction() {
+    let called = |target_rva| {
+        let call = CallRef {
+            site_rva: 0x1000,
+            target_rva,
+            target_known: true,
+            runs_finally: false,
+            kind: CallKind::Local,
+        };
+        let effect = CallSummary {
+            stack: StackDelta::CalleePops(0),
+            stack_hypotheses: HypothesisSet::of(Hypothesis::AbiAssumed),
+            ..effects::UNKNOWN_CALL
+        };
+        let effect = effect.at(&call);
+        (effect.stack, effect.stack_hypotheses)
+    };
+    let nothing = (StackDelta::Unknown, HypothesisSet::EMPTY);
+    assert_eq!(called(0x1005), nothing);
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    assert_eq!(called(0x1006), (StackDelta::CalleePops(0), assumed));
 }

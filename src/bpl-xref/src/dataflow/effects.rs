@@ -103,11 +103,17 @@ pub struct CallSummary {
 impl CallSummary {
     /// The effect of `call` when its target has this one, which the dataflow
     /// uses. `TryFinallyExit` runs a finally body of the caller, which works
-    /// in the frame of the caller and may write any register but EBP.
+    /// in the frame of the caller and may write any register but EBP. Nothing
+    /// comes back from a call to the next instruction, and the word that it
+    /// pushed is still there.
     pub fn at(mut self, call: &CallRef) -> Self {
         if call.runs_finally {
             self.caller_frame = true;
             self.clobbers.0 |= 1 << EBX | 1 << ESI | 1 << EDI;
+        }
+        if call.goes_to_the_next() {
+            self.stack = StackDelta::Unknown;
+            self.stack_hypotheses = HypothesisSet::EMPTY;
         }
         self
     }
