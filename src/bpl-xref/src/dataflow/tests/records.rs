@@ -248,44 +248,61 @@ fn the_same_frame_under_a_hypothesis_is_another() {
     assert_eq!(frames("89eb known 895c2408"), 1);
 }
 
+/// What the write rests on when the constructor whose blocks are `texts` replaces the handler of a
+/// record. Its call `links` links one, and every callee writes over the handler past its return address
+/// and the link.
+fn replaces_in_a_constructor(texts: &[&str], edges: &[Vec<(u32, bool)>]) -> Option<HypothesisSet> {
+    let mut program = blocks(texts, edges).program;
+    let value = Some(Put::Number(1));
+    for summary in &mut program.summaries {
+        summary.left = Left::of(
+            Received::Register(ESP),
+            &[Write {
+                disp: 8,
+                size: 4,
+                value,
+                ..Write::default()
+            }],
+            false,
+        );
+    }
+    let links = |op: &Op| match *op {
+        Op::Call { summary } => program.summaries[summary as usize].stack == StackDelta::LinksFrame,
+        _ => false,
+    };
+    let call = program.ops.iter().position(links).unwrap() as u32;
+    let mut sets = Sets::default();
+    let order = VisitOrder::ReversePostorder;
+    let fixpoint = solve::solve(&program, order, &mut Unmetered, &mut sets).unwrap();
+    let found = records::search(&program, Some(call), &fixpoint, &sets, &mut Unmetered);
+    found.unwrap().handler
+}
+
 /// The dataflow has no position where ESP is not known, after the call that links the record of a
 /// constructor, so what the write rests on is what the place of that record does.
 #[test]
 fn a_write_in_a_constructor_rests_on_the_place_of_its_record() {
     let of = |before: &str, after: &str| {
-        let mut program = blocks(&[&format!("{before} links {after}")], &[vec![]]).program;
-        // The handler, past the return address and the link.
-        let value = Some(Put::Number(1));
-        for summary in &mut program.summaries {
-            summary.left = Left::of(
-                Received::Register(ESP),
-                &[Write {
-                    disp: 8,
-                    size: 4,
-                    value,
-                    ..Write::default()
-                }],
-                false,
-            );
-        }
-        let links = |op: &Op| match *op {
-            Op::Call { summary } => {
-                program.summaries[summary as usize].stack == StackDelta::LinksFrame
-            }
-            _ => false,
-        };
-        let call = program.ops.iter().position(links).unwrap() as u32;
-        let mut sets = Sets::default();
-        let order = VisitOrder::ReversePostorder;
-        let fixpoint = solve::solve(&program, order, &mut Unmetered, &mut sets).unwrap();
-        let found = records::search(&program, Some(call), &fixpoint, &sets, &mut Unmetered);
-        found.unwrap().handler
+        replaces_in_a_constructor(&[&format!("{before} links {after}")], &[vec![]])
     };
     let abi = HypothesisSet::of(Hypothesis::AbiAssumed);
     for after in [OVER, "known"] {
         assert_eq!(of("FRAME", after), Some(HypothesisSet::EMPTY));
         assert_eq!(of("FRAME guessed", after), Some(abi));
     }
+}
+
+/// The block that calls what links the record of a constructor may also open one, and has both.
+#[test]
+fn a_block_may_link_the_record_of_a_constructor_and_another() {
+    let of = |text: &str| {
+        replaces_in_a_constructor(
+            &[text, "90", "90"],
+            &[vec![(1, false), (2, true)], vec![], vec![]],
+        )
+    };
+    assert_eq!(of("FRAME links known OPEN"), Some(HypothesisSet::EMPTY));
+    assert_eq!(of("FRAME known links OPEN"), None);
 }
 
 /// On one of the paths `fs:[0]` has the inner record, and on the other the outer one.
