@@ -342,6 +342,39 @@ pub(super) fn write_of(op: &Op) -> Option<(Mem, Option<Src>)> {
     Some((Mem { base, index, ..mem }, src))
 }
 
+/// The registers of `op` whose number says where or how much it writes, the index and the base of a
+/// write that has both, or ECX of a `rep stosd`.
+fn counted(op: &Op) -> Option<[Gpr; 2]> {
+    let (mem, _) = write_of(op)?;
+    if matches!(
+        op,
+        Op::Generic {
+            also: Also::Fills,
+            ..
+        }
+    ) {
+        return Some([ECX; 2]);
+    }
+    let base = base_of(&mem).filter(|_| mem.index != NO_REG)?;
+    Some([mem.index, base])
+}
+
+/// The displacement of `mem` from its base, or from its index when that is what the first of the two
+/// says. What the other register adds is in it when `numbers`, those of the index and of the base,
+/// have it.
+fn disp_of(mem: &Mem, [index, base]: [Option<u32>; 2]) -> Option<(bool, i32)> {
+    if mem.index == NO_REG || base_of(mem).is_none() {
+        return based(mem).map(|(_, disp)| (false, disp));
+    }
+    let past = |added| mem.disp.wrapping_add(added) as i32;
+    if let Some(number) = index {
+        let added = number.wrapping_mul(u32::from(mem.scale));
+        return Some((false, past(added)));
+    }
+    let number = base.filter(|_| mem.scale == 1)?;
+    Some((true, past(number)))
+}
+
 /// Whether the write of `op` happens each time that it runs, a `rep stosd` by its count.
 fn happens(op: &Op) -> bool {
     match *op {
@@ -355,6 +388,20 @@ fn happens(op: &Op) -> bool {
             incomplete, also, ..
         } => !incomplete && also != Also::MayStore,
         _ => false,
+    }
+}
+
+/// The numbers of [`Read::numbers_before`] in one block, by the operations.
+#[derive(Debug, Default)]
+pub(super) struct Counts {
+    block: Option<usize>,
+    found: Vec<(u32, [Option<u32>; 2])>,
+}
+
+impl Counts {
+    /// A block of another function can have the same number.
+    pub(super) fn forget(&mut self) {
+        self.block = None;
     }
 }
 
@@ -623,11 +670,12 @@ impl Read<'_> {
                 ..
             }
         );
+        let numbers = self.numbers_before(op, closing, meter)?;
         // One dword is the same in both directions.
-        if fills && self.number_in(ECX, op, meter)? != Some(1) {
+        if fills && numbers[0] != Some(1) {
             mem.size = 0;
         }
-        let Some((by_index, disp)) = self.disp_of(op, &mem, meter)? else {
+        let Some((by_index, disp)) = disp_of(&mem, numbers) else {
             return Ok(Some(touch));
         };
         let [base, stored] = self.look_by(op, by_index, closing, meter)?;
@@ -649,59 +697,78 @@ impl Read<'_> {
         Ok(Some(touch))
     }
 
-    /// The displacement of `mem` before `op` from its base, or from its index when that is what
-    /// the first of the two says. What the other register adds is in it when the code alone gives
-    /// that.
-    fn disp_of(
+    /// The numbers that the registers of [`counted`] have before `op` whatever the caller does, when
+    /// the code gives them. A block is read once for all of its writes, which are asked in order.
+    fn numbers_before(
         &self,
         op: usize,
-        mem: &Mem,
+        closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<Option<(bool, i32)>, Stop> {
-        if mem.index == NO_REG || base_of(mem).is_none() {
-            return Ok(based(mem).map(|(_, disp)| (false, disp)));
+    ) -> Result<[Option<u32>; 2], Stop> {
+        if counted(&self.program.ops[op]).is_none() {
+            return Ok([None; 2]);
         }
-        let past = |added| mem.disp.wrapping_add(added) as i32;
-        if let Some(number) = self.number_in(mem.index, op, meter)? {
-            let added = number.wrapping_mul(u32::from(mem.scale));
-            return Ok(Some((false, past(added))));
+        let at = self.block_of(op, meter)?;
+        if closing.counts.block != Some(at) {
+            self.count_in(at, &mut closing.counts, meter)?;
         }
-        if mem.scale != 1 {
-            return Ok(None);
-        }
-        let number = self.number_in(mem.base, op, meter)?;
-        Ok(number.map(|number| (true, past(number))))
+        let found = &closing.counts.found;
+        meter.charge(search_work(found.len()))?;
+        let place = found.binary_search_by(|(other, _)| {
+            spend(1);
+            (*other as usize).cmp(&op)
+        });
+        Ok(place.map_or([None; 2], |place| found[place].1))
     }
 
-    /// The number that `reg` has before `op` whatever the caller does, when the code gives it.
-    fn number_in(
+    fn count_in(
         &self,
-        reg: Gpr,
-        op: usize,
+        at: usize,
+        counts: &mut Counts,
         meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<Option<u32>, Stop> {
-        let at = self.block_of(op, meter)?;
-        let first = self.program.blocks[at].first_op as usize;
-        let ops = &self.program.ops[first..op];
-        meter.charge(ops.len() as u64)?;
-        let mut value = self.solution.states[at].reg(reg);
-        let changes = |op: &Op| match op {
-            Op::Call { .. }
-            | Op::Generic {
-                incomplete: true, ..
-            } => true,
-            _ => op.written() & 1 << reg != 0,
+    ) -> Result<(), Stop> {
+        let block = &self.program.blocks[at];
+        let (entry, ops) = (&self.solution.states[at], self.program.ops(block));
+        let known = |value: Value| match value.kind() {
+            Kind::Const(number) if value.hypotheses().is_of_the_frame() => Some(number),
+            _ => None,
         };
-        if ops.iter().any(changes) {
-            self.each_state(at, op + 1 - first, meter, |_, state, _| {
-                value = state.reg(reg);
+        counts.block = None;
+        counts.found.clear();
+        meter.charge(ops.len() as u64)?;
+        // The registers written so far, and past the last operation that reads one of them.
+        let (mut changed, mut steps) = (0, 0);
+        for (index, op) in ops.iter().enumerate() {
+            if let Some(regs) = counted(op) {
+                let id = block.first_op + index as u32;
+                let numbers = regs.map(|reg| known(entry.reg(reg)));
+                let budget = meter.budget.parent_mut();
+                budget.push(&mut counts.found, (id, numbers))?;
+                if regs.iter().any(|reg| changed & 1 << reg != 0) {
+                    steps = index + 1;
+                }
+            }
+            changed |= match op {
+                Op::Call { .. }
+                | Op::Generic {
+                    incomplete: true, ..
+                } => u8::MAX,
+                _ => op.written(),
+            };
+        }
+        if steps != 0 {
+            let mut found = counts.found.iter_mut().peekable();
+            self.each_state(at, steps, meter, |index, state, _| {
+                if let Some((_, numbers)) = found.next_if(|(op, _)| *op as usize == index)
+                    && let Some(regs) = counted(&self.program.ops[index])
+                {
+                    *numbers = regs.map(|reg| known(state.reg(reg)));
+                }
                 Ok(())
             })?;
         }
-        Ok(match value.kind() {
-            Kind::Const(number) if value.hypotheses().is_of_the_frame() => Some(number),
-            _ => None,
-        })
+        counts.block = Some(at);
+        Ok(())
     }
 
     /// Lists where the function has the address of a table, when what some write leaves is not a

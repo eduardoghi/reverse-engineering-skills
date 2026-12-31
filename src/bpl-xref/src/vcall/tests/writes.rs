@@ -771,6 +771,109 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
     }
 }
 
+/// What was read of one function says nothing of another one in the same run.
+#[test]
+fn an_answer_does_not_depend_on_the_other_sites_of_the_run() {
+    let mut made = Passing::new();
+    let table = made.app.base.vmt;
+    // mov dword [eax+ecx*4], address
+    let by_index = [Bytes(&[0xc7, 0x04]), Address(0x88, table)];
+    let bodies = [
+        // mov ecx, 0; mov ecx, 1
+        (
+            "candidate",
+            [&[Bytes(&[0xb9, 0, 0, 0, 0])][..], &by_index].concat(),
+        ),
+        (
+            "conditional",
+            [&[Bytes(&[0xb9, 1, 0, 0, 0])][..], &by_index].concat(),
+        ),
+        ("candidate", put_table(table).to_vec()),
+        ("conditional", Vec::new()),
+    ];
+    // Each one twice, so that each comes before and after all the others.
+    let sites: Vec<_> = [&bodies[..], &bodies]
+        .concat()
+        .iter()
+        .map(|(level, body)| {
+            let [load, of, cast, last @ ..] = cast_to(made.app.leaf.cell, made.cast);
+            let (_, site) = made
+                .app
+                .function(&[&[load, of, cast], &body[..], &last].concat());
+            (site, *level)
+        })
+        .collect();
+    let file = made.app.package.build();
+    let levels = |sites: &[u32]| {
+        let run = ask(&[&file], sites, &VcallOptions::default());
+        let answers = run.answers.into_iter().map(|answer| answer.unwrap().level);
+        answers.collect::<Vec<_>>()
+    };
+    for &(one, level) in &sites {
+        assert_eq!(levels(&[one]), [level]);
+        for &(other, beside) in &sites {
+            assert_eq!(levels(&[one, other]), [level, beside]);
+        }
+    }
+}
+
+/// Nor does what was read of one caller say anything of another one.
+#[test]
+fn an_answer_does_not_depend_on_the_order_of_the_callers() {
+    let zero = Bytes(&[0xb9, 0, 0, 0, 0]);
+    let one = Bytes(&[0xb9, 1, 0, 0, 0]);
+    for (numbers, denied) in [
+        ([one, one], false),
+        ([zero, one], true),
+        ([one, zero], true),
+        ([zero, zero], true),
+    ] {
+        let mut made = Passing::new();
+        let (start, site) = made.unnamed(&BODY);
+        for number in numbers {
+            // mov ecx, number; mov dword [eax+ecx*4], address; call the function
+            let write = [Bytes(&[0xc7, 0x04]), Address(0x88, made.app.base.vmt)];
+            let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
+            let code = [&[load, of, cast, number][..], &write, &[Call(start), RET]].concat();
+            made.app.function(&code);
+        }
+        let seen = made.answer(site);
+        if denied {
+            made.assert_any(&seen);
+        } else {
+            assert_eq!((seen.level, seen.missing.len()), ("conditional", 0));
+            assert_eq!(seen.rows, [made.app.row(2, made.app.leaf)]);
+        }
+    }
+}
+
+/// All the writes of a block are read together, so many of them do not end a quota. One that is
+/// read apart from the start of the block takes the answer away with a third of these.
+#[test]
+fn many_writes_by_an_index_are_read_together() {
+    // mov ecx, 2, before all of them or before each one; mov [eax+ecx*4+8], edx
+    let index = Bytes(&[0xb9, 2, 0, 0, 0]);
+    let write = Bytes(&[0x89, 0x54, 0x88, 8]);
+    for each in [&[write][..], &[index, write]] {
+        for denies in [false, true] {
+            let code = |cells: &Cells| {
+                // mov dword [eax+ecx*4-8], address
+                let last = [Bytes(&[0xc7, 0x44, 0x88]), Address(0xf8, cells.vmts[2])];
+                let last = if denies { &last[..] } else { &[] };
+                let all = each.repeat(2000);
+                [&[index][..], &all, last, &[TABLE, BY_EDX, RET]].concat()
+            };
+            match denies {
+                true => assert_denied("after many", code),
+                false => {
+                    let seen = method(code).answer(&VcallOptions::default());
+                    assert_eq!((seen.level, seen.form), ("conditional", "object"));
+                }
+            }
+        }
+    }
+}
+
 /// A `rep stosd` writes one dword when the code puts 1 in ECX.
 #[test]
 fn a_repeated_write_of_one_dword_denies_the_class() {

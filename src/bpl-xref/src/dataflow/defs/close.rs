@@ -40,8 +40,8 @@ use crate::{Budget, Va};
 mod writes;
 
 pub(crate) use writes::FirstDwords;
+use writes::{Counts, Room, Touch};
 pub use writes::{Reader, TableSource, Written, WrittenValue};
-use writes::{Room, Touch};
 
 /// The definitions of a register where an instruction reads it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -280,6 +280,7 @@ pub(crate) struct Closing {
     lost: Vec<(u32, u32)>,
     /// What may write in an object of the list, in the order of the operations.
     touches: Vec<Touch>,
+    counts: Counts,
     room: Room,
     /// The last writes of what the list reads.
     pub(crate) written: Vec<Written>,
@@ -323,6 +324,7 @@ impl Closing {
         self.touches.clear();
         self.written.clear();
         self.sources.clear();
+        self.counts.forget();
         budget.allocate(&mut self.seen, words)?;
         budget.allocate(&mut self.parts, program.blocks.len())?;
         budget.allocate(&mut self.replayed, program.blocks.len())?;
