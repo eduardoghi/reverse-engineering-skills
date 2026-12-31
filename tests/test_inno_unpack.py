@@ -873,33 +873,21 @@ class Destinations(ToolCase):
                 inno.command_extract(installer, args)
         self.assertEqual(os.listdir(out), [])
 
-    def test_a_destination_with_more_new_folders_than_python_allows_calls(self):
-        depth = 1100
-        files = [FileSpec("{app}" + "\\a" * depth + "\\deep", b"1"), FileSpec("{app}\\near", b"2")]
-        folders = [os.path.join(self.folder.name, "out", "app")]
-        for _ in range(depth):
-            folders.append(os.path.join(folders[-1], "a"))
-        deep = os.path.join(folders[-1], "deep")
-
-        @self.addCleanup
-        def remove():
-            # From the bottom, since some versions of Python can't remove a tree this deep.
-            with contextlib.suppress(OSError):
-                os.remove(deep)
-            for folder in reversed(folders):
-                with contextlib.suppress(OSError):
-                    os.rmdir(folder)
-
-        _, code, stdout, err = self.extract(build(files=files))
-        if code == 2 and sys.platform == "win32":
-            # Windows without long paths takes neither the folders nor the file.
-            self.assertIn("1 files can't be written under their names", err)
+    def test_a_destination_inside_too_many_folders(self):
+        # With app, the first is inside 256 folders and the second inside 257.
+        names = ["a\\" * 255 + "deep", "b\\" * 256 + "deeper", "near"]
+        _, code, stdout, err = self.extract(build(files=[FileSpec("{app}\\" + name, name[-4:].encode()) for name in names]))
+        self.assertEqual(code, 2, err)
+        self.assertEqual(self.read("app", "near"), b"near")
+        self.assertFalse(os.path.exists(os.path.join(self.folder.name, "out", "app", "b")))
+        if "2 unwritable" in stdout and sys.platform == "win32":
+            # Windows without long paths doesn't take the first one either.
+            self.assertIn("2 files can't be written under their names", err)
         else:
-            self.assertEqual(code, 0, err)
             self.assertIn("2 files written", stdout)
-            with open(deep, "rb") as source:
-                self.assertEqual(source.read(), b"1")
-        self.assertEqual(self.read("app", "near"), b"2")
+            self.assertIn("1 files can't be written under their names, the first one because it's inside more than 256 "
+                          "folders", err)
+            self.assertEqual(self.read("app", *["a"] * 255, "deep"), b"deep")
 
     def test_paths_stay_inside_the_output(self):
         files = [FileSpec("{app}\\..\\..\\..\\evil.txt", b"1"), FileSpec("C:\\Windows\\System32\\evil.dll", b"2"),
