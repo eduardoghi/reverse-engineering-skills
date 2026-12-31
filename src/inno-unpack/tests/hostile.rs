@@ -766,6 +766,8 @@ fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
         .set_len(sparse.metadata().unwrap().len() + BIG)
         .unwrap();
     let out = folder.0.join("out");
+    // Whether the first file had its name and the size of the second one, each time that it was too late.
+    let mut tries = Vec::new();
     for _ in 0..20 {
         let _ = fs::remove_dir_all(&out);
         fs::create_dir_all(out.join(".inno-unpack-0-0")).unwrap();
@@ -786,17 +788,26 @@ fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
         let id = child.id();
         let staged = out.join(format!(".inno-unpack-{id}-0/1"));
         let size = || fs::metadata(&staged).map_or(0, |data| data.len());
-        // The first file has its name and the second one is on the way.
-        if wait_until(&mut child, || out.join("first").exists() && size() > 0).is_some() {
-            continue;
-        }
-        send("-STOP", id);
-        if wait_until(&mut child, || is_stopped(id)).is_some() {
-            continue;
-        }
-        if !(1..=BIG / 2).contains(&size()) {
-            child.kill().unwrap();
-            child.wait().unwrap();
+        // It runs in short steps until the first file has its name and the second one is on the way. While it is
+        // stopped, a slow disk can finish the first file and the second one doesn't grow.
+        let is_ready = loop {
+            send("-STOP", id);
+            if wait_until(&mut child, || is_stopped(id)).is_some() {
+                break false;
+            }
+            let has_first = out.join("first").exists();
+            if size() > BIG / 2 {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                tries.push((has_first, size()));
+                break false;
+            }
+            if has_first && size() > 0 {
+                break true;
+            }
+            send("-CONT", id);
+        };
+        if !is_ready {
             continue;
         }
         let send_all = || signals.iter().for_each(|signal| send(signal, id));
@@ -826,7 +837,7 @@ fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
         let said = done.stderr.ends_with(b"inno-unpack: interrupted\n");
         return (done.status.code(), said, left);
     }
-    panic!("the program always ended before it could be stopped");
+    panic!("the program was never stopped in time: {tries:?}");
 }
 
 /// What an extraction leaves when it is interrupted in the middle of the second file, and when it isn't interrupted.
