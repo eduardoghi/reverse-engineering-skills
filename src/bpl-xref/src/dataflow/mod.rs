@@ -865,6 +865,18 @@ pub struct KeptAtReturns {
     pub elsewhere: bool,
     /// Every reached return has in EAX what the function received there, with no hypothesis.
     pub gives_eax: bool,
+    /// Some instruction gives ESP a value that is no address of the stack of the call, when it was
+    /// asked.
+    pub switches: bool,
+}
+
+/// What to find of a body besides the registers that it keeps.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Asks {
+    /// [`KeptAtReturns::left`].
+    pub leaves: bool,
+    /// [`KeptAtReturns::switches`].
+    pub switches: bool,
 }
 
 /// [`KeptAtReturns`] of `flow`, `None` when a return or a join of its paths
@@ -877,7 +889,7 @@ pub(crate) fn kept_at_returns(
     budget: &mut CfgBudget<'_>,
     image: &PeView<'_>,
     flow: &Flow,
-    leaves: bool,
+    asks: Asks,
 ) -> Result<Result<Option<KeptAtReturns>, Exhaustion>, CfgError> {
     let (result, replay) = analyse_under(
         evidence_before_jumps,
@@ -899,7 +911,7 @@ pub(crate) fn kept_at_returns(
                 &solution.keys,
                 &solution.sets,
                 &solution.summaries,
-                leaves,
+                asks,
             )
         },
     )?;
@@ -936,7 +948,7 @@ pub(crate) fn kept_in_program(
     flow: &Flow,
     program: &Program,
     solution: &Solution,
-    leaves: bool,
+    asks: Asks,
 ) -> Result<Option<KeptAtReturns>, Exhaustion> {
     let calls = solution.summaries.len();
     let handlers = program.blocks.iter().any(|block| block.saves_ebp.is_some());
@@ -954,7 +966,7 @@ pub(crate) fn kept_in_program(
             &solution.keys,
             &solution.sets,
             &solution.summaries,
-            leaves,
+            asks,
         )
         .map(Some);
     }
@@ -1007,7 +1019,7 @@ pub(crate) fn kept_in_program(
             &fixpoint.keys,
             &sets,
             &summaries,
-            leaves,
+            asks,
         )
         .map(Some)
     })();
@@ -1027,7 +1039,7 @@ fn nothing_kept(cause: DegradeCause) -> Option<KeptAtReturns> {
 /// The registers that every reached normal return of `program` gives back,
 /// and the ones that they replace, from the entry states of its fixed point.
 /// The replay of each block that returns is charged as dataflow work before it
-/// runs. `leaves` asks what the program leaves too.
+/// runs.
 fn returns_kept(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -1035,7 +1047,7 @@ fn returns_kept(
     keys: &[i32],
     sets: &Sets,
     summaries: &[CallSummary],
-    leaves: bool,
+    asks: Asks,
 ) -> Result<KeptAtReturns, Exhaustion> {
     let mut out = KeptAtReturns {
         reached: 0,
@@ -1045,6 +1057,7 @@ fn returns_kept(
         stack: Some(HypothesisSet::EMPTY),
         elsewhere: false,
         gives_eax: true,
+        switches: false,
     };
     let mut replaced = Replaced::default();
     for (at, block) in program.blocks.iter().enumerate() {
@@ -1097,12 +1110,52 @@ fn returns_kept(
     }
     out.replaced = replaced.finish(budget, program, states, keys, sets, summaries)?;
     let mut jumps = program.blocks.iter().zip(states);
-    if leaves
+    if asks.switches {
+        out.switches = switches_stack(budget, program, states, keys, sets, summaries)?;
+    }
+    if asks.leaves
         && (out.reached != 0 || jumps.any(|(block, state)| block.jumps_out && state.reached()))
     {
         out.left = left::left(budget, program, states, keys, sets, summaries)?;
     }
     Ok(out)
+}
+
+/// Whether some instruction of `program` gives ESP a value that is no address of the stack of the
+/// call. The replay of each block is charged as the ones of [`returns_kept`].
+fn switches_stack(
+    budget: &mut CfgBudget<'_>,
+    program: &Program,
+    states: &[State],
+    keys: &[i32],
+    sets: &Sets,
+    summaries: &[CallSummary],
+) -> Result<bool, Exhaustion> {
+    for (block, entry) in program.blocks.iter().zip(states) {
+        if !entry.reached() {
+            continue;
+        }
+        budget
+            .charge_work(u64::from(block.ops) * solve::STEP_WORK, WorkKind::Dataflow)
+            .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+        let mut pay = |units| solve::charge_budget(budget, units);
+        let mut cx = Cx {
+            summaries,
+            keys,
+            arena: Arena::Reading(sets),
+            pay: &mut pay,
+            ranks: None,
+        };
+        let mut state = transfer::start(entry, &mut cx)?;
+        for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
+            transfer::apply(&mut state, op, *site, &mut cx)?;
+            let esp = state.reg(ESP).kind();
+            if !matches!(esp, Kind::Entry { reg: ESP, .. } | Kind::TopF) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Sees each instruction that the analysis decodes for its program, with the

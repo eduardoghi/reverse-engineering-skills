@@ -703,8 +703,8 @@ pub(crate) fn analyse(
             if formed.is_ok()
                 && let Some(reader) = reader.filter(|reader| reader.needs_dataflow())
             {
-                let leaves = reader.leaves();
-                let proof = dataflow::kept_in_program(budget, flow, program, solution, leaves);
+                let asks = reader.asks();
+                let proof = dataflow::kept_in_program(budget, flow, program, solution, asks);
                 observer.proof = Some(proof);
             }
             Ok(Ok(formed))

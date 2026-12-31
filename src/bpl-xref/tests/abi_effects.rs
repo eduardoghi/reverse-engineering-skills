@@ -3653,6 +3653,80 @@ fn a_body_that_leaves_by_another_stack_gives_back_no_register_that_it_writes() {
     assert_eq!(values, [assumed, assumed, None, assumed]);
 }
 
+/// ESP takes from EBP the frame of the body only when that is what EBP has there. A word that the body
+/// takes from the stack may be the address of another one, and so may a place that is known.
+#[test]
+fn a_body_that_changes_to_another_stack_by_ebp_or_by_a_known_place_gives_back_nothing() {
+    let push = with_cell(0xff, 0x35); // push dword [CELL]
+    let load = with_cell(0x8b, 0x0d); // mov ecx, [CELL]
+    let place = (BASE as u32 + CELL).to_le_bytes();
+    let (all, over) = ([0x53, 0x5d], [0x8b, 0xe5]); // push ebx; pop ebp; and mov esp, ebp
+    let back = [0x5b, 0x5d, 0xc3]; // pop ebx; pop ebp; ret
+    let ways = [0x85, 0xc9, 0x74, 1, 0x90]; // test ecx, ecx; je over a nop
+    // push ebp; mov ebp, esp; push ebx; ecx; mov [ebp], ecx; pop ebx; leave; leave; pop ebx; ret
+    let twice = [
+        &[0x55, 0x8b, 0xec, 0x53][..],
+        &load,
+        &[0x89, 0x4d, 0, 0x5b, 0xc9, 0xc9, 0x5b, 0xc3],
+    ];
+    let known = [&[0x68][..], &place].concat(); // push CELL
+    let direct = [&[0xbc][..], &place].concat(); // mov esp, CELL
+    let cases: [(&str, Vec<u8>); 8] = [
+        // push ebp; pop ebp
+        (
+            "the value received in ebp",
+            [&all[..1], &[0x55], &all[1..], &over, &back].concat(),
+        ),
+        (
+            "a word",
+            [&all[..1], &push, &all[1..], &over, &back].concat(),
+        ),
+        (
+            "a word in another block",
+            [&all[..1], &push, &all[1..], &ways, &over, &back].concat(),
+        ),
+        ("leave twice", twice.concat()),
+        (
+            "a known word",
+            [&all[..1], &known, &all[1..], &over, &back].concat(),
+        ),
+        ("a known place", [&all[..1], &direct, &back].concat()),
+        // mov esp, [esp+8]
+        (
+            "an argument",
+            [&all[..1], &[0x8b, 0x64, 0x24, 8], &back].concat(),
+        ),
+        // mov ebp, [esp+8]
+        (
+            "an argument by ebp",
+            [&all[..1], &[0x8b, 0x6c, 0x24, 8], &over, &back].concat(),
+        ),
+    ];
+    for (name, bytes) in cases {
+        assert_eq!(ebx_of(&bytes), None, "{name}");
+    }
+    let assumed = Some(Preservation::Assumed);
+    // push ebx; mov ebp, esp; push ebp; pop ebp; mov esp, ebp, which is the frame; and mov ecx, 3;
+    // sub esp, 1000h; dec ecx; jne back; lea esp, [esp+3000h]; pop ebx; ret
+    let own = [
+        0x53, 0x8b, 0xec, 0x55, 0x5d, 0x8b, 0xe5, 0xb9, 3, 0, 0, 0, 0x81, 0xec, 0, 0x10, 0, 0,
+        0x49, 0x75, 0xf7, 0x8d, 0xa4, 0x24, 0, 0x30, 0, 0, 0x5b, 0xc3,
+    ];
+    assert_eq!(ebx_of(&own), assumed, "its own frame");
+    // push ebx; test eax, eax; je over push eax; mov ebx, 1; pop ebx; ret
+    let depths = [
+        0x53, 0x85, 0xc0, 0x74, 1, 0x50, 0xbb, 1, 0, 0, 0, 0x5b, 0xc3,
+    ];
+    assert_eq!(ebx_of(&depths), assumed, "two depths of the same stack");
+    let after = with_call(&all[..1], &[&direct[..], &back].concat());
+    assert_eq!(after.fields.preserved[0].value, assumed, "after a call");
+    // What looks at ESP after each instruction is paid for.
+    let mut pe = Pe::new();
+    pe.code(CALLEE, &own);
+    caller(&mut pe, &[CALLEE]);
+    assert_eq!(effects_and_work(&pe.build(), generous()).2, 3728);
+}
+
 /// What goes into a value that the domain does not follow, by each operand that can bring it.
 #[test]
 fn a_calculation_replaces_a_register_only_without_its_old_value() {

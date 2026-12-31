@@ -34,8 +34,10 @@
 //!   find ESP and its calls do not explain it, they may leave by another stack, as the switch of a
 //!   fiber does, and other code may give the registers back later or not. Then the dataflow proves
 //!   none kept. A body that calls nothing and moves ESP by a value too has every register that it
-//!   writes in `unrestored` (`ReturnStack::Moved` with `StackWrites::Other`), and any other one
-//!   only the ones that no instruction reads (`unread`).
+//!   writes in `unrestored` (`ReturnStack::Moved` or `Conflict` with `StackWrites::Other`), and any
+//!   other one only the ones that no instruction reads (`unread`). ESP moves by a value when it
+//!   takes an EBP that the dataflow does not show to be an address of the stack of the call
+//!   (`dataflow::KeptAtReturns::switches`).
 //! - `caller_frame` tells that some path from the entry uses the EBP that the body receives,
 //!   so the body works by the frame pointer of its caller, as a routine written in assembly
 //!   to share the code of others does. That is a read of EBP before the whole register is
@@ -74,7 +76,7 @@ use crate::cfg::{
     CfgResource, EDGE_EXC_HANDLER, FaultSite, Flow, RedecodeKind, Visit, WorkKind, search_work,
 };
 use crate::dataflow::{
-    FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, Left, evidence_before_jumps,
+    Asks, FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, Left, evidence_before_jumps,
     flow_evidence, kept_at_returns,
 };
 use crate::locate::Exhaustion;
@@ -179,6 +181,9 @@ pub struct BodyFacts {
     /// Some path from the entry reads the EBP of the caller other than to save it, before the
     /// body sets EBP or from the word of its own frame that saved it.
     pub caller_frame: bool,
+    /// ESP may take the value of EBP after a word of the stack was put there, so only the dataflow
+    /// tells whether it is still the stack of the call.
+    pub pops_frame: bool,
     /// The body has an `enter`, after which the dataflow does not follow ESP.
     pub enters: bool,
     /// The body writes through a register or may push above its return address, so `left` was
@@ -291,7 +296,7 @@ pub(crate) fn prove_kept(
     facts: BodyFacts,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     let found = match plan(flow, &facts) {
-        Plan::Dataflow => match kept_at_returns(budget, image, flow, facts.leaves)? {
+        Plan::Dataflow => match kept_at_returns(budget, image, flow, facts.asks())? {
             Ok(found) => found,
             Err(exhaustion) => return Ok(Err(BodyRefusal::Exhausted(exhaustion))),
         },
@@ -307,6 +312,9 @@ pub(crate) fn with_proof(
     mut facts: BodyFacts,
     found: Option<KeptAtReturns>,
 ) -> BodyFacts {
+    if facts.pops_frame && found.as_ref().is_none_or(|found| found.switches) {
+        facts.stack_writes = StackWrites::Other;
+    }
     // what is left when no proof tells more
     let calls = !flow.calls.is_empty() || facts.incomplete_accesses != 0 || has_handlers(flow);
     let unproven = if calls && facts.stack_writes < StackWrites::Other {
@@ -333,6 +341,10 @@ pub(crate) fn with_proof(
         Plan::Dataflow => {
             let Some(found) = found else {
                 facts.stack = ReturnStack::Conflict;
+                // The known place may be of another stack.
+                if !calls {
+                    facts.unrestored = facts.lost_with_stack();
+                }
                 return facts;
             };
             if found.elsewhere {
@@ -362,12 +374,9 @@ pub(crate) fn with_proof(
             if matches!(facts.stack, ReturnStack::Unknown | ReturnStack::Moved) {
                 // The `ret` may leave by another stack, as the switch of a fiber does. Then the
                 // caller goes on when other code comes back, with what that code leaves.
-                facts.unrestored = if facts.stack == ReturnStack::Moved
-                    && facts.stack_writes == StackWrites::Other
-                {
-                    facts.written
-                } else {
-                    facts.unread
+                facts.unrestored = match facts.stack {
+                    ReturnStack::Moved => facts.lost_with_stack(),
+                    _ => facts.unread,
                 };
                 return facts;
             }
@@ -590,6 +599,8 @@ pub(crate) struct BodyReader<'f> {
     to_frame: bool,
     /// The body gives EBP a value that is neither its frame nor a word of its stack.
     ebp_as_data: bool,
+    /// EBP has a word of the stack at this point of the block.
+    popped: bool,
     /// Whether an instruction puts a number in memory, or a register, through a register.
     writes: [bool; 2],
     /// Whether an instruction gives a number to a register or to the stack.
@@ -649,6 +660,7 @@ impl<'f> BodyReader<'f> {
             last: None,
             to_frame: false,
             ebp_as_data: false,
+            popped: false,
             writes: [false; 2],
             numbers: false,
             raised: 0,
@@ -675,6 +687,7 @@ impl<'f> BodyReader<'f> {
             self.block = at;
             self.seen = 0;
             self.last = None;
+            self.popped = false;
             self.raised = 0;
         }
         let (writes, restores) = saved_writes(instruction);
@@ -684,7 +697,13 @@ impl<'f> BodyReader<'f> {
         self.restorable |= restores;
         self.facts.stack_writes = self.facts.stack_writes.max(stack_writes(instruction));
         self.facts.enters |= instruction.mnemonic == Mnemonic::Enter;
-        self.to_frame |= sets_stack_by_ebp(instruction);
+        let by_ebp = sets_stack_by_ebp(instruction);
+        self.to_frame |= by_ebp;
+        self.facts.pops_frame |= by_ebp && self.popped;
+        if writes & EBP_BIT != 0 {
+            use Mnemonic as M;
+            self.popped = matches!(instruction.mnemonic, M::Pop | M::Popad | M::Leave);
+        }
         self.ebp_as_data |= sets_ebp_as_data(instruction);
         if let Some(number) = writes_through(instruction) {
             self.writes[usize::from(!number)] = true;
@@ -713,6 +732,7 @@ impl<'f> BodyReader<'f> {
         let block = &self.flow.blocks[at];
         if self.seen == u32::from(block.instruction_count) {
             self.pushes_above |= block.edge_count > 0 && self.raised > 0;
+            self.facts.pops_frame |= block.edge_count > 0 && self.popped;
             if let Ok(frames) = &self.frames {
                 for (ends, frame) in self.ends.iter_mut().zip(frames[at].after) {
                     if block.edge_count > 0 || frame == Frame::Used {
@@ -767,8 +787,16 @@ impl<'f> BodyReader<'f> {
             ) == Plan::Dataflow
     }
 
+    /// What the proof of the kept registers asks the dataflow besides them.
+    pub(crate) fn asks(&self) -> Asks {
+        Asks {
+            leaves: self.leaves(),
+            switches: self.facts.pops_frame && self.to_frame,
+        }
+    }
+
     /// Whether the body may leave a known value in what it received.
-    pub(crate) fn leaves(&self) -> bool {
+    fn leaves(&self) -> bool {
         let [number, register] = self.writes;
         let pushes = self.pushes_above || self.facts.stack_writes == StackWrites::Other;
         number || (register || pushes) && self.numbers
@@ -827,6 +855,7 @@ impl<'f> BodyReader<'f> {
         if self.to_frame && self.ebp_as_data {
             facts.stack_writes = StackWrites::Other;
         }
+        facts.pops_frame &= self.to_frame;
         facts.incomplete_accesses = self.incomplete;
         // a reload may restore only a value the body read, and even then nothing is proven
         facts.unrestored = GprMask(self.written & !(self.restorable & self.read));
@@ -1110,6 +1139,23 @@ fn gives_a_number(instruction: &Instruction) -> bool {
 }
 
 impl BodyFacts {
+    /// What the proof asks the dataflow besides the registers.
+    fn asks(&self) -> Asks {
+        Asks {
+            leaves: self.leaves,
+            switches: self.pops_frame,
+        }
+    }
+
+    /// The registers that a body with no calls does not give back when its `ret` may leave by
+    /// another stack.
+    fn lost_with_stack(&self) -> GprMask {
+        match self.stack_writes {
+            StackWrites::Other => self.written,
+            _ => self.unread,
+        }
+    }
+
     /// Whether what the returns have in EAX needs the dataflow. Nothing says it of a body that ends
     /// in other code.
     fn needs_result(&self) -> bool {

@@ -951,18 +951,20 @@ and may not return.
   save that crosses a call is not proven. A body whose `ret` are not shown to find ESP where the
   call left it, and whose calls do not explain it, may leave by another stack, as the switch of a
   fiber does. It proves none of the four kept. A body that calls nothing, moves ESP by a value that
-  its instructions do not tell and returns by a stack that nobody can tell gives back none of the
-  registers that it writes, so they are destroyed. That takes too the ones of a routine that aligns
-  the stack or reserves a block by a value and restores ESP from memory. One that makes calls, has
-  an `enter` or moves ESP only by amounts that its instructions tell, as in a loop, destroys only
-  the ones that it writes and does not read, since what it saved may come back when the other side
-  switches again. A body that writes none of the four, nor the word at ESP, nor ESP but by its
-  calls and returns, and has no exception handler keeps them without the dataflow, under the
-  convention when it makes calls. This dataflow has the ceilings of a flow of its own, apart from
-  those of the analysis of the function, so a function whose body needs it may pay both. A body
-  with an instruction that gives the control to other code (Local dataflow) proves no register
-  kept. A quota that stops it refuses the whole body, the bytes removed included, and the callers
-  take the default effect with that quota as its cause.
+  its instructions do not tell and returns by a stack that nobody can tell, or by a known place that
+  is not the one of the call, gives back none of the registers that it writes, so they are
+  destroyed. A `mov esp, ebp` or a `leave` moves ESP by a value unless EBP is there an address of
+  the stack of the call, which a word taken from the stack may not be. That takes too the ones of a
+  routine that aligns the stack or reserves a block by a value and restores ESP from memory. One
+  that makes calls, has an `enter` or moves ESP only by amounts that its instructions tell, as in a
+  loop, destroys only the ones that it writes and does not read, since what it saved may come back
+  when the other side switches again. A body that writes none of the four, nor the word at ESP, nor
+  ESP but by its calls and returns, and has no exception handler keeps them without the dataflow,
+  under the convention when it makes calls. This dataflow has the ceilings of a flow of its own,
+  apart from those of the analysis of the function, so a function whose body needs it may pay both.
+  A body with an instruction that gives the control to other code (Local dataflow) proves no
+  register kept. A quota that stops it refuses the whole body, the bytes removed included, and the
+  callers take the default effect with that quota as its cause.
 - A body that uses the EBP it receives works in the frame of its caller
   (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
   A use is the received value in an address, a copy, a store or a result that depends on it, on

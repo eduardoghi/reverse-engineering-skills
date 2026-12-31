@@ -2515,6 +2515,32 @@ fn the_stack_after_an_imported_constructor_needs_the_vmt_of_its_class() {
     }
 }
 
+/// A callee that changes to another stack gives back no register that it writes, whether its own
+/// function was asked before or not.
+#[test]
+fn a_change_of_stack_is_seen_in_any_order_of_the_functions() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Caller$qqrv", CALLER);
+    pe.export("@Unit@Leaf$qqrv", LEAF);
+    // push ebx; mov ebx, 7
+    pe.code(CALLER, &[0x53, 0xbb, 7, 0, 0, 0]);
+    pe.code(CALLER + 6, &call(CALLER + 6, LEAF));
+    pe.code(CALLER + 11, &[0x5b, 0xc3]);
+    // push ebx; push dword [ecx]; pop ebp; mov esp, ebp; pop ebx; pop ebp; ret
+    let leaf = [0x53, 0xff, 0x31, 0x5d, 0x8b, 0xe5, 0x5b, 0x5d, 0xc3];
+    pe.code(LEAF, &leaf);
+    let data = pe.build();
+    let kept = reg(CALLER, Point::After(va(CALLER + 6)), EBX);
+    let inside = reg(LEAF, Point::Before(va(LEAF)), ESP);
+    let alone = full(&data, &[kept]);
+    assert_ne!(value(&alone[0]), Value::Const(7));
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    analysis.values(&[inside]).unwrap();
+    assert_eq!(analysis.values(&[kept]).unwrap().answers, alone);
+}
+
 /// What a callee leaves in the frame of its caller is the same whether its own function was asked
 /// before, asked in the same query or never asked.
 #[test]
