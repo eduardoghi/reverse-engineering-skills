@@ -88,9 +88,9 @@ use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::signature::constructed_class;
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
-    CallKind, CallRef, CfgBudget, CfgError, CfgResource, CfgStop, ExceptionFrame,
-    FRAME_STUB_BY_NAME, FRAME_STUB_BY_SIGNATURE, Flow, FlowCache, FlowOptions, FrameKind,
-    UnresolvedReason, WorkKind, search_work,
+    CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, FRAME_STUB_BY_NAME,
+    FRAME_STUB_BY_SIGNATURE, Flow, FlowCache, FlowOptions, FrameKind, UnresolvedReason, WorkKind,
+    search_work,
 };
 use crate::code_index::CodeIndex;
 use crate::dataflow::frame::cleanup::Managed;
@@ -184,16 +184,6 @@ impl Fields {
         moves_stack: false,
         gives_eax: false,
     };
-
-    /// The same when `limit` left a part of the body out, which may change EBX, ESI and EDI and
-    /// write anywhere. The dataflow does it for EBP, that may be the frame pointer of the caller.
-    fn without_part(mut self, limit: CfgResource) -> Fields {
-        for field in &mut self.preserved[..3] {
-            *field = Sourced::new(None, EffectEvidence::Unknown);
-        }
-        self.left = Left::unread(limit);
-        self
-    }
 
     /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
     /// its slot of `preserved` names ESP, which the dataflow ignores there.
@@ -397,9 +387,6 @@ pub struct CallEffect {
     /// quota that refused the body of this target alone is in `body`
     /// (`BodyRefusal::Exhausted`).
     pub refused: Option<Exhaustion>,
-    /// The reach of a flow that left a part of the body out. What the part does to the frame of the
-    /// caller and to EBX, ESI, EDI and EBP is not known, and an answer that needs it says so.
-    pub part_out: Option<CfgResource>,
     /// What the body leaves before it jumps to other code, when that is why it was not read, or what
     /// the other code leaves when the body is only the jump. A body that was read has it in its
     /// facts.
@@ -423,7 +410,6 @@ impl CallEffect {
             self_kind: None,
             managed: None,
             refused: None,
-            part_out: None,
             left: Left::NOTHING,
             links_frame: false,
         }
@@ -689,8 +675,8 @@ pub struct EffectStats {
     pub measured_body_exhausted: u64,
 }
 
-/// [`read_body`] of `flow`. When the flow is not exact, `effect` says what a limit cut of it, or
-/// else what it leaves before its jumps to other code.
+/// [`read_body`] of `flow`. When the flow is not exact, `effect` says what it leaves before its
+/// jumps to other code, unless a limit cut a part of it, which refuses the body.
 fn read_what_it_leaves<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,
@@ -698,17 +684,18 @@ fn read_what_it_leaves<'a>(
     effect: &mut CallEffect,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     let body = read_body(budget, image, flow)?;
-    // what a limit cut of the flow may link a frame
+    // the part that is not read may do anything to the caller
     if let Err(BodyRefusal::NotExact(_)) = body {
-        if let Some(cut) = cut_by_quota(flow) {
+        let cut = match cut_by_quota(flow) {
+            Some(cut) => Some(cut),
+            None => cut_by_reach(budget, flow)?,
+        };
+        if let Some(cut) = cut {
             return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut))));
         }
-        effect.part_out = cut_by_reach(budget, flow)?;
-        if effect.part_out.is_none() {
-            match left_before_jumps(budget, image, flow)? {
-                Ok(left) => effect.left = left,
-                Err(refusal) => return Ok(Err(refusal)),
-            }
+        match left_before_jumps(budget, image, flow)? {
+            Ok(left) => effect.left = left,
+            Err(refusal) => return Ok(Err(refusal)),
         }
     }
     Ok(body)
@@ -1586,10 +1573,7 @@ impl EffectCache {
         effect.fields = if effect.refusal().is_some() {
             Fields::CONSERVATIVE
         } else {
-            match effect.part_out {
-                Some(limit) => fields.without_part(limit),
-                None => fields,
-            }
+            fields
         };
         effect.conflicts = conflicts;
         effect.self_kind = name_self(effect.name);

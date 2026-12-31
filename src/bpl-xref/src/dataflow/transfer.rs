@@ -1060,13 +1060,7 @@ pub(crate) fn call(
     given |= frame;
     received = received.union(hypotheses);
     let abi = received.with(Hypothesis::AbiAssumed);
-    let mut destroyed = (summary.clobbers.0 | summary.result.0) as u8;
-    // As the frame pointer EBP stays, since what the function writes by it after the call is read
-    // back by the same one. What was there before is lost with every other position.
-    let framed = matches!(state.reg(EBP).kind(), Kind::Entry { reg: ESP, .. });
-    if summary.left.part_out().is_some() && !framed {
-        destroyed |= 1 << EBP;
-    }
+    let destroyed = (summary.clobbers.0 | summary.result.0) as u8;
     let results = summary.result.0 as u8;
     let written = left::written(state, summary, keys, cx.pay)?;
     let before = state.regs;

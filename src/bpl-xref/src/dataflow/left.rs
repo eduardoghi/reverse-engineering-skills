@@ -88,15 +88,6 @@ impl Left {
         cut: None,
     };
 
-    /// Of a routine of which `limit` left a part out. The part may write anywhere, and may change
-    /// any register.
-    pub const fn unread(limit: CfgResource) -> Self {
-        Self {
-            cut: Some(limit),
-            ..Self::NOTHING
-        }
-    }
-
     pub fn base(&self) -> Received {
         self.base
     }
@@ -112,11 +103,6 @@ impl Left {
     /// The limit that left some place out, so nothing is known of what else the routine writes.
     pub fn cut(&self) -> Option<CfgResource> {
         self.cut
-    }
-
-    /// The limit that left out a part of the routine itself, which may change a register too.
-    pub fn part_out(&self) -> Option<CfgResource> {
-        self.cut.filter(|&limit| limit != CEILING)
     }
 
     #[cfg(test)]

@@ -582,8 +582,7 @@ const CUT: [(Routine<'static>, &str); 3] = [
 ];
 
 /// A jump past the reach of a flow and a table with more entries than one may have hide the rest of
-/// a routine as a quota does, and an answer that needs what the routine may have changed says it. A
-/// nearer jump and a smaller table are read.
+/// a routine as a quota does, and the answer says it. A nearer jump and a smaller table are read.
 #[test]
 fn an_answer_says_that_the_reach_of_a_flow_cut_the_body_of_a_callee() {
     let kept = |routine, _: &Passing| vec![ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
@@ -611,18 +610,17 @@ fn an_answer_says_that_the_reach_of_a_flow_cut_the_body_of_a_callee() {
     for (routine, limit) in CUT {
         for code in [kept, in_ebx, in_ebp] {
             let (seen, text, cut) = calling(routine, &code);
-            assert_eq!(cut, 1, "{text}");
-            assert_ne!(seen.level, "conditional", "{text}");
+            assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
             assert!(text.contains(&format!("quota {limit}")), "{text}");
         }
     }
 }
 
-/// An answer that needs nothing that the routine may have changed is as good as with a routine that
-/// no limit cut. It may be before the call, of a constant after it, or of what the function itself
-/// puts in its frame after it.
+/// Every answer after the call depends on the part that is not read, which may give back another
+/// EBP, remove any number of bytes or return with an exception frame linked. One before the call is
+/// refused with them.
 #[test]
-fn a_part_left_out_of_a_callee_takes_nothing_from_what_does_not_need_it() {
+fn a_part_left_out_of_a_callee_takes_every_answer_of_its_callers() {
     // The class comes from a cast, and is kept in the frame.
     let object = |made: &Passing| {
         let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
@@ -643,8 +641,7 @@ fn a_part_left_out_of_a_callee_takes_nothing_from_what_does_not_need_it() {
         assert_eq!((whole.level, cut), ("conditional", 0), "{text}");
         for (routine, _) in CUT {
             let (seen, text, cut) = calling(routine, code);
-            assert_eq!((seen.level, cut), (whole.level, 0), "{text}");
-            assert_eq!(seen.form, whole.form, "{text}");
+            assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
         }
     }
 }
@@ -708,19 +705,9 @@ fn a_jump_to_another_section_is_no_limit() {
     assert_ne!(seen.level, "incomplete");
 }
 
-/// The convention lets any routine change ECX, so no limit is why an object is not there after a
-/// call. And EBP keeps the object when only the places that a routine writes are too many.
+/// EBP keeps the object when only the places that a routine writes are too many.
 #[test]
-fn a_limit_is_told_only_of_what_it_hides() {
-    let in_ecx = |routine, _: &Passing| {
-        // mov ecx, eax; the call; mov eax, ecx
-        let [keep, hand] = [Bytes(&[0x8b, 0xc8]), Bytes(&[0x8b, 0xc1])];
-        vec![keep, Call(routine), hand, TABLE, BY_EDX, RET]
-    };
-    for (routine, _) in CUT {
-        let (seen, text, cut) = calling(routine, &in_ecx);
-        assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
-    }
+fn a_limit_of_the_places_is_told_only_of_the_frame() {
     let in_ebp = |routine, _: &Passing| {
         // push ebp; mov ebp, eax; the call; mov eax, ebp; and pop ebp; ret
         let [keep, hand] = [Bytes(&[0x55, 0x8b, 0xe8]), Bytes(&[0x8b, 0xc5])];
