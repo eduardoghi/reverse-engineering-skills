@@ -43,7 +43,7 @@ use crate::{Budget, Va};
 mod writes;
 
 pub(crate) use writes::FirstDwords;
-use writes::{Counts, Room, Touch};
+use writes::{Changed, Counts, Room, Touch};
 pub use writes::{Reader, TableSource, Written, WrittenValue};
 
 /// The definitions of a register where an instruction reads it.
@@ -295,6 +295,7 @@ pub(crate) struct Closing {
     tables: Vec<u32>,
     counts: Counts,
     room: Room,
+    changed: Changed,
     /// The last writes of what the list reads.
     pub(crate) written: Vec<Written>,
     /// Where a value written there that is not known can come from.

@@ -953,6 +953,111 @@ fn the_answer_after_a_routine_does_not_depend_on_the_other_sites() {
     }
 }
 
+/// One write can have readers by its own register and by another load of the place of the object, and
+/// each one knows it by itself.
+#[test]
+fn every_reader_after_one_write_knows_it() {
+    type At = fn(&Cells) -> u32;
+    // push ebp; mov ebp, esp; sub esp, 12; push ebx; push esi; mov [ebp-8], eax; lea eax, [ebp-4]
+    let open = Bytes(&[
+        0x55, 0x8b, 0xec, 0x83, 0xec, 12, 0x53, 0x56, 0x89, 0x45, 0xf8, 0x8d, 0x45, 0xfc,
+    ]);
+    // mov ebx, [ebp-8]; mov eax, ebx
+    let load = Bytes(&[0x8b, 0x5d, 0xf8, 0x8b, 0xc3]);
+    // mov esi, [ebx+8]; mov edx, [ebp-8]; mov eax, [edx+8]
+    let read = Bytes(&[0x8b, 0x73, 8, 0x8b, 0x55, 0xf8, 0x8b, 0x42, 8]);
+    // mov eax, esi; pop esi; pop ebx
+    let second = [BY_ESI, TABLE, BY_EDX, Bytes(&[0x5e, 0x5b]), LEAVE];
+    let made = |table: At| {
+        self::made(&|cells| {
+            placed(cells, &|start| {
+                let put = with_return(&put_at(&[8], table(cells)));
+                let before = vec![open, Call(start + size(&put)), load];
+                // An address of the frame got out to `mov eax, 1; ret`.
+                let both = [&put[..], &[Bytes(&[0xb8, 1, 0, 0, 0]), RET]].concat();
+                let after = [&[read, TABLE, BY_EDX], &second[..]].concat();
+                [before, both, after]
+            })
+        })
+    };
+    let forms: [(&str, At); 2] = [
+        ("candidate", |cells| cells.square),
+        ("conditional", |cells| cells.other),
+    ];
+    for (level, table) in forms {
+        let made = made(table);
+        let file = made.package.build();
+        let last = made.site;
+        let first = last - size(&[BY_EDX, BY_ESI, TABLE]);
+        for sites in [&[first][..], &[last], &[first, last], &[last, first]] {
+            let answers = ask(&[&file], sites, &VcallOptions::default()).answers;
+            let mut levels = answers.into_iter().map(|answer| answer.unwrap().level);
+            assert!(levels.all(|seen| seen == level), "{level} {sites:?}");
+        }
+    }
+}
+
+/// One block can have many readers, each with its own write before it. The block is read once for all
+/// of them, so the work grows as their number and not as its square, and the answers are the same
+/// whichever is asked first.
+#[test]
+fn the_work_of_many_readers_of_a_block_grows_as_they_do() {
+    type Form = (&'static [Code<'static>], fn(&Cells, u32) -> [Part; 2]);
+    let forms: [(&str, Form); 2] = [
+        (
+            "a field that the function puts",
+            (&[VARIABLE], |cells, _| {
+                // mov dword [eax+8], address; mov edx, [ebp-4]; mov eax, [edx+8]
+                let load = Bytes(&[0x8b, 0x55, 0xfc, 0x8b, 0x42, 8]);
+                let put = [&[AGAIN], &put_at(&[8], cells.square)[..]].concat();
+                [[&put[..], &[load, TABLE, BY_EDX]].concat(), vec![RET]]
+            }),
+        ),
+        (
+            "a table that a routine puts",
+            (&[SAVE], |cells, start| {
+                // push ebx; the routine; pop ecx
+                let give = [Bytes(&[0x53]), Call(start), Bytes(&[0x59])];
+                let put = vec![PUSHED, Bytes(&[0xc7]), Address(1, cells.vmts[0]), RET];
+                [[&give[..], &[BACK, TABLE, BY_EDX]].concat(), put]
+            }),
+        ),
+    ];
+    for (name, (open, parts)) in forms {
+        let work = [50, 100, 200].map(|count: u32| {
+            let stride = std::cell::Cell::new(0);
+            let made = shapes(Kind::default(), |cells| {
+                stride.set(size(&parts(cells, 0)[0]));
+                let start = cells.start + size(open) + count * stride.get() + 1;
+                let [part, routine] = parts(cells, start);
+                [open, &part.repeat(count as usize), &[RET], &routine].concat()
+            });
+            let sites: Vec<_> = (0..count)
+                .map(|back| made.site - back * stride.get())
+                .collect();
+            let file = made.package.build();
+            let run = |sites: &[u32]| {
+                let mut budget = Budget::default();
+                let answers = ask_within(&[&file], sites, &VcallOptions::default(), &mut budget);
+                let answers: Result<Vec<_>, _> = answers.answers.into_iter().collect();
+                (answers.unwrap(), budget.used().work)
+            };
+            let (mut answers, work) = run(&sites);
+            assert!(
+                answers.iter().all(|seen| seen.level == "conditional"),
+                "{name}"
+            );
+            answers.reverse();
+            let turned: Vec<_> = sites.iter().rev().copied().collect();
+            assert_eq!(run(&turned).0, answers, "{name}");
+            work
+        });
+        let [first, second] = [work[1] - work[0], work[2] - work[1]];
+        // The second step has twice as many, which would take over three times the work of the first.
+        assert!(2 * second <= 5 * first, "{name}: {work:?}");
+    }
+}
+
 /// The work can end anywhere, and the answer then says so and is never the one that the routine
 /// denies.
 #[test]
