@@ -126,6 +126,12 @@ fn a_write_replaces_the_handler_of_a_record_that_is_linked() {
     assert!(of(&["FRAME OPEN", "8d7c2404 b901000000 f3ab"]));
     // The inner one is closed, and the outer one is still there.
     assert!(of(&["FRAME OPEN", "OPEN", &format!("CLOSE {OVER}")]));
+    // mov dword ptr [esp], 0, over the link, which goes to another record of the function or of a
+    // caller
+    let link = "c7042400000000";
+    assert!(of(&["FRAME OPEN", "OPEN", link]));
+    assert!(of(&["FRAME OPEN", link]));
+    assert!(!of(&["FRAME OPEN", &format!("CLOSE {link}")]));
     // mov dword ptr [esp-8], 0, where the handler was
     assert!(!of(&["FRAME OPEN", "CLOSE c74424f800000000"]));
     // The RTL takes the record out before the handler runs.
@@ -147,6 +153,20 @@ fn a_write_rests_on_no_more_than_the_record() {
     // The same by lea ebx, [esp-12], with the record after the call.
     let certain = "FRAME 8d5c24f4 known OPEN";
     assert_eq!(of(&[certain, by_ebx, "CLOSE"]), None);
+    // mov ebx, number; mov [esp+4], ebx, with the number of the handler
+    let same = |before: &str| of(&[&format!("FRAME bb00404000 {before} OPEN"), "895c2404"]);
+    assert_eq!(same(""), None);
+    assert_eq!(same("known"), Some(HypothesisSet::EMPTY));
+    // mov ebx, 2; mov ecx, ebx; lea edi, [esp]; rep stosd, with a count that is not certain
+    let times = |between: &str| format!("bb02000000 {between} 89d9 8d3c24 f3ab");
+    assert_eq!(of(&["FRAME OPEN", &times("")]), Some(HypothesisSet::EMPTY));
+    assert_eq!(of(&["FRAME OPEN", &times("known")]), None);
+    // and esi, 7; mov [esp+4*esi], eax, and the same with a call between them that may change ESI
+    assert_eq!(
+        of(&["FRAME OPEN", "83e607 8904b4"]),
+        Some(HypothesisSet::EMPTY)
+    );
+    assert_eq!(of(&["FRAME OPEN", "83e607 known 8904b4"]), None);
     // The first write rests on nothing.
     let both = format!("8d1c24 {OVER} known {by_ebx}");
     let nothing = Some(HypothesisSet::EMPTY);

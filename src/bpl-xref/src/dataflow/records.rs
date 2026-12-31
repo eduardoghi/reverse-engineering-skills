@@ -4,13 +4,15 @@
 //! under [`Hypothesis::EbpHandler`]. Neither holds once the function writes over the word that says
 //! so while the record is linked, and neither is supposed then. A handler over another one leaves the
 //! flow without an edge ([`DegradeCause::HandlerReplaced`]), and an EBP over another one leaves the
-//! handlers without it ([`Found::frames`]).
+//! handlers without it ([`Found::frames`]). The link of a record is the way to the handler of the one
+//! outside it, of the function or of a caller, so a write over it is as one over that handler.
 //!
 //! A write goes to the record when its address is a known one of the frame, or one that
 //! [`super::shown`] follows, the one that `fs:[0]` has included. Any other pointer may go there too,
 //! and the answer keeps the hypothesis. After a call whose count of arguments is supposed the places
 //! of the frame rest on that. An address under a hypothesis goes to a record whose place, or what is
-//! there after the call, rests on it too, and to no other.
+//! there after the call, rests on it too, and to no other. A write that may start at one of many known
+//! places goes to every record there.
 //!
 //! `TryFinallyExit` runs the finally body of the last record with the EBP of the call, so an EBP there
 //! that is not the one of the record is a change too.
@@ -24,9 +26,10 @@
 //! [`Hypothesis::EbpHandler`]: super::Hypothesis::EbpHandler
 //! [`DegradeCause::HandlerReplaced`]: super::DegradeCause::HandlerReplaced
 
-use super::domain::{EBP, ECX, EDI, ESP, Kind, Part, Value};
+use super::domain::{EBP, ECX, EDI, ESP, Kind, OriginKind, Part, Value};
 use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
-use super::shown::{self, Code, Known, Pay, Shown, based, walk, writes};
+use super::hypotheses::Hypothesis;
+use super::shown::{self, Code, Known, Pay, Shown, based, changed, spread, walk, writes};
 use super::solve::{Fixpoint, Meter, Program, Succ};
 use super::state::{State, spend};
 use super::transfer::{self, BinOp, Mem, NO_REG, Op, Place, Segment, Src, View};
@@ -35,7 +38,7 @@ use crate::dataflow::{HypothesisSet, Sets};
 use crate::locate::Exhaustion;
 use crate::sorting::sort_held;
 
-/// Where the handler and the EBP are in a record, and its end.
+/// Where the handler and the EBP are in a record, after the link to the one outside, and its end.
 const HANDLER: i64 = 4;
 const FRAME: i64 = 8;
 const END: i64 = 12;
@@ -93,6 +96,9 @@ struct Lot<'a> {
     handler: Option<HypothesisSet>,
     /// The records whose EBP another one replaces, by their bits.
     frames: u64,
+    /// Where EDI is after the string instructions of the block, which the dataflow does not follow,
+    /// and what that rests on. The convention leaves the direction flag clear, so they go up.
+    edi: Option<(i64, Option<HypothesisSet>)>,
 }
 
 /// Where [`Look::First`] puts the record of a load that is not always the same one. No record is there.
@@ -103,8 +109,9 @@ enum Look<'a> {
     Nothing,
     /// The loads of `fs:[0]`, by their address, and the record that it has there.
     First(&'a mut Vec<(u32, i32)>),
-    /// The writes, with the ones that the dataflow does not place.
-    Writes(&'a [(u32, i32)]),
+    /// The writes, with the ones that the dataflow does not place, and the loads of `fs:[0]` that do
+    /// not always give the same record, by their address.
+    Writes(&'a [(u32, i32)], &'a [u32]),
 }
 
 /// What a point of a path has.
@@ -181,15 +188,16 @@ pub(super) fn search(
             Ok(())
         })?;
     }
-    let all = records.len() <= LOT;
     let mut first = Vec::new();
+    let mut untold = Vec::new();
     // What the only lot has linked, which the writes ask for again.
     let mut only = None;
     let reads = |at: usize| fixpoint.notes[at].takes_first();
     if !records.is_empty() && (0..blocks).any(reads) {
         let ops = program.ops.iter();
         let loads = ops.filter(|op| first_load(op).is_some()).count();
-        let bytes = (loads * lots + (loads * lots).div_ceil(2)) * size_of::<(u32, i32)>();
+        let bytes = (loads * lots + (loads * lots).div_ceil(2)) * size_of::<(u32, i32)>()
+            + loads * size_of::<u32>();
         meter.charge(program.ops.len() as u64 + sort_work(loads * lots))?;
         meter.hold(held + bytes as u64)?;
         first.reserve_exact(loads * lots);
@@ -201,14 +209,18 @@ pub(super) fn search(
                     lot.follow(code, at, &mut Look::First(&mut first), meter)?;
                 }
             }
-            only = all.then_some((lot.entry, lot.seen));
+            only = (lots <= 1).then_some((lot.entry, lot.seen));
         }
         // The lowest record of every lot is the last one.
         sort_held(&mut first);
         first.dedup_by_key(|&mut (site, _)| site);
+        let sites = first.iter().filter(|&&(_, at)| at == UNTOLD);
+        untold.reserve_exact(sites.clone().count());
+        untold.extend(sites.map(|&(site, _)| site));
         first.retain(|&(_, at)| at != UNTOLD);
     }
-    let room = held + (first.capacity() * size_of::<(u32, i32)>()) as u64;
+    let listed = first.capacity() * size_of::<(u32, i32)>() + untold.capacity() * size_of::<u32>();
+    let room = held + listed as u64;
     let Shown {
         registers,
         writes,
@@ -225,7 +237,7 @@ pub(super) fn search(
             Some((entry, seen)) => Lot::with(records, entry, seen),
             None => Lot::of(records, code, meter)?,
         };
-        lot.look(code, &writes, meter)?;
+        lot.look(code, &writes, &untold, meter)?;
         if let Some(under) = lot.handler {
             found.handler = Some(least(found.handler, under));
         }
@@ -261,6 +273,7 @@ impl<'a> Lot<'a> {
             mixed: 0,
             handler: None,
             frames: 0,
+            edi: None,
         }
     }
 
@@ -386,6 +399,7 @@ impl<'a> Lot<'a> {
         &mut self,
         code: Code<'_>,
         shown: &[(u32, i32)],
+        untold: &[u32],
         meter: &mut dyn Meter,
     ) -> Result<(), Exhaustion> {
         let program = code.program;
@@ -417,11 +431,12 @@ impl<'a> Lot<'a> {
             let through = shown.partition_point(|&(op, _)| op < block.first_op);
             let through = shown.get(through).is_some_and(|&(op, _)| op <= last);
             let reaches = i64::from(noted.low) < highest + END
-                || i64::from(noted.high) > lowest + HANDLER
+                || i64::from(noted.high) > lowest
                 || noted.blind
-                || through;
+                || through
+                || !untold.is_empty();
             if reaches {
-                self.follow(code, at, &mut Look::Writes(shown), meter)?;
+                self.follow(code, at, &mut Look::Writes(shown, untold), meter)?;
             }
         }
         Ok(())
@@ -439,10 +454,14 @@ impl<'a> Lot<'a> {
         let mut linked = self.entry[at];
         let ops = program.blocks[at].ops as usize;
         let each = match look {
-            Look::Writes(shown) => search_work(shown.len()) + self.records.len() as u64,
+            Look::Writes(shown, untold) => {
+                let searches = search_work(shown.len()) + search_work(untold.len());
+                searches + self.records.len() as u64
+            }
             _ => 0,
         };
         meter.charge(self.records.len() as u64 + ops as u64 * (1 + each))?;
+        self.edi = None;
         walk(code, at, meter, |index, site, state, pay| {
             let op = program.ops[index as usize];
             let esp = match state.reg(ESP).kind() {
@@ -463,10 +482,10 @@ impl<'a> Lot<'a> {
                             first.push((site, at.map_or(UNTOLD, |at| at as i32)));
                         }
                     }
-                    Look::Writes(shown) => {
+                    Look::Writes(shown, untold) => {
                         let found = shown.binary_search_by_key(&index, |&(op, _)| op);
                         let shown = found.ok().map(|at| shown[at].1);
-                        self.see(code, state, &op, linked, shown, pay)?;
+                        self.see(code, state, &op, linked, shown, untold, pay)?;
                     }
                 }
             }
@@ -525,7 +544,12 @@ impl<'a> Lot<'a> {
     /// when the dataflow does not say.
     ///
     /// An address under a hypothesis denies only a record whose place rests on it too, or what is
-    /// there does after a call. The answer that supposes the one supposes the other.
+    /// there does after a call. The answer that supposes the one supposes the other. EBP rests on
+    /// `ebp-handler` once a handler comes back, and that takes no write away from a record outside.
+    ///
+    /// A write that may start at more than one place, by an index of a known range or by the record
+    /// that `fs:[0]` has on some of the paths, is over every record that it may reach.
+    #[allow(clippy::too_many_arguments)]
     fn see(
         &mut self,
         code: Code<'_>,
@@ -533,8 +557,13 @@ impl<'a> Lot<'a> {
         op: &Op,
         linked: Linked,
         shown: Option<i32>,
+        untold: &[u32],
         pay: &mut Pay<'_>,
     ) -> Result<(), Exhaustion> {
+        let edi = self.edi;
+        if changed(op, &code.program.summaries) & 1 << EDI != 0 {
+            self.edi = None;
+        }
         let mut write = None;
         writes(op, |mem, src| write = Some((mem, src)));
         let Some((mem, src)) = write else {
@@ -562,18 +591,57 @@ impl<'a> Lot<'a> {
             (low + i64::from(mem.disp as i32), Some(hypotheses))
         });
         let shown = shown.map(|shown| (i64::from(shown), None));
-        let Some((at, hypotheses)) = from.or(low).or(shown) else {
-            return Ok(());
+        let edi = edi.filter(|_| plain && mem.base == EDI);
+        let edi = edi.map(|(at, hypotheses)| (at + i64::from(mem.disp as i32), hypotheses));
+        let size = match repeats(state, op) {
+            Some(bytes) => bytes,
+            None => mem.size.into(),
         };
         let value = match src {
             Some(Src::Reg(view)) if view.part == Part::Full => Some(state.reg(view.reg)),
             Some(Src::Imm(number)) => Some(Value::constant(number)),
             _ => None,
         };
-        let size = if repeats(state, op) { 1 } else { mem.size };
+        let Some((at, hypotheses)) = from.or(low).or(shown).or(edi) else {
+            if let Some((low, high, under)) = spread(state, mem) {
+                let places = self.places(Some(under), HypothesisSet::EMPTY);
+                self.over(low, high - low + size, linked.records, places, None, under);
+                return Ok(());
+            }
+            let Some(base) = state.regs.get(usize::from(mem.base)).filter(|_| plain) else {
+                return Ok(());
+            };
+            let more = i64::from(mem.disp as i32);
+            let within = more < END && more + size > 0;
+            if let Kind::Origin {
+                site,
+                kind: OriginKind::Load,
+                ..
+            } = base.kind()
+                && within
+                && untold.binary_search(&site).is_ok()
+            {
+                let under = base.hypotheses();
+                let places = self.places(Some(under), HypothesisSet::EMPTY);
+                let count = self.records.len();
+                pay((count * count) as u64)?;
+                for index in 0..count {
+                    if let Some(start) = self.records[index].at {
+                        self.over(start + more, size, linked.records, places, value, under);
+                    }
+                }
+            }
+            return Ok(());
+        };
+        if let Op::Generic { also, .. } = op
+            && also.step() != 0
+            && size != 0
+        {
+            self.edi = Some((at + size, hypotheses));
+        }
         let reaches = |(index, record): (usize, &Record)| {
             let start = record.at.filter(|_| linked.records & 1 << index != 0);
-            start.is_some_and(|start| at < start + END && at + i64::from(size) > start + HANDLER)
+            start.is_some_and(|start| at < start + END && at + size > start)
         };
         if !self.records.iter().enumerate().any(reaches) {
             return Ok(());
@@ -584,49 +652,61 @@ impl<'a> Lot<'a> {
         spend(2 * search_work(keys.len()));
         let first = keys.partition_point(|&key| i64::from(key) + 4 <= at);
         let there = keys.get(first).copied().map(i64::from);
-        let there = there.filter(|&key| key < at + i64::from(size));
+        let there = there.filter(|&key| key < at + size);
         let there = there.map(|key| (key, state.slot(first, keys)));
-        // The number that is there changes nothing, as the same handler.
+        // The number that is there changes nothing, as the same handler. One that is the same only
+        // under a hypothesis may be another.
         let same = there.zip(value).is_some_and(|((key, there), value)| {
             key == at
                 && size == 4
                 && matches!(value.kind(), Kind::Const(_))
                 && value.kind() == there.kind()
+                && value.hypotheses().is_empty()
         });
         if same {
             return Ok(());
         }
         let there = there.map_or(HypothesisSet::EMPTY, |(_, there)| there.hypotheses());
+        let places = self.places(hypotheses, there);
+        let under = hypotheses.unwrap_or_default();
+        self.over(at, size, linked.records, places, value, under);
+        Ok(())
+    }
+
+    /// The records, by their bits, that a write whose address rests on `hypotheses` counts for, where
+    /// what is there rests on `there`.
+    fn places(&self, hypotheses: Option<HypothesisSet>, there: HypothesisSet) -> u64 {
+        let there = there.union(HypothesisSet::of(Hypothesis::EbpHandler));
         let places = self.records.iter().enumerate();
         let places = places.filter(|(_, record)| {
             let shared = record.hypotheses.union(there);
             hypotheses.is_none_or(|hypotheses| hypotheses.is_subset(shared))
         });
-        let places = places.fold(0, |all, (index, _)| all | 1 << index);
-        let under = hypotheses.unwrap_or_default();
-        self.over(at, size, linked.records & places, value, under);
-        Ok(())
+        places.fold(0, |all, (index, _)| all | 1 << index)
     }
 
-    /// Notes what `size` bytes written at `offset` of the frame change in the records `linked`.
-    /// The address rests on `under`.
+    /// Notes what `size` bytes written at `offset` of the frame change in the records `places`, of
+    /// the ones `linked`. The address rests on `under`.
     fn over(
         &mut self,
         offset: i64,
-        size: u8,
+        size: i64,
         linked: u64,
+        places: u64,
         value: Option<Value>,
         under: HypothesisSet,
     ) {
         for (index, record) in self.records.iter().enumerate() {
-            let Some(at) = record.at.filter(|_| linked & 1 << index != 0) else {
+            let Some(at) = record.at.filter(|_| linked & places & 1 << index != 0) else {
                 continue;
             };
             let over = |word: i64| {
                 let word = at + word;
-                offset < word + 4 && offset + i64::from(size) > word
+                offset < word + 4 && offset + size > word
             };
-            if over(HANDLER) {
+            // The handler of the record outside, which may be of a caller, is not the next one when
+            // the link goes elsewhere.
+            if over(HANDLER) || over(0) {
                 self.handler = Some(least(self.handler, under));
             }
             let same = offset == at + FRAME
@@ -650,23 +730,26 @@ fn least(old: Option<HypothesisSet>, new: HypothesisSet) -> HypothesisSet {
     old.filter(|old| old.is_subset(new)).unwrap_or(new)
 }
 
-/// Whether `op` is a string instruction that repeats a known count of times other than none, so it
-/// writes at EDI at least once, up or down from there.
-pub(super) fn repeats(state: &State, op: &Op) -> bool {
+/// The bytes that `op` writes when it is a string instruction that repeats a known count of times
+/// other than none. It writes the first element at EDI and goes up or down from there.
+pub(super) fn repeats(state: &State, op: &Op) -> Option<i64> {
     const BOTH: u8 = 1 << EDI | 1 << ECX;
     let Op::Generic {
         writes,
+        also,
         store: Some(mem),
         ..
     } = *op
     else {
-        return false;
+        return None;
     };
     let count = state.reg(ECX);
-    writes & BOTH == BOTH
-        && (mem.base, mem.size) == (EDI, 0)
-        && matches!(count.kind(), Kind::Const(1..))
-        && count.hypotheses().is_empty()
+    let Kind::Const(times @ 1..) = count.kind() else {
+        return None;
+    };
+    let known =
+        writes & BOTH == BOTH && (mem.base, mem.size) == (EDI, 0) && count.hypotheses().is_empty();
+    known.then_some(i64::from(times) * i64::from(also.step().max(1)))
 }
 
 /// How far up `op` moves ESP, `None` when that is not known.

@@ -171,9 +171,9 @@ const SAME_FRAME: [Body; 7] = [
     ("the same EBP", |code| {
         code.put(&[0x89, 0x6c, 0x24, 8]);
     }),
-    // mov [ebp-24], eax; mov [ebp-36], eax
+    // mov [ebp-24], eax; mov [ebp-40], eax
     ("the words around it", |code| {
-        code.put(&[0x89, 0x45, 0xe8, 0x89, 0x45, 0xdc]);
+        code.put(&[0x89, 0x45, 0xe8, 0x89, 0x45, 0xd8]);
     }),
     // mov ebp, 5
     ("another EBP in the register", |code| {
@@ -381,10 +381,304 @@ fn a_write_changes_the_record_that_it_reaches() {
     assert_eq!(kept(first), [true, false]);
 }
 
+/// A try/finally inside another, with `inside` while both are linked, `caught` in the handler of the
+/// inner one and `after` where both of its ways come together.
+fn two(inside: &[u8], caught: &[u8], after: &[u8]) -> Code {
+    guarded(|code| {
+        opens_a_frame(code, "inner");
+        code.put(inside);
+        code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+        code.short(0xeb, "between");
+        code.place("inner").jump("any").place("caught").put(caught);
+        code.place("between").put(after);
+    })
+}
+
+/// After the handler of the inner record, the frame rests on `ebp-handler`, and a write by it goes over
+/// the outer one. The link of the inner one is the only way to the handler of the outer one.
+#[test]
+fn a_write_over_a_record_outside_another_changes_it() {
+    // mov [ebp-32], eax
+    const OUTER: &[u8] = &[0x89, 0x45, 0xe0];
+    let handler = HypothesisSet::of(Hypothesis::EbpHandler);
+    let cases: [(&str, Code, HypothesisSet); 5] = [
+        ("after the inner one", two(&[], &[0x90], OUTER), handler),
+        ("in the handler", two(&[], OUTER, &[]), handler),
+        (
+            "by a copy of EBP",
+            // lea ecx, [ebp-36]; mov [ecx+4], eax
+            two(&[], &[0x8d, 0x4d, 0xdc, 0x89, 0x41, 4], &[]),
+            handler,
+        ),
+        (
+            // mov [esp], eax
+            "the link of the inner one",
+            two(&[0x89, 0x04, 0x24], &[0x90], &[]),
+            HypothesisSet::EMPTY,
+        ),
+        (
+            // pop eax; push 0
+            "the link of the inner one by a push",
+            two(&[0x58, 0x6a, 0], &[0x90], &[]),
+            HypothesisSet::EMPTY,
+        ),
+    ];
+    for (name, mut code, under) in cases {
+        let answer = ask(&mut code, "handled", EBP);
+        let expected = Evidence::Degraded(DegradeCause::HandlerReplaced(under));
+        assert_eq!(answer.evidence(), expected, "{name}");
+    }
+    // mov [ebp-24], eax, next to the outer one, and mov [ebp-48], eax, where the inner one was
+    let around = &[0x89, 0x45, 0xe8, 0x89, 0x45, 0xd0];
+    let honest = [
+        two(&[], &[0x90], &[]),
+        two(&[], &[0x90], around),
+        two(&[], around, &[]),
+    ];
+    for mut code in honest {
+        for place in ["handled", "caught"] {
+            assert!(frame(ask(&mut code.clone(), place, EBP)).is_some());
+        }
+        ask(&mut code, "next", EBP);
+    }
+}
+
+/// A register that keeps the number of the handler over a call only by the convention may have another.
+#[test]
+fn a_number_that_is_the_same_under_a_hypothesis_replaces_the_handler() {
+    let of = |between: fn(&mut Code)| {
+        let mut code = guarded_after(
+            |code| {
+                // mov ebx, handler
+                between(code.address(&[0xbb], "handler"));
+            },
+            |code| {
+                // mov [esp+4], ebx
+                code.put(&[0x89, 0x5c, 0x24, 4]);
+            },
+        );
+        ask(&mut code, "handled", EBP)
+    };
+    assert!(frame(of(|_| {})).is_some());
+    let answer = of(|code| {
+        code.call("far");
+    });
+    let replaced = matches!(
+        answer.evidence(),
+        Evidence::Degraded(DegradeCause::HandlerReplaced(_))
+    );
+    assert!(replaced, "{answer:?}");
+}
+
+/// Writes that may start at more than one place, or whose address the dataflow does not follow, are over
+/// the record when the code shows that they reach it.
+#[test]
+fn a_write_at_one_of_many_places_changes_the_record() {
+    let over: [Body; 12] = [
+        // mov edi, esp; mov ecx, 2; rep movsd
+        ("rep movsd", |code| {
+            code.put(&[0x8b, 0xfc, 0xb9, 2, 0, 0, 0, 0xf3, 0xa5]);
+        }),
+        // mov edi, esp; mov ecx, 5; rep stosb
+        ("rep stosb", |code| {
+            code.put(&[0x8b, 0xfc, 0xb9, 5, 0, 0, 0, 0xf3, 0xaa]);
+        }),
+        // sub esp, 8; mov edi, esp; mov ecx, 2; rep stosd; stosd; stosd; add esp, 8
+        ("after a rep", |code| {
+            code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 2, 0, 0, 0]);
+            code.put(&[0xf3, 0xab, 0xab, 0xab, 0x83, 0xc4, 8]);
+        }),
+        // mov edi, esp; movsd; movsd
+        ("two movsd", |code| {
+            code.put(&[0x8b, 0xfc, 0xa5, 0xa5]);
+        }),
+        // mov edi, esp; movsb; mov byte ptr [edi+3], 0
+        ("from the end of a movsb", |code| {
+            code.put(&[0x8b, 0xfc, 0xa4, 0xc6, 0x47, 3, 0]);
+        }),
+        // and ecx, 7; mov [esp+4*ecx], eax
+        ("an index over ESP", |code| {
+            code.put(&[0x83, 0xe1, 7, 0x89, 0x04, 0x8c]);
+        }),
+        // sub esp, 8; mov edi, esp; mov ecx, 4; rep movsd; add esp, 8
+        ("rep movsd from below it", |code| {
+            code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 4, 0, 0, 0]);
+            code.put(&[0xf3, 0xa5, 0x83, 0xc4, 8]);
+        }),
+        // sub esp, 8; mov edi, esp; mov ecx, 5; rep movsw; add esp, 8
+        ("rep movsw from below it", |code| {
+            code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 5, 0, 0, 0]);
+            code.put(&[0x66, 0xf3, 0xa5, 0x83, 0xc4, 8]);
+        }),
+        // and ecx, 3; mov [esp+4*ecx-4], eax
+        ("an index from below it", |code| {
+            code.put(&[0x83, 0xe1, 3, 0x89, 0x44, 0x8c, 0xfc]);
+        }),
+        // and ecx, 1; mov [ebp+4*ecx-36], eax
+        ("an index over EBP", |code| {
+            code.put(&[0x83, 0xe1, 1, 0x89, 0x44, 0x8d, 0xdc]);
+        }),
+        // and ecx, 7; mov byte ptr [ecx+ebp-36], 0
+        ("an index as the base", |code| {
+            code.put(&[0x83, 0xe1, 7, 0xc6, 0x44, 0x29, 0xdc, 0]);
+        }),
+        // mov [variable], esp; call idle; mov ecx, [variable]; mov [ecx+4], eax
+        ("a variable over a call", |code| {
+            code.put(&[0x89, 0x25]).put(&VARIABLE).call("idle");
+            code.put(&[0x8b, 0x0d]).put(&VARIABLE);
+            code.put(&[0x89, 0x41, 4]);
+        }),
+    ];
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
+    for (name, body) in over {
+        let answer = ask(&mut guarded(body), "handled", EBP);
+        assert_eq!(answer.evidence(), replaced, "{name}");
+    }
+    let around: [Body; 14] = [
+        // sub esp, 8; mov edi, esp; mov ecx, 2; rep stosd; add esp, 8
+        ("rep stosd that ends at it", |code| {
+            code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 2, 0, 0, 0]);
+            code.put(&[0xf3, 0xab, 0x83, 0xc4, 8]);
+        }),
+        // sub esp, 8; mov edi, esp; mov ecx, 8; rep stosb; add esp, 8
+        ("rep stosb that ends at it", |code| {
+            code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 8, 0, 0, 0]);
+            code.put(&[0xf3, 0xaa, 0x83, 0xc4, 8]);
+        }),
+        // mov [variable], ebp; cmp dword ptr [variable], 0; je past mov [variable], esp;
+        // mov ecx, [variable]; mov [ecx+4], eax
+        ("a variable with two places", |code| {
+            code.put(&[0x89, 0x2d]).put(&VARIABLE);
+            code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
+            code.short(0x74, "past").put(&[0x89, 0x25]).put(&VARIABLE);
+            code.place("past").put(&[0x8b, 0x0d]).put(&VARIABLE);
+            code.put(&[0x89, 0x41, 4]);
+        }),
+        // sub esp, 8; mov edi, esp; mov ecx, 4; rep movsw; add esp, 8
+        ("rep movsw that ends at it", |code| {
+            code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 4, 0, 0, 0]);
+            code.put(&[0x66, 0xf3, 0xa5, 0x83, 0xc4, 8]);
+        }),
+        // sub esp, 8; mov edi, esp; movsd; movsd; add esp, 8
+        ("two movsd that end at it", |code| {
+            code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xa5, 0xa5, 0x83, 0xc4, 8]);
+        }),
+        // lea edi, [esp-4]; movsd; mov edi, [variable]; movsd
+        ("another EDI", |code| {
+            code.put(&[0x8d, 0x7c, 0x24, 0xfc, 0xa5, 0x8b, 0x3d])
+                .put(&VARIABLE);
+            code.put(&[0xa5]);
+        }),
+        // lea edi, [esp-4]; movsd; test eax, eax; mov [eax+4], ecx
+        ("another base", |code| {
+            code.put(&[0x8d, 0x7c, 0x24, 0xfc, 0xa5]);
+            code.put(&[0x85, 0xc0, 0x89, 0x48, 4]);
+        }),
+        // sub esp, 8; and ecx, 1; mov [esp+4*ecx], eax; add esp, 8
+        ("an index below it", |code| {
+            code.put(&[0x83, 0xec, 8, 0x83, 0xe1, 1]);
+            code.put(&[0x89, 0x04, 0x8c, 0x83, 0xc4, 8]);
+        }),
+        // and ecx, 1; mov [esp+4*ecx+12], eax
+        ("an index above it", |code| {
+            code.put(&[0x83, 0xe1, 1, 0x89, 0x44, 0x8c, 12]);
+        }),
+        // and ecx, 1; or ecx, 4; mov [esp+4*ecx-4], eax
+        ("an index that is never low", |code| {
+            code.put(&[0x83, 0xe1, 1, 0x83, 0xc9, 4, 0x89, 0x44, 0x8c, 0xfc]);
+        }),
+        // The same with the two addresses in the other order.
+        ("a variable with two places, the other way", |code| {
+            code.put(&[0x89, 0x25]).put(&VARIABLE);
+            code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
+            code.short(0x74, "past").put(&[0x89, 0x2d]).put(&VARIABLE);
+            code.place("past").put(&[0x8b, 0x0d]).put(&VARIABLE);
+            code.put(&[0x89, 0x41, 4]);
+        }),
+        // and ecx, 7; bts [esp-32], ecx, whose first dword is below
+        ("a bit below it", |code| {
+            code.put(&[0x83, 0xe1, 7, 0x0f, 0xab, 0x4c, 0x24, 0xe0]);
+        }),
+        // and ecx, -4; mov [esp+ecx], eax
+        ("an index of no range", |code| {
+            code.put(&[0x83, 0xe1, 0xfc, 0x89, 0x04, 0x0c]);
+        }),
+        // mov [variable], ebp; call idle; mov ecx, [variable]; mov [ecx-4], eax
+        ("a variable with another place", |code| {
+            code.put(&[0x89, 0x2d]).put(&VARIABLE).call("idle");
+            code.put(&[0x8b, 0x0d]).put(&VARIABLE);
+            code.put(&[0x89, 0x41, 0xfc]);
+        }),
+    ];
+    for (name, body) in around {
+        let answer = ask(&mut guarded(body), "handled", EBP);
+        assert!(frame(answer).is_some(), "{name}: {answer:?}");
+    }
+}
+
+/// On one of the paths `fs:[0]` has the record of the function, and on the other that of a caller.
+#[test]
+fn a_write_by_a_record_of_some_paths_changes_it() {
+    let of = |at: u8| {
+        let mut code = Code::default();
+        // push ebp; mov ebp, esp; sub esp, 24; cmp dword ptr [variable], 0; je without
+        code.place("start")
+            .put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
+        code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
+        code.short(0x74, "without");
+        opens_a_frame(&mut code, "handler");
+        code.short(0xeb, "together");
+        // push ebp; push 0; push 0
+        code.place("without").put(&[0x55, 0x6a, 0, 0x6a, 0]);
+        // mov ecx, fs:[0]; mov [ecx+at], eax
+        code.place("together");
+        code.put(&[0x64, 0x8b, 0x0d, 0, 0, 0, 0, 0x89, 0x41, at]);
+        code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+        code.short(0xeb, "next");
+        code.place("handler")
+            .jump("any")
+            .place("handled")
+            .put(&[0x90]);
+        code.place("next").put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+        ask(&mut code, "handled", EBP)
+    };
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
+    assert_eq!(of(0).evidence(), replaced);
+    assert_eq!(of(4).evidence(), replaced);
+    assert!(frame(of(8)).is_none());
+    for at in [12, 0xfc] {
+        assert!(frame(of(at)).is_some(), "{at}");
+    }
+}
+
 /// The names of `count` try/finally.
 fn names(count: usize) -> Vec<[&'static str; 3]> {
     let name = |at| ["one", "body", "after"].map(|name| &*format!("{name} {at}").leak());
     (0..count).map(name).collect()
+}
+
+/// The link of a record in another lot than the one outside it.
+#[test]
+fn a_link_is_looked_at_in_every_lot() {
+    let of = |write: &[u8]| {
+        let mut code = guarded(|code| {
+            for [handler, body, after] in names(66) {
+                opens_a_frame(code, handler);
+                if after == "after 65" {
+                    code.put(write);
+                }
+                code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+                code.short(0xeb, after);
+                code.place(handler).jump("any").place(body);
+                code.put(&[0x90; 24]).put(&[0xeb, 0xfe]).place(after);
+            }
+        });
+        ask(&mut code, "handled", EBP)
+    };
+    assert!(frame(of(&[])).is_some());
+    // mov [esp], eax
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
+    assert_eq!(of(&[0x89, 0x04, 0x24]).evidence(), replaced);
 }
 
 /// Every lot is looked at with its own blocks also when the function reads `fs:[0]`, which looks at them
@@ -569,8 +863,28 @@ fn an_address_below_the_stack_pointer_refuses_the_function() {
     for (name, before) in cases {
         assert_eq!(calling(before).evidence(), below, "{name}");
     }
-    let cases: [Body; 10] = [
+    let cases: [Body; 13] = [
         ("nothing", |_| {}),
+        // The callee may have changed the variable.
+        ("mov eax, [variable] after a call; sub eax, 4", |code| {
+            puts_esp(code).call("idle");
+            loads_it(code).put(&[0x83, 0xe8, 4]);
+        }),
+        // lea ecx, [ebp-8]; mov [variable], ecx; call idle; mov [another], esp;
+        // mov ecx, [variable]; mov [ecx], eax; mov eax, [another]; sub eax, 4
+        ("a write that may go to the other variable", |code| {
+            let another = (u32::from_le_bytes(VARIABLE) + 4).to_le_bytes();
+            code.put(&[0x8d, 0x4d, 0xf8, 0x89, 0x0d]).put(&VARIABLE);
+            code.call("idle").put(&[0x89, 0x25]).put(&another);
+            code.put(&[0x8b, 0x0d]).put(&VARIABLE).put(&[0x89, 0x01]);
+            code.put(&[0xa1]).put(&another).put(&[0x83, 0xe8, 4]);
+        }),
+        // cmp dword ptr [variable], 0; je past the call
+        ("the same with a call on one of the paths", |code| {
+            puts_esp(code).put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
+            code.short(0x74, "past").call("idle").place("past");
+            loads_it(code).put(&[0x83, 0xe8, 4]);
+        }),
         ("lea eax, [esp]", |code| {
             code.put(&[0x8d, 0x04, 0x24]);
         }),

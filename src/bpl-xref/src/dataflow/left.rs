@@ -478,12 +478,12 @@ fn touches(op: &Op) -> bool {
 fn only_writes(op: &Op) -> Option<Mem> {
     match *op {
         Op::Generic {
-            also: Also::Nothing,
+            also: also @ (Also::Nothing | Also::Steps(_)),
             incomplete: false,
             load: None,
             store,
             ..
-        } => store,
+        } => store.filter(|mem| also == Also::Nothing || mem.size != 0),
         _ => None,
     }
 }

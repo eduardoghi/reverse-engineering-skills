@@ -145,7 +145,7 @@ fn implicit_values(mnemonic: Mnemonic) -> u8 {
     }
 }
 
-fn is_string(mnemonic: Mnemonic) -> bool {
+pub(super) fn is_string(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
         mnemonic,

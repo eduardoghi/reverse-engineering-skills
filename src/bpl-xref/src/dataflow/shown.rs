@@ -6,10 +6,11 @@
 //! where it reads them, with the numbers added since, so that a write through one is known to reach
 //! the position that it reaches.
 //!
-//! It only serves to deny, so it says nothing that is not certain. An address or a number that rests
-//! on a hypothesis is not known here. A variable has the address on every path that comes to the
-//! read, with the write as the last one, and a call or a write through any other pointer in between
-//! takes it away. A register has it on every path too.
+//! It says nothing that is not certain, but for the writes. An address or a number that rests on a
+//! hypothesis is not known here. A variable has the address on every path that comes to the read, with
+//! the write as the last one, and a write through any other pointer in between takes it away. After a
+//! call the callee may have changed it, and only the writes through the address are told, which
+//! [`super::records`] takes to deny. A register has it on every path too.
 //!
 //! What a routine that was not read gives back and what goes through another object are not followed.
 //!
@@ -26,7 +27,7 @@ use super::solve::{Fixpoint, Meter, Program, STEP_WORK, charge};
 use super::state::State;
 use super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Segment, Src, UnOp, View};
 use crate::cfg::sort_work;
-use crate::dataflow::Sets;
+use crate::dataflow::{HypothesisSet, Sets};
 use crate::locate::Exhaustion;
 use crate::sorting::sort_held;
 
@@ -43,7 +44,8 @@ pub(super) struct Code<'a> {
 pub(super) struct Shown {
     /// The registers that an operation leaves with an address of the frame, and its offset.
     pub registers: Vec<Known>,
-    /// The writes through such a register, and the offset where they start.
+    /// The writes through such a register, or through one that a callee may have changed in the
+    /// memory, and the offset where they start.
     pub writes: Vec<(u32, i32)>,
     /// A callee uses an address below ESP that it receives in one of them.
     pub below: bool,
@@ -161,6 +163,34 @@ pub(super) fn based<T>(
     on(mem.base, mem.index, scale).or_else(|| on(mem.index, mem.base, 1).filter(|_| scale == 1))
 }
 
+/// The lowest and the highest address of the frame that `mem` starts at when it adds a register
+/// whose highest bits are known to an address of the frame, and what both rest on.
+pub(super) fn spread(state: &State, mem: Mem) -> Option<(i64, i64, HypothesisSet)> {
+    if mem.segment != Segment::Flat || mem.bit != NO_REG {
+        return None;
+    }
+    let on = |from: Gpr, other: Gpr, scale: u8| {
+        let from = state.regs.get(usize::from(from))?;
+        let other = state.regs.get(usize::from(other))?;
+        let Kind::Entry { reg: ESP, delta } = from.kind() else {
+            return None;
+        };
+        let (low, high) = match other.kind() {
+            Kind::Bits { mask, value } if mask & 1 << 31 != 0 => (value, value | !mask),
+            _ => return None,
+        };
+        let start = i64::from(delta) + i64::from(mem.disp as i32);
+        let at = |more: u32| start + i64::from(more) * i64::from(scale);
+        Some((
+            at(low),
+            at(high),
+            from.hypotheses().union(other.hypotheses()),
+        ))
+    };
+    let scale = mem.scale.max(1);
+    on(mem.base, mem.index, scale).or_else(|| on(mem.index, mem.base, 1).filter(|_| scale == 1))
+}
+
 /// The offset of the address of the frame that `reg` has with no hypothesis.
 pub(super) fn frame_in(state: &State, reg: Gpr) -> Option<i32> {
     offset(*state.regs.get(usize::from(reg))?)
@@ -195,8 +225,29 @@ pub(super) fn is_source(state: &State, op: &Op, summaries: &[CallSummary]) -> bo
     }
 }
 
+/// An address of the frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Spot {
+    at: i32,
+    /// No callee may have put another one in the variable that it comes from.
+    sure: bool,
+}
+
+impl Spot {
+    fn sure(at: i32) -> Self {
+        Self { at, sure: true }
+    }
+
+    fn plus(self, more: i32) -> Self {
+        Self {
+            at: self.at.wrapping_add(more),
+            ..self
+        }
+    }
+}
+
 /// What the registers have, and after them the variables, `None` when it is not known.
-type Held = Option<i32>;
+type Held = Option<Spot>;
 
 struct Pass<'a> {
     code: Code<'a>,
@@ -211,14 +262,15 @@ struct Pass<'a> {
 /// What an operation does besides changing what is held.
 #[derive(Default)]
 struct Done {
-    set: [Option<(Gpr, i32)>; 2],
-    wrote: Option<i32>,
+    set: [Option<(Gpr, Spot)>; 2],
+    wrote: Held,
     below: bool,
 }
 
 impl Pass<'_> {
     fn at(&self, held: &[Held], state: &State, reg: Gpr) -> Held {
-        frame_in(state, reg).or_else(|| self.beyond(*held[..GPRS].get(usize::from(reg))?))
+        let own = frame_in(state, reg).map(Spot::sure);
+        own.or_else(|| self.beyond(*held[..GPRS].get(usize::from(reg))?))
     }
 
     fn beyond(&self, at: Held) -> Held {
@@ -229,7 +281,7 @@ impl Pass<'_> {
     /// The offset of the frame that `mem` is at.
     fn position(&self, held: &[Held], state: &State, mem: Mem) -> Held {
         let (at, more) = based(state, mem, |reg| self.at(held, state, reg))?;
-        Some(at.wrapping_add(more))
+        Some(at.plus(more))
     }
 
     /// The address that a value of the dataflow is, the ones that `fs:[0]` gave included.
@@ -240,7 +292,7 @@ impl Pass<'_> {
                 kind: OriginKind::Load,
                 ..
             } if value.hypotheses().is_empty() => site,
-            _ => return offset(value),
+            _ => return offset(value).map(Spot::sure),
         };
         self.first(site)
     }
@@ -248,7 +300,7 @@ impl Pass<'_> {
     /// What the load of `fs:[0]` at `site` gives.
     fn first(&self, site: u32) -> Held {
         let found = self.first.binary_search_by_key(&site, |&(site, _)| site);
-        self.beyond(found.ok().map(|at| self.first[at].1))
+        self.beyond(found.ok().map(|at| Spot::sure(self.first[at].1)))
     }
 
     /// What is in the position at `offset` of the frame.
@@ -266,8 +318,10 @@ impl Pass<'_> {
         if mem.segment == Segment::Fs {
             return self.first(site);
         }
-        if let Some(offset) = self.position(held, state, mem) {
-            return self.slot(state, offset);
+        if let Some(from) = self.position(held, state, mem) {
+            let found = self.slot(state, from.at)?;
+            let sure = from.sure && found.sure;
+            return Some(Spot { sure, ..found });
         }
         let at = self.variables.binary_search(&variable(state, mem)?).ok()?;
         self.beyond(held[GPRS + at])
@@ -306,11 +360,11 @@ impl Pass<'_> {
                 let at = match op {
                     BinOp::Sub => own
                         .zip(value)
-                        .map(|(at, value)| at.wrapping_sub(value as i32)),
+                        .map(|(at, value)| at.plus((value as i32).wrapping_neg())),
                     _ => own
                         .zip(value)
                         .or_else(|| self.at(held, state, reg?).zip(number(state, dst.reg)))
-                        .map(|(at, value)| at.wrapping_add(value as i32)),
+                        .map(|(at, value)| at.plus(value as i32)),
                 };
                 set[0] = at.map(|at| (dst.reg, at));
             }
@@ -320,7 +374,7 @@ impl Pass<'_> {
             } if whole(dst) => {
                 let by = if op == UnOp::Inc { 1 } else { -1 };
                 let at = self.at(held, state, dst.reg);
-                set[0] = at.map(|at| (dst.reg, at.wrapping_add(by)));
+                set[0] = at.map(|at| (dst.reg, at.plus(by)));
             }
             Op::Lea {
                 dst,
@@ -363,7 +417,7 @@ impl Pass<'_> {
                 if let Some(esp) = offset(state.reg(ESP)) {
                     let used = (0..=EDX).filter(|&reg| summary.uses.0 & 1 << reg != 0);
                     let mut used = used.filter_map(|reg| held[usize::from(reg)]);
-                    done.below = used.any(|at| at < esp);
+                    done.below = used.any(|spot| spot.sure && spot.at < esp);
                 }
             }
             _ => {}
@@ -375,7 +429,13 @@ impl Pass<'_> {
         writes(op, |mem, src| {
             let at = self.position(held, state, mem);
             done.wrote = at.filter(|_| self.beyond.get());
-            if at.is_some() || mem.segment == Segment::Fs {
+            if let Some(at) = at {
+                if !at.sure {
+                    doubt(&mut held[GPRS..]);
+                }
+                return;
+            }
+            if mem.segment == Segment::Fs {
                 return;
             }
             let value = match (src, op) {
@@ -405,15 +465,12 @@ impl Pass<'_> {
                 }
             }
         });
-        if matches!(
-            op,
-            Op::Call { .. }
-                | Op::Generic {
-                    incomplete: true,
-                    ..
-                }
-        ) {
-            held[GPRS..].fill(None);
+        match op {
+            Op::Call { .. } => doubt(&mut held[GPRS..]),
+            Op::Generic {
+                incomplete: true, ..
+            } => held[GPRS..].fill(None),
+            _ => {}
         }
         let changed = changed(op, summaries);
         for (reg, held) in held[..GPRS].iter_mut().enumerate() {
@@ -429,8 +486,15 @@ impl Pass<'_> {
     }
 }
 
+/// What `held` has may be another address after code that was not read.
+fn doubt(held: &mut [Held]) {
+    for spot in held.iter_mut().flatten() {
+        spot.sure = false;
+    }
+}
+
 /// The registers that `op` may change, or keep only under a hypothesis.
-fn changed(op: &Op, summaries: &[CallSummary]) -> u8 {
+pub(super) fn changed(op: &Op, summaries: &[CallSummary]) -> u8 {
     match *op {
         Op::Generic {
             incomplete: true, ..
@@ -547,9 +611,13 @@ pub(super) fn shown(
                 to.copy_from_slice(&now);
             } else {
                 for (to, now) in to.iter_mut().zip(&now) {
-                    if to.is_some() && to != now {
-                        (*to, changed) = (None, true);
-                    }
+                    let both = to.zip(*now).filter(|(one, other)| one.at == other.at);
+                    let both = both.map(|(one, other)| Spot {
+                        sure: one.sure && other.sure,
+                        ..one
+                    });
+                    changed |= *to != both;
+                    *to = both;
                 }
             }
             if changed && !std::mem::replace(&mut queued[target], true) {
@@ -570,10 +638,13 @@ pub(super) fn shown(
         walk(code, at, meter, |op, site, state, _| {
             let done = pass.step(&mut now, state, &program.ops[op as usize], site);
             let set = done.set.into_iter().flatten();
-            let set = set.filter(|&(reg, _)| reg != ESP);
-            out.registers
-                .extend(set.map(|(reg, at)| Known { op, reg, at }));
-            out.writes.extend(done.wrote.map(|at| (op, at)));
+            let set = set.filter(|&(reg, spot)| reg != ESP && spot.sure);
+            out.registers.extend(set.map(|(reg, spot)| Known {
+                op,
+                reg,
+                at: spot.at,
+            }));
+            out.writes.extend(done.wrote.map(|spot| (op, spot.at)));
             out.below |= done.below;
             Ok(())
         })?;

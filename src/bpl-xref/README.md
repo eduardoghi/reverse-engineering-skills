@@ -3270,11 +3270,24 @@ fixed point. A write of the function over the EBP of a record that is linked,
 or `TryFinallyExit` with an EBP that is not known to be the one of the record, leaves
 the handlers without EBP, and the function is solved again. A write over the
 word of the handler makes the function `Degraded` with `HandlerReplaced`,
-since a handler then runs without an edge. A write is seen when its address is
+since a handler then runs without an edge. So does one over the link of a
+record, because the exceptions get to the handler of the one outside it, which
+may be of a caller, through the link. A write is seen when its address is
 one of the frame or one that `dataflow/shown.rs` follows. An address that rests
 on hypotheses counts only over a record whose place, or what is there after a
-call, rests on them too, and `HandlerReplaced` gives them. Any other write keeps
-the hypothesis of the record. The search and the pass share a
+call, rests on them too, and `HandlerReplaced` gives them. `EbpHandler` always
+counts, as in a write by EBP after a handler comes back. These writes count too:
+
+- all the bytes of a `rep movs` or `rep stos` with a known count, and what the block writes
+  by the EDI that a string instruction leaves, with the direction flag clear;
+- a write by an address of the frame plus an index whose highest bits are known, over every
+  record that some value of the index reaches;
+- a write by what `fs:[0]` gave where only some of the paths link a record, over every record
+  that is linked;
+- a write by an address that the function put in a variable before a call, as if the callee did
+  not change the variable.
+
+Any other write keeps the hypothesis of the record. The search and the pass share a
 ceiling of `1024 * instructions + 4096` units per flow, apart from the one of
 the dataflow (`CfgResource::Dataflow`). A flow that gets to it is `Incomplete`. The
 records are looked at in lots of 64, one lot at a time, so the memory of the
@@ -3284,8 +3297,9 @@ search, which counts toward the ceiling of the dataflow, is linear in the blocks
 function, from the first record of `fs:[0]`, from a variable at a known address
 or from a callee whose body gives back the EAX that it received. The variable
 has the address only while the write of it is the last one on every path, with
-no call in between and no write through a pointer that is not known. What is
-added to the address counts when it is a number with no hypothesis.
+no call in between, but for the records above, and no write through a pointer
+that is not known. What is added to the address counts when it is a number with
+no hypothesis.
 
 A value kept in a position across a call, or across a write through a pointer
 that is not a frame address, lists `PrivateFrame`, printed `private-locals`.
@@ -3387,7 +3401,10 @@ execution that comes back from that handler. The frames are these:
 
 - a frame that is linked without a write through `fs`;
 - one that is linked inside a recognized frame, where the write looks like its unlinking;
-- one whose handler is replaced after it is linked;
+- one whose handler, or whose link to a frame outside it, is replaced after it is linked by a write
+  that the search of `dataflow/records.rs` does not take to it. That is one by an index of no known
+  range, by a register with different addresses on different paths, by ESP inside a handler or by a
+  pointer that nothing in the function shows. The other writes refuse the function;
 - one that a called routine opens, unless the function unlinks it outside of the recognized
   frames. In the code of the Microsoft compiler another called routine unlinks it.
 

@@ -445,8 +445,14 @@ fn happens(op: &Op) -> bool {
         | Op::Push { .. }
         | Op::PushAll { .. } => true,
         Op::Generic {
-            incomplete, also, ..
-        } => !incomplete && also != Also::MayStore,
+            incomplete,
+            also,
+            store,
+            ..
+        } => {
+            let repeats = matches!(also, Also::Steps(_)) && store.is_some_and(|mem| mem.size == 0);
+            !incomplete && !repeats && also != Also::MayStore
+        }
         _ => false,
     }
 }

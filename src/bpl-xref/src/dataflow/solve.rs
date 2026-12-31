@@ -211,7 +211,8 @@ pub(crate) struct Noted {
     /// The operation of the block, from 1, that first writes `fs:[0]` or calls a routine that works
     /// in this frame, 0 for none.
     pub links: u32,
-    /// The lowest offset that it writes at, but for the pushes.
+    /// The lowest offset that it writes at, or may write at by an index of a known range, but for the
+    /// pushes.
     pub low: i32,
     /// The end of the highest position that it pushes in.
     pub high: i32,
@@ -273,7 +274,10 @@ impl Noted {
                         _ => None,
                     }
                 };
-                let size = if records::repeats(state, op) {
+                if let Some((low, ..)) = shown::spread(state, mem) {
+                    self.low = self.low.min(i32::try_from(low).unwrap_or(i32::MAX));
+                }
+                let size = if records::repeats(state, op).is_some() {
                     1
                 } else {
                     mem.size

@@ -7,6 +7,7 @@
 
 use iced_x86::{FlowControl, Mnemonic, OpAccess, Register};
 
+use super::notes::is_string;
 use crate::x86::{CodeSize, Instruction, MemoryOperand, OperandKind, Prefixes};
 
 /// Register indexes, in the order of `crate::x86::GprMask`.
@@ -164,8 +165,31 @@ pub(crate) enum Also {
     ReadsFlag,
     /// It is a `rep stosd`, which writes EAX as many times as ECX says.
     Fills,
+    /// It is any other string instruction that writes at EDI, which goes on after the element. A
+    /// repeated one, whose memory has no size, may write nothing.
+    Steps(Element),
     /// Its write to memory may not happen. No instruction does this and reads such a flag.
     MayStore,
+}
+
+impl Also {
+    /// The size of an element that a string instruction writes at EDI, 0 for any other.
+    pub(crate) fn step(self) -> u8 {
+        match self {
+            Self::Fills | Self::Steps(Element::Dword) => 4,
+            Self::Steps(Element::Word) => 2,
+            Self::Steps(Element::Byte) => 1,
+            Self::Nothing | Self::ReadsFlag | Self::MayStore => 0,
+        }
+    }
+}
+
+/// An element of a string instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Element {
+    Byte,
+    Word,
+    Dword,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -635,6 +659,13 @@ fn generic(instruction: &Instruction) -> Op {
         (Mnemonic::Sub, [_, by]) => immediate(by.kind).wrapping_neg(),
         _ => 0,
     };
+    let at_edi = store.is_some_and(|mem| mem.base == EDI);
+    let element = match instruction.memory_size.size() {
+        _ if !at_edi || !is_string(instruction.mnemonic) => None,
+        1 => Some(Element::Byte),
+        2 => Some(Element::Word),
+        _ => Some(Element::Dword),
+    };
     Op::Generic {
         reads: access.read_gpr.0 as u8,
         writes: writes & full,
@@ -645,6 +676,8 @@ fn generic(instruction: &Instruction) -> Op {
             Also::Fills
         } else if access.read_flags & !iced_x86::RflagsBits::DF != 0 {
             Also::ReadsFlag
+        } else if let Some(element) = element {
+            Also::Steps(element)
         } else if may_store {
             Also::MayStore
         } else {
