@@ -32,6 +32,12 @@ fn joined(cells: &Cells, [before, routine, after]: [Part; 3]) -> (Part, u32) {
     (code, start)
 }
 
+/// Where the parts need the address of the routine.
+fn placed(cells: &Cells, parts: &dyn Fn(u32) -> [Part; 3]) -> [Part; 3] {
+    let [before, _, after] = parts(0);
+    parts(cells.start + size(&before) + size(&after) + 6)
+}
+
 fn made(parts: &dyn Fn(&Cells) -> [Part; 3]) -> Shapes {
     shapes(Kind::default(), |cells| joined(cells, parts(cells)).0)
 }
@@ -531,29 +537,19 @@ fn a_routine_that_has_the_object_in_the_stack_denies_its_class() {
 /// then writes by one of them is not known of the one that is read, and the answer names it.
 #[test]
 fn an_answer_names_what_the_write_of_a_routine_rests_on() {
-    // push esi; push edi; mov esi, eax; mov edi, eax
-    const BOTH: Code<'static> = Bytes(&[0x56, 0x57, 0x8b, 0xf0, 0x8b, 0xf8]);
-    // mov eax, esi and mov eax, edi
-    const ESI: Code<'static> = Bytes(&[0x8b, 0xc6]);
-    const EDI: Code<'static> = Bytes(&[0x8b, 0xc7]);
-    // pop edi; pop esi
-    const END: Code<'static> = Bytes(&[0x5f, 0x5e]);
     let made = |[by, read]: [Code<'static>; 2], field: bool, put: &dyn Fn(&Cells) -> Part| {
         self::made(&|cells| {
             let after = match field {
-                true => vec![read, FIELD, TABLE, BY_EDX, END],
-                false => vec![read, TABLE, BY_EDX, END],
+                true => vec![read, FIELD, TABLE, BY_EDX, POP_BOTH],
+                false => vec![read, TABLE, BY_EDX, POP_BOTH],
             };
             let put = with_return(&put(cells));
             let keeps = cells.start + size(&[BOTH, by]) + 10 + size(&after) + 1 + size(&put);
-            // push esi; a call; pop esi; ret
-            let keeper = [Bytes(&[0x56]), UNKNOWN_CALL, Bytes(&[0x5e]), RET];
-            let both = [&put[..], &keeper].concat();
+            let both = [&put[..], &KEEPER].concat();
             [vec![BOTH, Call(keeps), by], both, after]
         })
     };
-    const NAMES: [&str; 2] = ["abi-assumed", "abi-body-under-abi"];
-    for ways in [[ESI, EDI], [EDI, ESI]] {
+    for ways in [[BY_ESI, BY_EDI], [BY_EDI, BY_ESI]] {
         type Put = fn(&Cells) -> Part;
         let cases: [(bool, &[usize], Put, Put); 2] = [
             (
@@ -573,8 +569,7 @@ fn an_answer_names_what_the_write_of_a_routine_rests_on() {
             let named = |put: Put| {
                 let made = made(ways, field, &put);
                 assert_kept("under a name", classes, &made);
-                let seen = made.answer(&VcallOptions::default());
-                NAMES.map(|name| seen.assumed.contains(&name))
+                names(&made)
             };
             assert_eq!(named(other), [true; 2], "{field}");
             // What the object can have anyway changes nothing.
@@ -587,33 +582,375 @@ fn an_answer_names_what_the_write_of_a_routine_rests_on() {
     }
 }
 
-/// Two functions that differ only in what their routines write have each its own answer, before and
-/// after the other one.
+/// `push ebp; mov ebp, esp; push ecx; mov [ebp-4], eax`, `mov eax, [ebp-4]` and `leave`.
+const VARIABLE: Code<'static> = Bytes(&[0x55, 0x8b, 0xec, 0x51, 0x89, 0x45, 0xfc]);
+const AGAIN: Code<'static> = Bytes(&[0x8b, 0x45, 0xfc]);
+const LEAVE: Code<'static> = Bytes(&[0xc9]);
+/// `push esi; push edi; mov esi, eax; mov edi, eax`, `mov eax, esi`, `mov eax, edi` and
+/// `pop edi; pop esi`.
+const BOTH: Code<'static> = Bytes(&[0x56, 0x57, 0x8b, 0xf0, 0x8b, 0xf8]);
+const BY_ESI: Code<'static> = Bytes(&[0x8b, 0xc6]);
+const BY_EDI: Code<'static> = Bytes(&[0x8b, 0xc7]);
+const POP_BOTH: Code<'static> = Bytes(&[0x5f, 0x5e]);
+/// `push esi`, a call, `pop esi` and a return, which only tell that ESI stays.
+const KEEPER: [Code<'static>; 4] = [Bytes(&[0x56]), UNKNOWN_CALL, Bytes(&[0x5e]), RET];
+/// `mov ecx, [esp+4]`.
+const PUSHED: Code<'static> = Bytes(&[0x8b, 0x4c, 0x24, 4]);
+/// A routine that is not named and makes the call by the object that it receives. It is found by
+/// `push ebp; mov ebp, esp`.
+const CALLS: [Code<'static>; 4] = [
+    Bytes(&[0x55, 0x8b, 0xec]),
+    TABLE,
+    BY_EDX,
+    Bytes(&[0x5d, 0xc3]),
+];
+
+/// The routine receives the object by a load of its variable, and the function loads it again.
+#[test]
+fn a_routine_that_receives_what_a_variable_has_denies_its_class() {
+    let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made(parts));
+    let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[0, 1], &made(parts));
+    let last = || vec![AGAIN, TABLE, BY_EDX, LEAVE];
+    let first = |put: Part, load: &[Code<'static>]| {
+        [[&[VARIABLE], load].concat(), with_return(&put), last()]
+    };
+    denied("in eax", &|cells| {
+        first(put_at(&[], cells.vmts[2]), &[AGAIN])
+    });
+    denied("in edx", &|cells| {
+        // mov edx, [ebp-4]; the routine is mov dword [edx], address
+        let put = vec![Bytes(&[0xc7]), Address(2, cells.vmts[2])];
+        first(put, &[Bytes(&[0x8b, 0x55, 0xfc])])
+    });
+    denied("in a field", &|cells| {
+        let [before, routine, _] = first(put_at(&[8], cells.square), &[AGAIN]);
+        let after = vec![AGAIN, FIELD, TABLE, BY_EDX, LEAVE];
+        [before, routine, after]
+    });
+    kept("its own table", &|cells| {
+        first(put_at(&[], cells.vmts[0]), &[AGAIN])
+    });
+    kept("another object", &|cells| {
+        // mov eax, ecx
+        first(put_at(&[], cells.vmts[2]), &[Bytes(&[0x8b, 0xc1])])
+    });
+    // push ebp; mov ebp, esp; sub esp, 12; mov [ebp-8], eax; mov [ebp-12], ecx; lea eax, [ebp-4]
+    let open = Bytes(&[
+        0x55, 0x8b, 0xec, 0x83, 0xec, 12, 0x89, 0x45, 0xf8, 0x89, 0x4d, 0xf4, 0x8d, 0x45, 0xfc,
+    ]);
+    // An address of the frame got out, so nothing tells the value of the places below it.
+    let leaked = |cells: &Cells, load: &'static [u8], again: &'static [u8]| {
+        placed(cells, &|start| {
+            let put = with_return(&put_at(&[], cells.vmts[2]));
+            let before = vec![open, Call(start + size(&put)), Bytes(load)];
+            // mov eax, 1; ret
+            let both = [&put[..], &[Bytes(&[0xb8, 1, 0, 0, 0]), RET]].concat();
+            [before, both, vec![Bytes(again), TABLE, BY_EDX, LEAVE]]
+        })
+    };
+    // mov eax, [ebp-8] and mov eax, [ebp-12]
+    let (own, other): (&[u8], &[u8]) = (&[0x8b, 0x45, 0xf8], &[0x8b, 0x45, 0xf4]);
+    denied("by the place alone", &|cells| leaked(cells, own, own));
+    denied("with another place written after the load", &|cells| {
+        // mov eax, [ebp-8]; mov [ebp-12], edx
+        leaked(cells, &[0x8b, 0x45, 0xf8, 0x89, 0x55, 0xf4], own)
+    });
+    kept("another place", &|cells| leaked(cells, other, own));
+    kept("the object put in the place after the load", &|cells| {
+        // mov eax, [ebp-12]; mov edx, [ebp-8]; mov [ebp-12], edx
+        let load = &[0x8b, 0x45, 0xf4, 0x8b, 0x55, 0xf8, 0x89, 0x55, 0xf4];
+        leaked(cells, load, other)
+    });
+}
+
+/// Puts in the module of `made` a method of `TShape` that calls `routine` and then passes the object
+/// on to [`CALLS`], whose site it gives. `before` receives the addresses of the routine and of
+/// [`KEEPER`].
+fn pass_on(
+    made: &mut Shapes,
+    name: &str,
+    routine: &[Code<'static>],
+    (before, after): (&dyn Fn(u32, u32) -> Part, Code<'static>),
+) -> u32 {
+    let package = &mut made.package;
+    let (writes, _) = super::put(package, routine);
+    let (keeps, _) = super::put(package, &KEEPER);
+    package.align();
+    // Constants that end as no function does, so only the call says where the next one starts.
+    package.put(b"\x0bABCDEFGHIJK");
+    let (calls, site) = super::put(package, &CALLS);
+    let code = [&before(writes, keeps)[..], &[Call(calls), after, RET]].concat();
+    let (start, _) = super::put(package, &code);
+    package.export(name, start);
+    site
+}
+
+/// A module with nothing but the classes, and their addresses.
+fn empty() -> (Shapes, Cells) {
+    let own = std::cell::Cell::new(Cells::default());
+    let made = made(&|cells| {
+        own.set(*cells);
+        [vec![], vec![RET], vec![TABLE, BY_EDX]]
+    });
+    (made, own.get())
+}
+
+/// `push ebx; mov ebx, eax; push eax; the routine; pop ecx; mov eax, ebx`, and the routine.
+fn pushed(writes: u32) -> Part {
+    let (push, pop) = (Bytes(&[0x50]), Bytes(&[0x59]));
+    vec![SAVE, push, Call(writes), pop, BACK]
+}
+fn by_stack(table: u32) -> Part {
+    vec![PUSHED, Bytes(&[0xc7]), Address(1, table), RET]
+}
+
+/// The call by the table is in a routine that receives the object and declares nothing of it.
+#[test]
+fn an_object_that_is_passed_on_keeps_no_class_that_a_routine_changed() {
+    const NAME: &str = "@App@TShape@Draw$qqrv";
+    let by_register = |table| with_return(&put_at(&[], table));
+    let both = |writes, keeps| vec![BOTH, Call(keeps), BY_ESI, Call(writes), BY_EDI];
+    // The call of KEEPER may be of any routine, so not every caller of the last one is known.
+    for (is_other, missing, are_named) in
+        [(true, "object-type", true), (false, "every-caller", false)]
+    {
+        let (mut made, cells) = empty();
+        let table = cells.vmts[if is_other { 2 } else { 0 }];
+        let parts: (&dyn Fn(u32, u32) -> Part, _) = (&|writes, _| pushed(writes), POP);
+        let site = pass_on(&mut made, NAME, &by_stack(table), parts);
+        let seen = one(&[&made.package.build()], site, &VcallOptions::default());
+        assert_eq!(seen.missing, [missing]);
+
+        let (mut made, _) = empty();
+        let site = pass_on(&mut made, NAME, &by_register(table), (&both, POP_BOTH));
+        let seen = one(&[&made.package.build()], site, &VcallOptions::default());
+        assert_eq!(seen.missing, ["every-caller"]);
+        let named = NAMES.map(|name| seen.assumed.contains(&name));
+        assert_eq!(named == [true; 2], are_named);
+    }
+
+    // In both orders.
+    let (mut made, cells) = empty();
+    let sites = [("Draw", cells.vmts[2]), ("Fill", cells.vmts[0])].map(|(name, table)| {
+        let name = format!("@App@TShape@{name}$qqrv");
+        let parts: (&dyn Fn(u32, u32) -> Part, _) = (&|writes, _| pushed(writes), POP);
+        pass_on(&mut made, &name, &by_stack(table), parts)
+    });
+    let file = made.package.build();
+    let missing = |sites: &[u32]| {
+        let answers = ask(&[&file], sites, &VcallOptions::default()).answers;
+        let missing = answers.into_iter().map(|answer| answer.unwrap().missing);
+        missing.collect::<Vec<_>>().concat()
+    };
+    let [first, second] = sites;
+    assert_eq!(missing(&[first, second]), ["object-type", "every-caller"]);
+    assert_eq!(missing(&[second, first]), ["every-caller", "object-type"]);
+}
+
+const NAMES: [&str; 2] = ["abi-assumed", "abi-body-under-abi"];
+
+fn names(made: &Shapes) -> [bool; 2] {
+    let seen = made.answer(&VcallOptions::default());
+    NAMES.map(|name| seen.assumed.contains(&name))
+}
+
+/// A word of the frame rests on more than a register does after a call. The routine that has the
+/// object there denies nothing of the one in the register, and the answer names what the word needs.
+#[test]
+fn an_answer_names_what_the_word_that_a_routine_reads_rests_on() {
+    let made = |table: fn(&Cells) -> u32| {
+        self::made(&|cells| {
+            placed(cells, &|start| {
+                // mov ecx, [esp+4]; mov dword [ecx], address
+                let put = [PUSHED, Bytes(&[0xc7]), Address(1, table(cells)), RET];
+                let keeps = Call(start + size(&put));
+                // push esi; mov esi, eax; push eax
+                let before = vec![Bytes(&[0x56, 0x8b, 0xf0, 0x50]), keeps];
+                // pop ecx; mov eax, esi; the site; pop esi
+                let after = vec![Bytes(&[0x59]), BY_ESI, TABLE, BY_EDX, Bytes(&[0x5e])];
+                [before, [&put[..], &KEEPER].concat(), after]
+            })
+        })
+    };
+    for (table, is_named) in [
+        ((|cells| cells.vmts[2]) as fn(&Cells) -> u32, true),
+        (|cells| cells.vmts[0], false),
+    ] {
+        let made = made(table);
+        assert_kept("in a register", &[0, 1], &made);
+        let seen = made.answer(&VcallOptions::default());
+        assert_eq!(seen.assumed.contains(&"private-locals"), is_named);
+        let refused = made.answer(&refusing(&["private-locals"]));
+        assert_eq!(refused.level == "candidate", is_named);
+    }
+}
+
+/// What the function writes itself by the other register is not known of the one that it reads by
+/// either.
+#[test]
+fn an_answer_names_what_the_write_of_the_function_rests_on() {
+    type At = fn(&Cells) -> u32;
+    type Case = (
+        &'static [usize],
+        &'static [Code<'static>],
+        fn(u32) -> Part,
+        At,
+        At,
+    );
+    // mov dword [esi], address and mov dword [esi+8], address
+    let cases: [Case; 2] = [
+        (
+            &[0, 1],
+            &[],
+            |at| vec![Bytes(&[0xc7]), Address(6, at)],
+            |cells| cells.vmts[2],
+            |cells| cells.vmts[0],
+        ),
+        (
+            &[2],
+            &[FIELD],
+            |at| vec![Bytes(&[0xc7, 0x46]), Address(8, at)],
+            |cells| cells.square,
+            |cells| cells.other,
+        ),
+    ];
+    for (classes, field, put, other, own) in cases {
+        let made = |at: At| {
+            self::made(&|cells| {
+                let load = [&[BY_EDI], field, &[TABLE, BY_EDX, POP_BOTH]].concat();
+                [vec![BOTH], KEEPER.to_vec(), [put(at(cells)), load].concat()]
+            })
+        };
+        let wrong = made(other);
+        assert_kept("by the other register", classes, &wrong);
+        assert_eq!(names(&wrong), [true; 2]);
+        for name in NAMES {
+            assert_eq!(
+                wrong.answer(&refusing(&[name])).level,
+                "candidate",
+                "{name}"
+            );
+        }
+        assert_ne!(names(&made(own)), [true; 2]);
+    }
+}
+
+/// What the function puts itself in a field of an object that is known to be the same denies nothing
+/// and is not named.
+#[test]
+fn a_field_that_the_function_puts_in_a_known_object_keeps_the_answer() {
+    let made = made(&|cells| {
+        // mov dword [ebx+8], address; mov eax, [ebx+8]
+        let put = [Bytes(&[0xc7, 0x43]), Address(8, cells.square)];
+        let load = [Bytes(&[0x8b, 0x43, 8]), TABLE, BY_EDX, POP];
+        [vec![SAVE], vec![RET], [&put[..], &load].concat()]
+    });
+    assert_kept("by one register", &[2], &made);
+    assert_eq!(names(&made), [false; 2]);
+}
+
+/// One way puts another table and the other one the table of the class. The answer is the same
+/// whichever comes first.
+#[test]
+fn the_names_of_an_answer_do_not_depend_on_the_order_of_the_ways() {
+    let made = |tables: fn(&Cells) -> [u32; 2], is_first: bool| {
+        self::made(&|cells| {
+            placed(cells, &|start| {
+                let puts = tables(cells).map(|table| with_return(&put_at(&[], table)));
+                let keeps = start + size(&puts[0]) + size(&puts[1]);
+                // test ebx, ebx; je or jne to the second call; a call; jmp past it; a call
+                let jump = if is_first { 0x74 } else { 0x75 };
+                let ways: &'static [u8] = match jump {
+                    0x74 => &[0x85, 0xdb, 0x74, 7],
+                    _ => &[0x85, 0xdb, 0x75, 7],
+                };
+                let before = vec![
+                    BOTH,
+                    Call(keeps),
+                    BY_ESI,
+                    Bytes(ways),
+                    Call(start + size(&puts[0])),
+                    Bytes(&[0xeb, 5]),
+                ];
+                let after = vec![BY_EDI, TABLE, BY_EDX, POP_BOTH];
+                [before, [&puts[0][..], &puts[1], &KEEPER].concat(), after]
+            })
+        })
+    };
+    for is_first in [true, false] {
+        for tables in [
+            (|cells| [cells.vmts[2], cells.vmts[0]]) as fn(&Cells) -> [u32; 2],
+            |cells| [cells.vmts[0], cells.vmts[2]],
+        ] {
+            let made = made(tables, is_first);
+            assert_kept("on one way", &[0, 1], &made);
+            assert_eq!(names(&made), [true; 2]);
+        }
+        let own = made(|cells| [cells.vmts[0], cells.vmts[1]], is_first);
+        assert_ne!(names(&own), [true; 2]);
+    }
+}
+
+/// Two functions that differ only in what is written have each its own answer, before and after the
+/// other one, for each way to find the write.
 #[test]
 fn the_answer_after_a_routine_does_not_depend_on_the_other_sites() {
-    let mut made = made(&|cells| {
-        let put = put_at(&[], cells.vmts[2]);
-        [
-            vec![SAVE],
-            with_return(&put),
-            vec![BACK, TABLE, BY_EDX, POP],
-        ]
-    });
-    let (table, first) = (made.shape.vmt, made.site);
-    let (own, _) = super::put(&mut made.package, &with_return(&put_at(&[], table)));
-    let code = [SAVE, Call(own), BACK, TABLE, BY_EDX, POP, RET];
-    let (start, second) = super::put(&mut made.package, &code);
-    made.package.export("@App@TShape@Draw$qqrv", start);
-    let file = made.package.build();
-    let levels = |sites: &[u32]| {
-        let answers = ask(&[&file], sites, &VcallOptions::default()).answers;
-        let levels = answers.into_iter().map(|answer| answer.unwrap().level);
-        levels.collect::<Vec<_>>()
-    };
-    assert_eq!(levels(&[first]), ["candidate"]);
-    assert_eq!(levels(&[second]), ["conditional"]);
-    assert_eq!(levels(&[first, second]), ["candidate", "conditional"]);
-    assert_eq!(levels(&[second, first]), ["conditional", "candidate"]);
+    /// The parts by what is written.
+    type Form = fn(u32) -> [Part; 3];
+    type At = fn(&Cells) -> [u32; 2];
+    let tables: At = |cells| [cells.vmts[2], cells.vmts[0]];
+    let fields: At = |cells| [cells.square, cells.other];
+    let forms: [(&str, At, Form); 4] = [
+        ("a register", tables, |at| {
+            let after = vec![BACK, TABLE, BY_EDX, POP];
+            [vec![SAVE], with_return(&put_at(&[], at)), after]
+        }),
+        ("a variable", tables, |at| {
+            let after = vec![AGAIN, TABLE, BY_EDX, LEAVE];
+            let put = with_return(&put_at(&[], at));
+            [vec![VARIABLE, AGAIN], put, after]
+        }),
+        ("the stack", tables, |at| {
+            // push eax; the routine; pop ecx; mov eax, ebx
+            let put = vec![PUSHED, Bytes(&[0xc7]), Address(1, at), RET];
+            let after = vec![Bytes(&[0x59]), BACK, TABLE, BY_EDX, POP];
+            [vec![SAVE, Bytes(&[0x50])], put, after]
+        }),
+        ("a field by another register", fields, |at| {
+            // mov dword [esi+8], address
+            let put = [Bytes(&[0xc7, 0x46]), Address(8, at), BY_EDI, FIELD];
+            let after = [&put[..], &[TABLE, BY_EDX, POP_BOTH]].concat();
+            [vec![BOTH], KEEPER.to_vec(), after]
+        }),
+    ];
+    for (name, values, form) in forms {
+        let own = std::cell::Cell::new(0);
+        let mut made = made(&|cells| {
+            let [other, same] = values(cells);
+            own.set(same);
+            form(other)
+        });
+        let first = made.site;
+        let [before, routine, after] = form(own.get());
+        let (start, _) = super::put(&mut made.package, &routine);
+        let code = [&before[..], &[Call(start)], &after, &[RET]].concat();
+        let (function, second) = super::put(&mut made.package, &code);
+        made.package.export("@App@TShape@Draw$qqrv", function);
+        let file = made.package.build();
+        let seen = |sites: &[u32]| {
+            let answers = ask(&[&file], sites, &VcallOptions::default()).answers;
+            let seen = answers.into_iter().map(|answer| {
+                let seen = answer.unwrap();
+                (seen.level, NAMES.map(|name| seen.assumed.contains(&name)))
+            });
+            seen.collect::<Vec<_>>()
+        };
+        let (other, own) = (seen(&[first])[0], seen(&[second])[0]);
+        assert_ne!(other, own, "{name}");
+        assert_eq!(own.0, "conditional", "{name}");
+        assert_eq!(seen(&[first, second]), [other, own], "{name}");
+        assert_eq!(seen(&[second, first]), [own, other], "{name}");
+    }
 }
 
 /// The work can end anywhere, and the answer then says so and is never the one that the routine
@@ -634,15 +971,17 @@ fn a_quota_in_the_search_of_what_a_routine_writes_is_told() {
         [vec![SAVE], with_return(&put), last]
     });
     let stack = made(&|cells| {
-        // push eax; the routine has it in [esp+4]; pop eax
-        let put = [
-            Bytes(&[0x8b, 0x4c, 0x24, 4, 0xc7]),
-            Address(1, cells.vmts[2]),
-        ];
-        let last = vec![Bytes(&[0x58]), TABLE, BY_EDX];
-        [vec![Bytes(&[0x50])], with_return(&put), last]
+        // push eax; the routine; pop ecx; mov eax, ebx
+        let put = [PUSHED, Bytes(&[0xc7]), Address(1, cells.vmts[2])];
+        let last = vec![Bytes(&[0x59]), BACK, TABLE, BY_EDX, POP];
+        [vec![SAVE, Bytes(&[0x50])], with_return(&put), last]
     });
-    for made in [table, field, stack] {
+    let variable = made(&|cells| {
+        let put = with_return(&put_at(&[], cells.vmts[2]));
+        let last = vec![AGAIN, TABLE, BY_EDX, LEAVE];
+        [vec![VARIABLE, AGAIN], put, last]
+    });
+    for made in [table, field, stack, variable] {
         let file = made.package.build();
         let run = |session_work| {
             let mut limits = CfgLimits::for_budget(&Budget::default(), 1 << 20);

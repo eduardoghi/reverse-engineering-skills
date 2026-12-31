@@ -1072,8 +1072,10 @@ impl Solution {
                     ends: &end,
                 };
                 let asked = |at: usize| {
-                    let va = points.vas[points.asked[at].point as usize];
-                    (va.0 - image.image_base().0) as u32
+                    let one = &points.asked[at];
+                    let va = points.vas[one.point as usize];
+                    let reg = (!one.after).then_some(one.reg);
+                    ((va.0 - image.image_base().0) as u32, reg)
                 };
                 let run = close::close(
                     &read,

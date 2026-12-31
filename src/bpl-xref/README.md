@@ -928,13 +928,28 @@ when the file has there the table of a class that the field cannot have. The fil
 that object is when the module is loaded, so this denies a class and never gives one.
 
 A routine can also have the object in a word of the frame of the function, which it reads as a stack
-argument. What it leaves there for certain, the table or a field, counts when the function reads it
-after the call in the same block, with no write between the two. The object then was loaded from that
-same word after the call, or the word had the value of the register that the function reads by. All
-that tells this has to be among what the object rests on, as above. A routine that writes by
-another register or on some paths only is not seen, nor is one that puts one of two tables by the
-path, one that fills a field with a write wider than a dword, or one whose word is a copy of a place
-that the dataflow lost.
+argument, or in EAX or EDX by a load of a variable. What it leaves there for certain, the table or a
+field, counts when the function has the object after the call in the same block, with no write
+between the two, to read it or to pass it on to another routine. The object then was loaded after
+the call from the place that the routine got it from, or both have one value. All that tells this
+has to be among what the object rests on, as above.
+
+The same holds for what the function writes itself by another register. It denies nothing by a
+hypothesis that the object does not rest on, and the answer names that one. An answer names it too
+when only one of the ways to the read has such a write. A number that the function puts in a field
+of what is known to be the same object denies nothing and has no name, since what creates the object
+of that address may have changed its table.
+
+These writes of a routine are not seen, and the class stays under `known-addresses`, or
+`published-field` for a field:
+
+- one by another register, one on some paths only, and one of two tables by the path;
+- one that fills a field with a write wider than a dword;
+- one through a copy of a place that the dataflow lost;
+- one of an object that the routine gets from a variable of the module;
+- one through the address of a variable that the routine receives, or through the frame of the
+  function that a nested routine receives, when the function then reads by a register. Compilers
+  make these two. When the function reads the variable again, the object has no class.
 
 An object that the function puts in a published field denies the class of the field only when the
 function also wrote its table, since what created the object may have changed that. The load has to

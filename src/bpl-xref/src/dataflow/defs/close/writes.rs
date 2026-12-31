@@ -10,16 +10,17 @@
 //! that is not known to be of another place. One that puts a number is given too, since that may
 //! leave no table of the class wherever it is. A routine that writes nothing in memory changes
 //! none, and what one leaves for certain in what it receives is a write of the call. When it has
-//! the object in a word of the frame, that only counts for a read just after it. Another part of
-//! the same object is another place. So is one of the frame below what the caller has, unless the
-//! object can be there, which one of an entry of the function is not, nor any other one while no
-//! address of the frame got out. Two registers have one object when one definition gives both. An
-//! object can also have been in a place of the frame or have had a number added once. The object of
-//! a load is also what an earlier load of that place got, when nothing between them may have
-//! changed it. Each way can have an earlier load of its own. What the last write before the load of
-//! a fixed address or of a field left there, in one block, is what the load gets.
+//! the object by a place of the frame, that only counts for who has the object just after it.
+//! Another part of the same object is another place. So is one of the frame below what the caller
+//! has, unless the object can be there, which one of an entry of the function is not, nor any other
+//! one while no address of the frame got out. Two registers have one object when one definition
+//! gives both. An object can also have been in a place of the frame or have had a number added
+//! once. The object of a load is also what an earlier load of that place got, when nothing between
+//! them may have changed it. Each way can have an earlier load of its own. What the last write
+//! before the load of a fixed address or of a field left there, in one block, is what the load
+//! gets.
 //!
-//! No hypothesis counts here, since what one gives cannot deny another one. What a routine leaves
+//! No hypothesis counts here, since what one gives cannot deny another one. What is written
 //! under one that the object does not rest on is given apart ([`WrittenValue::Supposed`]). After a
 //! call that is only supposed to keep a register, a write through it is of the object of the reader
 //! when nothing changed the register between the two. Both have the same value then, whatever it
@@ -33,9 +34,9 @@
 use std::cell::Cell;
 
 use super::{
-    BinOp, Closing, DefSite, Definitions, Effect, Gpr, HypothesisSet, Id, Kind, Mem, NO_REG, Op,
-    Origin, PLACES, Part, Reaching, Read, Segment, Src, State, UNREAD, Value, of_frame, operation,
-    reads_of, spend, step_work, transfer,
+    BinOp, Closing, DefSite, Defined, Definitions, Effect, Gpr, HypothesisSet, Id, Kind, Mem,
+    NO_REG, Op, Origin, PLACES, Part, Reaching, Read, Segment, Src, State, UNREAD, Value, of_frame,
+    operation, reads_of, spend, step_work, transfer,
 };
 use crate::cfg::search_work;
 use crate::dataflow::domain::{EAX, EBP, ECX, EDX, ESP, GPRS};
@@ -82,8 +83,8 @@ pub enum WrittenValue {
     Later { number: u32, size: u8 },
     /// Something of the function writes in a way that is not followed, and may have written there.
     Lost,
-    /// The routine of a call leaves this number there if these hold, and the object of the reader
-    /// does not rest on them all. One hypothesis denies no other, so it is not known.
+    /// This number is written there if these hold, by the function or by a routine that it calls,
+    /// and the object of the reader does not rest on them all. One hypothesis denies no other, so it is not known.
     Supposed { number: u32, needs: HypothesisSet },
     /// This number is written, on some way, over the first dword of what a place of the frame has,
     /// which may be the object.
@@ -120,7 +121,8 @@ pub(crate) struct FirstDwords {
     /// Whether it gets what EBP has, and EBP what another one than ESP has.
     by_frame: bool,
     moves_frame: bool,
-    /// Whether a routine that it calls leaves a number in what it receives in EAX, EDX or the stack.
+    /// Whether [`Read::find_changed`] has something to look for. That is a number that a routine
+    /// that it calls leaves in what it receives, or what it puts itself in a field.
     pub(super) is_changed: bool,
 }
 
@@ -168,6 +170,7 @@ impl FirstDwords {
         if mem.size == 0 || !happens(op) {
             return;
         }
+        self.is_changed |= matches!(op, Op::Store { .. }) && mem.size == 4 && mem.disp != 0;
         self.based.add(at);
         let Some((_, disp)) = based(&mem) else {
             // What the index adds is only known later.
@@ -218,12 +221,31 @@ fn number_left(summary: &CallSummary, disp: i32) -> Option<(usize, u32)> {
     }
 }
 
-/// The number that a routine leaves in an object if `needs` hold, where the reader has it by what
+/// The number that is written in an object if `needs` hold, where the reader has it by what
 /// `rests` says.
 fn left_under(number: u32, needs: HypothesisSet, rests: HypothesisSet) -> WrittenValue {
     match needs.is_subset(rests) {
         true => WrittenValue::Address(number),
         false => WrittenValue::Supposed { number, needs },
+    }
+}
+
+/// What a write goes through.
+#[derive(Clone, Copy, Debug)]
+enum Holder {
+    /// The word of the frame that is this argument of the routine of a call, by its distance from
+    /// the ESP of the entry.
+    Word(i32),
+    /// This one of the two registers that are read at the write.
+    Read(usize),
+}
+
+/// The number that the routine of a call leaves at `disp` of what its base has.
+fn left_at(summary: &CallSummary, disp: i32) -> Option<u32> {
+    let mut writes = summary.left.writes().iter();
+    match writes.find(|write| write.disp == disp)?.value? {
+        Put::Number(number) => Some(number),
+        Put::Received(..) => None,
     }
 }
 
@@ -563,8 +585,9 @@ pub(super) struct Room {
     /// The operations of the blocks looked at that write only below what the caller has, and the
     /// part of each block there.
     own: Vec<(u32, Apart)>,
-    /// The call that ended the search and what it takes for it to be the last write.
-    supposed: Option<(u32, HypothesisSet)>,
+    /// The writes that a way got to and that are of the object only if something else holds, each
+    /// with its number and with that.
+    supposed: Vec<(u32, u32, HypothesisSet)>,
     /// The writes after them that can be anywhere, each with its number and in how many bytes.
     later: Vec<(u32, u32, u8)>,
     looked: Vec<(u32, u32)>,
@@ -625,6 +648,8 @@ impl Read<'_> {
     /// to the list what tells where.
     pub(super) fn find_writes(
         &self,
+        found: &[Option<Defined>],
+        asked: &dyn Fn(usize) -> (u32, Option<Gpr>),
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
@@ -633,7 +658,7 @@ impl Read<'_> {
             return Ok(());
         }
         if self.program.first_dwords.is_changed {
-            self.find_changed(closing, meter)?;
+            self.find_changed(found, asked, closing, meter)?;
         }
         let (listed, has_more) = self.program.first_dwords.list();
         let rest = match listed.last() {
@@ -1317,18 +1342,17 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
-        if !ways.find(op, base, meter)? {
-            if let Some((op, needs)) = ways.room.supposed
-                && let Some((_, number)) = self.table_left(op as usize)
-            {
-                let written = Written {
-                    to,
-                    at: Va(self.base + u64::from(self.program.sites[op as usize])),
-                    value: WrittenValue::Supposed { number, needs },
-                };
-                let budget = meter.budget.parent_mut();
-                budget.push(&mut closing.written, written)?;
-            }
+        let is_found = ways.find(op, base, meter)?;
+        for &(op, number, needs) in &ways.room.supposed {
+            let written = Written {
+                to,
+                at: Va(self.base + u64::from(self.program.sites[op as usize])),
+                value: WrittenValue::Supposed { number, needs },
+            };
+            let budget = meter.budget.parent_mut();
+            budget.push(&mut closing.written, written)?;
+        }
+        if !is_found {
             let is_lost = closing.is_lost || ways.is_by_index(base, meter)?;
             let lost = is_lost.then_some(WrittenValue::Lost);
             let tables = closing.tables.iter().copied().map(WrittenValue::Elsewhere);
@@ -1532,11 +1556,13 @@ impl Read<'_> {
         number_left(self.program.summaries.get(summary as usize)?, 0)
     }
 
-    /// Finds the loads of the list that get from an object the number that a routine left there. A
-    /// routine that has the object in a register and writes its table is found with the other
-    /// writes.
+    /// Finds the readers of an object that get from it the number that was written there just before.
+    /// A write of the table through a register with the definition of the reader is found with the
+    /// other ones.
     fn find_changed(
         &self,
+        found: &[Option<Defined>],
+        asked: &dyn Fn(usize) -> (u32, Option<Gpr>),
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
@@ -1545,94 +1571,166 @@ impl Read<'_> {
             let (site, origin) = closing.origins[at];
             if let Origin::Load { base, disp } = origin
                 && let Some(op) = self.op_of(site, meter)?
-                && let Some((call, value)) = self.left_before(op, (&base, disp), closing, meter)?
+                && let Op::Move {
+                    src: Src::Load(mem),
+                    ..
+                } = &self.program.ops[op]
+                && let Some((reg, _)) = based(mem)
             {
                 let to = match disp {
-                    0 if self.table_left(call).is_none() => Reader::Load(site),
+                    0 => Reader::Load(site),
                     _ => Reader::Field(site),
                 };
-                let written = Written {
-                    to,
-                    at: Va(self.base + u64::from(self.program.sites[call])),
-                    value,
+                self.note_changed(to, (op, reg, &base), disp, closing, meter)?;
+            }
+        }
+        for (at, found) in found.iter().enumerate() {
+            meter.charge(1)?;
+            if let Some(found) = found
+                && let (rva, Some(reg)) = asked(at)
+            {
+                let base = Reaching {
+                    from: found.definitions,
+                    values: found.values,
                 };
-                let budget = meter.budget.parent_mut();
-                budget.push(&mut closing.written, written)?;
+                let op = self.op_at(rva, meter)?;
+                let to = Reader::Asked(at as u32);
+                self.note_changed(to, (op, reg, &base), 0, closing, meter)?;
             }
         }
         Ok(())
     }
 
-    /// The call whose routine left a number at `disp` of the object of `base`, with the number, when it
-    /// is in the block of the load `op` and nothing between the two writes in memory. What tells
-    /// that both have one object is all in what `base` rests on, as the answer is, or the number is
-    /// only supposed.
+    fn note_changed(
+        &self,
+        to: Reader,
+        reader: (usize, Gpr, &Reaching),
+        disp: i32,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        if let Some((at, value)) = self.left_before(reader, disp, closing, meter)? {
+            let at = Va(self.base + u64::from(self.program.sites[at]));
+            let budget = meter.budget.parent_mut();
+            budget.push(&mut closing.written, Written { to, at, value })?;
+        }
+        Ok(())
+    }
+
+    /// The write that left a number at `disp` of the object of the reader, with the number, when it
+    /// is in the block of the reader and nothing between the two writes in memory. It is of the
+    /// function or of a routine that it calls. What tells that both have one object is all in what
+    /// the object rests on, or the number is only supposed.
     fn left_before(
         &self,
-        op: usize,
-        (base, disp): (&Reaching, i32),
+        (op, reg, base): (usize, Gpr, &Reaching),
+        disp: i32,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Option<(usize, WrittenValue)>, Stop> {
         let program = self.program;
-        let first = program.blocks[self.block_of(op, meter)?].first_op as usize;
-        if !matches!(base.from, Definitions::One(_)) {
+        if op >= program.ops.len() || !matches!(base.from, Definitions::One(_)) {
             return Ok(None);
         }
+        let first = program.blocks[self.block_of(op, meter)?].first_op as usize;
         for at in (first..op).rev() {
             meter.charge(1)?;
             let before = &program.ops[at];
-            let summary = match *before {
+            let (holder, number) = match *before {
                 Op::Call { summary } if self.writes_nothing(summary) => continue,
-                Op::Call { summary } => program.summaries.get(summary as usize),
-                _ if left::touches(before) => None,
+                Op::Call { summary } => {
+                    let Some(summary) = program.summaries.get(summary as usize) else {
+                        return Ok(None);
+                    };
+                    meter.charge(summary.left.writes().len() as u64)?;
+                    let holder = match by_argument(summary) {
+                        Some(argument) => Some((Holder::Word(argument), left_at(summary, disp))),
+                        None => number_left(summary, disp)
+                            .map(|(which, number)| (Holder::Read(which), Some(number))),
+                    };
+                    let Some((holder, Some(number))) = holder else {
+                        return Ok(None);
+                    };
+                    (holder, Some(number))
+                }
+                _ if left::touches(before) => {
+                    let write = write_of(before).filter(|_| happens(before) && disp != 0);
+                    let is_there = |mem: &Mem| {
+                        let at = based(mem).filter(|(base, _)| ![EBP, ESP].contains(base));
+                        mem.size == 4 && at.is_some_and(|(_, at)| at == disp)
+                    };
+                    if !write.is_some_and(|(mem, _)| is_there(&mem)) {
+                        return Ok(None);
+                    }
+                    (Holder::Read(0), None)
+                }
                 _ => continue,
             };
-            let Some(summary) = summary else {
-                return Ok(None);
-            };
-            meter.charge(summary.left.writes().len() as u64)?;
-            if let Some(argument) = by_argument(summary) {
-                let mut writes = summary.left.writes().iter();
-                let number = writes.find(|write| write.disp == disp);
-                let Some(Put::Number(number)) = number.and_then(|write| write.value) else {
-                    return Ok(None);
-                };
-                let same = self.has_argument((at, argument), (op, base), closing, meter)?;
-                return Ok(same.map(|(needs, rests)| (at, left_under(number, needs, rests))));
+            let mut same = None;
+            if let Holder::Read(which) = holder {
+                let given = self.look(at, closing, meter)?[which];
+                if given.from == base.from {
+                    if disp == 0 {
+                        return Ok(None);
+                    }
+                    same = Some((given.values, base.values));
+                }
             }
-            let Some((which, number)) = number_left(summary, disp) else {
+            if same.is_none() {
+                same = self.shares((at, holder), (op, reg, base), closing, meter)?;
+            }
+            let Some((needs, rests)) = same else {
                 return Ok(None);
             };
-            let given = self.look(at, closing, meter)?[which];
-            let value = left_under(number, given.values, base.values);
-            return Ok((given.from == base.from).then_some((at, value)));
+            // What the function puts in a field that is known to be the same one denies nothing,
+            // since what creates the object may change its table later.
+            let number = match number {
+                None if needs.is_subset(rests) => None,
+                None => self.number_put(at, meter)?,
+                number => number,
+            };
+            return Ok(number.map(|number| (at, left_under(number, needs, rests))));
         }
         Ok(None)
     }
 
-    /// What it takes for the word of the frame that is the `argument` of the routine called at `call`
-    /// to have the object of `base`, which the load `op` of the same block reads, and what the
-    /// object rests on. It has it when the object was loaded from there after the call, or when both
-    /// have one value.
-    fn has_argument(
+    /// The dword that the store `op` puts, when the code gives it.
+    fn number_put(&self, op: usize, meter: &mut FlowMeter<'_, '_>) -> Result<Option<u32>, Stop> {
+        let block = self.block_of(op, meter)?;
+        let first = self.program.blocks[block].first_op as usize;
+        let mut number = None;
+        self.each_state(block, op + 1 - first, meter, |index, state, _| {
+            if index == op {
+                number = number_stored(&self.program.ops[op], state);
+            }
+            Ok(())
+        })?;
+        Ok(number.map(|(number, _)| number))
+    }
+
+    /// The load of a dword of the frame that gives `site`, with its place there.
+    fn loaded_by(
         &self,
-        (call, argument): (usize, i32),
-        (op, base): (usize, &Reaching),
-        closing: &Closing,
+        site: DefSite,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<(usize, Mem)>, Stop> {
+        let op = self.op_of(site, meter)?;
+        let loaded = op.and_then(|op| Some((op, of_frame(&self.program.ops[op])?)));
+        Ok(loaded.filter(|(_, mem)| mem.size == 4))
+    }
+
+    /// What it takes for what the write `write` goes through to be the object of the reader `op`,
+    /// which has it in `reg` in the same block, and what that object rests on. The two are one when
+    /// both were loaded from one place of the frame, the one of the reader after the write, or when
+    /// both have one value.
+    fn shares(
+        &self,
+        (write, holder): (usize, Holder),
+        (op, reg, base): (usize, Gpr, &Reaching),
+        closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Option<(HypothesisSet, HypothesisSet)>, Stop> {
-        let (
-            Definitions::One(site),
-            Op::Move {
-                src: Src::Load(mem),
-                ..
-            },
-        ) = (base.from, &self.program.ops[op])
-        else {
-            return Ok(None);
-        };
-        let Some((reg, _)) = based(mem) else {
+        let Definitions::One(site) = base.from else {
             return Ok(None);
         };
         meter.charge(closing.origins.len() as u64)?;
@@ -1642,46 +1740,83 @@ impl Read<'_> {
             Some((_, Origin::Stored { value, reach, .. })) => value.values.union(*reach),
             _ => HypothesisSet::EMPTY,
         });
-        let loaded = self.op_of(site, meter)?;
-        let loaded = loaded.and_then(|at| Some((at, of_frame(&self.program.ops[at])?)));
-        let loaded = loaded.filter(|(_, mem)| mem.size == 4);
-        let block = self.block_of(op, meter)?;
-        let first = self.program.blocks[block].first_op as usize;
-        let (mut word, mut given) = (None, None);
-        let (mut by_place, mut by_value) = (None, None);
-        let mut stack = HypothesisSet::EMPTY;
-        self.each_state(block, op + 1 - first, meter, |index, state, cx| {
-            if index == call {
-                let esp = state.reg(ESP);
-                stack = esp.hypotheses();
-                // The call puts the return address below it.
-                word = match esp.kind() {
-                    Kind::Entry { reg: ESP, delta } => delta
-                        .checked_sub(4)
-                        .and_then(|top| top.checked_add(argument)),
+        let after = self.loaded_by(site, meter)?.filter(|&(at, _)| at > write);
+        let (through, before) = match holder {
+            Holder::Word(_) => (None, None),
+            Holder::Read(which) => {
+                let read = reads_of(&self.program.ops[write]).map(|regs| regs[which]);
+                let before = match self.look(write, closing, meter)?[which].from {
+                    Definitions::One(site) => self.loaded_by(site, meter)?,
                     _ => None,
                 };
-                (cx.pay)(search_work(cx.keys.len()))?;
-                if let Some(slot) = word.and_then(|word| cx.keys.binary_search(&word).ok()) {
-                    given = Some(state.slot_paid(slot, cx.keys, &mut cx.pay)?);
+                (read, before.filter(|&(at, _)| at < write))
+            }
+        };
+        let sets = &self.solution.sets;
+        let block = self.block_of(op, meter)?;
+        let first = self.program.blocks[block].first_op as usize;
+        // The place of the frame that has the object, and what tells that.
+        let mut place: Option<(i32, HypothesisSet)> = None;
+        let mut given: Option<(Value, HypothesisSet)> = None;
+        let (mut by_place, mut by_value) = (None, None);
+        self.each_state(block, op + 1 - first, meter, |index, state, cx| {
+            let what = &self.program.ops[index];
+            let in_frame = |mem| match transfer::place(state, mem, sets) {
+                (transfer::Place::Frame(at), needs) => Some((at, needs)),
+                _ => None,
+            };
+            if index == write {
+                if let Holder::Word(argument) = holder {
+                    let esp = state.reg(ESP);
+                    // The call puts the return address below it.
+                    let word = match esp.kind() {
+                        Kind::Entry { reg: ESP, delta } => delta
+                            .checked_sub(4)
+                            .and_then(|top| top.checked_add(argument)),
+                        _ => None,
+                    };
+                    place = word.map(|word| (word, esp.hypotheses()));
+                    (cx.pay)(search_work(cx.keys.len()))?;
+                    if let Some(slot) = word.and_then(|word| cx.keys.binary_search(&word).ok()) {
+                        let value = state.slot_paid(slot, cx.keys, &mut cx.pay)?;
+                        given = Some((value, esp.hypotheses()));
+                    }
+                } else {
+                    given = through.map(|reg| (state.reg(reg), HypothesisSet::EMPTY));
                 }
-            } else if index > call
-                && let Some((at, mem)) = loaded
+            } else if index < write {
+                if let Some((at, mem)) = before
+                    && at == index
+                {
+                    place = in_frame(mem);
+                } else if let Some((at, needs)) = place
+                    && left::touches(what)
+                {
+                    // Only a write in another place of the frame keeps it there.
+                    let other = transfer::stored(what);
+                    let other = other.and_then(|mem| Some((in_frame(mem)?, mem.size)));
+                    place = other
+                        .filter(|&((to, _), size)| size != 0 && !reaches(to, size, at))
+                        .map(|((_, own), _)| (at, needs.union(own)));
+                }
+            } else if let Some((at, mem)) = after
                 && at == index
             {
-                let (place, needs) = transfer::place(state, mem, &self.solution.sets);
-                let is_one = matches!(place, transfer::Place::Frame(at) if Some(at) == word);
-                by_place = is_one.then(|| needs.union(stack));
-            } else if index == op
-                && let Some(given) = given
+                by_place = match (in_frame(mem), place) {
+                    (Some((at, needs)), Some((from, own))) if at == from => Some(needs.union(own)),
+                    _ => None,
+                };
+            }
+            if index == op
+                && let Some((given, needs)) = given
             {
                 let read = state.reg(reg);
                 let is_one = match given.kind() {
                     Kind::Entry { reg, .. } => reg != ESP,
                     kind => matches!(kind, Kind::Origin { .. }),
                 };
-                let needs = given.hypotheses().union(read.hypotheses());
-                by_value = (is_one && given.kind() == read.kind()).then(|| needs.union(stack));
+                let needs = needs.union(given.hypotheses()).union(read.hypotheses());
+                by_value = (is_one && given.kind() == read.kind()).then_some(needs);
             }
             Ok(())
         })?;
@@ -2131,7 +2266,7 @@ impl Ways<'_, '_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
         self.room.found.clear();
-        self.room.supposed = None;
+        self.room.supposed.clear();
         self.room.later.clear();
         self.room.through.clear();
         let near = (!read.values.is_of_the_frame()).then_some(op);
@@ -2226,17 +2361,14 @@ impl Ways<'_, '_> {
         object: &Object,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
-        if !self.back(block, op, step, object, meter)? {
-            return Ok(false);
-        }
+        // The other ways can still have a write that is only supposed.
+        let mut is_known = self.back(block, op, step, object, meter)?;
         while let Some((block, step)) = self.room.open.pop() {
             let last = &self.read.program.blocks[block];
             let end = (last.first_op + last.ops) as usize;
-            if !self.back(block, end, step, object, meter)? {
-                return Ok(false);
-            }
+            is_known &= self.back(block, end, step, object, meter)?;
         }
-        Ok(true)
+        Ok(is_known)
     }
 
     /// Goes back in `block` from before the operation at `end`, and on to the blocks before it
@@ -2318,9 +2450,7 @@ impl Ways<'_, '_> {
         step: Step,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
-        if block == self.read.program.entry as usize {
-            return Ok(false);
-        }
+        let mut is_known = block != self.read.program.entry as usize;
         meter.charge(search_work(self.room.before.len()))?;
         let first = self.room.before.partition_point(|&(to, ..)| {
             spend(1);
@@ -2333,7 +2463,8 @@ impl Ways<'_, '_> {
                 break;
             }
             if exceptional {
-                return Ok(false);
+                is_known = false;
+                continue;
             }
             let seen = &mut self.room.seen[from as usize * STEPS + step as usize];
             if std::mem::replace(seen, self.room.turn) != self.room.turn {
@@ -2341,11 +2472,8 @@ impl Ways<'_, '_> {
             }
         }
         // Nothing goes on to a handler or to a block that no way gets to.
-        Ok(self
-            .room
-            .before
-            .get(first)
-            .is_some_and(|&(to, ..)| to as usize == block))
+        let before = self.room.before.get(first);
+        Ok(is_known && before.is_some_and(|&(to, ..)| to as usize == block))
     }
 
     /// Whether the way goes on after `touch`, or ends there with the write that it needs.
@@ -2373,8 +2501,21 @@ impl Ways<'_, '_> {
                 return Ok(true);
             }
             if base != object.base || !self.is_same(touch, &place, object, meter)? {
-                if base == object.base && touch.sure && self.is_call(touch) {
-                    self.room.supposed = Some((touch.op, place.values));
+                if base == object.base && touch.sure && (place.disp, place.size) == (0, 4) {
+                    let number = match self.read.table_left(touch.op as usize) {
+                        Some((_, number)) => Some(number),
+                        None => {
+                            let number = self.apart(touch.op, meter)?.number;
+                            number
+                                .filter(|&(_, size)| size == 4)
+                                .map(|(number, _)| number)
+                        }
+                    };
+                    if let Some(number) = number {
+                        let one = (touch.op, number, place.values);
+                        let budget = meter.budget.parent_mut();
+                        budget.push(&mut self.room.supposed, one)?;
+                    }
                 }
                 return self.passes(touch.op, step, object, meter);
             }

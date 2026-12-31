@@ -381,11 +381,12 @@ impl Closing {
 }
 
 /// Fills `closing` with the definitions of `found` and all that they lead to, and then with what
-/// the function writes in the objects there. `asked` has the address of each question, as an RVA.
+/// the function writes in the objects there. `asked` has the address of each question, as an RVA,
+/// and its register when that is asked before the instruction there.
 pub(super) fn close(
     read: &Read<'_>,
     found: &[Option<Defined>],
-    asked: impl Fn(usize) -> u32,
+    asked: impl Fn(usize) -> (u32, Option<Gpr>),
     closing: &mut Closing,
     wants: &mut Wants<'_>,
     past: Option<&mut Past<'_>>,
@@ -408,7 +409,7 @@ pub(super) fn close(
         }
     }
     // What the writes add only says what they are, so nothing goes past a lost place for it.
-    read.find_writes(closing, meter)?;
+    read.find_writes(found, &asked, closing, meter)?;
     if !closing.touches.is_empty() {
         read.follow(&mut at, false, closing, wants, meter)?;
         read.list_written(&mut at, found, asked, closing, wants, meter)?;
@@ -423,7 +424,7 @@ impl Read<'_> {
         &self,
         at: &mut usize,
         found: &[Option<Defined>],
-        asked: impl Fn(usize) -> u32,
+        asked: impl Fn(usize) -> (u32, Option<Gpr>),
         closing: &mut Closing,
         wants: &mut Wants<'_>,
         meter: &mut FlowMeter<'_, '_>,
@@ -438,7 +439,7 @@ impl Read<'_> {
                 from: found.definitions,
                 values: found.values,
             });
-            (asked(at), read)
+            (asked(at).0, read)
         }));
         let mut asked = &questions[..];
         let mut from = 0;
