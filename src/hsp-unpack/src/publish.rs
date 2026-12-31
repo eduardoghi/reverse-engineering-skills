@@ -25,6 +25,10 @@ use windows as system;
 /// How many names are tried for one temporary file.
 const TRIES: u32 = 100;
 
+/// How many of them Windows can deny before that is taken as the answer of the folder.
+#[cfg(windows)]
+const DENIED_TRIES: u32 = 3;
+
 /// The folder that `extract` writes to.
 pub struct Folder {
     system: system::Folder,
@@ -132,12 +136,17 @@ fn create_free<T>(
     kind: &str,
     create: impl Fn(&str) -> io::Result<T>,
 ) -> io::Result<(String, T)> {
+    #[cfg(windows)]
+    let mut denied = 0;
     for _ in 0..TRIES {
         let number = next.get();
         next.set(number.wrapping_add(1));
         let name = temporary_name(number, kind);
         match create(&name) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            // The name can be of a file that was removed and is still open somewhere.
+            #[cfg(windows)]
+            Err(error) if system::is_denied(&error) && denied + 1 < DENIED_TRIES => denied += 1,
             done => return done.map(|file| (name, file)),
         }
     }

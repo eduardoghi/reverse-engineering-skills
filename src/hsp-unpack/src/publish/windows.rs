@@ -266,12 +266,20 @@ fn create_guard(folder: &Path, next: &Cell<u32>) -> io::Result<File> {
     Ok(guard)
 }
 
+/// Whether this is the answer of Windows itself, and not a refusal of the tool.
+pub fn is_denied(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+}
+
 /// Creates a temporary file with the owner and the access of `security`, or with what the folder
 /// gives where Windows takes no descriptor, as in a folder that denies the files in it the change of
-/// their list.
+/// their list, or when the name was denied only for a moment. The handle of the second one can't
+/// change its list. Who the folder lets do that could have opened it before, so it is of use only when
+/// it has the right list already.
 fn create_temporary(path: &Path, security: Option<&Security>, attributes: u32) -> io::Result<File> {
     let mut created = create_new(path, security, attributes);
-    let is_denied = |error: &io::Error| error.raw_os_error() == Some(ERROR_ACCESS_DENIED);
+    #[cfg(test)]
+    tests::deny_if_asked(path, &mut created);
     if security.is_some() && created.as_ref().is_err_and(is_denied) {
         created = create_new(path, None, attributes);
     }
@@ -299,7 +307,7 @@ fn give_list(file: &File, old: &Old) -> io::Result<bool> {
     #[cfg(test)]
     let given = tests::fail_if_asked("list", given);
     match given {
-        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) && !has_it() => Ok(false),
+        Err(error) if is_denied(&error) && !has_it() => Ok(false),
         // FAT can tell an access list and take none. What the file has is compared by `prepare`.
         Err(error) if !has_no_security(&error) => Err(not_kept(ACCESS, error)),
         _ => Ok(true),
@@ -558,7 +566,7 @@ mod tests {
     use win_security::accounts::{self, Account};
 
     use super::*;
-    use crate::publish::Folder as Output;
+    use crate::publish::{DENIED_TRIES, Folder as Output, temporary_name};
 
     thread_local! {
         /// What each temporary file of this test was created with.
@@ -583,6 +591,14 @@ mod tests {
                 Err(io::Error::from_raw_os_error(code))
             }
             _ => done,
+        }
+    }
+
+    /// Puts the denial that a test asks for in place of the creation of a file.
+    pub(super) fn deny_if_asked(path: &Path, created: &mut io::Result<File>) {
+        if fail_if_asked("descriptor", Ok(())).is_err() {
+            *created = Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED));
+            fs::remove_file(path).unwrap();
         }
     }
 
@@ -1259,6 +1275,66 @@ mod tests {
             names(&scratch.out),
             ["inherited", "other", "own", "protected"]
         );
+    }
+
+    #[test]
+    fn a_file_that_gets_the_list_of_the_folder_is_never_given_another() {
+        let scratch = Scratch::new("folder-list");
+        let old = scratch.old("old");
+        restrict(&old);
+        let security = security_at(&old);
+        let make = |name: &str| create_temporary(&scratch.out.join(name), Some(&security), 0);
+        let told = |file: &File| win_security::security(file).unwrap().unwrap();
+        // A new file with a descriptor has a handle that can give it a list.
+        let file = make("described").unwrap();
+        give_access(&file, &security).unwrap();
+        assert!(told(&file).is_same_access(&security));
+
+        FAILURE.set(Some(("descriptor", ERROR_ACCESS_DENIED)));
+        let file = make("plain").unwrap();
+        let given = told(&file);
+        assert!(!given.is_same_access(&security), "{given:?}");
+        let denied = give_access(&file, &security).unwrap_err();
+        assert!(is_denied(&denied), "{denied}");
+        assert_eq!(told(&file), given);
+        drop(file);
+
+        // So it is dropped for another one, which has the list of the old file from its creation.
+        CREATED.take();
+        FAILURE.set(Some(("descriptor", ERROR_ACCESS_DENIED)));
+        scratch.publish("old", "new").unwrap();
+        assert_eq!(CREATED.take().len(), 2);
+        assert_eq!((text_of(&old), security_at(&old)), ("new".into(), security));
+    }
+
+    #[test]
+    fn a_name_of_a_removed_file_that_is_still_open_is_passed_over() {
+        let scratch = Scratch::new("pending");
+        let folder = Folder::lock(fs::canonicalize(&scratch.out).unwrap(), &Cell::new(0)).unwrap();
+        // Two files that are removed once they are closed, by the older of the two ways.
+        let next = Cell::new(7);
+        let pending = [7, 8].map(|number| {
+            let path = scratch.out.join(temporary_name(number, "part"));
+            let file = create_new(&path, None, 0).unwrap();
+            discard(&file).unwrap();
+            (path, file)
+        });
+        for (path, _) in &pending {
+            assert!(is_denied(&create_new(path, None, 0).unwrap_err()));
+        }
+        let create = |name: &str| folder.create(name, None);
+        let (name, made) = create_free(&next, "part", create).unwrap();
+        assert_eq!(name, temporary_name(9, "part"));
+        drop((made, pending));
+
+        // The answer of a folder that takes no file comes after a few names.
+        let tried = Cell::new(0);
+        let done = create_free::<()>(&next, "part", |_| {
+            tried.set(tried.get() + 1);
+            Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+        });
+        assert!(is_denied(&done.unwrap_err()));
+        assert_eq!(tried.get(), DENIED_TRIES);
     }
 
     /// The new file gets the audit entries of the folder, which the old one lacks, and its list can't be
