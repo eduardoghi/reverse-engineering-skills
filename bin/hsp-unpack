@@ -2077,18 +2077,12 @@ def windows_api():
         ("kernel32", "CreateFileW", handle, text, dword, dword, pointer, dword, dword, handle),
         ("kernel32", "CloseHandle", boolean, handle),
         ("kernel32", "GetFinalPathNameByHandleW", dword, handle, wintypes.LPWSTR, dword, dword),
-        ("kernel32", "GetVolumeInformationByHandleW", boolean, handle, wintypes.LPWSTR, dword, pointer, pointer, pointer,
-         wintypes.LPWSTR, dword),
         ("kernel32", "GetFileInformationByHandleEx", boolean, handle, ctypes.c_int, pointer, dword),
         ("kernel32", "SetFileInformationByHandle", boolean, handle, ctypes.c_int, pointer, dword),
-        ("kernel32", "ReplaceFileW", boolean, text, text, text, dword, pointer, pointer),
-        ("kernel32", "MoveFileExW", boolean, text, text, dword),
-        ("kernel32", "DeleteFileW", boolean, text),
-        ("kernel32", "LocalFree", pointer, pointer),
-        ("advapi32", "GetSecurityInfo", dword, handle, ctypes.c_int, dword, pointer, pointer, pointer, pointer, pointer),
-        ("advapi32", "SetSecurityInfo", dword, handle, ctypes.c_int, dword, pointer, pointer, pointer, pointer),
-        ("advapi32", "SetSecurityDescriptorControl", boolean, pointer, wintypes.WORD, wintypes.WORD),
-        ("advapi32", "EqualSid", boolean, pointer, pointer),
+        ("kernel32", "SetFileTime", boolean, handle, pointer, pointer, pointer),
+        ("kernel32", "DeviceIoControl", boolean, handle, dword, pointer, dword, pointer, dword, pointer, pointer),
+        ("advapi32", "GetKernelObjectSecurity", boolean, handle, dword, pointer, dword, pointer),
+        ("advapi32", "SetKernelObjectSecurity", boolean, handle, dword, pointer),
     ):
         function = getattr(libraries[library], name)
         function.restype, function.argtypes = result, arguments
@@ -2097,24 +2091,183 @@ def windows_api():
 
 
 INVALID_HANDLE = 2 ** (8 * struct.calcsize("P")) - 1
-GENERIC_READ, GENERIC_WRITE, DELETE, WRITE_OWNER = 0x80000000, 0x40000000, 0x00010000, 0x00080000
+GENERIC_READ, GENERIC_WRITE, DELETE, READ_CONTROL, WRITE_DAC = 0x80000000, 0x40000000, 0x10000, 0x20000, 0x40000
 FILE_LIST_DIRECTORY, FILE_TRAVERSE, FILE_READ_ATTRIBUTES = 0x1, 0x20, 0x80
-SHARE_READ, SHARE_WRITE, SHARE_DELETE = 1, 2, 4
+SHARE_NONE, SHARE_READ, SHARE_WRITE, SHARE_DELETE = 0, 1, 2, 4
+SHARE_ALL = SHARE_READ | SHARE_WRITE | SHARE_DELETE
 CREATE_NEW, OPEN_EXISTING = 1, 3
-ATTRIBUTE_HIDDEN, ATTRIBUTE_SYSTEM, ATTRIBUTE_FOLDER, ATTRIBUTE_ARCHIVE = 0x2, 0x4, 0x10, 0x20
-ATTRIBUTE_NORMAL, ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_NOT_INDEXED, ATTRIBUTE_ENCRYPTED = 0x80, 0x400, 0x2000, 0x4000
+ATTRIBUTE_HIDDEN, ATTRIBUTE_SYSTEM, ATTRIBUTE_FOLDER = 0x2, 0x4, 0x10
+ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_COMPRESSED, ATTRIBUTE_NOT_INDEXED, ATTRIBUTE_ENCRYPTED = 0x400, 0x800, 0x2000, 0x4000
+KEPT_ATTRIBUTES = ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM | ATTRIBUTE_NOT_INDEXED
+# The attributes that a program can set in a file that is there. The others, such as compression, change in other ways.
+SETTABLE_ATTRIBUTES = 0x3127
 FLAG_OPEN_REPARSE_POINT, FLAG_BACKUP_SEMANTICS = 0x00200000, 0x02000000
-FILE_BASIC_INFO, FILE_ATTRIBUTE_TAG_INFO = 0, 9
-SE_FILE_OBJECT, OWNER_INFORMATION, DACL_INFORMATION, SE_DACL_PROTECTED = 1, 1, 4, 0x1000
-ERROR_INVALID_FUNCTION, ERROR_ACCESS_DENIED, ERROR_NOT_SUPPORTED = 1, 5, 50
-ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS, ERROR_INVALID_OWNER = 80, 183, 1307
-FILE_SUPPORTS_REPARSE_POINTS = 0x80
+FILE_BASIC_INFO, FILE_RENAME_INFO, FILE_DISPOSITION_INFO, FILE_STREAM_INFO = 0, 3, 4, 7
+FILE_ATTRIBUTE_TAG_INFO, FILE_RENAME_INFO_EX = 9, 22
+RENAME_REPLACE, RENAME_POSIX = 1, 2
+FSCTL_SET_COMPRESSION = 0x9C040
+ERROR_INVALID_FUNCTION, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_NOT_SUPPORTED = 1, 5, 38, 50
+ERROR_FILE_EXISTS, ERROR_INVALID_PARAMETER, ERROR_INSUFFICIENT_BUFFER, ERROR_ALREADY_EXISTS = 80, 87, 122, 183
+ERROR_MORE_DATA, ERROR_INVALID_OWNER, ERROR_PRIVILEGE_NOT_HELD = 234, 1307, 1314
+# What a file system says when it has no such thing, such as security or named streams.
+NOT_SUPPORTED_ERRORS = (ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED)
 # A name surrogate, such as a link or a junction, stands for another file. The other reparse points listed here are no
 # files. The rest, such as the files of OneDrive, are files.
 NAME_SURROGATE = 0x20000000
 REPARSE_KINDS = {0xA000000C: "a symbolic link", 0xA000001D: "a symbolic link", 0xA0000003: "a junction",
                  0x8000001B: "an app execution alias", 0x80000023: "a socket", 0x80000024: "a pipe",
                  0x80000025: "a device", 0x80000026: "a device"}
+
+# The marks of a security descriptor in the self-relative form, which [MS-DTYP] 2.4.6 lays out, and of its entries.
+SE_DACL_PRESENT, SE_SACL_PRESENT, SE_DACL_AUTO_INHERIT_REQ = 0x4, 0x10, 0x100
+SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SE_SELF_RELATIVE = 0x400, 0x1000, 0x8000
+INHERITED_ACE = 0x10
+DACL_INFORMATION = 4
+# What READ_CONTROL lets a program read, which is the owner, the group, the DACL, the integrity label, the resource
+# attributes and the central policy. The audit entries take a privilege.
+SECURITY_READABLE = 0x1 | 0x2 | DACL_INFORMATION | 0x10 | 0x20 | 0x40
+LARGEST_SECURITY, LARGEST_STREAM_LIST = 1 << 18, 1 << 24
+
+# labels are the entries of the SACL that can be read, as the ones of the file itself. access is None for a DACL that
+# lets everyone in. revisions only tells which kinds of entry the two lists can have, and Windows can write others.
+Security = namedtuple("Security", "owner group access protected inherited labels revisions")
+# What tells one file from another, and whether it was written to or its attributes set.
+FileState = namedtuple("FileState", "device number size written attributes")
+
+
+def own_entries(entries):
+    """The same entries of a list, as the ones of the file itself."""
+    return tuple(entry[:1] + bytes((entry[1] & ~INHERITED_ACE,)) + entry[2:] for entry in entries)
+
+
+def parse_security(data):
+    """What a self-relative security descriptor says, or None if a part of it isn't whole."""
+    def sid(at):
+        if not at:
+            return b""
+        found = data[at:at + 8 + 4 * data[at + 1]]
+        if len(found) != 8 + 4 * data[at + 1]:
+            raise ValueError("a SID that is cut")
+        return found
+
+    def entries(at, is_present):
+        if not at or not is_present:
+            return None, 0
+        revision, _, size, count = struct.unpack_from("<BBHH", data, at)
+        place, end = at + 8, at + size
+        if size < 8 or end > len(data):
+            raise ValueError("a list that is cut")
+        found = []
+        for _ in range(count):
+            size = struct.unpack_from("<H", data, place + 2)[0]
+            if size < 4 or size % 4 or place + size > end:
+                raise ValueError("an entry that is cut")
+            found.append(data[place:place + size])
+            place += size
+        return tuple(found), revision
+
+    try:
+        revision, _, control, owner, group, sacl, dacl = struct.unpack_from("<BBHIIII", data)
+        if revision != 1 or not control & SE_SELF_RELATIVE:
+            return None
+        labels, label_revision = entries(sacl, control & SE_SACL_PRESENT)
+        access, access_revision = entries(dacl, control & SE_DACL_PRESENT)
+        return Security(sid(owner), sid(group), access, bool(control & SE_DACL_PROTECTED),
+                        bool(control & SE_DACL_AUTO_INHERITED), own_entries(labels or ()),
+                        (access_revision, label_revision))
+    except (IndexError, ValueError, struct.error):
+        return None
+
+
+def security_bytes(control, owner=b"", group=b"", labels=b"", access=b""):
+    """A self-relative security descriptor of these parts, where an empty one isn't there."""
+    at, starts = 20, []
+    for part in (owner, group, labels, access):
+        starts.append(at if part else 0)
+        at += len(part)
+    return struct.pack("<BBHIIII", 1, 0, SE_SELF_RELATIVE | control, *starts) + owner + group + labels + access
+
+
+def acl_bytes(revision, entries):
+    return struct.pack("<BBHHH", revision, 0, 8 + sum(map(len, entries)), len(entries), 0) + b"".join(entries)
+
+
+def descriptor_to_create(security):
+    """The descriptor to create a file with, so that it has this owner and access from the start and nothing of the
+    folder. SE_DACL_PROTECTED keeps Windows from adding the entries of the folder, and no entry is marked as coming
+    from it, which Windows could leave out."""
+    control, labels, access = SE_DACL_PRESENT | SE_DACL_PROTECTED, b"", b""
+    if security.labels:
+        control |= SE_SACL_PRESENT
+        labels = acl_bytes(security.revisions[1], security.labels)
+    if security.access is not None:
+        access = acl_bytes(security.revisions[0], own_entries(security.access))
+    return security_bytes(control, security.owner, security.group, labels, access)
+
+
+def descriptor_of_access(security):
+    """The DACL alone as it is, with what it says about the folder, which SetKernelObjectSecurity gives unchanged."""
+    control = SE_DACL_PRESENT
+    if security.protected:
+        control |= SE_DACL_PROTECTED
+    if security.inherited:  # Windows drops the mark unless it is asked to keep it
+        control |= SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ
+    access = b"" if security.access is None else acl_bytes(security.revisions[0], security.access)
+    return security_bytes(control, access=access)
+
+
+def is_same_security(one, other):
+    """Whether both say the same, also about what comes from the folder. None is a file system without it."""
+    if one is None or other is None:
+        return one is other
+    return one[:-1] == other[:-1]  # all but the revisions
+
+
+def attribute_not_kept(new, old):
+    """What a new file with these attributes lacks of the old one, or None. The folder can give it more, but neither
+    compression nor encryption."""
+    for attribute, what in ((ATTRIBUTE_ENCRYPTED, "encryption"), (ATTRIBUTE_COMPRESSED, "compression")):
+        if (new ^ old) & attribute:
+            return what
+    for attribute, what in ((ATTRIBUTE_HIDDEN, "hidden attribute"), (ATTRIBUTE_SYSTEM, "system attribute"),
+                            (ATTRIBUTE_NOT_INDEXED, "not content indexed attribute")):
+        if old & attribute & ~new:
+            return what
+    return None
+
+
+def given_another(path, what):
+    """The new file was asked to have what the old one has, and Windows gave it something else."""
+    return not_kept(path, what, OSError(0, "Windows gave it another"))
+
+
+def parse_streams(data):
+    """The name and size of each named stream that a list of FILE_STREAM_INFO tells."""
+    found, at = [], 0
+    while True:
+        step, length, size = struct.unpack_from("<IIq", data, at)
+        name = data[at + 24:at + 24 + length].decode("utf-16-le", "surrogatepass")
+        if name and not name.startswith("::"):  # "::$DATA" is the content
+            found.append((name, size))
+        if not step:
+            return sorted(found)
+        at += step
+
+
+def rename_info(target, flags):
+    """A FILE_RENAME_INFO that gives a file the name target, and its size. ReplaceIfExists of FileRenameInfo is the
+    first byte of the Flags of FileRenameInfoEx."""
+    import ctypes
+
+    name = target.encode("utf-16-le", "surrogatepass")
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [("flags", ctypes.c_uint32), ("root", ctypes.c_void_p), ("length", ctypes.c_uint32),
+                    ("name", ctypes.c_uint16 * (len(name) // 2 + 1))]
+
+    info = RenameInfo(flags, None, len(name))
+    ctypes.memmove(info.name, name, len(name))
+    return info, RenameInfo.name.offset + len(name) + 2
 
 
 class WindowsOutputFolder:
@@ -2135,15 +2288,15 @@ class WindowsOutputFolder:
                 break
         if self.folder == INVALID_HANDLE:
             raise self._error(path)
-        final = self._final_path(self.folder)
-        if final is None:
-            self.api.CloseHandle(self.folder)
-            raise HspError(f"{escape(path)}: Windows gives no final path for the folder, as for some RAM disks and "
-                           f"network shares, so files can't be written there safely")
+        try:
+            final = self._final_path(self.folder)
+            if final is None:
+                raise HspError(f"{escape(path)}: Windows gives no final path for the folder, as for some RAM disks and "
+                               f"network shares, so files can't be written there safely")
+        except BaseException:
+            self.close()
+            raise
         self.root = final.rstrip("\\") + "\\"
-        flags = ctypes.c_uint32()
-        found = self.api.GetVolumeInformationByHandleW(self.folder, None, 0, None, None, ctypes.byref(flags), None, 0)
-        self.has_links = not found or bool(flags.value & FILE_SUPPORTS_REPARSE_POINTS)
 
     def close(self):
         self.api.CloseHandle(self.folder)
@@ -2155,11 +2308,10 @@ class WindowsOutputFolder:
         """Write a file. One that is there keeps its content and metadata until the new one is complete."""
         path, shown = self.root + name, os.path.join(self.path, name)
         try:
-            old = self._look(path, shown)
-            if old is None:
-                self._write_new(path, shown, data)
-            else:
+            if self._is_there(path, shown):
                 self._replace(path, shown, data)
+            else:
+                self._write_new(path, shown, data)
         except OSError as error:
             raise OSError(error.errno, error.strerror, shown, getattr(error, "winerror", None)) from error
 
@@ -2167,6 +2319,9 @@ class WindowsOutputFolder:
         code = self.ctypes.get_last_error() if code is None else code
         error = self.ctypes.WinError(code)
         return OSError(error.errno, error.strerror, path, code)
+
+    def _handle(self, descriptor):
+        return self.msvcrt.get_osfhandle(descriptor)
 
     def _final_path(self, handle):
         buffer = self.ctypes.create_unicode_buffer(32768)
@@ -2177,24 +2332,74 @@ class WindowsOutputFolder:
 
     def _check_in_folder(self, descriptor, shown):
         """Refuse a file that isn't in the folder, which an empty folder that was made a junction gives."""
-        found = self._final_path(self.msvcrt.get_osfhandle(descriptor))
+        found = self._final_path(self._handle(descriptor))
         if found is None or os.path.normcase(found.rpartition("\\")[0]) != os.path.normcase(self.root[:-1]):
             raise changed_meanwhile(shown)
 
-    def _open(self, path, access, flags=FLAG_OPEN_REPARSE_POINT):
-        """A descriptor of what is at path itself, even if it is a link."""
-        handle = self.api.CreateFileW(path, access, SHARE_READ | SHARE_WRITE | SHARE_DELETE, None, OPEN_EXISTING, flags, None)
-        if handle == INVALID_HANDLE:
-            raise self._error(path)
-        return self.msvcrt.open_osfhandle(handle, 0)
+    @contextlib.contextmanager
+    def _opened(self):
+        """A list for what _try_open opens, all of which is closed at the end."""
+        opened = []
+        try:
+            yield opened
+        finally:
+            for entry in opened:
+                self._close(entry)
+
+    def _close(self, entry):
+        """Close what _try_open left in entry, once."""
+        if len(entry) == 2:
+            os.close(entry.pop())
+        elif entry and entry[0] != INVALID_HANDLE:
+            self.api.CloseHandle(entry[0])
+        entry.clear()
+
+    def _try_open(self, opened, path, access, share=SHARE_ALL, flags=FLAG_OPEN_REPARSE_POINT, disposition=OPEN_EXISTING,
+                  security=None):
+        """A descriptor of what CreateFileW opens at path, and 0, or None and the error. The handle and then the
+        descriptor go to opened before any other code of Python runs, so an interruption can't lose them."""
+        entry = []
+        opened.append(entry)
+        entry.extend(map(self.api.CreateFileW, [path], [access], [share], [security], [disposition], [flags], [None]))
+        if entry[0] == INVALID_HANDLE:
+            code = self.ctypes.get_last_error()
+            opened.pop()
+            return None, code
+        entry.extend(map(self.msvcrt.open_osfhandle, entry[:1], [0]))
+        self.msvcrt.setmode(entry[1], os.O_BINARY)
+        return entry[1], 0
+
+    def _open(self, opened, path, access, **options):
+        descriptor, code = self._try_open(opened, path, access, **options)
+        if code:
+            raise self._error(path, code)
+        return descriptor
 
     def _attributes(self, descriptor, path):
         """The attributes of an open file and the tag of its reparse point."""
         found = (self.ctypes.c_uint32 * 2)()
-        if not self.api.GetFileInformationByHandleEx(self.msvcrt.get_osfhandle(descriptor), FILE_ATTRIBUTE_TAG_INFO, found,
+        if not self.api.GetFileInformationByHandleEx(self._handle(descriptor), FILE_ATTRIBUTE_TAG_INFO, found,
                                                      self.ctypes.sizeof(found)):
             raise self._error(path)
         return found[0], found[1]
+
+    def _require_file(self, descriptor, shown):
+        attributes, tag = self._attributes(descriptor, shown)
+        if attributes & ATTRIBUTE_REPARSE_POINT and (tag & NAME_SURROGATE or tag in REPARSE_KINDS):
+            raise not_written_over(shown, REPARSE_KINDS.get(tag, "a reparse point that leads elsewhere"))
+        if attributes & ATTRIBUTE_FOLDER:
+            raise not_written_over(shown, "a folder")
+
+    def _is_there(self, path, shown):
+        """Whether a file is at path. What is there and isn't a file, or is a link to one, is refused."""
+        with self._opened() as opened:
+            try:
+                descriptor = self._open(opened, path, FILE_READ_ATTRIBUTES,
+                                        flags=FLAG_OPEN_REPARSE_POINT | FLAG_BACKUP_SEMANTICS)
+            except FileNotFoundError:
+                return False
+            self._require_file(descriptor, shown)
+            return True
 
     def _basic_info(self, function, descriptor, attributes=0):
         """Call GetFileInformationByHandleEx or SetFileInformationByHandle with a FILE_BASIC_INFO."""
@@ -2204,227 +2409,267 @@ class WindowsOutputFolder:
             _fields_ = [("times", ctypes.c_int64 * 4), ("attributes", ctypes.c_uint32)]
 
         info = BasicInfo(attributes=attributes)
-        if not function(self.msvcrt.get_osfhandle(descriptor), FILE_BASIC_INFO, ctypes.byref(info), ctypes.sizeof(info)):
+        if not function(self._handle(descriptor), FILE_BASIC_INFO, ctypes.byref(info), ctypes.sizeof(info)):
             return None
         return info
 
-    def _change_state(self, descriptor, shown):
-        """What changes when a file is written to or its metadata is set."""
+    def _tell(self, descriptor, shown):
+        """The FileState of an open file and its time of creation."""
         info = self._basic_info(self.api.GetFileInformationByHandleEx, descriptor)
         if info is None:
             raise self._error(shown)
         state = os.fstat(descriptor)
-        return state.st_dev, state.st_ino, state.st_size, info.times[2], info.times[3], info.attributes
+        return FileState(state.st_dev, state.st_ino, state.st_size, info.times[2], info.attributes), info.times[0]
 
-    def _require_file(self, descriptor, shown):
-        attributes, tag = self._attributes(descriptor, shown)
-        if attributes & ATTRIBUTE_REPARSE_POINT and (tag & NAME_SURROGATE or tag in REPARSE_KINDS):
-            raise not_written_over(shown, REPARSE_KINDS.get(tag, "a reparse point that leads elsewhere"))
-        if attributes & ATTRIBUTE_FOLDER:
-            raise not_written_over(shown, "a folder")
+    def _words(self, data):
+        """data in memory that is aligned as Windows asks for a security descriptor."""
+        words = (self.ctypes.c_uint64 * ((len(data) + 7) // 8))()
+        self.ctypes.memmove(words, data, len(data))
+        return words
 
-    def _look(self, path, shown, state=None):
-        """The state of the file at path, by os.fstat or by the function given, or None if there is nothing there."""
-        try:
-            descriptor = self._open(path, FILE_READ_ATTRIBUTES, FLAG_OPEN_REPARSE_POINT | FLAG_BACKUP_SEMANTICS)
-        except FileNotFoundError:
-            return None
-        try:
-            self._require_file(descriptor, shown)
-            return state(descriptor, shown) if state else os.fstat(descriptor)
-        finally:
-            os.close(descriptor)
-
-    def _create(self, handles, suffix, access, security, shown):
-        """Create a file of the folder under a name that nothing has, leave its handle in handles and return its path."""
-        for number in range(TEMPORARY_TRIES):
-            path = self.root + TEMPORARY_NAME.format(os.getpid(), number, suffix)
-            # No code of Python runs while the handle isn't in the list, so an interruption can't lose it.
-            handles.extend(map(self.api.CreateFileW, [path], [access], [0], [security], [CREATE_NEW], [ATTRIBUTE_NORMAL],
-                               [None]))
-            if handles[-1] != INVALID_HANDLE:
-                return path
-            handles.pop()
-            code = self.ctypes.get_last_error()
-            if code == ERROR_INVALID_OWNER:  # the owner in security, which is the one of the old file
-                raise not_kept(shown, "owner", self.ctypes.WinError(code))
-            if code not in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
-                raise self._error(path, code)
-        raise no_free_name(shown)
-
-    def _remove(self, path):
-        if not self.api.DeleteFileW(path):
-            error = self._error(path)
-            if not isinstance(error, FileNotFoundError):
-                warn(f"{escape(path)} was left, {error.strerror}")
-
-    @contextlib.contextmanager
-    def _temporary(self, shown, data, security=None, attributes=0):
-        """A closed file of the folder with the data, which is removed unless is_renamed is set on what this yields."""
-        handles, path, descriptor, is_open = [], None, None, True
-        temporary = SimpleNamespace(path=None, is_renamed=False)
-        try:
-            access = GENERIC_READ | GENERIC_WRITE | (WRITE_OWNER if security else 0)
-            path = self._create(handles, "part", access, security and security.attributes, shown)
-            descriptor = self.msvcrt.open_osfhandle(handles[0], 0)
-            self.msvcrt.setmode(descriptor, os.O_BINARY)
-            self._check_in_folder(descriptor, shown)
-            if security:
-                self._keep_owner(descriptor, security.owner, shown)
-            write_all(descriptor, data)
-            if attributes:
-                self._keep_attributes(descriptor, attributes, shown)
-            is_open = False
-            os.close(descriptor)
-            temporary.path = path
-            yield temporary
-        finally:
-            if handles:
-                if is_open and descriptor is None:
-                    self.api.CloseHandle(handles[0])
-                elif is_open:
-                    os.close(descriptor)
-                if path and not temporary.is_renamed:
-                    self._remove(path)
-
-    @contextlib.contextmanager
     def _security(self, descriptor, shown):
-        """The owner and the DACL of a file, as CreateFileW takes them, or None on a file system without them."""
+        """The Security of an open file, or None on a file system without it."""
+        ctypes = self.ctypes
+        words, needed = (ctypes.c_uint64 * 64)(), ctypes.c_uint32()
+        while not self.api.GetKernelObjectSecurity(self._handle(descriptor), SECURITY_READABLE, words,
+                                                   ctypes.sizeof(words), ctypes.byref(needed)):
+            code = ctypes.get_last_error()
+            if code in NOT_SUPPORTED_ERRORS:
+                return None
+            if code != ERROR_INSUFFICIENT_BUFFER or not ctypes.sizeof(words) < needed.value <= LARGEST_SECURITY:
+                raise self._error(shown, code)
+            words = (ctypes.c_uint64 * ((needed.value + 7) // 8))()
+        security = parse_security(bytes(words))
+        if security is None:
+            raise OSError(0, "Windows gave an access list that isn't understood", shown)
+        return security
+
+    def _give_access(self, descriptor, security, shown):
+        """Give a file the DACL of security, as it is."""
+        words = self._words(descriptor_of_access(security))
+        if not self.api.SetKernelObjectSecurity(self._handle(descriptor), DACL_INFORMATION, words):
+            raise self._error(shown)
+
+    @contextlib.contextmanager
+    def _temporary(self, shown, security=None, attributes=0):
+        """An empty file of the folder under a name that nothing has, which nobody else can open. With security, it has
+        that owner and access from its creation. It is removed at the end, by its handle, unless _rename gave it a
+        name."""
         ctypes = self.ctypes
 
         class SecurityAttributes(ctypes.Structure):
             _fields_ = [("length", ctypes.c_uint32), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
 
-        owner, acl, found = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        code = self.api.GetSecurityInfo(self.msvcrt.get_osfhandle(descriptor), SE_FILE_OBJECT,
-                                        OWNER_INFORMATION | DACL_INFORMATION, ctypes.byref(owner), None,
-                                        ctypes.byref(acl), None, ctypes.byref(found))
-        if code in (ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED):
-            yield None
-            return
-        if code:
-            raise not_kept(shown, "owner and ACL", ctypes.WinError(code))
-        try:
-            # Without this, the folder would add its own entries, and the new file could be read by more than the old one.
-            if not self.api.SetSecurityDescriptorControl(found, SE_DACL_PROTECTED, SE_DACL_PROTECTED):
-                raise not_kept(shown, "ACL", ctypes.WinError(ctypes.get_last_error()))
-            attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), found, 0)
-            yield SimpleNamespace(owner=owner, attributes=ctypes.byref(attributes))
-        finally:
-            self.api.LocalFree(found)
+        access, given = GENERIC_READ | GENERIC_WRITE | DELETE, None
+        if security:
+            access |= WRITE_DAC
+            words = self._words(descriptor_to_create(security))
+            attributes_of_security = SecurityAttributes(ctypes.sizeof(SecurityAttributes), ctypes.addressof(words), 0)
+            given = ctypes.byref(attributes_of_security)
+        new = SimpleNamespace(path=None, descriptor=None, renamed=[])
+        with self._opened() as opened:
+            try:
+                for number in range(TEMPORARY_TRIES):
+                    new.path = self.root + TEMPORARY_NAME.format(os.getpid(), number, "part")
+                    new.descriptor, code = self._try_open(opened, new.path, access, share=SHARE_NONE,
+                                                          flags=attributes | FLAG_OPEN_REPARSE_POINT,
+                                                          disposition=CREATE_NEW, security=given)
+                    if not code:
+                        break
+                    if code == ERROR_INVALID_OWNER:  # the owner of the old file
+                        raise not_kept(shown, "owner", self.ctypes.WinError(code))
+                    if code == ERROR_PRIVILEGE_NOT_HELD:
+                        raise not_kept(shown, "access list", self.ctypes.WinError(code))
+                    if code not in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
+                        raise self._error(new.path, code)
+                else:
+                    raise no_free_name(shown)
+                self._check_in_folder(new.descriptor, shown)
+                yield new
+            finally:
+                # What opened holds is the file that was made, under whatever name it has by now.
+                if opened and opened[0] and opened[0][0] != INVALID_HANDLE and not any(new.renamed):
+                    self._discard(opened[0][0], new.path)
 
-    def _keep_owner(self, descriptor, owner, shown):
-        if not owner:
-            return
-        with self._security(descriptor, shown) as new:
-            if new and new.owner and self.api.EqualSid(owner, new.owner):
-                return
-        code = self.api.SetSecurityInfo(self.msvcrt.get_osfhandle(descriptor), SE_FILE_OBJECT, OWNER_INFORMATION, owner,
-                                        None, None, None)
-        if code:
-            raise not_kept(shown, "owner", self.ctypes.WinError(code))
+    def _discard(self, handle, path):
+        """Remove a file when the handle of it is closed."""
+        flag = self.ctypes.c_ubyte(1)
+        if not self.api.SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO, self.ctypes.byref(flag), 1):
+            warn(f"{escape(path)} was left, {self._error(path).strerror}")
 
-    def _keep_attributes(self, descriptor, attributes, shown):
-        if self._basic_info(self.api.SetFileInformationByHandle, descriptor, attributes | ATTRIBUTE_ARCHIVE) is None:
-            raise not_kept(shown, "attributes", self.ctypes.WinError(self.ctypes.get_last_error()))
+    def _rename(self, new, kind, flags, target):
+        """Give the new file the name target, through its handle. Return 0 once it has it, or the error."""
+        info, size = rename_info(target, flags)
+        # No code of Python runs between the call and the note of its result, so an interruption can't have the file
+        # removed once it is in place.
+        new.renamed.extend(map(self.api.SetFileInformationByHandle, [self._handle(new.descriptor)], [kind],
+                               [self.ctypes.byref(info)], [size]))
+        return 0 if new.renamed[-1] else self.ctypes.get_last_error()
 
     def _write_new(self, path, shown, data):
-        with self._temporary(shown, data) as temporary:
-            # Without MOVEFILE_REPLACE_EXISTING, what appeared at the name meanwhile stays.
-            if not self.api.MoveFileExW(temporary.path, path, 0):
-                code = self.ctypes.get_last_error()
-                if code in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
-                    raise changed_meanwhile(shown)
+        with self._temporary(shown) as new:
+            write_all(new.descriptor, data)
+            # Without replacing, what appeared at the name meanwhile stays.
+            code = self._rename(new, FILE_RENAME_INFO, 0, path)
+            if code in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
+                raise changed_meanwhile(shown)
+            if code:
                 raise self._error(path, code)
-            temporary.is_renamed = True
 
     def _replace(self, path, shown, data):
-        """Replace a file with ReplaceFileW, which keeps its ACL, streams, creation time and compression."""
-        # The access that ReplaceFileW asks for, which a read-only file, a running program and a file that another
-        # program holds refuse.
-        old = self._open(path, GENERIC_READ | GENERIC_WRITE | DELETE)
-        held = None
-        try:
-            self._require_file(old, shown)
-            self._check_in_folder(old, shown)
-            info = os.fstat(old)
-            if os.path.samestat(info, self.source):
-                raise input_as_output(shown)
-            before = self._change_state(old, shown)
-            # Kept open so that no other file gets the number of this one. A handle that asks for no data stands in the
-            # way of nothing that ReplaceFileW does.
-            held = self._open(path, FILE_READ_ATTRIBUTES)
-            if not os.path.samestat(os.fstat(held), info):
-                raise changed_meanwhile(shown)
-            attributes = self._attributes(old, shown)[0]
-            if attributes & ATTRIBUTE_ENCRYPTED:
-                # The new content would be on the disk as it is until ReplaceFileW encrypts it.
+        """Replace a file by giving its name to a new one, through the handle that the new one was written by. The
+        rename leaves the DACL of the new file as it is, while ReplaceFileW adds the entries of the folder to it."""
+        with self._opened() as holding:
+            with self._opened() as writing:
+                # The access that writing over it would ask for, sharing nothing, which a read-only file, a running
+                # program and a file that another program has open refuse.
+                old = self._open(writing, path, GENERIC_READ | GENERIC_WRITE | DELETE, share=SHARE_NONE)
+                self._require_file(old, shown)
+                self._check_in_folder(old, shown)
+                if os.path.samestat(os.fstat(old), self.source):
+                    raise input_as_output(shown)
+                # Asks for no data, so it stands in the way of nothing. It keeps the number of the file from going
+                # to another one, and reads the old file for what the new one gets.
+                held = self._open(holding, path, READ_CONTROL | FILE_READ_ATTRIBUTES)
+            before, created = self._tell(held, shown)
+            if before.attributes & ATTRIBUTE_ENCRYPTED:
+                # The new content would be on the disk in clear.
                 raise not_written_over(shown, "a file that Windows encrypts")
-            kept = attributes & (ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM | ATTRIBUTE_NOT_INDEXED)
-            with self._security(old, shown) as security:
-                os.close(old)
-                old = None
-                with self._temporary(shown, data, security, kept) as temporary:
-                    self._swap(path, shown, temporary, info, before)
-        finally:
-            for descriptor in (old, held):
-                if descriptor is not None:
-                    os.close(descriptor)
+            try:
+                security = self._security(held, shown)
+            except OSError as error:
+                raise not_kept(shown, "access list", error) from error
+            with self._temporary(shown, security, before.attributes & KEPT_ATTRIBUTES) as new:
+                self._prepare(new.descriptor, security, before.attributes, shown)
+                write_all(new.descriptor, data)
+                self._copy_streams(path, new, held, before, shown)
+                self._give_creation_time(new.descriptor, created, shown)
+                self._require_like(new.descriptor, security, before.attributes, shown)
+                self._require_unchanged(path, before, security, shown)
+                code = self._rename(new, FILE_RENAME_INFO_EX, RENAME_REPLACE | RENAME_POSIX, path)
+                if not code:
+                    self._check_last_moment(new.descriptor, held, security, before, shown)
+                elif code in (*NOT_SUPPORTED_ERRORS, ERROR_INVALID_PARAMETER):
+                    # As on FAT and on a network share, which don't replace a file that is open, not even here.
+                    self._close(holding[0])
+                    code = self._rename(new, FILE_RENAME_INFO, RENAME_REPLACE, path)
+                if code:
+                    raise self._error(path, code)
 
-    def _swap(self, path, shown, temporary, info, before):
-        handles, backup, placeholder, done, left = [], None, None, False, None
-        try:
-            # ReplaceFileW is given a name for the old file. Without one, a failure of it can remove the old file.
-            backup = self._create(handles, "old", GENERIC_READ, None, shown)
-            descriptor = self.msvcrt.open_osfhandle(handles.pop(), 0)
-            placeholder = os.fstat(descriptor)
-            os.close(descriptor)
-            if self._look(path, shown, self._change_state) != before:
-                raise changed_meanwhile(shown)
-            if not self.api.ReplaceFileW(path, temporary.path, backup, 0, None, None):
-                raise self._error(path)
-            done = temporary.is_renamed = True
-        finally:
-            if handles:
-                self.api.CloseHandle(handles[0])
-            if backup is not None:
-                left = self._settle(path, shown, backup, placeholder, info, done)
-                if left and not done:
-                    warn(left)
-        if left:
-            raise HspError(left)
+    def _prepare(self, new, security, attributes, shown):
+        """Give the empty new file what its creation doesn't, and refuse it unless it is then like the old one."""
+        if security:
+            try:
+                self._give_access(new, security, shown)  # entries that repeat are given once when a file is created
+            except OSError as error:
+                raise not_kept(shown, "access list", error) from error
+        now = self._tell(new, shown)[0].attributes
+        missing = attributes & KEPT_ATTRIBUTES & ~now  # CreateFileW doesn't take each of them
+        if missing and self._basic_info(self.api.SetFileInformationByHandle, new,
+                                        (now | missing) & SETTABLE_ATTRIBUTES) is None:
+            raise not_kept(shown, "attributes", self.ctypes.WinError(self.ctypes.get_last_error()))
+        if (now ^ attributes) & ATTRIBUTE_COMPRESSED:
+            wanted = self.ctypes.c_uint16(1 if attributes & ATTRIBUTE_COMPRESSED else 0)  # the default format, or none
+            returned = self.ctypes.c_uint32()
+            if not self.api.DeviceIoControl(self._handle(new), FSCTL_SET_COMPRESSION, self.ctypes.byref(wanted), 2, None,
+                                            0, self.ctypes.byref(returned), None):
+                raise not_kept(shown, "compression", self.ctypes.WinError(self.ctypes.get_last_error()))
+        self._require_like(new, security, attributes, shown)
 
-    def _state(self, path):
-        """What is at path, links and folders too, or None."""
+    def _require_like(self, new, security, attributes, shown):
+        """Refuse a new file that doesn't have the owner, the access and the attributes of the old one."""
         try:
-            descriptor = self._open(path, FILE_READ_ATTRIBUTES, FLAG_OPEN_REPARSE_POINT | FLAG_BACKUP_SEMANTICS)
-        except FileNotFoundError:
-            return None
-        try:
-            return os.fstat(descriptor)
-        finally:
-            os.close(descriptor)
-
-    def _settle(self, path, shown, backup, placeholder, old, done):
-        """Put things in order after ReplaceFileW, some of whose failures leave the old file under the backup name only.
-        Return what to say if something stays."""
-        try:
-            found = self._state(backup)
-            if found is None:
-                return None
-            is_placeholder = placeholder is None or found.st_size == 0 and os.path.samestat(found, placeholder)
-            if self._state(path) is None and not (is_placeholder and old.st_size):
-                if self.api.MoveFileExW(backup, path, 0):
-                    return None
-                return f"{escape(shown)}: the old file couldn't be put back, and it is at {escape(backup)}"
-            # A file system without links can change the number of a file that is renamed.
-            is_old = (done and (found.st_size, found.st_mtime_ns) == (old.st_size, old.st_mtime_ns)
-                      and (not self.has_links or os.path.samestat(found, old)))
-            if (is_placeholder or is_old) and self.api.DeleteFileW(backup):
-                return None
+            given = self._security(new, shown)
         except OSError as error:
-            return f"{escape(shown)}: {escape(backup)} may hold the old file ({error.strerror})"
-        return f"{escape(shown)}: {escape(backup)} was left, look at what it holds before removing it"
+            raise not_kept(shown, "access list", error) from error
+        if not is_same_security(given, security):
+            is_owner = given is not None and security is not None and given.owner != security.owner
+            raise given_another(shown, "owner" if is_owner else "access list")
+        lacking = attribute_not_kept(self._tell(new, shown)[0].attributes, attributes)
+        if lacking:
+            raise given_another(shown, lacking)
+
+    def _streams(self, descriptor, shown):
+        """The name and size of each named stream of an open file."""
+        size = 4096
+        while True:
+            buffer = self.ctypes.create_string_buffer(size)
+            if self.api.GetFileInformationByHandleEx(self._handle(descriptor), FILE_STREAM_INFO, buffer, size):
+                return parse_streams(buffer.raw)
+            code = self.ctypes.get_last_error()
+            if code == ERROR_MORE_DATA and size < LARGEST_STREAM_LIST:
+                size *= 4
+            elif code in (ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, *NOT_SUPPORTED_ERRORS):
+                return []  # no stream, as on a file system without them
+            else:
+                raise self._error(shown, code)
+
+    def _copy_streams(self, path, new, held, before, shown):
+        """Copy the named streams of the old file, such as the one that says where a file was downloaded from."""
+        try:
+            found = self._streams(held, shown)
+            for name, _ in found:
+                with self._opened() as opened:
+                    source = self._open(opened, path + name, GENERIC_READ, flags=0)
+                    state = os.fstat(source)
+                    if (state.st_dev, state.st_ino) != (before.device, before.number):
+                        raise changed_meanwhile(shown)
+                    # Windows can refuse to open a hidden file to write by its path when this isn't said.
+                    target = self._open(opened, new.path + name, GENERIC_WRITE, flags=before.attributes & KEPT_ATTRIBUTES,
+                                        disposition=CREATE_NEW)
+                    for chunk in iter(functools.partial(os.read, source, 1 << 20), b""):
+                        write_all(target, chunk)
+            if self._streams(held, shown) != found:
+                raise changed_meanwhile(shown)
+            if self._streams(new.descriptor, shown) != found:
+                raise given_another(shown, "named streams")
+        except OSError as error:
+            raise not_kept(shown, "named streams", error) from error
+
+    def _give_creation_time(self, new, created, shown):
+        when = self.ctypes.c_int64(created)  # a FILETIME
+        if not self.api.SetFileTime(self._handle(new), self.ctypes.byref(when), None, None):
+            raise not_kept(shown, "creation time", self.ctypes.WinError(self.ctypes.get_last_error()))
+        if self._tell(new, shown)[1] != created:
+            raise given_another(shown, "creation time")
+
+    def _require_unchanged(self, path, before, security, shown):
+        """Fail if the file at path isn't the old one any more, or changed."""
+        with self._opened() as opened:
+            try:
+                now = self._open(opened, path, READ_CONTROL | FILE_READ_ATTRIBUTES,
+                                 flags=FLAG_OPEN_REPARSE_POINT | FLAG_BACKUP_SEMANTICS)
+            except FileNotFoundError:
+                raise changed_meanwhile(shown) from None
+            if self._tell(now, shown)[0] != before or not is_same_security(self._security(now, shown), security):
+                raise changed_meanwhile(shown)
+
+    def _check_last_moment(self, new, held, security, before, shown):
+        """Between the last look at the old file and the rename, someone could still change it. The new one is in
+        place, but nobody else can open it yet, so a DACL that changed is given to it now. A change that the new file
+        can't get is told."""
+        try:
+            now = self._security(held, shown)
+        except OSError:
+            now = None  # Windows may not tell any more about a file whose name is gone
+        is_kept = True
+        if security is not None and now is not None and not is_same_security(now, security):
+            try:
+                self._give_access(new, now, shown)
+                is_kept = is_same_security(self._security(new, shown), now)
+            except OSError:
+                is_kept = False
+        what = "owner or the access list"
+        if is_kept:
+            try:
+                state = self._tell(held, shown)[0]
+            except OSError:
+                return
+            if (state.size, state.written) == (before.size, before.written):
+                return
+            what = "content"
+        raise HspError(f"{escape(shown)}: the new file is in place, but the {what} of the old one changed right before, "
+                       f"and the new one doesn't have that")
 
 
 def output_folder(path, source):
@@ -2505,10 +2750,20 @@ complete. The new one is written apart, in the folder, so this asks for write pe
 folder and room for both. The new file keeps the permissions of the old one, without setuid,
 setgid or sticky, its owner and group, and its extended attributes, on Linux with the POSIX ACL.
 The security.* ones are the ones that the folder gives, and trusted.* ones, which may not be
-visible without privilege, are then lost. What else the folder gives a new file stays. On Windows
-it keeps the ACL, the owner, the hidden and system attributes, the named streams and the creation
-time. When one of these can't be kept, the old file stays. Other hard links to the old file keep
-its content.
+visible without privilege, are then lost. What else the folder gives a new file stays. When one of
+these can't be kept, the old file stays. Other hard links to the old file keep its content.
+
+On Windows a replaced file keeps its owner, group, ACL, integrity label, hidden, system, not
+content indexed and compressed attributes, named streams and creation time, or isn't replaced. The
+new content is written to a file that has the owner and ACL of the old one from the start and that
+nobody else can open until it is in place. Windows only lets a file belong to who extracts or to a
+group that can own files, as an elevated administrator has, so a file of someone else is refused
+even when it can be written to, and so is a file of Administrators without elevation. The audit
+entries are the ones that the folder gives. The process trust labels, the access filters, the
+extended attributes of NTFS, the object identifier, the short name and attributes such as archive,
+temporary, offline and pinned aren't kept or can change, and none of this is told. An owner or
+content of the old file that changes right as it is replaced is told with status 2, and the new
+file is in place.
 
 Nothing is written through a link, a junction, a pipe, a socket, a device or a folder that has
 the name of a file. These aren't written over either: the file being read, a file that changes
@@ -2525,8 +2780,8 @@ gives no final path, as on some RAM disks and network shares, is refused.
 
 A killed extraction, also by SIGTERM or SIGHUP, can leave a .hsp-unpack-*.part file where a file
 was being replaced, and for a new file too where the system has no file without a name. On Windows
-the replacement isn't atomic, so one killed during it can leave the old content only in a
-.hsp-unpack-*.old file. Nothing is flushed to the disk, so a power failure can still lose what
+it has the owner and ACL that the old file had when the writing began, so it can be open to someone
+who lost access after that. Nothing is flushed to the disk, so a power failure can still lose what
 was just written."""
 
 
