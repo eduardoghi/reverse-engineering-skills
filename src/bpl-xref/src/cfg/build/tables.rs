@@ -526,7 +526,7 @@ impl Builder<'_, '_, '_> {
                 Ok(Err(reason)) => {
                     set.targets.truncate(first);
                     TableRecord {
-                        limit: self.table_limit.filter(|_| reason.lacks_bound()),
+                        limit: self.table_limit,
                         ..TableRecord::rejected(site, reason)
                     }
                 }

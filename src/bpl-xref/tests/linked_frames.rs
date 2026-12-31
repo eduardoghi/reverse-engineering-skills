@@ -157,7 +157,7 @@ const TWO_FRAMES: [u8; 43] = [
 ];
 
 /// The routines that return with a frame that they link.
-const CLOSED: [(&str, Program); 52] = [
+const CLOSED: [(&str, Program); 53] = [
     (
         "one of two saved links or a constant, then that link again",
         |code| {
@@ -196,6 +196,16 @@ const CLOSED: [(&str, Program); 52] = [
     (
         "frames in the form of a finally whose continuation the flow does not find",
         |code| {
+            returns_from_nested_frames(code, "handle finally");
+        },
+    ),
+    (
+        "the same, with a table whose bound is past the limit of the search",
+        |code| {
+            // cmp ecx, 1; ja more; 31 nop; jmp [ecx*4+table]
+            code.put(&[0x83, 0xf9, 1]).short(0x77, "more");
+            code.put(&[0x90; 31]);
+            code.put(&[0xff, 0x24, 0x8d, 0, 0, 0, 0]).place("more");
             returns_from_nested_frames(code, "handle finally");
         },
     ),
