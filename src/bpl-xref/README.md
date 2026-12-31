@@ -2454,6 +2454,63 @@ With `BPL_XREF_EXTRA=1` it also asks, at each call, EAX after it and AL, the
 frame position 8 and the stack position -4 before it, and with
 `BPL_XREF_VCALLS=FILE` the base register of each call through `[reg+disp]`.
 
+### Register definitions
+
+`Analysis::definitions` answers which instruction left the value of a register at a point of a
+function (`values::DefinitionQuery`), also where the value itself is unknown, such as one loaded
+through an address that may be in the frame. No command uses it yet. The answer
+(`dataflow::Definitions`) is one definition that reaches the point through every path, two to
+four of them, or `Unknown`. A definition (`DefSite`) is an instruction and the register that it
+wrote, the entry of the function or the entry of a handler, which are apart even where the
+handler starts with an instruction that writes the same register.
+
+- A copy of 32 bits (`mov`, `xchg`) moves the definition with the value. Any other write defines
+  the whole register, one of 8 or 16 bits, `cmovcc` and one that gives back the same value
+  included. An instruction that gives the control to other code defines every register.
+- A call defines every register that its effect does not keep, EAX included, and a call to
+  `TryFinallyExit` also EBX, ESI and EDI, which the finally body that it runs may write. The callee
+  may not have written it, so the value may be the old one. That the routine gives a result is not
+  in the answer. Who takes a type from it has to prove that from the signature or the body.
+- A register that a call keeps also keeps its definition, and the answer lists the hypothesis of
+  that evidence (`AbiAssumed`, `AbiBodyUnderAbi` or `RtlMeasured`, none for a proof of the body
+  alone). `assert_under` gives the definitions only to who accepts every hypothesis listed. The
+  reach of the point (`Returns`) is listed apart. A proof by the code alone still supposes what an
+  exact flow does (`Flow::exhaustive`), and every answer is about the executions that start at the
+  entry of the function asked.
+- With a single definition the register holds what the last execution of that instruction left in
+  this activation of the function, inside a loop too, so two registers with the same single
+  definition at one point hold the same value there. With a few, the value is what some execution of one of them left, not always the
+  last, and two `Unknown` answers say nothing about each other. Definitions that come through
+  different paths are never made one, even when they write the same value.
+- The base of a call with the single definition `mov ecx, [ebx]` and an object with the same single
+  definition in EBX before that load and in EAX at the call mean that the call gets the object
+  whose table it reads. The module documentation of `dataflow/defs.rs` has the argument.
+
+`Analysis::definitions_and_loads` answers also, for each definition of the answers that loads 32
+bits through one register other than ESP and EBP (`mov ecx, [eax]`), what defines that register
+right before the load. A call through a table has the object there. Each answer is the one that a
+second query at the load would have, found in the same pass, without decoding the flow again.
+
+The evidence is the one of a value query. A function whose flow is weak is `Degraded`, one that
+a quota stopped is `Incomplete`, and a point that the dataflow does not reach is `NotAnalyzed`.
+The pass is apart from the dataflow and runs only for the functions of a query of definitions,
+over the flow and the call effects of the kept solution. It gives nothing back to the states, to
+the proof of a body or to the effect of a call. A function without a kept solution is analysed
+first as a value query would, and one whose solution the cache does not hold is analysed again.
+The functions are asked in sorted order, each once with all its queries, and a cumulative quota
+of the session ends the query at the function that it refused.
+
+The pass decodes the flow again, charged as a semantic re-decode, reads each block once and
+iterates over blocks. Its work is charged to the session before it runs and is bounded per flow
+by `72 * instructions + 4096` units of its own (`dataflow::definition_ceiling`), apart from the
+ceiling of the dataflow. A flow that passes it is `Incomplete` with `CfgResource::Dataflow` for
+its definitions alone, and its values stay as they are. The memory is a fixed number of bytes per
+block, per instruction and per register asked, reserved as temporary memory. The loads read once
+more the blocks that hold one of them, up to the last one. That work is linear, so it is charged to
+the session and not to the ceiling, and a quota that stops it refuses the answers of the function
+with it.
+`Analysis::definition_stats` counts the functions, the refusals, the work and the visits.
+
 ### Measurements
 
 The probe builds real flows and reports budget and cache counters:

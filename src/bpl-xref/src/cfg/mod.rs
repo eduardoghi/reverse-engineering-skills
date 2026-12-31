@@ -589,6 +589,12 @@ pub(crate) fn search_work(len: usize) -> u64 {
     u64::from(usize::BITS - len.leading_zeros()) + 1
 }
 
+/// Comparisons of an unstable sort of `entries` keys.
+pub(crate) fn sort_work(entries: usize) -> u64 {
+    let levels = u64::from(entries.max(1).ilog2() + 1);
+    (entries as u64).saturating_mul(levels)
+}
+
 impl Flow {
     pub fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
         let index = self.block_index.partition_point(|&start| start <= rva.0);
