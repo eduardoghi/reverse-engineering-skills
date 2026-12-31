@@ -421,3 +421,32 @@ fn a_proof_that_reaches_no_return_proves_nothing() {
         assert_eq!((facts.stack, facts.kept.0.count_ones()), (stack, kept));
     }
 }
+
+/// A body whose frame is supposed private says so of its stack and of the registers that it keeps,
+/// and so does what joins it with another.
+#[test]
+fn what_a_body_proves_says_that_its_frame_is_supposed_private() {
+    let of = |source, private| Fields {
+        stack: Sourced::new(StackDelta::CalleePops(4), source),
+        private,
+        ..Fields::CONSERVATIVE
+    };
+    let supposed = HypothesisSet::of(Hypothesis::PrivateFrame);
+    let convention = HypothesisSet::of(Hypothesis::AbiBodyUnderAbi);
+    for (source, alone) in [
+        (EffectEvidence::BodyProven, HypothesisSet::EMPTY),
+        (EffectEvidence::BodyUnderAbi, convention),
+    ] {
+        let (plain, private) = (of(source, false), of(source, true));
+        assert_eq!(plain.summary().proof, HypothesisSet::EMPTY);
+        assert_eq!(plain.summary().stack_hypotheses, alone);
+        for fields in [private, private.join(&plain), plain.join(&private)] {
+            let summary = fields.summary();
+            assert_eq!(summary.proof, supposed);
+            assert_eq!(summary.stack_hypotheses, alone.union(supposed));
+        }
+    }
+    let assumed = of(EffectEvidence::AbiAssumed, true).summary();
+    let abi = HypothesisSet::of(Hypothesis::AbiAssumed);
+    assert_eq!(assumed.stack_hypotheses, abi);
+}

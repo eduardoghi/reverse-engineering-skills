@@ -16,6 +16,7 @@ mod created;
 mod interfaces;
 mod limits;
 mod places;
+mod private;
 mod received;
 mod typed;
 mod variables;

@@ -135,6 +135,9 @@ pub struct BodyFacts {
     pub pops_conflict: bool,
     /// Where those `ret` instructions find their return address, which the counts rest on.
     pub stack: ReturnStack,
+    /// Whether any of what the dataflow found of the kept registers and of the stack rests on
+    /// [`Hypothesis::PrivateFrame`], which `kept`, `kept_under_abi` and `stack` do not say.
+    pub private: bool,
     pub stack_writes: StackWrites,
     /// Jumps to another function.
     pub tails: u32,
@@ -283,14 +286,20 @@ pub(crate) fn with_proof(
                 return facts;
             }
             let convention = HypothesisSet::of(Hypothesis::AbiAssumed);
-            facts.stack = match found.stack {
+            let mut private = false;
+            let mut rest = |found: HypothesisSet| {
+                private |= found.contains(Hypothesis::PrivateFrame);
+                let others = found.iter().filter(|&one| one != Hypothesis::PrivateFrame);
+                others.fold(HypothesisSet::EMPTY, HypothesisSet::with)
+            };
+            facts.stack = match found.stack.map(&mut rest) {
                 Some(hypotheses) if hypotheses.is_empty() => ReturnStack::Proven,
                 Some(hypotheses) if hypotheses.is_subset(convention) => ReturnStack::UnderAbi,
                 Some(_) => ReturnStack::Unknown,
                 None => unproven,
             };
             for (register, kept) in SAVED.into_iter().zip(found.kept) {
-                match kept {
+                match kept.map(&mut rest) {
                     Some(hypotheses) if hypotheses.is_empty() => facts.kept.insert(register),
                     Some(hypotheses) if hypotheses.is_subset(convention) => {
                         facts.kept_under_abi.insert(register)
@@ -299,6 +308,7 @@ pub(crate) fn with_proof(
                 }
                 facts.unrestored.remove(register);
             }
+            facts.private = private;
         }
     }
     facts

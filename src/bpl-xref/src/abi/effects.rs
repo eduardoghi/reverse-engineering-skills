@@ -150,6 +150,8 @@ pub struct Fields {
     pub flow: Sourced<CallFlow>,
     /// Whether the callee works in the frame of its caller (`body::BodyFacts::caller_frame`).
     pub caller_frame: Sourced<bool>,
+    /// Whether what the body proves rests on [`Hypothesis::PrivateFrame`] (`body::BodyFacts::private`).
+    pub private: bool,
 }
 
 /// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
@@ -167,6 +169,7 @@ impl Fields {
         stack: Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown),
         flow: Sourced::new(CallFlow::MayNotReturn, EffectEvidence::Unknown),
         caller_frame: Sourced::new(false, EffectEvidence::AbiAssumed),
+        private: false,
     };
 
     /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
@@ -180,11 +183,15 @@ impl Fields {
                 None => clobbers.insert(SAVED[at]),
             }
         }
+        let proof = match self.private {
+            true => HypothesisSet::of(Hypothesis::PrivateFrame),
+            false => HypothesisSet::EMPTY,
+        };
         let stack_hypotheses = match (self.stack.value, self.stack.source) {
             (StackDelta::Unknown, _) => HypothesisSet::EMPTY,
             (_, EffectEvidence::RtlTable { .. }) => HypothesisSet::of(Hypothesis::RtlMeasured),
-            (_, EffectEvidence::BodyProven) => HypothesisSet::EMPTY,
-            (_, EffectEvidence::BodyUnderAbi) => HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
+            (_, EffectEvidence::BodyProven) => proof,
+            (_, EffectEvidence::BodyUnderAbi) => proof.with(Hypothesis::AbiBodyUnderAbi),
             (_, _) => HypothesisSet::of(Hypothesis::AbiAssumed),
         };
         CallSummary {
@@ -195,7 +202,7 @@ impl Fields {
             flow: self.flow.value,
             stack_hypotheses,
             caller_frame: self.caller_frame.value,
-            proof: HypothesisSet::EMPTY,
+            proof,
         }
     }
 
@@ -229,6 +236,7 @@ impl Fields {
             stack: same(self.stack, other.stack, StackDelta::Unknown),
             flow: same(self.flow, other.flow, CallFlow::MayNotReturn),
             caller_frame: same(self.caller_frame, other.caller_frame, true),
+            private: self.private || other.private,
         }
     }
 
@@ -514,6 +522,7 @@ pub fn combine(
         Some(row) if conflicts & (Conflicts::TABLE_BODY | Conflicts::BODY_RETURNS) == 0 => row.kept,
         _ => 0,
     };
+    fields.private = body.is_some_and(|facts| facts.private);
     let body_kept = body.map_or(0, |facts| saved_bits(facts.kept));
     let body_under_abi = body.map_or(0, |facts| saved_bits(facts.kept_under_abi));
     let mut clobber_source = EffectEvidence::AbiAssumed;
