@@ -29,6 +29,6 @@ pub use descriptor::Security;
 pub use streams::Stream;
 #[cfg(windows)]
 pub use system::{
-    Identity, Over, compress, create_new, discard, give_access, identity, is_not_supported, rename,
-    security, set_attributes, streams,
+    Identity, Over, compress, create_new, discard, give_access, has_no_security, identity,
+    is_not_supported, rename, security, set_attributes, streams,
 };

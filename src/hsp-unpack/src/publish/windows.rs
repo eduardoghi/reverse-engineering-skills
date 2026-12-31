@@ -26,8 +26,8 @@ use std::os::windows::fs::{FileTimesExt, FileTypeExt, MetadataExt, OpenOptionsEx
 use std::path::{Path, PathBuf};
 
 use win_security::{
-    Identity, Over, Security, compress, create_new, discard, give_access, identity,
-    is_not_supported, rename, security, set_attributes, streams,
+    Identity, Over, Security, compress, create_new, discard, give_access, has_no_security,
+    identity, is_not_supported, rename, security, set_attributes, streams,
 };
 
 use super::{changed, create_free, not_kept};
@@ -244,7 +244,15 @@ fn create_guard(folder: &Path, next: &Cell<u32>) -> io::Result<File> {
 /// the marks of what came from the folder.
 fn prepare(file: &File, old: &Old) -> io::Result<()> {
     if let Some(old) = &old.security {
-        give_access(file, old).map_err(|error| not_kept(ACCESS, error))?;
+        let given = give_access(file, old);
+        #[cfg(test)]
+        let given = tests::fail_if_asked("list", given);
+        // FAT can tell an access list and take none. What the file has is compared below.
+        if let Err(error) = given
+            && !has_no_security(&error)
+        {
+            return Err(not_kept(ACCESS, error));
+        }
     }
     let (now, before) = (file.metadata()?.file_attributes(), old.found.attributes);
     // Windows doesn't take each of them when it creates a file.
@@ -334,26 +342,39 @@ fn place_over(file: &File, path: &Path, old: Old) -> io::Result<io::Result<()>> 
 }
 
 /// Between the last look at the old file and the exchange, someone could still change it. `file` is in
-/// place, but nobody else can open it yet, so an access list that changed is given to it now.
+/// place, but nobody else can open it yet, so an access list that changed is given to it now. What
+/// can't be given or can't be known any more is an error.
 fn check_last_moment(file: &File, old: &Old) -> io::Result<()> {
-    let is_kept = match (&old.security, security(&old.held)) {
-        (Some(before), Ok(Some(now))) if now != *before => {
-            give_access(file, &now).and_then(|()| Ok(security(file)?.as_ref() == Some(&now)))
+    let (now, found) = (security(&old.held), tell(&old.held));
+    #[cfg(test)]
+    let now = tests::fail_if_asked("access", now);
+    #[cfg(test)]
+    let found = tests::fail_if_asked("content", found);
+    let is_kept = match &now {
+        Ok(now) if *now == old.security => true,
+        Ok(Some(now)) => {
+            let given = give_access(file, now).and_then(|()| security(file));
+            given.is_ok_and(|given| given.as_ref() == Some(now))
         }
-        // Windows may not tell any more about a file whose name is gone.
-        _ => Ok(true),
+        Ok(None) => false,
+        // It is told below.
+        Err(_) => true,
     };
-    let what = match is_kept {
-        Ok(true) => match tell(&old.held) {
-            Ok(now) if (now.size, now.written) != (old.found.size, old.found.written) => "content",
-            _ => return Ok(()),
-        },
-        _ => "owner or the access list",
+    let problem = match (is_kept, now, found) {
+        (false, ..) => "the owner or the access list of the old one changed right before, and the \
+                        new one doesn't have that"
+            .to_owned(),
+        (_, Err(error), _) | (_, _, Err(error)) => {
+            format!("Windows doesn't tell whether the old one changed right before ({error})")
+        }
+        (_, _, Ok(now)) if (now.size, now.written) != (old.found.size, old.found.written) => {
+            "the content of the old one changed right before, and the new one doesn't have that"
+                .to_owned()
+        }
+        _ => return Ok(()),
     };
-    Err(io::Error::other(format!(
-        "the new file is in place, but the {what} of the old one changed right before, and the new \
-         one doesn't have that"
-    )))
+    let message = format!("the new file is in place, but {problem}");
+    Err(io::Error::other(message))
 }
 
 /// Fails if a file doesn't have the owner and the access list of the old one, as they are.
@@ -455,6 +476,22 @@ mod tests {
 
     use super::*;
     use crate::publish::Folder as Output;
+
+    thread_local! {
+        /// The call that is to fail once in this test, and with which error.
+        static FAILURE: Cell<Option<(&'static str, i32)>> = const { Cell::new(None) };
+    }
+
+    /// Puts the error that a test asks for in place of what a call gave.
+    pub(super) fn fail_if_asked<T>(call: &str, done: io::Result<T>) -> io::Result<T> {
+        match FAILURE.get() {
+            Some((asked, code)) if asked == call => {
+                FAILURE.set(None);
+                Err(io::Error::from_raw_os_error(code))
+            }
+            _ => done,
+        }
+    }
 
     /// A folder of one test, with an input and an output folder, which is removed at the end.
     struct Scratch {
@@ -1206,6 +1243,66 @@ mod tests {
             assert_eq!(text_of(&old), "new", "{message}");
             fs::remove_file(&old).unwrap();
         }
+    }
+
+    /// The new file may then have an access list that the old one no longer had.
+    #[test]
+    fn an_old_file_that_can_not_be_looked_at_after_the_exchange_is_told() {
+        let scratch = Scratch::new("late-unknown");
+        // An archive with one empty file.
+        let mut archive = b"DPMX".to_vec();
+        archive.extend([48_u32, 1, 0].map(u32::to_le_bytes).as_flattened());
+        archive.extend(b"old");
+        archive.resize(48, 0);
+        fs::write(&scratch.input, archive).unwrap();
+        for call in ["access", "content"] {
+            let old = scratch.old("old");
+            FAILURE.set(Some((call, 5)));
+            let message = error(scratch.publish("old", "new"));
+            let expected =
+                "the new file is in place, but Windows doesn't tell whether the old one changed";
+            assert!(message.starts_with(expected), "{call}: {message}");
+            assert_eq!(text_of(&old), "new", "{call}");
+
+            // The whole program ends with 2 then, and with 0 when nothing fails.
+            let command = crate::cli::Command {
+                file: scratch.input.clone(),
+                archive: None,
+                action: crate::cli::Action::Extract {
+                    folder: scratch.out.clone(),
+                    names: None,
+                },
+            };
+            for code in [2, 0] {
+                fs::write(&old, "old").unwrap();
+                FAILURE.set((code == 2).then_some((call, 5)));
+                assert_eq!(crate::run(&command), code.into(), "{call}");
+                assert_eq!(FAILURE.get(), None, "{call} wasn't reached");
+                assert_eq!(text_of(&old), "", "{call}");
+            }
+        }
+        assert_eq!(names(&scratch.out), ["old"]);
+    }
+
+    #[test]
+    fn a_file_system_that_takes_no_access_list_is_decided_by_what_the_file_has() {
+        let scratch = Scratch::new("no-list");
+        let old = scratch.old("old");
+        for (code, is_replaced) in [(1, true), (50, true), (5, false), (87, false)] {
+            fs::write(&old, "old").unwrap();
+            FAILURE.set(Some(("list", code)));
+            let done = scratch.publish("old", "new");
+            assert_eq!(done.is_ok(), is_replaced, "{code}: {done:?}");
+            let expected = if is_replaced { "new" } else { "old" };
+            assert_eq!(text_of(&old), expected, "{code}");
+        }
+        // When the list wasn't given, the file has every entry as its own, and that is refused.
+        let folder = super::Folder::open(&scratch.out, &Cell::new(0)).unwrap();
+        let held = folder.existing("old", &scratch.input).unwrap().unwrap();
+        let path = scratch.out.join("other");
+        let other = create_new(&path, held.security.as_ref(), 0).unwrap();
+        let message = error(check_has_access_of(&other, held.security.as_ref()));
+        assert!(message.contains("can't keep the access list"), "{message}");
     }
 
     #[test]

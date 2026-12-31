@@ -108,8 +108,8 @@ pub fn security(file: &File) -> io::Result<Option<Security>> {
     }
 }
 
-/// A file system that knows nothing about access answers with one of these.
-fn has_no_security(error: &io::Error) -> bool {
+/// Whether an error is one of those that a file system gives when it knows nothing about access.
+pub fn has_no_security(error: &io::Error) -> bool {
     is(error, ERROR_INVALID_FUNCTION) || is(error, ERROR_NOT_SUPPORTED)
 }
 
@@ -118,8 +118,7 @@ fn has_no_security(error: &io::Error) -> bool {
 /// and can take another access list. `attributes` are the ones of the file.
 ///
 /// It may still not get them, as on a file system without them, so what it got has to be read back.
-/// Windows also gives entries of the list that repeat only once, and takes only some attributes here,
-/// which `give_access` and `set_attributes` don't do.
+/// Windows also takes only some attributes here, and `set_attributes` gives the others.
 pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> io::Result<File> {
     let path = wide(path)?;
     let mut descriptor = security.map(|security| aligned(&security.for_new_file()));
@@ -272,6 +271,9 @@ pub fn rename(file: &File, to: &Path, over: Over) -> io::Result<()> {
         size,
     );
     bytes.extend(to);
+    // The documentation asks for the size of the structure, which has room for more than its name
+    // field, and of the name.
+    bytes.resize(size_of::<FILE_RENAME_INFO>() + size as usize, 0);
     tell(file, class, &bytes)
 }
 
