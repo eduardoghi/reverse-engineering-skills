@@ -1015,6 +1015,34 @@ fn many_writes_by_an_index_are_read_together() {
     }
 }
 
+/// Where a step of ESP leaves it is followed once, so many of them do not end a quota.
+#[test]
+fn many_steps_of_esp_are_followed_once() {
+    // mov ecx, esp; mov esp, eax, or by EBP. Then the steps, mov esp, ecx and the call. The first
+    // one gets to the end of the table and the others are below the object.
+    let ways: [(&[u8], &[u8]); 2] = [
+        (&[0x8b, 0xcc, 0x8d, 0x60, 4], &[0x8b, 0xe1]),
+        // push ebp; mov ebp, eax; lea esp, [ebp+4]; and pop ebp
+        (
+            &[0x8b, 0xcc, 0x55, 0x8b, 0xe8, 0x8d, 0x65, 4],
+            &[0x8d, 0x61, 0xfc, 0x5d],
+        ),
+    ];
+    // sub esp, 4; mov dword [esp], 0
+    let step = Bytes(&[0x83, 0xec, 4, 0xc7, 0x04, 0x24, 0, 0, 0, 0]);
+    for (start, end) in ways {
+        assert_denied("many", |_| {
+            let steps = vec![step; 1500];
+            [
+                &[Bytes(start)][..],
+                &steps,
+                &[Bytes(end), TABLE, BY_EDX, RET],
+            ]
+            .concat()
+        });
+    }
+}
+
 /// A `rep stosd` writes one dword when the code puts 1 in ECX.
 #[test]
 fn a_repeated_write_of_one_dword_denies_the_class() {

@@ -271,7 +271,7 @@ pub(super) struct Touch {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Place {
+pub(super) struct Place {
     base: DefSite,
     disp: i32,
     /// In bytes, 0 when the extent is not fixed.
@@ -289,6 +289,29 @@ impl Place {
     fn is_apart(&self, disp: i32) -> bool {
         self.size != 0 && !reaches(self.disp, self.size, disp)
     }
+
+    /// `place`, whose base is what ESP has here.
+    fn past(self, place: Place) -> Place {
+        Place {
+            disp: place.disp.wrapping_add(self.disp),
+            size: place.size,
+            ..self
+        }
+    }
+}
+
+/// Where the step of ESP by `op` left it, when that was already followed.
+fn left_by(
+    op: usize,
+    closing: &Closing,
+    meter: &mut FlowMeter<'_, '_>,
+) -> Result<Option<Place>, Stop> {
+    meter.charge(search_work(closing.steps.len()))?;
+    let at = closing.steps.binary_search_by(|&(step, _)| {
+        spend(1);
+        (step as usize).cmp(&op)
+    });
+    Ok(at.ok().map(|at| closing.steps[at].1))
 }
 
 /// A place of the memory, by what gives its base and the displacement from there.
@@ -1321,10 +1344,15 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Place, Stop> {
+        let mut first = None;
         while place.sure && self.moves_stack() {
             let Some(op) = self.op_of(place.base, meter)? else {
                 break;
             };
+            if let Some(left) = left_by(op, closing, meter)? {
+                place = left.past(place);
+                break;
+            }
             let what = &self.program.ops[op];
             let Some(step) = stack_step(what).or_else(|| from_frame(what)) else {
                 break;
@@ -1333,12 +1361,12 @@ impl Read<'_> {
                 && let Some(before) = self.touched(op, closing, meter)?
             {
                 // Where it wrote is where it left ESP.
-                return Ok(before.place.map_or(place, |before| Place {
-                    disp: place.disp.wrapping_add(before.disp),
-                    size: place.size,
-                    ..before
-                }));
+                if let Some(before) = before.place {
+                    place = before.past(place);
+                }
+                break;
             }
+            first.get_or_insert((op as u32, place.disp));
             let [from, _] = self.look(op, closing, meter)?;
             let Definitions::One(base) = from.from else {
                 break;
@@ -1351,6 +1379,17 @@ impl Read<'_> {
                 sure: from.values.is_of_the_frame(),
                 ..place
             };
+        }
+        // The next write goes back to here and no further.
+        if let Some((op, disp)) = first
+            && closing.steps.last().is_none_or(|&(last, _)| last < op)
+        {
+            let left = Place {
+                disp: place.disp.wrapping_sub(disp),
+                ..place
+            };
+            let budget = meter.budget.parent_mut();
+            budget.push(&mut closing.steps, (op, left))?;
         }
         Ok(place)
     }
