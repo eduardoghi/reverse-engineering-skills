@@ -2403,10 +2403,17 @@ class WindowsOutputFolder:
     def _attributes(self, descriptor, path):
         """The attributes of an open file and the tag of its reparse point."""
         found = (self.ctypes.c_uint32 * 2)()
-        if not self.api.GetFileInformationByHandleEx(self._handle(descriptor), FILE_ATTRIBUTE_TAG_INFO, found,
-                                                     self.ctypes.sizeof(found)):
-            raise self._error(path)
-        return found[0], found[1]
+        if self.api.GetFileInformationByHandleEx(self._handle(descriptor), FILE_ATTRIBUTE_TAG_INFO, found,
+                                                 self.ctypes.sizeof(found)):
+            return found[0], found[1]
+        code = self.ctypes.get_last_error()
+        if code == ERROR_INVALID_PARAMETER:
+            # FAT and exFAT, which have no reparse points, don't know the question. A file whose own attributes say that
+            # it is one is refused, since nothing tells of what kind.
+            info = self._basic_info(self.api.GetFileInformationByHandleEx, descriptor)
+            if info is not None and not info.attributes & ATTRIBUTE_REPARSE_POINT:
+                return info.attributes, 0
+        raise self._error(path, code)
 
     def _require_file(self, descriptor, shown):
         attributes, tag = self._attributes(descriptor, shown)

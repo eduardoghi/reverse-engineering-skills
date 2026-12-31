@@ -496,6 +496,32 @@ class WindowsRules(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, f"error {code}"):
                     folder._give_access(0, security, "b.bin")
 
+    def test_file_system_that_does_not_know_reparse_points_is_asked_for_the_attributes(self):
+        folder = hsp.WindowsOutputFolder.__new__(hsp.WindowsOutputFolder)
+        folder._handle = lambda descriptor: descriptor
+        folder._error = lambda path, code=None: OSError(0, f"error {code}", path)
+        folder.api = SimpleNamespace(GetFileInformationByHandleEx=lambda *args: 0)
+        for code, attributes, outcome in (
+            (87, 0x20, None), (87, 0x10, "a folder is there"),
+            # Only who has no reparse points can fail to know them, and nothing tells what this one leads to.
+            (87, 0x400, "error 87"), (87, 0x420, "error 87"), (87, None, "error 87"),
+            (1, 0x20, "error 1"), (5, 0x20, "error 5"), (50, 0x20, "error 50"),
+        ):
+            last = [code]
+            folder.ctypes = SimpleNamespace(c_uint32=ctypes.c_uint32, sizeof=ctypes.sizeof, get_last_error=lambda: last[0])
+
+            def basic_info(function, descriptor):
+                last[0] = 0 if attributes is not None else 6
+                return None if attributes is None else SimpleNamespace(attributes=attributes)
+
+            folder._basic_info = basic_info
+            with self.subTest(code=code, attributes=attributes):
+                if outcome is None:
+                    folder._require_file(0, "b.bin")
+                    continue
+                with self.assertRaisesRegex((OSError, hsp.HspError), outcome):
+                    folder._require_file(0, "b.bin")
+
     def test_reparse_points_that_stand_for_something_else_are_refused(self):
         folder = hsp.WindowsOutputFolder.__new__(hsp.WindowsOutputFolder)
         for attributes, tag, what in (
@@ -1815,6 +1841,58 @@ if os.name == "nt":
             self.assertEqual(code, 0, err)
             self.assertEqual(((deep / "b.bin").read_bytes(), (deep / "c").read_bytes()), (NEW, b"new"))
             self.assert_no_leftover(deep)
+
+
+if os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+    class WindowsVolumes(WindowsFiles, ExtractCase):
+        """extract on volumes in virtual disks. They change the machine, so they only run on one of GitHub, which is gone
+        after the run. These run the tool."""
+
+        def diskpart(self, *lines):
+            script = self.base / "diskpart.txt"
+            script.write_text("\n".join(lines) + "\n")
+            self.command("diskpart", "/s", str(script))
+
+        @contextlib.contextmanager
+        def volume(self, kind):
+            """A folder of a new volume."""
+            disk = self.base / f"{kind}.vhdx"
+            letter = max(set("DEFGHIJKLMNOPQRSTUVWXYZ") - {drive[0] for drive in os.listdrives()})
+            self.diskpart(f'create vdisk file="{disk}" maximum=300 type=expandable')
+            try:
+                self.diskpart(f'select vdisk file="{disk}"', "attach vdisk", "create partition primary",
+                              f"format fs={kind} quick", f"assign letter={letter}")
+                folder = Path(f"{letter}:\\out")
+                folder.mkdir()
+                yield folder
+            finally:
+                self.diskpart(f'select vdisk file="{disk}"', "detach vdisk")
+
+        def test_fat_and_exfat_get_new_files_and_keep_what_they_hold_of_a_replaced_one(self):
+            for kind in ("fat32", "exfat"):
+                with self.subTest(kind), self.volume(kind) as folder:
+                    file = folder / "b.bin"
+                    code, _, err = self.extract(target=folder)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(file.read_bytes(), NEW)
+
+                    file.write_bytes(OLD)
+                    before = self.created(file, CREATED)
+                    self.command("attrib", "+H", "+S", str(file))
+                    code, _, err = self.extract(target=folder)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual((file.read_bytes(), self.created(file)), (NEW, before))
+                    kept = stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM
+                    self.assertEqual(file.stat().st_file_attributes & kept, kept)
+                    self.command("attrib", "-H", "-S", str(file))
+
+                    file.write_bytes(OLD)
+                    with open(file, "rb"):
+                        self.assert_refused(self.extract(target=folder))
+                    self.command("attrib", "+R", str(file))
+                    self.assert_refused(self.extract(target=folder))
+                    self.assertEqual(file.read_bytes(), OLD)
+                    self.assertEqual(os.listdir(folder), ["b.bin"])
 
 
 if __name__ == "__main__":

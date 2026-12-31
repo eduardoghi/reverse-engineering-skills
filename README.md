@@ -621,8 +621,8 @@ names the file in its message:
   the owner and the ACL that the old file had when the writing began, so it can be open to someone who lost
   access after that.
 
-Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, FAT and network
-folders weren't tested.
+Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS and network
+folders weren't tested, and FAT and exFAT only were on Windows.
 
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
