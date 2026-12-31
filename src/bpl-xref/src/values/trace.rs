@@ -12,7 +12,7 @@ use super::NotAnalyzed;
 use super::definition::{DefEvidence, DefinitionQuery};
 use crate::abi::Target;
 use crate::cfg::search_work;
-use crate::dataflow::{DefSite, DegradeCause, HypothesisSet, Origin, Reaching};
+use crate::dataflow::{DefSite, DegradeCause, HypothesisSet, Origin, Reaching, Reader, Written};
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
 use crate::sorting::sort_by_key;
@@ -46,6 +46,8 @@ pub struct Trace {
     asked: Vec<std::result::Result<AskedValue, Refusal>>,
     /// In order and without repetition.
     origins: Vec<(DefSite, Origin)>,
+    /// By what reads there.
+    written: Vec<Written>,
 }
 
 /// What there is of one function, lent to a [`TraceReader`].
@@ -82,15 +84,18 @@ impl Trace {
             function: Va(0),
             asked: Vec::new(),
             origins: Vec::new(),
+            written: Vec::new(),
         }
     }
 
-    /// Takes the place of the list before with `origins`, one for each definition in it.
+    /// Takes the place of the list before with `origins`, one for each definition in it, and
+    /// `written`.
     pub(super) fn refill(
         &mut self,
         function: Va,
         asked: impl ExactSizeIterator<Item = std::result::Result<AskedValue, Refusal>>,
         origins: &mut Vec<(DefSite, Origin)>,
+        written: &mut Vec<Written>,
         budget: &mut Budget,
     ) -> Result<()> {
         budget.sort(origins.len())?;
@@ -101,6 +106,9 @@ impl Trace {
         self.asked.extend(asked);
         std::mem::swap(&mut self.origins, origins);
         sort_by_key(&mut self.origins, budget, |&(site, _)| site)?;
+        std::mem::swap(&mut self.written, written);
+        budget.sort(self.written.len())?;
+        sort_by_key(&mut self.written, budget, |one| (one.to, one.at))?;
         Ok(())
     }
 
@@ -114,7 +122,13 @@ impl Trace {
         budget: &mut Budget,
     ) -> Result<Self> {
         let mut trace = Self::empty();
-        trace.refill(function, asked.into_iter().map(Ok), &mut origins, budget)?;
+        trace.refill(
+            function,
+            asked.into_iter().map(Ok),
+            &mut origins,
+            &mut Vec::new(),
+            budget,
+        )?;
         trace.check(budget)?;
         Ok(trace)
     }
@@ -169,6 +183,29 @@ impl Trace {
     /// Every definition that an answer can need, in order.
     pub fn origins(&self) -> &[(DefSite, Origin)] {
         &self.origins
+    }
+
+    /// Whether the function has writes that [`Trace::written`] gives.
+    pub(crate) fn writes_any(&self) -> bool {
+        !self.written.is_empty()
+    }
+
+    /// The last tables written in the object that `to` reads, none unless every way to `to` has
+    /// one.
+    pub(crate) fn written(&self, to: Reader, budget: &mut Budget) -> Result<&[Written]> {
+        if self.written.is_empty() {
+            return Ok(&[]);
+        }
+        budget.work(2 * search_work(self.written.len()))?;
+        let first = self.written.partition_point(|one| {
+            crate::look();
+            one.to < to
+        });
+        let count = self.written[first..].partition_point(|one| {
+            crate::look();
+            one.to == to
+        });
+        Ok(&self.written[first..first + count])
     }
 
     /// The place of `site` in [`Trace::origins`].

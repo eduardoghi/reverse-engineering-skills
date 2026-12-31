@@ -88,6 +88,7 @@ pub struct Section {
     pub file_offset: FileOffset,
     pub raw_size: u32,
     pub executable: bool,
+    pub writable: bool,
     available: u32,
     mapped_file_offset: FileOffset,
     mapped_raw: u32,
@@ -701,6 +702,7 @@ fn parse_sections(
             file_offset: FileOffset(offset),
             raw_size,
             executable: raw.characteristics.get(LE).0 & pe::IMAGE_SCN_MEM_EXECUTE.0 != 0,
+            writable: raw.characteristics.get(LE).0 & pe::IMAGE_SCN_MEM_WRITE.0 != 0,
             available: ((file_len as u64)
                 .saturating_sub(offset)
                 .min(u64::from(raw_size))) as u32,

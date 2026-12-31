@@ -17,7 +17,7 @@ use super::{Alt, Basis, Declaration, EntryReader, Type, TypeAnswer, TypeEvidence
 use crate::abi::Target;
 use crate::classes::ClassWorld;
 use crate::dataflow::{DefSite, EAX, ECX, EDX, Gpr, Part};
-use crate::dataflow::{HypothesisSet, Origin, Reaching, Unfollowed};
+use crate::dataflow::{HypothesisSet, Origin, Reaching, Reader, Unfollowed};
 use crate::images::ImageVa;
 use crate::interfaces::{InterfaceKey, Interfaces};
 use crate::methods::MethodWorld;
@@ -34,6 +34,7 @@ mod sources;
 #[cfg(test)]
 mod tests;
 mod variables;
+mod writes;
 
 use answers::{Answers, Id};
 pub(super) use calls::Role;
@@ -264,11 +265,16 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         self.asked.clear();
         budget.allocate(&mut self.asked, trace.asked().len())?;
         let mut program = ProgramSet::EMPTY;
-        for asked in trace.asked() {
+        for (at, asked) in trace.asked().iter().enumerate() {
             let answer = match asked {
                 Ok(asked) => {
                     program = program.union(asked.program);
-                    self.answer(trace, asked, budget)?
+                    let answer = self.answer(trace, asked, budget)?;
+                    let to = Reader::Asked(at as u32);
+                    match self.is_overwritten(image, trace, to, &answer, budget)? {
+                        true => TypeAnswer::unknown(Unknown::Overwritten),
+                        false => answer,
+                    }
                 }
                 Err(why) => TypeAnswer::refused(*why),
             };
@@ -377,23 +383,48 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         sort_by_key(&mut self.stopped, budget, |&(id, at)| {
             (std::cmp::Reverse(answers.get(id).distance()), at)
         })?;
-        // The first reason to get to a definition is the one that it has.
         for reason in 0..self.stopped.len() {
-            budget.work(1)?;
-            let mut next = Some(self.stopped[reason].1);
-            while let Some(at) = next {
-                let node = &mut self.nodes[at as usize];
-                if node.reason.is_none() {
-                    node.reason = Some(reason as u32);
-                    self.visit_users(at, budget, |reader, user| {
-                        let node = &mut reader.nodes[user as usize];
-                        if node.reason.is_none() && !std::mem::replace(&mut node.pending, true) {
-                            reader.pending.push(user);
-                        }
-                    })?;
+            self.spread(reason, budget)?;
+        }
+        if trace.writes_any() {
+            // Only now does each object have every type that it can have.
+            for (at, &(site, origin)) in trace.origins().iter().enumerate() {
+                budget.work(1)?;
+                let Origin::Load { base, .. } = origin else {
+                    continue;
+                };
+                if self.nodes[at].reason.is_some() {
+                    continue;
                 }
-                next = self.pending.pop();
+                let object = self.found(trace, &base, budget)?;
+                if self.is_overwritten(image, trace, Reader::Load(site), &object, budget)? {
+                    let stop = TypeAnswer::unknown(Unknown::Overwritten);
+                    let id = self.answers.keep(stop, budget)?;
+                    budget.push(&mut self.stopped, (id, at as u32))?;
+                    self.spread(self.stopped.len() - 1, budget)?;
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Gives a reason to its definition and to those that need it. The first one to get to a
+    /// definition is the one that it has.
+    fn spread(&mut self, reason: usize, budget: &mut Budget) -> Result<()> {
+        budget.work(1)?;
+        let mut next = Some(self.stopped[reason].1);
+        while let Some(at) = next {
+            let node = &mut self.nodes[at as usize];
+            if node.reason.is_none() {
+                node.reason = Some(reason as u32);
+                self.visit_users(at, budget, |reader, user| {
+                    let node = &mut reader.nodes[user as usize];
+                    if node.reason.is_none() && !std::mem::replace(&mut node.pending, true) {
+                        reader.pending.push(user);
+                    }
+                })?;
+            }
+            next = self.pending.pop();
         }
         Ok(())
     }

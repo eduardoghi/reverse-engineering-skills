@@ -81,7 +81,8 @@ pub use census::Census;
 pub(crate) use defs::LOST_AS_LOADS;
 pub use defs::{
     Arguments, DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite,
-    DefSites, DefinitionStats, Definitions, Origin, Reaching, Unfollowed, definition_ceiling,
+    DefSites, DefinitionStats, Definitions, Origin, Reaching, Reader, Unfollowed, Written,
+    WrittenValue, definition_ceiling,
 };
 pub(crate) use defs::{
     Asked, Closing, Defined, DefinitionBuffers, Listing, Past, Positions, Wants, most_loads,

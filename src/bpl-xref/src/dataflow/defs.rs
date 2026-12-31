@@ -96,7 +96,7 @@ use crate::{PeView, Va};
 pub(crate) use close::LOST_AS_LOADS;
 #[cfg(test)]
 pub(super) use close::agrees;
-pub use close::{Arguments, Origin, Reaching, Unfollowed};
+pub use close::{Arguments, Origin, Reaching, Reader, Unfollowed, Written, WrittenValue};
 pub(crate) use close::{Closing, Past, Positions, Wants};
 
 /// Most definitions that an answer lists. With more of them the register is unknown. Every
@@ -1064,9 +1064,14 @@ impl Solution {
                     solution: self,
                     ends: &end,
                 };
+                let asked = |at: usize| {
+                    let va = points.vas[points.asked[at].point as usize];
+                    (va.0 - image.image_base().0) as u32
+                };
                 let run = close::close(
                     &read,
                     &points.found,
+                    asked,
                     closing,
                     wants,
                     past.as_mut(),

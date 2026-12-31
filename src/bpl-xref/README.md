@@ -872,6 +872,22 @@ a call only because it defines EAX, nor from the field that some other code writ
   can say the type of an answer, and `Objects::handed` splits a value in what the function received
   undeclared, unchanged, and the rest. `vcall` asks them.
 
+What the files declare is not used when the function itself denies it (`Unknown::Overwritten`). That
+is so when the last table that it writes in the object before the read, on every way to it, is that
+of a class that the object cannot be of. The list has these writes (`Trace::written`), and only of a
+flow that shows every way. What is not known denies nothing, and neither does what holds only under
+a hypothesis, since one supposition cannot deny another. So the type stays when one way has no such
+write or one of a value that is not known, as the table that was there before, what a register has
+after a call or the dword of a section that can be written, when the address is no table of the
+files, and when something after the write may have changed the table. A call may, and so may a write
+of less than a dword there, one that may not happen, and one through an address that is not known to
+be of another part of the object or of the frame of the function, below ESP at its entry. A `push`
+is a write as the others. The object of the write is that of the read when one definition gives
+both, straight or through a place of the frame, with one `lea` added or not, or when both were
+loaded from one place that nothing changed between. What a routine that the function calls writes is
+not seen. An object that the function puts in a published field does not deny the class of the
+field, since the table of that object may have been changed before.
+
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
 type is followed apart, which makes the answer the same in any order. An answer rests on all that
@@ -2878,8 +2894,10 @@ interface of the files, so such a call has candidates and no target.
   another call comes before the load. The answer is then a `candidate` with every class that has the
   slot, and `missing` has `object-type`. An object that stays in a register through the call keeps
   its class.
-- An object keeps the class that it was created with. Code that writes the address of another VMT
-  over it is not followed.
+- An object keeps the class that it was created with, unless the table that the function itself last
+  writes in it, on every way to the call, is that of another class ([Objects of a
+  function](#objects-of-a-function)). The answer is then a `candidate` with every class that has the
+  slot. A write in a routine that the function calls is not seen.
 - The class that a routine declares for what it receives is taken from the routine, and no caller is
   asked whether it passes another one. A test of the table before the call is not read either, so
   the classes that it excludes are still in the answer.
@@ -3525,7 +3543,9 @@ list (`values::Trace`) with the registers asked and every definition that their 
 Each definition has what its instruction did (`dataflow::Origin`), such as a load with the
 definitions of its base, a constant or a call with those of EAX and EDX. The reader says by its
 target which calls matter, so the arguments of the others are not followed and the engine knows no
-name. It is not asked about the call that links the frame of a class constructor (Local dataflow),
+name. The list also has the tables that the function writes in the objects that it reads
+(`Trace::written`), which can deny a type (Objects of a function). The reader is not asked about the
+call that links the frame of a class constructor (Local dataflow),
 whose result is the object of the constructor (`Origin::Created`) as long as nothing before it reads
 the EAX that the constructor received or writes EAX or EDX, and only a zero in DL goes around it.
 The list is closed, a definition in it once whatever the paths to it, and one that is not

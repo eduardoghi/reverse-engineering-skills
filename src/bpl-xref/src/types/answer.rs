@@ -200,6 +200,9 @@ pub enum Unknown {
     /// No value gets there, as when all that could was `nil` and an
     /// instruction before read through it.
     NoValue,
+    /// The function writes in the object the table of a class that it is not of
+    /// by what the files say.
+    Overwritten,
     /// The value can be the object of the constructor that the routine is, and
     /// nobody asked of what class that one is
     /// ([`super::ObjectReader::with_created`]). It comes after the ones above, so

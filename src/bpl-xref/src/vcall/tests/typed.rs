@@ -50,6 +50,8 @@ pub(super) struct Cells {
     pub(super) shape: u32,
     pub(super) square: u32,
     pub(super) other: u32,
+    /// The tables of `TShape`, `TSquare` and `TOther`.
+    pub(super) vmts: [u32; 3],
     pub(super) create: u32,
     pub(super) cast: u32,
     /// `@LStrClr` and `@HandleFinally`, zero without [`Kind::cleans`].
@@ -134,6 +136,7 @@ fn layout(
         shape: shape.cell,
         square: square.cell,
         other: other.cell,
+        vmts: [shape, square, other].map(|class| class.vmt),
         create,
         cast,
         clear,

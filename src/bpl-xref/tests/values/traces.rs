@@ -513,11 +513,11 @@ fn a_block_is_replayed_once_for_its_loads_of_the_frame() {
     // The step of an instruction costs eight, and the search of the loads one.
     assert!(one - none >= 42 * 8, "{none} {one}");
     assert!(both - one < 42, "{one} {both}");
-    // One more to look for the last load, and a few more steps in the searches of the code. What
-    // comes after the last load is only looked at.
+    // One more to look for the last load, two for what it may write, and a few more steps in the
+    // searches of the code. What comes after the last load is only looked at.
     let (before, after) = (spent(80, 0, &[EDX]) - one, spent(40, 40, &[EDX]) - one);
     assert!(
-        (360..370).contains(&before) && (40..50).contains(&after),
+        (440..450).contains(&before) && (120..130).contains(&after),
         "{before} {after}"
     );
 }

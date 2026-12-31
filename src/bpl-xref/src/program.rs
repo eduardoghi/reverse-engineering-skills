@@ -32,11 +32,14 @@ listed! {
         /// of a class receives in DL says whether EAX has a class or an object. A
         /// constructor gives back the object that it received or created, and not
         /// another one that it put in `Self`. An object keeps the class that it
-        /// was created with. Code that writes the address of another VMT over it
-        /// is not followed. The cast of `as` gives an object of the class that it
-        /// names, whatever the routine of the module given does. Who calls a
-        /// routine passes what the routine declares, and no caller is asked about
-        /// it. A test of the table before the call is not read.
+        /// was created with. The files deny that when the last table that the
+        /// function itself puts in the object, on every way to the read, is that
+        /// of another class by the code alone, and the type is not used then. A
+        /// routine that the function calls may put one too, and that is not seen.
+        /// The cast of `as` gives an object of the class that it names, whatever
+        /// the routine of the module given does. Who calls a routine passes what
+        /// the routine declares, and no caller is asked about it. A test of the
+        /// table before the call is not read.
         Declared = "declared-types",
         /// A published field has `nil` or an object of the class that the RTTI
         /// gives. The library writes the ones of a form by name, and does not

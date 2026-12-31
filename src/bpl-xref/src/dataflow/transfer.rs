@@ -254,7 +254,6 @@ pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) ->
 
 /// Where `op` writes in memory, by the registers before it. One that may write anywhere gives
 /// [`Mem::UNKNOWN`].
-#[cfg_attr(not(test), expect(dead_code, reason = "what writes in memory asks it"))]
 pub(crate) fn stored(op: &Op) -> Option<Mem> {
     match *op {
         Op::Generic {
@@ -280,7 +279,6 @@ pub(crate) fn stored(op: &Op) -> Option<Mem> {
 
 /// Whether `mem` is a known place of the frame of the function, below ESP at its entry, by the
 /// code alone. The return address and the arguments are of the caller.
-#[cfg_attr(not(test), expect(dead_code, reason = "what writes in memory asks it"))]
 pub(crate) fn is_own(state: &State, mem: Mem, sets: &Sets) -> bool {
     let size = i64::from(mem.size);
     matches!(place(state, mem, sets), (Place::Frame(at), HypothesisSet::EMPTY)
