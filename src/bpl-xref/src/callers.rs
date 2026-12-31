@@ -26,13 +26,13 @@ use std::ops::Range;
 
 use crate::analysis::{Analysis, AnalysisError, CLAIM_BATCH, FlowRefusal};
 use crate::cfg::{
-    BasicBlock, CfgError, CfgStop, EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE, EDGE_NEXT,
-    EDGE_UNCONDITIONAL, Edge, FLOW_LIMIT, Flow, FrameKind, QuotaKind, RedecodeKind,
-    UnresolvedReason, search_work, starts_a_function,
+    CfgError, CfgStop, EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE, EDGE_NEXT,
+    EDGE_UNCONDITIONAL, Edge, Flow, FrameKind, QuotaKind, RedecodeKind, search_work,
+    starts_a_function,
 };
 use crate::claim::{
-    AddressClaim, FlowDoubt, Holder, HolderQuery, Holders, Reading, Weakness, budget_cause,
-    flow_doubt, is_fixed,
+    AddressClaim, FlowDoubt, Holder, HolderQuery, Holders, Reading, budget_cause, flow_doubt,
+    is_fixed,
 };
 use crate::locate::{Coverage, Exhaustion, MAX_CANDIDATES};
 use crate::program::{ProgramSet, Supposition};
@@ -44,9 +44,11 @@ use crate::x86::{FlowControl, Instruction};
 use crate::xref::ReferenceSource;
 use crate::{Budget, Error, PeView, Rva, Va};
 
+mod back;
 mod received;
 #[cfg(test)]
 mod ways_tests;
+use back::Back;
 pub use received::{Param, Part, Passed, Received, ReceivedState};
 
 /// What a closed list of callers supposes.
@@ -213,10 +215,10 @@ pub(crate) struct CallerSession {
     /// The parts of the last search that code may fall into or not, by their start,
     /// and the quota or the limit that left it open.
     unsure: Vec<(Va, Exhaustion)>,
-    /// The ones to ask about, as places in `sites`, and the flows around them
-    /// that are not exact.
+    /// The ones to ask about, as places in `sites`.
     asked: Vec<u32>,
-    loose: Vec<Loose>,
+    /// What the searches from a branch back keep.
+    back: Back,
     /// The calls that are in instructions of the flow that is looked at, in order, with
     /// their places in the list that they are of.
     own: Vec<(Va, u32)>,
@@ -483,16 +485,6 @@ enum Verdict {
     Unknown,
     /// This quota or this limit left it open.
     Stopped(Exhaustion),
-}
-
-/// The flow of `start`, which is not exact and has code at the jump at `at` of
-/// the sites.
-#[derive(Clone, Copy)]
-struct Loose {
-    start: Va,
-    at: u32,
-    /// The quota that weakened the flow.
-    weakened: Option<Exhaustion>,
 }
 
 /// The most bytes of an instruction.
@@ -1813,7 +1805,7 @@ impl Analysis<'_, '_> {
     /// for its own and so each of them counts. An address needs one call that is
     /// certain, so its calls are asked about a few at a time, twice as many each
     /// time. A flow that is not exact is built again whenever it is asked for,
-    /// and so it is built once for all the jumps that it has.
+    /// so all the jumps are asked about together.
     fn judge(
         &mut self,
         session: &mut CallerSession,
@@ -1874,7 +1866,10 @@ impl Analysis<'_, '_> {
             if ask {
                 self.budget().work(search_work(places.tables.len()))?;
                 if !FlowPlaces::holds(&places.tables, (site.site().0 - base) as u32) {
-                    let called = self.ask_the_called(session, places, site)?;
+                    let mut back = std::mem::take(&mut session.back);
+                    let called = self.look_back(session, places, site, &mut back);
+                    session.back = back;
+                    let called = called?;
                     if verdicts[at] == Verdict::Unknown || called == Verdict::Certain {
                         verdicts[at] = called;
                     }
@@ -1942,128 +1937,8 @@ impl Analysis<'_, '_> {
         Ok(sort_by_key(own, self.budget(), |&one| one)?)
     }
 
-    /// What is known of `site`, which no flow that its address was asked of settles.
-    /// It is certain in the flow of an address that a certain call goes to. Such a
-    /// routine may have no other sign of being one, and then its address is not asked
-    /// of that flow. The [`MAX_CANDIDATES`] nearest addresses before the site that some
-    /// bytes of a call go to are looked at.
-    fn ask_the_called(
-        &mut self,
-        session: &mut CallerSession,
-        places: &FlowPlaces,
-        site: &EntrySite,
-    ) -> Result<Verdict, Stop> {
-        let image = self.image();
-        let mut starts = [None; MAX_CANDIDATES];
-        let mut count = 0;
-        let (branches, budget) = self.branches_and_budget()?;
-        let sites = branches.sites();
-        budget.work(search_work(sites.len()))?;
-        let last = sites.partition_point(|one| one.target() <= site.site());
-        for one in sites[..last].iter().rev() {
-            budget.work(1)?;
-            let to = one.target();
-            if count == starts.len() || to.0 + u64::from(FLOW_LIMIT) <= site.site().0 {
-                break;
-            }
-            let known = count > 0 && starts[count - 1] == Some(to);
-            if one.form == BranchForm::Call && !known {
-                starts[count] = Some(to);
-                count += 1;
-            }
-        }
-        let mut stopped = None;
-        for start in starts.into_iter().flatten() {
-            let read = self.with_flows(|flows, cache, cfg| {
-                let flow = flows.get(cache, cfg, start)?;
-                let budget = cfg.parent_mut();
-                let has = has_branch(image, flow, site, budget).and_then(|has| {
-                    if has {
-                        return Ok((true, None));
-                    }
-                    budget.work(flow.unresolved.len() as u64)?;
-                    let cut = budget_cause(flow.status, flow.overlap_resolution);
-                    let limit = || flow.first_limit().map(Exhaustion::Cfg);
-                    Ok((false, cut.or_else(limit)))
-                });
-                Ok::<_, CfgError>(has)
-            })?;
-            let read = match read {
-                Ok(read) => read.map_err(Stop::from),
-                Err(error) => Err(Stop::from(error)),
-            };
-            let cut = match read {
-                Ok((true, _)) => None,
-                Ok((false, None)) => continue,
-                Ok((false, cut)) => cut,
-                Err(Stop::Quota(cause)) => Some(cause),
-                Err(error) => return Err(error),
-            };
-            match (self.is_called(session, places, start)?, cut) {
-                (Verdict::Certain, None) => return Ok(Verdict::Certain),
-                (Verdict::Certain, Some(cause)) | (Verdict::Stopped(cause), _) => {
-                    stopped.get_or_insert(cause);
-                }
-                _ => {}
-            }
-        }
-        Ok(stopped.map_or(Verdict::Unknown, Verdict::Stopped))
-    }
-
-    /// Whether a call that is certain goes to `start`. They are asked about a few at a
-    /// time, twice as many each time.
-    fn is_called(
-        &mut self,
-        session: &mut CallerSession,
-        places: &FlowPlaces,
-        start: Va,
-    ) -> Result<Verdict, Stop> {
-        let search = 2 * search_work(self.branches()?.sites().len());
-        self.budget().work(search)?;
-        let count = self.branches()?.of(start).map_err(Stop::Quota)?.len();
-        let (mut calls, mut verdicts, mut asked) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut from, mut width, mut stopped) = (0, 1, None);
-        while from < count {
-            let to = count.min(from + width);
-            calls.clear();
-            verdicts.clear();
-            let (branches, budget) = self.branches_and_budget()?;
-            budget.work(2 * (to - from) as u64)?;
-            room(&mut calls, to - from, budget)?;
-            room(&mut verdicts, to - from, budget)?;
-            room(&mut asked, to - from, budget)?;
-            let sites = branches.of(start).map_err(Stop::Quota)?[from..to].iter();
-            calls.extend(sites.filter(|one| one.form == BranchForm::Call).copied());
-            verdicts.resize(calls.len(), Verdict::NotAsked);
-            asked.extend(0..calls.len() as u32);
-            let mut own = std::mem::take(&mut session.own);
-            let mut called = false;
-            let read = self
-                .find_own(places, &calls, 0..calls.len(), &mut own)
-                .and_then(|()| self.find_starts(places, &own, |_| called = true));
-            session.own = own;
-            read?;
-            if called {
-                return Ok(Verdict::Certain);
-            }
-            self.ask_all(session, &calls, &mut verdicts, &mut asked)?;
-            for verdict in &verdicts {
-                match verdict {
-                    Verdict::Certain => return Ok(Verdict::Certain),
-                    Verdict::Stopped(cause) => {
-                        stopped.get_or_insert(*cause);
-                    }
-                    _ => {}
-                }
-            }
-            (from, width) = (to, 2 * width);
-        }
-        Ok(stopped.map_or(Verdict::Unknown, Verdict::Stopped))
-    }
-
     /// Writes in `verdicts` what is known of each of the sites in
-    /// `session.asked`, which it empties. Each flow around them is built once,
-    /// and once more when it is not exact.
+    /// `session.asked`, which it empties. Each flow around them is built once.
     fn ask_about(
         &mut self,
         session: &mut CallerSession,
@@ -2071,11 +1946,9 @@ impl Analysis<'_, '_> {
         verdicts: &mut [Verdict],
     ) -> Result<(), Stop> {
         let mut asked = std::mem::take(&mut session.asked);
-        session.loose.clear();
         let done = self.ask_all(session, sites, verdicts, &mut asked);
         session.asked = asked;
-        done?;
-        self.ask_the_loose(session, sites, verdicts)
+        done
     }
 
     fn ask_all(
@@ -2110,90 +1983,8 @@ impl Analysis<'_, '_> {
                     Err(Stop::Quota(cause)) => Verdict::Stopped(cause),
                     Err(error) => return Err(error),
                 };
-                // A flow that is not exact may still make the jump certain.
-                let open = matches!(
-                    verdicts[at as usize],
-                    Verdict::Unknown | Verdict::Stopped(_)
-                );
-                if !open || site.form == BranchForm::Call {
-                    continue;
-                }
-                let loose = holders.iter().filter(|of| of.reading == Reading::Loose);
-                for holder in loose {
-                    let of = Loose {
-                        start: holder.start,
-                        at,
-                        weakened: holder.weakened,
-                    };
-                    self.budget().push(&mut session.loose, of)?;
-                }
             }
             asked.truncate(left);
-        }
-        Ok(())
-    }
-
-    /// Makes certain the jumps by which a flow around them leaves its span, from
-    /// a start that the image itself tells of. That leaves a path open, so the
-    /// flow is not exact. That the function gets to the jump does not rest on
-    /// what is left open. Under a larger quota a flow that one cut short may be
-    /// another one that says yes.
-    fn ask_the_loose(
-        &mut self,
-        session: &mut CallerSession,
-        sites: &[EntrySite],
-        verdicts: &mut [Verdict],
-    ) -> Result<(), Stop> {
-        let mut loose = std::mem::take(&mut session.loose);
-        let done = self.read_the_loose(session, sites, verdicts, &mut loose);
-        session.loose = loose;
-        done
-    }
-
-    fn read_the_loose(
-        &mut self,
-        session: &CallerSession,
-        sites: &[EntrySite],
-        verdicts: &mut [Verdict],
-        loose: &mut [Loose],
-    ) -> Result<(), Stop> {
-        let image = self.image();
-        self.budget().sort(loose.len())?;
-        self.budget().work(2 * loose.len() as u64)?;
-        let site = |of: &Loose| sites[of.at as usize].site();
-        sort_by_key(loose, self.budget(), |of| (of.start, site(of)))?;
-        let loader = session.loader.as_ref().map_or(0, |of| of.entries.len());
-        let entries = loader as u64 + search_work(self.code_index()?.starts().len());
-        for group in loose.chunk_by(|one, other| one.start == other.start) {
-            let start = group[0].start;
-            self.budget().work(entries)?;
-            let loader = session.loader.as_ref().map_or(&[][..], |of| &of.entries);
-            if !starts_a_function(self.code_index()?, start) && !loader.contains(&start) {
-                continue;
-            }
-            if group.iter().all(|of| of.weakened.is_some()) {
-                stop_the_weakened(group, verdicts, None);
-                continue;
-            }
-            let read = self.with_flows(|flows, cache, cfg| {
-                let flow = flows.get(cache, cfg, start)?;
-                if let Some(cause) = budget_cause(flow.status, flow.overlap_resolution) {
-                    return Ok(Err(Stop::Quota(cause)));
-                }
-                let budget = cfg.parent_mut();
-                let left = ways_out(image, flow, sites, group, verdicts, budget);
-                Ok::<_, CfgError>(left.map_err(Stop::from))
-            });
-            let read = match read {
-                Ok(Ok(read)) => read,
-                Ok(Err(error)) => Err(Stop::from(error)),
-                Err(error) => Err(Stop::from(error)),
-            };
-            match read {
-                Ok(()) => stop_the_weakened(group, verdicts, None),
-                Err(Stop::Quota(cause)) => stop_the_weakened(group, verdicts, Some(cause)),
-                Err(error) => return Err(error),
-            }
         }
         Ok(())
     }
@@ -2900,213 +2691,6 @@ fn room<T>(vec: &mut Vec<T>, count: usize, budget: &mut Budget) -> crate::Result
         return Ok(());
     }
     budget.allocate(vec, count.max(2 * vec.capacity()))
-}
-
-/// Says of the jumps of `group` that a flow may still make certain that a quota
-/// stopped the search, `cause` or the one that weakened the flow.
-fn stop_the_weakened(group: &[Loose], verdicts: &mut [Verdict], cause: Option<Exhaustion>) {
-    for of in group {
-        let verdict = &mut verdicts[of.at as usize];
-        if let Some(cause) = cause
-            .or(of.weakened)
-            .filter(|_| *verdict == Verdict::Unknown)
-        {
-            *verdict = Verdict::Stopped(cause);
-        }
-    }
-}
-
-/// Whether `flow` has `site` as the instruction of that branch and is exact, or would
-/// be if it left no path open and gets to it as [`ways_out`] says.
-fn has_branch(
-    image: &PeView<'_>,
-    flow: &Flow,
-    site: &EntrySite,
-    budget: &mut Budget,
-) -> crate::Result<bool> {
-    let rva = |va: Va| (va.0 - image.image_base().0) as u32;
-    if site.form != BranchForm::Call {
-        let group = [Loose {
-            start: flow.key.start,
-            at: 0,
-            weakened: None,
-        }];
-        let mut verdicts = [Verdict::Unknown];
-        let sites = std::slice::from_ref(site);
-        ways_out(image, flow, sites, &group, &mut verdicts, budget)?;
-        return Ok(verdicts[0] == Verdict::Certain);
-    }
-    let search = search_work(flow.calls.len()) + search_work(flow.blocks.len());
-    budget.work(search + flow.unresolved.len() as u64 + 1)?;
-    let at = rva(site.site());
-    let called = flow.calls.binary_search_by_key(&at, |call| call.site_rva);
-    let target = Some(rva(site.target()));
-    if !called.is_ok_and(|call| flow.calls[call].target() == target) {
-        return Ok(false);
-    }
-    match flow_doubt(flow) {
-        None => Ok(true),
-        Some(FlowDoubt::Weak(Weakness::OpenPath { .. })) => {
-            let reached = reached_without_a_call(flow, budget, image.image_base().0)?;
-            let next = flow.block_starts().partition_point(|&start| start <= at);
-            Ok(next.checked_sub(1).is_some_and(|block| {
-                reached[block] && first_call(flow, &flow.blocks[block]) == Some(at)
-            }))
-        }
-        Some(_) => Ok(false),
-    }
-}
-
-/// Makes certain the jumps of `group`, by their address, that `flow` follows or by
-/// which it leaves its span, in a flow that is exact, or would be if it left no path
-/// open and some path gets there without a call, which may not return.
-fn ways_out(
-    image: &PeView<'_>,
-    flow: &Flow,
-    sites: &[EntrySite],
-    group: &[Loose],
-    verdicts: &mut [Verdict],
-    budget: &mut Budget,
-) -> crate::Result<()> {
-    // The doubt and the search read each reference once.
-    let searches = search_work(group.len()).saturating_add(2);
-    budget.work((flow.unresolved.len() as u64).saturating_mul(searches) + 1)?;
-    let open = |doubt| matches!(doubt, FlowDoubt::Weak(Weakness::OpenPath { .. }));
-    let doubt = flow_doubt(flow);
-    if doubt.is_some_and(|doubt| !open(doubt)) {
-        return Ok(());
-    }
-    let exact = doubt.is_none();
-    let base = image.image_base().0;
-    let site = |of: &Loose| &sites[of.at as usize];
-    let mut reached: Option<Vec<bool>> = None;
-    // The jumps that the flow follows, each one at the end of a block.
-    let starts = flow.block_starts();
-    budget.work((group.len() as u64).saturating_mul(search_work(starts.len()) + 2))?;
-    for of in group.iter().filter(|of| of.weakened.is_none()) {
-        let jump = site(of);
-        let rva = |va: Va| (va.0 - base) as u32;
-        let next = starts.partition_point(|&start| start <= rva(jump.site()));
-        let Some(block) = next.checked_sub(1).map(|at| &flow.blocks[at]) else {
-            continue;
-        };
-        let end = rva(jump.site()) + u32::from(jump.size());
-        if block.start_rva + u32::from(block.len) != end {
-            continue;
-        }
-        let first = block.edge_first as usize;
-        let edges = &flow.edges[first..first + usize::from(block.edge_count)];
-        budget.work(edges.len() as u64)?;
-        let follows = |edge: &Edge| {
-            matches!(edge.kind, EDGE_UNCONDITIONAL | EDGE_CONDITIONAL_TRUE)
-                && edge.target_rva == rva(jump.target())
-        };
-        if !edges.iter().any(follows) {
-            continue;
-        }
-        if reached.is_none() {
-            reached = Some(reached_without_a_call(flow, budget, base)?);
-        }
-        let reached = reached.as_ref().expect("read above");
-        if exact || is_before_a_call(flow, reached, rva(jump.site()), budget)? {
-            verdicts[of.at as usize] = Verdict::Certain;
-        }
-    }
-    for edge in &flow.unresolved {
-        if edge.reason != UnresolvedReason::OutsideSpan {
-            continue;
-        }
-        let start = Va(base + u64::from(edge.site_rva));
-        let first = group.partition_point(|of| site(of).site() < start);
-        for of in &group[first..] {
-            budget.work(1)?;
-            let jump = site(of);
-            let len = jump.site().0 + u64::from(jump.size()) - start.0;
-            if jump.site().0 - start.0 >= MAX_INSTRUCTION {
-                break;
-            }
-            let to = (jump.target().0 - base) as u32;
-            if len > MAX_INSTRUCTION || edge.target() != Some(to) || of.weakened.is_some() {
-                continue;
-            }
-            let coverage = Coverage::Inside {
-                start,
-                len: len as u8,
-            };
-            if instruction_of(image, jump, coverage, budget)?.is_none() {
-                continue;
-            }
-            if reached.is_none() {
-                reached = Some(reached_without_a_call(flow, budget, base)?);
-            }
-            let reached = reached.as_ref().expect("read above");
-            if exact || is_before_a_call(flow, reached, edge.site_rva, budget)? {
-                verdicts[of.at as usize] = Verdict::Certain;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The blocks of `flow` that some path from its start gets to past no call.
-fn reached_without_a_call(flow: &Flow, budget: &mut Budget, base: u64) -> crate::Result<Vec<bool>> {
-    let starts = flow.block_starts();
-    budget.work(2 * starts.len() as u64 + search_work(starts.len()))?;
-    let mut seen: Vec<bool> = Vec::new();
-    budget.allocate(&mut seen, starts.len())?;
-    seen.resize(starts.len(), false);
-    let mut pending: Vec<usize> = Vec::new();
-    budget.allocate(&mut pending, starts.len())?;
-    // Each block is taken once, and all their edges are read once.
-    let reach = |rva: u32, seen: &mut Vec<bool>, pending: &mut Vec<usize>| {
-        if let Ok(at) = starts.binary_search(&rva)
-            && !std::mem::replace(&mut seen[at], true)
-        {
-            pending.push(at);
-        }
-    };
-    reach((flow.key.start.0 - base) as u32, &mut seen, &mut pending);
-    while let Some(at) = pending.pop() {
-        let block = &flow.blocks[at];
-        let edges = usize::from(block.edge_count);
-        let searches = (edges as u64).saturating_mul(search_work(starts.len()));
-        budget.work(searches + search_work(flow.calls.len()))?;
-        if first_call(flow, block).is_some() {
-            continue;
-        }
-        let first = block.edge_first as usize;
-        for edge in &flow.edges[first..first + edges] {
-            reach(edge.target_rva, &mut seen, &mut pending);
-        }
-    }
-    Ok(seen)
-}
-
-/// The first call of `block`.
-fn first_call(flow: &Flow, block: &BasicBlock) -> Option<u32> {
-    let calls = &flow.calls;
-    let first = calls.partition_point(|call| call.site_rva < block.start_rva);
-    let call = calls.get(first)?.site_rva;
-    (call < block.start_rva + u32::from(block.len)).then_some(call)
-}
-
-/// Whether the instruction at `site` is in a block of `reached`, before any call
-/// of the block.
-fn is_before_a_call(
-    flow: &Flow,
-    reached: &[bool],
-    site: u32,
-    budget: &mut Budget,
-) -> crate::Result<bool> {
-    let starts = flow.block_starts();
-    budget.work(search_work(starts.len()) + search_work(flow.calls.len()))?;
-    let next = starts.partition_point(|&start| start <= site);
-    let Some(at) = next.checked_sub(1).filter(|&at| reached[at]) else {
-        return Ok(false);
-    };
-    let block = &flow.blocks[at];
-    let end = block.start_rva + u32::from(block.len);
-    Ok(site < first_call(flow, block).unwrap_or(end))
 }
 
 fn bytes_between<'a>(image: &PeView<'a>, start: Va, end: Va) -> Option<&'a [u8]> {

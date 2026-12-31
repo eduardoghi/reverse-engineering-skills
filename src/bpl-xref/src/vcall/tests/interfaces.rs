@@ -912,7 +912,8 @@ fn take_nothing<const N: usize>(files: [(Vec<u8>, [u32; N]); 2], interfaces: usi
                 assert!(rank(seen.0) >= rank(base.0), "{limit} {seen:?}");
                 // A cut answer may have come further, since what the caller
                 // received is not looked at twice.
-                let same = at < interfaces || base.0 == Level::Incomplete || seen == base;
+                let is_cut = base.0 == Level::Incomplete || base.1.contains("quota Parent");
+                let same = at < interfaces || is_cut || seen == base;
                 assert!(same, "{limit} {seen:?} {base:?}");
             }
             better += u32::from(rank(seen[0].0) > rank(base[0].0));

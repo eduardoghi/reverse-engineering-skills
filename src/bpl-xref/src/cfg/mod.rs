@@ -16,10 +16,10 @@ pub use budget::{
     AccountingFault, AccountingMonitor, BuildKind, CfgBudget, CfgError, CfgLimits, CfgResource,
     CfgStats, CfgStop, FaultPool, FaultSite, FlowLease, QuotaKind, WorkKind,
 };
-pub(crate) use build::routine_at;
 pub(crate) use build::{
     RelocationIndex, RunBound, build_flow_accounted, run_bound, run_table, table_form,
 };
+pub(crate) use build::{closes_a_frame, never_returns, routine_at};
 pub(crate) use build::{
     finally_body, goes_on, is_finally_stub, is_trap, opening_handler, starts_a_function,
 };

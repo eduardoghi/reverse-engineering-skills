@@ -397,7 +397,7 @@ fn joined(
 }
 
 /// Whether `byte` changes an instruction that starts after it.
-fn is_prefix(byte: u8) -> bool {
+pub(crate) fn is_prefix(byte: u8) -> bool {
     matches!(
         byte,
         0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | OPERAND_SIZE | 0x67 | 0xf0 | 0xf2 | 0xf3

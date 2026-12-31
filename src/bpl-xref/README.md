@@ -2405,13 +2405,16 @@ list is closed only when all of these hold.
   does an address that is another caller by the same branch, nor the start of a block from which the
   edges of the flow do not lead to the branch. Any other dword with the address of such a table than
   the operand of its jump leaves the list open too when the table leads to the middle, since who has
-  it, or who the caller gives it to, may jump by the table. A jump counts when it is certain to be
-  an instruction, of an exact flow or of one that is not exact only because it leaves paths open.
-  The start of that second flow has to be one that the image itself tells of, and some path has to
-  get to the jump past no call. A `call` that is itself certain tells of a start too, also of one
-  that the index does not have, as the one of a short routine without a prologue. It is looked for
-  among the 4 nearest addresses before the jump that the bytes of a `call` go to. The other bytes of
-  a jump are what `indexed-owners` speaks of. A jump does not count when the flow of another caller
+  it, or who the caller gives it to, may jump by the table. A jump or a `call` counts when an exact
+  flow has it as an instruction or when something that runs gets to it, which is looked for from it
+  back. The bytes that run to it are read, then the branches, the jump tables and the exception
+  frames that lead to one of them, and so on, with no limit of distance. It is certain when this
+  gets to the entry of the loader, to a function that the image itself tells of, to a branch by
+  which the function itself leaves its flow or to the start of an exact flow. Past a `call`, which
+  may not return, only an exact flow will do, and a `call` to a routine whose flow is exact is
+  looked for as the jump is. The search takes at most the work of one flow, and the list is refused
+  with `FlowWork` when that is not enough and nothing else opens it. The other bytes of a jump are
+  what `indexed-owners` speaks of. A jump does not count when the flow of another caller
   by the same branch follows it, since the registers that it brings are read there. The function
   itself is held to this when it goes back to its own start. The bytes of a `call` to the middle do
   not count inside another instruction of an exact flow, which `indexed-owners` says that nothing
@@ -2426,15 +2429,17 @@ enters a function, at its start or past it, only by a near direct branch (`call`
 condition, `loop` or `jecxz`) or a relocated address. Code in a section of data or in the headers, a
 far branch, `xbegin` and an address that the code computes or that no relocation shows, as one that
 `push` and `ret` go to, are not looked for. Nor is a table of the function that another one reads
-from an address out of the table, as `jmp [table - 4 + eax*4]`. `indexed-owners` is that no code
-outside of the examined flows runs into the function or into one of its callers, whether it falls
+from an address out of the table, as `jmp [table - 4 + eax*4]`, nor, on the way to a branch into a
+caller, a table that is read from an address in another row of relocated dwords, as
+`jmp [table - 8 + eax*4]` with the pointer of something else before the table. `indexed-owners` is
+that no code outside of the examined flows runs into the function or into one of its callers, whether it falls
 into them, jumps past their start or begins to decode inside an instruction. That instruction may be
 one of the function itself, as a `call` whose four bytes of distance have the ones of a `loop`. For
-each address the flows of the 4 nearest starts of the index before it are examined. Code that the
-index does not have never is, but for the routines of the certain calls above. The flow of a start
-that only a call or a jump gives is not examined, so for an address that another flow holds it is
-one of those too. So is a jump of an examined flow that is not exact, unless it counts as certain
-above, and so is the running of such a flow into what comes after it.
+each address the flows of the 4 nearest starts of the index before it are examined. The flow of a
+start that only a call or a jump gives is not examined, so for an address that another flow holds it
+is one of those too. So is a branch into a caller that does not count as certain above, as one that
+comes only after a `call` in a function whose flow is not exact, or one in such a function that
+nothing certain gets to, and so is the running of a flow that is not exact into what comes after it.
 
 The reasons are looked for in that order, from the cheapest, and the first one ends the search, with
 the branches asked by lots of 128. So an open list has some callers, or none that were looked for. A
@@ -2529,8 +2534,8 @@ answers depend on the set of addresses and the budget, not on their order.
   by no edge of the flow, which is a name, the loader, a relocated address or a
   near direct branch that is certain (`Analysis::ways_into`). Who goes to one of
   the 64 bytes before a part of that code counts when the bytes from there on
-  run into it, and so does the jump of a routine that a certain `call` goes to, as
-  [Callers](#callers) says. When there is one, what the line
+  run into it. [Callers](#callers) says which branches are certain and how far they
+  are looked for. When there is one, what the line
   assumes is false. A map bounded by every path is then refused, and the refusal
   says who goes in. A map bounded by a comparison or a mask stays, with that as
   a line of `evidence:` in place of this one. The jumps of the other starts of

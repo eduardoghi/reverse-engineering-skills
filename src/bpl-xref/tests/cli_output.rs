@@ -21,6 +21,8 @@ use std::sync::Mutex;
 mod locate_images;
 use locate_images::*;
 
+#[path = "support/assembly.rs"]
+mod assembly;
 #[path = "support/class_images.rs"]
 mod class_images;
 

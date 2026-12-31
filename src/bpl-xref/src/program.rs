@@ -85,21 +85,19 @@ listed! {
         /// shows, as one that `push` and `ret` go to, or one that code outside
         /// the image finds by itself would enter it unseen. So would code that jumps
         /// by a table of the function that it reads from an address out of the table,
-        /// as `jmp [table - 4 + eax*4]`.
+        /// as `jmp [table - 4 + eax*4]`, or that goes to a branch into the function by a
+        /// table that it reads from an address in another row of relocated dwords.
         KnownAddresses = "known-addresses",
         /// No code outside of the examined flows runs into a function or into one
         /// of its callers, whether it falls into them, jumps past their start or
         /// begins to decode inside an instruction, which may be one of the function
         /// itself or of another examined flow. For each address the flows of the 4
-        /// nearest starts of the index before it are examined. Code that the index does
-        /// not have never is, but for a routine that a certain call goes to, which is
-        /// looked for among the 4 nearest addresses that the bytes of a call go to. One
-        /// that only a call or a jump gives ([`Supposition::CalledStart`]) is not
-        /// examined for an address that another flow holds. Of an examined flow that
-        /// is not exact, only a jump that it gets to counts as known, when it leaves
-        /// nothing but paths open, the image itself tells of its start and some path
-        /// gets to the jump past no call. Any other jump of such a flow, and its running
-        /// into what comes after it, is code that this says does not enter.
+        /// nearest starts of the index before it are examined. One that only a call or a
+        /// jump gives ([`Supposition::CalledStart`]) is not examined for an address that
+        /// another flow holds. A branch that no exact flow has counts as known only when
+        /// something that runs gets to it, which is looked for from the branch back. Past
+        /// a call only an exact flow shows that. Any other branch of such a flow, and its
+        /// running into what comes after it, is code that this says does not enter.
         IndexedOwners = "indexed-owners",
         /// Each call to a routine of the RTL that clears managed values, in a `finally` of the
         /// function that goes on to its epilogue, takes whole variables, from the address given up

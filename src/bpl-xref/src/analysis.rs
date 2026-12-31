@@ -1634,7 +1634,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
 pub(crate) struct Flows<'s, 'a> {
     pub image: &'a PeView<'a>,
     pub(crate) index: &'s CodeIndex<'a>,
-    imports: &'s ImportTable<'a>,
+    pub(crate) imports: &'s ImportTable<'a>,
 }
 
 impl Flows<'_, '_> {

@@ -1,0 +1,406 @@
+//! How far a list of callers looks for what runs a branch into the middle of one of them.
+//!
+//! In each program `F` calls `X` at `P`, and other code goes there with another value, or would
+//! if something ran it. Next to a program where it runs is the one where it does not.
+
+use std::collections::BTreeMap;
+
+use bpl_xref::analysis::Analysis;
+use bpl_xref::callers::{CallerState, OpenCause};
+use bpl_xref::case::run_case;
+use bpl_xref::cfg::CfgResource;
+use bpl_xref::locate::Exhaustion;
+use bpl_xref::{Budget, PeView, Va};
+
+#[path = "support/assembly.rs"]
+mod assembly;
+#[path = "support/class_images.rs"]
+mod class_images;
+#[path = "support/locate_images.rs"]
+mod locate_images;
+
+use assembly::assemble;
+use class_images::{BASE, put32};
+use locate_images::OPTIONAL;
+
+const JUMPED: CallerState = CallerState::Open(OpenCause::InsideJumped);
+const CLOSED: CallerState = CallerState::Closed;
+/// So large that a session has room for the whole work of a flow.
+const LARGE: u32 = 0x80_0000;
+
+const fn limited(by: CfgResource) -> CallerState {
+    CallerState::Refused(Exhaustion::Cfg(by))
+}
+
+/// The function whose call another code gets to, its callee and a relocated dword.
+const F: &str = "align; F: call L; short P; int3 1; P: call X; ret
+    align; X: ret; align; L: ret; align; N0: ret; align; N1: ret; align; N2: ret; align; N3: ret; align; D: dd D";
+/// Functions without a name, which leave the ones before them far from what comes after.
+const APART: &str = "align; W0: ret; align; W1: ret; align; W2: ret; align; W3: ret
+    align; W4: ret; align";
+/// The same with a name.
+const NAMED: &str = "align; Y0: ret; align; Y1: ret; align; Y2: ret; align; Y3: ret
+    align; Y4: ret; align";
+/// `mov eax, 5` and the jump to the call.
+const ENTERS: &str = "db b8 05 00 00 00; jmp P";
+/// A function whose exception frame has the handler at `E.h`, up to where the frame ends.
+const FRAME: &str = "align; E: db 31 c0 55 68; dd E.h; db 64 ff 30 64 89 20; nop 1
+    db 31 c0 5a 59 59 64 89 10";
+const HANDLE_ON: &str = "@System@@HandleOnException$qqrv";
+const HANDLE_ANY: &str = "@System@@HandleAnyException$qqrv";
+const HANDLE_FINALLY: &str = "@System@@HandleFinally$qqrv";
+const RAISE: &str = "@System@@RaiseExcept$qqrv";
+
+/// The file of `program` and its labels. The labels that start with `F`, `E`, `Y` or `@` and have
+/// no point are exported.
+fn file(program: &str) -> (Vec<u8>, BTreeMap<String, u32>) {
+    let labels = assemble(program, &[], LARGE).1;
+    let named = |name: &&str| name.starts_with(['F', 'E', 'Y', '@']) && !name.contains('.');
+    let name = |label: &str| match label.strip_prefix('@') {
+        Some(_) => label.to_owned(),
+        None => format!("@Unit@{label}$qqrv"),
+    };
+    let names = labels.keys().map(String::as_str).filter(named);
+    let names: Vec<_> = names.map(|label| (label, name(label))).collect();
+    assemble(program, &names, LARGE)
+}
+
+fn ask(data: &[u8], callees: &[u32]) -> Vec<CallerState> {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let states = callees.iter().map(|&at| {
+        let set = analysis.callers(Va(u64::from(at))).unwrap();
+        set.state()
+    });
+    states.collect()
+}
+
+/// Asks who calls each one of `states` alone, and all of them in both orders. No question changes
+/// the answer of another one.
+#[track_caller]
+fn check_all(program: &str, states: &[(&str, CallerState)]) {
+    let (data, labels) = file(program);
+    let (mut callees, mut expected): (Vec<_>, Vec<_>) = states
+        .iter()
+        .map(|&(callee, state)| (labels[callee], state))
+        .unzip();
+    for (callee, state) in callees.iter().zip(&expected) {
+        assert_eq!(ask(&data, &[*callee]), [*state], "{program}\n{labels:x?}");
+    }
+    for _ in 0..2 {
+        assert_eq!(ask(&data, &callees), expected, "{program}");
+        callees.reverse();
+        expected.reverse();
+    }
+}
+
+#[track_caller]
+fn check(program: &str, state: CallerState) {
+    check_all(program, &[("X", state)]);
+}
+
+/// The routine that enters is called by an arm of `F` itself.
+#[test]
+fn what_the_function_itself_calls_runs() {
+    for (called, state) in [("R", JUMPED), ("E", CLOSED)] {
+        let program = format!(
+            "align; F: cmp ecx, 1; ja P0; table ecx T; P0: call L; short P; int3 1
+             P: call X; ret; F.a: call {called}; ret; F.b: ret; align; T: dd F.a F.b
+             align; X: ret; align; L: ret; align; int3 1; R: nop 1; {ENTERS}; align; E: ret
+             align; N0: ret; align; N1: ret; align; N2: ret; align; N3: ret"
+        );
+        check(&program, state);
+    }
+}
+
+/// The index has no start for the routine, whose flow is exact. It calls another one before it
+/// enters.
+#[test]
+fn a_call_to_an_exact_routine_without_a_start_runs_all_of_it() {
+    for (before, state) in [("nop 1", JUMPED), ("ret; int3 1", CLOSED)] {
+        let program = format!(
+            "align; E: {before}; call R; ret; {APART}; ret; nop 1; R: call T; {ENTERS}
+             {F}; align; T: ret"
+        );
+        check(&program, state);
+    }
+}
+
+/// The call to the routine is looked at first as what comes before the jump of `E`, past which
+/// only an exact flow counts, and then as what runs the routine.
+#[test]
+fn an_instruction_that_was_seen_past_a_call_is_seen_again() {
+    let program = |e: &str| {
+        format!(
+            "align; ret; nop 1; R: call T; db b8 05 00 00 00; R.s: jmp P; {F}; align; T: ret; {e}"
+        )
+    };
+    // `test edx, edx; je E.b; jmp ecx`.
+    let open = "db 85 d2; jz E.b; db ff e1; E.b: call R; jmp R.s";
+    check(&program(&format!("align; E: {open}")), JUMPED);
+    check(&program(&format!("align; E: ret; int3 1; {open}")), CLOSED);
+    let table = "align; E: db 85 d2; jz E.g; db ff e2; E.g: cmp ecx, 1; ja E.f; table ecx T1
+        E.f: ret; E.a: call R; jmp R.s; E.b: ret; align; T1: dd E.a E.b";
+    check(&program(table), JUMPED);
+}
+
+/// Only the whole flow of the routine would say that its call returns. Its limit is told when the
+/// routine runs, and not when something certain opens the list.
+#[test]
+fn the_limit_of_a_routine_is_told_when_it_runs() {
+    let cut = "R1: call T; blocks 33000; jmp J";
+    let blocks = limited(CfgResource::Blocks);
+    for (e, state) in [
+        ("call R1; ret", blocks),
+        ("ret; int3 1; call R1; ret", CLOSED),
+        ("call R2; ret", JUMPED),
+        ("call R1; call R2; ret", JUMPED),
+        ("call R2; call R1; ret", JUMPED),
+    ] {
+        let program = format!(
+            "align; ret; nop 1; R2: call T; db b8 05 00 00 00; J: jmp P; {cut}
+             {F}; align; T: ret; align; E: {e}"
+        );
+        check(&program, state);
+    }
+    // The same when two arms of the function itself call them.
+    for (first, second, state) in [
+        ("R1", "R2", JUMPED),
+        ("R2", "R1", JUMPED),
+        ("R1", "E", blocks),
+    ] {
+        let program = format!(
+            "align; ret; nop 1; R2: call T; db b8 05 00 00 00; J: jmp P; {cut}
+             align; F: cmp ecx, 1; ja P0; table ecx T1; P0: call L; short P; int3 1
+             P: call X; ret; F.a: call {first}; ret; F.b: call {second}; ret
+             align; T1: dd F.a F.b; align; X: ret; align; L: ret; align; E: ret
+             align; N0: ret; align; N1: ret; align; N2: ret; align; N3: ret; align; T: ret"
+        );
+        check(&program, state);
+    }
+}
+
+/// Past a call that may not return only an exact flow says that the jump runs.
+#[test]
+fn past_a_call_only_an_exact_flow_counts() {
+    // `test edx, edx; je E.c; jmp ecx`.
+    let open = "db 85 d2; jz E.c; db ff e1; E.c:";
+    let program = |e: &str, called: &str| {
+        format!("{F}; align; T: ret; align; E: {e}; ret; {APART}; E2: {open} {called} {ENTERS}")
+    };
+    // The exact one calls the other after another call.
+    let hidden = |text: String| text.replace("E2", "R2");
+    check(&hidden(program("call T; call E2", "")), JUMPED);
+    check(&hidden(program("call E2", "call T;")), CLOSED);
+    check(&program("jmp E2", "call T;"), CLOSED);
+    // This one never returns, whatever the flow says.
+    let raises = format!("{F}; align; {RAISE}: ret; align; E: call {RAISE}; {ENTERS}");
+    check(&raises, CLOSED);
+}
+
+#[test]
+fn the_entry_of_the_loader_and_what_an_export_names_run() {
+    let far = format!("{F}; align; E: ret; {NAMED}; ENTRY: nop 1; {ENTERS}").replace("ENTRY", "I");
+    check(&far, CLOSED);
+    let (mut data, labels) = file(&far);
+    put32(&mut data, OPTIONAL + 16, labels["I"] - BASE);
+    assert_eq!(ask(&data, &[labels["X"]]), [JUMPED]);
+    // `test edx, edx; je E.c; jmp ecx`.
+    let named = format!("{F}; align; E: db 85 d2; jz E.c; db ff e1; {NAMED}; E.c: {ENTERS}");
+    check(&named, JUMPED);
+}
+
+/// Only a call that nothing runs tells of this start, so its flow says whether it is a function.
+#[test]
+fn the_limit_of_a_start_that_only_a_call_gives_is_told() {
+    for (before, state) in [
+        ("", limited(CfgResource::Blocks)),
+        // `test edx, edx; je R.t; jmp ecx`, open without the limit as well.
+        ("db 85 d2; jz R.t; db ff e1; R.t:", CLOSED),
+    ] {
+        let program = format!(
+            "{F}; align; E: ret; int3 1; call R; ret
+             align; R: {before} blocks 33000; jmp R.c; {NAMED}; R.c: {ENTERS}"
+        );
+        check(&program, state);
+    }
+}
+
+#[test]
+fn a_branch_is_followed_back_at_any_distance() {
+    let again = NAMED.replace('Y', "Yy");
+    for program in [
+        format!("jmp E.a; {NAMED}; E.a: db 43; jmp E.c; {again}; E.c: {ENTERS}"),
+        // `test ecx, ecx; je +2; ret`.
+        format!("jmp E.a; {NAMED}; E.a: db 85 c9 74 02; ret; int3 1; {ENTERS}"),
+        // A segment prefix before the jump.
+        format!("jmp E.c; {NAMED}; E.c: db b8 05 00 00 00; db 2e; jmp P"),
+    ] {
+        check(&format!("{F}; align; E: {program}"), JUMPED);
+        check(&format!("{F}; align; E: ret; int3 1; {program}"), CLOSED);
+    }
+}
+
+#[test]
+fn an_exception_frame_is_followed_back() {
+    let handler = |name: &str| format!("align; {name}: ret");
+    let (on, any) = (handler(HANDLE_ON), handler(HANDLE_ANY));
+    let finally = handler(HANDLE_FINALLY);
+    for program in [
+        format!(
+            "{on}; {FRAME}; jmp E.d; E.h: jmp {HANDLE_ON}; db 01 00 00 00; dd D E.c; E.d: ret
+             {NAMED}; E.c: {ENTERS}"
+        ),
+        format!("{any}; {FRAME}; jmp E.d; {NAMED}; E.h: jmp {HANDLE_ANY}; {ENTERS}; E.d: ret"),
+        // `pop ecx` where the `push` of the `finally` leads to.
+        format!(
+            "{finally}; {FRAME}; db 68; dd E.c; E.b: nop 1; ret
+             E.h: jmp {HANDLE_FINALLY}; jmp E.b; {NAMED}; E.c: db 59; {ENTERS}"
+        ),
+    ] {
+        check(&format!("{F}; {program}"), JUMPED);
+        let dead = program.replacen("E: ", "E: ret; int3 1; ", 1);
+        check(&format!("{F}; {dead}"), CLOSED);
+    }
+    // `mov ecx, E.r`, which only takes the address, with a dword before it as a class and its
+    // handler.
+    let taken = format!(
+        "{F}; {finally}; {FRAME}; db 68; dd E.d; E.b: nop 1; ret
+         E.h: jmp {HANDLE_FINALLY}; jmp E.b; E.d: nop 2; db b9; dd E.r; ret; int3 1
+         E.r: nop 1; {ENTERS}"
+    );
+    check(&taken, CLOSED);
+    // The bytes after the table of the clauses run into the jump, and no code goes to the table.
+    let data = format!(
+        "{F}; {on}; {FRAME}; jmp E.d; E.h: jmp {HANDLE_ON}; db 01 00 00 00 00 00 00 00; dd E.o
+         db c0; {ENTERS}; int3 1; E.d: ret; int3 64; E.o: ret"
+    );
+    check(&data, CLOSED);
+}
+
+#[test]
+fn a_jump_table_is_followed_back_from_any_of_its_cells() {
+    let apart = "align; int3 32";
+    for (check_of_it, jump, cells) in [
+        ("cmp ecx, 1; ja E.f", "T1", "E.c E.f"),
+        // `cmp ecx, 5; jb E.f`.
+        (
+            "db 83 f9 05 0f 82; E.x: db 00 00 00 00; cmp ecx, 6; ja E.f",
+            "T1-20",
+            "E.c E.f",
+        ),
+        // `cmp ecx, -2; jl +0`.
+        (
+            "db 83 f9 fe 7c 00; cmp ecx, 1; jg E.f",
+            "T1+8",
+            "E.c E.f E.f E.f",
+        ),
+        // `and ecx, 7`.
+        (
+            "cmp ecx, 5; ja E.f; db 83 e1 07; jz E.f",
+            "T1-4",
+            "E.c E.f E.f E.f E.f",
+        ),
+    ] {
+        let body = format!(
+            "{check_of_it}; db ff 24 8d; dd {jump}; E.f: ret; {NAMED}
+             {apart}; T1: dd {cells}; {apart}; E.c: {ENTERS}"
+        );
+        check(&format!("{F}; align; E: {body}"), JUMPED);
+        check(&format!("{F}; align; E: ret; int3 1; {body}"), CLOSED);
+    }
+}
+
+/// The search takes at most the work of one flow, which this run needs more than.
+#[test]
+fn the_limit_of_the_search_is_told() {
+    let program = |count: u32| format!("{F}; align; E: db b8 05 00 00 00; nop {count}; jmp P");
+    check(&program(1_000), JUMPED);
+    check(&program(300_000), limited(CfgResource::FlowWork));
+}
+
+/// `F` and `F2` call each one its own callee, and what a search for one of them finds dead may
+/// run for the other one.
+#[test]
+fn what_led_to_nothing_for_one_function_is_looked_at_for_another() {
+    let second = "align; F2: call L; short P2; int3 1; P2: call X2; ret; align; X2: ret";
+    let framed = |body: &str| {
+        format!(
+            "{second}; align; L: ret; align; N0: ret; align; N1: ret; align; N2: ret; align
+             N3: ret; align; {HANDLE_FINALLY}: ret; align
+             F: db 55 8b ec 31 c0 55 68; dd F.h; db 64 ff 30 64 89 20; call L
+             db 31 c0 5a 59 59 64 89 10 68; dd F.d; F.c: nop 1; {body}; call L; short P; int3 1
+             P: call X; ret; F.h: jmp {HANDLE_FINALLY}; jmp F.c; F.d: db 5d; ret; align; X: ret"
+        )
+    };
+    let enters_second = "db b8 05 00 00 00; jmp P2";
+    // The frame of `F` itself leads to a routine that enters `F2`.
+    let first = format!(
+        "{}; int3 1; nop 1; call G; ret; align; G: {enters_second}",
+        framed("call G")
+    );
+    check_all(&first, &[("X", CLOSED), ("X2", JUMPED)]);
+    let own = framed("nop 1");
+    check_all(&own, &[("X", CLOSED), ("X2", CLOSED)]);
+    // Another function opens a frame with the handler of `F`.
+    let shared = format!(
+        "{own}; align; E: db 31 c0 55 68; dd F.h; db 64 ff 30 64 89 20; nop 1
+         db 31 c0 5a 59 59 64 89 10; ret"
+    );
+    check_all(&shared, &[("X", JUMPED), ("X2", CLOSED)]);
+    // A limit cuts what goes to both.
+    let cut = format!(
+        "int3 1; call G; ret; align; G: blocks 33000; jmp G.c; {NAMED}
+         G.c: db b8 05 00 00 00; jz P; jmp P2; {F}; {second}"
+    );
+    let blocks = limited(CfgResource::Blocks);
+    check_all(&cut, &[("X", blocks), ("X2", blocks)]);
+}
+
+/// Two jumps through a table, and a routine that goes to both, which only an arm of the second one
+/// calls, past a call that may not return, so the first one only supposes that it does not run.
+/// Another function calls the first one, far from where it starts.
+#[test]
+fn the_order_of_the_sites_of_a_case_changes_no_answer() {
+    let program = |called: &str, more: &str| {
+        format!(
+            "align; F1: db 31 f6; cmp ecx, 2; ja F1.n; S1: table ecx T1; F1.n: ret
+             F1.a: call T; call T; ret; F1.b: ret; F1.c: ret; align; T1: dd F1.a F1.b F1.c
+             align; F2: db 31 f6; cmp ecx, 3; ja F2.n; db 83 e1 07; jz F2.n
+             S2: table ecx T2-4; F2.n: ret; F2.a: call T; call {called}; ret; F2.b: ret
+             F2.c: ret; align; T2: dd F2.a F2.b F2.c; align; T: ret
+             align; R: db b9 02 00 00 00 85 f6; jz R.o; jmp S1; R.o: jmp S2
+             align; N0: ret; align; N1: ret; align; N2: ret; align; N3: ret
+             {more}"
+        )
+    };
+    let claim = "no other value comes by the paths of the flow";
+    let read = |program: &str, order: &[&str]| {
+        let (data, labels) = file(program);
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let site = |name: &&str| ((*name).to_owned(), Va(u64::from(labels[*name])));
+        let sites: Vec<_> = order.iter().map(site).collect();
+        let mut out = Vec::new();
+        run_case(&mut out, &mut analysis, &sites).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let calls = "align; E: blocks 33000; db b9 09 00 00 00; call S1; ret";
+    for (called, more, claims) in [
+        ("R", "", [true, false]),
+        ("T", "", [true, true]),
+        ("T", calls, [false, true]),
+    ] {
+        let program = program(called, more);
+        let alone = ["S1", "S2"].map(|site| read(&program, &[site]));
+        assert_eq!(read(&program, &["S1", "S2"]), alone.concat(), "{called}");
+        assert_eq!(
+            read(&program, &["S2", "S1"]),
+            [&*alone[1], &alone[0]].concat()
+        );
+        let says = [0, 1].map(|at| alone[at].contains(claim));
+        assert_eq!(says, claims, "{}{}", alone[0], alone[1]);
+    }
+}

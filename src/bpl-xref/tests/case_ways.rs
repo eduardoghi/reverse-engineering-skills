@@ -876,8 +876,8 @@ fn a_call_of_the_function_goes_into_its_stretch() {
 }
 
 /// Two switches, each one in a function of its own. A function that a limit cuts short
-/// has the bytes of a jump into the first one, whose search then tells the limit. The
-/// second one needs nothing of it.
+/// has a jump into the first one past `call edx`, after which only the whole flow would show
+/// that it runs, so the search of that one tells the limit. The second one needs nothing of it.
 #[test]
 fn a_limit_of_one_flow_stops_only_the_search_that_needs_it() {
     const FAR: u32 = 0x10000;
@@ -899,8 +899,13 @@ fn a_limit_of_one_flow_stops_only_the_search_that_needs_it() {
         pe.pointer(table + 4 * entry, at + 0x30);
     }
     pe.export("@Unit@Large$qqrv", FAR);
-    for (blocks, limited) in [(1_000, false), (33_000, true)] {
+    for (blocks, call, limited) in [
+        (1_000, &[][..], false),
+        (33_000, &[], false),
+        (33_000, &[0xff, 0xd2], true),
+    ] {
         let mut code = [0x74, 0].repeat(blocks);
+        code.extend(call);
         code.extend(near(&[0xe9], FAR + code.len() as u32, G + JUMP));
         let data = with_section(pe.build(), FAR, &code, 0x80_0000, CODE);
         let sites = [G + JUMP, jump].map(|rva| ("site".to_owned(), Va(BASE + u64::from(rva))));

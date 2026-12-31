@@ -39,7 +39,7 @@ mod work_tests;
 
 use address_map::AddressMap;
 use exceptions::{FramePoints, PointRole};
-pub(crate) use exceptions::{finally_body, is_finally_stub, opening_handler};
+pub(crate) use exceptions::{closes_a_frame, finally_body, is_finally_stub, opening_handler};
 use rounds::{Candidates, StructureState};
 use rtl::Mark;
 pub(crate) use rtl::routine_at;
@@ -2682,6 +2682,18 @@ pub(crate) fn goes_on(flow: FlowControl) -> bool {
             | FlowControl::Next
             | FlowControl::XbeginXabortXend
     )
+}
+
+/// Whether `call` goes to a routine of the RTL that does not return, after which a flow does not
+/// go on.
+pub(crate) fn never_returns(
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    call: &Instruction,
+) -> bool {
+    let (target, kind) = call_target(image, imports, call);
+    rtl::call_mark(image, index, imports, kind, target) == Mark::NoReturn
 }
 
 fn branch_target(

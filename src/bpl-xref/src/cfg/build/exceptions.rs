@@ -346,6 +346,16 @@ fn closing_move(bytes: &[u8]) -> bool {
 /// `pop dword fs:[0]; add esp, 8`.
 const CLOSING_POP: [u8; 10] = [0x64, 0x8f, 0x05, 0, 0, 0, 0, 0x83, 0xc4, 0x08];
 
+/// Whether the bytes right before `at` close an exception frame.
+pub(crate) fn closes_a_frame(image: &PeView<'_>, at: u32) -> bool {
+    let bytes = |len: u32| {
+        let first = at.checked_sub(len)?;
+        image.tail(Rva(first)).ok()
+    };
+    bytes(3).is_some_and(closing_move)
+        || bytes(CLOSING_POP.len() as u32).is_some_and(|bytes| bytes.starts_with(&CLOSING_POP))
+}
+
 /// Whether `bytes` start with the closing write of a frame, `mov fs:[r1], r2`
 /// or `pop dword fs:[0]`.
 pub(super) fn closing_write(bytes: &[u8]) -> bool {

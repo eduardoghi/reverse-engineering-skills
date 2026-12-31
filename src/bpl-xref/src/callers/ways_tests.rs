@@ -536,7 +536,7 @@ fn from_one_flow(before: &[u8], opcode: &[u8], count: u32) -> (Ways, u64) {
 }
 
 /// The cache keeps no flow that is not exact, so the search builds the one
-/// around the branches again for who holds them and for the ways out of it.
+/// around the branches once for all of them.
 #[test]
 fn a_flow_that_is_not_exact_is_built_as_often_for_one_jump_as_for_many() {
     for count in [1, 20, 200] {
@@ -544,15 +544,21 @@ fn a_flow_that_is_not_exact_is_built_as_often_for_one_jump_as_for_many() {
         let from = |at| G + 0x100 + 8 + 8 * at + 2;
         let jump = |at| (G + 5, WayKind::Jumped, from(at), true);
         assert_eq!(ways, (0..count).map(jump).collect::<Vec<_>>());
-        assert_eq!(built, 2, "{count}");
+        assert_eq!(built, 1, "{count}");
     }
-    // Of the calls each one counts while none is certain. They are asked about
-    // 1, 2, 4 and so on at a time.
-    for (count, batches) in [(1, 1), (20, 5), (200, 8)] {
+    // The first call runs, and then the others to the same address tell nothing more.
+    for count in [1, 20, 200] {
         let (ways, built) = from_one_flow(&[], &[0xe8], count);
+        assert_eq!(ways, [(G + 5, WayKind::Called, G + 0x100 + 8, true)]);
+        assert_eq!(built, 1, "{count}");
+    }
+    // Of the calls each one counts while none is certain, as past `call edx`. They are
+    // asked about 1, 2, 4 and so on at a time, and the search back asks once more.
+    for (count, batches) in [(1, 1), (20, 5), (200, 8)] {
+        let (ways, built) = from_one_flow(&[0xff, 0xd2], &[0xe8], count);
         assert_eq!(ways.len(), count as usize);
         assert!(ways.iter().all(|way| !way.3));
-        assert_eq!(built, batches, "{count}");
+        assert_eq!(built, batches + 1, "{count}");
     }
 }
 
