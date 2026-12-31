@@ -1465,9 +1465,10 @@ long and branching flows, overlapping candidates, calls, jump tables, exception
 frames and Locator batches with evictions, with the four combinations of
 `include_jump_tables` and `include_exceptions`. Sizes are the requested
 layouts, so allocator rounding is outside the budget. The decoder tables that
-iced builds on the first decode are a fixed cost of the process (about 0.36 MB
-and 7 700 allocations), outside every session budget, and the shared counters
-of a `CfgBudget` are allocated by its infallible constructor before any charge.
+iced builds on the first decode are a fixed cost of the process (about 0.34 MB
+and 7 700 allocations). They are built once, do not grow with the input and are
+outside every budget. The shared counters of a `CfgBudget` are allocated by its
+infallible constructor before any charge.
 
 Decoding keeps aside construction work and temporary bytes for finishing the
 decoded prefix. The bytes are charged as temporary memory while decoding grows,
