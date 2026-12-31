@@ -44,7 +44,7 @@ use iced_x86::{Mnemonic, Register};
 
 use super::super::audit_program;
 use super::super::domain::{
-    Arena, EAX, EBP, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
+    Arena, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
 };
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
@@ -1489,11 +1489,10 @@ impl Machine {
             (value, frame)
         };
         let (base, own) = received(summary.left.base(), random);
-        let writes = summary.left.writes().iter();
         let mut leave = |write: &Write, random: &mut Random| {
             let at = base.wrapping_add(write.disp as u32);
             let (value, frame) = match write.value {
-                _ if write.or_number && random.coin(2) => (random.imm32(), false),
+                _ if write.or_other && random.coin(2) => (random.imm32(), false),
                 Some(Put::Number(number)) => (number, false),
                 Some(Put::Received(from, more)) => {
                     let (value, frame) = received(from, random);
@@ -1503,7 +1502,13 @@ impl Machine {
             };
             (at, u32::from(write.size), value, [frame, own])
         };
-        let mut out: Vec<_> = writes.map(|write| leave(write, random)).collect();
+        let parts = summary.left.parts(&mut |_| Ok(())).expect("no quota");
+        // One of the paths leaves each value.
+        let mut out = Vec::new();
+        for writes in parts.places() {
+            let write = writes[random.below(writes.len() as u64) as usize];
+            out.push(leave(&write, random));
+        }
         if summary.left.cut().is_some() && !out.is_empty() {
             let disp = 4 * random.below(12) as i32 - 24;
             let any = Write {
@@ -2045,12 +2050,19 @@ fn left(random: &mut Random) -> Left {
         };
         if writes.iter().all(|other| other.disp != disp) {
             let received = matches!(value, Some(Put::Received(..)));
-            writes.push(Write {
-                disp,
-                size,
-                value,
-                or_number: received && disp & 8 != 0,
-            });
+            let or_other = received && disp & 8 != 0;
+            let mut push = |value| {
+                writes.push(Write {
+                    disp,
+                    size,
+                    value,
+                    or_other,
+                });
+            };
+            push(value);
+            if or_other && disp & 4 != 0 {
+                push(Some(Put::Received(Received::Register(EBX), 0)));
+            }
         }
     }
     Left::of(base, &writes, random.coin(6))

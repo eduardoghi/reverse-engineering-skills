@@ -811,15 +811,16 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             ..Facts::unknown(one.call.offset)
         };
         let reg = one.call.base;
-        let (found, rests, typed, left, open) = match base {
+        let (found, rests, typed, stopped, left, open) = match base {
             Held::Stopped(cause) => return Ok(facts.stop(cause)),
             Held::Defined {
                 definitions,
                 rests,
                 typed,
+                stopped,
                 left,
                 open,
-            } => (definitions, rests, typed, flows.left(left), open),
+            } => (definitions, rests, typed, stopped, flows.left(left), open),
             Held::Unproven(evidence) => {
                 facts.lacks = facts.lacks.with(Missing::ExactFlow);
                 if let Some(step) = unproven(one.function, evidence) {
@@ -928,6 +929,9 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             _ => Form::Mixed,
         };
         let of_object = matches!(facts.form, Form::Object | Form::ClassReference);
+        if let Some(cause) = stopped.filter(|_| of_object) {
+            return Ok(facts.stop(cause));
+        }
         facts.open = open.filter(|&open| of_object && second::may_read(open, self.options));
         match typed.filter(|typed| self.accept_type(&mut facts, typed, &ways)) {
             Some(Typed { missing: None, .. }) => facts.typing = Typing::Proven,

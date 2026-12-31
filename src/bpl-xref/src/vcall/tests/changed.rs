@@ -348,6 +348,155 @@ fn a_constructor_that_gives_back_no_object_on_any_way_makes_none() {
     assert_kept("with an object to use", &[0, 1], &keeps);
 }
 
+/// `mov dword [eax+disp], value`.
+fn put(disp: u32, value: u32) -> Code<'static> {
+    let code = [&[0xc7, 0x80][..], &disp.to_le_bytes(), &value.to_le_bytes()].concat();
+    Bytes(code.leak())
+}
+
+/// `pxor xmm0, xmm0` and `movups [eax+disp], xmm0` over the first bytes, up to `end`.
+fn clear_to(end: u32) -> Code<'static> {
+    let stores = (0..end)
+        .step_by(16)
+        .flat_map(|disp| [&[0x0f, 0x11, 0x80][..], &disp.to_le_bytes()].concat());
+    let code: Vec<u8> = [0x66, 0x0f, 0xef, 0xc0].into_iter().chain(stores).collect();
+    Bytes(code.leak())
+}
+
+/// `mov eax, [eax+disp]` of the field of [`Kind::far`].
+fn far_field(far: u32) -> Code<'static> {
+    let code = [&[0x8b, 0x80][..], &(8 + far).to_le_bytes()].concat();
+    Bytes(code.leak())
+}
+
+/// A routine that puts more numbers in an object than its summary has room for still denies the class
+/// of its table, which is the nearest. Of a field that is left out nothing is known, and the answer
+/// says that a limit is why.
+#[test]
+fn an_answer_says_that_a_routine_puts_more_in_an_object_than_is_told() {
+    const FAR: u32 = 0x100;
+    let clear = || clear_to(FAR + 16);
+    let kind = Kind {
+        far: FAR,
+        ..Kind::default()
+    };
+    // The answer after `more` numbers, of `value`, and the ones that `last` puts.
+    let after =
+        |more: u32, clears: bool, last: &dyn Fn(&Cells) -> Code<'static>, of_field: bool| {
+            let made = shapes(kind, |cells| {
+                let more = (1..=more).map(|at| put(8 * at, at));
+                let code = clears.then(clear).into_iter().chain(more);
+                let code: Part = code.chain([last(cells)]).collect();
+                let field = of_field.then(|| far_field(FAR));
+                let next = [BACK].into_iter().chain(field);
+                let next: Part = next.chain([TABLE, BY_EDX, POP]).collect();
+                joined(cells, [vec![SAVE], with_return(&code), next]).0
+            });
+            let mut run = ask(
+                &[&made.package.build()],
+                &[made.site],
+                &VcallOptions::default(),
+            );
+            let report = run.report;
+            let cut = report.incomplete.sites + report.unread.sites;
+            (run.answers.remove(0).unwrap().level, cut)
+        };
+    for (more, clears) in [(8, false), (31, true), (32, false), (60, true)] {
+        let table = |cells: &Cells| put(0, cells.vmts[2]);
+        assert_eq!(
+            after(more, clears, &table, false),
+            ("candidate", 0),
+            "{more}"
+        );
+        let own = |cells: &Cells| put(0, cells.vmts[0]);
+        assert_eq!(
+            after(more, clears, &own, false),
+            ("conditional", 0),
+            "{more}"
+        );
+    }
+    // What is cleared is more than one write can tell, and takes two.
+    let other = |cells: &Cells| put(8 + FAR, cells.square);
+    for (more, clears) in [(8, false), (31, false), (17, true), (29, true)] {
+        assert_eq!(
+            after(more, clears, &other, true),
+            ("candidate", 0),
+            "{more}"
+        );
+    }
+    for (more, clears) in [(32, false), (30, true)] {
+        assert_eq!(
+            after(more, clears, &other, true),
+            ("incomplete", 1),
+            "{more}"
+        );
+        // What is left out is no address, or is not where the field is.
+        let number = |_: &Cells| put(8 + FAR, 5);
+        assert_eq!(after(more, clears, &number, true), ("conditional", 0));
+        let before = |cells: &Cells| put(4 + FAR, cells.square);
+        assert_eq!(after(more, clears, &before, true), ("conditional", 0));
+    }
+}
+
+/// The limit is why nothing is known of the field until something writes, and not when the summary
+/// says what is there.
+#[test]
+fn a_field_that_a_summary_leaves_out_stays_so_until_a_write() {
+    const FAR: u32 = 0x100;
+    type Codes<'a> = &'a dyn Fn(&Cells) -> Part;
+    let after = |far: u32, routine: Codes<'_>, calls: bool, between: Codes<'_>| {
+        let kind = Kind {
+            far,
+            ..Kind::default()
+        };
+        let made = shapes(kind, |cells| {
+            let before = vec![SAVE];
+            let last = [BACK, far_field(far), TABLE, BY_EDX, POP];
+            let call = calls.then_some(Call(0)).into_iter();
+            let mut next: Part = call.chain(between(cells)).chain(last).collect();
+            if calls {
+                // The return of the method itself.
+                next[0] = Call(cells.start + size(&before) + 5 + size(&next));
+            }
+            joined(cells, [before, with_return(&routine(cells)), next]).0
+        });
+        let mut run = ask(
+            &[&made.package.build()],
+            &[made.site],
+            &VcallOptions::default(),
+        );
+        let report = run.report;
+        let cut = report.incomplete.sites + report.unread.sites;
+        (run.answers.remove(0).unwrap().level, cut)
+    };
+    let numbers = |count: u32, far: u32| {
+        move |cells: &Cells| -> Part {
+            let all = (1..=count).map(|at| put(8 * at, at));
+            all.chain([put(8 + far, cells.square)]).collect()
+        }
+    };
+    let many = numbers(32, FAR);
+    let nothing = |_: &Cells| Part::new();
+    assert_eq!(after(FAR, &many, false, &nothing), ("incomplete", 1));
+    // A call of a routine that writes nothing is no write.
+    assert_eq!(after(FAR, &many, true, &nothing), ("incomplete", 1));
+    // mov dword [ebx+108h], object
+    let own = |cells: &Cells| vec![Bytes(&[0xc7, 0x83, 8, 1, 0]), Address(0, cells.other)];
+    assert_eq!(after(FAR, &many, false, &own), ("conditional", 0));
+    // More places than the ones that are looked at.
+    let most = numbers(600, 0x1400);
+    assert_eq!(after(0x1400, &most, false, &nothing), ("incomplete", 1));
+    // mov [eax+108h], ecx between two numbers that are left out
+    let given = |cells: &Cells| -> Part {
+        let given = Bytes(&[0x89, 0x88, 8, 1, 0, 0]);
+        let near = (1..32).map(|at| put(8 * at, at));
+        let last = [put(FAR, cells.square), given, put(FAR + 12, cells.square)];
+        let all = [clear_to(FAR + 16)].into_iter().chain(near);
+        all.chain(last).collect()
+    };
+    assert_eq!(after(FAR, &given, false, &nothing), ("conditional", 0));
+}
+
 /// The states follow what a routine leaves in the frame of the function, and only a search back from
 /// a load knows what it leaves in an object. Both take the same writes of a routine for certain.
 #[test]

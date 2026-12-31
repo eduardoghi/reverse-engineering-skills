@@ -78,6 +78,7 @@ use super::domain::{EBP, EDX, ESP, GPRS, Gpr, Part};
 use super::effects::{CallEffects, CallFlow, CallSummary, UNKNOWN_CALL};
 use super::frame::events::Noting;
 use super::hypotheses::HypothesisSet;
+use super::left;
 use super::points::{Finder, Located, locate_work};
 use super::solve::{self, Meter, Pointed, Program, VisitOrder};
 use super::state::spend;
@@ -1089,6 +1090,12 @@ impl Solution {
                 stats.close_work += apart.budget.parent_mut().used().work - before;
                 stats.origins += closing.origins.len() as u64;
                 run?;
+                left::hide_loads(
+                    &program,
+                    image.image_base().0,
+                    &mut closing.origins,
+                    &mut |units| apart.charge(units),
+                )?;
             }
             Ok(solved.visits)
         });

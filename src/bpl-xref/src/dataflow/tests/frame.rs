@@ -83,7 +83,7 @@ fn the_costs_of_what_a_body_leaves() {
         work(&[NUMBER, ONE, RET]),
         work(&[NUMBER, ONE, OTHER, RET]),
     ];
-    assert_eq!(costs, [(2, 79), (0, 15), (1, 50), (2, 88)]);
+    assert_eq!(costs, [(2, 88), (0, 15), (1, 53), (2, 93)]);
 }
 
 /// A body may write in many places, and each write is paid for by the searches of the places and
@@ -528,6 +528,36 @@ fn a_call_tells_what_its_summary_does() {
         cut: None,
     };
     assert_eq!(calls, [call]);
+}
+
+/// The eight values of a callee part the bytes around them, and each of the 17 parts is an event.
+#[test]
+fn a_call_writes_each_part_of_what_its_callee_leaves() {
+    let bytes = |disp, size, value| left::Write {
+        disp,
+        size,
+        value,
+        or_other: false,
+    };
+    let five = Some(left::Put::Number(5));
+    let values = (1..=8).map(|at| bytes(8 * at, 4, five));
+    let all: Vec<_> = values.chain([bytes(4, 68, None)]).collect();
+    let summary = CallSummary {
+        left: left::Left::of(left::Received::Register(ESP), &all, false),
+        ..measured()
+    };
+    let program = sample(&[&[CALL]], &[vec![]], vec![summary]).program;
+    let events = framed(&[CALL], vec![summary]).swap_remove(0);
+    // The callee has ESP 40 bytes below the entry.
+    for at in 1..=17 {
+        let part = (Spot::At(4 * at - 40), 4);
+        let is_part = |event: &&Event| match event.kind {
+            EventKind::Write { spot, size, .. } => (spot, size) == part,
+            _ => false,
+        };
+        assert_eq!(events.iter().filter(is_part).count(), 1, "{at}");
+    }
+    assert!(events.len() <= events::most(&program.ops[0], &program.summaries));
 }
 
 /// The callee that links the record of a constructor writes the 16 bytes where ESP is and opens it,

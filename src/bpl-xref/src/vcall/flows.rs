@@ -60,6 +60,8 @@ pub(super) enum Register {
         rests: Rests,
         /// `None` without a type.
         typed: Option<Typed>,
+        /// The quota that ended the search for it.
+        stopped: Option<Exhaustion>,
         /// Positions in [`Flows::left`], one for each definition.
         left: (u32, u32),
         /// What may still give it a type, when it has none.
@@ -247,10 +249,13 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                     let other = |at: usize| queries.get(at).map(|other| other.point);
                     let alone = other(at + 1) != Some(query.point)
                         && at.checked_sub(1).and_then(other) != Some(query.point);
-                    let mut open = None;
+                    let (mut open, mut stopped) = (None, None);
                     let typed = if query.reg != EAX || alone {
                         let answer = objects.get(at);
                         open = Open::of(answer);
+                        if let TypeEvidence::Incomplete(cause) = answer.evidence() {
+                            stopped = Some(cause);
+                        }
                         let changers = answer.changers();
                         if changers != Pointed::NONE {
                             let at = self.flows.registers.len();
@@ -310,7 +315,7 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                             },
                         )?;
                     }
-                    defined(asked, typed, (first, left.len() as u32), open)
+                    defined(asked, (typed, stopped), (first, left.len() as u32), open)
                 }
             };
             self.flows.registers.push((*query, register));
@@ -345,7 +350,7 @@ fn refused(refusal: Refusal) -> Register {
 
 fn defined(
     asked: &AskedValue,
-    typed: Option<Typed>,
+    (typed, stopped): (Option<Typed>, Option<Exhaustion>),
     left: (u32, u32),
     open: Option<Open>,
 ) -> Register {
@@ -359,6 +364,7 @@ fn defined(
             reach: asked.reach,
         },
         typed,
+        stopped,
         left,
         open,
     }
@@ -404,7 +410,7 @@ mod tests {
             reach,
             program,
         };
-        let Register::Defined { rests, .. } = defined(&asked, None, (0, 0), None) else {
+        let Register::Defined { rests, .. } = defined(&asked, (None, None), (0, 0), None) else {
             panic!()
         };
         let entered = program.union(ENTERED);

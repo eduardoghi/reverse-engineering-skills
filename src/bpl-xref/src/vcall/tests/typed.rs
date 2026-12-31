@@ -33,6 +33,8 @@ pub(super) struct Kind {
     pub(super) create: Option<&'static [u8]>,
     /// That constructor is `mov eax, vmt; ret` with the class of this order.
     pub(super) gives: Option<usize>,
+    /// How far past 8 the field of `TShape` is.
+    pub(super) far: u32,
 }
 
 /// The name of the method whose code the tests write.
@@ -91,7 +93,7 @@ fn layout(
         true => package.method_table(&[(start, "Paint")], &[described]),
         false => 0,
     };
-    let fields = package.fields(&[(8, "Other", cells.other)]);
+    let fields = package.fields(&[(8 + kind.far, "Other", cells.other)]);
     // `TOther` allocates its objects by a routine of its own.
     let mut class = |name: &[u8], parent, methods: &[u32], fields, method_table| {
         let own = if name == b"TOther" { draws[2] } else { first };
@@ -103,7 +105,7 @@ fn layout(
             fields,
             method_table,
             modern: kind.modern,
-            size: 0x20,
+            size: 0x20 + kind.far,
             ..Class::default()
         })
     };

@@ -128,6 +128,112 @@ fn a_number_that_a_routine_leaves_in_the_frame_of_its_caller_takes_the_class_awa
     }
 }
 
+/// A number put over a block that was just cleared is told whatever else is put there, and when they
+/// are too many the answer says that a ceiling cut them.
+#[test]
+fn a_number_over_a_cleared_block_takes_the_class_away() {
+    // movups [esp+at], xmm0 over the 160 bytes from the place of the object on, and mov dword
+    // [esp+at], 5 in every other dword but that one, which gets what the caller passes in ECX
+    let after = |count: u32, last: &[u8], next: &[Code<'static>]| {
+        let blocks = (0..10_u32).flat_map(|at| {
+            [
+                &[0x0f, 0x11, 0x84, 0x24][..],
+                &(KEPT + 16 * at).to_le_bytes(),
+            ]
+            .concat()
+        });
+        let mut code: Vec<u8> = blocks.collect();
+        let numbers = stores((1..=count).map(|at| (KEPT + 8 * (at % 20) + 4 * (at / 20), 5)));
+        code.extend(&numbers[..numbers.len() - 1]);
+        code.extend(last);
+        code.push(0xc3);
+        // mov ecx, 5
+        around(&[Bytes(&[0xb9, 5, 0, 0, 0])], &code, next)
+    };
+    let given = [0x89, 0x4c, 0x24, KEPT as u8]; // mov [esp+1Ch], ecx
+    for count in [0, 1, 7, 15, 16, 17, 19] {
+        let (seen, text, cut) = after(count, &given, &[]);
+        assert_eq!((seen.level, cut), ("candidate", 0), "{count}: {text}");
+        assert!(text.contains("left another value"), "{text}");
+        // mov [esp+1Ch], edx, of a value that may be the one that was there
+        let (seen, text, cut) = after(count, &[0x89, 0x54, 0x24, KEPT as u8], &[]);
+        assert_eq!((seen.level, cut), ("conditional", 0), "{count}: {text}");
+    }
+    // Then the farthest numbers are left out, and only who reads one of them needs it.
+    let edx = [0x89, 0x54, 0x24, KEPT as u8];
+    // mov ecx, [ebp+at], where the first is the place of a number that is told
+    let told = Bytes(&[0x8b, 0x8d, 4, 0, 0, 0]);
+    let cut = Bytes(&[0x8b, 0x8d, 0x90, 0, 0, 0]);
+    for (at, (next, is_cut)) in [(None, false), (Some(told), false), (Some(cut), true)]
+        .into_iter()
+        .enumerate()
+    {
+        let next: Vec<_> = next.into_iter().collect();
+        let (seen, text, cut) = after(36, &edx, &next);
+        assert_eq!(
+            (seen.level == "conditional", cut),
+            (!is_cut, u64::from(is_cut)),
+            "{at}: {text}"
+        );
+        assert_eq!(after(36, &given, &next).0.level, "candidate");
+    }
+    // mov [esp+at], ecx in one between those, which the caller reads by mov ecx, [ebp+84h]
+    let place = (KEPT + 0x8c).to_le_bytes();
+    let last = [&edx[..], &[0x89, 0x8c, 0x24], &place].concat();
+    let next = Bytes(&[0x8b, 0x8d, 0x84, 0, 0, 0]);
+    let (seen, text, cut) = after(36, &last, &[next]);
+    assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
+}
+
+/// What a routine clears after it put a value there reaches no return, so it is no reason to keep the
+/// class.
+#[test]
+fn a_value_that_a_routine_clears_later_keeps_no_class() {
+    let given: &[u8] = &[0x89, 0x54, 0x24, 0x1c]; // mov [esp+1Ch], edx
+    let wide: &[u8] = &[0x0f, 0x11, 0x44, 0x24, 0x1c]; // movups [esp+1Ch], xmm0
+    let number: &[u8] = &[0xc7, 0x44, 0x24, 0x1c, 5, 0, 0, 0]; // mov dword [esp+1Ch], 5
+    let some: &[u8] = &[0x85, 0xc9, 0x74, 1, 0x90]; // test ecx, ecx; je +1; nop
+    let over: &[u8] = &[0x85, 0xc9, 0x74, 4]; // test ecx, ecx; je +4
+    let turn: &[u8] = &[0x49, 0x75, 0xf9]; // dec ecx; jne to the write
+    let level = |code: &[&[u8]]| after(&[&code.concat()[..], &[0xc3]].concat()).0.level;
+    for last in [wide, number] {
+        assert_eq!(level(&[given, some, last]), "candidate");
+        assert_eq!(level(&[over, given, last]), "candidate");
+        assert_eq!(level(&[given, turn, last]), "candidate");
+        assert_eq!(level(&[given, some, given, some, last]), "candidate");
+        assert_eq!(level(&[last, some, given]), "conditional");
+        assert_eq!(level(&[last, over, given]), "conditional");
+    }
+}
+
+/// A routine that leaves an argument on some of its paths and another one on the rest takes the class
+/// away when the caller knows both and neither is the object.
+#[test]
+fn a_routine_that_leaves_one_of_two_values_takes_the_class_away() {
+    let wide: &[u8] = &[0x0f, 0x11, 0x44, 0x24, 0x1c]; // movups [esp+1Ch], xmm0
+    // test eax, eax; je +6; mov [esp+1Ch], ecx; jmp +4; mov [esp+1Ch], edx; ret
+    let either: &[u8] = &[
+        0x85, 0xc0, 0x74, 6, 0x89, 0x4c, 0x24, 0x1c, 0xeb, 4, 0x89, 0x54, 0x24, 0x1c, 0xc3,
+    ];
+    const ECX_OF: Code<'static> = Bytes(&[0xb9, 5, 0, 0, 0]);
+    const EDX_OF: Code<'static> = Bytes(&[0xba, 6, 0, 0, 0]);
+    // mov ecx, eax and mov edx, eax, with the object
+    const ECX_SAME: Code<'static> = Bytes(&[0x8b, 0xc8]);
+    const EDX_SAME: Code<'static> = Bytes(&[0x8b, 0xd0]);
+    for code in [either.to_vec(), [wide, either].concat()] {
+        let level = |before: &[Code<'static>]| {
+            let (seen, text, cut) = around(before, &code, &[]);
+            assert_eq!(cut, 0, "{text}");
+            seen.level
+        };
+        assert_eq!(level(&[ECX_OF, EDX_OF]), "candidate");
+        assert_eq!(level(&[ECX_SAME, EDX_OF]), "conditional");
+        assert_eq!(level(&[ECX_OF, EDX_SAME]), "conditional");
+        assert_eq!(level(&[ECX_OF]), "conditional");
+        assert_eq!(level(&[EDX_OF]), "conditional");
+    }
+}
+
 /// `push ebp; pop eax; mov dword [eax-8], 5; ret`, by the EBP that the routine receives.
 const BY_EBP: &[u8] = &[0x55, 0x58, 0xc7, 0x40, 0xf8, 5, 0, 0, 0, 0xc3];
 
@@ -486,11 +592,11 @@ fn a_routine_that_moves_the_stack_of_its_caller_leaves_nothing_supposed_of_the_n
 /// answer says that a ceiling cut it.
 #[test]
 fn an_answer_says_that_the_summary_of_a_callee_is_cut() {
-    let from = |count: usize| {
-        let far = (0..count).map(|at| (KEPT + 4 + 4 * at as u32, 5));
+    let from = |count: usize, step: u32| {
+        let far = (0..count).map(|at| (KEPT + 4 + step * at as u32, 5));
         after(&stores(far))
     };
-    let (seen, text, cut) = from(MOST_LEFT);
+    let (seen, text, cut) = from(MOST_LEFT, 8);
     assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
     // mov dword [edx+at], 5 for each, where EDX is no address of the frame
     let mut foreign: Vec<u8> = (0..=MOST_LEFT as u8)
@@ -500,9 +606,12 @@ fn an_answer_says_that_the_summary_of_a_callee_is_cut() {
     let (seen, text, cut) = after(&foreign);
     assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
     for count in [MOST_LEFT + 1, 2 * MOST_LEFT] {
-        let (seen, text, cut) = from(count);
+        let (seen, text, cut) = from(count, 8);
         assert_eq!(cut, 1, "{text}");
         assert_ne!(seen.level, "conditional");
+        // The ones that follow each other are told without their values.
+        let (seen, text, cut) = from(count, 4);
+        assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
     }
 }
 
@@ -1080,5 +1189,5 @@ fn the_cost_of_a_number_of_the_frame() {
         let file = made.app.package.build();
         spent(&[&file], &[site], false, Budget::default().limits()).1
     });
-    assert_eq!(costs, [22_628, 25_306]);
+    assert_eq!(costs, [22_630, 25_313]);
 }

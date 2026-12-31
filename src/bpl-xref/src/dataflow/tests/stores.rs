@@ -587,23 +587,23 @@ fn what_a_callee_leaves_by_an_argument_lists_what_the_stack_pointer_rests_on() {
 #[test]
 fn what_a_callee_leaves_on_some_paths_is_not_known() {
     let keys = [-12];
-    let left = |or_number| {
+    let left = |or_other| {
         let write = Write {
             disp: 0,
             size: 4,
             value: Some(Put::Received(Received::Register(EDX), 0)),
-            or_number,
+            or_other,
         };
         Left::of(Received::Register(EBP), &[write], false)
     };
-    let after = |or_number, passed| {
+    let after = |or_other, passed| {
         let mut state = State::entry();
         state.regs[usize::from(ESP)] = Value::entry(ESP, -16);
         state.regs[usize::from(EBP)] = Value::entry(ESP, -12);
         state.regs[usize::from(EDX)] = Value::constant(passed);
         state.set_slot(0, Value::constant(1), &keys);
         let callee = CallSummary {
-            left: left(or_number),
+            left: left(or_other),
             ..callee(Preservation::BodyProven, HypothesisSet::EMPTY)
         };
         run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
@@ -611,7 +611,87 @@ fn what_a_callee_leaves_on_some_paths_is_not_known() {
     };
     assert_eq!(after(false, 5), Kind::Const(5));
     assert!(matches!(after(true, 5), Kind::Top));
-    for or_number in [false, true] {
-        assert_eq!(after(or_number, 1), Kind::Const(1));
+    for or_other in [false, true] {
+        assert_eq!(after(or_other, 1), Kind::Const(1));
     }
+}
+
+/// What a callee leaves where its paths differ is another value when the caller knows each one and
+/// none is what was there. A value inside bytes of which only the change is told is told apart.
+#[test]
+fn a_callee_leaves_every_value_of_a_place() {
+    let keys = [-20, -16, -12];
+    let from = |reg, or_other| Write {
+        disp: 4,
+        size: 4,
+        value: Some(Put::Received(Received::Register(reg), 0)),
+        or_other,
+    };
+    let around = Write {
+        disp: 0,
+        size: 12,
+        ..Write::default()
+    };
+    let after = |writes: &[Write], edx, ebx| {
+        let mut state = State::entry();
+        state.regs[usize::from(ESP)] = Value::entry(ESP, -24);
+        state.regs[usize::from(EBP)] = Value::entry(ESP, -20);
+        state.regs[usize::from(EDX)] = edx;
+        state.regs[usize::from(EBX)] = ebx;
+        for slot in 0..keys.len() {
+            state.set_slot(slot, Value::constant(1), &keys);
+        }
+        let callee = CallSummary {
+            left: Left::of(Received::Register(EBP), writes, false),
+            ..callee(Preservation::BodyProven, HypothesisSet::EMPTY)
+        };
+        run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
+        [0, 1, 2].map(|slot| state.slot(slot, &keys).kind())
+    };
+    let [one, five, six] = [1, 5, 6].map(Value::constant);
+    let unknown = Value::entry(ESI, 0);
+    let both = [from(EDX, true), from(EBX, true)];
+    let [kept, other] = [Kind::Const(1), Kind::Top];
+    assert_eq!(after(&both, five, six), [kept, other, kept]);
+    for (edx, ebx) in [(five, one), (one, five), (five, unknown), (unknown, five)] {
+        assert_eq!(after(&both, edx, ebx), [kept; 3]);
+        let writes = [around, both[0], both[1]];
+        assert_eq!(after(&writes, edx, ebx), [other, kept, other]);
+    }
+    let writes = [around, from(EDX, false)];
+    assert_eq!(after(&writes, five, six), [other, Kind::Const(5), other]);
+    assert_eq!(after(&writes, one, six), [other, kept, other]);
+}
+
+/// The dwords with a value are told apart from the bytes around them, each byte once.
+#[test]
+fn what_is_left_around_the_values_is_told_once() {
+    let value = |disp, value| Write {
+        disp,
+        size: 4,
+        value: Some(value),
+        or_other: false,
+    };
+    let bytes = |disp, size| Write {
+        disp,
+        size,
+        ..Write::default()
+    };
+    let number = value(0, Put::Number(7));
+    let given = value(8, Put::Received(Received::Register(EDX), 0));
+    let parts = |writes: &[Write]| {
+        let left = Left::of(Received::Register(EBP), writes, false);
+        let parts = left.parts(&mut |_| Ok(())).unwrap();
+        let parts: Vec<Write> = parts.places().flatten().copied().collect();
+        assert!(parts.len() <= left.most_parts());
+        parts
+    };
+    let around = [bytes(-4, 4), bytes(4, 4), bytes(12, 4)];
+    assert_eq!(
+        parts(&[number, bytes(-4, 20), given, bytes(40, 3)]),
+        [number, around[0], around[1], around[2], given, bytes(40, 3)]
+    );
+    // Nothing is around one that ends or starts with a value.
+    assert_eq!(parts(&[number, bytes(0, 4)]), [number]);
+    assert_eq!(parts(&[number, given]), [number, given]);
 }

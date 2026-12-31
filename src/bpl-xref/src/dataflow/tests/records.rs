@@ -9,7 +9,7 @@ use crate::dataflow::records::{self, Found};
 use crate::dataflow::solve::{self, Meter, Unmetered, VisitOrder};
 use crate::dataflow::state::SPENT;
 use crate::dataflow::transfer::Op;
-use crate::dataflow::{Hypothesis, HypothesisSet, Sets, StackDelta};
+use crate::dataflow::{Hypothesis, HypothesisSet, MOST_LEFT, Sets, StackDelta};
 use crate::locate::Exhaustion;
 
 /// `mov dword ptr [esp+4], 0`, over the handler of a record at ESP.
@@ -418,6 +418,49 @@ fn a_callee_that_puts_the_same_frame_back_changes_nothing() {
         // ECX has nothing known, and it may be the same.
         assert_eq!(of(base, link, Received::Register(ECX), 0), (false, 1));
     }
+}
+
+/// A callee that puts the same EBP in the record on some path, and another on the others, may have
+/// changed nothing.
+#[test]
+fn a_callee_that_may_put_the_same_frame_back_keeps_it() {
+    let value = |reg, more| Write {
+        disp: 12,
+        size: 4,
+        value: Some(Put::Received(Received::Register(reg), more)),
+        or_other: true,
+    };
+    let [same, other, third] = [value(EBP, 0), value(ESP, 36), value(ESP, 32)];
+    for (all, frames) in [([same, other], 0), ([other, same], 0), ([other, third], 1)] {
+        let left = Left::of(Received::Register(ESP), &all, false);
+        let found = found(&["FRAME OPEN", "8d0424 known", "CLOSE"], "90", left).unwrap();
+        assert_eq!(
+            (found.handler.is_some(), found.frames.len()),
+            (false, frames)
+        );
+    }
+}
+
+/// The values of a callee part the bytes around them, and the search has room for every part.
+#[test]
+fn the_search_has_room_for_every_part_of_what_a_callee_leaves() {
+    let around = Write {
+        disp: -248,
+        size: 244,
+        ..Write::default()
+    };
+    let values = (1..MOST_LEFT as i32).map(|at| Write {
+        disp: -248 + 8 * (at - 1) + 4,
+        size: 4,
+        value: Some(Put::Number(1)),
+        or_other: false,
+    });
+    let all: Vec<Write> = [around].into_iter().chain(values).collect();
+    let left = Left::of(Received::Register(EBP), &all, false);
+    assert!(left.most_parts() > all.len());
+    let known = ["known"; 8].join(" ");
+    let found = found(&["FRAME OPEN", &known, "CLOSE"], "90", left).unwrap();
+    assert!(found.handler.is_some());
 }
 
 /// A summary that a ceiling cut may leave out a write over the record, so the search gives no

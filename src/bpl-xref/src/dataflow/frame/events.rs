@@ -359,7 +359,7 @@ pub(crate) fn most(op: &Op, summaries: &[CallSummary]) -> usize {
                 StackDelta::LinksFrame => 7,
                 StackDelta::CalleePops(_) | StackDelta::Unknown => 5,
             };
-            call + summary.left.writes().len()
+            call + summary.left.most_parts()
         }
     }
 }

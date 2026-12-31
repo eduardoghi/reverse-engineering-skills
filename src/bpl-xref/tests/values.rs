@@ -2356,11 +2356,11 @@ fn a_value_that_the_summary_of_a_callee_may_leave_out_is_incomplete() {
         pe.code(site, &call(site, LEAF));
         // mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
         pe.code(site + 5, &[0x8b, 0x45, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3]);
-        // mov dword [esp+at], 5 for each position above the frame of the caller, and ret
+        // mov dword [esp+at], 5 for every other position above the frame of the caller, and ret
         let mut body = Vec::new();
         for at in 0..count as u32 {
             body.extend([0xc7, 0x84, 0x24]);
-            body.extend([0x10 + 4 * at, 5].map(u32::to_le_bytes).concat());
+            body.extend([0x10 + 8 * at, 5].map(u32::to_le_bytes).concat());
         }
         body.push(0xc3);
         pe.code(LEAF, &body);

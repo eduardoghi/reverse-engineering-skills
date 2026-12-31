@@ -754,6 +754,7 @@ impl<'a> Lot<'a> {
         }
         let writes = summary.left.writes();
         pay(writes.len() as u64 * (1 + self.records.len() as u64))?;
+        let parts = summary.left.parts(&mut *pay)?;
         let some = linked.records & self.mixed != 0;
         let last = self.last(linked.records).filter(|_| !some);
         let last =
@@ -773,16 +774,30 @@ impl<'a> Lot<'a> {
         if base.is_none() && !any {
             return Ok(());
         }
-        for left in writes {
-            let value = match left.value {
-                Some(Put::Number(number)) => Some(Value::constant(number)),
-                Some(Put::Received(Received::Record, more)) => last.map(|(at, rests)| {
-                    let delta = (at + i64::from(more)) as i32;
-                    Value::new(Kind::Entry { reg: ESP, delta }, rests)
-                }),
-                Some(Put::Received(from, more)) => left::given(state, from, more, keys, &mut *pay)?,
-                None => None,
-            };
+        for writes in parts.places() {
+            let left = writes[0];
+            let mut value = None;
+            for write in writes {
+                let one = match write.value {
+                    Some(Put::Number(number)) => Some(Value::constant(number)),
+                    Some(Put::Received(Received::Record, more)) => last.map(|(at, rests)| {
+                        let delta = (at + i64::from(more)) as i32;
+                        Value::new(Kind::Entry { reg: ESP, delta }, rests)
+                    }),
+                    Some(Put::Received(from, more)) => {
+                        left::given(state, from, more, keys, &mut *pay)?
+                    }
+                    None => None,
+                };
+                // The one that may change nothing, when some path leaves it.
+                let is_same = |one: &Value| {
+                    let mut kept = self.records.iter().filter_map(|record| record.ebp);
+                    kept.any(|kept| kept.kind() == one.kind())
+                };
+                if value.is_none() || one.as_ref().is_some_and(is_same) {
+                    value = one;
+                }
+            }
             let write = |base: i64| Write {
                 at: base + i64::from(left.disp),
                 size: i64::from(left.size),

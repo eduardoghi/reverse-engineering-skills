@@ -4,7 +4,8 @@
 //! denies that when, on every path to every return, the last value of a place is a known number or
 //! something that it received, with a known number added to it.
 //! The places are the dwords at a distance from what a register or a stack argument had at the
-//! entry, and from ESP above the return address. A wider write is one in each of its dwords.
+//! entry, and from ESP above the return address. A wider write is one in each of its dwords. A write
+//! that another one goes over on every path to a return leaves nothing.
 //!
 //! A number in a part of a dword changes the dword. What may have changed a place takes it out.
 //! That is a call, a write through an address that is not told by the same register or argument,
@@ -22,6 +23,7 @@
 //! would, when the caller has there an address of its frame that rests on no hypothesis
 //! ([`written`]). The number of another object of the same class is another value too.
 
+use super::defs::{DefSite, Origin, Unfollowed};
 use super::domain::{
     self, Arena, EAX, EBP, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
 };
@@ -32,6 +34,7 @@ use super::transfer::{
     self, Also, BinOp, Cx, Mem, NO_REG, Op, Place as Spot, Segment, Src, UNKNOWN_BASE, View,
 };
 use super::{CallSummary, CfgBudget, Exhaustion, FaultSite, Program, StackDelta};
+use crate::Va;
 use crate::cfg::{CfgResource, sort_work};
 
 /// Most values that a routine is told to leave. One that leaves more says so ([`Left::cut`]).
@@ -59,7 +62,7 @@ pub enum Received {
 }
 
 /// A value that a routine leaves for certain.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Put {
     Number(u32),
     /// What it received, plus this distance.
@@ -76,8 +79,9 @@ pub struct Write {
     /// The dword that it leaves. `None` when it is one of some numbers, no dword, or what an
     /// instruction that only writes puts there.
     pub value: Option<Put>,
-    /// Some paths leave one of some numbers there, and not the `value` that it received.
-    pub or_number: bool,
+    /// Some paths leave something else there, and not the `value` that it received. That is one of some
+    /// numbers, or the value of another write at the same `disp`.
+    pub or_other: bool,
 }
 
 /// What a routine leaves for certain. The places are all told by one base, since a write by another
@@ -89,6 +93,12 @@ pub struct Left {
     writes: [Write; MOST_LEFT],
     /// It leaves more than what is here, and what kept that out.
     cut: Option<CfgResource>,
+    /// All that was kept out is the values of places that a write without a value here has.
+    is_covered: bool,
+    /// The first and the last distance of those values.
+    unsaid: Option<(i32, i32)>,
+    /// The same of the numbers that were kept out and that can be an address, covered or not.
+    hidden: Option<(i32, i32)>,
 }
 
 impl Default for Left {
@@ -105,17 +115,67 @@ impl Left {
             disp: 0,
             size: 0,
             value: None,
-            or_number: false,
+            or_other: false,
         }; MOST_LEFT],
         cut: None,
+        is_covered: true,
+        unsaid: None,
+        hidden: None,
     };
 
     pub fn base(&self) -> Received {
         self.base
     }
 
+    /// The nearest to what was received first. The dwords with a value inside one without are told
+    /// apart, and are not of its numbers ([`Left::parts`]).
     pub fn writes(&self) -> &[Write] {
         &self.writes[..usize::from(self.count)]
+    }
+
+    /// The most that [`Left::parts`] tells.
+    pub(crate) fn most_parts(&self) -> usize {
+        let writes = self.writes();
+        let values = writes.iter().filter(|write| write.value.is_some()).count();
+        match values < writes.len() {
+            true => writes.len() + values,
+            false => values,
+        }
+    }
+
+    /// The same writes, none over another, but for the values that some paths leave in one place, which
+    /// follow each other.
+    pub(crate) fn parts(
+        &self,
+        pay: &mut dyn FnMut(u64) -> Result<(), Exhaustion>,
+    ) -> Result<Parts, Exhaustion> {
+        let mut parts = Parts::NONE;
+        let writes = self.writes();
+        let values = writes.iter().filter(|write| write.value.is_some());
+        let is_alone = self.most_parts() == writes.len();
+        for write in writes {
+            if write.value.is_some() || is_alone {
+                parts.push(*write);
+                continue;
+            }
+            let end = i64::from(write.disp) + i64::from(write.size);
+            let mut from = i64::from(write.disp);
+            while from < end {
+                pay(writes.len() as u64)?;
+                let next = values.clone().map(|value| i64::from(value.disp));
+                let next = next.filter(|&at| at + i64::from(DWORD) > from && at < end);
+                let next = next.min().unwrap_or(end);
+                if next > from {
+                    parts.push(Write {
+                        disp: from as i32,
+                        size: (next - from) as u8,
+                        ..*write
+                    });
+                }
+                from = next + i64::from(DWORD);
+            }
+        }
+        Ok(parts)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,6 +187,70 @@ impl Left {
         self.cut
     }
 
+    /// Keeps `value` out, whose place is one that a write without a value here has when `is_covered`.
+    fn leave_out(&mut self, disp: i32, value: Option<Put>, is_covered: bool) {
+        self.cut = Some(CEILING);
+        self.is_covered &= is_covered;
+        let with = |all: Option<(i32, i32)>| {
+            let (first, last) = all.unwrap_or((disp, disp));
+            Some((first.min(disp), last.max(disp)))
+        };
+        if is_covered {
+            self.unsaid = with(self.unsaid);
+        }
+        // No image starts in the first 64 KiB, nor reaches the last ones.
+        if let Some(Put::Number(number)) = value
+            && ![0, 0xffff].contains(&(number >> 16))
+        {
+            self.hidden = with(self.hidden);
+        }
+    }
+
+    /// Whether a caller that has the base at `base` reads in its frame, by `keys`, a place whose value
+    /// was kept out, given the `parts` of what is told. Of one that it does not read, that the
+    /// place changes is all that it needs.
+    fn is_missed(
+        &self,
+        base: i32,
+        parts: &Parts,
+        keys: &Keys,
+        pay: &mut dyn FnMut(u64) -> Result<(), Exhaustion>,
+    ) -> Result<bool, Exhaustion> {
+        let Some((first, last)) = self.unsaid.filter(|_| self.is_covered) else {
+            return Ok(self.cut.is_some());
+        };
+        let [from, to] = [
+            i64::from(first) - i64::from(DWORD) + 1,
+            i64::from(last) + i64::from(DWORD),
+        ]
+        .map(|at| i64::from(base) + at);
+        pay(2 * search_work(keys.len()))?;
+        let [from, to] = [from, to].map(|end| {
+            keys.partition_point(|&key| {
+                spend(1);
+                i64::from(key) < end
+            })
+        });
+        pay(((to - from) * parts.count) as u64)?;
+        Ok(keys[from..to].iter().any(|&key| {
+            let at = i64::from(key) - i64::from(base);
+            let is_in = |write: &Write| {
+                let start = i64::from(write.disp);
+                at < start + i64::from(write.size) && start < at + i64::from(DWORD)
+            };
+            let mut parts = parts.writes[..parts.count].iter();
+            parts.any(|write| write.value.is_none() && is_in(write))
+        }))
+    }
+
+    /// The limit that kept out a number that may be the one at `disp`.
+    fn hides(&self, disp: i32) -> Option<CfgResource> {
+        let is_there = |&(first, last): &(i32, i32)| (first..=last).contains(&disp);
+        let is_told = |write: &Write| write.disp == disp && write.value.is_some();
+        self.hidden.filter(is_there)?;
+        self.cut.filter(|_| !self.writes().iter().any(is_told))
+    }
+
     #[cfg(test)]
     pub(super) fn of(base: Received, all: &[Write], cut: bool) -> Self {
         Self {
@@ -134,7 +258,37 @@ impl Left {
             count: all.len() as u8,
             writes: std::array::from_fn(|at| all.get(at).copied().unwrap_or_default()),
             cut: cut.then_some(CEILING),
+            is_covered: !cut,
+            unsaid: None,
+            hidden: None,
         }
+    }
+}
+
+/// What [`Left::parts`] tells.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Parts {
+    count: usize,
+    writes: [Write; 2 * MOST_LEFT],
+}
+
+impl Parts {
+    const NONE: Self = Self {
+        count: 0,
+        writes: [Left::NOTHING.writes[0]; 2 * MOST_LEFT],
+    };
+
+    fn push(&mut self, write: Write) {
+        self.writes[self.count] = write;
+        self.count += 1;
+    }
+
+    /// The writes of each place, more than one when the paths leave different values there.
+    pub fn places(&self) -> impl Iterator<Item = &[Write]> {
+        let is_same = |one: &Write, other: &Write| {
+            one.value.is_some() && other.value.is_some() && one.disp == other.disp
+        };
+        self.writes[..self.count].chunk_by(is_same)
     }
 }
 
@@ -239,11 +393,8 @@ enum Values {
     /// The bytes of the dword from the first to before the second one are of one of some numbers, of
     /// no dword or of what an instruction that only writes puts there.
     Numbers(u8, u8),
-    /// What it received on some paths and numbers on the others.
-    OrNumber(Put),
-    /// One of some values that it received or that are not told, so a caller cannot tell it from what
-    /// was there.
-    Any,
+    /// Numbers in bytes that are of different dwords of the caller, each changed on some paths only.
+    Apart,
 }
 
 impl Values {
@@ -283,29 +434,14 @@ impl Values {
         }
     }
 
-    /// This one on some paths and `other` on the others, in the dword at `disp`.
+    /// The numbers of this one on some paths and those of `other` on the others, in the dword at
+    /// `disp`.
     fn or(self, other: Self, disp: i32) -> Self {
         if self == Self::None || self == other {
             return other;
         }
-        if other == Self::None {
-            return self;
-        }
-        let ((from, to), (low, high)) = match (self.numbers(), other.numbers()) {
-            (Some(one), Some(other)) => (one, other),
-            (Some(part), None) => return other.or_number(part, disp),
-            (None, Some(part)) => return self.or_number(part, disp),
-            (None, None) => {
-                return match (self, other) {
-                    (Self::One(one), Self::OrNumber(other))
-                    | (Self::OrNumber(one), Self::One(other))
-                        if one == other =>
-                    {
-                        Self::OrNumber(one)
-                    }
-                    _ => Self::Any,
-                };
-            }
+        let Some(((from, to), (low, high))) = self.numbers().zip(other.numbers()) else {
+            return Self::Apart;
         };
         if from.max(low) < to.min(high) {
             return Self::Numbers(from.max(low), to.min(high));
@@ -316,135 +452,188 @@ impl Values {
         let dword = |at: u8| (i64::from(disp) + i64::from(at)).div_euclid(DWORD.into());
         match dword(from) == dword(to - 1) {
             true => Self::Numbers(from, to),
-            false => Self::Any,
+            false => Self::Apart,
         }
-    }
-
-    /// What was received on some paths, and on the others a number in the bytes `part` of the dword at
-    /// `disp`. The caller has there one dword that both change.
-    fn or_number(self, part: (u8, u8), disp: i32) -> Self {
-        let is_whole = part == (0, DWORD) || disp.rem_euclid(DWORD.into()) == 0;
-        match self {
-            Self::One(value) | Self::OrNumber(value) if is_whole => Self::OrNumber(value),
-            _ => Self::Any,
-        }
-    }
-
-    /// What the summary says of it in `place`.
-    fn told(self, place: Place) -> Option<(Received, Write)> {
-        let (from, to, value) = match self {
-            Self::One(value) | Self::OrNumber(value) => (0, DWORD, Some(value)),
-            Self::Numbers(from, to) => (from, to, None),
-            Self::None | Self::Any => return None,
-        };
-        let disp = place.disp.wrapping_add(from.into());
-        let size = to - from;
-        let or_number = matches!(self, Self::OrNumber(_));
-        let write = Write {
-            disp,
-            size,
-            value,
-            or_number,
-        };
-        Some((place.base, write))
     }
 }
 
-/// What the writes that were read leave in a place.
+/// What the writes that reach a return leave in a place.
 #[derive(Clone, Copy, Debug, Default)]
 struct Found {
-    /// In the blocks before `block`.
-    before: Values,
+    /// The numbers of the blocks before `block`. What the routine received is in a list apart.
+    numbers: Values,
     block: u32,
     /// Which write was the last one there, and what the ones of the block leave together.
     last: usize,
     now: Values,
-    /// A number went over others in some block, as a field after the write that clears its object.
-    over: bool,
-    /// A dword that starts elsewhere goes over a part of it.
-    crossed: bool,
 }
 
 impl Found {
     /// Goes past `touch`, which is the write number `at`, in the dword at `disp`. What is there from
     /// before the write number `since` is lost.
     fn step(&mut self, touch: &Touch, at: usize, since: usize, disp: i32) {
-        let value = Values::of(touch, disp);
-        self.crossed |= touch.dword().is_some_and(|own| own.disp != disp);
-        let block = touch.block;
-        if self.block != block {
-            self.before = self.all(disp);
-            self.now = Values::None;
-        } else if self.last < since {
+        if self.last < since {
             self.now = Values::None;
         }
-        self.block = block;
+        self.block = touch.block;
         self.last = at;
-        self.over |= self.now.numbers().is_some() && value != self.now;
         // One that another goes over in the same block reaches no return.
-        self.now = self.now.then(value);
+        self.now = self.now.then(Values::of(touch, disp));
     }
 
-    fn all(&self, disp: i32) -> Values {
-        self.before.or(self.now, disp)
-    }
-
-    fn told(&self, place: Place) -> Option<Told> {
-        let (base, write) = self.all(place.disp).told(place)?;
-        if write.or_number && self.crossed {
-            return None;
+    /// Ends the block, whose writes reach a return when `lives`, and gives what it leaves of what was
+    /// received.
+    fn end(&mut self, lives: bool, disp: i32) -> Option<Put> {
+        let now = std::mem::take(&mut self.now);
+        match now {
+            _ if !lives => None,
+            Values::One(value @ Put::Received(..)) => Some(value),
+            Values::None => None,
+            _ => {
+                self.numbers = self.numbers.or(now, disp);
+                None
+            }
         }
-        let over = self.over && matches!(write.value, Some(Put::Number(_)));
-        Some(Told { base, write, over })
     }
 }
 
-/// What the summary may say of a place.
-#[derive(Clone, Copy, Debug)]
-struct Told {
-    base: Received,
-    write: Write,
-    /// [`Found::over`], of a number.
-    over: bool,
+/// What the summary says of `place`, where the writes that reach a return leave `numbers` and what was
+/// `received`, each value once.
+fn tell(
+    place: Place,
+    numbers: Values,
+    received: &[(u8, Put)],
+    mut out: impl FnMut((Received, Write)),
+) {
+    let Place { base, disp } = place;
+    let whole = Write {
+        disp,
+        size: DWORD,
+        ..Write::default()
+    };
+    let part = numbers.numbers();
+    if received.is_empty() {
+        let Some((from, to)) = part else { return };
+        let value = match numbers {
+            Values::One(value) => Some(value),
+            _ => None,
+        };
+        let write = Write {
+            disp: disp.wrapping_add(from.into()),
+            size: to - from,
+            value,
+            or_other: false,
+        };
+        return out((base, write));
+    }
+    // The caller has there one dword that both change.
+    let is_whole = part == Some((0, DWORD)) || disp.rem_euclid(DWORD.into()) == 0;
+    if numbers == Values::Apart || part.is_some() && !is_whole {
+        return;
+    }
+    for &(_, value) in received {
+        let write = Write {
+            value: Some(value),
+            or_other: part.is_some() || received.len() > 1,
+            ..whole
+        };
+        out((base, write));
+    }
 }
 
-/// Puts together the bytes that follow each other without a value, as the dwords of a wider write
-/// are, so that they are one of the [`MOST_LEFT`]. A dword with a value takes its bytes from the ones
-/// without. `found` is in the order of the addresses, and at each one the dword with a value is first.
-fn join(found: &mut Vec<Told>) {
-    let end = |told: &Told| i64::from(told.write.disp) + i64::from(told.write.size);
-    found.dedup_by(|next, last| {
-        let over = end(last) - i64::from(next.write.disp);
-        if next.base != last.base || over < 0 {
-            return false;
-        }
-        match (last.write.value, next.write.value) {
-            (None, None) => {
-                let more = (end(next) - end(last)).max(0);
-                let size = u8::try_from(i64::from(last.write.size) + more);
-                last.write.size = size.unwrap_or(last.write.size);
-                size.is_ok()
+/// The last run of bytes without a value, which the next ones may follow, also over the dwords with a
+/// value that are between them.
+#[derive(Default)]
+struct Run {
+    /// Where it is in the list, and where it starts and ends together with the dwords with a value
+    /// after it.
+    open: Option<(usize, i64, i64)>,
+}
+
+impl Run {
+    /// Goes past `write`, which is at `at` in the list and has no value when `is_out`. Gives the place in
+    /// the list of the run that it is part of, with the size of that, or `None` when it is one more.
+    fn step(&mut self, at: usize, write: &Write, is_out: bool) -> Option<(usize, u8)> {
+        let start = i64::from(write.disp);
+        let end = start + i64::from(write.size);
+        let near = self.open.filter(|&(_, _, reach)| start <= reach);
+        match near {
+            Some((first, from, reach)) if write.value.is_some() && !is_out => {
+                self.open = Some((first, from, reach.max(end)));
+                None
             }
-            (None, Some(_)) => {
-                last.write.size -= over as u8;
-                let is_empty = last.write.size == 0;
-                if is_empty {
-                    std::mem::swap(last, next);
-                }
-                is_empty
+            None if write.value.is_some() && !is_out => {
+                self.open = None;
+                None
             }
-            (Some(_), None) => {
-                let over = over.min(next.write.size.into()) as u8;
-                next.write.disp = next.write.disp.wrapping_add(over.into());
-                next.write.size -= over;
-                next.write.size == 0
+            Some((first, from, reach)) if end - from <= u8::MAX.into() => {
+                self.open = Some((first, from, reach.max(end)));
+                Some((first, (end - from) as u8))
             }
-            (Some(_), Some(_)) => {
-                debug_assert_eq!(over, 0, "{last:?} {next:?}");
-                false
+            _ => {
+                self.open = Some((at, start, end));
+                None
             }
         }
-    });
+    }
+}
+
+/// Whether `write` leaves a number whose value is not told when only those before `far` are.
+fn is_out(write: &Write, far: u32) -> bool {
+    matches!(write.value, Some(Put::Number(_))) && write.disp.unsigned_abs() >= far
+}
+
+/// Puts together the bytes that follow each other without a value, as the dwords of a wider write are,
+/// so that they are one of the [`MOST_LEFT`]. `found` is in the order of the addresses. When there
+/// is no room for all, the values of the farthest numbers are kept out of `left`, if what is left has
+/// room then. That their places change is still told.
+fn join(
+    budget: &mut CfgBudget<'_>,
+    found: &mut Vec<(Received, Write)>,
+    left: &mut Left,
+) -> Result<(), Exhaustion> {
+    let count = |far: u32| {
+        let mut run = Run::default();
+        let steps = found.iter().enumerate();
+        let own =
+            steps.filter(|(at, (_, write))| run.step(*at, write, is_out(write, far)).is_none());
+        own.count()
+    };
+    let mut far = u32::MAX;
+    charge_budget(budget, found.len() as u64)?;
+    if found.len() > MOST_LEFT && count(far) > MOST_LEFT {
+        // In dwords. The table of an object, which is at 0, is always told.
+        let ends = [found.first(), found.last()].into_iter().flatten();
+        let last = ends.map(|(_, write)| write.disp.unsigned_abs()).max();
+        let (mut fits, mut not) = (0, last.unwrap_or_default() / u32::from(DWORD) + 1);
+        let steps = 1 + u64::from(u32::BITS - (not - 1).leading_zeros());
+        charge_budget(budget, steps * found.len() as u64)?;
+        while not - fits > 1 {
+            let middle = fits + (not - fits) / 2;
+            match count(middle * u32::from(DWORD)) <= MOST_LEFT {
+                true => fits = middle,
+                false => not = middle,
+            }
+        }
+        if fits != 0 {
+            far = fits * u32::from(DWORD);
+        }
+    }
+    let mut run = Run::default();
+    for at in 0..found.len() {
+        let write = &mut found[at].1;
+        let is_out = is_out(write, far);
+        if is_out {
+            left.leave_out(write.disp, write.value.take(), true);
+        }
+        if let Some((first, size)) = run.step(at, write, is_out) {
+            write.size = 0;
+            let first = &mut found[first].1.size;
+            *first = size.max(*first);
+        }
+    }
+    found.retain(|(_, write)| write.size != 0);
+    Ok(())
 }
 
 /// What an operation does to the places, which are in the order of their base and distance.
@@ -529,10 +718,12 @@ pub(super) fn left(
         return Ok(Left::NOTHING);
     }
     let blocks = program.blocks.len() * (size_of::<Kept>() + size_of::<u32>());
-    let room = stores * (size_of::<Touch>() + size_of::<Place>());
-    let room = room + blocks + program.ops.len() * size_of::<u32>();
-    let each = size_of::<Found>() + size_of::<Told>();
-    let room = room + stores * size_of::<Reach>() + stores.min(PLACES) * each;
+    let blocks = blocks + Preds::size(program.blocks.len(), program.succs.len());
+    let each = size_of::<Touch>() + size_of::<Place>() + size_of::<Reach>();
+    // Each value of a place takes a write, and so does each one of what the routine received.
+    let each = each + size_of::<(Received, Write)>() + size_of::<(u8, Put)>();
+    let room = stores * each + blocks + program.ops.len() * size_of::<u32>();
+    let room = room + stores.min(BATCH) * size_of::<Found>();
     budget
         .reserve_temp(room as u64)
         .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
@@ -584,8 +775,18 @@ pub(super) fn left(
         places.sort_unstable_by_key(Place::order);
         places.dedup();
         let mut left = Left::NOTHING;
-        left.cut = (places.len() > PLACES).then_some(CEILING);
-        places.truncate(PLACES);
+        if places.len() > PLACES {
+            left.cut = Some(CEILING);
+            left.is_covered = false;
+            charge_budget(budget, touched.len() as u64)?;
+            let last = places[PLACES - 1].order();
+            for touch in &touched {
+                if let Some(place) = touch.dword().filter(|place| place.order() > last) {
+                    left.leave_out(place.disp, touch.value.flatten(), false);
+                }
+            }
+            places.truncate(PLACES);
+        }
         charge_budget(budget, sort_work(places.len()))?;
         places.sort_unstable_by_key(|place| (place.base, place.disp));
         // The five searches of each one, and what it does to the places of a batch.
@@ -593,64 +794,84 @@ pub(super) fn left(
         let each = 5 * search_work(places.len()) + batches;
         charge_budget(budget, each * touched.len() as u64)?;
         let mut reaches = Vec::with_capacity(stores);
-        // What the writes of a known value leave in each one, whether or not each write reaches a
-        // return.
-        let mut values = vec![Found::default(); places.len()];
-        // The first write since the last one that may have changed every place of the base.
-        let mut since = 0;
-        let mut base = None;
-        for (at, touch) in touched.iter().enumerate() {
-            let reach = Reach::of(touch, &places);
-            reaches.push(reach);
-            let own = touch.place.filter(|_| touch.size != 0);
-            let own = own.map(|place| place.base);
-            if own.is_none() || own != base {
-                (since, base) = (at, own);
-            }
-            if own.is_none() {
-                continue;
-            }
-            let near = usize::from(reach.near.0)..usize::from(reach.near.1);
-            charge_budget(budget, near.len() as u64)?;
-            for (place, found) in places[near.clone()].iter().zip(&mut values[near]) {
-                found.step(touch, at, since, place.disp);
-            }
-        }
-        let mut found: Vec<Told> = Vec::with_capacity(places.len());
+        reaches.extend(touched.iter().map(|touch| Reach::of(touch, &places)));
+        let mut found: Vec<(Received, Write)> = Vec::with_capacity(stores);
+        let mut received: Vec<(u8, Put)> = Vec::with_capacity(stores);
+        let mut preds = None;
         for (batch, some) in places.chunks(BATCH).enumerate() {
             let first = batch * BATCH;
             let mut blocks = vec![Kept::default(); program.blocks.len()];
             for reach in &reaches {
                 reach.apply(&mut blocks[reach.block as usize], first);
             }
-            let kept = kept(budget, program, states, blocks, some.len())?;
-            let left = (0..some.len()).filter(|at| kept >> at & 1 != 0);
-            found.extend(left.filter_map(|at| values[first + at].told(some[at])));
-        }
-        charge_budget(budget, 2 * sort_work(found.len()))?;
-        found.sort_unstable_by_key(|Told { base, write, .. }| {
-            (*base, write.disp, write.value.is_none())
-        });
-        join(&mut found);
-        if found.len() > MOST_LEFT {
-            // Without the numbers that went over a write of more, which they part.
-            charge_budget(budget, found.len() as u64)?;
-            for told in found.iter_mut().filter(|told| told.over) {
-                told.write.value = None;
+            let kept = kept(budget, program, states, &mut blocks, some.len())?;
+            if kept == 0 {
+                continue;
             }
-            join(&mut found);
+            lives(budget, program, states, &mut preds, &mut blocks, kept)?;
+            charge_budget(budget, touched.len() as u64)?;
+            let mut values = [Found::default(); BATCH];
+            received.clear();
+            let mut end = |found: &mut Found, at: usize| {
+                let lives = blocks[found.block as usize].lives >> at & 1 != 0;
+                let value = found.end(lives, some[at].disp);
+                received.extend(value.map(|value| (at as u8, value)));
+            };
+            // The first write since the last one that may have changed every place of the base.
+            let mut since = 0;
+            let mut base = None;
+            for (at, (touch, reach)) in touched.iter().zip(&reaches).enumerate() {
+                let own = touch.place.filter(|_| touch.size != 0);
+                let own = own.map(|place| place.base);
+                if own.is_none() || own != base {
+                    (since, base) = (at, own);
+                }
+                if own.is_none() {
+                    continue;
+                }
+                let [from, to] = [reach.near.0, reach.near.1]
+                    .map(|at| usize::from(at).clamp(first, first + some.len()) - first);
+                charge_budget(budget, (to - from) as u64)?;
+                for at_place in from..to {
+                    let found = &mut values[at_place];
+                    if found.block != touch.block {
+                        end(found, at_place);
+                    }
+                    found.step(touch, at, since, some[at_place].disp);
+                }
+            }
+            for (at, found) in values[..some.len()].iter_mut().enumerate() {
+                end(found, at);
+            }
+            charge_budget(budget, sort_work(received.len()))?;
+            received.sort_unstable();
+            received.dedup();
+            let mut received = received.chunk_by(|one, other| one.0 == other.0).peekable();
+            for (at, &place) in some.iter().enumerate() {
+                let own = received.next_if(|own| usize::from(own[0].0) == at);
+                if kept >> at & 1 != 0 {
+                    let numbers = values[at].numbers;
+                    tell(place, numbers, own.unwrap_or_default(), |one| {
+                        found.push(one);
+                    });
+                }
+            }
         }
-        found.sort_unstable_by_key(|&Told { base, write, .. }| {
-            let disp = write.disp;
-            Place { base, disp }.order()
+        debug_assert!(found.len() <= stores, "more values than were reserved");
+        charge_budget(budget, 2 * sort_work(found.len()))?;
+        found.sort_unstable_by_key(|(base, write)| (*base, write.disp, write.value));
+        join(budget, &mut found, &mut left)?;
+        found.sort_unstable_by_key(|&(base, Write { disp, value, .. })| {
+            // Who asks for one place takes the first one that starts there.
+            (Place { base, disp }.order(), value.is_none(), value)
         });
-        for Told { base, write, .. } in found {
+        for (base, write) in found {
             let count = usize::from(left.count);
             debug_assert!(count == 0 || left.base == base);
             left.base = base;
             if count == MOST_LEFT {
-                left.cut = Some(CEILING);
-                break;
+                left.leave_out(write.disp, write.value, false);
+                continue;
             }
             left.writes[count] = write;
             left.count += 1;
@@ -798,7 +1019,7 @@ fn may_leave(
             };
         }
     }
-    Ok(kept(budget, program, states, blocks, 1)? != 0)
+    Ok(kept(budget, program, states, &mut blocks, 1)? != 0)
 }
 
 /// The registers that may have an address told by what the routine received, by the shape of the
@@ -1154,6 +1375,8 @@ struct Kept {
     /// The ones that the block changes, and those that it leaves with a known value.
     touched: u64,
     known: u64,
+    /// The ones that some path from its end takes to a return as they are there.
+    lives: u64,
     queued: bool,
 }
 
@@ -1175,7 +1398,7 @@ fn kept(
     budget: &mut CfgBudget<'_>,
     program: &Program,
     states: &[State],
-    mut blocks: Vec<Kept>,
+    blocks: &mut [Kept],
     count: usize,
 ) -> Result<u64, Exhaustion> {
     charge_budget(budget, blocks.len() as u64)?;
@@ -1209,14 +1432,162 @@ fn kept(
             }
         }
     }
-    let returns = program.blocks.iter().enumerate();
-    let returns = returns.filter(|(at, block)| {
-        (block.return_pop.is_some() || block.jumps_out) && states[*at].reached()
-    });
-    let left = returns.fold(None, |left: Option<u64>, (at, _)| {
+    let left = returns(program, states).fold(None, |left: Option<u64>, at| {
         Some(left.unwrap_or(all) & blocks[at].end())
     });
     Ok(left.unwrap_or(0))
+}
+
+/// The reached blocks that return or jump out.
+fn returns(program: &Program, states: &[State]) -> impl Iterator<Item = usize> {
+    let blocks = program.blocks.iter().enumerate();
+    let returns = blocks.filter(|(at, block)| {
+        (block.return_pop.is_some() || block.jumps_out) && states[*at].reached()
+    });
+    returns.map(|(at, _)| at)
+}
+
+/// The blocks that go to each one.
+#[derive(Default)]
+struct Preds {
+    /// Where those of each block start in `from`, and the end.
+    first: Vec<u32>,
+    from: Vec<u32>,
+}
+
+impl Preds {
+    const fn size(blocks: usize, succs: usize) -> usize {
+        (blocks + 1 + succs) * size_of::<u32>()
+    }
+
+    fn of(budget: &mut CfgBudget<'_>, program: &Program) -> Result<Self, Exhaustion> {
+        let blocks = program.blocks.len();
+        charge_budget(budget, 2 * (blocks + program.succs.len()) as u64)?;
+        let mut first = vec![0; blocks + 1];
+        for block in &program.blocks {
+            for succ in program.succs(block) {
+                first[succ.target as usize] += 1;
+            }
+        }
+        let mut end = 0;
+        for first in &mut first {
+            end += *first;
+            *first = end;
+        }
+        let mut from = vec![0; end as usize];
+        for (at, block) in program.blocks.iter().enumerate() {
+            for succ in program.succs(block) {
+                let first = &mut first[succ.target as usize];
+                *first -= 1;
+                from[*first as usize] = at as u32;
+            }
+        }
+        Ok(Self { first, from })
+    }
+
+    fn to(&self, block: usize) -> &[u32] {
+        &self.from[self.first[block] as usize..self.first[block + 1] as usize]
+    }
+}
+
+/// Finds the places of `kept` that live at the end of each block, from the returns back. A write that
+/// another one goes over before every return, in part or whole, does not.
+fn lives(
+    budget: &mut CfgBudget<'_>,
+    program: &Program,
+    states: &[State],
+    preds: &mut Option<Preds>,
+    blocks: &mut [Kept],
+    kept: u64,
+) -> Result<(), Exhaustion> {
+    charge_budget(budget, blocks.len() as u64)?;
+    let mut touched = 0;
+    let mut again = 0;
+    for block in &*blocks {
+        again |= touched & block.touched;
+        touched |= block.touched;
+    }
+    // The only block that writes in a place that every return has leaves it there.
+    if again & kept == 0 {
+        for block in blocks {
+            block.lives = kept;
+        }
+        return Ok(());
+    }
+    let preds = match preds {
+        Some(preds) => preds,
+        None => preds.insert(Preds::of(budget, program)?),
+    };
+    let mut pending: Vec<u32> = Vec::with_capacity(blocks.len());
+    for at in returns(program, states) {
+        blocks[at].lives = kept;
+        blocks[at].queued = true;
+        pending.push(at as u32);
+    }
+    while let Some(at) = pending.pop() {
+        let preds = preds.to(at as usize);
+        charge_budget(budget, JOIN_WORK * (1 + preds.len() as u64))?;
+        let block = &mut blocks[at as usize];
+        block.queued = false;
+        let start = block.lives & !block.touched;
+        for &pred in preds {
+            let block = &mut blocks[pred as usize];
+            if start & !block.lives != 0 {
+                block.lives |= start;
+                if !block.queued {
+                    block.queued = true;
+                    pending.push(pred);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ends the list at each load of a field where the routine called just before may have put the address
+/// of another object that its summary has no room for. The search of the writes of an object would find
+/// it there and take the class away. What is cut of the frame is told by [`written`].
+pub(super) fn hide_loads(
+    program: &Program,
+    base: u64,
+    origins: &mut [(DefSite, Origin)],
+    pay: &mut dyn FnMut(u64) -> Result<(), Exhaustion>,
+) -> Result<(), Exhaustion> {
+    pay(program.summaries.len() as u64)?;
+    if program
+        .summaries
+        .iter()
+        .all(|one| one.left.hidden.is_none())
+    {
+        return Ok(());
+    }
+    pay(program.ops.len() as u64)?;
+    for block in &program.blocks {
+        let mut last = None;
+        for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
+            if let (Some(left), &Op::Move { src, dst }) = (last, op)
+                && let Src::Load(mem) = src
+                && let Some(limit) = Left::hides(left, mem.disp as i32)
+            {
+                pay((MOST_LEFT + origins.len()) as u64)?;
+                let site = DefSite::Operation(Va(base + u64::from(site)), dst.reg);
+                for (_, origin) in origins.iter_mut().filter(|(own, _)| *own == site) {
+                    if matches!(origin, Origin::Load { .. }) {
+                        *origin = Origin::Unfollowed(Unfollowed::Unread(Exhaustion::Cfg(limit)));
+                    }
+                }
+            }
+            if let &Op::Call { summary } = op {
+                let summary = program.summaries.get(summary as usize);
+                if summary.is_none_or(|one| !one.writes_nothing) {
+                    last = summary.map(|one| &one.left);
+                }
+            } else if touches(op) {
+                last = None;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1240,7 +1611,7 @@ pub(crate) struct Written {
 pub(crate) struct Reached {
     /// What the base of the summary is, by the ESP of the entry of the caller.
     pub base: Option<i32>,
-    pub writes: [Option<Written>; MOST_LEFT],
+    pub writes: [Option<Written>; 2 * MOST_LEFT],
     /// It may leave a value in any other position, by the ESP of a caller that does not know it or
     /// because the summary is cut.
     pub anywhere: bool,
@@ -1262,7 +1633,7 @@ pub(crate) fn written(
 ) -> Result<Reached, Exhaustion> {
     let mut out = Reached {
         base: None,
-        writes: [None; MOST_LEFT],
+        writes: [None; 2 * MOST_LEFT],
         anywhere: false,
         cut: None,
         hypotheses: HypothesisSet::EMPTY,
@@ -1311,39 +1682,54 @@ pub(crate) fn written(
         && left.writes().iter().any(|write| write.disp >= own);
     // Without a place the base is not known either.
     let unknown = left.writes().is_empty() || left.base() == Received::Record;
-    out.cut = left.cut.filter(|_| unknown || lost || base.is_some());
+    let parts = match base {
+        Some(_) => left.parts(pay)?,
+        None => Parts::NONE,
+    };
+    let is_missed = match base {
+        Some((base, _)) if !unknown && !lost => left.is_missed(base, &parts, keys, pay)?,
+        _ => unknown || lost,
+    };
+    out.cut = left.cut.filter(|_| is_missed);
     out.anywhere = lost || out.cut.is_some();
     if let Some((base, rests)) = base {
         out.hypotheses = rests;
         out.base = Some(base);
-        for (out, write) in out.writes.iter_mut().zip(left.writes()) {
+        for (out, writes) in out.writes.iter_mut().zip(parts.places()) {
+            let write = writes[0];
             let Some(at) = base.checked_add(write.disp) else {
                 continue;
             };
-            let value = match write.value {
-                Some(Put::Number(number)) => Some(Value::constant(number)),
-                Some(Put::Received(from, more)) => {
-                    // Any other may be what is there.
-                    let value = given(state, from, more, keys, &mut *pay)?;
-                    let known = value.filter(is_known);
-                    pay(search_work(keys.len()) + JOIN_WORK)?;
-                    let there = match keys.binary_search(&at) {
-                        Ok(slot) => Some(state.slot_paid(slot, keys, &mut &mut *pay)?),
-                        Err(_) => None,
-                    };
-                    let same = |one: &Value| there.is_some_and(|there| there.kind() == one.kind());
-                    let Some(value) = known.filter(|value| !same(value)) else {
-                        continue;
-                    };
-                    (!write.or_number).then_some(value)
-                }
-                None => None,
-            };
-            *out = Some(Written {
-                at,
-                size: write.size,
-                value,
-            });
+            let mut value = None;
+            let mut is_other = true;
+            for write in writes {
+                value = match write.value {
+                    Some(Put::Number(number)) => Some(Value::constant(number)),
+                    Some(Put::Received(from, more)) => {
+                        // Any other may be what is there.
+                        let value = given(state, from, more, keys, &mut *pay)?;
+                        let known = value.filter(is_known);
+                        pay(search_work(keys.len()) + JOIN_WORK)?;
+                        let there = match keys.binary_search(&at) {
+                            Ok(slot) => Some(state.slot_paid(slot, keys, &mut &mut *pay)?),
+                            Err(_) => None,
+                        };
+                        let same =
+                            |one: &Value| there.is_some_and(|there| there.kind() == one.kind());
+                        let known = known.filter(|value| !same(value));
+                        is_other &= known.is_some();
+                        known.filter(|_| !write.or_other)
+                    }
+                    None => None,
+                };
+            }
+            if is_other {
+                *out = Some(Written {
+                    at,
+                    size: write.size,
+                    value,
+                });
+            }
         }
     }
     #[cfg(test)]
@@ -1363,14 +1749,16 @@ impl CallSummary {
     /// be what was there.
     pub(super) fn supposed_in(&self, state: &State, keys: &Keys) -> Self {
         let left = &self.left;
-        let known = |write: &&Write| match write.value {
+        let known = |write: &Write| match write.value {
             Some(Put::Received(from, more)) => {
                 let value = given(state, from, more, keys, &mut |_| Ok(())).expect("no quota");
                 value.as_ref().is_some_and(is_known)
             }
             _ => true,
         };
-        let writes: Vec<Write> = left.writes().iter().filter(known).copied().collect();
+        let parts = left.parts(&mut |_| Ok(())).expect("no quota");
+        let places = parts.places().filter(|writes| writes.iter().all(known));
+        let writes: Vec<Write> = places.flatten().copied().collect();
         let mut out = Self {
             left: Left::of(left.base, &writes, false),
             ..*self

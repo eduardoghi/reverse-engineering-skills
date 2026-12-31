@@ -1515,7 +1515,7 @@ fn the_costs_of_the_interfaces() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [18_899, 66_330]
+        [18_907, 66_330]
     );
 }
 
@@ -1537,7 +1537,7 @@ fn the_costs_of_the_objects_of_constructors() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [85_192, 59_218]
+        [85_240, 59_218]
     );
 }
 
@@ -1860,6 +1860,6 @@ fn the_cost_of_saying_why_an_interface_is_not_known() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [1_494, 12_268]
+        [1_495, 12_268]
     );
 }
