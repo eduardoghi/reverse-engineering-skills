@@ -67,11 +67,20 @@ pe-stacks --maps maps.txt --from 5012.3 --to 5017 perf.data   # perf timestamps,
 pe-stacks --maps maps.txt --module app.dll --depth 1 perf.data
 ```
 
-It ends with an error when `perf script` fails, the recording has no sample, or no sample has a copy of
-the user stack, which happens with a recording made without `--call-graph=dwarf`. It also does when none
-of the images of the maps can be read, when no sample of 32-bit code is between `--from` and `--to`, and,
+`pe-stacks` is a compiled program that reads the recording itself, so only `perf record` needs `perf`. Where
+there is no executable, as on Linux on ARM, a version in Python runs, which also needs `perf` and `pefile`.
+`pe-stacks --version` tells which one it is. Only the first call says on stderr that Python runs, and that can have
+been in another session, so a line about it isn't a failure. If it doesn't start, as on Alpine or on a Linux with
+a glibc older than 2.28, set `PE_STACKS_BACKEND=python`.
+
+It ends with an error when the recording can't be read or `perf script` fails, when the recording has no sample,
+or when no sample has a copy of the user stack, which happens with a recording made without `--call-graph=dwarf`.
+It also does when none of the images of the maps can be read, when no sample of 32-bit code is between `--from` and `--to`, and,
 after printing the report, when no path can start at the image of `--module`, because no image of that
 name has code that was read. The name is the file name as the maps have it, and case matters.
+
+The compiled program doesn't read a recording made with `--threads`. When `perf record` didn't finish one, such
+as when it was killed, the program reads it up to where it stops, says so in the report and ends with status 1.
 
 An image whose file is gone, which the maps mark as `(deleted)`, or that isn't a PE image is left out,
 and a line on stderr counts them and names one, an `.exe` before any other. Their frames are missing from
