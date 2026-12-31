@@ -6,6 +6,7 @@ nothing of the tool itself runs. Elsewhere only the text of the wrappers is chec
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,9 +17,18 @@ from pathlib import Path
 
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 BIN = Path(__file__).resolve().parent.parent / "bin"
+EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "native" / "example" / "bin" / "example-tool.cmd"
+
+
+def in_rust(name):
+    """Whether the wrapper is the launcher of a tool in Rust, which finds Python by the rules of src/native."""
+    return b"native_tool=" in (BIN / f"{name}.cmd").read_bytes()
+
+
 WRAPPERS = {name: "python" for name in ("bpl-xref", "go-inspect", "hsp-unpack", "inno-unpack", "kismet-trace",
                                         "nsis-script", "pe-emu", "ue-locres", "ue-save")}
 WRAPPERS["java-decompile"] = "bash"
+WRAPPERS = {name: interpreter for name, interpreter in WRAPPERS.items() if not in_rust(name)}
 
 TEXT = """\
 @rem cmd looks first in the current directory, which can be under analysis.
@@ -40,7 +50,7 @@ TEXT = """\
 
 class Text(unittest.TestCase):
     def test_every_wrapper_has_the_same_text(self):
-        self.assertEqual(sorted(path.stem for path in BIN.glob("*.cmd")), sorted(WRAPPERS))
+        self.assertEqual(sorted(path.stem for path in BIN.glob("*.cmd") if not in_rust(path.stem)), sorted(WRAPPERS))
         for name, interpreter in WRAPPERS.items():
             with self.subTest(name):
                 text = TEXT.format(interpreter=interpreter, name=name).replace("\n", "\r\n")
@@ -48,6 +58,19 @@ class Text(unittest.TestCase):
                 # In a file with LF, as one downloaded on its own, cmd reads 512 bytes at a time to find a label
                 # and misses one that is cut in two.
                 self.assertLessEqual(len(text), 512)
+
+    def test_a_tool_in_rust_has_the_launcher_of_the_example(self):
+        """tests/native_example.py tests that launcher. Only the names and the default backend differ."""
+        def plain(text):
+            return re.sub(rb'native_default=[a-z-]+"', b'native_default="', text)
+
+        for path in BIN.glob("*.cmd"):
+            if in_rust(path.stem):
+                with self.subTest(path.stem):
+                    variable = path.stem.upper().replace("-", "_").encode()
+                    expected = EXAMPLE.read_bytes().replace(b"EXAMPLE_TOOL", variable)
+                    expected = expected.replace(b"example-tool", path.stem.encode())
+                    self.assertEqual(plain(path.read_bytes()), plain(expected))
 
 
 if os.name == "nt":
