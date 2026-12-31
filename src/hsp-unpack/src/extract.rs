@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::archive::{Archive, Entry, MAX_SCRIPT};
 use crate::common::{escape_os, is_device};
 use crate::error::{Failure, Result, not_written};
-use crate::interrupt;
+use crate::interrupt::{self, Hold};
 use crate::output::Output;
 use crate::proof::{self, Proof, Stream, Tried};
 use crate::publish::Folder;
@@ -73,6 +73,7 @@ pub fn extract(
     let (mut kept, mut moved) = (Vec::new(), Vec::new());
     let (mut renamed, mut decoded) = (0, 0);
     let start = entries.iter().position(|entry| entry.name == "start.ax");
+    let held = Hold::new(&INTERRUPTED);
     for (index, entry) in entries.iter().enumerate() {
         stop_when_interrupted()?;
         let (mut content, mut guess, mut mark) = (Content::Stored, None, None);
@@ -127,6 +128,10 @@ pub fn extract(
             None if is_renamed => moved.push((&entry.name, name)),
             None => {}
         }
+    }
+    // Every file is whole. What is left to say can wait for a reader, so a signal ends that too.
+    if held.release() {
+        return Err(Failure::Interrupted);
     }
     written.check_place(folder).map_err(not_written(folder))?;
     let folder = escape_os(folder.as_os_str());
