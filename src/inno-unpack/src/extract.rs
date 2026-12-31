@@ -732,6 +732,7 @@ struct Reader<'a> {
     pool: &'a Pool<'a>,
     chunk: &'a Chunk<'a>,
     decoder: Option<(Decoder<'a>, Pass<'a>)>,
+    has_started: bool,
     /// How much of the chunk the decoder has given.
     position: u64,
     /// Why the rest of the chunk can't be read. The other chunks still can.
@@ -744,6 +745,7 @@ impl<'a> Reader<'a> {
             pool,
             chunk,
             decoder: None,
+            has_started: false,
             position: 0,
             damage: None,
         }
@@ -751,9 +753,6 @@ impl<'a> Reader<'a> {
 
     fn read(&mut self, block: &mut [u8], job: &Job) -> Result<()> {
         self.pool.check(job.order)?;
-        if block.is_empty() && self.damage.is_some() {
-            return Ok(());
-        }
         if self.decoder.is_none() {
             let setup = self.pool.setup;
             let cipher = setup.chunk_cipher(&job.location);
@@ -761,6 +760,7 @@ impl<'a> Reader<'a> {
             let gate = &self.pool.gate;
             let pass = gate.enter(opened.memory(), || self.pool.check(job.order))?;
             self.decoder = Some((opened.start()?, pass));
+            self.has_started = true;
         }
         if let Some((decoder, _)) = &mut self.decoder {
             decoder.read_exact(block)?;
@@ -786,33 +786,41 @@ impl<'a> Reader<'a> {
         if job.location.encrypted && !self.pool.setup.is_unlocked() {
             return Ok(Outcome::Locked);
         }
-        if let Some(reason) = &self.damage {
-            // An empty file where the good data ends needs nothing of what comes after it.
-            let is_there = self.position > 0 && job.location.chunk_suboffset == self.position;
-            if job.location.size > 0 || !is_there {
-                return Ok(Outcome::Damaged(reason.clone()));
+        let path = self.pool.staging.join(job.order.to_string());
+        let reason = if let Some(reason) = &self.damage {
+            reason.clone()
+        } else {
+            match self.write(job, &path) {
+                Err(Error::Installer(reason)) => {
+                    let reason: Arc<str> = reason.into();
+                    self.damage = Some(reason.clone());
+                    self.decoder = None;
+                    // What came out of it only takes space.
+                    let _ = fs::remove_file(&path);
+                    reason
+                }
+                result => return result,
             }
+        };
+        let file = &job.location;
+        // An empty file needs none of the data that can't be read, only a chunk that is one.
+        if self.has_started && file.size == 0 && Hasher::new(file.digest_kind).matches(&file.digest)
+        {
+            File::create_new(&path).map_err(at(&path))?;
+            return Ok(Outcome::Complete {
+                matches: true,
+                doubt: Some(reason),
+            });
         }
-        match self.write(job) {
-            Err(Error::Installer(reason)) => {
-                let reason: Arc<str> = reason.into();
-                self.damage = Some(reason.clone());
-                self.decoder = None;
-                // What came out of it only takes space.
-                let _ = fs::remove_file(self.pool.staging.join(job.order.to_string()));
-                Ok(Outcome::Damaged(reason))
-            }
-            result => result,
-        }
+        Ok(Outcome::Damaged(reason))
     }
 
     /// Writes a file under a temporary name, restoring its bytes, and checks its hash.
-    fn write(&mut self, job: &Job) -> Result<Outcome> {
+    fn write(&mut self, job: &Job, path: &Path) -> Result<Outcome> {
         let file = &job.location;
         let mut block = vec![0; PIECE];
         self.seek(&mut block, job)?;
-        let path = self.pool.staging.join(job.order.to_string());
-        let mut output = File::create_new(&path).map_err(at(&path))?;
+        let mut output = File::create_new(path).map_err(at(path))?;
         let mut hasher = Hasher::new(file.digest_kind);
         let mut address = 0u32;
         let mut left = file.size;
@@ -834,7 +842,7 @@ impl<'a> Reader<'a> {
                 address = address.wrapping_add(piece.len() as u32);
             }
             hasher.update(piece);
-            output.write_all(piece).map_err(at(&path))?;
+            output.write_all(piece).map_err(at(path))?;
             left -= piece.len() as u64;
             if left == 0 {
                 let matches = hasher.matches(&file.digest);
@@ -850,7 +858,6 @@ impl<'a> Reader<'a> {
                 }
                 let doubt = doubt.map(Arc::from);
                 if has_failed {
-                    self.position = file.chunk_suboffset + file.size;
                     self.damage = doubt.clone();
                     self.decoder = None;
                 }

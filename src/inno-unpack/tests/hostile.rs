@@ -1411,7 +1411,8 @@ fn the_size_of_a_file_does_not_hide_what_was_added() {
 
 const TEXTS: [&str; 2] = ["first ", "second "];
 
-/// Two files in one chunk, with these texts 20 times each, and maybe a file of 5 bytes and an empty one where the data ends.
+/// Two files in one chunk, with these texts 20 times each, and maybe a file of 5 bytes where the data ends and an empty
+/// one after it.
 fn two_texts(method: Method, chunk: &[u8], has_more: bool) -> Vec<u8> {
     let mut start = 0;
     let texts = TEXTS.map(|text| {
@@ -1429,13 +1430,15 @@ fn two_texts(method: Method, chunk: &[u8], has_more: bool) -> Vec<u8> {
     });
     let mut files = texts.to_vec();
     if has_more {
-        files.extend([("more", 5), ("empty", 0)].map(|(name, size)| File {
-            name: name.to_owned(),
-            start,
-            size,
-            digest: sha2::Sha256::digest([]).into(),
-            ..texts[0].clone()
-        }));
+        files.extend(
+            [("more", 0, 5), ("empty", 5, 0)].map(|(name, after, size)| File {
+                name: name.to_owned(),
+                start: start + after,
+                size,
+                digest: sha2::Sha256::digest([]).into(),
+                ..texts[0].clone()
+            }),
+        );
     }
     installer(&files, &[b"zlb\x1a", chunk].concat())
 }
