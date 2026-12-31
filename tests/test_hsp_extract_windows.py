@@ -647,7 +647,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             opened.write_bytes(OLD)
             with self.other.acting():
                 self.assertEqual(opened.read_bytes(), OLD)
-            with Watcher(self.other, self.out, lambda name: name != "open.bin") as watcher:
+            # The Rust version holds an empty file of DIR open while it extracts, which everyone who reads DIR can see.
+            def is_restricted(name):
+                return name != "open.bin" and not name.endswith(".lock")
+
+            with Watcher(self.other, self.out, is_restricted) as watcher:
                 for round_number in range(3):
                     content = bytes([65 + round_number]) * (1 << 18)
                     for name in held_at:
@@ -801,7 +805,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             before = metadata(self.file)
             result = self.finish(self.start())
             self.assert_refused(result)
-            self.assertIn("WinError 32", result[2])
+            self.assertRegex(result[2], r"(WinError|os error) 32")  # as Python and as Rust tell it
             self.assertEqual(read_handle(reading), OLD)
             self.assertEqual(metadata(self.file), before)
             self.assert_no_leftover()
