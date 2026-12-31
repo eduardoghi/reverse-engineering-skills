@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::rc::Rc;
 
-use crate::actions::{Action, action, count_name};
+use crate::actions::{Action, Field, action, count_name};
 use crate::script::{MAX_WORK, OutOfWork, Script};
 
 /// The characters this tool prints, and the room it keeps for the lines that say where it stopped, each well under 300
@@ -75,7 +75,10 @@ fn print_action(
     // The bytes and the characters of the line up to the last parameter that it prints.
     let mut printed = (line.len(), characters);
     let mut fits = true;
-    for (field, number) in action.fields.into_iter().zip(1..) {
+    let pushed = action.pushed.iter().rev();
+    let fields = action.fields.into_iter();
+    let fields = fields.chain(pushed.map(|&offset| Field::Text(offset)));
+    for (field, number) in fields.zip(1..) {
         let Ok(parameter) = script.resolve(field) else {
             return Ok(Err(Stop::Work));
         };
