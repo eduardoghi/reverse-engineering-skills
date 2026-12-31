@@ -461,9 +461,9 @@ fn without_relocations_the_addresses_are_not_read_and_the_rest_is() {
     assert_eq!(found, [(G + 5, WayKind::Jumped, 0x1100, true)]);
 }
 
-/// A flow does not follow a jump to below its start, which leaves it open. That
-/// the function gets to the jump is certain, unless something else leaves its
-/// instructions in doubt.
+/// A flow does not follow a jump to below its start. That the function gets to
+/// the jump is certain, unless a call comes before it and the flow leaves more
+/// than that out.
 #[test]
 fn a_jump_by_which_a_flow_leaves_its_span_is_certain() {
     let at = G + 0x100;
@@ -488,22 +488,36 @@ fn a_jump_by_which_a_flow_leaves_its_span_is_certain() {
     assert_eq!(named([0x74, 4, 0xff, 0xe0, 0x90, 0x90]), certain);
     // No path gets to the jump after `jmp eax`.
     assert_eq!(named([0xff, 0xe0, 0x90, 0x90, 0x90, 0x90]), bytes);
-    // A call that may not return, and a path around one.
-    assert_eq!(named([0xff, 0xd0, 0x90, 0x90, 0x90, 0x90]), bytes);
+    // Past a call the jump counts while it is all that the flow leaves out.
+    assert_eq!(named([0xff, 0xd0, 0x90, 0x90, 0x90, 0x90]), certain);
     assert_eq!(named([0x74, 2, 0xff, 0xd0, 0x90, 0x90]), certain);
-    // The call is in another block, before `je +0`.
-    assert_eq!(named([0xff, 0xd0, 0x74, 0, 0x90, 0x90]), bytes);
+    // `je +2; jmp ecx` leaves another path open, before the call and after it.
+    assert_eq!(named([0x74, 2, 0xff, 0xe1, 0xff, 0xd0]), bytes);
+    assert_eq!(named([0xff, 0xd0, 0x74, 2, 0xff, 0xe1]), bytes);
     // Only a call tells of the start, whose prologue is the one of a function. No flow
     // has the call before the function that holds it has a name.
     let mut pe = image([0x55, 0x8b, 0xec, 0x90, 0x90, 0x90]);
     pe.code(0x1100, &[&long(&[0xe8], 0x1100, at)[..], &[0xc3]].concat());
-    assert_eq!(ways(&pe), bytes);
+    assert_eq!(ways(&pe), certain);
+    // `je +2; jmp ecx` after the prologue leaves another path open.
+    let from = at + 7;
+    let open = [
+        &[0x55, 0x8b, 0xec, 0x74, 2, 0xff, 0xe1][..],
+        &long(&[0xe9], from, G + 5),
+    ]
+    .concat();
+    pe.code(at, &open);
+    assert_eq!(ways(&pe), [(G + 5, WayKind::Jumped, from, false)]);
+    let certain = [(G + 5, WayKind::Jumped, from, true)];
     pe.export("@Unit@Far$qqrv", 0x1100);
     assert_eq!(ways(&pe), certain);
     let mut data = pe.build();
     put32(&mut data, OPTIONAL + 16, at);
     assert_eq!(ways_of(&data, &PART).1, certain);
 }
+
+/// Where the first branch of [`from_one_flow`] is.
+const FIRST: u32 = 14;
 
 /// The search over `G` with `count` branches to its part, each one `before` and
 /// then `opcode` with 32 bits, in one exported function whose flow is not exact.
@@ -512,14 +526,19 @@ fn from_one_flow(before: &[u8], opcode: &[u8], count: u32) -> (Ways, u64) {
     let at = G + 0x100;
     let mut pe = image();
     pe.export("@Unit@After$qqrv", at);
-    // `test eax, eax; je G+10`, by which the flow leaves its span.
-    let mut code = [&[0x85, 0xc0][..], &long(&[0x0f, 0x84], at + 2, G + 10)].concat();
+    // `test eax, eax; je G+10; jg` to a `jmp ecx` after the branches. The flow leaves its span by
+    // the first one, so no cache keeps it.
+    let size = (before.len() + opcode.len() + 4) as u32;
+    let end = at + FIRST + count * size;
+    let leaves = long(&[0x0f, 0x84], at + 2, G + 10);
+    let opens = long(&[0x0f, 0x8f], at + 8, end + 1);
+    let mut code = [&[0x85, 0xc0][..], &leaves, &opens].concat();
     for _ in 0..count {
         code.extend_from_slice(before);
         let site = at + code.len() as u32;
         code.extend(long(opcode, site, G + 5));
     }
-    code.push(0xc3);
+    code.extend([0xc3, 0xff, 0xe1]);
     pe.code(at, &code);
     let data = pe.build();
     let mut budget = Budget::default();
@@ -541,7 +560,7 @@ fn from_one_flow(before: &[u8], opcode: &[u8], count: u32) -> (Ways, u64) {
 fn a_flow_that_is_not_exact_is_built_as_often_for_one_jump_as_for_many() {
     for count in [1, 20, 200] {
         let (ways, built) = from_one_flow(&[0x85, 0xc0], &[0x0f, 0x84], count);
-        let from = |at| G + 0x100 + 8 + 8 * at + 2;
+        let from = |at| G + 0x100 + FIRST + 8 * at + 2;
         let jump = |at| (G + 5, WayKind::Jumped, from(at), true);
         assert_eq!(ways, (0..count).map(jump).collect::<Vec<_>>());
         assert_eq!(built, 1, "{count}");
@@ -549,7 +568,7 @@ fn a_flow_that_is_not_exact_is_built_as_often_for_one_jump_as_for_many() {
     // The first call runs, and then the others to the same address tell nothing more.
     for count in [1, 20, 200] {
         let (ways, built) = from_one_flow(&[], &[0xe8], count);
-        assert_eq!(ways, [(G + 5, WayKind::Called, G + 0x100 + 8, true)]);
+        assert_eq!(ways, [(G + 5, WayKind::Called, G + 0x100 + FIRST, true)]);
         assert_eq!(built, 1, "{count}");
     }
     // Of the calls each one counts while none is certain, as past `call edx`. They are

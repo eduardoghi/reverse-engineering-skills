@@ -157,8 +157,8 @@ pub(super) fn search(
 /// The quota or the limit that left open whether a branch goes into the code between the
 /// tests of `map` and its jump, past what bounds it. `start` is the one of its flow, which
 /// is not exact. Only the bytes of a branch to that code count, since a flow that was cut
-/// short with none of them may still lead anywhere. A branch that is certain is not told,
-/// for the map proves nothing of who else gets to its jump.
+/// short with none of them may still lead anywhere. A branch that is certain with no limit
+/// is not told, for the map proves nothing of who else gets to its jump.
 fn left_open(
     analysis: &mut Analysis<'_, '_>,
     read: &mut Read,
@@ -179,7 +179,7 @@ fn left_open(
     if let Err(error) = places_of(analysis, read, map, start, false) {
         return quota(error).map(Some);
     }
-    if let Err(cause) = analysis.ways_in_session(&read.places, stretch, &mut found)? {
+    if let Err(cause) = analysis.ways_in_session(&read.places, stretch, true, &mut found)? {
         return Ok(Some(cause));
     }
     let ranges = (found.len() as u64).saturating_mul(stretch.len() as u64);
@@ -253,7 +253,8 @@ fn ways_of(
         }
         let base = analysis.image().image_base().0;
         let mut before = found.len();
-        let cut = match analysis.ways_in_session(&read.places, &stretch[first..], &mut found)? {
+        let part = &stretch[first..];
+        let cut = match analysis.ways_in_session(&read.places, part, false, &mut found)? {
             Ok(searched) => {
                 unknown |= searched.unguarded > 0 || !searched.tables;
                 searched.cut

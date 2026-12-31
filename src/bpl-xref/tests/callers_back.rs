@@ -23,6 +23,7 @@ use assembly::assemble;
 use class_images::{BASE, put32};
 use locate_images::OPTIONAL;
 
+const CALLED: CallerState = CallerState::Open(OpenCause::InsideCalled);
 const JUMPED: CallerState = CallerState::Open(OpenCause::InsideJumped);
 const CLOSED: CallerState = CallerState::Closed;
 /// So large that a session has room for the whole work of a flow.
@@ -227,6 +228,81 @@ fn the_limit_of_a_start_that_only_a_call_gives_is_told() {
     }
 }
 
+/// The bytes of a call to the middle of `F` are inside an instruction of `E`, which is exact. The
+/// limit cuts short a flow that may have code there and that a `jmp ecx` leaves open as well.
+#[test]
+fn a_limit_that_may_hide_a_call_inside_an_instruction_is_told() {
+    for (count, last, state) in [
+        (33000, "db b8 05 00 00 00; jmp C", CALLED),
+        (33000, "ret", limited(CfgResource::Blocks)),
+        (33, "db b8 05 00 00 00; jmp C", CALLED),
+        (33, "ret", CLOSED),
+    ] {
+        // `test edx, edx; je E.o; jmp ecx`, and `mov dword [imm32], imm32` with the call. One to an
+        // aligned address would make it the start of another caller.
+        let f = F.replace("int3 1", "int3 2");
+        let program = format!(
+            "{f}; align; E1: db 85 d2; jz E1.o; db ff e1; E1.o: blocks {count}; {last}
+             align; E2: nop 1; db c7 05; C: call P; nop 3; ret"
+        );
+        check(&program, state);
+    }
+}
+
+/// `E` calls another function and then jumps to before its own start, where its flow does not go.
+#[test]
+fn a_jump_to_before_a_function_leaves_the_rest_of_its_flow_exact() {
+    let blocks = limited(CfgResource::Blocks);
+    for (body, state) in [
+        (format!("call T; {ENTERS}"), JUMPED),
+        // `test edx, edx`.
+        (
+            format!("call T; db 85 d2; jz E.o; {ENTERS}; E.o: ret"),
+            JUMPED,
+        ),
+        // The jump is to code that enters, past another call.
+        ("call T; jmp B".to_owned(), JUMPED),
+        ("ret; int3 1; call T; jmp B".to_owned(), CLOSED),
+        // `jmp ecx` and an invalid instruction by another path.
+        (
+            format!("db 85 d2; jz E.o; db ff e1; E.o: call T; {ENTERS}"),
+            CLOSED,
+        ),
+        (
+            format!("db 85 d2; jz E.o; db 0f 0b; E.o: call T; {ENTERS}"),
+            JUMPED,
+        ),
+        (
+            format!("db 85 d2; jz E.o; db 0f 04; E.o: call T; {ENTERS}"),
+            CLOSED,
+        ),
+        // The same after a jump to before the function, which its status then tells of.
+        (
+            format!("db 85 d2; jz N3; jz E.o; db 0f 04; E.o: call T; {ENTERS}"),
+            CLOSED,
+        ),
+        // Only the limit leaves more than the jump out.
+        ("call T; blocks 33000; jmp B".to_owned(), blocks),
+        (
+            "db 85 d2; jz N3; call T; blocks 33000; jmp B".to_owned(),
+            blocks,
+        ),
+        (
+            "db 85 d2; jz E.o; db ff e1; E.o: call T; blocks 33000; jmp B".to_owned(),
+            CLOSED,
+        ),
+    ] {
+        let program = format!("{F}; align; T: ret; int3 1; B: call T; {ENTERS}; align; E: {body}");
+        check(&program, state);
+    }
+    // The cells of a table, in a section that is longer than a flow may be.
+    let table = format!(
+        "{F}; align; T: ret; align; T1: dd N2 N3; align
+         E: cmp ecx, 1; ja E.f; table ecx T1; E.f: call T; {ENTERS}; int3 262144"
+    );
+    check(&table, JUMPED);
+}
+
 #[test]
 fn a_branch_is_followed_back_at_any_distance() {
     let again = NAMED.replace('Y', "Yy");
@@ -349,6 +425,15 @@ fn what_led_to_nothing_for_one_function_is_looked_at_for_another() {
          db 31 c0 5a 59 59 64 89 10; ret"
     );
     check_all(&shared, &[("X", JUMPED), ("X2", CLOSED)]);
+    // The address after the table of `F` is in the same row, so the search takes the table as what
+    // leads there, but not for `F`, whose flow has all that it reads.
+    let row = format!(
+        "{second}; align; F: cmp ecx, 1; ja P0; table ecx T1; P0: call L; short P; int3 1
+         P: call X; ret; F.a: ret; F.b: ret; align; X: ret; align; L: ret; align; N0: ret
+         align; N1: ret; align; N2: ret; align; N3: ret; align; T1: dd F.a F.b A; int3 1
+         A: db b8 05 00 00 00; jz P; jmp P2"
+    );
+    check_all(&row, &[("X", CLOSED), ("X2", JUMPED)]);
     // A limit cuts what goes to both.
     let cut = format!(
         "int3 1; call G; ret; align; G: blocks 33000; jmp G.c; {NAMED}
@@ -359,18 +444,18 @@ fn what_led_to_nothing_for_one_function_is_looked_at_for_another() {
 }
 
 /// Two jumps through a table, and a routine that goes to both, which only an arm of the second one
-/// calls, past a call that may not return, so the first one only supposes that it does not run.
-/// Another function calls the first one, far from where it starts.
+/// calls, past a call that may not return, so the first one only supposes that it does not run
+/// when its flow is not exact. Another function calls the first one, far from where it starts.
 #[test]
 fn the_order_of_the_sites_of_a_case_changes_no_answer() {
-    let program = |called: &str, more: &str| {
+    let program = |called: &str, open: &str, more: &str| {
         format!(
             "align; F1: db 31 f6; cmp ecx, 2; ja F1.n; S1: table ecx T1; F1.n: ret
              F1.a: call T; call T; ret; F1.b: ret; F1.c: ret; align; T1: dd F1.a F1.b F1.c
              align; F2: db 31 f6; cmp ecx, 3; ja F2.n; db 83 e1 07; jz F2.n
              S2: table ecx T2-4; F2.n: ret; F2.a: call T; call {called}; ret; F2.b: ret
              F2.c: ret; align; T2: dd F2.a F2.b F2.c; align; T: ret
-             align; R: db b9 02 00 00 00 85 f6; jz R.o; jmp S1; R.o: jmp S2
+             align; R: {open} db b9 02 00 00 00 85 f6; jz R.o; jmp S1; R.o: jmp S2
              align; N0: ret; align; N1: ret; align; N2: ret; align; N3: ret
              {more}"
         )
@@ -388,12 +473,15 @@ fn the_order_of_the_sites_of_a_case_changes_no_answer() {
         String::from_utf8(out).unwrap()
     };
     let calls = "align; E: blocks 33000; db b9 09 00 00 00; call S1; ret";
-    for (called, more, claims) in [
-        ("R", "", [true, false]),
-        ("T", "", [true, true]),
-        ("T", calls, [false, true]),
+    // `test edi, edi; je +2; jmp edx`.
+    let open = "db 85 ff 74 02 ff e2;";
+    for (called, open, more, claims) in [
+        ("R", open, "", [true, false]),
+        ("R", "", "", [false, false]),
+        ("T", "", "", [true, true]),
+        ("T", "", calls, [false, true]),
     ] {
-        let program = program(called, more);
+        let program = program(called, open, more);
         let alone = ["S1", "S2"].map(|site| read(&program, &[site]));
         assert_eq!(read(&program, &["S1", "S2"]), alone.concat(), "{called}");
         assert_eq!(

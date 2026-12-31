@@ -410,6 +410,46 @@ fn a_limit_that_lets_no_one_into_a_map_of_a_partial_flow_is_not_told() {
     }
 }
 
+/// `O` has an exact flow and only reads its own table. In the same row of addresses is the one of
+/// `F`, which leads to the jump at `C` and whose limit hides that. The jump may be right after `F`
+/// or far from it, past other starts.
+#[test]
+fn a_table_next_to_the_one_that_a_limit_cut_does_not_hide_the_limit() {
+    let open = "ended before the image was searched for other ways into 0x";
+    let others = "P0: ret; int3 7; P1: ret; int3 7; P2: ret; int3 7; P3: ret; int3 7;";
+    let far = format!("{others} C: nop 4; jmp S; int3 7;");
+    for (near, far) in [("C: jmp S;", others), ("", &far)] {
+        for tables in [
+            "TC: dd G H; TA: dd 2 C",
+            "TA: dd 2 C; TC: dd G H",
+            "TC: dd G H; int3 8; TA: dd 2 C",
+        ] {
+            let program = format!(
+                "F: cmp ecx, 1; ja D; nop 32; table ecx TA; {near} D: ret; int3 7;
+                 N: cmp eax, 1; ja D; S: table eax TB; A: ret; B: ret; int3 7;
+                 O: cmp eax, 1; ja E; table eax TC; E: ret; G: ret; H: ret; int3 7;
+                 {far} TB: dd A B; int3 8; {tables}"
+            );
+            let exports = ["F", "N", "O", "P0", "P1", "P2", "P3"];
+            let sites = [("S", open, Some("BoundSearch"))];
+            check("next to a table", &program, &exports, &sites);
+        }
+    }
+    // The limit is of a start right before the jump, which may have code there.
+    let program = "D: ret; int3 7; N: cmp eax, 1; ja D; S: table eax TB; A: ret; B: ret; int3 7;
+         O: cmp eax, 1; ja E; table eax TC; E: ret; G: ret; H: ret; int3 7;
+         P: cmp ecx, 1; ja E; nop 32; table ecx TP; C: jmp S; int3 7;
+         TB: dd A B; int3 8; TC: dd G H C; int3 8; TP: dd G H";
+    let sites = [("S", open, Some("BoundSearch"))];
+    check("next to a table", program, &["N", "O", "P"], &sites);
+    // No limit is near the first call, and only the second one is what the table of `F` leads to.
+    let program = "D: ret; int3 7; N: cmp eax, 1; ja D; S: table eax TB; A: ret; B: ret; int3 7;
+         O: cmp eax, 1; ja E; table eax TC; E: ret; G: ret; H: ret; int3 7; C: call S; ret; int3 7;
+         F: cmp ecx, 1; ja K; nop 32; table ecx TA; I: call S; K: ret; int3 7;
+         TB: dd A B; int3 8; TC: dd G H C; int3 8; TA: dd 2 I";
+    check("next to a table", program, &["N", "O", "F"], &sites);
+}
+
 /// The quota of the process may end while the command looks for how far the starts
 /// are. The site is then not analyzed for that quota, and the command goes on.
 #[test]

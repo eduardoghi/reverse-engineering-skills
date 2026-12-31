@@ -300,8 +300,10 @@ pub struct WayIn {
     /// Why it may be no way in at all, for one that is not certain. Without it, the
     /// file shows the branch or the address, and only who runs it is not known.
     pub doubt: Option<Doubt>,
-    /// The quota or the limit that left open whether it is a way in, for one that is
-    /// not certain. A larger one may make it certain, or find something else there.
+    /// The quota or the limit that left open whether it is a way in. A larger one may
+    /// make it certain, or find something else there. One that is certain has it when
+    /// only the search for what runs the branch says so, which may take a table for
+    /// one that leads there and does not.
     pub cut: Option<Exhaustion>,
 }
 
@@ -1380,7 +1382,7 @@ impl Analysis<'_, '_> {
                     into: way.into,
                     cause,
                     from,
-                    cut: way.cut,
+                    cut: way.cut.filter(|_| !way.confirmed),
                 };
                 self.budget().push(&mut session.inside, inside)?;
             }
@@ -1488,15 +1490,20 @@ impl Analysis<'_, '_> {
     }
 
     /// [`Analysis::ways_into`] with what the callers keep in the session. The
-    /// quota that stopped it is given apart from any other failure.
+    /// quota that stopped it is given apart from any other failure. When it `tells`
+    /// the limits, a branch that is certain has the ones that left open who else gets
+    /// to it, for who shows nothing of the certain ones.
     pub(crate) fn ways_in_session(
         &mut self,
         places: &FlowPlaces,
         stretch: &[Range<Va>],
+        tells: bool,
         found: &mut Vec<WayIn>,
     ) -> Result<Result<Searched, Exhaustion>, AnalysisError> {
         let mut session = std::mem::take(&mut self.callers);
+        session.back.tells = tells;
         let searched = self.ways_into(&mut session, places, stretch, found);
+        session.back.tells = false;
         self.callers = session;
         match searched {
             Ok(searched) => Ok(Ok(searched)),
@@ -1858,9 +1865,13 @@ impl Analysis<'_, '_> {
                 }
                 self.ask_about(session, sites, verdicts)?;
             }
+            let mut cut = None;
             let ask = match verdicts[at] {
                 Verdict::Unknown => true,
-                Verdict::Stopped(cause) => cause.kind() == QuotaKind::PerOperation,
+                Verdict::Stopped(cause) => {
+                    cut = Some(cause);
+                    cause.kind() == QuotaKind::PerOperation
+                }
                 _ => false,
             };
             if ask {
@@ -1868,14 +1879,15 @@ impl Analysis<'_, '_> {
                 if !FlowPlaces::holds(&places.tables, (site.site().0 - base) as u32) {
                     let mut back = std::mem::take(&mut session.back);
                     let called = self.look_back(session, places, site, &mut back);
+                    let left = back.left.filter(|_| back.tells);
                     session.back = back;
                     let called = called?;
                     if verdicts[at] == Verdict::Unknown || called == Verdict::Certain {
                         verdicts[at] = called;
+                        cut = cut.or(left);
                     }
                 }
             }
-            let mut cut = None;
             let (confirmed, doubt) = match verdicts[at] {
                 Verdict::Certain => (true, None),
                 // The bytes of a table of the function are no code of it, and only
@@ -1898,7 +1910,7 @@ impl Analysis<'_, '_> {
             };
             // A call to what comes right after it tells nothing of who else goes there.
             let next = site.site().0 + u64::from(site.size());
-            if confirmed && called(site) && target.0 != next {
+            if confirmed && called(site) && target.0 != next && !session.back.tells {
                 last = Some(target);
             }
             self.budget().work(search)?;
@@ -2473,10 +2485,10 @@ impl Analysis<'_, '_> {
     /// Who has the bytes of `entry`. They are no branch when an exact flow has
     /// them in something else and no flow has code there that is not known,
     /// since [`Supposition::IndexedOwners`] is that nothing begins to decode
-    /// inside an instruction.
+    /// inside an instruction. A fixed limit that may hide such code is told.
     fn held(&mut self, entry: &EntrySite, holders: &Holders) -> Result<Verdict, Stop> {
         let image = self.image();
-        let (mut other, mut doubts) = (false, Doubts::default());
+        let (mut other, mut doubts, mut hidden) = (false, Doubts::default(), None);
         if let Some(cause) = holders.refused {
             doubts.stop(cause);
         }
@@ -2492,11 +2504,18 @@ impl Analysis<'_, '_> {
                 // Without the limit this flow would leave the call as open as its bytes do.
                 _ if entry.form == BranchForm::Call
                     && holder.besides
-                    && holder.weakened.is_some_and(is_fixed) => {}
+                    && holder.weakened.is_some_and(is_fixed) =>
+                {
+                    hidden = hidden.or(holder.weakened);
+                }
                 _ => doubts.unsure(holder),
             }
         }
         let open = doubts.settle()?.is_some();
+        // Without the limit the call could be code, whatever else has its bytes.
+        if let Some(cause) = hidden.filter(|_| other && !open) {
+            return Err(Stop::Quota(cause));
+        }
         Ok(match open || !other {
             true => Verdict::Unknown,
             false => Verdict::Other,

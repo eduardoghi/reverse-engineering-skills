@@ -96,8 +96,9 @@ listed! {
         /// jump gives ([`Supposition::CalledStart`]) is not examined for an address that
         /// another flow holds. A branch that no exact flow has counts as known only when
         /// something that runs gets to it, which is looked for from the branch back. Past
-        /// a call only an exact flow shows that. Any other branch of such a flow, and its
-        /// running into what comes after it, is code that this says does not enter.
+        /// a call only an exact flow shows that, or one that lacks only where its jumps
+        /// go out of it. Any other branch of a flow that is not exact, and its running
+        /// into what comes after it, is code that this says does not enter.
         IndexedOwners = "indexed-owners",
         /// Each call to a routine of the RTL that clears managed values, in a `finally` of the
         /// function that goes on to its epilogue, takes whole variables, from the address given up

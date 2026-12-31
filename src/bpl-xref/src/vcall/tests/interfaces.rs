@@ -915,6 +915,8 @@ fn take_nothing<const N: usize>(files: [(Vec<u8>, [u32; N]); 2], interfaces: usi
                 let is_cut = base.0 == Level::Incomplete || base.1.contains("quota Parent");
                 let same = at < interfaces || is_cut || seen == base;
                 assert!(same, "{limit} {seen:?} {base:?}");
+                let is_whole = *seen == whole[at] || seen.1.contains("; quota ");
+                assert!(is_whole, "{limit} {seen:?} {:?}", whole[at]);
             }
             better += u32::from(rank(seen[0].0) > rank(base[0].0));
             let is_cut = limit >= first && limit < all;

@@ -2412,13 +2412,14 @@ list is closed only when all of these hold.
   gets to the entry of the loader, to a function that the image itself tells of, to a branch by
   which the function itself leaves its flow or to the start of an exact flow. Past a `call`, which
   may not return, only an exact flow will do, and a `call` to a routine whose flow is exact is
-  looked for as the jump is. The search takes at most the work of one flow, and the list is refused
-  with `FlowWork` when that is not enough and nothing else opens it. The other bytes of a jump are
-  what `indexed-owners` speaks of. A jump does not count when the flow of another caller
-  by the same branch follows it, since the registers that it brings are read there. The function
-  itself is held to this when it goes back to its own start. The bytes of a `call` to the middle do
-  not count inside another instruction of an exact flow, which `indexed-owners` says that nothing
-  decodes otherwise.
+  looked for as the jump is. A flow is as good as an exact one there when all that it leaves out is
+  where its jumps go out of it, as to before its start. The search takes at most the work of one
+  flow, and the list is refused with `FlowWork` when that is not enough and nothing else opens it.
+  The other bytes of a jump are what `indexed-owners` speaks of. A jump does not count when the flow
+  of another caller by the same branch follows it, since the registers that it brings are read
+  there. The function itself is held to this when it goes back to its own start. The bytes of a
+  `call` to the middle do not count inside another instruction of an exact flow, which
+  `indexed-owners` says that nothing decodes otherwise.
 - No one that is certain to goes to one of the 64 bytes before the function and from there runs into
   it, as from its padding or from the middle of the instruction before it (`entered-before`).
   `indexed-owners` speaks of any other.
@@ -2438,8 +2439,9 @@ one of the function itself, as a `call` whose four bytes of distance have the on
 each address the flows of the 4 nearest starts of the index before it are examined. The flow of a
 start that only a call or a jump gives is not examined, so for an address that another flow holds it
 is one of those too. So is a branch into a caller that does not count as certain above, as one that
-comes only after a `call` in a function whose flow is not exact, or one in such a function that
-nothing certain gets to, and so is the running of a flow that is not exact into what comes after it.
+comes only after a `call` in a function whose flow leaves another path open, or one in such a
+function that nothing certain gets to, and so is the running of a flow that is not exact into what
+comes after it.
 
 The reasons are looked for in that order, from the cheapest, and the first one ends the search, with
 the branches asked by lots of 128. So an open list has some callers, or none that were looked for. A
@@ -2447,11 +2449,12 @@ quota gives `Refused` and never a shorter list, closed or open, also when it onl
 when another branch of the lot has a reason. So does a fixed limit of one flow that the search
 reads, as the one of its blocks, which no budget changes (`Flow::first_limit`), but only when
 nothing else opens the list. A `call` into the middle that the limit may hide opens it when the flow
-already had a `jmp eax`, since that flow would leave the `call` open without the limit too. When the
-limit came first, whether there is a `jmp eax` after it is not known, and the limit is told. The
-span is a limit only for a jump that stays in the section, since a flow ends there anyway. A way
-into a caller that a quota or a limit left open counts only when it goes on to the branch. An answer
-is kept for the session, unless a quota shared by the session refused it.
+already had a `jmp eax`, since that flow would leave the `call` open without the limit too. When its
+bytes are inside an instruction of an exact flow, only the limited one may have it as code, and the
+limit is told. When the limit came first, whether there is a `jmp eax` after it is not known, and
+the limit is told. The span is a limit only for a jump that stays in the section, since a flow ends
+there anyway. A way into a caller that a quota or a limit left open counts only when it goes on to
+the branch. An answer is kept for the session, unless a quota shared by the session refused it.
 
 `Analysis::received` says what a function receives in EAX, EDX or ECX, by the value of the
 register before each branch of its closed list of callers. Each part names the caller and the
@@ -2554,7 +2557,9 @@ answers depend on the set of addresses and the budget, not on their order.
   past a table that a limit refused. The code there may go into the jump without the test,
   so the line of `evidence:`, the count and the status are the same ones. A flow that a
   limit cut and that has no such bytes counts for nothing, and neither does a branch that
-  is certain, since that map proves nothing of who else gets to its jump. A map that
+  is certain and that no limit touches, since that map proves nothing of who else gets to
+  its jump. When a limit left open whether the branch runs, or another way to it, the limit
+  is told also if the branch is certain by a way that the search found. A map that
   already names a limit of its own flow is not searched.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal

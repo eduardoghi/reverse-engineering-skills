@@ -10,9 +10,10 @@
 //! branch is first looked for past no call, where a function that the image tells of runs whatever
 //! else its flow does, and so does what the function that asks goes to. Past a call only an exact
 //! flow is taken, and only the ways that a flow follows are looked at, so it has the call and what
-//! comes after it. A routine that is exact so and that the index does not have runs when some call
-//! to it does, which is looked for past no call again. When a limit cuts the flow of the routine
-//! short, one that runs leaves only the limit to tell.
+//! comes after it. One that lacks only what is out of it is as good, since the jump that leaves it
+//! runs like the rest of it. A routine that is exact so and that the index does not have runs when
+//! some call to it does, which is looked for past no call again. When a limit cuts the flow of the
+//! routine short, one that runs leaves only the limit to tell.
 //!
 //! The bytes alone say all of it, so nothing is too far to be seen. A flow is read only for a start
 //! of the index in a run or for such a routine, and only to know whether it is exact. Every way of a
@@ -25,7 +26,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::cfg::{CfgResource, closes_a_frame, goes_on, never_returns, opening_handler};
+use crate::cfg::{
+    CfgResource, FlowStatus, PartialReason, UnresolvedEdge, UnresolvedReason, closes_a_frame,
+    goes_on, never_returns, opening_handler,
+};
 use crate::claim::{left_by_a_limit, opens};
 use crate::sites::is_prefix;
 use crate::xref::ReferenceIndex;
@@ -81,7 +85,9 @@ struct Table {
 }
 
 /// The jumps through a table of the image. The lowest value of the selector may be any, so one may
-/// read all of the row that has its address, and any relocated dword when no row has it.
+/// read all of the row that has its address, and any relocated dword when no row has it. A row may
+/// be of more than one table, so a jump may be taken for one that leads where it does not, which
+/// opens a list of callers and never closes one.
 #[derive(Default)]
 struct Tables {
     /// In the order of the rows, for each remainder of the address of a cell by 4.
@@ -104,6 +110,10 @@ pub(super) struct Back {
     queues: [Vec<Item>; 4],
     /// The limit that cut the first one of those routines short.
     cut: Option<Exhaustion>,
+    /// Whether a search goes on past what is certain, for the limits of the other ways.
+    pub(super) tells: bool,
+    /// The first limit that left a way of this search open.
+    pub(super) left: Option<Exhaustion>,
     /// The run of the one that is looked at, the last address first.
     run: Vec<Va>,
     /// The address after each one of the run, which is in it too, and the last one itself.
@@ -166,6 +176,14 @@ impl Back {
         cut.map_or(Verdict::Certain, Verdict::Stopped)
     }
 
+    /// Whether `known`, of one of the ways, is certain. Its limit is kept.
+    fn adds(&mut self, known: Verdict) -> bool {
+        if let Verdict::Stopped(cause) = known {
+            self.left.get_or_insert(cause);
+        }
+        known == Verdict::Certain
+    }
+
     fn search(&self) -> u64 {
         let kept = search_work(self.dead.len()) + search_work(self.live.len());
         search_work(self.seen.len()) + kept
@@ -190,10 +208,10 @@ impl Analysis<'_, '_> {
         let most = self.with_session(|cfg| cfg.limits.flow_work);
         back.most = self.budget().used().work.saturating_add(most);
         self.budget().push(&mut back.queues[0], Item::of(*site))?;
-        back.cut = None;
+        (back.cut, back.left) = (None, None);
         back.recalls = !self.is_among_the_dead(places, back)?;
-        let (mut stopped, mut last, mut own) = (None, 0, false);
-        while let Some(way) = back.queues.iter().position(|queue| !queue.is_empty()) {
+        let (mut certain, mut last, mut own) = (false, 0, false);
+        'items: while let Some(way) = back.queues.iter().position(|queue| !queue.is_empty()) {
             let Some(item) = back.queues[way].pop() else {
                 break;
             };
@@ -205,7 +223,12 @@ impl Analysis<'_, '_> {
             let is_new = self.run_to(item, way, back)?;
             // The run may have ended here before all that comes to it.
             if self.budget().used().work > back.most {
-                return Ok(Verdict::Stopped(Exhaustion::Cfg(CfgResource::FlowWork)));
+                let cause = Exhaustion::Cfg(CfgResource::FlowWork);
+                back.left.get_or_insert(cause);
+                return Ok(match certain {
+                    true => Verdict::Certain,
+                    false => Verdict::Stopped(cause),
+                });
             }
             if !is_new {
                 continue;
@@ -213,7 +236,12 @@ impl Analysis<'_, '_> {
             let start = self.starts_in_run(session, back)?;
             if let Some(start) = start.filter(|_| way & PAST == 0) {
                 back.keep(start, self.budget())?;
-                return Ok(back.reached(way));
+                let reached = back.reached(way);
+                if !back.tells {
+                    return Ok(reached);
+                }
+                certain |= back.adds(reached);
+                continue;
             }
             for next in 0..back.starts.len() {
                 match self.ask_start(back.starts[next], back)? {
@@ -221,24 +249,26 @@ impl Analysis<'_, '_> {
                         if way & PAST == 0 {
                             back.keep(back.starts[next], self.budget())?;
                         }
-                        return Ok(back.reached(way));
+                        let reached = back.reached(way);
+                        if !back.tells {
+                            return Ok(reached);
+                        }
+                        certain |= back.adds(reached);
+                        continue 'items;
                     }
-                    Verdict::Stopped(cause) => {
-                        stopped.get_or_insert(cause);
-                    }
-                    _ => {}
+                    other => _ = back.adds(other),
                 }
             }
             own |= self.senders_to_run(places, way, back)?;
-            match self.branches_to_run(places, way, back)? {
-                Verdict::Certain => return Ok(Verdict::Certain),
-                Verdict::Stopped(cause) => {
-                    stopped.get_or_insert(cause);
-                }
-                _ => {}
+            certain |= self.branches_to_run(places, way, back)?;
+            if certain && !back.tells {
+                return Ok(Verdict::Certain);
             }
         }
-        if stopped.is_none() && !own {
+        if certain {
+            return Ok(Verdict::Certain);
+        }
+        if back.left.is_none() && !own {
             let Back { seen, dead, .. } = &mut *back;
             let (count, search) = (seen.len() as u64, search_work(seen.len() + dead.len()));
             let budget = self.budget();
@@ -248,7 +278,7 @@ impl Analysis<'_, '_> {
                 *dead.entry(at).or_default() |= ways;
             }
         }
-        Ok(stopped.map_or(Verdict::Unknown, Verdict::Stopped))
+        Ok(back.left.map_or(Verdict::Unknown, Verdict::Stopped))
     }
 
     /// Whether an instruction of the function that `places` was read from is one of the addresses
@@ -378,7 +408,7 @@ impl Analysis<'_, '_> {
     }
 
     /// Whether the function at `start` runs for all that its flow says, which it does when the flow
-    /// is exact.
+    /// is exact or lacks only what is out of it.
     fn ask_start(&mut self, start: Va, back: &mut Back) -> Result<Verdict, Stop> {
         self.budget().work(search_work(back.known.len()))?;
         if let Some(&known) = back.known.get(&start) {
@@ -387,17 +417,32 @@ impl Analysis<'_, '_> {
         let before = self.budget().used().work;
         let read = self.with_flows(|flows, cache, cfg| {
             let flow = flows.get(cache, cfg, start)?;
-            let paid = cfg.parent_mut().work(flow.unresolved.len() as u64);
+            if let Err(error) = cfg.parent_mut().work(flow.unresolved.len() as u64) {
+                return Ok::<_, CfgError>(Err(error));
+            }
+            let (mut leaves, mut open, mut lacks) = (false, false, false);
+            for edge in &flow.unresolved {
+                let out = leads_out(edge);
+                leaves |= out;
+                let opens = !out && opens(edge.reason);
+                open |= opens && !left_by_a_limit(edge);
+                lacks |= opens || edge.reason == UnresolvedReason::InvalidInstruction;
+            }
+            let first = flow.first_limit();
             // A flow with a path that is open for another reason is not exact without the limit.
             // More rounds may settle any of its paths.
-            let besides = flow.first_limit() != Some(CfgResource::RecoveryRounds)
-                && flow
-                    .unresolved
-                    .iter()
-                    .any(|edge| opens(edge.reason) && !left_by_a_limit(edge));
-            let limit = flow.first_limit().filter(|_| !besides).map(Exhaustion::Cfg);
+            let besides = open && first != Some(CfgResource::RecoveryRounds);
+            let limit = first.filter(|_| !besides).map(Exhaustion::Cfg);
             let cut = budget_cause(flow.status, flow.overlap_resolution).or(limit);
-            Ok::<_, CfgError>(paid.map(|()| (flow_doubt(flow), cut)))
+            // The status names the span also for what is before the start.
+            let status = matches!(
+                flow.status,
+                FlowStatus::Partial(
+                    PartialReason::UnresolvedTarget | PartialReason::Resource(CfgResource::Span)
+                )
+            );
+            let whole = leaves && status && !lacks && cut.is_none();
+            Ok(Ok((flow_doubt(flow).filter(|_| !whole), cut)))
         })?;
         let read = match read {
             Ok(read) => read.map_err(Stop::from),
@@ -427,13 +472,13 @@ impl Analysis<'_, '_> {
     /// Puts in the queues the branches to the run that were not looked at yet. One that the function
     /// of `places` has leads out of its flow, and so it runs. Past a call a flow follows no other
     /// call and no jump to a function that the image tells of, but a call to a routine that is exact
-    /// leads to all of it.
+    /// leads to all of it. Whether one of them is certain.
     fn branches_to_run(
         &mut self,
         places: &FlowPlaces,
         way: usize,
         back: &mut Back,
-    ) -> Result<Verdict, Stop> {
+    ) -> Result<bool, Stop> {
         let image = self.image();
         let (low, high) = (back.run[back.run.len() - 1], Va(back.run[0].0 + 1));
         let one = search_work(back.run.len()) + search_work(back.told.len()) + back.search();
@@ -455,7 +500,7 @@ impl Analysis<'_, '_> {
             }
         }
         back.short = short;
-        let mut reached = Verdict::Unknown;
+        let mut certain = false;
         for next in 0..back.found.len() {
             let of = back.found[next];
             let mut way = way;
@@ -470,15 +515,15 @@ impl Analysis<'_, '_> {
                 };
             }
             if way & PAST == 0 && self.find_start(places, of.site())? {
-                reached = back.reached(way);
-                if reached == Verdict::Certain {
+                certain |= back.adds(back.reached(way));
+                if certain && !back.tells {
                     break;
                 }
                 continue;
             }
             self.budget().push(&mut back.queues[way], Item::of(of))?;
         }
-        Ok(reached)
+        Ok(certain)
     }
 
     /// Puts in the queue the instructions that give the code to the run by an address, the jump of
@@ -517,6 +562,14 @@ impl Analysis<'_, '_> {
         }
         Ok(own)
     }
+}
+
+/// Whether the code goes on from `edge` to an address that is known and out of the flow, as by a
+/// jump to before its start. What comes after the last instruction of a section is no such address.
+fn leads_out(edge: &UnresolvedEdge) -> bool {
+    let after = 1..=MAX_INSTRUCTION as u32;
+    let goes = |to: u32| !after.contains(&to.wrapping_sub(edge.site_rva));
+    edge.reason == UnresolvedReason::OutsideSpan && edge.target().is_some_and(goes)
 }
 
 /// Leaves in `back.senders` the instructions that give the code to the run by an address, which is

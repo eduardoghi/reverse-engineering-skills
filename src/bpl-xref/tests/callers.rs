@@ -1133,20 +1133,25 @@ fn each_limit_of_a_flow_that_may_enter_a_caller_is_told() {
 
 /// A jump past the span of a flow is under that limit only when it stays in the section.
 /// Past the end of the section no limit lets the flow go on, so the jump to the middle of G
-/// after a call is only what the closed list supposes. Before any call it runs all the same.
+/// after a call counts as in an exact flow, unless a `jmp ecx` leaves another path open, when it
+/// is only what the closed list supposes. Before any call it runs all the same.
 #[test]
 fn a_jump_to_another_section_is_under_no_limit() {
     let (span, end) = (0x4_0000, 0x5_0000);
     let jumped = CallerState::Open(OpenCause::InsideJumped);
-    for (to, past) in [
-        (LARGE + span, limited(CfgResource::Span)),
-        (LARGE + end, CallerState::Closed),
-        (LARGE + end + 0x10, CallerState::Closed),
+    let span_ends = limited(CfgResource::Span);
+    for (to, past, open) in [
+        (LARGE + span, span_ends, span_ends),
+        (LARGE + end, jumped, CallerState::Closed),
+        (LARGE + end + 0x10, jumped, CallerState::Closed),
     ] {
         let jump = LARGE + 8;
+        // `je +2; jmp ecx`.
+        let opens = [&[0x74, 2, 0xff, 0xe1][..], &past_a_call(jump + 4, G + 5)].concat();
         for (jump, state) in [
             (branch(&[0xe9], jump, G + 5), jumped),
             (past_a_call(jump, G + 5), past),
+            (opens, open),
         ] {
             // `test edx, edx; je <to>; <jump>`.
             let mut code = [&[0x85, 0xd2][..], &branch(&[0x0f, 0x84], LARGE + 2, to)].concat();
@@ -1159,6 +1164,15 @@ fn a_jump_to_another_section_is_under_no_limit() {
             assert_eq!(asked(&data, F).0, state, "{to:x}");
         }
     }
+    // The last instruction of the section goes nowhere, so the flow leaves more than a jump out.
+    let last = LARGE + 0xfff;
+    let mut code = [&[0x85, 0xd2][..], &branch(&[0x0f, 0x84], LARGE + 2, last)].concat();
+    code.extend(past_a_call(LARGE + 8, G + 5));
+    code.resize(0x1000, 0x90);
+    let mut pe = image();
+    pe.export("@Unit@Large$qqrv", LARGE);
+    let data = with_section(pe.build(), LARGE, &code, 0x1000, CODE);
+    assert_eq!(asked(&data, F).0, CallerState::Closed);
 }
 
 /// A function before the caller jumps past its span, which may lead to that call. The limit
@@ -1567,8 +1581,13 @@ fn a_routine_that_is_called_enters_a_caller() {
         pe
     };
     closed(&image(None), &[CALLED]);
-    // No flow has the call.
-    closed(&image(Some(0x1900)), &[CALLED]);
+    // No flow has the call. The routine is a start by it, whose flow lacks only what is out of it.
+    let mut pe = image(Some(0x1900));
+    assert_eq!(open(&pe.build(), OpenCause::InsideJumped), [CALLED]);
+    // `je +2; jmp ecx` leaves another path of it open.
+    let jump = branch(&[0xe9], 0x1804, G + 5);
+    put(&mut pe, 0x1800, &[&[0x74, 2, 0xff, 0xe1], &jump]);
+    closed(&pe, &[CALLED]);
     let mut pe = image(None);
     enters(&mut pe, H, &branch(&[0xe8], H + 5, 0x1800));
     assert_eq!(open(&pe.build(), OpenCause::InsideJumped), [CALLED]);
@@ -1645,12 +1664,16 @@ fn a_jump_into_the_middle_of_a_caller_leaves_the_list_open() {
                 [CALLED],
                 "{at:x} {opcode:x?}"
             );
-            // `call edx` before the jump, which may not come back.
+            // `call edx` before the jump, and then `je +2; jmp ecx` before both.
+            let past = |at| [&[0xff, 0xd2], &branch(opcode, at + 2, G + 5)[..]].concat();
+            enters(&mut pe, at, &past(at + 5));
+            let edges = open(&pe.build(), OpenCause::InsideJumped);
+            assert_eq!(edges, [CALLED], "{at:x} {opcode:x?}");
             if at > G {
                 enters(
                     &mut pe,
                     at,
-                    &[&[0xff, 0xd2], &branch(opcode, at + 7, G + 5)[..]].concat(),
+                    &[&[0x74, 2, 0xff, 0xe1][..], &past(at + 9)].concat(),
                 );
                 closed(&pe, &[CALLED]);
             }
