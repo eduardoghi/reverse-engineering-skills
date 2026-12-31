@@ -180,11 +180,12 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
             untracked(state);
         }
         Place::Other => {
-            let alias = hypotheses.with(Hypothesis::NoAlias);
             if state.escaped {
                 smash(state, new, hypotheses, cx);
             } else {
                 // No position changes unless the hypotheses that say so fail.
+                let hypotheses = hypotheses.with(Hypothesis::PrivateFrame);
+                let alias = hypotheses.with(Hypothesis::NoAlias);
                 state.assume_all_reference(keys, hypotheses, alias);
             }
             untracked(state);
@@ -196,6 +197,7 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
 /// incoming arguments under `NoAlias` too.
 fn smash(state: &mut State, new: Value, hypotheses: HypothesisSet, cx: &Cx<'_>) {
     let keys = cx.keys;
+    let hypotheses = hypotheses.with(Hypothesis::PrivateFrame);
     let alias = hypotheses.with(Hypothesis::NoAlias);
     for (index, &key) in keys.iter().enumerate() {
         let old = state.slot(index, keys);
@@ -707,7 +709,10 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
             .iter()
             .filter(|(preserved, _)| *preserved == reg)
             .fold(None, |set: Option<HypothesisSet>, (_, preservation)| {
-                Some(set.unwrap_or_default().union(preservation.hypotheses()))
+                Some(
+                    set.unwrap_or_default()
+                        .union(summary.keeping(*preservation)),
+                )
             });
         state.regs[usize::from(reg)] = match kept {
             Some(hypotheses) if destroyed & (1 << reg) == 0 => {
@@ -743,6 +748,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
         None => esp.may_be_frame(),
     };
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
+    let stack = stack.with(Hypothesis::PrivateFrame);
     let alias = stack.with(Hypothesis::NoAlias);
     if given || summary.stack == StackDelta::LinksFrame {
         state.forget_reference(keys, stack, alias);

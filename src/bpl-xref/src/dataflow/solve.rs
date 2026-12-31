@@ -37,7 +37,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::DegradeCause;
-use super::domain::{Arena, EBP, ESP, GPRS, Kind, Sets, VALUE_HEIGHT, Value};
+use super::domain::{Arena, EBP, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT, Value};
 use super::effects::CallSummary;
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::state::{Keys, MAX_KEYS, State, search_work};
@@ -61,11 +61,11 @@ pub(crate) const CHECK_WORK: u64 = 1;
 /// its visits. The locations, the escape bit with its hypotheses and the
 /// reach mark.
 pub fn state_height(keys: usize) -> u32 {
-    (GPRS + keys) as u32 * VALUE_HEIGHT + 1 + 6 + 1
+    (GPRS + keys) as u32 * VALUE_HEIGHT + 1 + HYPOTHESES + 1
 }
 
 /// The height without positions, the bound of phase 1.
-pub const STATE_HEIGHT: u32 = GPRS as u32 * VALUE_HEIGHT + 1 + 6 + 1;
+pub const STATE_HEIGHT: u32 = GPRS as u32 * VALUE_HEIGHT + 1 + HYPOTHESES + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Block {

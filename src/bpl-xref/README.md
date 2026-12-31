@@ -2999,7 +2999,7 @@ to four of those atoms, known bits, any value that is not a frame address
 head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
 its origin through arithmetic on the value or through use as a base or an
-index. The flags carry no such mark (the known limit below).
+index. The flags carry no such mark (the first condition of `PrivateFrame`, below).
 
 An instruction that gives the control to other code and goes on after it makes
 every register and position `TopF` and the escape on, since the decoder does
@@ -3082,8 +3082,12 @@ that the function reaches `TryFinallyExit` with the EBP that the frame saved,
 since that routine runs the finally body with the EBP of its caller. A
 handler that serves more than one frame joins what each of them saved.
 
-One kind of copy lets the engine state a wrong value without a hypothesis
-that says so, and a command that shows its values repeats it. The engine
+A value kept in a position across a call, or across a write through a pointer
+that is not a frame address, lists `PrivateFrame`, printed `private-locals`.
+So does a register that the body of a callee gives back from its own frame. It
+has the two conditions below, about one value.
+
+The first is about how an address is copied. The engine
 follows a frame address through registers, memory and arithmetic. It does not
 follow one copied in parts through a state smaller than the address, such as
 the flags, the way that a branch went, or the status and control words of the
@@ -3097,14 +3101,14 @@ register keeps the locals that it changes, a load through it is called no
 frame address even where the local holds one, and storing the register or
 giving it to a callee does not make the frame escape.
 
-The engine also supposes where a frame address can come from. Until the frame
+The second is about where a frame address can come from. Until the frame
 escapes, what the function receives, in EBP, in another register or in an
 argument, and what it loads from other memory than the block of the thread is
 no frame address. That is false when a caller passes an address below its own
 stack pointer, when an earlier call left the address of a local that was in
 the same place, and when a limit of the stack or the address of the block of
 the thread comes from a register or from memory. The engine then keeps a
-local that a write changes, and lists no hypothesis for it.
+local that a write changes.
 
 A solution does not list what every one supposes, that a function is entered only at its start and
 where its flow shows, and that every normal `ret` goes to the instruction after the call. The answers
@@ -3112,8 +3116,8 @@ of `vcall` name it `known-addresses` ([Callers](#callers)).
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
-the RTL), `NoAlias` and `EbpHandler`. The convention (`AbiAssumed`) also supposes that a
-callee leaves the stack arguments it does not remove as they were.
+the RTL), `NoAlias`, `EbpHandler` and `PrivateFrame`. The convention (`AbiAssumed`) also supposes
+that a callee leaves the stack arguments it does not remove as they were.
 `Solution::hypotheses` unites the sets over every point. A value made
 unknown keeps its hypotheses and takes those of the
 operands that made it so, so every transfer is monotone with the hypotheses
@@ -3458,8 +3462,13 @@ followed from load to load.
 An answer lists the hypotheses of the dataflow that it rests on and four suppositions of
 `program::Supposition`, which the documentation there states in full.
 
-- `private-locals`, that a callee reaches the frame only through an address that the function gave
-  it in this activation.
+- `private-locals`, that nothing reaches a position of the frame, nor gives back or leaves in the
+  memory an address of it, except through an address that the function made and gave away in this
+  activation. That is so of a callee, and of what the function receives in a register or an argument,
+  EBP too, reads from the memory or from a position that it has not written, or takes from a limit of
+  the stack. The other case is an old address that happens to fall in the same place. The same holds
+  for the frame of a callee where it keeps the registers that it gives back, and is said of the
+  callee as a whole, so what a register that it never writes has rests on it too.
 - `upward-blocks`, that a block given away starts at its address, grows up and does not get to the
   saved EBP. Then an address that left does not reach the positions below it.
 - `stack-below-locals`, that while ESP is unknown the stack is below every position that the
@@ -3470,11 +3479,7 @@ An answer lists the hypotheses of the dataflow that it rests on and four supposi
   cleared around its address. The routines are known by their names and the sizes by the records of
   the types, so this is only for packages and other files with names.
 
-One condition holds for every answer and no answer lists it. What the function receives in a
-register or an argument, EBP too, what it reads from the memory out of the frame, and what a
-position has that the function has not written since it took the space, reaches the frame only when
-it comes from an address that the function gave away in this activation. The other case is an old
-address that happens to fall in the same place. The address of a record of the function, which it
+The address of a record of the function, which it
 reads back from `fs:[0]` for the link of the next record, is followed only by the RTL, and only
 whole.
 

@@ -140,6 +140,7 @@ fn a_call_defines_every_register_that_it_does_not_keep() {
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
     };
     let none = (None, HypothesisSet::EMPTY);
     let kept = |reg, preservation: Preservation| (Some(reg), preservation.hypotheses());

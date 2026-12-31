@@ -58,9 +58,19 @@ listed! {
         /// when it allocates no object, and unlinks either at the same place,
         /// would have such a handler too.
         ConstructorFrame = "constructor-frame",
-        /// A callee reaches the stack frame of the function, and gives back or leaves in the memory
-        /// an address of it, only through an address that the function gave it in this activation.
-        /// It uses no other one that a register or the stack still has.
+        /// Nothing reaches a position of the frame of the function, nor gives back or leaves in the
+        /// memory an address of it, except through an address that the function made and gave away
+        /// in this activation. That is so of a callee, and of what the function receives in a
+        /// register or an argument, reads from the memory or from a position that it has not
+        /// written, or takes from a limit of the stack. No register gets such an address in parts,
+        /// through the flags, the way that a branch went or the x87. The same holds for the frame of
+        /// a callee where it keeps the registers that it gives back. That is said of the callee as a
+        /// whole, so a register that it never writes rests on this too when it keeps another one
+        /// there.
+        ///
+        /// [`Hypothesis::PrivateFrame`](crate::dataflow::Hypothesis::PrivateFrame) says the same
+        /// of one value, and refusing only one of the two leaves the answers that rest on the other.
+        /// [`Assumptions::named`](crate::vcall::Assumptions::named) refuses both.
         PrivateLocals = "private-locals",
         /// A block that the function gives away starts at the address given, grows up and does not
         /// get to where the function saved the EBP that it received. That is also so of a pointer

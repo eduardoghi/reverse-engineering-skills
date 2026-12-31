@@ -22,6 +22,7 @@ fn callee(evidence: Preservation, stack: HypothesisSet) -> CallSummary {
         flow: CallFlow::Returns,
         stack_hypotheses: stack,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
     }
 }
 
@@ -198,8 +199,9 @@ fn a_line_cleared_by_its_address_reaches_every_position() {
     }
 }
 
-/// The known limit of the README. The carry copies an address of the frame bit by bit, and the
-/// engine takes the copy for no address of the frame. The processor gives 5 in ECX here.
+/// What [`Hypothesis::PrivateFrame`] says does not happen. The carry copies an address of the frame
+/// bit by bit, and the engine takes the copy for no address of the frame. The processor gives 5 in
+/// ECX here.
 #[test]
 fn an_address_copied_through_the_carry_is_the_known_limit() {
     let keys = [-8, -4];
@@ -224,7 +226,8 @@ fn an_address_copied_through_the_carry_is_the_known_limit() {
         none,
         &keys,
     );
-    assert_eq!(state.reg(ECX), Value::constant(1));
+    let private = HypothesisSet::of(Hypothesis::PrivateFrame);
+    assert_eq!(state.reg(ECX), Value::constant(1).assuming(private));
 }
 
 /// The same limit through the status word of the FPU, 16 bits at a time.
@@ -411,7 +414,7 @@ fn what_a_call_gives_back_lists_the_evidence_of_the_count() {
             run(&mut state, &write, summary, keys);
             assert_eq!(
                 state.reg(EDX),
-                Value::constant(1).assuming(wanted),
+                Value::constant(1).assuming(wanted.with(Hypothesis::PrivateFrame)),
                 "{bytes}"
             );
         }

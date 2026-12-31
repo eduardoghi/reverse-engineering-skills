@@ -284,6 +284,7 @@ fn walked(top: &[&[u8]], callee: bool) -> Value {
         flow: CallFlow::Returns,
         stack_hypotheses: NONE,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
     };
     let sample = build(
         &[
@@ -351,7 +352,7 @@ fn a_walk_from_the_limit_of_the_stack_changes_a_local() {
 /// The engine supposes that EBP, as the function receives it, an argument and what other memory
 /// holds are no address of the frame. Here each one leads to the local, as when the caller passes an
 /// EBP or an argument below its own ESP and when an earlier call left the address of its local in a
-/// global. The local is said to be as it was, with no hypothesis.
+/// global. The local is said to be as it was, under [`Hypothesis::PrivateFrame`].
 #[test]
 fn an_address_of_the_frame_that_is_received_or_loaded_is_supposed_not_to_be_one() {
     let received: &[&[u8]] = &[&[0x8b, 0x55, 0]]; // mov edx, [ebp], where the prologue saved EBP
@@ -362,6 +363,8 @@ fn an_address_of_the_frame_that_is_received_or_loaded_is_supposed_not_to_be_one(
         ("an argument", argument),
         ("a global", global),
     ] {
-        assert_eq!(walked(top, false), Value::constant(5), "{text}");
+        let private = HypothesisSet::of(Hypothesis::PrivateFrame);
+        let kept = Value::constant(5).assuming(private);
+        assert_eq!(walked(top, false), kept, "{text}");
     }
 }

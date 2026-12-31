@@ -98,9 +98,21 @@ pub struct CallSummary {
     /// address of one. The convention does not hold there, whatever else
     /// says so.
     pub caller_frame: bool,
+    /// What the proof of the registers that the body of the callee keeps rests on besides the
+    /// convention ([`Hypothesis::PrivateFrame`]).
+    pub proof: HypothesisSet,
 }
 
 impl CallSummary {
+    /// What a register kept on `preservation`, one of `preserved`, depends on.
+    pub fn keeping(&self, preservation: Preservation) -> HypothesisSet {
+        let own = preservation.hypotheses();
+        match preservation {
+            Preservation::BodyProven | Preservation::BodyProvenUnderAbi => own.union(self.proof),
+            Preservation::Measured | Preservation::Assumed => own,
+        }
+    }
+
     /// The effect of `call` when its target has this one, which the dataflow
     /// uses. `TryFinallyExit` runs a finally body of the caller, which works
     /// in the frame of the caller and may write any register but EBP. Nothing
@@ -154,6 +166,7 @@ impl ConservativeEffects {
         flow: CallFlow::MayNotReturn,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
     };
 }
 
@@ -175,4 +188,5 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     flow: CallFlow::MayNotReturn,
     stack_hypotheses: HypothesisSet::EMPTY,
     caller_frame: false,
+    proof: HypothesisSet::EMPTY,
 };

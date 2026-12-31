@@ -552,6 +552,7 @@ impl Point<'_> {
                     ..
                 } => {
                     let through = regs != 0 && argument(position);
+                    let own = own.assuming(Hypothesis::PrivateFrame);
                     Change::Keep(if through {
                         own.assuming(Hypothesis::NoAlias)
                     } else {

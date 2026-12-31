@@ -499,7 +499,7 @@ fn bit_offset(instruction: &Instruction) -> u8 {
 /// processor that another one loaded, such as XMM registers, MXCSR or the
 /// address of an operand of the FPU, which the decoder does not list as a
 /// read. That state may hold a frame address, or a part of one. `fnstsw` and
-/// `fnstcw` are left out, as the known limit of the README tells.
+/// `fnstcw` are left out, which `private-locals` supposes of no address.
 fn reads_unlisted_state(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(

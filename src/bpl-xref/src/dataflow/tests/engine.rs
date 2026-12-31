@@ -301,8 +301,10 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
                 ret.reg(ESP),
                 value(Kind::Entry { reg: ESP, delta: 0 }, &assumed)
             );
-            // `pop ebp` loads through ESP, so the value lists what ESP lists.
-            assert_eq!(ret.reg(EBP), value(Kind::TopF, &assumed));
+            // `pop ebp` loads through ESP, so the value lists what ESP lists,
+            // and what the position does since the call.
+            let popped = [&assumed[..], &[Hypothesis::PrivateFrame]].concat();
+            assert_eq!(ret.reg(EBP), value(Kind::TopF, &popped));
             assert_eq!(solution.metrics().stack, StackCheck::default());
             // The values inside the only block list the convention, which
             // no block entry shows.
@@ -312,7 +314,7 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
             assert!(solution.entry_view(flow.blocks.len()).is_none());
             assert_eq!(
                 solution.hypotheses(),
-                HypothesisSet::of(Hypothesis::AbiAssumed)
+                HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame)
             );
             assert!(solution.is_exact());
             // An address inside an instruction or outside the flow has no state.
@@ -1222,4 +1224,46 @@ fn nothing_comes_back_from_a_call_to_the_next_instruction() {
     assert_eq!(called(0x1005), nothing);
     let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
     assert_eq!(called(0x1006), (StackDelta::CalleePops(0), assumed));
+}
+
+/// A callee that gives EBX, ESI and EDI back from a frame that it supposes private, by each kind of
+/// evidence.
+struct FromItsFrame;
+
+impl CallEffects for FromItsFrame {
+    fn effect(&self, call: &CallRef) -> CallSummary {
+        let proof = HypothesisSet::of(Hypothesis::PrivateFrame);
+        CallSummary {
+            proof,
+            ..Measured.effect(call)
+        }
+    }
+}
+
+/// What the measured table or the convention says of a register does not come from the body.
+#[test]
+fn a_register_that_a_body_gives_back_lists_what_the_body_rests_on() {
+    with_flow(
+        &framed(),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let result = analyse(budget, &setup.view, flow, &FromItsFrame, FULL).unwrap();
+            let pop = exact(&result)
+                .state_before(budget, &setup.view, flow, at(0x100f))
+                .unwrap();
+            let kept: [(_, &[Hypothesis]); 3] = [
+                (EBX, &[Hypothesis::RtlMeasured]),
+                (ESI, &[Hypothesis::PrivateFrame]),
+                (
+                    EDI,
+                    &[Hypothesis::AbiBodyUnderAbi, Hypothesis::PrivateFrame],
+                ),
+            ];
+            for (reg, listed) in kept {
+                let expected = value(Kind::Entry { reg, delta: 0 }, listed);
+                assert_eq!(pop.reg(reg), expected);
+            }
+        },
+    );
 }

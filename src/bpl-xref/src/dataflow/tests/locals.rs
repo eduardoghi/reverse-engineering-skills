@@ -56,7 +56,11 @@ fn read(texts: &[&str], edges: &[Vec<(u32, bool)>]) -> (Vec<String>, Vec<&'stati
     }
     let program = local.sites.rest.program.iter().map(Supposition::as_str);
     let values = local.sites.rest.hypotheses.iter().map(Hypothesis::as_str);
-    (sites, values.chain(program).collect())
+    let mut rest: Vec<_> = values.chain(program).collect();
+    // The two that are one for who reads an answer.
+    rest.sort_unstable();
+    rest.dedup();
+    (sites, rest)
 }
 
 fn last(sample: &Sample) -> Local {
@@ -137,12 +141,17 @@ fn a_load_finds_what_last_changed_its_position() {
             &[],
         ),
         // No address of the frame left, so EBX and what the memory gives are none.
-        ("mov [ebx], ecx", "c745f005000000 890b", &["7 = 5"], &[]),
+        (
+            "mov [ebx], ecx",
+            "c745f005000000 890b",
+            &["7 = 5"],
+            &[private],
+        ),
         (
             "mov ebx, [ebx]; mov [ebx], ecx",
             "c745f005000000 8b1b 890b",
             &["7 = 5"],
-            &[],
+            &[private],
         ),
         (
             "a call",
@@ -355,7 +364,10 @@ fn an_argument_is_known_apart() {
     assert_eq!(found, ["7 = ebx"]);
     // mov [ebx], ecx, where EBX may be the address of an argument.
     let (found, on) = read(&["FRAME 895d08 890b 8b4d08"], &[vec![]]);
-    assert_eq!((found[0].as_str(), &on[..]), ("7 = ebx", &["no-alias"][..]));
+    assert_eq!(
+        (found[0].as_str(), &on[..]),
+        ("7 = ebx", &["no-alias", "private-locals"][..])
+    );
     // mov ecx, [ebp+1], with bytes of the return address.
     let (_, on) = read(&["FRAME known 8b4d01"], &[vec![]]);
     assert_eq!(on, ["abi-assumed", "no-alias", "private-locals"]);

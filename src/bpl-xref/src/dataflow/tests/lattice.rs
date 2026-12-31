@@ -132,7 +132,7 @@ fn values_rise_at_most_their_height() {
         assert!(rises <= VALUE_HEIGHT, "{rises}");
     }
     // Bot, Const, sets of two to four numbers, 29 masks of Bits from 29 bits
-    // down to one, Top, TopF, and the six hypotheses one at a time.
+    // down to one, Top, TopF, and the seven hypotheses one at a time.
     let mut chain = vec![Value::BOT, Value::constant(0)];
     for count in 2..=4 {
         chain.push((1..count).fold(Value::constant(0), |set, c| set.join(Value::constant(c))));
@@ -335,6 +335,7 @@ pub(super) fn summaries() -> Vec<CallSummary> {
             flow: CallFlow::Returns,
             stack_hypotheses: HypothesisSet::of(Hypothesis::RtlMeasured),
             caller_frame: false,
+            proof: HypothesisSet::EMPTY,
         },
         CallSummary {
             stack: StackDelta::CalleePops(0),
@@ -566,6 +567,7 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
     };
     for (stack, caller_pops) in [
         (StackDelta::CalleePops(0), true),
@@ -880,15 +882,16 @@ fn a_join_and_alpha_are_charged_at_least_the_work_they_do() {
 }
 
 /// A store through a pointer that is not a frame address. Before an escape
-/// every position keeps its value, the locals under the hypotheses of the
-/// address and the incoming arguments under `NoAlias` too. After one every
+/// every position keeps its value, the locals under `PrivateFrame` and the
+/// hypotheses of the address and the incoming arguments under `NoAlias` too. After one every
 /// position may change, the incoming arguments under `NoAlias` as well.
 #[test]
 fn a_store_outside_the_frame_keeps_or_smashes_the_positions_by_the_escape() {
     let keys = [-8, -4, 4];
     let summaries = summaries();
     let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
-    let alias = assumed.with(Hypothesis::NoAlias);
+    let private = assumed.with(Hypothesis::PrivateFrame);
+    let alias = private.with(Hypothesis::NoAlias);
     for escaped in [false, true] {
         let mut out = state(&[
             (ESP, Value::entry(ESP, -8)),
@@ -907,10 +910,10 @@ fn a_store_outside_the_frame_keeps_or_smashes_the_positions_by_the_escape() {
         );
         let (local, arg) = (out.slot(1, &keys), out.slot(2, &keys));
         if escaped {
-            assert_eq!(local, Value::new(Kind::Top, assumed));
+            assert_eq!(local, Value::new(Kind::Top, private));
             assert_eq!(arg, Value::new(Kind::Top, alias));
         } else {
-            assert_eq!(local, Value::new(Kind::Const(5), assumed));
+            assert_eq!(local, Value::new(Kind::Const(5), private));
             assert_eq!(arg, Value::new(Kind::Const(6), alias));
         }
     }

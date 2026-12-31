@@ -195,6 +195,7 @@ impl Fields {
             flow: self.flow.value,
             stack_hypotheses,
             caller_frame: self.caller_frame.value,
+            proof: HypothesisSet::EMPTY,
         }
     }
 

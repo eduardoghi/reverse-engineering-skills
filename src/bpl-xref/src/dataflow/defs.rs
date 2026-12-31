@@ -349,7 +349,10 @@ impl Effect {
         for (reg, preservation) in summary.preserved {
             spend(1);
             let kept = &mut kept[usize::from(reg)];
-            *kept = Some(kept.unwrap_or_default().union(preservation.hypotheses()));
+            *kept = Some(
+                kept.unwrap_or_default()
+                    .union(summary.keeping(preservation)),
+            );
         }
         let destroyed = (summary.clobbers.0 | summary.result.0) as u8 | 1 << ESP;
         for (reg, kept) in (0..GPRS as Gpr).zip(kept) {

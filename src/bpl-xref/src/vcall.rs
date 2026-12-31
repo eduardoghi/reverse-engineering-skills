@@ -194,28 +194,32 @@ impl Assumptions {
         Self { values, program }
     }
 
+    /// Each name once. [`Hypothesis::PrivateFrame`] and [`Supposition::PrivateLocals`] have the
+    /// same one, which comes in the place of the second.
     pub fn names(self) -> impl Iterator<Item = &'static str> {
-        self.values
-            .iter()
+        let private = ProgramSet::of(Supposition::PrivateLocals);
+        let program = match self.values.contains(Hypothesis::PrivateFrame) {
+            true => self.program.union(private),
+            false => self.program,
+        };
+        let values = self.values.iter();
+        values
+            .filter(|&one| one != Hypothesis::PrivateFrame)
             .map(Hypothesis::as_str)
-            .chain(self.program.iter().map(Supposition::as_str))
+            .chain(program.iter().map(Supposition::as_str))
     }
 
-    /// The one with this name.
+    /// All that has this name.
     pub fn named(name: &str) -> Option<Self> {
-        let value = Hypothesis::ALL
-            .into_iter()
-            .find(|one| one.as_str() == name)
-            .map(|one| Self {
-                values: HypothesisSet::of(one),
-                ..Self::NONE
-            });
-        value.or_else(|| {
-            Supposition::ALL
-                .into_iter()
-                .find(|one| one.as_str() == name)
-                .map(|one| Self::program(ProgramSet::of(one)))
-        })
+        let values = Hypothesis::ALL.into_iter();
+        let values = values.filter(|one| one.as_str() == name);
+        let program = Supposition::ALL.into_iter();
+        let program = program.filter(|one| one.as_str() == name);
+        let found = Self {
+            values: values.fold(HypothesisSet::EMPTY, HypothesisSet::with),
+            program: program.fold(ProgramSet::EMPTY, |set, one| set.union(ProgramSet::of(one))),
+        };
+        (!found.is_empty()).then_some(found)
     }
 }
 

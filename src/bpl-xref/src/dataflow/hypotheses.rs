@@ -5,12 +5,10 @@
 //! never loses a hypothesis it depends on, and a consumer can refuse a fact
 //! that rests on one it does not accept.
 //!
-//! One condition of every value has no hypothesis. The code of the function
-//! copies no address of its frame in parts through a state smaller than the
-//! address, such as the flags, a branch or the status word of the x87, as
-//! `add ecx, ecx` and `adc eax, eax` repeated 32 times do. After such a copy a
-//! value may be wrong and list nothing, so a consumer that shows values states
-//! it (README, Local dataflow).
+//! The dataflow does not see an address of the frame that the code copies in
+//! parts through a state smaller than the address, such as the flags, a branch or
+//! the status word of the x87, as `add ecx, ecx` and `adc eax, eax` repeated 32
+//! times do. [`Hypothesis::PrivateFrame`] says that none is.
 
 use std::fmt;
 
@@ -52,6 +50,13 @@ listed! {
         /// that the frame saved. Only a routine known by its name, or by its bytes
         /// up to where it gives control to the handler, has it.
         EbpHandler = "ebp-handler",
+        /// What the dataflow takes for granted of the frame when it keeps a position of it across
+        /// a call, or across a write through a pointer that is not derived from the frame, and a
+        /// register that the body of the callee gives back from its own frame. It is
+        /// [`crate::program::Supposition::PrivateLocals`] for one value, and has its name. Refusing
+        /// only one of the two leaves the answers that rest on the other, and
+        /// [`Assumptions::named`](crate::vcall::Assumptions::named) refuses both.
+        PrivateFrame = "private-locals",
     }
 }
 

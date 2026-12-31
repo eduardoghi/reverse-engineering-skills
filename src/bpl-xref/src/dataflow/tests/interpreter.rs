@@ -388,6 +388,10 @@ fn summary(random: &mut Random) -> CallSummary {
             HypothesisSet::of(Hypothesis::RtlMeasured)
         },
         caller_frame: random.coin(4),
+        proof: match preserved[0].1 {
+            Preservation::BodyProven => HypothesisSet::of(Hypothesis::PrivateFrame),
+            _ => HypothesisSet::EMPTY,
+        },
     }
 }
 
@@ -1870,6 +1874,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
     let mut sets = Sets::default();

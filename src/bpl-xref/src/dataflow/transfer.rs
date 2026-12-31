@@ -477,7 +477,9 @@ fn store(
                 smash(state, new, hypotheses, cx)?;
             } else {
                 // No position changes unless the hypotheses that say so fail.
-                state.assume_all(keys, hypotheses, alias, &mut cx.pay)?;
+                let kept = hypotheses.with(Hypothesis::PrivateFrame);
+                let alias = alias.with(Hypothesis::PrivateFrame);
+                state.assume_all(keys, kept, alias, &mut cx.pay)?;
             }
             untracked(state);
         }
@@ -486,7 +488,8 @@ fn store(
 }
 
 /// Every position unknown after `new` was written at an unknown place, the
-/// incoming arguments under `NoAlias` too.
+/// incoming arguments under `NoAlias` too. All of them list `PrivateFrame`, as
+/// when the write cannot reach them, so the result only rises with the state.
 fn smash(
     state: &mut State,
     new: Value,
@@ -495,6 +498,7 @@ fn smash(
 ) -> Result<(), Exhaustion> {
     let keys = cx.keys;
     let sets = cx.arena.sets();
+    let hypotheses = hypotheses.with(Hypothesis::PrivateFrame);
     let alias = hypotheses.with(Hypothesis::NoAlias);
     (cx.pay)(below_work(keys, cx.ranks, 0))?;
     let split = below(keys, cx.ranks, 0);
@@ -1045,7 +1049,10 @@ pub(crate) fn call(
             .iter()
             .filter(|(preserved, _)| *preserved == reg)
             .fold(None, |set: Option<HypothesisSet>, (_, preservation)| {
-                Some(set.unwrap_or_default().union(preservation.hypotheses()))
+                Some(
+                    set.unwrap_or_default()
+                        .union(summary.keeping(*preservation)),
+                )
             });
         state.regs[usize::from(reg)] = match kept {
             Some(hypotheses) if destroyed & (1 << reg) == 0 => {
@@ -1077,6 +1084,7 @@ pub(crate) fn call(
         None => esp.may_be_frame(),
     };
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
+    let stack = stack.with(Hypothesis::PrivateFrame);
     let alias = stack.with(Hypothesis::NoAlias);
     if given || summary.stack == StackDelta::LinksFrame {
         state.forget_paid(keys, stack, alias, &mut cx.pay)?;
