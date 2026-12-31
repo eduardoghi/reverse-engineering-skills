@@ -21,6 +21,12 @@ lexopt = "=0.3.2"
 libloading = "=0.9.1"
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+signal-hook = { version = "=0.4.7", default-features = false }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+ctrlc = { version = "=3.5.4", features = ["termination"] }
+
 [lints.rust]
 unsafe_code = "deny"
 

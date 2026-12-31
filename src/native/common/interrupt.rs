@@ -54,6 +54,45 @@ pub fn listen(flag: &'static AtomicBool) {
     let _ = ctrlc::try_set_handler(|| flag.store(true, std::sync::atomic::Ordering::Relaxed));
 }
 
+/// Runs `work`, which writes over a file that a signal would leave cut, and lets the signals end
+/// the program again after it. Says whether one came meanwhile, and then the caller has to stop,
+/// since that one doesn't come again. It is for a tool that never calls [`listen`].
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // Not every tool that includes this file writes over a file.
+pub fn defer<T>(flag: &'static AtomicBool, work: impl FnOnce() -> T) -> (T, bool) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    static IS_OVER: AtomicBool = AtomicBool::new(false);
+    let ignored = ignored();
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        if ignored & (1 << (signal - 1)) == 0 {
+            // Without a handler the signal ends the program, and there is nothing else to do.
+            let _ = signal_hook::flag::register(signal, flag);
+            let _ = signal_hook::flag::register_conditional_default(signal, &IS_OVER);
+        }
+    }
+    let done = work();
+    // A signal sets the flag before it reads IS_OVER, so it ends the program or is seen here.
+    IS_OVER.store(true, Ordering::SeqCst);
+    (done, flag.load(Ordering::SeqCst))
+}
+
+/// Elsewhere, a later signal ends the program with the status of an interruption.
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)] // Not every tool that includes this file writes over a file.
+pub fn defer<T>(flag: &'static AtomicBool, work: impl FnOnce() -> T) -> (T, bool) {
+    use std::sync::atomic::Ordering;
+    static IS_OVER: AtomicBool = AtomicBool::new(false);
+    let _ = ctrlc::try_set_handler(|| {
+        flag.store(true, Ordering::SeqCst);
+        if IS_OVER.load(Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+    });
+    let done = work();
+    IS_OVER.store(true, Ordering::SeqCst);
+    (done, flag.load(Ordering::SeqCst))
+}
+
 /// Keeps the signals from ending the program, while it has a file that this would leave
 /// incomplete. It changes something only when the caller of the program ignores one of them, since
 /// otherwise they never end it. Dropping it releases them.
