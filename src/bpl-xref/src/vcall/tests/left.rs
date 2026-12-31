@@ -3,8 +3,10 @@
 
 use super::places::{ENTER, GIVE, KEEP, LEAVE, TAKE};
 use super::received::Passing;
+use super::typed::cast_to;
 use super::*;
 use crate::cfg::{FLOW_LIMIT, MAX_TABLE_ENTRIES};
+use crate::class_images::BASE;
 use crate::dataflow::MOST_LEFT;
 
 /// The place of [`KEEP`] from the ESP of the routine that the function calls.
@@ -277,70 +279,202 @@ fn an_answer_says_that_a_quota_refused_the_body_of_a_callee() {
     assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
 }
 
-/// The answer of a function that calls the routine that `write` puts and gives the start of, as
-/// [`after`] gives it.
-fn calling(write: impl FnOnce(&mut Package) -> u32) -> (Seen, String, u64) {
+/// What puts a routine and gives its start.
+type Routine<'r> = &'r dyn Fn(&mut Package) -> u32;
+/// The code of a function that calls the routine at an address.
+type Caller<'c> = &'c dyn Fn(u32, &Passing) -> Vec<Code<'static>>;
+
+/// The answer of the function that `code` gives for the start of `routine`, as [`after`] gives it.
+fn calling(routine: Routine<'_>, code: Caller<'_>) -> (Seen, String, u64) {
     let mut made = Passing::new();
     let package = &mut made.app.package;
     package.align();
-    let routine = write(package);
-    let all = [ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
-    let (start, site) = made.unnamed(&all);
+    let routine = routine(package);
+    apart(package);
+    let (start, site) = made.unnamed(&code(routine, &made));
     answer(made, start, site)
 }
 
+/// Puts a jump over `distance` bytes to a store in the place of [`KEEP`].
+fn far(package: &mut Package, distance: u32) -> u32 {
+    let start = package.put(&[0xe9]);
+    package.dword(distance);
+    package.leave_unrelocated(start + 1);
+    package.put(&vec![0xcc; distance as usize]);
+    package.put(&stores([(KEPT, 5)]));
+    start
+}
+
+/// Puts a jump through a table of `entries` to the same store.
+fn table(package: &mut Package, entries: u32) -> u32 {
+    // cmp ecx, last; ja over the jump; jmp [ecx*4+table]
+    let start = package.put(&[0x81, 0xf9]);
+    package.dword(entries - 1);
+    package.put(&[0x77, 7, 0xff, 0x24, 0x8d]);
+    let at = package.dword(0);
+    let next = package.put(&stores([(KEPT, 5)]));
+    package.align();
+    package.patch(at, package.here());
+    for _ in 0..entries {
+        package.pointer(next);
+    }
+    start
+}
+
+/// Two routines of which the reach of a flow leaves a part out, with the limit of each.
+const CUT: [(Routine<'static>, &str); 2] = [
+    (&|package| far(package, FLOW_LIMIT), "Span"),
+    (&|package| table(package, MAX_TABLE_ENTRIES + 1), "Edges"),
+];
+
 /// A jump past the reach of a flow and a table with more entries than one may have hide the rest of
-/// a routine as a quota does, and the answer says it. A nearer jump and a smaller table are read.
+/// a routine as a quota does, and an answer that needs what the routine may have changed says it. A
+/// nearer jump and a smaller table are read.
 #[test]
 fn an_answer_says_that_the_reach_of_a_flow_cut_the_body_of_a_callee() {
-    let store = stores([(KEPT, 5)]);
-    let far = |distance: u32| {
-        calling(|package| {
-            // jmp over the bytes
-            let start = package.put(&[0xe9]);
-            package.dword(distance);
-            package.leave_unrelocated(start + 1);
-            package.put(&vec![0xcc; distance as usize]);
-            package.put(&store);
-            start
-        })
-    };
-    let table = |entries: u32| {
-        calling(|package| {
-            // cmp ecx, last; ja over the jump; jmp [ecx*4+table]
-            let start = package.put(&[0x81, 0xf9]);
-            package.dword(entries - 1);
-            package.put(&[0x77, 7, 0xff, 0x24, 0x8d]);
-            let at = package.dword(0);
-            let next = package.put(&store);
-            package.align();
-            package.patch(at, package.here());
-            for _ in 0..entries {
-                package.pointer(next);
-            }
-            start
-        })
-    };
-    for (seen, text, cut) in [far(FLOW_LIMIT - 0x100), table(MAX_TABLE_ENTRIES)] {
+    let kept = |routine, _: &Passing| vec![ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
+    let whole: [Routine<'_>; 2] = [&|package| far(package, FLOW_LIMIT - 0x100), &|package| {
+        table(package, MAX_TABLE_ENTRIES)
+    }];
+    for routine in whole {
+        let (seen, text, cut) = calling(routine, &kept);
         assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
     }
-    // A jump to before the routine leaves its flow without passing its reach.
-    let (seen, text, cut) = calling(|package| {
+    let in_ebx = |routine, _: &Passing| {
+        // push ebx; mov ebx, eax; the call; mov eax, ebx; and pop ebx; ret
+        let [keep, hand] = [Bytes(&[0x53, 0x8b, 0xd8]), Bytes(&[0x8b, 0xc3])];
+        let leave = Bytes(&[0x5b, 0xc3]);
+        vec![keep, Call(routine), hand, TABLE, BY_EDX, leave]
+    };
+    let in_ebp = |routine, _: &Passing| {
+        // The same with EBP.
+        let [keep, hand] = [Bytes(&[0x55, 0x8b, 0xe8]), Bytes(&[0x8b, 0xc5])];
+        let leave = Bytes(&[0x5d, 0xc3]);
+        vec![keep, Call(routine), hand, TABLE, BY_EDX, leave]
+    };
+    for (routine, limit) in CUT {
+        for code in [kept, in_ebx, in_ebp] {
+            let (seen, text, cut) = calling(routine, &code);
+            assert_eq!(cut, 1, "{text}");
+            assert_ne!(seen.level, "conditional", "{text}");
+            assert!(text.contains(&format!("quota {limit}")), "{text}");
+        }
+    }
+}
+
+/// An answer that needs nothing that the routine may have changed is as good as with a routine that
+/// no limit cut. It may be before the call, of a constant after it, or of what the function itself
+/// puts in its frame after it.
+#[test]
+fn a_part_left_out_of_a_callee_takes_nothing_from_what_does_not_need_it() {
+    // The class comes from a cast, and is kept in the frame.
+    let object = |made: &Passing| {
+        let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
+        [load, of, cast, KEEP, TAKE, TABLE, BY_EDX]
+    };
+    let before =
+        |routine, made: &Passing| [&[ENTER], &object(made)[..], &[Call(routine), LEAVE]].concat();
+    let constant = |routine, made: &Passing| {
+        let table = Address(0xba, made.app.leaf.vmt);
+        vec![ENTER, Call(routine), table, BY_EDX, LEAVE]
+    };
+    let later =
+        |routine, made: &Passing| [&[ENTER, Call(routine)], &object(made)[..], &[LEAVE]].concat();
+    let read: Routine<'_> = &|package| far(package, FLOW_LIMIT - 0x100);
+    let codes: [Caller<'_>; 3] = [&before, &constant, &later];
+    for code in codes {
+        let (whole, text, cut) = calling(read, code);
+        assert_eq!((whole.level, cut), ("conditional", 0), "{text}");
+        for (routine, _) in CUT {
+            let (seen, text, cut) = calling(routine, code);
+            assert_eq!((seen.level, cut), (whole.level, 0), "{text}");
+            assert_eq!(seen.form, whole.form, "{text}");
+        }
+    }
+}
+
+/// A jump to before the routine and one out of its section leave its flow with no limit in the way.
+#[test]
+fn a_jump_that_no_reach_would_follow_is_no_limit() {
+    let kept = |routine, _: &Passing| vec![ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
+    let back: Routine<'_> = &|package| {
+        let store = stores([(KEPT, 5)]);
         package.put(&store);
         // mov ecx, edx, since a routine that only jumps is read as where it goes; jmp
         let start = package.put(&[0x8b, 0xca, 0xeb]);
         package.put(&[(-4 - store.len() as i32) as u8]);
         start
-    });
+    };
+    let out: Routine<'_> = &|package| {
+        let start = package.put(&[0x8b, 0xca, 0xe9]);
+        package.dword(4 * FLOW_LIMIT);
+        package.leave_unrelocated(start + 3);
+        start
+    };
+    for routine in [back, out] {
+        let (seen, text, cut) = calling(routine, &kept);
+        assert_eq!(cut, 0, "{text}");
+        assert_ne!(seen.level, "incomplete");
+    }
+}
+
+/// A jump past the reach of a flow to another section leaves no limit in the way either, since no
+/// reach takes a flow out of the section where it starts.
+#[test]
+fn a_jump_to_another_section_is_no_limit() {
+    let made = |distance| {
+        let mut made = Passing::new();
+        let package = &mut made.app.package;
+        package.more_sections = 1;
+        package.align();
+        // mov ecx, edx; jmp
+        let routine = package.put(&[0x8b, 0xca, 0xe9]);
+        package.dword(distance);
+        package.leave_unrelocated(routine + 3);
+        package.put(&vec![0xcc; FLOW_LIMIT as usize]);
+        apart(package);
+        let kept = [ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
+        let (start, site) = made.unnamed(&kept);
+        (made, routine, start, site)
+    };
+    let last = |mut made: Passing, start| {
+        made.passes(made.app.leaf, start);
+        let file = made.app.package.build();
+        let view = PeView::parse(&file, &mut Budget::default()).unwrap();
+        BASE + view.sections().last().unwrap().rva.0
+    };
+    let (first, routine, start, _) = made(0);
+    let distance = last(first, start) - (routine + 7);
+    assert!(distance > FLOW_LIMIT);
+    let (second, _, start, site) = made(distance);
+    let (seen, text, cut) = answer(second, start, site);
     assert_eq!(cut, 0, "{text}");
     assert_ne!(seen.level, "incomplete");
-    for ((seen, text, cut), quota) in [
-        (far(FLOW_LIMIT), "Span"),
-        (table(MAX_TABLE_ENTRIES + 1), "Edges"),
-    ] {
-        assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
-        assert!(text.contains(quota), "{text}");
+}
+
+/// The convention lets any routine change ECX, so no limit is why an object is not there after a
+/// call. And EBP keeps the object when only the places that a routine writes are too many.
+#[test]
+fn a_limit_is_told_only_of_what_it_hides() {
+    let in_ecx = |routine, _: &Passing| {
+        // mov ecx, eax; the call; mov eax, ecx
+        let [keep, hand] = [Bytes(&[0x8b, 0xc8]), Bytes(&[0x8b, 0xc1])];
+        vec![keep, Call(routine), hand, TABLE, BY_EDX, RET]
+    };
+    for (routine, _) in CUT {
+        let (seen, text, cut) = calling(routine, &in_ecx);
+        assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
     }
+    let in_ebp = |routine, _: &Passing| {
+        // push ebp; mov ebp, eax; the call; mov eax, ebp; and pop ebp; ret
+        let [keep, hand] = [Bytes(&[0x55, 0x8b, 0xe8]), Bytes(&[0x8b, 0xc5])];
+        let leave = Bytes(&[0x5d, 0xc3]);
+        vec![keep, Call(routine), hand, TABLE, BY_EDX, leave]
+    };
+    let many: Routine<'_> =
+        &|package| package.put(&stores((0..=MOST_LEFT as u32).map(|at| (0x40 + 4 * at, 5))));
+    let (seen, text, cut) = calling(many, &in_ebp);
+    assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
 }
 
 /// A number that a function keeps in its frame costs no second reading when no routine that it

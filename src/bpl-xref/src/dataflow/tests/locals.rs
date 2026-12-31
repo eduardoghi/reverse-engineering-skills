@@ -86,7 +86,7 @@ fn name(sample: &Sample, site: LocalSite) -> String {
             };
             format!("{} = {from}", place(sample, va))
         }
-        LocalSite::Cut(va) => format!("{} cuts", place(sample, va)),
+        LocalSite::Cut(va, _) => format!("{} cuts", place(sample, Va(u64::from(va)))),
         LocalSite::Left(va, _) => format!("{} leaves", place(sample, Va(va.into()))),
         LocalSite::Touched(va) => format!("{} touches", place(sample, va)),
     }

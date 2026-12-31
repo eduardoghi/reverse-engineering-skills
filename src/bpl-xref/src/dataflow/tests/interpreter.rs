@@ -1473,7 +1473,7 @@ impl Machine {
             (at, value, frame)
         };
         let mut out: Vec<_> = writes.map(|write| leave(write, random)).collect();
-        if summary.left.is_cut() && !out.is_empty() {
+        if summary.left.cut().is_some() && !out.is_empty() {
             let disp = 4 * random.below(12) as i32 - 24;
             out.insert(0, leave(&Write { disp, value: None }, random));
         }

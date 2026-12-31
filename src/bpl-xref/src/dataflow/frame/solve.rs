@@ -42,7 +42,7 @@ use super::events::{Event, EventKind, Mover, Spot, Written};
 use super::exposure::{BATCH, Exposed, Pass};
 use super::space::Space;
 use crate::Va;
-use crate::cfg::{search_work, sort_work};
+use crate::cfg::{CfgResource, search_work, sort_work};
 use crate::dataflow::defs::{self, Asked, DEFINITIONS, DefSite, Defined, Definitions};
 use crate::dataflow::domain::{ESP, GPRS, Gpr, Part};
 use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
@@ -80,9 +80,9 @@ pub(crate) enum LocalSite {
     /// where the place rests on the hypotheses of these bits. The address has 32 bits, as the ones
     /// of the files, so that this variant is no larger than the others.
     Left(u32, u8),
-    /// The callee of the call at the address may have changed it, in a place that a ceiling left out
-    /// of its summary.
-    Cut(Va),
+    /// The callee of the call at the address may have changed it, in a place that the limit left out
+    /// of its summary. The address has 32 bits, as in `Left`.
+    Cut(u32, CfgResource),
     /// The instruction at the address may have changed some of them.
     Touched(Va),
 }
@@ -441,7 +441,9 @@ impl<'a> Frame<'a> {
                         site
                     };
                 }
-                EventKind::Call { cut: true, .. } => site = LocalSite::Cut(at),
+                EventKind::Call { cut: Some(by), .. } => {
+                    site = LocalSite::Cut(at.0 as u32, by);
+                }
                 _ => {}
             }
         }

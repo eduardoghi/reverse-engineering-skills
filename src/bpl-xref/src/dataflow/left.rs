@@ -23,12 +23,14 @@ use super::solve::{JOIN_WORK, STEP_WORK, charge_budget};
 use super::state::{Keys, State, search_work};
 use super::transfer::{self, Also, Cx, Mem, NO_REG, Op, Place as Spot, Src, UNKNOWN_BASE, View};
 use super::{CallSummary, CfgBudget, Exhaustion, FaultSite, Program, StackDelta};
-use crate::cfg::sort_work;
+use crate::cfg::{CfgResource, sort_work};
 
-/// Most values that a routine is told to leave. One that leaves more says so ([`Left::is_cut`]).
+/// Most values that a routine is told to leave. One that leaves more says so ([`Left::cut`]).
 pub const MOST_LEFT: usize = 32;
 /// Most places that a body is searched for. One that writes in more is also cut.
 const PLACES: usize = 512;
+/// What both are told as.
+const CEILING: CfgResource = CfgResource::Dataflow;
 /// How many of them each search follows.
 const BATCH: usize = u64::BITS as usize;
 
@@ -58,8 +60,8 @@ pub struct Left {
     base: Received,
     count: u8,
     writes: [Write; MOST_LEFT],
-    /// It leaves more than what is here.
-    cut: bool,
+    /// It leaves more than what is here, and what kept that out.
+    cut: Option<CfgResource>,
 }
 
 impl Default for Left {
@@ -76,8 +78,17 @@ impl Left {
             disp: 0,
             value: None,
         }; MOST_LEFT],
-        cut: false,
+        cut: None,
     };
+
+    /// Of a routine of which `limit` left a part out. The part may write anywhere, and may change
+    /// any register.
+    pub const fn unread(limit: CfgResource) -> Self {
+        Self {
+            cut: Some(limit),
+            ..Self::NOTHING
+        }
+    }
 
     pub fn base(&self) -> Received {
         self.base
@@ -88,12 +99,17 @@ impl Left {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count == 0 && !self.cut
+        self.count == 0 && self.cut.is_none()
     }
 
-    /// Whether a ceiling left some place out, so nothing is known of what else the routine writes.
-    pub fn is_cut(&self) -> bool {
+    /// The limit that left some place out, so nothing is known of what else the routine writes.
+    pub fn cut(&self) -> Option<CfgResource> {
         self.cut
+    }
+
+    /// The limit that left out a part of the routine itself, which may change a register too.
+    pub fn part_out(&self) -> Option<CfgResource> {
+        self.cut.filter(|&limit| limit != CEILING)
     }
 
     #[cfg(test)]
@@ -102,7 +118,7 @@ impl Left {
             base,
             count: all.len() as u8,
             writes: std::array::from_fn(|at| all.get(at).copied().unwrap_or_default()),
-            cut,
+            cut: cut.then_some(CEILING),
         }
     }
 }
@@ -215,7 +231,7 @@ pub(super) fn left(
         places.sort_unstable_by_key(Place::order);
         places.dedup();
         let mut left = Left::NOTHING;
-        left.cut = places.len() > PLACES;
+        left.cut = (places.len() > PLACES).then_some(CEILING);
         places.truncate(PLACES);
         for places in places.chunks(BATCH) {
             // Once to join the paths and once to list what is left.
@@ -231,7 +247,7 @@ pub(super) fn left(
             }
             let kept = kept(budget, program, states, blocks, places.len())?;
             settle(&touched, places, kept, &mut left);
-            if left.cut && left.count != 0 {
+            if left.cut.is_some() && left.count != 0 {
                 break;
             }
         }
@@ -546,7 +562,7 @@ fn settle(touched: &[Touch], places: &[Place], kept: u64, left: &mut Left) {
         debug_assert!(count == 0 || left.base == place.base);
         left.base = place.base;
         if count == MOST_LEFT {
-            left.cut = true;
+            left.cut = Some(CEILING);
             return;
         }
         let writes = touched.iter().filter(|touch| touch.place == Some(place));
@@ -582,8 +598,8 @@ pub(crate) struct Reached {
     /// It may leave a value in any other position, by the ESP of a caller that does not know it or
     /// because the summary is cut.
     pub anywhere: bool,
-    /// The summary of the callee is cut, and the caller needs what it left out.
-    pub cut: bool,
+    /// The limit that cut the summary of the callee, when the caller needs what it left out.
+    pub cut: Option<CfgResource>,
     /// What the address of the positions rests on. Every position of the caller rests on it after
     /// the call.
     pub hypotheses: HypothesisSet,
@@ -601,11 +617,11 @@ pub(crate) fn written(
     let mut out = Reached {
         writes: [None; MOST_LEFT],
         anywhere: false,
-        cut: false,
+        cut: None,
         hypotheses: HypothesisSet::EMPTY,
     };
     let left = &summary.left;
-    if left.writes().is_empty() && !left.cut {
+    if left.is_empty() {
         return Ok(out);
     }
     // What every position of the caller rests on after the call. An address that rests on anything
@@ -650,8 +666,8 @@ pub(crate) fn written(
         && left.writes().iter().any(|write| write.disp >= own);
     // Without a place the base is not known either.
     let unknown = left.writes().is_empty() || left.base() == Received::Record;
-    out.cut = left.cut && (unknown || lost || base.is_some());
-    out.anywhere = lost || out.cut;
+    out.cut = left.cut.filter(|_| unknown || lost || base.is_some());
+    out.anywhere = lost || out.cut.is_some();
     if let Some((base, rests)) = base {
         out.hypotheses = rests;
         for (out, write) in out.writes.iter_mut().zip(left.writes()) {

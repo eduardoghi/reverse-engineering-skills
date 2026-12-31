@@ -98,6 +98,8 @@ impl Open {
             TypeEvidence::Unknown(Unknown::ImportedVariable) => Some(Open::Variable),
             TypeEvidence::Unknown(Unknown::Interface) => Some(Open::Interface),
             TypeEvidence::Unknown(Unknown::LostPlace) => Some(Open::Place),
+            // A limit left out what a callee does to the register, and that pass says it.
+            TypeEvidence::Incomplete(_) => Some(Open::Place),
             _ => None,
         }
     }

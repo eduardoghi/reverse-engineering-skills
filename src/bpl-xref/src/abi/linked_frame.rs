@@ -740,8 +740,12 @@ pub(super) fn cut_by_reach(
     flow: &Flow,
 ) -> Result<Option<CfgResource>, CfgError> {
     budget.charge_work(flow.unresolved.len() as u64, WorkKind::Query)?;
-    let end = flow.key.start.0 + u64::from(flow.key.options.max_span);
-    let past = |to: u32| image.image_base().0 + u64::from(to) >= end;
+    let start = image.va_to_rva(flow.key.start);
+    let end = start.map_or(0, |start| start.0.saturating_add(flow.key.options.max_span));
+    // No reach takes a flow out of the section of its start.
+    let section = start.and_then(|start| image.section_at(start));
+    let last = section.map_or(0, |one| one.rva.0.saturating_add(one.content_size()));
+    let past = |to: u32| (end..last).contains(&to);
     Ok(flow.unresolved.iter().find_map(|edge| match edge.reason {
         UnresolvedReason::JumpTableTooLarge => Some(CfgResource::Edges),
         UnresolvedReason::OutsideSpan if edge.target().is_some_and(past) => Some(CfgResource::Span),

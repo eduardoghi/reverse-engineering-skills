@@ -2570,7 +2570,7 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
             .map(|one| (one.disp, one.value))
             .collect();
         assert_eq!(found, write.into_iter().collect::<Vec<_>>(), "{name}");
-        assert_eq!((left.base(), left.is_cut()), (base, false), "{name}");
+        assert_eq!((left.base(), left.cut().is_some()), (base, false), "{name}");
     }
     let called = with_call(&eax, &ret).summary().left;
     assert!(called.is_empty());
@@ -2598,7 +2598,7 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
         let body = [&[0x85, 0xd2, 0x0f, 0x84][..], &over, &some, &last, &ret].concat();
         let left = one(&mut Pe::new(), CALLEE, &body).summary().left;
         assert_eq!(
-            (left.writes().len(), left.is_cut()),
+            (left.writes().len(), left.cut().is_some()),
             (usize::from(!cut), cut)
         );
     }
@@ -2607,7 +2607,7 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
         let left = one(&mut Pe::new(), CALLEE, &body);
         let left = left.summary().left;
         assert_eq!(
-            (left.writes().len(), left.is_cut()),
+            (left.writes().len(), left.cut().is_some()),
             (MOST_LEFT, count > MOST_LEFT)
         );
     }

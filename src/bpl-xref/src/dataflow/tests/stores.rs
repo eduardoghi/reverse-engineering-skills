@@ -7,6 +7,7 @@ use super::super::left::{Left, Received, Write};
 use super::super::state::State;
 use super::super::transfer;
 use super::lattice::op;
+use crate::cfg::CfgResource;
 use crate::x86::GprMask;
 
 const BODY: HypothesisSet = HypothesisSet::of(Hypothesis::AbiBodyUnderAbi);
@@ -573,4 +574,26 @@ fn what_a_callee_leaves_by_an_argument_lists_what_the_stack_pointer_rests_on() {
     };
     run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
     assert_eq!(state.slot(1, &keys), Value::constant(5).assuming(BODY));
+}
+
+/// A callee with a part left out may give back another EBP. The frame pointer of the function
+/// stays, since what it writes after the call is read back by the same one.
+#[test]
+fn a_part_left_out_of_a_callee_takes_only_an_ebp_that_is_no_frame_pointer() {
+    let keys = [-4];
+    let whole = callee(Preservation::BodyProven, HypothesisSet::EMPTY);
+    let part = CallSummary {
+        left: Left::unread(CfgResource::Span),
+        ..whole
+    };
+    // push ebp; then mov ebp, 5 or mov ebp, esp; and the call
+    for (code, framed) in [(&[0xbd, 5, 0, 0, 0][..], false), (&[0x89, 0xe5], true)] {
+        let [before, after] = [whole, part].map(|summary| {
+            let mut state = State::entry();
+            let call = [0xe8, 0, 0, 0, 0];
+            run(&mut state, &[&[0x55], code, &call], summary, &keys);
+            state.reg(EBP).kind()
+        });
+        assert_eq!(before == after, framed, "{code:02x?}");
+    }
 }

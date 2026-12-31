@@ -35,7 +35,7 @@
 //! ([`most`]), counted before it is allocated.
 
 use super::cleanup::{Managed, ManagedCall};
-use crate::cfg::ExceptionFrame;
+use crate::cfg::{CfgResource, ExceptionFrame};
 use crate::dataflow::domain::{
     Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
 };
@@ -163,8 +163,8 @@ pub(crate) enum EventKind {
         /// The callee may leave a value in any position
         /// ([`crate::dataflow::left::Reached::anywhere`]).
         anywhere: bool,
-        /// One reason for it is a ceiling that left places out of its summary.
-        cut: bool,
+        /// The limit that left places out of its summary, when that is a reason for it.
+        cut: Option<CfgResource>,
     },
     /// Other code gets the control and may read and write anything.
     Handover,

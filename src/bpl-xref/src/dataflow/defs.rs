@@ -355,7 +355,10 @@ impl Effect {
                     .union(summary.keeping(preservation)),
             );
         }
-        let destroyed = (summary.clobbers.0 | summary.result.0) as u8 | 1 << ESP;
+        let mut destroyed = (summary.clobbers.0 | summary.result.0) as u8 | 1 << ESP;
+        if summary.left.part_out().is_some() {
+            destroyed |= 1 << EBP;
+        }
         for (reg, kept) in (0..GPRS as Gpr).zip(kept) {
             match kept {
                 Some(hypotheses) if destroyed & (1 << reg) == 0 => {

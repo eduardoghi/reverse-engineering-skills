@@ -478,7 +478,7 @@ fn a_call_tells_what_its_summary_does() {
         pops: Some(12),
         caller_frame: true,
         anywhere: false,
-        cut: false,
+        cut: None,
     };
     assert_eq!(calls, [call]);
 }
@@ -509,7 +509,7 @@ fn a_constructor_opens_a_record_with_its_call() {
                 pops: None,
                 caller_frame: false,
                 anywhere: false,
-                cut: false,
+                cut: None,
             },
             EventKind::Write {
                 spot,
@@ -746,7 +746,7 @@ fn an_address_leaves_in_memory_in_other_state_and_in_a_call() {
         pops: None,
         caller_frame: false,
         anywhere: false,
-        cut: false,
+        cut: None,
     };
     assert_eq!(events[3][2].kind, call);
     // EBP is no longer known, and the address still is.

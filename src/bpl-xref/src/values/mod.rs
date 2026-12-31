@@ -62,8 +62,8 @@ use crate::Va;
 use crate::abi::{BodyReader, ConstructorFrame, EffectCache, Owed, constructor_frame};
 use crate::analysis::FlowTables;
 use crate::cfg::{
-    CallRef, CfgBudget, CfgError, CfgResource, CfgStop, Flow, FlowCache, FlowFailure, FlowKey,
-    FlowOptions, FlowStatus, FrameKind, WorkKind, search_work as searched,
+    CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowFailure, FlowKey, FlowOptions,
+    FlowStatus, FrameKind, WorkKind, search_work as searched,
 };
 use crate::dataflow::frame::LocalStats;
 pub(crate) use crate::dataflow::points::Buffers;
@@ -1019,10 +1019,6 @@ impl<'b> Placed<'b> {
     }
 }
 
-/// Why a value is not known when a ceiling left out some of what a callee leaves
-/// ([`crate::dataflow::Left::is_cut`]).
-const CUT: Exhaustion = Exhaustion::Cfg(CfgResource::Dataflow);
-
 /// The answers of `queries` from the states at the located points and the
 /// positions read there, each paid before it is formed. A refusal takes
 /// back the answers of the function already formed.
@@ -1045,7 +1041,8 @@ fn points_into(
     if let Err(stop) = cfg.charge_work(solution.summaries().len() as u64, WorkKind::Query) {
         return Ok(Err(Exhaustion::Cfg(stop.resource())));
     }
-    let cut = solution.summaries().iter().any(|one| one.left.is_cut());
+    // Why a value is not known when a limit left out some of what a callee does.
+    let cut = solution.summaries().iter().find_map(|one| one.left.cut());
     let mut next_read = 0usize;
     for query in queries {
         let at = vas
@@ -1117,13 +1114,13 @@ fn points_into(
             return Ok(Err(Exhaustion::Cfg(stop.resource())));
         }
         let answer = match present(value, &atoms[..count], ebp, extra, resolve) {
-            Some((Value::Top(TopCause::Any), _)) if cut => {
-                without(query, Evidence::Incomplete(CUT))
-            }
-            Some((found, hypotheses)) => {
-                ValueAnswer::proven(found, hypotheses, registers.reach_hypotheses())
-                    .supposing(program)
-            }
+            Some((found, hypotheses)) => match cut {
+                Some(limit) if found == Value::Top(TopCause::Any) => {
+                    without(query, Evidence::Incomplete(Exhaustion::Cfg(limit)))
+                }
+                _ => ValueAnswer::proven(found, hypotheses, registers.reach_hypotheses())
+                    .supposing(program),
+            },
             None => not(NotAnalyzed::Unreached),
         };
         out.push(answer);

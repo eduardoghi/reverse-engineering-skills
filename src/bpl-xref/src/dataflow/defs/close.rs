@@ -22,8 +22,8 @@ use super::{
     handler, operation, step_work,
 };
 use crate::abi::{EffectCache, Target, target_of};
-use crate::cfg::{CallRef, CfgError, CfgResource, Flow, RelocationIndex, search_work};
-use crate::dataflow::domain::{Arena, EAX, EBP, EDX, ESP, Kind, Part};
+use crate::cfg::{CallRef, CfgError, Flow, RelocationIndex, search_work};
+use crate::dataflow::domain::{Arena, EAX, EBP, ECX, EDX, ESP, Kind, Part};
 use crate::dataflow::frame::cleanup::{Managed, ManagedType, Managing, TypeAt};
 use crate::dataflow::frame::{Decoded, Few, Leaf, LocalRead, LocalSite, LocalStats, StoredFrom};
 use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
@@ -127,7 +127,8 @@ pub enum Unfollowed {
     /// It came from a place of the frame whose value the dataflow does not know, as after an
     /// address of the frame left the function.
     Lost,
-    /// The same, and the quota ended the search for what was stored there.
+    /// The same, and the quota ended the search for what was stored there. Or it came from a call
+    /// that may have changed it in a part that the limit left out of its callee.
     Unread(Exhaustion),
     /// It came from a place of the frame where the callee of the call at the address left another
     /// value.
@@ -462,10 +463,14 @@ impl Read<'_> {
                 address: false,
             }),
             Op::Call { summary } => {
-                if reg != EAX {
-                    return unfollowed(Unfollowed::Clobbered);
-                }
                 let call = self.solution.summary(summary as usize);
+                if reg != EAX {
+                    let limit = call.and_then(|call| call.left.part_out());
+                    return unfollowed(match limit.filter(|_| !matches!(reg, ECX | EDX)) {
+                        Some(limit) => Unfollowed::Unread(Exhaustion::Cfg(limit)),
+                        None => Unfollowed::Clobbered,
+                    });
+                }
                 let links = call.is_some_and(|call| call.stack == StackDelta::LinksFrame);
                 if links && self.solution.makes_self {
                     return Ok(Origin::Created);
@@ -943,8 +948,8 @@ impl Position {
                     let at = Va(u64::from(at));
                     return Position::Left(at, HypothesisSet::from_bits(rests));
                 }
-                Leaf::Local(LocalSite::Cut(_)) => {
-                    return Position::Stopped(Exhaustion::Cfg(CfgResource::Dataflow));
+                Leaf::Local(LocalSite::Cut(_, limit)) => {
+                    return Position::Stopped(Exhaustion::Cfg(limit));
                 }
                 Leaf::Local(_) => return Position::Other,
             }
