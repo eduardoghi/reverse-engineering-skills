@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cli::{Args, Parsed};
-use common::{complain, escape_os, output_failed, read_file, usage_error};
+use common::{complain, escape_os, message_lost, output_failed, read_file, usage_error};
 use perfdata::{Recording, Summary};
 use report::{Report, UNFINISHED};
 
@@ -74,8 +74,10 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     if report.write(&mut Room(MAX_REPORT)).is_err() {
         return Err("the report passes 1 GiB. Ask for less with --top or --depth".to_string());
     }
-    let mut out = BufWriter::new(io::stdout().lock());
-    let shown = report.write(&mut out).and_then(|()| out.flush());
+    let shown = common::stdout().and_then(|stdout| {
+        let mut out = BufWriter::new(stdout);
+        report.write(&mut out).and_then(|()| out.flush())
+    });
     let module = args.module.as_deref();
     // No path can start at an image whose code wasn't read, whatever keeps it out.
     let module_without_code = module.filter(|module| {
@@ -123,20 +125,24 @@ impl Write for Room {
 
 fn written(result: io::Result<()>) -> ExitCode {
     match result {
+        // A message can be the only sign that something is missing.
+        Ok(()) if message_lost() => ExitCode::from(FAILED),
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => output_failed(TOOL, &error, FAILED),
     }
 }
 
 fn main() -> ExitCode {
-    let mut out = io::stdout();
-    match cli::parse(std::env::args_os().skip(1)) {
-        Ok(Parsed::Help) => written(write!(out, "{}{}", cli::USAGE, cli::HELP)),
-        Ok(Parsed::Version) => written(writeln!(out, "{TOOL} {}", env!("CARGO_PKG_VERSION"))),
-        Ok(Parsed::Run(args)) => run(&args).unwrap_or_else(|message| {
-            complain(TOOL, &message);
-            ExitCode::from(FAILED)
-        }),
-        Err(message) => usage_error(TOOL, cli::USAGE, &message),
-    }
+    let text = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(Parsed::Run(args)) => {
+            return run(&args).unwrap_or_else(|message| {
+                complain(TOOL, &message);
+                ExitCode::from(FAILED)
+            });
+        }
+        Ok(Parsed::Help) => format!("{}{}", cli::USAGE, cli::HELP),
+        Ok(Parsed::Version) => format!("{TOOL} {}\n", env!("CARGO_PKG_VERSION")),
+        Err(message) => return usage_error(TOOL, cli::USAGE, &message),
+    };
+    written(common::stdout().and_then(|mut out| out.write_all(text.as_bytes())))
 }

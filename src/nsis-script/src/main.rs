@@ -58,7 +58,11 @@ fn run(file: &OsStr, strings: bool) -> ExitCode {
             return ExitCode::from(FAILED);
         }
     };
-    let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
+    let stdout = match common::stdout() {
+        Ok(stdout) => stdout,
+        Err(error) => return common::output_failed(TOOL, &error, FAILED),
+    };
+    let mut out = BufWriter::with_capacity(1 << 16, stdout);
     let mut print = || {
         let complete = report::print(&mut script, strings, &mut out)?;
         let doubts = if script.hidden {
@@ -97,7 +101,7 @@ fn main() -> ExitCode {
         Ok(Command::Version) => format!("{TOOL} {}\n", env!("CARGO_PKG_VERSION")),
         Err(message) => return common::usage_error(TOOL, cli::USAGE, &format!("error: {message}")),
     };
-    match io::stdout().write_all(text.as_bytes()) {
+    match common::stdout().and_then(|mut out| out.write_all(text.as_bytes())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => common::output_failed(TOOL, &error, FAILED),
     }

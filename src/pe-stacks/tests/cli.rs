@@ -1182,3 +1182,48 @@ fn the_report_has_a_limit() {
     let args = ["--maps", &maps, &data, "--depth", "8000", "--top", "40"];
     fails(&args, "the report passes 1 GiB");
 }
+
+#[test]
+fn an_output_that_is_only_for_reading_is_an_error() {
+    let folder = Folder::new("read-only");
+    let maps = folder.maps(&hot_dll());
+    let data = folder.write("perf.data", recording(&one()));
+    let read_only = folder.write("read-only", b"");
+    for args in [&["--maps", &maps, &data][..], &["--help"], &["--version"]] {
+        let stdout = File::open(&read_only).unwrap();
+        let done = tool().args(args).stdout(stdout).output().unwrap();
+        assert_eq!(done.status.code(), Some(1), "{args:?}");
+        let message = b"pe-stacks: can't write the output: ";
+        assert!(done.stderr.starts_with(message), "{args:?}");
+    }
+}
+
+/// The line about the images left out goes with the report, so 0 doesn't stay when stderr refuses it.
+#[test]
+fn a_message_that_stderr_refuses_is_a_failure() {
+    let folder = Folder::new("lost");
+    let image = folder.write("hot.dll", hot_dll());
+    let gone = format!("{image}.gone.dll");
+    let maps = folder.write("maps", line(BASE, &image) + &line(2 * BASE, &gone));
+    let args = [
+        "--maps",
+        &maps,
+        &folder.write("perf.data", recording(&one())),
+    ];
+    let (out, err) = expect(0, &args);
+    assert!(err.contains("couldn't read 1 of the 2 images"), "{err}");
+    let full = File::options().write(true).open("/dev/full").unwrap();
+    let done = tool().args(args).stderr(full).output().unwrap();
+    assert_eq!(
+        (done.status.code(), done.stdout),
+        (Some(1), out.into_bytes())
+    );
+    // A stream that the caller closed isn't one that refuses.
+    let mut shell = Command::new("sh");
+    shell.args([
+        "-c",
+        "exec \"$0\" \"$@\" 2>&-",
+        env!("CARGO_BIN_EXE_pe-stacks"),
+    ]);
+    assert_eq!(shell.args(args).output().unwrap().status.code(), Some(0));
+}

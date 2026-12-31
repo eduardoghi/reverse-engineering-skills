@@ -234,6 +234,8 @@ fn run(file: &OsStr, texts: &[String]) -> ExitCode {
     let name = common::escape_os(file);
     let report = |message: &str| common::complain(TOOL, &format!("{name}: {message}"));
     match print_file(file, texts, report) {
+        // A message can be the only sign of a problem in the file.
+        Ok(true) if common::message_lost() => ExitCode::FAILURE,
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(Failure::File(message)) => {
