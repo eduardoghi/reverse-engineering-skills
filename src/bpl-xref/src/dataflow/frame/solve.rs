@@ -598,7 +598,7 @@ impl Point<'_> {
             | EventKind::Call {
                 caller_frame: true, ..
             }
-            | EventKind::Call { cut: true, .. } => Change::Define(0, own),
+            | EventKind::Call { anywhere: true, .. } => Change::Define(0, own),
             EventKind::Call { esp, pops, .. } => {
                 let stack = match (esp.map(i64::from), pops) {
                     (Some(esp), Some(pops)) => {

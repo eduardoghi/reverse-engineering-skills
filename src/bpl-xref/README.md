@@ -991,9 +991,11 @@ and may not return.
   value when the number depends on the path, as after a store of its own. An object of the same
   class is another value too, so the class of what was there is lost with it. The answer is then a
   candidate, and a step of it names the call that left the value, and what its address rests on.
-  What may have changed the dword hides the write, which is a later write by an address told by
-  something else, one of a part of it, one that may not happen or a call. A write of a value that is
-  not known tells nothing, since it may put back what was there. So a routine that writes on some
+  After a call of which nothing is known the ESP of the caller is not known either. A routine that
+  then writes by ESP above its own arguments may write over any position, and nothing is supposed of
+  them. What may have changed the dword hides the write, which is a later write by an address told
+  by something else, one of a part of it, one that may not happen or a call. A write of a value that
+  is not known tells nothing, since it may put back what was there. So a routine that writes on some
   paths only, one that writes after it moved ESP in a loop and one that calculates the address leave
   the convention in the answer. A routine that leaves more than 32 values, or that writes numbers in
   more than 512 places, has a summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an

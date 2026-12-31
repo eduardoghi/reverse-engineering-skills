@@ -160,8 +160,10 @@ pub(crate) enum EventKind {
         esp: Option<i32>,
         pops: Option<u16>,
         caller_frame: bool,
-        /// The callee leaves values in places that a ceiling left out of its summary
-        /// ([`crate::dataflow::left::Reached::cut`]).
+        /// The callee may leave a value in any position
+        /// ([`crate::dataflow::left::Reached::anywhere`]).
+        anywhere: bool,
+        /// One reason for it is a ceiling that left places out of its summary.
         cut: bool,
     },
     /// Other code gets the control and may read and write anything.
@@ -972,6 +974,7 @@ impl Reader<'_> {
                             StackDelta::Unknown | StackDelta::LinksFrame => None,
                         },
                         caller_frame: summary.caller_frame,
+                        anywhere: left.anywhere,
                         cut: left.cut,
                     },
                 );

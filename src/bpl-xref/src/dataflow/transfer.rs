@@ -1127,7 +1127,7 @@ pub(crate) fn call(
         state.escaped |= reaches_args;
         state.memory = state.memory.union(abi);
     }
-    if written.cut {
+    if written.anywhere {
         state.forget_paid(keys, stack, alias, &mut cx.pay)?;
     }
     // The arguments that the callee removes are pruned with the rest below ESP.

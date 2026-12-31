@@ -177,6 +177,34 @@ fn a_number_left_under_a_hypothesis_takes_the_class_away_and_says_it() {
     assert_eq!(levels, ["conditional", "candidate"]);
 }
 
+/// A routine that writes by the ESP of a caller that does not know it may write over any position,
+/// unless it writes in the arguments that it removes.
+#[test]
+fn a_number_left_by_an_unknown_stack_pointer_leaves_nothing_supposed() {
+    // mov dword [esp+4], 5; ret 4
+    let mut own = stores([(4, 5)]);
+    own.pop();
+    own.extend([0xc2, 4, 0]);
+    let mut above = stores([(8, 5)]);
+    above.pop();
+    above.extend([0xc2, 4, 0]);
+    for (code, level) in [
+        (stores([(KEPT, 5)]), "candidate"),
+        (stores([(4, 5)]), "candidate"),
+        (above, "candidate"),
+        (own, "conditional"),
+        (vec![0xc3], "conditional"),
+    ] {
+        let (seen, text, cut) = around(&[UNKNOWN_CALL], &code, &[]);
+        assert_eq!((seen.level, cut), (level, 0), "{code:02x?} {text}");
+    }
+    // more values than a summary holds
+    let far = (0..=MOST_LEFT as u32).map(|at| (KEPT + 4 * at, 5));
+    let (seen, text, cut) = around(&[UNKNOWN_CALL], &stores(far), &[]);
+    assert_eq!(cut, 1, "{text}");
+    assert_ne!(seen.level, "conditional");
+}
+
 /// A routine that calls nothing and leaves ESP where nobody can tell may leave it over the frame of
 /// its caller, where the caller writes next. That takes away only what a write by the stack may
 /// change.

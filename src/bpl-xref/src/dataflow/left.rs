@@ -22,7 +22,7 @@ use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::solve::{JOIN_WORK, STEP_WORK, charge_budget};
 use super::state::{Keys, State, search_work};
 use super::transfer::{self, Also, Cx, Mem, NO_REG, Op, Place as Spot, Src, UNKNOWN_BASE, View};
-use super::{CallSummary, CfgBudget, Exhaustion, FaultSite, Program};
+use super::{CallSummary, CfgBudget, Exhaustion, FaultSite, Program, StackDelta};
 use crate::cfg::sort_work;
 
 /// Most values that a routine is told to leave. One that leaves more says so ([`Left::is_cut`]).
@@ -579,7 +579,10 @@ pub(crate) struct Written {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Reached {
     pub writes: [Option<Written>; MOST_LEFT],
-    /// It may leave a value in any other position, since the summary of the callee is cut.
+    /// It may leave a value in any other position, by the ESP of a caller that does not know it or
+    /// because the summary is cut.
+    pub anywhere: bool,
+    /// The summary of the callee is cut, and the caller needs what it left out.
     pub cut: bool,
     /// What the address of the positions rests on. Every position of the caller rests on it after
     /// the call.
@@ -597,6 +600,7 @@ pub(crate) fn written(
 ) -> Result<Reached, Exhaustion> {
     let mut out = Reached {
         writes: [None; MOST_LEFT],
+        anywhere: false,
         cut: false,
         hypotheses: HypothesisSet::EMPTY,
     };
@@ -635,9 +639,19 @@ pub(crate) fn written(
         }
         Received::Record => None,
     };
+    // A write by an ESP that nobody can tell is still in the stack of the caller. The arguments that
+    // the callee removes are its own.
+    let own = match summary.stack {
+        StackDelta::CalleePops(bytes) => 4 + i32::from(bytes),
+        StackDelta::Unknown | StackDelta::LinksFrame => 4,
+    };
+    let lost = left.base() == Received::Register(ESP)
+        && esp.is_none()
+        && left.writes().iter().any(|write| write.disp >= own);
     // Without a place the base is not known either.
-    let anywhere = left.writes().is_empty() || left.base() == Received::Record;
-    out.cut = left.cut && (anywhere || base.is_some());
+    let unknown = left.writes().is_empty() || left.base() == Received::Record;
+    out.cut = left.cut && (unknown || lost || base.is_some());
+    out.anywhere = lost || out.cut;
     if let Some((base, rests)) = base {
         out.hypotheses = rests;
         for (out, write) in out.writes.iter_mut().zip(left.writes()) {

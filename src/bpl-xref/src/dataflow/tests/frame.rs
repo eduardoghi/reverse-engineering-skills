@@ -477,6 +477,7 @@ fn a_call_tells_what_its_summary_does() {
         esp: Some(-36),
         pops: Some(12),
         caller_frame: true,
+        anywhere: false,
         cut: false,
     };
     assert_eq!(calls, [call]);
@@ -507,6 +508,7 @@ fn a_constructor_opens_a_record_with_its_call() {
                 esp,
                 pops: None,
                 caller_frame: false,
+                anywhere: false,
                 cut: false,
             },
             EventKind::Write {
@@ -743,6 +745,7 @@ fn an_address_leaves_in_memory_in_other_state_and_in_a_call() {
         esp: Some(-36),
         pops: None,
         caller_frame: false,
+        anywhere: false,
         cut: false,
     };
     assert_eq!(events[3][2].kind, call);
