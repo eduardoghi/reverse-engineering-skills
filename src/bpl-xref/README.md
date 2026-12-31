@@ -800,6 +800,7 @@ at the function:
 | a constructor called with a class reference in EAX and 1 to 0x7F in DL | an object of that class, exact when the reference is |
 | the same with 0 in DL | what EAX had |
 | a constructor whose body was read and may give back something else (see Call effects) | none, and the answer names it |
+| a constructor of a class whose `NewInstance` is in the files and is not known to give an object of it | none |
 | in a class constructor, its call of `@ClassCreate` | an object of the class of the constructor or of one below it, supposing `plain-new-instance` |
 | the cast of `as`, unless its body was read and may give back something else or raises no error | an object of the class in EDX, or `nil` |
 | a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
@@ -852,9 +853,19 @@ a call only because it defines EAX, nor from the field that some other code writ
   it (`ObjectReader::with_places`). Zero stored there is `nil`. A place that may also have something
   else has no type, nor has one with another constant, an address of the frame or the value of an
   entry with something added. A `pop` is not followed.
-- A constructor calls the `NewInstance` of the class, which can be any routine and is not read. The
-  answer supposes `plain-new-instance` unless the slot of an exact class has the one of `TObject` or
-  of `TInterfacedObject`, by name or because it is the one of the class at the top of the line.
+- A constructor calls the `NewInstance` of the class, which can be any routine. The answer supposes
+  `plain-new-instance` unless the slot of an exact class has the one of `TObject` or of
+  `TInterfacedObject`, by name or because it is the one of the class at the top of the line.
+- The code of any other `NewInstance` of the files is read in a straight line, up to 64 instructions
+  and through four of them (`types/objects/allocators.rs`). It has to hand the class that it received
+  to one of those two, to `InitInstance`, known by its name or by its first bytes, or to another one
+  that does the same, and to give back what that gives. It may keep both in the first 16 dwords of
+  its frame, call a routine while the object and the addresses of the frame are only in registers
+  that it does not receive, and write in the object past its table. One that does anything else may
+  give an object of another class, so the constructor gives no type. For a class that is not exact
+  the ones of all the classes below it count too, and they are read once for each reader. One of a
+  module that was not given is not read, and neither is what the other routines do, which
+  `plain-new-instance` covers.
 - A load through `nil` fails, so what follows it has only the other alternatives, unless the offset
   is large enough to reach memory in use.
 - An exact class has no field past the size of its objects, and two published fields with different

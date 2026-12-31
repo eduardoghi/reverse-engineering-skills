@@ -45,7 +45,9 @@ listed! {
         /// check the class.
         PublishedField = "published-field",
         /// The `NewInstance` that a class overrides gives an object of that very
-        /// class, as those of the RTL do. Its code is not read.
+        /// class, as those of the RTL do. The code of one in the files is read,
+        /// and has to do it by all that is seen there. What the routines that it
+        /// calls do, and one of a module that was not given, is taken for granted.
         PlainNewInstance = "plain-new-instance",
         /// The exception frame that a class constructor unlinks at its end is the
         /// one that `ClassCreate` linked at its start, so every handler of the

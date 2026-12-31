@@ -1,6 +1,8 @@
 //! The rules over lists made by hand. Names are synthetic.
 
 use super::super::{Class, ConflictSide, Level, Missing};
+use super::allocators::STEP_WORK;
+use super::calls::PLAIN;
 use super::*;
 use crate::Limits;
 use crate::cfg::{CfgResource, UnresolvedReason, search_work, sort_work};
@@ -13,6 +15,7 @@ use crate::program::Supposition;
 use crate::rtti::section_work;
 use crate::symbols::{Relocations, TableState};
 use crate::values::{NotAnalyzed, Refusal};
+use crate::x86::Decoder;
 use crate::{PeView, test_alloc};
 
 /// The function of the lists that do not look at it.
@@ -265,12 +268,21 @@ fn jump(app: &mut Package, slot: u32) -> u32 {
     code
 }
 
+/// `before`, a call of `routine` and `after`.
+fn calling(app: &mut Package, before: &[u8], routine: u32, after: &[u8]) -> u32 {
+    let code = app.put(before);
+    let next = app.put(&[0xE8]) + 5;
+    app.put(&routine.wrapping_sub(next).to_le_bytes());
+    app.put(after);
+    code
+}
+
 /// `TObject`, `TOne`, `TTwo` below it, `TLeaf` below that, and `TOther`. Each
 /// has 0x20 bytes and the `NewInstance` of `TObject`, except `TOther`, whose
 /// is its own. `TOne` publishes a `TTwo` at 8 and `TTwo` a `TOne` at 0xC.
 fn classes(app: &mut Package) -> Classes {
     let plain = app.method();
-    let own = app.method();
+    let own = calling(app, &[], plain, &[0xC3]);
     let class = |app: &mut Package, name, parent, fields, allocator| {
         let class = app.class(ClassParts {
             name,
@@ -1950,6 +1962,445 @@ fn a_plain_allocator_is_not_supposed() {
     });
 }
 
+/// The type of a new object of a class below `TObject` whose `NewInstance` is what `write` gives, for
+/// the one of `TObject`.
+fn made_by(write: impl FnOnce(&mut Package, &Classes) -> u32) -> String {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    let create = app.method();
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    let own = write(&mut app, &made);
+    let class = app.class(ClassParts {
+        name: b"TBelow",
+        parent: made.root.cell,
+        inherited: &[0, 0, own],
+        ..ClassParts::default()
+    });
+    with_reader(&[app.build()], |mut reader| {
+        reader.last(&new(2, create, class.cell))
+    })
+}
+
+const MADE: &str = "=TBelow +declared-types +plain-new-instance";
+
+/// The first ones are what the compiler gives for an override that calls the inherited one and writes
+/// in the object, without and with a frame, and for one with memory of its own.
+#[test]
+fn an_allocator_that_gives_an_object_of_its_class_makes_one() {
+    let after = |before: &[u8], after: &[u8]| {
+        let (before, after) = (before.to_vec(), after.to_vec());
+        made_by(move |app, made| calling(app, &before, made.plain, &after))
+    };
+    let cases: [(&str, &[u8], &[u8]); 9] = [
+        ("only the call", &[], &[0xC3]),
+        // mov dword [eax+4], 1; ret
+        ("a field", &[], &[0xC7, 0x40, 4, 1, 0, 0, 0, 0xC3]),
+        (
+            "through a frame",
+            // push ebp; mov ebp, esp; add esp, -8; mov [ebp-4], eax; mov eax, [ebp-4]
+            &[
+                0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xF8, 0x89, 0x45, 0xFC, 0x8B, 0x45, 0xFC,
+            ],
+            // mov [ebp-8], eax; mov eax, [ebp-8]; mov dword [eax+8], 1; mov eax, [ebp-8]
+            // pop ecx; pop ecx; pop ebp; ret
+            &[
+                0x89, 0x45, 0xF8, 0x8B, 0x45, 0xF8, 0xC7, 0x40, 8, 1, 0, 0, 0, 0x8B, 0x45, 0xF8,
+                0x59, 0x59, 0x5D, 0xC3,
+            ],
+        ),
+        // push eax; mov eax, 7; pop eax
+        ("the class back", &[0x50, 0xB8, 7, 0, 0, 0, 0x58], &[0xC3]),
+        // mov ebx, eax; xor eax, eax; mov eax, ebx
+        ("by ebx", &[0x8B, 0xD8, 0x33, 0xC0, 0x8B, 0xC3], &[0xC3]),
+        // push ebx; mov ebx, eax; xor eax, eax; mov byte [ebx+4], 1; mov eax, ebx; pop ebx; ret
+        (
+            "the object by ebx",
+            &[0x53],
+            &[
+                0x8B, 0xD8, 0x33, 0xC0, 0xC6, 0x43, 4, 1, 0x8B, 0xC3, 0x5B, 0xC3,
+            ],
+        ),
+        // sub esp, 4; mov [esp], eax; add esp, 4
+        (
+            "by esp",
+            &[0x83, 0xEC, 4, 0x89, 0x04, 0x24, 0x83, 0xC4, 4],
+            &[0xC3],
+        ),
+        // mov ecx, [eax-28h]
+        ("the class read", &[0x8B, 0x48, 0xD8], &[0xC3]),
+        // xor edx, edx; xor ebx, ebx; nop
+        ("nothing of it", &[0x33, 0xD2, 0x33, 0xDB, 0x90], &[0xC3]),
+    ];
+    for (name, before, code) in cases {
+        assert_eq!(after(before, code), MADE, "{name}");
+    }
+    // `InitInstance` by its first bytes and by its name, by a jump and by a call, with the memory of
+    // another routine. push eax; mov eax, 7; the call; mov edx, eax; pop eax; the jump
+    let init = [
+        0x53, 0x56, 0x57, 0x89, 0xC3, 0x89, 0xD7, 0xAB, 0x8B, 0x4B, 0xD8, 0xC3,
+    ];
+    for named in [false, true] {
+        for jumps in [false, true] {
+            let seen = made_by(|app, _| {
+                let memory = app.method();
+                let init = app.put(if named { &init[..1] } else { &init });
+                if named {
+                    app.export("@System@TObject@InitInstance$qqrpv", init);
+                }
+                let before = [0x50, 0xB8, 7, 0, 0, 0];
+                let own = calling(app, &before, memory, &[0x8B, 0xD0, 0x58]);
+                match jumps {
+                    true => {
+                        let next = app.put(&[0xE9]) + 5;
+                        app.put(&init.wrapping_sub(next).to_le_bytes());
+                    }
+                    false => drop(calling(app, &[], init, &[0xC3])),
+                }
+                own
+            });
+            assert_eq!(seen, MADE, "{named} {jumps}");
+        }
+    }
+    // One of a module that was not given is not read.
+    let far = |name| {
+        made_by(|app, _| {
+            let slot = app.import("far.bpl", name);
+            let stub = jump(app, slot);
+            calling(app, &[], stub, &[0xC3])
+        })
+    };
+    assert_eq!(far("@Unit@TOther@NewInstance$qqrv"), MADE);
+    assert_eq!(far("@System@TObject@InitInstance$qqrpv"), MADE);
+    assert_eq!(far("@Unit@TOther@Run$qqrv"), "NoResult");
+}
+
+/// The two of the RTL that make objects of the class are told by their names too.
+#[test]
+fn an_allocator_with_the_name_of_a_plain_one_makes_one() {
+    for name in PLAIN {
+        let seen = made_by(|app, _| {
+            let code = app.method();
+            app.export(std::str::from_utf8(name).unwrap(), code);
+            code
+        });
+        assert_eq!(seen, "=TBelow +declared-types", "{name:?}");
+    }
+}
+
+/// Each one does what no common one does with the class, the object or the frame.
+#[test]
+fn an_allocator_that_may_give_something_else_makes_nothing() {
+    let after = |before: &[u8], after: &[u8]| {
+        let (before, after) = (before.to_vec(), after.to_vec());
+        made_by(move |app, made| calling(app, &before, made.plain, &after))
+    };
+    let cases: [(&str, &[u8], &[u8]); 23] = [
+        // push eax; push ecx; mov eax, [esp+2]; the call; pop ecx; pop ecx; ret
+        (
+            "between two words",
+            &[0x50, 0x51, 0x8B, 0x44, 0x24, 2],
+            &[0x59, 0x59, 0xC3],
+        ),
+        // push cx; the call; add esp, 4; ret
+        ("half a word", &[0x66, 0x51], &[0x83, 0xC4, 4, 0xC3]),
+        // push ecx; mov byte [esp], 1; pop ecx
+        (
+            "a byte of the frame",
+            &[0x51, 0xC6, 0x04, 0x24, 1, 0x59],
+            &[0xC3],
+        ),
+        // cli
+        ("for the system", &[0xFA], &[0xC3]),
+        // xchg ecx, esp; xchg ecx, esp
+        ("another stack", &[0x87, 0xCC, 0x87, 0xCC], &[0xC3]),
+        // xor eax, eax
+        ("of no class", &[0x33, 0xC0], &[0xC3]),
+        // mov eax, [eax-24h]
+        ("of the class above", &[0x8B, 0x40, 0xDC], &[0xC3]),
+        // mov eax, ecx; ret
+        ("gives something else", &[], &[0x8B, 0xC1, 0xC3]),
+        // mov ebx, eax; xor ebx, ebx; mov eax, ebx; ret
+        (
+            "gives what is lost",
+            &[],
+            &[0x8B, 0xD8, 0x33, 0xDB, 0x8B, 0xC3, 0xC3],
+        ),
+        // mov al, 1; ret
+        ("gives a part of it", &[], &[0xB0, 1, 0xC3]),
+        // mov dword [eax], 1; ret
+        ("another table", &[], &[0xC7, 0, 1, 0, 0, 0, 0xC3]),
+        // mov byte [eax+3], 1; ret
+        ("a part of the table", &[], &[0xC6, 0x40, 3, 1, 0xC3]),
+        // mov dword [eax-1], 1; ret
+        (
+            "before the object",
+            &[],
+            &[0xC7, 0x40, 0xFF, 1, 0, 0, 0, 0xC3],
+        ),
+        // mov dword [eax+edx+4], 1; ret
+        ("by an index", &[], &[0xC7, 0x44, 0x10, 4, 1, 0, 0, 0, 0xC3]),
+        // add dword [eax], 4; ret
+        ("adds to the table", &[], &[0x83, 0, 4, 0xC3]),
+        // mov edi, eax; stosd; ret
+        ("by a string", &[], &[0x8B, 0xF8, 0xAB, 0x8B, 0xC7, 0xC3]),
+        // test eax, eax; je to the ret; ret
+        ("two ways", &[], &[0x85, 0xC0, 0x74, 0, 0xC3]),
+        // push ebx; ret
+        ("returns elsewhere", &[], &[0x53, 0xC3]),
+        // mov [esp], ecx; ret
+        ("changes the return", &[], &[0x89, 0x0C, 0x24, 0xC3]),
+        // push eax; pop ecx; the call; mov eax, [esp-4]; ret
+        (
+            "below the stack",
+            &[0x50, 0x59],
+            &[0x8B, 0x44, 0x24, 0xFC, 0xC3],
+        ),
+        // push eax; mov byte [esp], 1; pop eax
+        (
+            "a part of the word",
+            &[0x50, 0xC6, 0x04, 0x24, 1, 0x58],
+            &[0xC3],
+        ),
+        // mov eax, fs:[eax]
+        ("by a segment", &[0x64, 0x8B, 0], &[0xC3]),
+        // mov dword fs:[eax+4], 1; ret
+        (
+            "in a segment",
+            &[],
+            &[0x64, 0xC7, 0x40, 4, 1, 0, 0, 0, 0xC3],
+        ),
+    ];
+    for (name, before, code) in cases {
+        assert_eq!(after(before, code), "NoResult", "{name}");
+    }
+    assert_eq!(made_by(|app, _| app.method()), "NoResult");
+    // A second object of what a call left in ECX, or in EAX.
+    let left = |first: fn(&mut Package, &Classes) -> u32, before: &[u8], between: &[u8]| {
+        made_by(|app, made| {
+            let first = first(app, made);
+            let own = calling(app, before, first, between);
+            calling(app, &[], made.plain, &[0xC3]);
+            own
+        })
+    };
+    // mov ecx, eax; the call; mov eax, ecx
+    assert_eq!(
+        left(|_, made| made.plain, &[0x8B, 0xC8], &[0x8B, 0xC1]),
+        "NoResult"
+    );
+    assert_eq!(left(|app, _| app.method(), &[], &[]), "NoResult");
+    // push eax; the call; pop eax
+    assert_eq!(left(|app, _| app.method(), &[0x50], &[0x58]), MADE);
+    // A jump to a routine that makes none, and one with no class for the one that makes it.
+    let jumping = |before: &[u8], makes: bool| {
+        made_by(|app, made| {
+            let to = if makes { made.plain } else { app.method() };
+            let own = app.put(before);
+            let next = app.put(&[0xE9]) + 5;
+            app.put(&to.wrapping_sub(next).to_le_bytes());
+            own
+        })
+    };
+    assert_eq!(jumping(&[], true), MADE);
+    assert_eq!(jumping(&[], false), "NoResult");
+    // xor eax, eax
+    assert_eq!(jumping(&[0x33, 0xC0], true), "NoResult");
+    // Another routine that receives the object, or an address of the frame, can change it. After
+    // mov ebx, eax there is nothing, mov edx, esp; mov eax, ecx, or push eax before it and
+    // mov eax, ecx after it. What the routine leaves in EBX comes back.
+    let given: [&[u8]; 3] = [
+        &[0x8B, 0xD8],
+        &[0x8B, 0xD8, 0x8B, 0xD4, 0x8B, 0xC1],
+        &[0x50, 0x8B, 0xD8, 0x8B, 0xC1],
+    ];
+    for hands in given {
+        let seen = made_by(|app, made| {
+            let other = app.method();
+            let own = calling(app, &[], made.plain, hands);
+            // mov eax, ebx; pop ecx when the object is there; ret
+            let last: &[u8] = match hands[0] {
+                0x50 => &[0x8B, 0xC3, 0x59, 0xC3],
+                _ => &[0x8B, 0xC3, 0xC3],
+            };
+            calling(app, &[], other, last);
+            own
+        });
+        assert_eq!(seen, "NoResult", "{hands:02X?}");
+    }
+    // push eax; pop ecx; mov ebx, eax; xor eax, eax; xor ecx, ecx, which leaves the object only below
+    // the stack
+    let seen = made_by(|app, made| {
+        let other = app.method();
+        let hands = [0x50, 0x59, 0x8B, 0xD8, 0x33, 0xC0, 0x33, 0xC9];
+        let own = calling(app, &[], made.plain, &hands);
+        calling(app, &[], other, &[0x8B, 0xC3, 0xC3]);
+        own
+    });
+    assert_eq!(seen, MADE);
+    // The same without any of them.
+    let seen = made_by(|app, made| {
+        let other = app.method();
+        let own = calling(app, &[], made.plain, &[0x8B, 0xD8, 0x8B, 0xC1]);
+        calling(app, &[], other, &[0x8B, 0xC3, 0xC3]);
+        own
+    });
+    assert_eq!(seen, MADE);
+}
+
+/// What is read has an end, and an allocator past it is one that is not known.
+#[test]
+fn an_allocator_is_read_up_to_its_limits() {
+    let padded = |more: usize| {
+        made_by(|app, made| {
+            let before = vec![0x90; more];
+            calling(app, &before, made.plain, &[0xC3])
+        })
+    };
+    // The call and the return.
+    assert_eq!(padded(62), MADE);
+    assert_eq!(padded(63), "NoResult");
+    let chain = |more: usize| {
+        made_by(|app, made| (0..more).fold(made.plain, |to, _| calling(app, &[], to, &[0xC3])))
+    };
+    assert_eq!(chain(4), MADE);
+    assert_eq!(chain(5), "NoResult");
+    // push ecx and pop ecx, as many times
+    let deep = |more: usize| {
+        made_by(|app, made| {
+            calling(
+                app,
+                &vec![0x51; more],
+                made.plain,
+                &[&vec![0x59; more][..], &[0xC3]].concat(),
+            )
+        })
+    };
+    assert_eq!(deep(16), MADE);
+    assert_eq!(deep(17), "NoResult");
+    // One that calls itself gives nothing.
+    let seen = made_by(|app, _| app.put(&[0xE8, 0xFB, 0xFF, 0xFF, 0xFF, 0xC3]));
+    assert_eq!(seen, "NoResult");
+}
+
+/// An object of a class or of one below it can be of any of those. A class next to it says nothing.
+#[test]
+fn an_object_of_a_class_that_is_not_exact_can_be_by_any_allocator_below() {
+    let shown = |odd_at: usize| {
+        let mut app = Package::new("app.bpl");
+        let made = classes(&mut app);
+        let create = app.method();
+        app.export("@Unit@TOne@$bctr$qqrv", create);
+        let odd = app.method();
+        app.export("@Unit@TOne@", made.one.vmt);
+        let run = app.method();
+        app.export("@Unit@TOne@Run$qqrv", run);
+        let parent = [made.root, made.one, made.leaf][odd_at].cell;
+        app.class(ClassParts {
+            name: b"TOdd",
+            parent,
+            inherited: &[0, 0, odd],
+            ..ClassParts::default()
+        });
+        with_reader(&[app.build()], |mut reader| {
+            // The class of the object that the method received, and that class itself.
+            let class = [(1, load(entry(EAX), 0)), new(3, create, made.one.cell)[0]];
+            let below = call(create, from(&[1]), flagged(&[1]));
+            let exact = call(create, from(&[2]), flagged(&[1]));
+            [below, exact].map(|object| {
+                let origins = [&class[..], &[(3, object)]].concat();
+                reader.answer(&list(run, &[from(&[3])], &origins))
+            })
+        })
+    };
+    let exact = "=TOne +declared-types";
+    let below = "TOne +declared-types +plain-new-instance";
+    assert_eq!(shown(0), [below, exact]);
+    for at in [1, 2] {
+        assert_eq!(shown(at), ["NoResult", exact]);
+    }
+}
+
+/// The allocators of all the classes are read once, however many objects are asked about.
+#[test]
+fn the_allocators_are_read_once() {
+    let paid = |more: u32, are_odd: bool| {
+        let mut app = Package::new("app.bpl");
+        let made = classes(&mut app);
+        let create = app.method();
+        app.export("@Unit@TOne@$bctr$qqrv", create);
+        app.export("@Unit@TOne@", made.one.vmt);
+        let own = if are_odd { app.method() } else { made.plain };
+        let run = app.method();
+        app.export("@Unit@TOne@Run$qqrv", run);
+        for _ in 0..more {
+            app.class(ClassParts {
+                name: b"TMany",
+                parent: made.other.cell,
+                inherited: &[0, 0, own],
+                ..ClassParts::default()
+            });
+        }
+        with_reader(&[app.build()], |mut reader| {
+            let class = (1, load(entry(EAX), 0));
+            let object = (2, call(create, from(&[1]), flagged(&[1])));
+            let trace = list(run, &[from(&[2])], &[class, object]);
+            [(); 2].map(|()| {
+                let mut budget = Budget::default();
+                crate::LOOKED.set(0);
+                reader.objects.read(0, &trace, &mut budget).unwrap();
+                assert!(crate::LOOKED.get() <= budget.used().work);
+                budget.used().work
+            })
+        })
+    };
+    let ([first, again], [many, many_again]) = (paid(100, false), paid(1000, false));
+    assert!(many > first + 900, "{first} {many}");
+    assert!(many < 12 * first, "{first} {many}");
+    assert_eq!(again, many_again);
+    // Each one that is odd is looked at for every object.
+    let ([_, few], [_, more]) = (paid(100, true), paid(1000, true));
+    assert!(more >= few + 900, "{few} {more}");
+}
+
+/// Every instruction is paid for as it is decoded and as it is followed.
+#[test]
+fn an_allocator_pays_for_its_instructions() {
+    let paid = |more: usize| {
+        let mut app = Package::new("app.bpl");
+        let made = classes(&mut app);
+        let create = app.method();
+        app.export("@Unit@TOne@$bctr$qqrv", create);
+        let own = calling(&mut app, &vec![0x90; more], made.plain, &[0xC3]);
+        let class = app.class(ClassParts {
+            name: b"TBelow",
+            parent: made.root.cell,
+            inherited: &[0, 0, own],
+            ..ClassParts::default()
+        });
+        with_reader(&[app.build()], |mut reader| {
+            let trace = list(FUNCTION, &[from(&[2])], &new(2, create, class.cell));
+            let mut budget = Budget::default();
+            reader.objects.read(0, &trace, &mut budget).unwrap();
+            budget.used().work
+        })
+    };
+    let decoded = |count: u32| {
+        let mut app = Package::new("app.bpl");
+        let code = app.put(&[0x90; 32]);
+        let file = app.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&file, &mut budget).unwrap();
+        let mut decoder = Decoder::new(&view, &mut budget).unwrap();
+        for at in 0..count {
+            let at = Va((code + at).into());
+            decoder.decode(at, &mut budget).unwrap();
+        }
+        budget.used().work
+    };
+    let one = decoded(32) - decoded(31);
+    assert_eq!(paid(40) - paid(8), 32 * (one + STEP_WORK));
+}
+
 /// A constructor that keeps what it receives gives back nil for nil, and one that shows something else
 /// does not.
 #[test]
@@ -2415,7 +2866,8 @@ fn a_name_is_read_once(jumps: bool) {
             (paid, reader.answer(&trace))
         });
         let [([_, short], _), ([first, again], other), (_, made)] = paid;
-        assert_eq!(again, short);
+        // The search for one of the two may pass by the other in each of the 50 calls.
+        assert!(again.abs_diff(short) <= 50, "{again} {short}");
         let name = long.len() as u64;
         assert!((again + name..again + 6 * name).contains(&first), "{first}");
         assert_eq!([other, made], ["NoResult", "=TOne +declared-types"]);

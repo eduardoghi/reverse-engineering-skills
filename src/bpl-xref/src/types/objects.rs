@@ -28,6 +28,7 @@ use crate::values::{AskedValue, Trace, doubt};
 use crate::{Budget, Result, Rva, Va};
 use iced_x86::Register;
 
+mod allocators;
 mod answers;
 mod calls;
 mod kept;
@@ -37,6 +38,7 @@ mod tests;
 mod variables;
 mod writes;
 
+use allocators::Allocators;
 use answers::{Answers, Id};
 pub(super) use calls::Role;
 pub use kept::Passed;
@@ -55,6 +57,7 @@ pub struct ObjectReader<'w, 's, 'a> {
     entries: EntryReader<'w, 's, 'a>,
     fields: Fields,
     routines: Routines,
+    allocators: Allocators,
     variables: Variables<'a>,
     past: Option<(HypothesisSet, ProgramSet)>,
     answers: Answers,
@@ -191,6 +194,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             entries: EntryReader::new(classes, methods, budget)?,
             fields: Fields::new(classes, budget)?,
             routines: Routines::default(),
+            allocators: Allocators::default(),
             variables: Variables::default(),
             past: None,
             answers: Answers::default(),

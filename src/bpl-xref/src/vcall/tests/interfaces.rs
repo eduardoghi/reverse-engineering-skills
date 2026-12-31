@@ -1542,7 +1542,7 @@ fn the_costs_of_the_objects_of_constructors() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [85_609, 59_794]
+        [86_111, 59_794]
     );
 }
 

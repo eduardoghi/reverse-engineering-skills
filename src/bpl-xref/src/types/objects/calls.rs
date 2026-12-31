@@ -25,7 +25,7 @@ pub(in crate::types) enum Role {
 /// Where the slot of `NewInstance` is, in every layout.
 const NEW_INSTANCE: i64 = -0xC;
 
-const PLAIN: [&[u8]; 2] = [
+pub(super) const PLAIN: [&[u8]; 2] = [
     b"@System@TObject@NewInstance$qqrv",
     b"@System@TInterfacedObject@NewInstance$qqrv",
 ];
@@ -106,8 +106,11 @@ impl ObjectReader<'_, '_, '_> {
             match *alt {
                 Alt::Meta { class, .. } => {
                     let exact = false;
-                    let supposed = self.new_instance(class, exact, budget)?;
-                    made.proven(Type::of(Alt::Instance { class, exact }), supposed);
+                    let object = Type::of(Alt::Instance { class, exact });
+                    match self.new_instance(class, exact, budget)? {
+                        Some(supposed) => made.proven(object, supposed),
+                        None => made.stop(Unknown::NoResult),
+                    }
                 }
                 Alt::Instance { .. } => made.proven(Type::of(*alt), ProgramSet::EMPTY),
                 _ => made.stop(Unknown::NotAnObject),
@@ -175,7 +178,10 @@ impl ObjectReader<'_, '_, '_> {
                 }
                 (Role::Constructor(_), Alt::Meta { class, exact }, Some(Flag::Create)) => {
                     let object = Type::of(Alt::Instance { class, exact });
-                    made.proven(object, self.new_instance(class, exact, budget)?);
+                    match self.new_instance(class, exact, budget)? {
+                        Some(supposed) => made.proven(object, supposed),
+                        None => made.stop(Unknown::NoResult),
+                    }
                 }
                 (Role::Constructor(_), Alt::Instance { .. }, Some(Flag::Keep)) => {
                     made.proven(Type::of(*alt), ProgramSet::EMPTY);
@@ -197,12 +203,28 @@ impl ObjectReader<'_, '_, '_> {
         Ok(())
     }
 
-    /// What it supposes that a new object of `class` is of that class.
-    fn new_instance(&self, class: Class, exact: bool, budget: &mut Budget) -> Result<ProgramSet> {
-        let supposed = ProgramSet::of(Supposition::PlainNewInstance);
-        let (Class::Known(class), true) = (class, exact) else {
-            return Ok(supposed);
+    /// What it supposes that a new object of `class` is of that class. `None` when the code of its
+    /// `NewInstance` is in the files and is not known to give one.
+    fn new_instance(
+        &mut self,
+        class: Class,
+        exact: bool,
+        budget: &mut Budget,
+    ) -> Result<Option<ProgramSet>> {
+        let Class::Known(class) = class else {
+            return Ok(Some(ProgramSet::of(Supposition::PlainNewInstance)));
         };
+        if self.has_odd_allocator(class, exact, budget)? {
+            return Ok(None);
+        }
+        self.supposed_of(class, exact, budget).map(Some)
+    }
+
+    fn supposed_of(&self, class: ClassId, exact: bool, budget: &mut Budget) -> Result<ProgramSet> {
+        let supposed = ProgramSet::of(Supposition::PlainNewInstance);
+        if !exact {
+            return Ok(supposed);
+        }
         let classes = self.classes();
         let Some(own) = self.allocator(class, budget)? else {
             return Ok(supposed);
@@ -233,7 +255,11 @@ impl ObjectReader<'_, '_, '_> {
     }
 
     /// The routine of the slot of `NewInstance` of `class`.
-    fn allocator(&self, class: ClassId, budget: &mut Budget) -> Result<Option<CellTarget<'_>>> {
+    pub(super) fn allocator(
+        &self,
+        class: ClassId,
+        budget: &mut Budget,
+    ) -> Result<Option<CellTarget<'_>>> {
         let set = self.classes().set();
         let ImageVa { image, va } = self.classes().vmt(class);
         let Some(slot) = va.0.checked_add_signed(NEW_INSTANCE) else {
