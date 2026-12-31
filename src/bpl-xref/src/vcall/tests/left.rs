@@ -219,6 +219,29 @@ fn a_number_left_by_an_unknown_stack_pointer_leaves_nothing_supposed() {
     assert_ne!(seen.level, "conditional");
 }
 
+/// A write in a variable of the module or in the block of the thread is in no frame, so it does not
+/// hide the number that the routine left before it. One that may be anywhere does.
+#[test]
+fn a_write_out_of_every_frame_hides_no_number() {
+    let mut store = stores([(KEPT, 5)]);
+    store.pop();
+    let cell = 0x40_1000_u32.to_le_bytes();
+    let global = [&[0xc7, 0x05][..], &cell, &[6, 0, 0, 0]].concat(); // mov dword [cell], 6
+    let by_ecx = [&[0xb9][..], &cell, &[0x89, 0x11]].concat(); // mov ecx, cell; mov [ecx], edx
+    // xor ecx, ecx; mov fs:[ecx+14h], edx
+    let thread = vec![0x31, 0xc9, 0x64, 0x89, 0x51, 0x14];
+    let foreign = vec![0x89, 0x11]; // mov [ecx], edx
+    for (code, level) in [
+        (global, "candidate"),
+        (by_ecx, "candidate"),
+        (thread, "candidate"),
+        (foreign, "conditional"),
+    ] {
+        let (seen, text, cut) = after(&[&store[..], &code, &[0xc3]].concat());
+        assert_eq!((seen.level, cut), (level, 0), "{code:02x?} {text}");
+    }
+}
+
 /// A routine with an exception frame whose handler never returns, before which it leaves
 /// a number. The handler goes by `stub`, and `rest` puts what is after that.
 fn protected(package: &mut Package, stub: &str, rest: &dyn Fn(&mut Package)) -> u32 {
@@ -253,6 +276,17 @@ fn protected(package: &mut Package, stub: &str, rest: &dyn Fn(&mut Package)) -> 
     start
 }
 
+/// The write that closes an exception frame is in the block of the thread, so it hides nothing.
+#[test]
+fn the_end_of_an_exception_frame_hides_no_number() {
+    let kept = |routine, _: &Passing| vec![ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
+    let any = "@System@@HandleAnyException$qqrv";
+    let routine: Routine<'_> = &|package| protected(package, any, &|_| ());
+    let (seen, text, cut) = calling(routine, &kept);
+    assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
+    assert!(text.contains(" left another value in the frame"), "{text}");
+}
+
 /// A table of an `on` with more entries than one may have leaves the frame of a routine unknown, so
 /// nothing shows that it returns without a frame linked, and the answer says why.
 #[test]
@@ -271,7 +305,7 @@ fn an_answer_says_that_a_limit_hides_whether_a_callee_links_a_frame() {
         calling(&|package| protected(package, any, &table), &kept)
     };
     let (seen, text, cut) = on(MAX_ON_ENTRIES);
-    assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
+    assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
     let (seen, text, cut) = on(MAX_ON_ENTRIES + 1);
     assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
     assert!(text.contains("quota Edges"), "{text}");

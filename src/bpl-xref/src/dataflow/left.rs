@@ -9,7 +9,7 @@
 //! not told by the same register or argument, one of other than a whole dword, one that may not
 //! happen and one of a value that is not known, so a body that puts back what was there leaves
 //! nothing. An address or a value that holds only under a hypothesis is not known. The frame of
-//! the body is another place.
+//! the body, the variables of the module and the block of the thread are other places.
 //!
 //! # In the frame of the caller
 //!
@@ -430,6 +430,13 @@ fn touch(state: &State, op: &Op, block: u32, sets: &Sets) -> Option<Touch> {
         }
         _ => return Some(anywhere),
     };
+    // No caller has the frame in the block of the thread.
+    if let (Spot::Thread(at), rests) = transfer::place(state, mem, sets)
+        && transfer::thread_block(at, mem.size)
+        && rests.is_empty()
+    {
+        return None;
+    }
     let known = transfer::address(state, mem, sets).filter(|(_, rests)| rests.is_empty());
     let Some((address, _)) = known else {
         return Some(anywhere);
@@ -444,6 +451,9 @@ fn touch(state: &State, op: &Op, block: u32, sets: &Sets) -> Option<Touch> {
         }
         Kind::Entry { reg, delta } if reg != ESP || delta >= 4 => (Received::Register(reg), delta),
         Kind::Arg { offset, delta } => (Received::Argument(offset), delta),
+        // A variable of the module, which is no place of a frame, and a caller only reads the places
+        // that fall in its own.
+        Kind::Const(_) => return None,
         _ => return Some(anywhere),
     };
     let value = match src {
