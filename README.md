@@ -134,7 +134,8 @@ There are two repositories:
   development happens. It has the source, the tests, the issues and the pull requests, and no executables.
 - [reverse-engineering-skills-dist](https://github.com/eduardoghi/reverse-engineering-skills-dist) only holds the
   releases. Each one has the plugin as it was in a commit of the development repository, plus the executables of
-  `go-inspect` and `ue-locres` for Linux and Windows on x86-64. Nothing is developed there.
+  `go-inspect` for Linux and Windows on x86-64, and those of `ue-locres` from the first release that runs it in Rust.
+  Nothing is developed there.
 
 Install the plugin from the release repository, as below. A copy that was installed from the address of the
 development repository still works and gets the same releases with the same update commands, so there is no need to
@@ -240,9 +241,9 @@ rate, in the assembly of one game. It was studied before `AuditTimestep.java` wa
 
 ### ue-locres
 
-`ue-locres` is a compiled program, with its source in `src/ue-locres`, a Rust crate without dependencies. A release of
-the plugin has it for Linux and Windows on x86-64. In a clone, build it with `rustup`, and again when its source
-changes, because an old one is refused:
+`ue-locres` is a compiled program, with its source in `src/ue-locres`, a Rust crate without dependencies. The plugin
+has it for Linux and Windows on x86-64 from the first release that runs it in Rust, and an older installed copy has the
+version in Python. In a clone, build it with `rustup`, and again when its source changes, because an old one is refused:
 
 ```sh
 python3 src/native/build.py ue-locres
