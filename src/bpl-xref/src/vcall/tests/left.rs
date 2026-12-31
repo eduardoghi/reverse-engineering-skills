@@ -119,6 +119,64 @@ fn a_number_that_a_routine_leaves_in_the_frame_of_its_caller_takes_the_class_awa
     }
 }
 
+/// `push ebp; pop eax; mov dword [eax-8], 5; ret`, by the EBP that the routine receives.
+const BY_EBP: &[u8] = &[0x55, 0x58, 0xc7, 0x40, 0xf8, 5, 0, 0, 0, 0xc3];
+
+/// A routine that writes by an address that rests on the convention of an earlier call leaves its
+/// number there under that name, as a store of the function itself does. The answer says it, and is
+/// the same when it is asked with the one of another call, that rests on less.
+#[test]
+fn a_number_left_under_a_hypothesis_takes_the_class_away_and_says_it() {
+    let step = "under abi-assumed, the call at";
+    let denied = |(seen, text, cut): (Seen, String, u64)| {
+        assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
+        assert_eq!(seen.missing, ["object-type"]);
+        assert!(text.contains(step), "{text}");
+    };
+    denied(around(&[UNKNOWN_CALL], BY_EBP, &[]));
+    let (_, text, _) = after(BY_EBP);
+    assert!(text.contains("left another value"), "{text}");
+    assert!(!text.contains("under "), "{text}");
+    // mov dword [ebp-8], 5, by the function itself
+    let own = Bytes(&[0xc7, 0x45, 0xf8, 5, 0, 0, 0]);
+    let (seen, ..) = around(&[UNKNOWN_CALL], &[0xc3], &[own]);
+    assert_eq!(seen.level, "candidate");
+    // mov dword [eax-0Ch], 5, which takes nothing
+    let mut near = BY_EBP.to_vec();
+    near[4] = 0xf4;
+    let (seen, text, _) = around(&[UNKNOWN_CALL], &near, &[]);
+    assert_eq!(seen.level, "conditional", "{text}");
+
+    // by the ESP that a routine with a call gives back
+    for (at, level) in [(KEPT, "candidate"), (KEPT - 4, "conditional")] {
+        let mut made = Passing::new();
+        let (first, _) = made.unnamed(&[UNKNOWN_CALL, RET]);
+        let (routine, _) = made.unnamed(&[Bytes(&stores([(at, 5)]))]);
+        let calls = [ENTER, KEEP, Call(first), Call(routine)];
+        let (start, site) = made.unnamed(&[&calls[..], &[TAKE, TABLE, BY_EDX, LEAVE]].concat());
+        let (seen, text, _) = answer(made, start, site);
+        assert_eq!(seen.level, level, "{text}");
+        assert_eq!(text.contains(step), at == KEPT, "{text}");
+    }
+
+    let mut made = Passing::new();
+    let (routine, _) = made.unnamed(&[Bytes(BY_EBP)]);
+    let first = [ENTER, KEEP, TAKE, TABLE, BY_EDX];
+    let second = [Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
+    let (start, last) = made.unnamed(&[&first[..], &second].concat());
+    // after the 14 bytes of the first four pieces
+    let sites = [start + 14, last];
+    made.passes(made.app.leaf, start);
+    let file = made.app.package.build();
+    let options = VcallOptions::default();
+    let together = ask(&[&file], &sites, &options).answers;
+    let together: Vec<Seen> = together.into_iter().map(Result::unwrap).collect();
+    let apart = sites.map(|site| one(&[&file], site, &options));
+    assert_eq!(together, apart);
+    let levels = apart.map(|seen| seen.level);
+    assert_eq!(levels, ["conditional", "candidate"]);
+}
+
 /// A routine that calls nothing and leaves ESP where nobody can tell may leave it over the frame of
 /// its caller, where the caller writes next. That takes away only what a write by the stack may
 /// change.

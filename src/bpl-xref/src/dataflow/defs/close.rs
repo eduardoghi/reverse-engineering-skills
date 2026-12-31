@@ -131,7 +131,7 @@ pub enum Unfollowed {
     Unread(Exhaustion),
     /// It came from a place of the frame where the callee of the call at the address left another
     /// value.
-    Left(Va),
+    Left(Va, HypothesisSet),
     /// It was loaded through an index, a segment or an address of another size, or it is not a
     /// whole dword.
     Address,
@@ -195,8 +195,8 @@ enum Position {
         reach: HypothesisSet,
         program: ProgramSet,
     },
-    /// What the callee of the call at the address left.
-    Left(Va),
+    /// What the callee of the call at the address left, in a place that rests on these hypotheses.
+    Left(Va, HypothesisSet),
     /// Something else too, or nothing says what.
     Other,
     Stopped(Exhaustion),
@@ -541,7 +541,7 @@ impl Read<'_> {
         for &(at, op) in &lost {
             let origin = match past.positions.find(op, meter)? {
                 Some(Position::Stopped(cause)) => Origin::Unfollowed(Unfollowed::Unread(cause)),
-                Some(Position::Left(at)) => Origin::Unfollowed(Unfollowed::Left(at)),
+                Some(Position::Left(at, rests)) => Origin::Unfollowed(Unfollowed::Left(at, rests)),
                 Some(Position::Stored {
                     from,
                     stores,
@@ -939,7 +939,10 @@ impl Position {
                     count += 1;
                 }
                 Leaf::Local(LocalSite::Stored(_, StoredFrom::Constant(0))) => nil = true,
-                Leaf::Local(LocalSite::Left(at)) => return Position::Left(at),
+                Leaf::Local(LocalSite::Left(at, rests)) => {
+                    let at = Va(u64::from(at));
+                    return Position::Left(at, HypothesisSet::from_bits(rests));
+                }
                 Leaf::Local(LocalSite::Cut(_)) => {
                     return Position::Stopped(Exhaustion::Cfg(CfgResource::Dataflow));
                 }

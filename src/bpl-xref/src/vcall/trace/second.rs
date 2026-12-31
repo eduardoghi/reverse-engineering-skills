@@ -20,7 +20,7 @@ use crate::sorting::sort_by_key;
 use crate::types::ObjectReader;
 use crate::vcall::passed::{self, Needs, Said};
 use crate::vcall::write::step_bytes;
-use crate::vcall::{VcallOptions, analysis_quota};
+use crate::vcall::{Assumptions, VcallOptions, analysis_quota};
 use crate::{Budget, Error, Va};
 
 // The searches for the answer of a call, to be compared with what is paid.
@@ -353,9 +353,18 @@ impl Second {
                     self.sites[one.at].1 = Outcome::Told((start, end));
                     continue;
                 }
-                Needs::Left(call) => {
+                Needs::Left(call, rests) => {
+                    let rests = Assumptions {
+                        values: rests,
+                        ..Assumptions::default()
+                    };
+                    let under = match rests.is_empty() {
+                        true => String::new(),
+                        false => format!("under {}, ", super::joined(rests.names())),
+                    };
                     let text = format!(
-                        "the call at 0x{:08x} left another value in the frame, where the object was",
+                        "{under}the call at 0x{:08x} left another value in the frame, where the \
+                         object was",
                         call.0
                     );
                     let text = tracer.trace.push_text(&text, analysis.budget())?;

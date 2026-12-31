@@ -976,8 +976,8 @@ impl Reader<'_> {
                     },
                 );
                 for one in left.writes.into_iter().flatten() {
-                    let (at, none) = (Spot::At(one.at), HypothesisSet::EMPTY);
-                    self.write(at, 4, Written::Changed, false, state, none);
+                    let (at, rests) = (Spot::At(one.at), left.hypotheses);
+                    self.write(at, 4, Written::Changed, false, state, rests);
                 }
                 if summary.stack == StackDelta::LinksFrame {
                     let sets = cx.arena.sets();

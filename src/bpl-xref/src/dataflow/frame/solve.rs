@@ -76,8 +76,10 @@ pub(crate) enum LocalSite {
     HandlerEntry(Va),
     /// The instruction at the address wrote the four bytes.
     Stored(Va, StoredFrom),
-    /// The callee of the call at the address left another value there ([`crate::dataflow::left`]).
-    Left(Va),
+    /// The callee of the call at the address left another value there ([`crate::dataflow::left`]),
+    /// where the place rests on the hypotheses of these bits. The address has 32 bits, as the ones
+    /// of the files, so that this variant is no larger than the others.
+    Left(u32, u8),
     /// The callee of the call at the address may have changed it, in a place that a ceiling left out
     /// of its summary.
     Cut(Va),
@@ -428,7 +430,9 @@ impl<'a> Frame<'a> {
                         Written::Register(reg) => StoredFrom::Register(reg),
                         Written::Constant(value) => StoredFrom::Constant(value),
                         Written::Loaded => StoredFrom::Memory,
-                        Written::Changed if calls => return LocalSite::Left(at),
+                        Written::Changed if calls => {
+                            return LocalSite::Left(at.0 as u32, event.hypotheses.bits());
+                        }
                         Written::Changed => return site,
                     };
                     return if stored {

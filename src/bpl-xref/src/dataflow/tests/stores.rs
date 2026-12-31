@@ -3,6 +3,7 @@
 use super::super::domain::{self, EAX, EBP, EBX, ECX, EDX, ESI, ESP, Kind, OriginKind, Value};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
+use super::super::left::{Left, Received, Write};
 use super::super::state::State;
 use super::super::transfer;
 use super::lattice::op;
@@ -510,4 +511,66 @@ fn a_destroyed_register_may_hold_its_old_value() {
         }
         assert!(state.slot(1, &keys).may_be_frame(), "{reg}");
     }
+}
+
+/// What a callee leaves by an address that rests on a hypothesis is a store under it, when every
+/// position rests on the same after the call. By an address that rests on anything else it leaves
+/// nothing.
+#[test]
+fn what_a_callee_leaves_lists_what_its_address_rests_on() {
+    let keys = [-12, -10, -4];
+    let write = Write {
+        disp: 0,
+        value: Some(5),
+    };
+    let left = Left::of(Received::Register(EBP), &[write], false);
+    let shared = HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame);
+    for (rests, number) in [
+        (HypothesisSet::EMPTY, true),
+        (shared, true),
+        (MEASURED, true),
+        (BODY, false),
+        (HypothesisSet::of(Hypothesis::NoAlias), false),
+    ] {
+        let mut state = State::entry();
+        state.regs[usize::from(ESP)] = Value::entry(ESP, -16);
+        state.regs[usize::from(EBP)] = Value::entry(ESP, -12).assuming(rests);
+        for (index, value) in [1, 2, 3].into_iter().enumerate() {
+            state.set_slot(index, Value::constant(value), &keys);
+        }
+        let callee = CallSummary {
+            left,
+            ..callee(Preservation::BodyProven, MEASURED)
+        };
+        run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
+        let [written, over, other] = [0, 1, 2].map(|index| state.slot(index, &keys));
+        let all = shared.union(MEASURED);
+        assert_eq!(other, Value::constant(3).assuming(all), "{rests:?}");
+        if number {
+            assert_eq!(written, Value::constant(5).assuming(rests));
+            assert_eq!(over, Value::top(all));
+        } else {
+            assert_eq!(written, Value::constant(1).assuming(all));
+            assert_eq!(over, Value::constant(2).assuming(all));
+        }
+    }
+}
+
+/// The address that a callee receives in an argument is read by the ESP of the call.
+#[test]
+fn what_a_callee_leaves_by_an_argument_lists_what_the_stack_pointer_rests_on() {
+    let keys = [-16, -12];
+    let write = Write {
+        disp: 0,
+        value: Some(5),
+    };
+    let mut state = State::entry();
+    state.regs[usize::from(ESP)] = Value::entry(ESP, -16).assuming(BODY);
+    state.set_slot(0, Value::entry(ESP, -12), &keys);
+    let callee = CallSummary {
+        left: Left::of(Received::Argument(4), &[write], false),
+        ..callee(Preservation::BodyProven, HypothesisSet::EMPTY)
+    };
+    run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
+    assert_eq!(state.slot(1, &keys), Value::constant(5).assuming(BODY));
 }

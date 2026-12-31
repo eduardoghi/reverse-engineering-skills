@@ -1138,11 +1138,13 @@ pub(crate) fn call(
         let new = one
             .value
             .map_or(Value::top(HypothesisSet::EMPTY), Value::constant);
+        // As the store of the caller itself in `store`.
+        let rests = written.hypotheses;
         state.rewrite(keys, near, &mut cx.pay, |index, old| {
             if keys[index] == one.at {
-                new
+                new.assuming(rests)
             } else {
-                overwritten(old, new, HypothesisSet::EMPTY, sets)
+                overwritten(old, new, rests, sets)
             }
         })?;
     }

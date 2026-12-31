@@ -495,7 +495,7 @@ impl From<Unfollowed> for Unknown {
         match why {
             Unfollowed::Frame => Unknown::Frame,
             Unfollowed::Lost | Unfollowed::Unread(_) => Unknown::LostPlace,
-            Unfollowed::Left(_) => Unknown::ChangedPlace,
+            Unfollowed::Left(..) => Unknown::ChangedPlace,
             Unfollowed::Address => Unknown::Address,
             Unfollowed::Calculated => Unknown::Calculated,
             Unfollowed::Clobbered => Unknown::Clobbered,

@@ -18,6 +18,7 @@
 //! ([`written`]). The number of another object of the same class is another value too.
 
 use super::domain::{Arena, EAX, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value};
+use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::solve::{JOIN_WORK, STEP_WORK, charge_budget};
 use super::state::{Keys, State, search_work};
 use super::transfer::{self, Also, Cx, Mem, NO_REG, Op, Place as Spot, Src, UNKNOWN_BASE, View};
@@ -580,6 +581,9 @@ pub(crate) struct Reached {
     pub writes: [Option<Written>; MOST_LEFT],
     /// It may leave a value in any other position, since the summary of the callee is cut.
     pub cut: bool,
+    /// What the address of the positions rests on. Every position of the caller rests on it after
+    /// the call.
+    pub hypotheses: HypothesisSet,
 }
 
 /// What the callee of `summary` leaves in the frame of the caller that calls it in `state`. The
@@ -594,24 +598,38 @@ pub(crate) fn written(
     let mut out = Reached {
         writes: [None; MOST_LEFT],
         cut: false,
+        hypotheses: HypothesisSet::EMPTY,
     };
     let left = &summary.left;
     if left.writes().is_empty() && !left.cut {
         return Ok(out);
     }
+    // What every position of the caller rests on after the call. An address that rests on anything
+    // else would take a value away by a name that it does not have.
+    let stack = state.reg(ESP).hypotheses().union(summary.stack_hypotheses);
+    let shared = stack
+        .with(Hypothesis::AbiAssumed)
+        .with(Hypothesis::PrivateFrame);
     let known = |value: Value| match value.kind() {
-        Kind::Entry { reg: ESP, delta } if value.hypotheses().is_empty() => Some(delta),
+        Kind::Entry { reg: ESP, delta } if value.hypotheses().is_subset(shared) => {
+            Some((delta, value.hypotheses()))
+        }
         _ => None,
     };
     // From before the call puts the return address.
-    let esp = known(state.reg(ESP)).and_then(|esp| esp.checked_sub(4));
+    let esp = known(state.reg(ESP)).and_then(|(esp, rests)| Some((esp.checked_sub(4)?, rests)));
     let base = match left.base() {
         Received::Register(ESP) => esp,
         Received::Register(reg) => known(state.reg(reg)),
         Received::Argument(at) => {
             pay(search_work(keys.len()) + JOIN_WORK)?;
-            match esp.and_then(|esp| keys.binary_search(&esp.checked_add(at)?).ok()) {
-                Some(slot) => known(state.slot_paid(slot, keys, &mut &mut *pay)?),
+            let slot = |esp: i32| keys.binary_search(&esp.checked_add(at)?).ok();
+            match esp.and_then(|(esp, _)| slot(esp)) {
+                // It lists what the ESP of the call rests on too, as any load by it.
+                Some(slot) => {
+                    let value = state.slot_paid(slot, keys, &mut &mut *pay)?;
+                    known(value.assuming(state.reg(ESP).hypotheses()))
+                }
                 None => None,
             }
         }
@@ -620,7 +638,8 @@ pub(crate) fn written(
     // Without a place the base is not known either.
     let anywhere = left.writes().is_empty() || left.base() == Received::Record;
     out.cut = left.cut && (anywhere || base.is_some());
-    if let Some(base) = base {
+    if let Some((base, rests)) = base {
+        out.hypotheses = rests;
         for (out, write) in out.writes.iter_mut().zip(left.writes()) {
             let at = base.checked_add(write.disp);
             *out = at.map(|at| Written {

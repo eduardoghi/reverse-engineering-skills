@@ -235,10 +235,13 @@ impl Track {
             LocalSite::Initial => run.taken[first as usize..][..4].iter().copied().max(),
             LocalSite::Argument => Some(0),
             LocalSite::HandlerEntry(va) => self.handlers.get(&va).copied(),
-            LocalSite::Stored(va, _)
-            | LocalSite::Left(va)
-            | LocalSite::Cut(va)
-            | LocalSite::Touched(va) => self.ran.get(&known.sites[&va]).map(|&(at, ..)| at),
+            LocalSite::Stored(va, _) | LocalSite::Cut(va) | LocalSite::Touched(va) => {
+                self.ran.get(&known.sites[&va]).map(|&(at, ..)| at)
+            }
+            LocalSite::Left(va, _) => {
+                let site = known.sites[&Va(va.into())];
+                self.ran.get(&site).map(|&(at, ..)| at)
+            }
         };
         let sites = local
             .sites

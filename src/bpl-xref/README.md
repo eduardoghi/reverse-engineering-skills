@@ -985,15 +985,17 @@ and may not return.
   of its caller. The caller takes them as kept under the convention (`AbiAssumed`), unless the body
   shows that one of them has another value at every `ret` that it reaches (`CallSummary::left`). The
   body shows that when the last write of the dword is a number, by an address told by what it
-  received in ESP, in another register or in an argument, with no hypothesis. The caller then has
-  that number there, or an unknown value when the number depends on the path, as after a store of
-  its own. An object of the same class is another value too, so the class of what was there is lost
-  with it. The answer is then a candidate, and a step of it names the call that left the value. What
-  may have changed the dword hides the write, which is a later write by an address told by something
-  else, one of a part of it, one that may not happen or a call. A write of a value that is not known
-  tells nothing, since it may put back what was there. So a routine that writes on some paths only,
-  one that writes after it moved ESP in a loop and one that calculates the address leave the
-  convention in the answer. A routine that leaves more than 32 values, or that writes numbers in
+  received in ESP, in another register or in an argument, with no hypothesis. In the caller that
+  address may rest on what every position of it rests on after the call, as the ESP that an earlier
+  call gives back does, and the value then lists it. The caller has that number there, or an unknown
+  value when the number depends on the path, as after a store of its own. An object of the same
+  class is another value too, so the class of what was there is lost with it. The answer is then a
+  candidate, and a step of it names the call that left the value, and what its address rests on.
+  What may have changed the dword hides the write, which is a later write by an address told by
+  something else, one of a part of it, one that may not happen or a call. A write of a value that is
+  not known tells nothing, since it may put back what was there. So a routine that writes on some
+  paths only, one that writes after it moved ESP in a loop and one that calculates the address leave
+  the convention in the answer. A routine that leaves more than 32 values, or that writes numbers in
   more than 512 places, has a summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an
   answer that needs a position of the caller after the call is `Incomplete` with the quota of the
   dataflow.

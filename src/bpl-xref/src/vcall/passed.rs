@@ -472,8 +472,8 @@ pub(super) enum Needs {
     /// give for this reason.
     Interface(&'static str),
     /// Nothing gives it one, since the callee of the call at the address left another value in the
-    /// place of the frame that it came from.
-    Left(Va),
+    /// place of the frame that it came from, if the hypotheses hold.
+    Left(Va, HypothesisSet),
     /// This, which has a pass of its own.
     Later(Open),
     /// A quota left it unread.
@@ -538,7 +538,9 @@ impl TraceReader for NeedReader<'_, '_, '_, '_> {
                         Needs::Interface(SEVERAL)
                     }
                     (_, Some(cell)) => Needs::Divided(cell),
-                    (_, None) => changed.map_or(Needs::Callers(params), Needs::Left),
+                    (_, None) => changed.map_or(Needs::Callers(params), |(call, rests)| {
+                        Needs::Left(call, rests)
+                    }),
                 });
         }
         Ok(())
