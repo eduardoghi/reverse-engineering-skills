@@ -876,8 +876,8 @@ fn signalled(test: &str, trap: &str, signals: &[&str], unread: bool) -> Left {
         send_all();
         send_all();
         send("-CONT", id);
-        // When a signal is ignored, the others end the program again after the cleanup, so sending them more than once
-        // would end it by one of them.
+        // When a signal is ignored, the others end the program again after the cleanup, so sending them again once it
+        // goes on could end it by one of them.
         let resend = || {
             if trap.is_empty() {
                 send_all();
