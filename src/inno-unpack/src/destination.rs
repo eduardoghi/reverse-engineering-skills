@@ -183,62 +183,6 @@ pub fn shown(path: &Path) -> String {
     }
 }
 
-/// Matches a name, as UTF-32, against a shell pattern the way fnmatch does in Python, where `*` also crosses separators.
-/// The name is read again from the last star and never kept, because the one of a file that isn't in the installer can be as
-/// long as the metadata.
-pub fn glob(pattern: &[char], mut name: impl Iterator<Item = u32> + Clone) -> bool {
-    let mut p = 0;
-    let mut star = None;
-    loop {
-        let mut after = name.clone();
-        let Some(char) = after.next() else {
-            break;
-        };
-        let rest = pattern.get(p..).unwrap_or_default();
-        if rest.first() == Some(&'*') {
-            p += 1;
-            star = Some((p, after));
-        } else if let Some(size) = match_one(rest, char) {
-            p += size;
-            name = after;
-        } else if let Some((start, next)) = &mut star {
-            // Give the last star one more character.
-            p = *start;
-            name = next.clone();
-            next.next();
-        } else {
-            return false;
-        }
-    }
-    let mut rest = pattern.iter().skip(p);
-    rest.all(|char| *char == '*')
-}
-
-/// Size of the pattern item that matches the character, if the first one does.
-fn match_one(pattern: &[char], char: u32) -> Option<usize> {
-    let (&first, rest) = pattern.split_first()?;
-    if first == '[' {
-        let negated = rest.first() == Some(&'!');
-        let rest = rest.get(usize::from(negated)..).unwrap_or_default();
-        // A bracket right after the opening one is part of the set, and one never closed is just a bracket.
-        if let Some(end) = rest.iter().skip(1).position(|char| *char == ']') {
-            let mut set = rest.get(..=end).unwrap_or_default();
-            let mut inside = false;
-            while let Some((&first, after)) = set.split_first() {
-                if let ['-', last, after @ ..] = after {
-                    inside |= (first.into()..=u32::from(*last)).contains(&char);
-                    set = after;
-                } else {
-                    inside |= u32::from(first) == char;
-                    set = after;
-                }
-            }
-            return (inside != negated).then_some(3 + usize::from(negated) + end);
-        }
-    }
-    (first == '?' || u32::from(first) == char).then_some(1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,40 +312,5 @@ mod tests {
             }
         }
         fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn globs_follow_fnmatch() {
-        for (pattern, name, expected) in [
-            ("*.e32", "{app}\\setup.e32", true),
-            ("*.e32", "setup.e321", false),
-            ("a*b*c", "axxbyyc", true),
-            ("a*b*c", "axxbyy", false),
-            ("[!a]?", "bc", true),
-            ("[!a]?", "ac", false),
-            ("[a-c]x", "bx", true),
-            ("[]]", "]", true),
-            ("[x", "[x", true),
-            ("[a-]", "-", true),
-            ("", "", true),
-            ("**", "", true),
-        ] {
-            let chars: Vec<char> = pattern.chars().collect();
-            let name: Vec<u32> = name.chars().map(u32::from).collect();
-            let found = glob(&chars, name.iter().copied());
-            assert_eq!(found, expected, "{pattern} {name:?}");
-        }
-        // Half of a pair is any character, but not the one that is shown in its place.
-        for (pattern, expected) in [
-            ("?", true),
-            ("*", true),
-            ("[!a]", true),
-            ("\u{fffd}", false),
-        ] {
-            let chars: Vec<char> = pattern.chars().collect();
-            assert_eq!(glob(&chars, [0xD800].into_iter()), expected, "{pattern}");
-        }
-        // A name is only read as far as the pattern needs.
-        assert!(!glob(&['a'], std::iter::repeat(u32::from('b'))));
     }
 }
