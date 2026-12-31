@@ -8,7 +8,7 @@ use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::sample;
 use super::super::solve::xorshift;
 use super::super::state::{MAX_KEYS, State};
-use super::super::transfer::{self, Op, Place};
+use super::super::transfer::{self, Mem, Op, Place};
 use crate::Va;
 use crate::semantics::ops;
 use crate::x86::{GprMask, decode_bytes};
@@ -1295,6 +1295,55 @@ fn a_bit_offset_in_a_register_moves_the_access() {
             ..
         } if mem.size == 4
     ));
+}
+
+/// Only a write that is all below ESP at the entry, at a place that needs no hypothesis, is in
+/// the frame that nobody else has.
+#[test]
+fn a_write_in_the_own_frame_is_known_from_any_other() {
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let start = |esp| {
+        state(&[
+            (ESP, Value::entry(ESP, esp)),
+            (EBP, Value::entry(ESP, -4).assuming(assumed)),
+            (EBX, Value::entry(ESP, -4)),
+        ])
+    };
+    let own = |bytes: &[u8], esp| {
+        let mem = transfer::stored(&op(bytes)).unwrap();
+        domain::with_test_sets(|sets| transfer::is_own(&start(esp), mem, sets))
+    };
+    for (bytes, esp, wanted) in [
+        // push eax, push ax and pushad
+        (&[0x50][..], 0, true),
+        (&[0x50], 4, false),
+        (&[0x66, 0x50], 0, true),
+        (&[0x66, 0x50], 2, false),
+        (&[0x60], 0, true),
+        (&[0x60], 4, false),
+        // mov [esp], eax, xchg [esp], eax and mov [esp], al
+        (&[0x89, 0x04, 0x24], -4, true),
+        (&[0x89, 0x04, 0x24], 0, false),
+        (&[0x87, 0x04, 0x24], -4, true),
+        (&[0x88, 0x04, 0x24], -1, true),
+        (&[0x88, 0x04, 0x24], 0, false),
+        // pop [esp], which takes the address after ESP moves, and pop [ebx]
+        (&[0x8f, 0x04, 0x24], -8, true),
+        (&[0x8f, 0x04, 0x24], -4, false),
+        (&[0x8f, 0x03], -8, true),
+        // mov [ebp], eax, mov [ecx], eax and bts [esp], ecx
+        (&[0x89, 0x45, 0], -8, false),
+        (&[0x89, 0x01], -8, false),
+        (&[0x0f, 0xab, 0x0c, 0x24], -8, false),
+    ] {
+        assert_eq!(own(bytes, esp), wanted, "{bytes:02x?} at {esp}");
+    }
+    let call = Op::Call { summary: 0 };
+    assert_eq!(transfer::stored(&call), Some(Mem::UNKNOWN));
+    // mov eax, [esp] and pop eax
+    for bytes in [&[0x8b, 0x04, 0x24][..], &[0x58]] {
+        assert_eq!(transfer::stored(&op(bytes)), None, "{bytes:02x?}");
+    }
 }
 
 #[test]

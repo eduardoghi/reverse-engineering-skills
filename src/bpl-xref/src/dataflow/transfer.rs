@@ -252,6 +252,41 @@ pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) ->
     ops::lower(instruction, summary)
 }
 
+/// Where `op` writes in memory, by the registers before it. One that may write anywhere gives
+/// [`Mem::UNKNOWN`].
+#[cfg_attr(not(test), expect(dead_code, reason = "what writes in memory asks it"))]
+pub(crate) fn stored(op: &Op) -> Option<Mem> {
+    match *op {
+        Op::Generic {
+            incomplete: true, ..
+        }
+        | Op::Call { .. } => Some(Mem::UNKNOWN),
+        Op::Store { mem, .. } | Op::XchgMem { mem, .. } => Some(mem),
+        Op::Generic { store, .. } => store,
+        // The address is taken with ESP already moved.
+        Op::Pop { store, delta, .. } => store.map(|mem| match mem.base {
+            ESP => Mem {
+                disp: mem.disp.wrapping_add_signed(delta),
+                ..mem
+            },
+            _ => mem,
+        }),
+        Op::Push { delta, .. } | Op::PushAll { delta } => {
+            Some(Mem::stack(delta, delta.unsigned_abs() as u8))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `mem` is a known place of the frame of the function, below ESP at its entry, by the
+/// code alone. The return address and the arguments are of the caller.
+#[cfg_attr(not(test), expect(dead_code, reason = "what writes in memory asks it"))]
+pub(crate) fn is_own(state: &State, mem: Mem, sets: &Sets) -> bool {
+    let size = i64::from(mem.size);
+    matches!(place(state, mem, sets), (Place::Frame(at), HypothesisSet::EMPTY)
+        if size != 0 && i64::from(at) + size <= 0)
+}
+
 /// The address of `mem` in `state` with its hypotheses, when it is of the flat segment and no bit
 /// offset moves it.
 pub(crate) fn address(state: &State, mem: Mem, sets: &Sets) -> Option<(Kind, HypothesisSet)> {
