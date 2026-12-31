@@ -2496,6 +2496,15 @@ list is closed only when all of these hold.
   The function itself is held to this when it goes back to its own start. The bytes of a `call` to
   the middle do not count inside another instruction of an exact flow, which `indexed-owners` says
   that nothing decodes otherwise.
+- Neither the function nor a caller calls it through a register, or a place of its frame by EBP,
+  that has its address on every way by the code alone (`called-by-register`), as one that the code
+  computes. A value that is known only because a routine called before keeps the register is left to
+  `known-addresses`, and so are a call through another place of the memory, a call by the callers of
+  a caller and one to an address past the start of the function. A session reads each function once
+  for all the lists. For one list, the registers are read in functions with up to 4,096 instructions
+  in all, in the order of their addresses. When one is left past that and no other opens the list,
+  the list is refused by its quota of instructions, as when any other quota ends. The answer of
+  `vcall` is then the one without the callers, and the run says so and ends with 2.
 
 A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
 accept that. `known-addresses` is that only the code of the executable sections runs, and that it
@@ -2503,12 +2512,13 @@ enters a function, at its start, past it or in the 64 bytes before it, only by a
 (`call`, `jmp`, one with a condition, `loop` or `jecxz`), a relocated address or an address that the
 image gives to who loads it, as an export, the entry point or a TLS callback. Code in a section of
 data or in the headers, a far branch, `xbegin` and an address that the code computes or that no
-relocation shows, as one that `push` and `ret` go to, are not looked for. Nor is a table of the
-function that another one reads from an address out of the table, as `jmp [table - 4 + eax*4]`. Nor
-is code that begins inside an instruction, one of the function too, more than 64 bytes before a part
-of the function and runs from there into the part. Nor is code that no flow examines and that takes
-the `jmp` or the `ret` that guards the part for bytes of another instruction. It also has the
-conditions of what runs inside a function:
+relocation shows, as one that `push` and `ret` go to, are not looked for, but for the calls by a
+register of the function and of its callers. Nor is a table of the function that another one reads
+from an address out of the table, as `jmp [table - 4 + eax*4]`. Nor is code that begins inside an
+instruction, one of the function too, more than 64 bytes before a part of the function and runs from
+there into the part. Nor is code that no flow examines and that takes the `jmp` or the `ret` that
+guards the part for bytes of another instruction. It also has the conditions of what runs inside a
+function:
 
 - no handler goes on inside a function after a fault or an exception, except where the flow of the
   function shows, nor gives it back with anything changed in its registers, flags or frame;

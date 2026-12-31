@@ -3,7 +3,9 @@
 use super::received::{BODY, Passing};
 use super::typed::{Cells, Kind, Shapes, cast_to, shapes};
 use super::*;
+use crate::cfg::CfgResource;
 use crate::class_images::SECTIONS;
+use crate::locate::Exhaustion;
 
 /// `mov eax, [cell]`, `mov dl, 1` and `mov ecx, [cell]`.
 const EAX_CELL: u8 = 0xa1;
@@ -359,6 +361,98 @@ fn a_caller_that_writes_another_table_takes_the_type_away() {
         } else {
             assert_eq!((seen.level, seen.missing.len()), ("conditional", 0));
             assert_eq!(seen.rows, [made.app.row(2, leaf)]);
+        }
+    }
+}
+
+/// The callers found are not all when one of them calls the function by an address that it computes.
+#[test]
+fn a_caller_that_calls_by_a_register_takes_the_type_away() {
+    for past in [0, 1] {
+        let mut made = Passing::new();
+        let (start, site) = made.unnamed(&BODY);
+        let leaf = made.app.leaf;
+        let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
+        let number = (start - 1 + past).to_le_bytes();
+        // mov ecx, number; inc ecx; call ecx
+        let by_register = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
+        let code = [&by_register[..], &[load, of, cast, Call(start), RET]].concat();
+        made.app.function(&code);
+        let seen = made.answer(site);
+        if past == 0 {
+            assert_eq!(
+                (seen.level, &seen.missing[..]),
+                ("candidate", &["every-caller"][..])
+            );
+        } else {
+            assert_eq!((seen.level, seen.missing.len()), ("conditional", 0));
+        }
+    }
+}
+
+/// The address can be in the frame of the caller, or the call can have the prefix of one that keeps
+/// its bounds.
+#[test]
+fn a_caller_that_calls_by_its_frame_takes_the_type_away() {
+    let calls: [&'static [u8]; 4] = [
+        // mov [ebp-4], ecx; call [ebp-4]
+        &[0x89, 0x4d, 0xfc, 0xff, 0x55, 0xfc],
+        // The same with a displacement of four bytes.
+        &[0x89, 0x4d, 0xfc, 0xff, 0x95, 0xfc, 0xff, 0xff, 0xff],
+        // bnd call ecx
+        &[0xf2, 0xff, 0xd1],
+        // mov [ebp-4], ecx; call [ebp-8], of which nothing is known
+        &[0x89, 0x4d, 0xfc, 0xff, 0x55, 0xf8],
+    ];
+    for (at, call) in calls.into_iter().enumerate() {
+        let mut made = Passing::new();
+        let (start, site) = made.unnamed(&BODY);
+        let leaf = made.app.leaf;
+        let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
+        let number = (start - 1).to_le_bytes();
+        // push ebp; mov ebp, esp; push eax; push eax; mov ecx, number; inc ecx
+        let first = [Bytes(&[0x55, 0x8b, 0xec, 0x50, 0x50, 0xb9]), Bytes(&number)];
+        let by = [Bytes(&[0x41]), Bytes(call)];
+        let last = [load, of, cast, Call(start), Bytes(&[0x8b, 0xe5, 0x5d]), RET];
+        made.app.function(&[&first[..], &by, &last].concat());
+        let seen = made.answer(site);
+        let level = if at == 3 { "conditional" } else { "candidate" };
+        assert_eq!(seen.level, level, "{at}: {seen:?}");
+    }
+}
+
+/// One that is too long to be read may call it that way. The answer is then the one without the
+/// callers, and the run says what was left unread.
+#[test]
+fn a_caller_that_is_too_long_to_be_read_leaves_the_answer_cut() {
+    for (nops, is_cut) in [(4000, false), (4096, true)] {
+        let mut made = Passing::new();
+        let (start, site) = made.unnamed(&BODY);
+        let leaf = made.app.leaf;
+        let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
+        let before = vec![0x90; nops];
+        // xor ecx, ecx; call ecx
+        let by_register = Bytes(&[0x31, 0xc9, 0xff, 0xd1]);
+        let code = [
+            Bytes(&before),
+            by_register,
+            load,
+            of,
+            cast,
+            Call(start),
+            RET,
+        ];
+        made.app.function(&code);
+        let file = made.app.package.build();
+        let run = ask(&[&file], &[site], &VcallOptions::default());
+        let seen = run.answers[0].as_ref().unwrap();
+        let cause = Exhaustion::Cfg(CfgResource::Instructions);
+        if is_cut {
+            assert_eq!(seen.level, "candidate");
+            assert_eq!(run.report.unread.quotas, [(cause, 1)]);
+        } else {
+            assert_eq!((seen.level, seen.missing.len()), ("conditional", 0));
+            assert_eq!(run.report.unread.sites, 0);
         }
     }
 }

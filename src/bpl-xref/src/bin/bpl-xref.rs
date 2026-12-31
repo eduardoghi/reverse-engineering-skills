@@ -1880,6 +1880,10 @@ mod tests {
         let fixed = unanswered(&report).unwrap();
         assert!(fixed.contains("quota Span"), "{fixed}");
         assert!(!fixed.contains("Ask for"), "{fixed}");
+        // Fewer sites do not give more instructions to a list.
+        report.unread.quotas = vec![(Exhaustion::Cfg(CfgResource::Instructions), 1)];
+        let one = unanswered(&report).unwrap();
+        assert!(one.ends_with("0x00402000)"), "{one}");
         report.unread = Cut::default();
         assert_eq!(unanswered(&report), None);
     }

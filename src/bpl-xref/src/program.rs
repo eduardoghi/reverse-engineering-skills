@@ -118,7 +118,11 @@ listed! {
         /// control back does not. Nothing else that runs at the same time changes
         /// the frame of a function. The code and the tables of the files do not
         /// change while the program runs, and an object keeps the table that it
-        /// was created with.
+        /// was created with. The function and the callers that were read deny
+        /// that when one of their calls goes through a register that has the
+        /// start of the function on every way, by the code alone, and then the
+        /// callers found are not taken for all. They are not taken for all
+        /// either when a quota leaves those registers unread.
         KnownAddresses = "known-addresses",
         /// No code outside of the examined flows runs into a function or into one
         /// of its callers, whether it falls into them, jumps past their start or

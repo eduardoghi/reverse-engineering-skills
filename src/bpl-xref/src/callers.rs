@@ -46,6 +46,7 @@ mod entries;
 #[cfg(test)]
 mod map_tests;
 mod received;
+mod registers;
 #[cfg(test)]
 mod ways_tests;
 pub(crate) use entries::Entry;
@@ -123,6 +124,8 @@ pub enum OpenCause {
     /// A jump that is certain to be an instruction goes to the middle of a caller
     /// from outside of it.
     InsideJumped,
+    /// The function or a caller calls it through a register.
+    CalledByRegister,
 }
 
 impl OpenCause {
@@ -145,6 +148,7 @@ impl OpenCause {
             Self::InsidePointed => "inside-pointed",
             Self::InsideCalled => "inside-called",
             Self::InsideJumped => "inside-jumped",
+            Self::CalledByRegister => "called-by-register",
         }
     }
 }
@@ -216,6 +220,10 @@ pub(crate) struct CallerSession {
     /// that are not exact.
     asked: Vec<u32>,
     loose: Vec<Loose>,
+    /// What the calls through a register of each function read go to, in
+    /// `aims`.
+    registers: BTreeMap<Va, registers::Registers>,
+    aims: Vec<Va>,
 }
 
 /// Something that enters a function at an instruction that is not its first.
@@ -946,6 +954,9 @@ impl Analysis<'_, '_> {
         Ok(
             match self.entered_inside(session, function, first, loops)? {
                 Some(cause) => CallerState::Open(cause),
+                None if self.calls_by_register(session, function, first)? => {
+                    CallerState::Open(OpenCause::CalledByRegister)
+                }
                 None => CallerState::Closed,
             },
         )

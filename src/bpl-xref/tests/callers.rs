@@ -1403,6 +1403,50 @@ fn costs(data: &[u8], limits: Option<CfgLimits>, asked: &[Option<u64>]) -> Vec<[
     asked.iter().map(&mut read).collect()
 }
 
+/// A quota that ends while the registers of the function or of its caller are read refuses the list.
+#[test]
+fn a_quota_never_hides_a_call_by_a_register() {
+    let found = CallerState::Open(OpenCause::CalledByRegister);
+    let (pe, _) = image_with(&computes(F));
+    cut_everywhere(&pe.build(), found, 1);
+    let mut pe = image();
+    put(&mut pe, F, &[&[0x90; 40], &computes(F), &[0xc3]]);
+    cut_everywhere(&pe.build(), found, 1);
+}
+
+/// The registers of a caller are read once for every function that it calls.
+#[test]
+fn a_caller_of_two_functions_has_its_registers_read_once() {
+    let second = F + 0x40;
+    let work = |by_register: [u8; 4]| {
+        let mut pe = image();
+        pe.code(second, &[0x89, 0xc1, 0xc3]);
+        let mut code = vec![0x90; 3000];
+        code.extend(by_register);
+        for to in [F, second] {
+            code.extend(branch(&[0xe8], 0x1900 + code.len() as u32, to));
+        }
+        code.push(0xc3);
+        pe.code(0x1900, &code).export("@Unit@Big$qqrv", 0x1900);
+        let data = pe.build();
+        for function in [F, second] {
+            assert_eq!(asked(&data, function).0, CallerState::Closed);
+        }
+        let [_, first, second] = costs(&data, None, &[None, Some(va(F).0), Some(va(second).0)])[..]
+        else {
+            unreachable!()
+        };
+        [first[0], second[0]]
+    };
+    // xor ecx, ecx, and then call ecx or two `nop`
+    let (with, without) = (
+        work([0x31, 0xc9, 0xff, 0xd1]),
+        work([0x31, 0xc9, 0x90, 0x90]),
+    );
+    assert!(with[0] > without[0] + 3000, "{with:?} {without:?}");
+    assert!(with[1] < without[1] + 100, "{with:?} {without:?}");
+}
+
 /// What a scan and a question cost, to the unit, so that nothing is read or
 /// kept without its charge.
 #[cfg(target_pointer_width = "64")]
@@ -1467,11 +1511,112 @@ fn the_costs_of_the_callers() {
         found.push(costs(&data, Some(limits), &[None, f, f]));
     }
     let expected: [&[[u64; 3]]; 5] = [
-        &[[24719, 48, 0], [4844, 45735, 744], [2, 0, 0], [9, 64, 0]],
+        &[[24719, 48, 0], [4888, 45903, 768], [2, 0, 0], [9, 64, 0]],
         &[[32980, 48, 0]],
-        &[[24752, 144, 0], [3882, 49773, 784]],
+        &[[24752, 144, 0], [3910, 49885, 800]],
         &[[24672, 48, 0], [134, 32043, 49], [2, 0, 0]],
         &[[24672, 48, 0], [130, 31979, 45], [71, 0, 25]],
     ];
     assert_eq!(found, expected);
+}
+
+/// `mov ecx, F - 1; inc ecx; call ecx`, whose address no relocation shows.
+fn computes(to: u32) -> Vec<u8> {
+    let number = (BASE as u32 + to - 1).to_le_bytes();
+    [&[0xb9][..], &number, &[0x41, 0xff, 0xd1]].concat()
+}
+
+/// G with `code` before its branch to F.
+fn image_with(code: &[u8]) -> (Pe, (u32, u32, EdgeKind)) {
+    let mut pe = image();
+    let site = put(&mut pe, G, &[code]);
+    put(&mut pe, site, &[&branch(&[0xe8], site, F), &[0xc3]]);
+    (pe, (G, site, EdgeKind::Call))
+}
+
+#[test]
+fn a_call_by_a_register_with_the_address_opens_the_list() {
+    let cause = OpenCause::CalledByRegister;
+    let (pe, caller) = image_with(&computes(F));
+    assert_eq!(open(&pe.build(), cause), [caller]);
+    // In each of the registers, but ESP. `lea reg, [disp32]`, after `push` of those that a call
+    // keeps.
+    for number in [0u8, 1, 2, 3, 5, 6, 7] {
+        let address = (BASE as u32 + F).to_le_bytes();
+        let load = [&[0x8d, 0x05 | number << 3][..], &address].concat();
+        let code = [&load[..], &[0xff, 0xd0 | number]].concat();
+        let (pe, caller) = image_with(&code);
+        assert_eq!(open(&pe.build(), cause), [caller], "{number}");
+    }
+    // With the prefixes of segments before.
+    let code = [&computes(F)[..6], &[0x3e, 0x2e, 0xff, 0xd1]].concat();
+    let (pe, caller) = image_with(&code);
+    assert_eq!(open(&pe.build(), cause), [caller]);
+    // By the function itself.
+    let mut pe = image();
+    put(&mut pe, F, &[&computes(F), &[0xc3]]);
+    assert_eq!(open(&pe.build(), cause), [CALLED]);
+}
+
+#[test]
+fn a_call_by_a_register_with_another_value_leaves_the_list_closed() {
+    // call ecx, of which nothing is known, and call [ecx]
+    for code in [
+        &[0xff, 0xd1][..],
+        &[0xff, 0x11],
+        &computes(H),
+        &computes(F + 1),
+    ] {
+        let (pe, caller) = image_with(code);
+        closed(&pe, &[caller]);
+    }
+    // The address on only one of two ways, `test edx, edx; jne past; mov ecx, 5; past: call ecx`.
+    let number = (BASE as u32 + F).to_le_bytes();
+    let ways = [
+        &[0x8d, 0x0d][..],
+        &number,
+        &[0x85, 0xd2, 0x75, 5, 0xb9, 5, 0, 0, 0, 0xff, 0xd1],
+    ];
+    let (pe, caller) = image_with(&ways.concat());
+    closed(&pe, &[caller]);
+    // Kept by a call of which nothing is known, `mov ebx, F - 1; inc ebx; call [ecx]; call ebx`.
+    let number = (BASE as u32 + F - 1).to_le_bytes();
+    let first = [&[0xbb][..], &number, &[0x43]].concat();
+    let (pe, caller) = image_with(&[&first[..], &[0xff, 0x11, 0xff, 0xd3]].concat());
+    closed(&pe, &[caller]);
+    // The caller of another function.
+    let mut pe = image();
+    put(&mut pe, 0x1800, &[&computes(F), &[0xc3]]);
+    pe.export("@Unit@Far$qqrv", 0x1800);
+    closed(&pe, &[CALLED]);
+}
+
+/// The registers are read in functions with so many instructions in all, by address. One that is
+/// left out may have the call, so the list is refused, but for one that another opens.
+#[test]
+fn the_calls_by_a_register_are_read_up_to_a_count_of_instructions() {
+    // The caller at 0x1900 has `nops`, `code`, the call and `ret`.
+    let build = |nops: u32, code: Vec<u8>| {
+        let mut pe = image();
+        let mut big = vec![0x90; nops as usize];
+        big.extend(code);
+        let site = 0x1900 + big.len() as u32;
+        big.extend(branch(&[0xe8], site, F));
+        big.push(0xc3);
+        pe.code(0x1900, &big).export("@Unit@Big$qqrv", 0x1900);
+        (pe, [CALLED, (0x1900, site, EdgeKind::Call)])
+    };
+    // `mov`, `inc`, two calls and `ret`.
+    let own = 5;
+    let (pe, edges) = build(4096 - own, computes(F));
+    assert_eq!(open(&pe.build(), OpenCause::CalledByRegister), edges);
+    for to in [F, F + 1] {
+        let (pe, _) = build(4096 - own + 1, computes(to));
+        let instructions = Exhaustion::Cfg(CfgResource::Instructions);
+        let (state, _) = asked(&pe.build(), F);
+        assert_eq!(state, CallerState::Refused(instructions));
+    }
+    // A function with no such call is not read, however long.
+    let (pe, edges) = build(5000, Vec::new());
+    closed(&pe, &edges);
 }
