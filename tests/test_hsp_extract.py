@@ -980,6 +980,21 @@ if os.name == "nt":
                 self.assertEqual(self.file.read_bytes(), NEW)
             self.assert_no_leftover()
 
+        def test_acl_is_the_same_whether_it_comes_from_the_folder_or_not(self):
+            # A file that was only created has the entries of the folder without the mark that icacls leaves.
+            for name, change in (("created", None), ("granted", ("/grant", "*S-1-1-0:(R)")),
+                                 ("only its own", ("/inheritance:d",)), ("reset", ("/reset",))):
+                with self.subTest(name):
+                    self.file.unlink(missing_ok=True)
+                    self.file.write_bytes(OLD)
+                    if change:
+                        self.command("icacls", str(self.file), *change)
+                    before = self.dacl(self.file)
+                    code, _, err = self.extract()
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(self.file.read_bytes(), NEW)
+                    self.assertEqual(self.dacl(self.file), before)
+
         def test_replacement_keeps_the_acl_attributes_streams_and_creation_time(self):
             self.file.write_bytes(OLD)
             # Everyone, by the number that every language of Windows has for it.
