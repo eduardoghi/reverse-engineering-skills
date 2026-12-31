@@ -762,8 +762,11 @@ fn waiting(trap: &str, stuck: Stuck) {
     assert_eq!(wait_until(&mut child.0, is_waiting), None, "{case}");
     send("-TERM", child.0.id());
     let is_ignoring = !trap.is_empty();
-    let taken = (!is_ignoring).then(|| {
-        std::thread::spawn(move || {
+    // The end that reads stays open, on one side or the other, until the program ends.
+    let taken = if is_ignoring {
+        None
+    } else {
+        Some(std::thread::spawn(move || {
             let mut taken = Vec::new();
             match reader {
                 Some(mut reader) => reader.read_to_end(&mut taken).map(drop),
@@ -773,8 +776,8 @@ fn waiting(trap: &str, stuck: Stuck) {
                 }),
             }
             .map(|()| taken)
-        })
-    });
+        }))
+    };
     let status = wait_until(&mut child.0, || false).unwrap();
     let ended = (status.code(), status.signal());
     if let Some(taken) = taken {
