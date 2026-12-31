@@ -49,7 +49,7 @@ pub struct Old {
     found: Found,
     /// Open without asking for anything, which `ReplaceFileW` allows, so no other file gets its
     /// identity while the new one is written.
-    _held: CloseHandleGuard<HFILE>,
+    held: CloseHandleGuard<HFILE>,
 }
 
 /// Which file one is, and what changes when it is written to.
@@ -117,7 +117,7 @@ impl Folder {
         check_is_file(&found)?;
         drop(file);
         let (found, held) = look(&path)?;
-        Ok(Some(Old { found, _held: held }))
+        Ok(Some(Old { found, held }))
     }
 
     pub fn create(&self, name: &str, old: Option<&Old>) -> io::Result<File> {
@@ -232,7 +232,9 @@ fn create_guard(folder: &Path, next: &Cell<u32>) -> io::Result<File> {
 
 /// Removes the backup of a file that was replaced, if it is that file.
 fn discard(backup: &Path, old: Old) -> io::Result<()> {
-    let is_old = look(backup).map(|(found, _)| found.identity == old.found.identity);
+    // Read again from the old file, since FAT can change the index of a file that is renamed.
+    let is_old = tell(&old.held)
+        .and_then(|now| look(backup).map(|(found, _)| found.identity == now.identity));
     // Let go of it, so that its name can be removed.
     drop(old);
     let (kind, why) = match is_old {
@@ -305,8 +307,13 @@ fn look(path: &Path) -> io::Result<(Found, CloseHandleGuard<HFILE>)> {
         None,
     )
     .map_err(system_error)?;
+    Ok((tell(&file)?, file))
+}
+
+/// What Windows tells about an open file.
+fn tell(file: &HFILE) -> io::Result<Found> {
     let found = file.GetFileInformationByHandle().map_err(system_error)?;
-    let found = Found {
+    Ok(Found {
         identity: (found.dwVolumeSerialNumber, found.nFileIndex()),
         size: found.nFileSize(),
         written: (
@@ -314,8 +321,7 @@ fn look(path: &Path) -> io::Result<(Found, CloseHandleGuard<HFILE>)> {
             found.ftLastWriteTime.dwHighDateTime,
         ),
         attributes: found.dwFileAttributes.raw(),
-    };
-    Ok((found, file))
+    })
 }
 
 /// The calls of `winsafe` take a path as text.

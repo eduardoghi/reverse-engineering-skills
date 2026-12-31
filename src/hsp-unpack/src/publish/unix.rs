@@ -225,7 +225,10 @@ impl Folder {
         {
             return Err(changed());
         }
-        self.place(temporary, name, old.is_some())
+        let replaces = old.is_some();
+        // A network share can refuse a rename over a file that is open.
+        drop(old);
+        self.place(temporary, name, replaces)
     }
 
     /// Gives the temporary file its name. A new name is only taken if it is still free.

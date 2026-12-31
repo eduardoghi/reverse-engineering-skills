@@ -568,7 +568,7 @@ the place of the other.
 
 The output folder is opened once, so a link put in its place later isn't followed. On Linux and macOS,
 `extract` exits with 2 when the folder was moved or replaced meanwhile, and the files are in the one that
-was there when it started. On Windows it holds the folder and the ones above it, so they can't be renamed,
+was there when it started. On Windows it holds the folder, so neither it nor the ones above it can be renamed,
 and it refuses a volume that gives no final path for the folder, as some RAM disks and network shares do.
 `extract --help` tells what a killed extraction leaves behind. A folder that another process writes in
 while `extract` runs isn't completely safe to extract into.
