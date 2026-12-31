@@ -301,6 +301,42 @@ fn a_callee_writes_over_every_record_that_may_be_the_one_of_the_thread() {
     }
 }
 
+/// Each place that a callee writes by the record of `fs:[0]`, which is one of many, is looked at once
+/// in each of them, and that is paid for.
+#[test]
+fn a_callee_that_writes_by_one_of_many_records_pays_for_each() {
+    let of = |records: usize, count: usize| {
+        // The first block goes to one that opens each record, and they all go to the call.
+        let call = records as u32 + 1;
+        let mut texts = vec!["FRAME"];
+        texts.extend(vec!["OPEN"; records]);
+        texts.push("known");
+        texts.extend(vec!["90"; records]);
+        let mut edges = vec![(1..call).map(|to| (to, false)).collect::<Vec<_>>()];
+        edges.extend((1..call).map(|at| vec![(call, false), (call + at, true)]));
+        edges.resize(texts.len(), Vec::new());
+        let writes: Vec<_> = (0..count as i32)
+            .map(|at| Write {
+                disp: 12 + 4 * at,
+                size: 4,
+                value: Some(Put::Number(1)),
+                ..Write::default()
+            })
+            .collect();
+        let left = Left::of(Received::Record, &writes, false);
+        let mut paid = Paid::default();
+        let found = found_in(&texts, &edges, left, &mut paid).unwrap();
+        assert!(found.handler.is_none() && found.frames.is_empty());
+        (paid.units, SPENT.with(|spent| spent.get()))
+    };
+    for records in [2, 8, 32] {
+        let (few, many) = (of(records, 4), of(records, 32));
+        let more = 28 * records as u64;
+        assert_eq!(many.1 - few.1, more, "{records}");
+        assert!(many.0 - few.0 >= 2 * more, "{records}");
+    }
+}
+
 /// Each write of a callee is looked at against every record, and what it received is looked for.
 #[test]
 fn the_costs_of_what_a_callee_leaves_over_a_record() {

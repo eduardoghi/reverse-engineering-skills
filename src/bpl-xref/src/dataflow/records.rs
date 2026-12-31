@@ -771,8 +771,12 @@ impl<'a> Lot<'a> {
         let base = framed.or(base);
         // `fs:[0]` has one of the records on some paths, and another on the others.
         let any = some && summary.left.base() == Received::Record;
-        if base.is_none() && !any {
-            return Ok(());
+        if base.is_none() {
+            if !any {
+                return Ok(());
+            }
+            // Each place is looked at in every record.
+            pay((parts.places().count() * self.records.len()) as u64)?;
         }
         for writes in parts.places() {
             let left = writes[0];
@@ -883,8 +887,13 @@ impl<'a> Lot<'a> {
             size,
             value,
         } = write;
-        for (index, record) in self.records.iter().enumerate() {
-            let Some(at) = record.at.filter(|_| places & 1 << index != 0) else {
+        let mut left = places;
+        while left != 0 {
+            spend(1);
+            let index = left.trailing_zeros();
+            left &= left - 1;
+            let record = self.records[index as usize];
+            let Some(at) = record.at else {
                 continue;
             };
             let over = |word: i64| {
