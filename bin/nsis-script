@@ -559,9 +559,10 @@ class Script:
         out, pieces = [], []
         high = False
         while pos + 2 <= len(self.table) and (not nested or budget[0] > 0):
-            if len(out) >= TEXT_PIECE and not high:
-                pieces.append("".join(out))
-                out.clear()
+            if len(out) >= TEXT_PIECE:
+                # The last one can be half of a pair.
+                pieces.append("".join(out[:-1]))
+                del out[:-1]
             unit = struct.unpack_from("<H", self.table, pos)[0]
             pos += 2
             if unit == 0:

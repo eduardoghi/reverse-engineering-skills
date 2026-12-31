@@ -15,6 +15,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import itertools
 import json
 import lzma
 import os
@@ -570,8 +571,8 @@ class Limits(ToolCase):
                     self.assertLess(most, 4 << 20)
 
     def test_memory_does_not_grow_with_the_uses_of_a_long_text(self):
-        # Characters that take 4 bytes each, and 60 or so as an object of their own, or that print as 6.
-        for text in ("\U0001F600" * (1 << 16), "\U0001F600" + "\x05" * (1 << 16)):
+        # Characters that take 4 bytes each, and 60 or so as an object of their own, that print as 6, and halves of pairs.
+        for text in ("\U0001F600" * (1 << 16), "\U0001F600" + "\x05" * (1 << 16), "\ud800" * (1 << 16)):
             path = os.path.join(self.folder.name, "setup.exe")
             with open(path, "wb") as output:
                 output.write(installer(header([(31, text)] + [(31, 1)] * 9 + [(44, 1, "f"), (RET,)]), "solid"))
@@ -604,14 +605,14 @@ class Limits(ToolCase):
 
     def test_output_never_passes_its_limit(self):
         self.tool.MAX_OUTPUT = 3000
-        for length in (10, 200, 900, 2900, 5000):
-            for uses in (1, 3, 40):
-                with self.subTest(length=length, uses=uses):
-                    entries = [(DELETE, "x" * length)] + [(DELETE, 1)] * (uses - 1) + [(99 + k,) for k in range(uses)]
-                    code, out = self.main(installer(header(entries), "solid"), "--strings")
-                    self.assertLessEqual(len(out), self.tool.MAX_OUTPUT)
-                    if code:
-                        self.assertIn("stopped", out)
+        # A text that prints as it is and one that prints as escapes.
+        for letter, length, uses in itertools.product("x\x05", (10, 200, 900, 2900, 5000), (1, 3, 40)):
+            with self.subTest(letter=letter, length=length, uses=uses):
+                entries = [(DELETE, letter * length)] + [(DELETE, 1)] * (uses - 1) + [(99 + k,) for k in range(uses)]
+                code, out = self.main(installer(header(entries), "solid"), "--strings")
+                self.assertLessEqual(len(out), self.tool.MAX_OUTPUT)
+                if code:
+                    self.assertRegex(out, "output stopped|strings stop")
 
     def test_decoding_stops_at_its_limit(self):
         # Without a cache every use decodes its text again, which the limit still bounds.
