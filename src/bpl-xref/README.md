@@ -894,10 +894,11 @@ when ESP got an address there from another register.
 The object of the write is that of the read when one definition gives both, straight or through a
 place of the frame, with a number added once or not, or when both were loaded from one place that
 nothing changed between. A store in a dword of the file and the load of the same dword right after
-it have one value. An index is a part of the displacement when the code alone gives its value. A
-write with any other index, a write in a field and what a routine that the function calls writes are
-not seen. An object that the function puts in a published field does not deny the class of the
-field, since the table of that object may have been changed before.
+it have one value. An index is a part of the displacement when the code alone gives its value, and
+so is the base when the object is in an index without a scale. A write with any other index, a write
+in a field and what a routine that the function calls writes are not seen. An object that the
+function puts in a published field does not deny the class of the field, since the table of that
+object may have been changed before.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a

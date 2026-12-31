@@ -904,7 +904,7 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<[Reaching; 2], Stop> {
-        let (at, regs) = self.held(op, closing, meter)?;
+        let (at, regs) = self.held(op, false, closing, meter)?;
         for held in regs {
             meter.charge(1)?;
             let cell = self.solved.entry[at].resolve(held);
@@ -923,7 +923,18 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<[Reaching; 2], Stop> {
-        let (at, regs) = self.held(op, closing, meter)?;
+        self.look_by(op, false, closing, meter)
+    }
+
+    /// The same with the index of a write as the register of its address when `by_index`.
+    fn look_by(
+        &self,
+        op: usize,
+        by_index: bool,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<[Reaching; 2], Stop> {
+        let (at, regs) = self.held(op, by_index, closing, meter)?;
         meter.charge(2)?;
         Ok(regs.map(|held| self.reaching(at, held)))
     }
@@ -940,6 +951,7 @@ impl Read<'_> {
     fn held(
         &self,
         op: usize,
+        by_index: bool,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(usize, [Held; 2]), Stop> {
@@ -954,7 +966,7 @@ impl Read<'_> {
             spend(1);
             recorded.op < op as u32
         });
-        Ok((at, recorded[place].regs))
+        Ok((at, recorded[place + usize::from(by_index)].regs))
     }
 
     /// Reads the block at `at` and keeps what its loads, its writes and its calls read.
@@ -968,10 +980,10 @@ impl Read<'_> {
         let first = closing.recorded.len() as u32;
         let mut effect = Effect::NONE;
         for (op, id) in self.program.ops(block).iter().zip(block.first_op..) {
-            let regs = self.regs_of(op);
-            meter.charge(step_work(op) + u64::from(regs.is_some()))?;
+            let read = self.regs_of(op);
+            meter.charge(step_work(op) + read.iter().flatten().count() as u64)?;
             spend(1);
-            if let Some(regs) = regs {
+            for regs in read.into_iter().flatten() {
                 let regs = regs.map(|reg| effect.regs[usize::from(reg)]);
                 let recorded = Recorded { op: id, regs };
                 meter

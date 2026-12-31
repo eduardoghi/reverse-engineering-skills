@@ -574,7 +574,7 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
     };
     // Each one ends in mov dword [eax+ecx*4+disp], address or the same without a scale, the last
     // byte before the address being the one of the index or of the displacement.
-    let first: [(&str, &'static [u8]); 7] = [
+    let first: [(&str, &'static [u8]); 11] = [
         // xor ecx, ecx
         ("zero", &[0x31, 0xc9, 0xc7, 0x04, 0x88]),
         // mov ecx, 2; [eax+ecx*4-8]
@@ -590,6 +590,20 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
         ("in another block", &[0x31, 0xc9, 0xeb, 0, 0xc7, 0x04, 0x88]),
         // mov ebp, eax; xor ecx, ecx; [ebp+ecx*4]
         ("from EBP", &[0x8b, 0xe8, 0x31, 0xc9, 0xc7, 0x44, 0x8d, 0]),
+        // xor ecx, ecx; [ecx+eax]
+        ("the object in the index", &[0x31, 0xc9, 0xc7, 0x04, 0x01]),
+        // mov ecx, 4; [ecx+eax-4]
+        (
+            "the object past a base",
+            &[0xb9, 4, 0, 0, 0, 0xc7, 0x44, 0x01, 0xfc],
+        ),
+        // xor ecx, ecx; mov esi, eax; [ecx+esi]
+        (
+            "a copy in the index",
+            &[0x31, 0xc9, 0x8b, 0xf0, 0xc7, 0x04, 0x31],
+        ),
+        // [eax*1+0]
+        ("an index with no base", &[0xc7, 0x04, 0x05, 0, 0, 0, 0]),
         // push 0; mov ecx, [esp]; lea esp, [esp+4]
         (
             "through the frame",
@@ -606,7 +620,20 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
             after(start, address(code, cells.vmts[0]))
         });
     }
-    let kept: [(&str, &'static [u8]); 6] = [
+    let kept: [(&str, &'static [u8]); 11] = [
+        // [eax*2+0]
+        ("a scale with no base", &[0xc7, 0x04, 0x45, 0, 0, 0, 0]),
+        // [ecx+eax]
+        ("a base that is not known", &[0xc7, 0x04, 0x01]),
+        // xor ecx, ecx; [ecx+eax*2]
+        ("a scale", &[0x31, 0xc9, 0xc7, 0x04, 0x41]),
+        // mov ecx, 4; [ecx+eax]
+        (
+            "a base past the table",
+            &[0xb9, 4, 0, 0, 0, 0xc7, 0x04, 0x01],
+        ),
+        // xor ecx, ecx; [ecx+edx]
+        ("another index", &[0x31, 0xc9, 0xc7, 0x04, 0x11]),
         // xor ecx, ecx; [edx+ecx*4]
         ("another object", &[0x31, 0xc9, 0xc7, 0x04, 0x8a]),
         // mov ecx, 1, and mov ecx, 2; [eax+ecx*4-12]
@@ -628,6 +655,37 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
         let start = &code[..code.len() - 1];
         assert_kept(name, &["declared-types"], &[0, 1], |cells| {
             after(start, address(code, cells.vmts[2]))
+        });
+    }
+    // The table of the class, and then xor ecx, ecx; [ecx+eax*2]
+    assert_kept(
+        "a scale after a write",
+        &["declared-types"],
+        &[0, 1],
+        |cells| {
+            let [put, table] = put_table(cells.vmts[0]);
+            let write = [
+                Bytes(&[0x31, 0xc9, 0xc7, 0x04]),
+                Address(0x41, cells.vmts[2]),
+            ];
+            [&[put, table][..], &write, &[TABLE, BY_EDX, RET]].concat()
+        },
+    );
+    // push ebx; mov ebx, eax; the call; xor ecx, ecx; mov edx, address; mov [ecx+ebx], edx, with
+    // jmp +0 after it in one of the two; mov eax, ebx; the call by the table; pop ebx
+    let ways: [&'static [u8]; 2] = [
+        &[0x89, 0x14, 0x19, 0x8b, 0xc3],
+        &[0x89, 0x14, 0x19, 0xeb, 0, 0x8b, 0xc3],
+    ];
+    for way in ways {
+        assert_denied("the object in the index after a call", |cells| {
+            let first = [Bytes(&[0x53, 0x8b, 0xd8]), Call(cells.start)];
+            let write = [
+                Bytes(&[0x31, 0xc9]),
+                Address(0xba, cells.vmts[2]),
+                Bytes(way),
+            ];
+            [&first[..], &write, &[TABLE, BY_EDX, Bytes(&[0x5b]), RET]].concat()
         });
     }
     // push ebx; push esi; mov ebx, eax; xor esi, esi; jmp +0, in one of the two; the call;

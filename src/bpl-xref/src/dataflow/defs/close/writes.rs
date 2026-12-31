@@ -246,6 +246,8 @@ struct Place {
     size: u8,
     /// The operation that has the base in a register, the write or the addition.
     by: u32,
+    /// Whether it has it in the index of its address.
+    by_index: bool,
     /// Whether that is the definition without any hypothesis.
     sure: bool,
 }
@@ -281,15 +283,29 @@ pub(super) fn base_of(mem: &Mem) -> Option<Gpr> {
     (plain && u32::from(mem.base) < PLACES).then_some(mem.base)
 }
 
+/// The index of the address of a write that can be its base as well, and what is written. Only the
+/// values tell which of the two registers has the object.
+fn write_by_index(op: &Op) -> Option<(Gpr, Option<Src>)> {
+    let (mem, src) = write_of(op)?;
+    let is_either = mem.scale == 1 && mem.index != NO_REG && base_of(&mem).is_some();
+    is_either.then_some((mem.index, src))
+}
+
 /// Where `op` writes in memory and what, when it certainly leaves that there. Not for `push`, which
 /// writes only through ESP.
 pub(super) fn write_of(op: &Op) -> Option<(Mem, Option<Src>)> {
-    match *op {
+    let (mem, src) = match *op {
         Op::Store { mem, src } => Some((mem, Some(src))),
         Op::XchgMem { reg, mem } => Some((mem, Some(Src::Reg(reg)))),
         Op::Push { .. } | Op::PushAll { .. } => None,
         _ => transfer::stored(op).map(|mem| (mem, None)),
-    }
+    }?;
+    // One register is the base, whichever way the encoding says it.
+    let (base, index) = match mem.base {
+        NO_REG if mem.scale == 1 => (mem.index, NO_REG),
+        base => (base, mem.index),
+    };
+    Some((Mem { base, index, ..mem }, src))
 }
 
 /// Whether the write of `op` happens each time that it runs.
@@ -341,20 +357,28 @@ pub(super) struct Room {
 #[derive(Debug, Default)]
 struct Numbers {
     block: Option<usize>,
-    /// Of what [`reads_of`] says of each operation.
+    /// Of what [`Read::regs_of`] says of each operation.
     ops: Vec<(u32, [Id; 2])>,
     /// Those of the end of the block.
     end: [Id; GPRS],
 }
 
 impl Numbers {
-    fn of(&self, op: u32, meter: &mut FlowMeter<'_, '_>) -> Result<Option<[Id; 2]>, Stop> {
+    fn of(
+        &self,
+        op: u32,
+        by_index: bool,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<[Id; 2]>, Stop> {
         meter.charge(search_work(self.ops.len()))?;
-        let at = self.ops.binary_search_by(|(other, _)| {
+        let at = self.ops.partition_point(|&(other, _)| {
             spend(1);
-            other.cmp(&op)
+            other < op
         });
-        Ok(at.ok().map(|at| self.ops[at].1))
+        let found = self.ops.get(at + usize::from(by_index));
+        Ok(found
+            .filter(|(other, _)| *other == op)
+            .map(|&(_, regs)| regs))
     }
 }
 
@@ -418,8 +442,7 @@ impl Read<'_> {
         Ok(())
     }
 
-    /// Whether [`Read::is_useful`] can hold for `op`, by the instructions just before it. It reads
-    /// no block whole, since most functions write in memory and few of them in an object. `loads`
+    /// Whether [`Read::is_useful`] can hold for `op`, by the instructions just before it. `loads`
     /// has a bit for each remainder of 64 of the displacements of the list, in dwords.
     fn may_be_useful(
         &self,
@@ -428,14 +451,33 @@ impl Read<'_> {
         closing: &Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
-        const LOOKED: usize = 16;
         meter.charge(1)?;
-        let program = self.program;
-        let what = &program.ops[op];
+        let what = &self.program.ops[op];
         let written = write_of(what).filter(|_| happens(what));
-        let Some(mut reg) = written.and_then(|(mem, _)| base_of(&mem)) else {
+        let Some(base) = written.and_then(|(mem, _)| base_of(&mem)) else {
             return Ok(false);
         };
+        if self.may_have_object(base, op, loads, closing, meter)? {
+            return Ok(true);
+        }
+        match write_by_index(what) {
+            Some((index, _)) => self.may_have_object(index, op, loads, closing, meter),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether `reg` may have an object of the list before `op`. It reads no block whole, since
+    /// most functions write in memory and few of them in an object.
+    fn may_have_object(
+        &self,
+        mut reg: Gpr,
+        op: usize,
+        loads: u64,
+        closing: &Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<bool, Stop> {
+        const LOOKED: usize = 16;
+        let program = self.program;
         let first = program.blocks[self.block_of(op, meter)?].first_op as usize;
         for at in (first..op).rev().take(LOOKED) {
             meter.charge(1)?;
@@ -540,16 +582,17 @@ impl Read<'_> {
                 None => return Ok(None),
             },
         };
-        let Some(disp) = self.disp_of(op, &mem, meter)? else {
+        let Some((by_index, disp)) = self.disp_of(op, &mem, meter)? else {
             return Ok(Some(touch));
         };
-        let [base, stored] = self.look(op, closing, meter)?;
+        let [base, stored] = self.look_by(op, by_index, closing, meter)?;
         if let Definitions::One(from) = base.from {
             let place = Place {
                 base: from,
                 disp,
                 size: mem.size,
                 by: op as u32,
+                by_index,
                 sure: base.values.is_empty(),
             };
             let place = self.below_stack(place, closing, meter)?;
@@ -561,41 +604,57 @@ impl Read<'_> {
         Ok(Some(touch))
     }
 
-    /// The displacement of `mem` from its base before `op`, with what the index adds when the code
-    /// alone gives it.
+    /// The displacement of `mem` before `op` from its base, or from its index when that is what
+    /// the first of the two says. What the other register adds is in it when the code alone gives
+    /// that.
     fn disp_of(
         &self,
         op: usize,
         mem: &Mem,
         meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<Option<i32>, Stop> {
-        let index = mem.index;
-        if index == NO_REG || base_of(mem).is_none() {
-            return Ok(based(mem).map(|(_, disp)| disp));
+    ) -> Result<Option<(bool, i32)>, Stop> {
+        if mem.index == NO_REG || base_of(mem).is_none() {
+            return Ok(based(mem).map(|(_, disp)| (false, disp)));
         }
+        let past = |added| mem.disp.wrapping_add(added) as i32;
+        if let Some(number) = self.number_in(mem.index, op, meter)? {
+            let added = number.wrapping_mul(u32::from(mem.scale));
+            return Ok(Some((false, past(added))));
+        }
+        if mem.scale != 1 {
+            return Ok(None);
+        }
+        let number = self.number_in(mem.base, op, meter)?;
+        Ok(number.map(|number| (true, past(number))))
+    }
+
+    /// The number that `reg` has before `op` whatever the caller does, when the code gives it.
+    fn number_in(
+        &self,
+        reg: Gpr,
+        op: usize,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<u32>, Stop> {
         let at = self.block_of(op, meter)?;
         let first = self.program.blocks[at].first_op as usize;
         let ops = &self.program.ops[first..op];
         meter.charge(ops.len() as u64)?;
-        let mut value = self.solution.states[at].reg(index);
+        let mut value = self.solution.states[at].reg(reg);
         let changes = |op: &Op| match op {
             Op::Call { .. }
             | Op::Generic {
                 incomplete: true, ..
             } => true,
-            _ => op.written() & 1 << index != 0,
+            _ => op.written() & 1 << reg != 0,
         };
         if ops.iter().any(changes) {
             self.each_state(at, op + 1 - first, meter, |_, state, _| {
-                value = state.reg(index);
+                value = state.reg(reg);
                 Ok(())
             })?;
         }
         Ok(match value.kind() {
-            Kind::Const(number) if value.hypotheses().is_empty() => {
-                let added = number.wrapping_mul(u32::from(mem.scale));
-                Some(mem.disp.wrapping_add(added) as i32)
-            }
+            Kind::Const(number) if value.hypotheses().is_empty() => Some(number),
             _ => None,
         })
     }
@@ -929,16 +988,22 @@ impl Read<'_> {
         self.program.first_dwords.moves_stack
     }
 
-    /// The registers that `op` reads, with ESP when a write by it can be in an object.
-    pub(super) fn regs_of(&self, op: &Op) -> Option<[Gpr; 2]> {
-        match *op {
+    /// The registers that `op` reads, with ESP when a write by it can be in an object. The second
+    /// ones have the index of a write in the place of its base, when it can be the base.
+    pub(super) fn regs_of(&self, op: &Op) -> [Option<[Gpr; 2]>; 2] {
+        let first = match *op {
             _ if !self.moves_stack() || stack_step(op).is_none() => reads_of(op),
             Op::Push {
                 src: Some(Src::Reg(from)),
                 ..
             } => Some([ESP, from.reg]),
             _ => Some([ESP; 2]),
-        }
+        };
+        let by_index = write_by_index(op).map(|(index, src)| match src {
+            Some(Src::Reg(from)) => [index, from.reg],
+            _ => [index; 2],
+        });
+        [first, by_index]
     }
 
     /// The write of `op`, when it was read already.
@@ -989,6 +1054,7 @@ impl Read<'_> {
                 base,
                 disp: place.disp.wrapping_add(step),
                 by: op as u32,
+                by_index: false,
                 sure: from.values.is_empty(),
                 ..place
             };
@@ -1015,6 +1081,7 @@ impl Read<'_> {
                 base,
                 disp: place.disp.wrapping_add(disp),
                 by: op as u32,
+                by_index: false,
                 sure: from.values.is_empty(),
                 ..place
             },
@@ -1035,7 +1102,7 @@ impl Read<'_> {
         for (op, id) in self.program.ops(block).iter().zip(block.first_op..) {
             meter.charge(step_work(op))?;
             spend(1);
-            if let Some(regs) = self.regs_of(op) {
+            for regs in self.regs_of(op).into_iter().flatten() {
                 let regs = regs.map(|reg| effect.regs[usize::from(reg)].id);
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut numbers.ops, (id, regs))?;
@@ -1221,7 +1288,7 @@ impl Ways<'_, '_> {
     ) -> Result<Option<[Id; 2]>, Stop> {
         match stack_step(&self.read.program.ops[reader]) {
             Some(_) => Ok(None),
-            None => self.room.numbers.of(reader as u32, meter),
+            None => self.room.numbers.of(reader as u32, false, meter),
         }
     }
 
@@ -1229,7 +1296,7 @@ impl Ways<'_, '_> {
     /// what the block of both does, and `write` is between the two there.
     fn is_near(
         &mut self,
-        (one, write): (u32, u32),
+        (one, by_index, write): (u32, bool, u32),
         reader: usize,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
@@ -1239,7 +1306,7 @@ impl Ways<'_, '_> {
             return Ok(false);
         }
         self.number(block, meter)?;
-        let one = self.room.numbers.of(one, meter)?;
+        let one = self.room.numbers.of(one, by_index, meter)?;
         let both = self.read_by(reader, meter)?;
         // Which of the two registers of a call is asked is not said.
         Ok(one.is_some_and(|[one, _]| both == Some([one; 2])))
@@ -1256,7 +1323,7 @@ impl Ways<'_, '_> {
         let Some(reader) = object.near else {
             return Ok(place.sure);
         };
-        if self.is_near((place.by, touch.op), reader, meter)? {
+        if self.is_near((place.by, place.by_index, touch.op), reader, meter)? {
             return Ok(true);
         }
         let block = self.read.block_of(touch.op as usize, meter)?;
@@ -1268,7 +1335,7 @@ impl Ways<'_, '_> {
         }
         // The blocks between the two keep the register.
         self.number(block, meter)?;
-        let one = self.room.numbers.of(place.by, meter)?;
+        let one = self.room.numbers.of(place.by, place.by_index, meter)?;
         Ok(one.is_some_and(|[one, _]| one == self.room.numbers.end[usize::from(kept)]))
     }
 
@@ -1524,7 +1591,7 @@ impl Ways<'_, '_> {
         let in_place = base == from
             && match object.near_place {
                 None => place.sure,
-                Some(near) => self.is_near((place.by, touch.op), near, meter)?,
+                Some(near) => self.is_near((place.by, place.by_index, touch.op), near, meter)?,
             };
         if in_place {
             return Ok(is_apart && (step == Step::Written || place.is_apart(0)));
@@ -1541,7 +1608,7 @@ impl Ways<'_, '_> {
                     && match (object.near_place, self.read.op_of(base, meter)?) {
                         (None, _) => sure,
                         (Some(near), Some(op)) => {
-                            self.is_near((op as u32, touch.op), near, meter)?
+                            self.is_near((op as u32, false, touch.op), near, meter)?
                         }
                         _ => false,
                     }
