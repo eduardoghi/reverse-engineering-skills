@@ -121,13 +121,18 @@ impl FirstDwords {
             return;
         };
         // An object is not at ESP.
-        let Some((_, disp)) = based(&mem).filter(|&(base, _)| base != ESP) else {
+        if base_of(&mem).is_none_or(|base| base == ESP) {
             return;
-        };
+        }
         if mem.size == 0 || !happens(op) {
             return;
         }
         self.based.add(at);
+        let Some((_, disp)) = based(&mem) else {
+            // What the index adds is only known later.
+            self.plain.add(at);
+            return;
+        };
         if reaches(disp, mem.size, 0) {
             self.plain.add(at);
         }
@@ -266,8 +271,14 @@ struct Through {
 
 /// The register and the displacement of an address without anything else.
 pub(super) fn based(mem: &Mem) -> Option<(Gpr, i32)> {
-    let plain = mem.index == NO_REG && mem.bit == NO_REG && mem.segment == Segment::Flat;
-    (plain && u32::from(mem.base) < PLACES).then_some((mem.base, mem.disp as i32))
+    let base = base_of(mem).filter(|_| mem.index == NO_REG)?;
+    Some((base, mem.disp as i32))
+}
+
+/// The base of an address, with an index or not.
+pub(super) fn base_of(mem: &Mem) -> Option<Gpr> {
+    let plain = mem.bit == NO_REG && mem.segment == Segment::Flat;
+    (plain && u32::from(mem.base) < PLACES).then_some(mem.base)
 }
 
 /// Where `op` writes in memory and what, when it certainly leaves that there. Not for `push`, which
@@ -422,7 +433,7 @@ impl Read<'_> {
         let program = self.program;
         let what = &program.ops[op];
         let written = write_of(what).filter(|_| happens(what));
-        let Some((mut reg, _)) = written.and_then(|(mem, _)| based(&mem)) else {
+        let Some(mut reg) = written.and_then(|(mem, _)| base_of(&mem)) else {
             return Ok(false);
         };
         let first = program.blocks[self.block_of(op, meter)?].first_op as usize;
@@ -529,7 +540,7 @@ impl Read<'_> {
                 None => return Ok(None),
             },
         };
-        let Some((_, disp)) = based(&mem) else {
+        let Some(disp) = self.disp_of(op, &mem, meter)? else {
             return Ok(Some(touch));
         };
         let [base, stored] = self.look(op, closing, meter)?;
@@ -548,6 +559,45 @@ impl Read<'_> {
             && happens(what)
             && (!matches!(src, Some(Src::Reg(_))) || stored.values.is_empty());
         Ok(Some(touch))
+    }
+
+    /// The displacement of `mem` from its base before `op`, with what the index adds when the code
+    /// alone gives it.
+    fn disp_of(
+        &self,
+        op: usize,
+        mem: &Mem,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<i32>, Stop> {
+        let index = mem.index;
+        if index == NO_REG || base_of(mem).is_none() {
+            return Ok(based(mem).map(|(_, disp)| disp));
+        }
+        let at = self.block_of(op, meter)?;
+        let first = self.program.blocks[at].first_op as usize;
+        let ops = &self.program.ops[first..op];
+        meter.charge(ops.len() as u64)?;
+        let mut value = self.solution.states[at].reg(index);
+        let changes = |op: &Op| match op {
+            Op::Call { .. }
+            | Op::Generic {
+                incomplete: true, ..
+            } => true,
+            _ => op.written() & 1 << index != 0,
+        };
+        if ops.iter().any(changes) {
+            self.each_state(at, op + 1 - first, meter, |_, state, _| {
+                value = state.reg(index);
+                Ok(())
+            })?;
+        }
+        Ok(match value.kind() {
+            Kind::Const(number) if value.hypotheses().is_empty() => {
+                let added = number.wrapping_mul(u32::from(mem.scale));
+                Some(mem.disp.wrapping_add(added) as i32)
+            }
+            _ => None,
+        })
     }
 
     /// Lists where the function has the address of a table, when what some write leaves is not a

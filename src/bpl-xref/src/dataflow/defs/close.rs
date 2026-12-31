@@ -1020,9 +1020,9 @@ fn reads_of(op: &Op) -> Option<[Gpr; 2]> {
         Op::Call { .. } => Some([EAX, EDX]),
         _ if let Some((base, _)) = writes::addition(op) => Some([base; 2]),
         _ => match writes::write_of(op) {
-            Some((mem, src)) => match (writes::based(&mem), src) {
-                (Some((base, _)), Some(Src::Reg(from))) => Some([base, from.reg]),
-                (Some((base, _)), _) => Some([base; 2]),
+            Some((mem, src)) => match (writes::base_of(&mem), src) {
+                (Some(base), Some(Src::Reg(from))) => Some([base, from.reg]),
+                (Some(base), _) => Some([base; 2]),
                 // What a load of the same address can get.
                 (None, Some(Src::Reg(from))) if mem.base == NO_REG => Some([from.reg; 2]),
                 _ => None,

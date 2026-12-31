@@ -566,6 +566,94 @@ fn a_write_by_the_stack_that_may_reach_the_table_keeps_the_answer() {
     });
 }
 
+/// An index with a value that the code gives is a part of the displacement.
+#[test]
+fn a_write_with_a_known_index_is_one_at_its_place() {
+    let after = |code: &'static [u8], address: Code<'static>| {
+        vec![Bytes(code), address, TABLE, BY_EDX, RET]
+    };
+    // Each one ends in mov dword [eax+ecx*4+disp], address or the same without a scale, the last
+    // byte before the address being the one of the index or of the displacement.
+    let first: [(&str, &'static [u8]); 7] = [
+        // xor ecx, ecx
+        ("zero", &[0x31, 0xc9, 0xc7, 0x04, 0x88]),
+        // mov ecx, 2; [eax+ecx*4-8]
+        ("a number", &[0xb9, 2, 0, 0, 0, 0xc7, 0x44, 0x88, 0xf8]),
+        // mov ecx, 3; dec ecx; [eax+ecx*4-8]
+        (
+            "calculated",
+            &[0xb9, 3, 0, 0, 0, 0x49, 0xc7, 0x44, 0x88, 0xf8],
+        ),
+        // mov ecx, 4; [eax+ecx-4]
+        ("with no scale", &[0xb9, 4, 0, 0, 0, 0xc7, 0x44, 0x08, 0xfc]),
+        // xor ecx, ecx; jmp +0
+        ("in another block", &[0x31, 0xc9, 0xeb, 0, 0xc7, 0x04, 0x88]),
+        // mov ebp, eax; xor ecx, ecx; [ebp+ecx*4]
+        ("from EBP", &[0x8b, 0xe8, 0x31, 0xc9, 0xc7, 0x44, 0x8d, 0]),
+        // push 0; mov ecx, [esp]; lea esp, [esp+4]
+        (
+            "through the frame",
+            &[
+                0x6a, 0, 0x8b, 0x0c, 0x24, 0x8d, 0x64, 0x24, 4, 0xc7, 0x04, 0x88,
+            ],
+        ),
+    ];
+    let address = |code: &[u8], at: u32| Address(*code.last().unwrap(), at);
+    for (name, code) in first {
+        let start = &code[..code.len() - 1];
+        assert_denied(name, |cells| after(start, address(code, cells.vmts[2])));
+        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            after(start, address(code, cells.vmts[0]))
+        });
+    }
+    let kept: [(&str, &'static [u8]); 6] = [
+        // xor ecx, ecx; [edx+ecx*4]
+        ("another object", &[0x31, 0xc9, 0xc7, 0x04, 0x8a]),
+        // mov ecx, 1, and mov ecx, 2; [eax+ecx*4-12]
+        ("the next field", &[0xb9, 1, 0, 0, 0, 0xc7, 0x04, 0x88]),
+        (
+            "before the object",
+            &[0xb9, 2, 0, 0, 0, 0xc7, 0x44, 0x88, 0xf4],
+        ),
+        ("not known", &[0xc7, 0x04, 0x88]),
+        // mov ecx, [edx]
+        ("loaded", &[0x8b, 0x0a, 0xc7, 0x04, 0x88]),
+        // xor ecx, ecx; test edx, edx; je +1; inc ecx
+        (
+            "on one of two ways",
+            &[0x31, 0xc9, 0x85, 0xd2, 0x74, 1, 0x41, 0xc7, 0x04, 0x88],
+        ),
+    ];
+    for (name, code) in kept {
+        let start = &code[..code.len() - 1];
+        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            after(start, address(code, cells.vmts[2]))
+        });
+    }
+    // push ebx; push esi; mov ebx, eax; xor esi, esi; jmp +0, in one of the two; the call;
+    // mov dword [ebx+esi*4], address; mov eax, ebx; the call by the table; pop esi; pop ebx. The
+    // call may change the index.
+    let first: [&'static [u8]; 2] = [
+        &[0x53, 0x56, 0x8b, 0xd8, 0x31, 0xf6],
+        &[0x53, 0x56, 0x8b, 0xd8, 0x31, 0xf6, 0xeb, 0],
+    ];
+    for first in first {
+        let assumed = ["abi-assumed", "declared-types"];
+        assert_kept("after a call", &assumed, &[0, 1], |cells| {
+            let first = Bytes(first);
+            let write = [Bytes(&[0xc7, 0x04]), Address(0xb3, cells.vmts[2])];
+            let last = [
+                Bytes(&[0x8b, 0xc3]),
+                TABLE,
+                BY_EDX,
+                Bytes(&[0x5e, 0x5b]),
+                RET,
+            ];
+            [&[first, Call(cells.start)][..], &write, &last].concat()
+        });
+    }
+}
+
 /// A `push` writes in the object when ESP got an address there.
 #[test]
 fn a_push_in_the_object_denies_its_class() {
