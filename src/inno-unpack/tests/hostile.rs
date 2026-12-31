@@ -128,6 +128,17 @@ fn installer(files: &[File], chunks: &[u8]) -> Vec<u8> {
 /// A program with its table in resource 11111, which is in the section at 0x1000. The section at 0x2000 holds the other
 /// data directories, which are relocations and thread-local storage.
 fn program(wide: bool, relocations: &[u8], tls_index: u32) -> Vec<u8> {
+    program_with(&[], &[], wide, relocations, tls_index)
+}
+
+/// The same, with files and their chunks at the end.
+fn program_with(
+    files: &[File],
+    chunks: &[u8],
+    wide: bool,
+    relocations: &[u8],
+    tls_index: u32,
+) -> Vec<u8> {
     const RESOURCES: usize = 0x400;
     const OTHER: usize = 0x600;
     let base = 0x40_0000;
@@ -172,9 +183,9 @@ fn program(wide: bool, relocations: &[u8], tls_index: u32) -> Vec<u8> {
         put(RESOURCES + 0x18 * level + 12, &entry.concat());
     }
     put(RESOURCES + 0x48, &[word(0x1100), word(64)].concat());
-    let setup = setup(&[]);
+    let setup = setup(files);
     put(RESOURCES + 0x100, &table(0x800, 0x800 + setup.len()));
-    let whole = [data, setup].concat();
+    let whole = [data, setup, chunks.to_vec()].concat();
     let size = whole.len();
     announce(whole, RESOURCES + 0x100, size)
 }
@@ -602,14 +613,38 @@ fn an_output_that_was_closed_is_a_success() {
     assert_eq!(shell.arg(&path).status().unwrap().code(), Some(0));
 }
 
+/// Waits for the program to end, or for something else before that. The limit only keeps a program that is stuck from
+/// holding the tests forever.
+#[cfg(unix)]
+fn wait_until(
+    child: &mut std::process::Child,
+    done: impl Fn() -> bool,
+) -> Option<std::process::ExitStatus> {
+    let start = std::time::Instant::now();
+    while !done() {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        let late = start.elapsed().as_secs() > 120;
+        if late {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(!late, "the program is stuck");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}
+
 #[cfg(unix)]
 #[test]
 fn an_interruption_leaves_only_complete_files() {
     let folder = Folder::new("interrupted");
-    // Both files are at the end of a chunk of 2 GiB of zeros, and each one needs all of it.
+    // Two files are at the end of a chunk of 1 TiB of zeros, and need all of it. That takes many minutes, so the
+    // tool is still at work when the signal comes, however late a busy machine sends it.
     let far = File {
-        start: 1 << 31,
-        chunk_size: (1 << 31) + 1,
+        start: 1 << 40,
+        chunk_size: (1 << 40) + 2,
         ..file("far", 12, 1)
     };
     let near = file("near", 0, 8);
@@ -618,32 +653,42 @@ fn an_interruption_leaves_only_complete_files() {
         near,
         far.clone(),
         File {
-            name: "again".to_owned(),
+            name: "farther".to_owned(),
+            start: (1 << 40) + 1,
             ..far
         },
     ];
-    let path = folder.write("setup.exe", &installer(&files, chunk));
-    let size = fs::metadata(&path).unwrap().len() + (1 << 31) + 1;
+    // A file without PE headers would be read whole before anything is extracted.
+    let path = folder.write("setup.exe", &program_with(&files, chunk, false, &[], 0));
+    let size = fs::metadata(&path).unwrap().len() + (1 << 40) + 2;
     let sparse = fs::File::options().write(true).open(&path).unwrap();
     sparse.set_len(size).unwrap();
-    let tool = env!("CARGO_BIN_EXE_inno-unpack");
+    // A signal that the caller ignores stays ignored in the program, as a script does to SIGINT for what it starts with &.
+    let env = ["env", "--default-signal=INT,TERM,HUP"];
+    let mut clean = Command::new(env[0]);
+    clean
+        .args([env[1], "true"])
+        .stderr(std::process::Stdio::null());
+    let clean = clean.status().is_ok_and(|status| status.success());
     for signal in ["-INT", "-TERM"] {
         let out = folder.0.join(signal);
-        let mut child = Command::new(tool)
-            .arg("extract")
+        // Not every system has an env that can undo that.
+        let mut command = if clean { &env[..] } else { &[] }.to_vec();
+        command.extend([env!("CARGO_BIN_EXE_inno-unpack"), "extract"]);
+        let mut child = Command::new(command[0])
+            .args(&command[1..])
             .args([&path, &out])
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         // The handler is there before the output directory.
-        while !out.exists() {
-            assert!(child.try_wait().unwrap().is_none());
-            std::thread::yield_now();
-        }
+        let ended = wait_until(&mut child, || out.exists());
+        assert_eq!(ended, None);
         let id = child.id().to_string();
         let killed = Command::new("kill").args([signal, &id]).status().unwrap();
         assert!(killed.success());
-        assert_eq!(child.wait().unwrap().code(), Some(130));
+        let ended = wait_until(&mut child, || false).unwrap();
+        assert_eq!(ended.code(), Some(130));
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
     }
 }
