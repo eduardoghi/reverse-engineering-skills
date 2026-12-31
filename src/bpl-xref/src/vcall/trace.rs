@@ -19,7 +19,7 @@ use super::{Assumptions, Lacks, Missing, VcallOptions, analysis_quota, unless_sp
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::Param;
 use crate::case::{degrade_text, weakness_text};
-use crate::cfg::{RelocationIndex, search_work};
+use crate::cfg::search_work;
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt};
 use crate::classes::{ClassId, ClassWorld};
 use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet, Reaching};
@@ -101,9 +101,6 @@ pub(super) struct Alternative {
     /// What the table is of. With a [`Typing`], `None` for a way that no
     /// execution gets to the call by.
     pub tables: Option<Tables>,
-    /// Whether the address in the slot stays right wherever the image is loaded,
-    /// when the table is of one class exactly, and `true` for any other.
-    pub slot_follows: bool,
     /// What the definitions of the register with the object suppose.
     pub origin: Assumptions,
     /// Positions in [`Trace::steps`].
@@ -324,8 +321,6 @@ struct Tracer<'t, 'w, 's, 'a> {
     objects: Option<&'t mut ObjectReader<'w, 's, 'a>>,
     options: &'t VcallOptions,
     decoder: Decoder<'a>,
-    /// Those of the images asked about besides the first, by their positions.
-    relocations: Vec<(usize, RelocationIndex)>,
 }
 
 /// Traces `sites`, distinct, in ascending order and of the first image of
@@ -350,7 +345,6 @@ pub(super) fn trace<'w, 's, 'a>(
         objects,
         options,
         decoder,
-        relocations: Vec::new(),
     };
     let answers = &mut tracer.trace.sites;
     let room = analysis.budget().allocate(answers, sites.len());
@@ -477,7 +471,6 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             objects,
             options,
             decoder: decoder(analysis.image(), analysis.budget())?,
-            relocations: Vec::new(),
         })
     }
 
@@ -837,15 +830,10 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                         texts.push(self.definition(analysis, reg, definition)?);
                     }
                     let class = known[0].0;
-                    let slot_follows = match self.slot_follows(analysis, class, one.call.offset)? {
-                        Ok(follows) => follows,
-                        Err(cause) => return Ok(facts.stop(cause)),
-                    };
                     let steps = self.steps(&texts, analysis.budget())?;
                     let one = Alternative {
                         form: Form::ClassTable,
                         tables: Some(Tables::Vmt(class)),
-                        slot_follows,
                         origin: Assumptions::NONE,
                         steps,
                     };
@@ -881,7 +869,6 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 let one = Alternative {
                     form: Form::MethodPointer,
                     tables: None,
-                    slot_follows: true,
                     origin: Assumptions::NONE,
                     steps,
                 };
@@ -1146,7 +1133,6 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         let mut one = Alternative {
             form: way.form,
             tables: None,
-            slot_follows: true,
             origin,
             steps,
         };
@@ -1154,53 +1140,12 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         let alts = found.as_ref().map_or(&[][..], Type::alts);
         for alt in alts {
             one.tables = tables(alt);
-            one.slot_follows = match one.tables {
-                Some(Tables::Vmt(class)) => {
-                    match self.slot_follows(analysis, class, facts.offset)? {
-                        Ok(follows) => follows,
-                        Err(cause) => return Ok(Err(cause)),
-                    }
-                }
-                _ => true,
-            };
             self.alternative(facts, one, analysis.budget())?;
         }
         if alts.is_empty() {
             self.alternative(facts, one, analysis.budget())?;
         }
         Ok(Ok(()))
-    }
-
-    /// Whether the address in the slot of `class` at `offset` stays right
-    /// wherever its image is loaded ([`Analysis::follows_image`]).
-    fn slot_follows(
-        &mut self,
-        analysis: &mut Analysis<'a, '_>,
-        class: ClassId,
-        offset: i32,
-    ) -> Result<Result<bool, Exhaustion>, Error> {
-        let ImageVa { image, va } = self.classes.vmt(class);
-        let slot = Va(va.0.wrapping_add_signed(offset.into()));
-        if image == 0 {
-            return analysis.follows_image(slot);
-        }
-        let budget = analysis.budget();
-        let view = self.classes.set().images()[image].view();
-        let at = match self.relocations.iter().position(|(of, _)| *of == image) {
-            Some(at) => at,
-            None => {
-                budget.reserve(RelocationIndex::reserve_bound(view))?;
-                let index = RelocationIndex::build(view, budget)?;
-                budget.push(&mut self.relocations, (image, index))?;
-                self.relocations.len() - 1
-            }
-        };
-        let (_, relocations) = &self.relocations[at];
-        budget.work(search_work(relocations.len()))?;
-        let slot = view.va_to_rva(slot);
-        Ok(Ok(
-            slot.is_some_and(|slot| relocations.follows_image(slot.0))
-        ))
     }
 
     /// How `site` says of what class its value is, to be put after the words for

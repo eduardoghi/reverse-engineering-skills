@@ -536,6 +536,15 @@ impl<'a> ImageSet<'a> {
         code: ImageVa,
         budget: &mut Budget,
     ) -> Result<Option<CellTarget<'a>>> {
+        match self.import_cell(code, budget)? {
+            Some(cell) => self.follow(code.image, cell, budget).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The cell that the code at `code` jumps through when it is `jmp [cell]`
+    /// and an import fills it. The address of the cell is 2 bytes into the code.
+    pub(crate) fn import_cell(&self, code: ImageVa, budget: &mut Budget) -> Result<Option<Va>> {
         let tables = &self.images[code.image];
         // The section of the code, the slot at the cell and both addresses.
         let slot_work = 2 * search_work(tables.imports.slot_records());
@@ -554,7 +563,7 @@ impl<'a> ImageSet<'a> {
         if slot.is_none_or(|slot| tables.imports.slot_at(slot) == ImportSlot::NotImport) {
             return Ok(None);
         }
-        self.follow(code.image, cell, budget).map(Some)
+        Ok(Some(cell))
     }
 
     /// Whether the image of `at` exports that address as `name`.

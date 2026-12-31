@@ -156,7 +156,6 @@ pub(in crate::vcall) fn ask<'t, 'w: 't, 's, 'a>(
         objects,
         options,
         decoder,
-        relocations: Vec::new(),
     };
     let mut rest = &turns[..];
     while !rest.is_empty() {

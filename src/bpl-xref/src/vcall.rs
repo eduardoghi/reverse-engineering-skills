@@ -91,7 +91,7 @@ mod trace;
 mod write;
 
 use flows::Open;
-use lists::{List, Lists};
+use lists::{List, Lists, Moves};
 use trace::gained::{self, Gained};
 use trace::second::{self, LAST, Outcome, Pass, Second};
 use trace::{Facts, Form, Trace, Typing};
@@ -544,14 +544,7 @@ impl<'t> Answer<'t> {
             if answer.lists.iter().any(|list| list.only_untied) {
                 answer.lacks = answer.lacks.with(Missing::EntryType);
             }
-            // Matched by the table, because the lists have an order of their own.
-            // A list without rows has no slot to check.
-            let moves = |list: &&List| {
-                let mut known = traced.alternatives(facts).iter();
-                known.any(|one| !one.slot_follows && one.tables == Some(list.tables))
-            };
-            let read = |list: &&List| !lists.rows(list).is_empty();
-            if answer.lists.iter().any(|list| moves(list) && read(list)) {
+            if answer.lists.iter().any(|list| list.moves) {
                 answer.lacks = answer.lacks.with(Missing::SlotRelocation);
             }
             let empty = answer.lists.iter().all(|list| lists.rows(list).is_empty());
@@ -759,6 +752,7 @@ pub fn run_vcall<W: Write>(
 struct World<'w, 's, 'a> {
     classes: &'w ClassWorld<'s, 'a>,
     interfaces: &'w Interfaces<'a>,
+    moves: &'w Moves,
     /// `None` when a quota ended before them.
     methods: Option<&'w MethodWorld<'a>>,
     options: &'w VcallOptions,
@@ -833,6 +827,7 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
             &second.trace,
             &better,
             accepted,
+            self.moves,
             budget,
         )?;
         *stop = stop.or(second.stop).or(lists.stop());
@@ -889,6 +884,7 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
                 &trace,
                 &asked,
                 accepted,
+                self.moves,
                 budget,
             )?
         } else {
@@ -972,6 +968,7 @@ fn solve<T>(
         stop,
     )?;
     let interfaces = Interfaces::default();
+    let moves = Moves::new(classes.set());
     let lists = lists::read(
         &classes,
         objects.as_ref().map(|objects| objects.entries().symbols()),
@@ -979,11 +976,13 @@ fn solve<T>(
         &traced,
         &asked.ascending,
         options.accepted,
+        &moves,
         analysis.budget(),
     )?;
     let world = World {
         classes: &classes,
         interfaces: &interfaces,
+        moves: &moves,
         methods: methods.as_ref(),
         options,
     };

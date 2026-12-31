@@ -6,23 +6,25 @@
 //! those of every class, so a quota that ends there takes the answers that say
 //! the least first.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 
 use super::trace::{Facts, Form, Trace, Typing};
 use super::{Assumptions, quota, write};
-use crate::cfg::search_work;
+use crate::cfg::{RelocationIndex, search_work};
 use crate::classes::{ClassId, ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::DEFINITIONS;
-use crate::images::{External, ImageTables, ImageVa, ModuleLink, Unresolved};
+use crate::images::{External, ImageSet, ImageTables, ImageVa, ModuleLink, Unresolved};
 use crate::interfaces::{InterfaceId, InterfaceKey, InterfaceWorld, Interfaces};
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
+use crate::rtti::interface_cells;
 use crate::rtti::section_work;
 use crate::slots::{Bound, Path, Receiver, SlotReader, SlotTarget, is_interface_slot};
 use crate::sorting::{sort_by_key, sort_paying};
 use crate::symbols::{ExportTarget, ImportTarget};
 use crate::types::{ClassSymbol, SymbolId, Symbols};
-use crate::{Budget, ClassEntry, Error, Rva, Va};
+use crate::{Budget, ClassEntry, Error, PeView, Rva, Va};
 
 /// The routine of the RTL that the slot of an abstract method leads to.
 const ABSTRACT_ERROR: &[u8] = b"@System@@AbstractError$qqrv";
@@ -116,6 +118,37 @@ pub(super) struct List {
     pub untied: u32,
     /// Whether the rows are of those classes.
     pub only_untied: bool,
+    /// Whether some address on the way to a row, from the class to the slot and
+    /// from there to an import, is wrong when its image is loaded somewhere else.
+    /// It is not looked for when any table counts.
+    pub moves: bool,
+}
+
+/// The relocations of each image, read when a slot of it is asked about.
+pub(super) struct Moves(Vec<OnceCell<RelocationIndex>>);
+
+impl Moves {
+    pub fn new(set: &ImageSet<'_>) -> Self {
+        let cells = set.images().iter().map(|_| OnceCell::new());
+        // One for each file of a command line.
+        Self(cells.collect())
+    }
+
+    /// Those of `view`, the image at `image`.
+    fn of(
+        &self,
+        view: &PeView<'_>,
+        image: usize,
+        budget: &mut Budget,
+    ) -> Result<&RelocationIndex, Error> {
+        let cell = &self.0[image];
+        if let Some(index) = cell.get() {
+            return Ok(index);
+        }
+        budget.reserve(RelocationIndex::reserve_bound(view))?;
+        let index = RelocationIndex::build(view, budget)?;
+        Ok(cell.get_or_init(|| index))
+    }
 }
 
 pub(super) struct Lists<'s, 'a> {
@@ -305,6 +338,7 @@ fn keys<'t>(
 /// Reads the lists that the sites of `traced` need. `sites` has the position
 /// there of every site asked, repeated as they were and in ascending order.
 /// Once a quota runs out, what is left has it as its end.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read<'s, 'a>(
     world: &'s ClassWorld<'s, 'a>,
     imports: Option<&'s Symbols<'a>>,
@@ -312,10 +346,11 @@ pub(super) fn read<'s, 'a>(
     traced: &Trace,
     sites: &[usize],
     accepted: Assumptions,
+    moves: &Moves,
     budget: &mut Budget,
 ) -> Result<Lists<'s, 'a>, Error> {
     let mut lists = Lists::unread(world, imports, interfaces, None);
-    if let Err(error) = lists.fill(world, traced, sites, accepted, budget) {
+    if let Err(error) = lists.fill(world, traced, sites, accepted, moves, budget) {
         lists.stop = Some(quota(error)?);
     }
     Ok(lists)
@@ -390,6 +425,7 @@ impl<'s, 'a> Lists<'s, 'a> {
         traced: &Trace,
         sites: &[usize],
         accepted: Assumptions,
+        moves: &Moves,
         budget: &mut Budget,
     ) -> Result<(), Error> {
         self.name_modules(world, budget)?;
@@ -442,6 +478,7 @@ impl<'s, 'a> Lists<'s, 'a> {
                 first_lacking: None,
                 untied: 0,
                 only_untied: false,
+                moves: false,
             };
             if tables == Tables::AnyVmt {
                 // The register may hold the table of an interface all the same.
@@ -485,6 +522,7 @@ impl<'s, 'a> Lists<'s, 'a> {
             }
             self.put_in_order(start, budget)?;
             list.rows.end = self.rows.len();
+            list.moves = tables.is_known() && self.moves(&list, moves, budget)?;
             // The text sorts the rows of one site at a time.
             let rows = &self.rows[start..];
             let most = match tables {
@@ -504,6 +542,74 @@ impl<'s, 'a> Lists<'s, 'a> {
             self.lists.push(list);
         }
         Ok(())
+    }
+
+    /// Whether an address on the way to the target of some row of `list` does not
+    /// follow its image.
+    fn moves(&self, list: &List, moves: &Moves, budget: &mut Budget) -> Result<bool, Error> {
+        let set = self.world.set();
+        let is_exact = matches!(list.tables, Tables::Vmt(_));
+        for row in self.rows(list) {
+            budget.work(1)?;
+            let class = row.target.class;
+            // The table of an interface of `of`, and the slot of the VMT.
+            let (of, entry, slot) = match row.target.path {
+                Path::Vmt => (class, None, Some(list.offset)),
+                Path::Virtual { of, entry, slot } => (of, Some(entry), Some(slot)),
+                Path::Interface { entry } | Path::Unadjusted { entry } | Path::Stub { entry } => {
+                    (class, Some(entry), None)
+                }
+            };
+            let table = entry.map(|entry| ImageVa {
+                image: self.table(of).image,
+                va: self.class(of).interfaces()[usize::from(entry)].vtable,
+            });
+            let cells = match entry {
+                Some(entry) => {
+                    let ImageVa { image, va } = self.table(of);
+                    let tables = &set.images()[image];
+                    let (view, index) = (tables.view(), tables.classes());
+                    let cells = interface_cells(view, index, va, entry.into(), budget)?;
+                    cells.map(|cells| cells.map(|va| ImageVa { image, va }))
+                }
+                None => None,
+            };
+            let [field, entry] = cells.map_or([None; 2], |cells| cells.map(Some));
+            // What a package has for the method of another one jumps through an
+            // address too.
+            let image = self.table(class).image;
+            let code = ImageVa {
+                image,
+                va: row.target.code,
+            };
+            let jump = set.import_cell(code, budget)?.map(|_| (code, 2));
+            let slots = [
+                field.map(|field| (field, 0)),
+                entry.map(|entry| (entry, 0)),
+                table.map(|table| (table, list.offset)),
+                slot.map(|slot| (row.vmt, slot)),
+                jump,
+            ];
+            for (table, offset) in slots.into_iter().flatten() {
+                let at = ImageVa {
+                    va: Va(table.va.0.wrapping_add_signed(offset.into())),
+                    ..table
+                };
+                let view = set.images()[at.image].view();
+                let index = moves.of(view, at.image, budget)?;
+                // An image without a table does not say which slot moves, and only an
+                // exact class needs its headers to say that it stays.
+                if index.required() == Some(false) && !is_exact {
+                    continue;
+                }
+                budget.work(search_work(index.len()))?;
+                let rva = view.va_to_rva(at.va);
+                if !rva.is_some_and(|rva| index.follows_image(rva.0)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn receivers(&self, tables: Tables) -> [Option<Receiver<'a>>; 2] {

@@ -1529,6 +1529,35 @@ fn interface_records<'a>(
     Ok(None)
 }
 
+/// The two dwords that lead from the class at `vmt` to the methods of its entry
+/// at `entry`, a position in [`ClassEntry::interfaces`]. They are the field with
+/// the address of the interface table and what the entry has there.
+pub(crate) fn interface_cells(
+    image: &PeView<'_>,
+    index: &ClassIndex,
+    vmt: Va,
+    entry: usize,
+    budget: &mut Budget,
+) -> Result<Option<[Va; 2]>> {
+    let offsets = index.layout.offsets();
+    // The sections of the field, of the count and of the entries.
+    budget.work(3 * section_work(image))?;
+    let mut status = TableStatus::new();
+    let Some((after, records)) = interface_records(image, vmt, offsets, &mut status, budget)?
+    else {
+        return Ok(None);
+    };
+    budget.work(records.len() as u64)?;
+    // Those that lead to no methods are not in the class.
+    let has_methods = |record: &InterfaceRecord| interface_entry(record).vtable != Va(0);
+    let mut kept = (0..records.len()).filter(|&at| has_methods(&records[at]));
+    let left = kept.nth(entry).map(|at| size_of_val(&records[at..]) as u64);
+    let field = vmt.0.checked_add_signed(offsets.intf.into());
+    Ok(left
+        .zip(field)
+        .map(|(left, field)| [Va(field), Va(after.0 - left + 16)]))
+}
+
 fn interface_entry(record: &InterfaceRecord) -> InterfaceEntry {
     let dword = |at: usize| {
         u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])

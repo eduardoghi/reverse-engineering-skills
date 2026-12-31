@@ -1409,6 +1409,97 @@ fn a_list_without_its_only_class_does_not_say_that_none_implements_it() {
     assert!(!said.contains(NOBODY), "{said}");
 }
 
+/// The slot of the table of an interface has to follow the image too, and so has
+/// the one of the VMT that its stub reads.
+#[test]
+fn the_slots_of_an_interface_need_a_relocation() {
+    // The first method of the VMT is behind every slot of its stub.
+    for (by_vmt, slot, moves) in [
+        (false, None, false),
+        (false, Some(4), true),
+        (false, Some(0), false),
+        (true, None, false),
+        (true, Some(0), true),
+        (true, Some(4), false),
+    ] {
+        let mut made = Made::new("app.bpl");
+        let shape = made.declare("App", "IShape", 0, guid(1));
+        let table = if by_vmt {
+            made.implement_by_vmt("TShape", guid(1), shape)[0].1 as u32
+        } else {
+            let method = made.package.method();
+            made.package.align();
+            let table = made.package.here();
+            made.holds("TShape", guid(1), shape, &[method; 3]);
+            table
+        };
+        let site = made.calls(&takes("", "App@IShape"));
+        if let Some(slot) = slot {
+            made.package.leave_unrelocated(table + slot);
+        }
+        let seen = one(&[&made.build()], site, &VcallOptions::default());
+        let missing: &[&str] = if moves { &["slot-relocation"] } else { &[] };
+        assert_eq!(seen.missing, missing, "{by_vmt} {slot:?}");
+        assert_eq!(seen.level == "candidate", moves, "{by_vmt} {slot:?}");
+        assert_eq!(seen.rows.len(), 1, "{by_vmt} {slot:?}");
+    }
+}
+
+/// The class leads to that table by two addresses, which have to follow the image
+/// as well. Those of an entry that the call does not use change nothing.
+#[test]
+fn the_way_to_the_table_of_an_interface_needs_a_relocation() {
+    // The table of the class starts with a count, an entry has 28 bytes and the
+    // address is after the GUID. The first entry leads to no methods.
+    let entry = |at: u32| 4 + 28 * at + 16;
+    for (left, moves) in [
+        (None, false),
+        (Some(entry(0)), false),
+        (Some(entry(1)), true),
+        (Some(entry(2)), false),
+    ] {
+        for by_field in [false, true] {
+            let mut made = Made::new("app.bpl");
+            let shape = made.declare("App", "IShape", 0, guid(1));
+            let other = made.declare("App", "IOther", 0, guid(2));
+            let method = made.package.method();
+            let methods = [0, 1, 2].map(|_| made.package.table(&[method; 3]));
+            let of = |guid, methods, kind| Interface {
+                guid,
+                methods,
+                ioffset: 8,
+                kind,
+                ..Interface::default()
+            };
+            let interfaces = made.package.interfaces(&[
+                of(guid(3), 0, other),
+                of(guid(1), methods[1], shape),
+                of(guid(2), methods[2], other),
+            ]);
+            let vmt = made.package.class(Class {
+                name: b"TShape",
+                parent: made.object.cell,
+                interfaces,
+                ..Class::default()
+            });
+            let site = made.calls(&takes("", "App@IShape"));
+            if let Some(at) = left {
+                made.package.leave_unrelocated(interfaces + at);
+            }
+            if by_field {
+                // The field is right after the cell of the class.
+                made.package.leave_unrelocated(vmt.cell + 4);
+            }
+            let seen = one(&[&made.build()], site, &VcallOptions::default());
+            let moves = moves || by_field;
+            let missing: &[&str] = if moves { &["slot-relocation"] } else { &[] };
+            assert_eq!(seen.missing, missing, "{left:?} {by_field}");
+            assert_eq!(seen.level == "candidate", moves, "{left:?} {by_field}");
+            assert_eq!(seen.rows.len(), 1, "{left:?} {by_field}");
+        }
+    }
+}
+
 /// What the types and the last pass cost besides all the rest, to the unit. The
 /// steps to find a kept answer move it as in the costs of the callers.
 #[cfg(target_pointer_width = "64")]
@@ -1422,7 +1513,7 @@ fn the_costs_of_the_interfaces() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [18_679, 60_826]
+        [18_869, 60_826]
     );
 }
 
@@ -1444,7 +1535,7 @@ fn the_costs_of_the_objects_of_constructors() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [84_992, 56_738]
+        [85_128, 56_882]
     );
 }
 

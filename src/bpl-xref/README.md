@@ -2875,9 +2875,14 @@ interface of the files, so such a call has candidates and no target.
   that it has no relocations and that has no table. A table of relocations with a repeated entry,
   two that overlap or one that is not of a whole dword proves no address of its image.
 - A class that is known exactly gives one target, by a `mov`, by its reference or by its
-  constructor, when its table is known from the files and the slot holds the address of code. When
-  the slot that the call reads does not follow the image of the class, the class is known and the
-  target is not, so the answer is a `candidate` and `missing` has `slot-relocation`.
+  constructor, when its table is known from the files and the slot holds the address of code.
+- When the slot that the call reads does not follow its image, in the table of the class, of one
+  below it or of an interface, the class is known and the target is not, so the answer is a
+  `candidate` and `missing` has `slot-relocation`. The same goes for the operand of a jump to an
+  import that the slot leads to, and for the two addresses that lead from a class to the table of
+  its interface. The slot is still listed as the file has it. An image without a table of
+  relocations does not say which address moves. There only those of an exact class are refused,
+  unless the headers say that the image has no relocations.
 - The table of relocations is read as the file has it. An entry that changes the code, or another
   entry of the table itself, is not recognized. No linker writes one.
 - A register that the call also hands over in EAX is taken for a class reference. Without a class,
@@ -2924,11 +2929,6 @@ interface of the files, so such a call has candidates and no target.
 - The class that a routine declares for what it receives is taken from the routine, and no caller is
   asked whether it passes another one. A test of the table before the call is not read either, so
   the classes that it excludes are still in the answer.
-- The slots of a class and of the ones below it are read as the files have them, whatever the
-  image, without a look at the relocations. A slot without one would be wrong in an image that was
-  moved, and the level does not show it. An exact class that another way to the call gives is read
-  like this too when it is one of them. So is the operand of the jump to an import that a slot
-  leads to, even that of an exact class.
 - `--without NAME` refuses an assumption by the name that the answers give it, and `all`
   refuses every one. What rests on it goes away and `missing` names it, so refusing only
   lowers an answer. These are the names, with the section that explains each one:

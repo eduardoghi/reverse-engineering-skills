@@ -328,15 +328,36 @@ fn a_reference_of_a_class_is_known() {
     assert!(made.text(true).contains("\"open\": []"));
 }
 
-/// Only the slot of a class that is known exactly is checked. Those of a class
-/// and of the ones below it are read as the file has them.
+/// The object may be of the declared class or of any below it, so a slot of
+/// each one has to follow the image. Another slot changes nothing, and neither
+/// does the table of a class that is not one of them.
 #[test]
-fn a_declared_class_does_not_check_its_slots() {
-    let mut made = shapes(Kind::default(), by_self);
-    let before = made.answer(&VcallOptions::default());
-    made.package.leave_unrelocated(made.shape.vmt + 4);
-    assert_eq!(made.answer(&VcallOptions::default()), before);
-    assert_eq!((before.level, before.missing.len()), ("conditional", 0));
+fn the_slots_of_a_declared_class_and_of_those_below_need_a_relocation() {
+    for (at, slot, moves) in [(0, 4, true), (1, 4, true), (0, 0, false), (2, 4, false)] {
+        let mut made = shapes(Kind::default(), by_self);
+        let before = made.answer(&VcallOptions::default());
+        assert_eq!((before.level, before.missing.len()), ("conditional", 0));
+        let vmt = [&made.shape, &made.square, &made.other][at].vmt;
+        made.package.leave_unrelocated(vmt + slot);
+        let after = made.answer(&VcallOptions::default());
+        assert_eq!(after.rows, before.rows, "{at} {slot}");
+        if moves {
+            assert_eq!(after.level, "candidate", "{at} {slot}");
+            assert_eq!(after.missing, ["slot-relocation"], "{at} {slot}");
+        } else {
+            assert_eq!(after, before, "{at} {slot}");
+        }
+        // An image without a table of relocations does not say which slot moves,
+        // whatever its headers say.
+        for unmarked in [false, true] {
+            let mut fixed = shapes(Kind::default(), by_self);
+            (fixed.package.fixed, fixed.package.unmarked) = (true, unmarked);
+            let before = fixed.answer(&VcallOptions::default());
+            assert_eq!((before.level, before.missing.len()), ("conditional", 0));
+            fixed.package.leave_unrelocated(vmt + slot);
+            assert_eq!(fixed.answer(&VcallOptions::default()), before);
+        }
+    }
 }
 
 /// A class that is known exactly gives one target, which is right in a moved
@@ -367,6 +388,19 @@ fn the_slot_of_an_exact_class_needs_a_relocation() {
         assert_eq!(after.missing, ["slot-relocation"]);
         assert_eq!(after.rows, before.rows);
         assert_eq!(after.assumed, before.assumed);
+        // Without a table the headers have to say that the image stays.
+        let mut fixed = shapes(Kind::default(), code);
+        fixed.package.fixed = true;
+        let before = fixed.answer(&VcallOptions::default());
+        fixed.package.leave_unrelocated(fixed.other.vmt + 4);
+        assert_eq!(fixed.answer(&VcallOptions::default()), before);
+        fixed.package.unmarked = true;
+        let after = fixed.answer(&VcallOptions::default());
+        assert_eq!((before.level, after.level), ("conditional", "candidate"));
+        assert_eq!(
+            (before.missing.len(), &after.missing[..]),
+            (0, &["slot-relocation"][..])
+        );
     }
 }
 
@@ -510,7 +544,7 @@ fn the_relocations_of_another_module_are_read_once() {
     assert!(one.0 > none.0 + ENTRIES && one.1 > none.1 + 4 * ENTRIES);
     assert!(three.0 < one.0 + ENTRIES);
     let [.., few_two, few_three] = used(0);
-    assert!(three.0 - two.0 > few_three.0 - few_two.0);
+    assert_eq!(three.0 - two.0, few_three.0 - few_two.0);
     let (files, sites) = files(ENTRIES);
     let files = files.each_ref().map(|file| &file[..]);
     let level = |limits| {
@@ -1114,10 +1148,13 @@ fn the_rows_of_two_classes_are_put_in_order_together() {
     let rows = grown(2 * CLASSES) * size_of::<lists::Row<'_, '_>>();
     let targets = grown(CLASSES) * size_of::<crate::slots::SlotTarget>();
     let sorting = write::sorting_memory(2 * CLASSES);
+    // The relocations of the image are read for the slots of the rows.
+    let view = PeView::parse(&file, &mut Budget::default()).unwrap();
+    let index = crate::cfg::RelocationIndex::reserve_bound(&view);
     let more = memory(listed) - memory(empty);
     assert!(
-        more.abs_diff((rows + targets) as u64 + sorting) < 1024,
-        "{more} for {rows}, {targets} and {sorting}"
+        more.abs_diff((rows + targets) as u64 + sorting + index) < 1024,
+        "{more} for {rows}, {targets}, {sorting} and {index}"
     );
 }
 

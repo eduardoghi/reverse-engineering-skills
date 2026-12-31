@@ -1721,6 +1721,43 @@ fn a_slot_without_a_relocation_has_no_proven_target() {
     }
 }
 
+/// The method of another package is behind a jump whose address has to follow the
+/// image too. Nothing else that the code of a method has at the same place does.
+#[test]
+fn a_jump_to_an_import_needs_a_relocation() {
+    for (is_import, left, fixed, moves) in [
+        (true, false, false, false),
+        (true, true, false, true),
+        (false, true, false, false),
+        (true, true, true, false),
+    ] {
+        let mut app = App::new();
+        let slot = app.package.import("far.bpl", "@Far@TFar@Draw$qqrv");
+        app.package.align();
+        // jmp [slot], or that of a variable
+        let jump = app.package.put(&[0xff, 0x25]);
+        app.package
+            .pointer(if is_import { slot } else { app.leaf.vmt });
+        let class = Class {
+            name: b"TJump",
+            methods: &[jump],
+            ..Class::default()
+        };
+        let vmt = app.package.class(class).vmt;
+        let (_, site) = app.function(&[Address(0xba, vmt), Site(&[0xff, 0x12]), RET]);
+        if left {
+            app.package.leave_unrelocated(jump + 2);
+        }
+        app.package.fixed = fixed;
+        let seen = one(&[&app.package.build()], site, &VcallOptions::default());
+        let missing: &[&str] = if moves { &["slot-relocation"] } else { &[] };
+        let what = format!("{is_import} {left} {fixed}");
+        assert_eq!(seen.missing, missing, "{what}");
+        assert_eq!(seen.level == "candidate", moves, "{what}");
+        assert_eq!(seen.rows, [(0, jump.into(), vmt.into())], "{what}");
+    }
+}
+
 /// Of two known classes, only the slot of one that has a method there counts,
 /// whichever the code loads first and whichever comes first in the file.
 #[test]
@@ -2564,6 +2601,7 @@ fn the_order_of_the_known_rows_has_its_memory() {
     let set = ImageSet::build(&views, &mut budget).unwrap();
     let classes = ClassWorld::build(&set, &mut budget).unwrap();
     let interfaces = Interfaces::default();
+    let moves = lists::Moves::new(&set);
     let before = budget.used().memory_bytes;
     lists::read(
         &classes,
@@ -2572,6 +2610,7 @@ fn the_order_of_the_known_rows_has_its_memory() {
         &Trace::default(),
         &[],
         Assumptions::ALL,
+        &moves,
         &mut budget,
     )
     .unwrap();
@@ -2716,6 +2755,7 @@ fn the_names_of_the_modules_are_compared_for_what_was_paid() {
         let set = ImageSet::build(&views, &mut budget).unwrap();
         let classes = ClassWorld::build(&set, &mut budget).unwrap();
         let interfaces = Interfaces::default();
+        let moves = lists::Moves::new(&set);
         let before = budget.used().work;
         let (traced, accepted) = (Trace::default(), Assumptions::ALL);
         let lists = lists::read(
@@ -2725,6 +2765,7 @@ fn the_names_of_the_modules_are_compared_for_what_was_paid() {
             &traced,
             &[],
             accepted,
+            &moves,
             &mut budget,
         )
         .unwrap();
@@ -2757,6 +2798,7 @@ fn the_names_of_the_modules_not_given_are_compared_for_what_was_paid() {
         let set = ImageSet::build(&views, &mut budget).unwrap();
         let classes = ClassWorld::build(&set, &mut budget).unwrap();
         let interfaces = Interfaces::default();
+        let moves = lists::Moves::new(&set);
         let before = budget.used().work;
         let (traced, accepted) = (Trace::default(), Assumptions::ALL);
         let lists = lists::read(
@@ -2766,6 +2808,7 @@ fn the_names_of_the_modules_not_given_are_compared_for_what_was_paid() {
             &traced,
             &[],
             accepted,
+            &moves,
             &mut budget,
         )
         .unwrap();
@@ -2800,6 +2843,7 @@ fn the_costs_of_the_lists_of_a_query() {
             let set = ImageSet::build(&views, &mut budget)?;
             let classes = ClassWorld::build(&set, &mut budget)?;
             let interfaces = Interfaces::default();
+            let moves = lists::Moves::new(&set);
             let before = budget.used();
             let read = lists::read(
                 &classes,
@@ -2808,6 +2852,7 @@ fn the_costs_of_the_lists_of_a_query() {
                 traced,
                 &sites,
                 options.accepted,
+                &moves,
                 &mut budget,
             )?;
             assert!(read.stop().is_none());
@@ -2816,7 +2861,7 @@ fn the_costs_of_the_lists_of_a_query() {
                 used.work - before.work,
                 used.memory_bytes - before.memory_bytes,
             ];
-            assert_eq!(spent, [758_611, 47_225]);
+            assert_eq!(spent, [759_337, 48_137]);
             Ok(())
         },
     )
