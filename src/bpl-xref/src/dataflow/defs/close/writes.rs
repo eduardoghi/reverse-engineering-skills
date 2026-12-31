@@ -33,7 +33,7 @@ use crate::cfg::search_work;
 use crate::dataflow::domain::{EAX, EBP, ECX, EDX, ESP, GPRS};
 use crate::dataflow::solve::Meter;
 use crate::dataflow::{FlowMeter, Stop};
-use crate::semantics::ops::Also;
+use crate::semantics::ops::{Also, View};
 use crate::sorting::{sort_by_key, sort_held};
 use crate::{Budget, Va};
 
@@ -91,6 +91,8 @@ pub(crate) struct FirstDwords {
     /// addition is from what that gives, one bit for each remainder of 64.
     reached: u64,
     added: u64,
+    /// Whether ESP gets what another register than EBP has, which can be the object.
+    moves_stack: bool,
 }
 
 /// Some operations, in order.
@@ -111,6 +113,7 @@ impl Noted {
 
 impl FirstDwords {
     pub(crate) fn note(&mut self, at: u32, op: &Op) {
+        self.moves_stack |= moves_stack(op);
         if let Some((_, disp)) = addition(op) {
             self.added |= 1 << (disp.wrapping_neg() & 63);
         }
@@ -142,6 +145,53 @@ impl FirstDwords {
         };
         let listed = noted.count.min(FIRST_DWORDS);
         (&noted.first[..listed], noted.count > FIRST_DWORDS)
+    }
+}
+
+/// Whether `op` leaves in ESP what another register than EBP has, with a number added or not.
+fn moves_stack(op: &Op) -> bool {
+    let from = match *op {
+        Op::Move {
+            dst: View { reg: ESP, .. },
+            src,
+        } => match src {
+            Src::Reg(from) => from.reg,
+            Src::Load(mem) => mem.base,
+            _ => return false,
+        },
+        Op::Lea { dst: ESP, base, .. } => base,
+        Op::Xchg { a, b } if a.reg == ESP => b.reg,
+        Op::Xchg { a, b } if b.reg == ESP => a.reg,
+        _ => return false,
+    };
+    u32::from(from) < PLACES && from != EBP && from != ESP
+}
+
+/// How much `op` adds to ESP, when that is all that it does to it.
+fn stack_step(op: &Op) -> Option<i32> {
+    match *op {
+        Op::Push { delta, .. } | Op::PushAll { delta } => Some(delta),
+        Op::Pop {
+            dst: Some(dst),
+            delta,
+            ..
+        } if dst.reg != ESP => Some(delta),
+        Op::Lea {
+            dst: ESP,
+            base: ESP,
+            index: NO_REG,
+            disp,
+            ..
+        } => Some(disp as i32),
+        Op::Binary {
+            op: op @ (BinOp::Add | BinOp::Sub),
+            dst,
+            src: Src::Imm(number),
+        } if dst.reg == ESP && dst.part == Part::Full => Some(match op {
+            BinOp::Add => number as i32,
+            _ => number.wrapping_neg() as i32,
+        }),
+        _ => None,
     }
 }
 
@@ -234,7 +284,12 @@ pub(super) fn write_of(op: &Op) -> Option<(Mem, Option<Src>)> {
 /// Whether the write of `op` happens each time that it runs.
 fn happens(op: &Op) -> bool {
     match *op {
-        Op::Store { .. } | Op::XchgMem { .. } | Op::Pop { .. } => true,
+        // A `push` of a segment writes at least the low half of its dword.
+        Op::Store { .. }
+        | Op::XchgMem { .. }
+        | Op::Pop { .. }
+        | Op::Push { .. }
+        | Op::PushAll { .. } => true,
         Op::Generic {
             incomplete, also, ..
         } => !incomplete && !matches!(also, Also::Fills | Also::MayStore),
@@ -305,12 +360,10 @@ impl Read<'_> {
             return Ok(());
         }
         let (listed, has_more) = self.program.first_dwords.list();
-        let Some(&last) = listed.last() else {
-            return Ok(());
-        };
-        let rest = match has_more {
-            true => last as usize + 1..self.program.ops.len(),
-            false => 0..0,
+        let rest = match listed.last() {
+            Some(&last) if has_more => last as usize + 1..self.program.ops.len(),
+            None if !self.moves_stack() => return Ok(()),
+            _ => 0..0,
         };
         meter.charge(closing.origins.len() as u64)?;
         let mut loads = 0u64;
@@ -319,13 +372,13 @@ impl Read<'_> {
                 loads |= 1 << (disp >> 2 & 63);
             }
         }
-        let mut useful = false;
+        let mut useful = self.moves_stack();
         for op in listed.iter().map(|&op| op as usize).chain(rest) {
-            useful = self.may_be_useful(op, loads, closing, meter)?
-                && self.is_useful(op, closing, meter)?;
             if useful {
                 break;
             }
+            useful = self.may_be_useful(op, loads, closing, meter)?
+                && self.is_useful(op, closing, meter)?;
         }
         if !useful {
             return Ok(());
@@ -465,11 +518,16 @@ impl Read<'_> {
             sure: false,
         };
         let what = &self.program.ops[op];
-        if matches!(what, Op::Push { .. } | Op::PushAll { .. }) {
-            return Ok(Some(touch));
-        }
-        let Some((mem, src)) = write_of(what) else {
-            return Ok(None);
+        let (mem, src) = match *what {
+            Op::Push { .. } | Op::PushAll { .. } if !self.moves_stack() => {
+                return Ok(Some(touch));
+            }
+            Op::Push { delta, src } => (Mem::stack(delta, delta.unsigned_abs() as u8), src),
+            Op::PushAll { delta } => (Mem::stack(delta, delta.unsigned_abs() as u8), None),
+            _ => match write_of(what) {
+                Some(write) => write,
+                None => return Ok(None),
+            },
         };
         let Some((_, disp)) = based(&mem) else {
             return Ok(Some(touch));
@@ -483,6 +541,7 @@ impl Read<'_> {
                 by: op as u32,
                 sure: base.values.is_empty(),
             };
+            let place = self.below_stack(place, closing, meter)?;
             touch.place = Some(self.without_addition(place, closing, meter)?);
         }
         touch.sure = mem.size != 0
@@ -589,14 +648,16 @@ impl Read<'_> {
             })
         );
         // `None` for a `pop`, which leaves what is at ESP.
-        let from = match write_of(&self.program.ops[op]) {
+        let written = match self.program.ops[op] {
+            Op::Push { src, .. } => src,
+            ref what => write_of(what).and_then(|(_, src)| src),
+        };
+        let from = match written {
             _ if is_whole && matches!(self.program.ops[op], Op::Pop { .. }) => None,
-            Some((_, Some(Src::Imm(value)))) if is_whole && self.is_address(op, meter)? => {
+            Some(Src::Imm(value)) if is_whole && self.is_address(op, meter)? => {
                 return Ok(Some(WrittenValue::Address(value)));
             }
-            Some((_, Some(Src::Reg(view)))) if is_whole && view.part == Part::Full => {
-                Some(view.reg)
-            }
+            Some(Src::Reg(view)) if is_whole && view.part == Part::Full => Some(view.reg),
             _ => return Ok(Some(WrittenValue::Unknown)),
         };
         if from.is_some() {
@@ -813,6 +874,78 @@ impl Read<'_> {
         Ok(is_one.then_some(stored))
     }
 
+    /// Whether a write by ESP can be in an object.
+    fn moves_stack(&self) -> bool {
+        self.program.first_dwords.moves_stack
+    }
+
+    /// The registers that `op` reads, with ESP when a write by it can be in an object.
+    pub(super) fn regs_of(&self, op: &Op) -> Option<[Gpr; 2]> {
+        match *op {
+            _ if !self.moves_stack() || stack_step(op).is_none() => reads_of(op),
+            Op::Push {
+                src: Some(Src::Reg(from)),
+                ..
+            } => Some([ESP, from.reg]),
+            _ => Some([ESP; 2]),
+        }
+    }
+
+    /// The write of `op`, when it was read already.
+    fn touched(
+        &self,
+        op: usize,
+        closing: &Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<Touch>, Stop> {
+        meter.charge(search_work(closing.touches.len()))?;
+        let at = closing.touches.binary_search_by(|touch| {
+            spend(1);
+            (touch.op as usize).cmp(&op)
+        });
+        Ok(at.ok().map(|at| closing.touches[at]))
+    }
+
+    /// The same place from what ESP had before all that only moved it.
+    fn below_stack(
+        &self,
+        mut place: Place,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Place, Stop> {
+        while place.sure && self.moves_stack() {
+            let Some(op) = self.op_of(place.base, meter)? else {
+                break;
+            };
+            let what = &self.program.ops[op];
+            let Some(step) = stack_step(what) else {
+                break;
+            };
+            if matches!(what, Op::Push { .. } | Op::PushAll { .. })
+                && let Some(before) = self.touched(op, closing, meter)?
+            {
+                // Where it wrote is where it left ESP.
+                return Ok(before.place.map_or(place, |before| Place {
+                    disp: place.disp.wrapping_add(before.disp),
+                    size: place.size,
+                    ..before
+                }));
+            }
+            let [from, _] = self.look(op, closing, meter)?;
+            let Definitions::One(base) = from.from else {
+                break;
+            };
+            place = Place {
+                base,
+                disp: place.disp.wrapping_add(step),
+                by: op as u32,
+                sure: from.values.is_empty(),
+                ..place
+            };
+        }
+        Ok(place)
+    }
+
     /// The same place from what something was added to once.
     fn without_addition(
         &self,
@@ -852,7 +985,7 @@ impl Read<'_> {
         for (op, id) in self.program.ops(block).iter().zip(block.first_op..) {
             meter.charge(step_work(op))?;
             spend(1);
-            if let Some(regs) = reads_of(op) {
+            if let Some(regs) = self.regs_of(op) {
                 let regs = regs.map(|reg| effect.regs[usize::from(reg)].id);
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut numbers.ops, (id, regs))?;
@@ -1030,6 +1163,18 @@ impl Ways<'_, '_> {
         Ok(())
     }
 
+    /// The values of the registers that `reader` reads, but for one that only moves ESP.
+    fn read_by(
+        &self,
+        reader: usize,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<[Id; 2]>, Stop> {
+        match stack_step(&self.read.program.ops[reader]) {
+            Some(_) => Ok(None),
+            None => self.room.numbers.of(reader as u32, meter),
+        }
+    }
+
     /// Whether the registers through which `one` and `reader` get to memory have the same value, by
     /// what the block of both does, and `write` is between the two there.
     fn is_near(
@@ -1044,8 +1189,8 @@ impl Ways<'_, '_> {
             return Ok(false);
         }
         self.number(block, meter)?;
-        let numbers = &self.room.numbers;
-        let (one, both) = (numbers.of(one, meter)?, numbers.of(reader as u32, meter)?);
+        let one = self.room.numbers.of(one, meter)?;
+        let both = self.read_by(reader, meter)?;
         // Which of the two registers of a call is asked is not said.
         Ok(one.is_some_and(|[one, _]| both == Some([one; 2])))
     }
@@ -1141,7 +1286,7 @@ impl Ways<'_, '_> {
         let block = self.read.block_of(op, meter)?;
         if near.is_some() {
             self.number(block, meter)?;
-            object.kept = match self.room.numbers.of(op as u32, meter)? {
+            object.kept = match self.read_by(op, meter)? {
                 Some([one, other]) if one == other && one < PLACES => Some(one as Gpr),
                 _ => None,
             };

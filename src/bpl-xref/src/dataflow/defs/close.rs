@@ -494,7 +494,12 @@ impl Read<'_> {
     ) -> Result<Origin, Stop> {
         meter.charge(1)?;
         let unfollowed = |why| Ok(Origin::Unfollowed(why));
-        if reg == ESP {
+        // Only what is loaded through a register can be an object, where a `push` then writes.
+        let is_loaded = matches!(
+            self.program.ops[op],
+            Op::Move { src: Src::Load(mem), .. } if matches!(address(&mem), Address::Register(..))
+        );
+        if reg == ESP && !is_loaded {
             return unfollowed(Unfollowed::Frame);
         }
         if of_frame(&self.program.ops[op]).is_some() {
@@ -963,7 +968,7 @@ impl Read<'_> {
         let first = closing.recorded.len() as u32;
         let mut effect = Effect::NONE;
         for (op, id) in self.program.ops(block).iter().zip(block.first_op..) {
-            let regs = reads_of(op);
+            let regs = self.regs_of(op);
             meter.charge(step_work(op) + u64::from(regs.is_some()))?;
             spend(1);
             if let Some(regs) = regs {

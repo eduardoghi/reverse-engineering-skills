@@ -888,8 +888,8 @@ read, and when something after the write may have changed the dword. A call may,
 that may not happen and one through an address that is not known to be of another part of the object
 or of the frame of the function, below ESP at its entry. A write in the frame is passed over only
 when the object is not in it. That is known of an object that the function received, and of any
-other while no address of the frame may have left the function. A `push` is never the write in the
-object, even after ESP got its address.
+other while no address of the frame may have left the function. A `push` is a write in the object
+when ESP got an address there from another register.
 
 The object of the write is that of the read when one definition gives both, straight or through a
 place of the frame, with a number added once or not, or when both were loaded from one place that

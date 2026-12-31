@@ -566,6 +566,94 @@ fn a_write_by_the_stack_that_may_reach_the_table_keeps_the_answer() {
     });
 }
 
+/// A `push` writes in the object when ESP got an address there.
+#[test]
+fn a_push_in_the_object_denies_its_class() {
+    // mov ecx, esp; `code`; mov esp, ecx
+    let around = |code: &[Code<'static>]| {
+        let last = [Bytes(&[0x8b, 0xe1]), TABLE, BY_EDX, RET];
+        [&[Bytes(&[0x8b, 0xcc])], code, &last].concat()
+    };
+    let push = |cells: &Cells, table: usize| Address(0x68, cells.vmts[table]);
+    let ways: [(&str, &'static [u8]); 9] = [
+        ("lea", &[0x8d, 0x60, 4]),
+        ("mov and add", &[0x8b, 0xe0, 0x83, 0xc4, 4]),
+        ("mov and sub", &[0x8b, 0xe0, 0x83, 0xec, 0xfc]),
+        ("two lea", &[0x8d, 0x60, 12, 0x8d, 0x64, 0x24, 0xf8]),
+        // mov edx, eax; add edx, 4; xchg edx, esp
+        ("xchg", &[0x8b, 0xd0, 0x83, 0xc2, 4, 0x87, 0xd4]),
+        // lea esp, [eax+8]; push edx
+        ("another push", &[0x8d, 0x60, 8, 0x52]),
+        // lea esp, [eax]; pop edx
+        ("a pop", &[0x8d, 0x20, 0x5a]),
+        // lea esp, [eax+36]; pushad
+        ("pushad", &[0x8d, 0x60, 36, 0x60]),
+        // lea esp, [eax+4]; jmp +0
+        ("another block", &[0x8d, 0x60, 4, 0xeb, 0]),
+    ];
+    for (name, way) in ways {
+        assert_denied(name, |cells| around(&[Bytes(way), push(cells, 2)]));
+        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            around(&[Bytes(way), push(cells, 0)])
+        });
+    }
+    assert_denied("a register", |cells| {
+        // mov edx, address; lea esp, [eax+4]; push edx
+        let push = Bytes(&[0x8d, 0x60, 4, 0x52]);
+        around(&[Address(0xba, cells.vmts[2]), push])
+    });
+    assert_denied("a register, with its own table at hand", |cells| {
+        // mov edx, address; mov edx, [cell]; lea esp, [eax+4]; push edx
+        let own = [Address(0xba, cells.vmts[0]), Bytes(&[0x8b])];
+        let other = [Address(0x15, cells.other), Bytes(&[0x8d, 0x60, 4, 0x52])];
+        around(&[own, other].concat())
+    });
+    // lea esp, [eax+32]; pushad, and then lea esp, [eax+4]; push ds
+    for push in [&[0x8d, 0x60, 32, 0x60][..], &[0x8d, 0x60, 4, 0x1e]] {
+        assert_denied("values that are not known", |_| around(&[Bytes(push)]));
+    }
+    // lea esp, [eax+4], and mov edx, eax; add edx, 4 before xchg esp, edx and xchg edx, esp
+    let ways: [&'static [u8]; 3] = [
+        &[0x8d, 0x60, 4],
+        &[0x8b, 0xd0, 0x83, 0xc2, 4, 0x87, 0xe2],
+        &[0x8b, 0xd0, 0x83, 0xc2, 4, 0x87, 0xd4],
+    ];
+    for way in ways {
+        assert_denied("ESP put back from EBP", |cells| {
+            // push ebp; mov ebp, esp; `way`; push address; mov esp, ebp; the call; pop ebp
+            let first = [Bytes(&[0x55, 0x8b, 0xec]), Bytes(way), push(cells, 2)];
+            let last = [Bytes(&[0x8b, 0xe5]), TABLE, BY_EDX, Bytes(&[0x5d]), RET];
+            [&first[..], &last].concat()
+        });
+    }
+    assert_denied("after a call", |cells| {
+        // push ebx; mov ebx, eax; call; mov ecx, esp; mov esp, ebx; add esp, 4; push address;
+        // mov esp, ecx; mov eax, ebx; the call by the table; pop ebx
+        let first = [Bytes(&[0x53, 0x8b, 0xd8]), Call(cells.start)];
+        let write = Bytes(&[0x8b, 0xcc, 0x8b, 0xe3, 0x83, 0xc4, 4]);
+        let back = Bytes(&[0x8b, 0xe1, 0x8b, 0xc3]);
+        let last = [back, TABLE, BY_EDX, Bytes(&[0x5b]), RET];
+        [&first[..], &[write, push(cells, 2)], &last].concat()
+    });
+    let kept: [(&str, &'static [u8]); 6] = [
+        // lea esp, [eax]; pop esp
+        ("where a pop puts ESP", &[0x8d, 0x20, 0x5c]),
+        // lea esp, [eax]; add sp, 4
+        ("part of ESP", &[0x8d, 0x20, 0x66, 0x83, 0xc4, 4]),
+        ("the next field", &[0x8d, 0x60, 8]),
+        ("before the object", &[0x8b, 0xe0]),
+        // test edx, edx; je past the last instruction; lea esp, [eax+4]
+        ("on one of two ways", &[0x85, 0xd2, 0x74, 10, 0x8d, 0x60, 4]),
+        // lea esp, [eax+4]; mov esp, ecx
+        ("after ESP is put back", &[0x8d, 0x60, 4, 0x8b, 0xe1]),
+    ];
+    for (name, way) in kept {
+        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            around(&[Bytes(way), push(cells, 2)])
+        });
+    }
+}
+
 /// A call may not keep the register of the object, but the reader has what the write had when
 /// nothing changes that register between the two.
 #[test]
@@ -851,6 +939,14 @@ fn each_way_can_write_through_a_load_of_its_own() {
     // mov ecx, [eax+8] and mov ecx, [eax+12]
     assert_denied("the same field", |cells| {
         ways(cells, &[0x8b, 0x48, 8, 0xc7])
+    });
+    assert_denied("a push after ESP was loaded from the field", |cells| {
+        // push ebp; mov ebp, esp; mov esp, [eax+8]; add esp, 4; push address; mov esp, ebp; the
+        // call by the table; pop ebp
+        let push = Bytes(&[0x55, 0x8b, 0xec, 0x8b, 0x60, 8, 0x83, 0xc4, 4]);
+        let back = [Address(0x68, cells.vmts[0]), Bytes(&[0x8b, 0xe5])];
+        let last = [FIELD, TABLE, BY_EDX, Bytes(&[0x5d]), RET];
+        [&[push][..], &back, &last].concat()
     });
     let assumed = ["declared-types", "published-field"];
     let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
