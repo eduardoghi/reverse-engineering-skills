@@ -554,6 +554,54 @@ fn a_message_that_is_lost_is_not_a_success() {
     }
 }
 
+/// The failure is told in one line, and the folder that `extract` filled stays.
+#[cfg(unix)]
+#[test]
+fn an_output_that_is_only_open_for_reading_is_not_a_success() {
+    let folder = Folder::new("output-for-reading");
+    let files = [File {
+        unchecked: true,
+        ..file("a", 0, 4)
+    }];
+    let path = folder.write("setup.exe", &installer(&files, b"zlb\x1adata"));
+    let (setup, out) = (path.as_os_str(), folder.0.join("out"));
+    let word = OsStr::new;
+    for args in [
+        &[word("--help")][..],
+        &[word("--version")],
+        &[word("info"), setup],
+        &[word("list"), setup],
+        &[word("extract"), setup, out.as_os_str()],
+    ] {
+        let mut tool = Command::new(env!("CARGO_BIN_EXE_inno-unpack"));
+        let stdout = fs::File::open("/dev/null").unwrap();
+        let output = tool.args(args).stdout(stdout).output().unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?} {message}");
+        assert_eq!(
+            message.matches("can't write the output").count(),
+            1,
+            "{message}"
+        );
+    }
+    assert_eq!(fs::read(out.join("a")).unwrap(), b"data");
+}
+
+/// Who closes stdout doesn't want the output, so that isn't an error.
+#[cfg(unix)]
+#[test]
+fn an_output_that_was_closed_is_a_success() {
+    let folder = Folder::new("output-closed");
+    let path = folder.write("setup.exe", &installer(&[], b"data"));
+    let mut shell = Command::new("sh");
+    shell.args([
+        "-c",
+        "exec \"$0\" list \"$1\" >&-",
+        env!("CARGO_BIN_EXE_inno-unpack"),
+    ]);
+    assert_eq!(shell.arg(&path).status().unwrap().code(), Some(0));
+}
+
 #[cfg(unix)]
 #[test]
 fn an_interruption_leaves_only_complete_files() {
