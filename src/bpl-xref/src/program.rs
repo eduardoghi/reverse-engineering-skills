@@ -38,13 +38,11 @@ listed! {
         /// routine that the function calls may put one too, and that is not seen.
         /// The cast of `as` gives an object of the class that it names, whatever
         /// the routine of the module given does. Who calls a routine passes what
-        /// the routine declares, and no caller is asked about it. A test of the
-        /// table before the call is not read.
+        /// the routine declares, and no caller is asked about it.
         Declared = "declared-types",
         /// A published field has `nil` or an object of the class that the RTTI
         /// gives. The library writes the ones of a form by name, and does not
-        /// check the class. An object that the function itself puts in the field
-        /// is not compared, since its table may have been changed before.
+        /// check the class.
         PublishedField = "published-field",
         /// The `NewInstance` that a class overrides gives an object of that very
         /// class, as those of the RTL do. Its code is not read.

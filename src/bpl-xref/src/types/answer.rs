@@ -206,7 +206,8 @@ pub enum Unknown {
     /// instruction before read through it.
     NoValue,
     /// The function writes in the object the table of a class that it is not of
-    /// by what the files say.
+    /// by what the files say, or may put something else where the class comes from
+    /// ([`super::Objects::denial`]).
     Overwritten,
     /// The value can be the object of the constructor that the routine is, and
     /// nobody asked of what class that one is

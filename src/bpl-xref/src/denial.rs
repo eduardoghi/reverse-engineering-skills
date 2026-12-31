@@ -34,6 +34,12 @@ pub enum Contrary {
     /// It leaves in a field the address of an object of the module, whose table is of a class that
     /// the field cannot have.
     Field(u32),
+    /// By some path it may put over that address something that is not known to be the one of a class
+    /// that the object can have. That is never certain.
+    OtherTable,
+    /// By some path it may put in the field that the object comes from something that is of no class
+    /// that the field can have. That is never certain.
+    OtherObject,
 }
 
 impl Denial {

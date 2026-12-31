@@ -37,6 +37,7 @@ mod changed;
 
 use std::cell::Cell;
 
+use super::reached::Near;
 use super::{
     BinOp, Closing, DefSite, Defined, Definitions, Effect, Gpr, HypothesisSet, Id, Kind, Mem,
     NO_REG, Op, Origin, PLACES, Part, Reaching, Read, Segment, Src, State, UNREAD, Value, of_frame,
@@ -48,6 +49,7 @@ use crate::dataflow::solve::Meter;
 use crate::dataflow::{CallSummary, FlowMeter, Put, Received, Stop, left};
 use crate::semantics::ops::{Also, View};
 use crate::sorting::{sort_by_key, sort_held};
+use crate::x86::Instruction;
 use crate::{Budget, Va};
 
 pub(super) use changed::Changed;
@@ -124,7 +126,7 @@ pub(crate) struct FirstDwords {
     /// Which places the writes may reach from their register, and where the object of each
     /// addition is from what that gives, one bit for each remainder of 64.
     reached: u64,
-    added: u64,
+    pub(super) added: u64,
     /// Whether ESP gets what another register than EBP has, which can be the object.
     moves_stack: bool,
     /// Whether it gets what EBP has, and EBP what another one than ESP has.
@@ -133,6 +135,8 @@ pub(crate) struct FirstDwords {
     /// Whether [`Read::find_changed`] has something to look for. That is a number that a routine
     /// that it calls leaves in what it receives, or what it puts itself in a field.
     pub(super) is_changed: bool,
+    /// Where every write goes, for [`super::reached`].
+    pub(super) near: Near,
 }
 
 /// Some operations, in order.
@@ -152,7 +156,17 @@ impl Noted {
 }
 
 impl FirstDwords {
+    /// Starts a block.
+    pub(crate) fn enter(&mut self) {
+        self.near.enter();
+    }
+
+    pub(crate) fn note_test(&mut self, at: u32, op: &Op, instruction: &Instruction) {
+        self.near.note_test(at, op, instruction);
+    }
+
     pub(crate) fn note(&mut self, at: u32, op: &Op, summaries: &[CallSummary]) {
+        self.near.note(op, summaries);
         if let &Op::Call { summary } = op
             && let Some(summary) = summaries.get(summary as usize)
         {
@@ -267,7 +281,7 @@ fn gives(op: &Op, to: Gpr) -> Option<Gpr> {
 }
 
 /// How much more than EBP `op` leaves in ESP, but for a `mov`, which gives ESP the same definition.
-fn from_frame(op: &Op) -> Option<i32> {
+pub(super) fn from_frame(op: &Op) -> Option<i32> {
     match *op {
         Op::Lea {
             dst: ESP,
@@ -282,7 +296,7 @@ fn from_frame(op: &Op) -> Option<i32> {
 }
 
 /// How much `op` adds to ESP, when that is all that it does to it.
-fn stack_step(op: &Op) -> Option<i32> {
+pub(super) fn stack_step(op: &Op) -> Option<i32> {
     match *op {
         Op::Push { delta, .. } | Op::PushAll { delta } => Some(delta),
         Op::Pop {
@@ -332,7 +346,7 @@ pub(super) fn addition(op: &Op) -> Option<(Gpr, i32)> {
 }
 
 /// Whether `size` bytes at `at` have some byte of the dword at `other`.
-fn reaches(at: i32, size: u8, other: i32) -> bool {
+pub(super) fn reaches(at: i32, size: u8, other: i32) -> bool {
     let (at, other) = (i64::from(at), i64::from(other));
     at < other + 4 && other < at + i64::from(size)
 }
@@ -462,7 +476,7 @@ pub(super) fn write_of(op: &Op) -> Option<(Mem, Option<Src>)> {
 
 /// The registers of `op` whose number says where or how much it writes, the index and the base of a
 /// write that has both, or ECX of a `rep stosd`.
-fn counted(op: &Op) -> Option<[Gpr; 2]> {
+pub(super) fn counted(op: &Op) -> Option<[Gpr; 2]> {
     let (mem, _) = write_of(op)?;
     if matches!(
         op,
@@ -537,7 +551,7 @@ fn number_of(value: Value) -> Option<u32> {
 }
 
 /// Whether the write of `op` happens each time that it runs, a `rep stosd` by its count.
-fn happens(op: &Op) -> bool {
+pub(super) fn happens(op: &Op) -> bool {
     match *op {
         // A `push` of a segment writes at least the low half of its dword.
         Op::Store { .. }
@@ -1050,7 +1064,7 @@ impl Read<'_> {
 
     /// The numbers that the registers of [`counted`] have before `op` whatever the caller does, when
     /// the code gives them. A block is read once for all of its writes, which are asked in order.
-    fn numbers_before(
+    pub(super) fn numbers_before(
         &self,
         op: usize,
         closing: &mut Closing,
@@ -1594,7 +1608,7 @@ impl Read<'_> {
     }
 
     /// Whether a write by ESP can be in an object.
-    fn moves_stack(&self) -> bool {
+    pub(super) fn moves_stack(&self) -> bool {
         let noted = &self.program.first_dwords;
         noted.moves_stack || noted.by_frame && noted.moves_frame
     }

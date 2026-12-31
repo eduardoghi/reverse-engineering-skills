@@ -323,7 +323,7 @@ fn the_costs_of_the_places_of_a_frame() {
         let whole = costs(&data, past, &queries);
         found.push([whole[0] - first[0], whole[1] - first[1]]);
     }
-    assert_eq!(found, [[4790, 8331], [5284, 18411]]);
+    assert_eq!(found, [[4790, 8331], [5299, 18411]]);
 }
 
 /// A smaller limit gives the same list, one that says where the quota ended it, or none.

@@ -11,7 +11,7 @@
 //! the register that each load of the answers reads through ([`Load`]), such as the object that
 //! a call through a table read the table from.
 
-use super::trace::{AskedValue, Refusal, Trace};
+use super::trace::{AskedValue, Lists, Refusal, Trace};
 use super::{
     Buffers, Location, NotAnalyzed, OPTIONS, Point, ValueQuery, ValueSession, answer_function,
     evidence, follows, grow, settled,
@@ -319,6 +319,8 @@ pub(crate) fn trace_function(
             written,
             sources,
             changers,
+            reached,
+            objects,
             ..
         } = &mut buffers.closing;
         run = buffers.trace.refill(
@@ -327,7 +329,12 @@ pub(crate) fn trace_function(
             changers,
             asked,
             origins,
-            (written, sources),
+            Lists {
+                written,
+                sources,
+                reached,
+                objects,
+            },
             budget,
         );
     }

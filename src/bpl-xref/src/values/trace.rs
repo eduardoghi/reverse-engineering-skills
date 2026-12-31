@@ -13,7 +13,8 @@ use super::definition::{DefEvidence, DefinitionQuery};
 use crate::abi::Target;
 use crate::cfg::search_work;
 use crate::dataflow::{
-    DefSite, DegradeCause, HypothesisSet, Origin, Pointed, Reaching, Reader, TableSource, Written,
+    DefSite, DegradeCause, HypothesisSet, Origin, Pointed, Reached, Reaching, Reader, TableSource,
+    Written,
 };
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -54,6 +55,10 @@ pub struct Trace {
     /// By what reads there.
     written: Vec<Written>,
     sources: Vec<TableSource>,
+    /// By what reads there.
+    reached: Vec<Reached>,
+    /// By the address.
+    objects: Vec<(u32, u32)>,
 }
 
 /// What there is of one function, lent to a [`TraceReader`].
@@ -83,6 +88,14 @@ pub trait TraceReader {
     fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()>;
 }
 
+/// What a list says of the writes of its function.
+pub(super) struct Lists<'l> {
+    pub written: &'l mut Vec<Written>,
+    pub sources: &'l mut Vec<TableSource>,
+    pub reached: &'l mut Vec<Reached>,
+    pub objects: &'l mut Vec<(u32, u32)>,
+}
+
 impl Trace {
     /// An empty list, whose memory the next ones use.
     pub(crate) fn empty() -> Self {
@@ -94,11 +107,13 @@ impl Trace {
             origins: Vec::new(),
             written: Vec::new(),
             sources: Vec::new(),
+            reached: Vec::new(),
+            objects: Vec::new(),
         }
     }
 
     /// Takes the place of the list before with `origins`, one for each definition in it, and
-    /// `written` with `sources`.
+    /// `lists`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn refill(
         &mut self,
@@ -107,7 +122,7 @@ impl Trace {
         changers: &mut Vec<(DefSite, Pointed)>,
         asked: impl ExactSizeIterator<Item = std::result::Result<AskedValue, Refusal>>,
         origins: &mut Vec<(DefSite, Origin)>,
-        (written, sources): (&mut Vec<Written>, &mut Vec<TableSource>),
+        lists: Lists<'_>,
         budget: &mut Budget,
     ) -> Result<()> {
         budget.sort(origins.len())?;
@@ -124,10 +139,14 @@ impl Trace {
         self.given.extend_from_slice(given);
         std::mem::swap(&mut self.origins, origins);
         sort_by_key(&mut self.origins, budget, |&(site, _)| site)?;
-        std::mem::swap(&mut self.written, written);
-        std::mem::swap(&mut self.sources, sources);
+        std::mem::swap(&mut self.written, lists.written);
+        std::mem::swap(&mut self.sources, lists.sources);
+        std::mem::swap(&mut self.objects, lists.objects);
         budget.sort(self.written.len())?;
         sort_by_key(&mut self.written, budget, |one| (one.to, one.at))?;
+        std::mem::swap(&mut self.reached, lists.reached);
+        budget.sort(self.reached.len())?;
+        sort_by_key(&mut self.reached, budget, |one| (one.to, one.at))?;
         Ok(())
     }
 
@@ -147,7 +166,12 @@ impl Trace {
             &mut Vec::new(),
             asked.into_iter().map(Ok),
             &mut origins,
-            (&mut Vec::new(), &mut Vec::new()),
+            Lists {
+                written: &mut Vec::new(),
+                sources: &mut Vec::new(),
+                reached: &mut Vec::new(),
+                objects: &mut Vec::new(),
+            },
             budget,
         )?;
         trace.check(budget)?;
@@ -243,6 +267,34 @@ impl Trace {
             one.to == to
         });
         Ok(&self.written[first..first + count])
+    }
+
+    /// Whether [`Trace::reached`] gives something for some reader.
+    pub(crate) fn reaches_any(&self) -> bool {
+        !self.reached.is_empty()
+    }
+
+    /// What some path may leave in the place that `to` reads, in the order of the instructions.
+    pub(crate) fn reached(&self, to: Reader, budget: &mut Budget) -> Result<&[Reached]> {
+        if self.reached.is_empty() {
+            return Ok(&[]);
+        }
+        budget.work(2 * search_work(self.reached.len()))?;
+        let first = self.reached.partition_point(|one| {
+            crate::look();
+            one.to < to
+        });
+        let count = self.reached[first..].partition_point(|one| {
+            crate::look();
+            one.to == to
+        });
+        Ok(&self.reached[first..first + count])
+    }
+
+    /// The tables that the function writes at fixed addresses, by the address, when
+    /// [`Trace::reached`] has an address put in a field.
+    pub(crate) fn objects(&self) -> &[(u32, u32)] {
+        &self.objects
     }
 
     /// Where a table that was written and is not known can come from.

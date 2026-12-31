@@ -96,13 +96,14 @@ use crate::{PeView, Va};
 
 pub(crate) use close::FirstDwords;
 #[cfg(test)]
-pub(crate) use close::LOST_AS_LOADS;
-#[cfg(test)]
 pub(super) use close::agrees;
 pub use close::{
-    Arguments, Origin, Reaching, Reader, TableSource, Unfollowed, Written, WrittenValue,
+    Arguments, Origin, Reached, ReachedValue, Reaching, Reader, TableSource, Unfollowed, Written,
+    WrittenValue,
 };
 pub(crate) use close::{Closing, Past, Positions, Wants};
+#[cfg(test)]
+pub(crate) use close::{LOST_AS_LOADS, REACHED_WORK};
 
 /// Most definitions that an answer lists. With more of them the register is unknown. Every
 /// register of every block keeps as many, and each one may bring another visit of the block.
@@ -1068,6 +1069,7 @@ impl Solution {
                     calls: &flow.calls,
                     relocations,
                     base: image.image_base().0,
+                    image,
                     solved: &solved,
                     solution: self,
                     ends: &end,

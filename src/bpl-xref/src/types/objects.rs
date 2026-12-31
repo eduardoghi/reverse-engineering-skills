@@ -285,7 +285,11 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     program = program.union(asked.program);
                     let answer = self.answer(trace, asked, budget)?;
                     let to = Reader::Asked(at as u32);
-                    match self.overwritten(image, trace, to, &answer, budget)? {
+                    let denial = match self.overwritten(image, trace, to, &answer, budget)? {
+                        None => self.denied(image, trace, to, &answer, &answer, budget)?,
+                        denial => denial,
+                    };
+                    match denial {
                         Some(denial) => {
                             budget.push(&mut self.denied_asked, (at, denial))?;
                             TypeAnswer::unknown(Unknown::Overwritten)
@@ -429,29 +433,39 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         }
         // Only now does each object have every type that it can have. A table that was read from an
         // object can be what is written in another one, so each denial is followed by a new look.
-        let mut looks = trace.writes_any();
-        while std::mem::take(&mut looks) {
-            for (at, &(site, origin)) in trace.origins().iter().enumerate() {
-                budget.work(1)?;
-                let Origin::Load { base, .. } = origin else {
-                    continue;
-                };
-                if self.nodes[at].reason.is_some() {
-                    continue;
-                }
-                let object = self.found(trace, &base, budget)?;
-                let to = Reader::Load(site);
-                let denial = match self.overwritten(image, trace, to, &object, budget)? {
-                    None => self.changed_field(image, trace, at, budget)?,
-                    denial => denial,
-                };
-                if let Some(denial) = denial {
-                    budget.push(&mut self.denied, denial)?;
-                    let stop = TypeAnswer::unknown(Unknown::Overwritten);
-                    let id = self.answers.keep(stop, budget)?;
-                    budget.push(&mut self.stopped, (id, at as u32))?;
-                    self.spread(self.stopped.len() - 1, budget)?;
-                    looks = true;
+        // What holds on every path comes first, since what one path may do would hide it.
+        for (by_path, mut looks) in [(false, trace.writes_any()), (true, trace.reaches_any())] {
+            while std::mem::take(&mut looks) {
+                for (at, &(site, origin)) in trace.origins().iter().enumerate() {
+                    budget.work(1)?;
+                    let Origin::Load { base, .. } = origin else {
+                        continue;
+                    };
+                    if self.nodes[at].reason.is_some() {
+                        continue;
+                    }
+                    let object = self.found(trace, &base, budget)?;
+                    let to = Reader::Load(site);
+                    let mut denial = self.overwritten(image, trace, to, &object, budget)?;
+                    if denial.is_none() {
+                        denial = self.changed_field(image, trace, at, budget)?;
+                    }
+                    if by_path && denial.is_none() {
+                        denial = self.denied(image, trace, to, &object, &object, budget)?;
+                    }
+                    if by_path && denial.is_none() {
+                        let field = *self.answers.get(self.nodes[at].found);
+                        let to = Reader::Field(site);
+                        denial = self.denied(image, trace, to, &field, &object, budget)?;
+                    }
+                    if let Some(denial) = denial {
+                        budget.push(&mut self.denied, denial)?;
+                        let stop = TypeAnswer::unknown(Unknown::Overwritten);
+                        let id = self.answers.keep(stop, budget)?;
+                        budget.push(&mut self.stopped, (id, at as u32))?;
+                        self.spread(self.stopped.len() - 1, budget)?;
+                        looks = true;
+                    }
                 }
             }
         }

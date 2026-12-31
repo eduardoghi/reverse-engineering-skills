@@ -62,6 +62,13 @@ fn assert_denied(name: &str, made: &Shapes) {
     assert_untyped(name, made);
 }
 
+/// Nothing gives the class, and the code is not certain to contradict it.
+fn assert_perhaps_denied(name: &str, made: &Shapes) {
+    let seen = made.answer(&VcallOptions::default());
+    assert_eq!(seen.conflicts, [], "{name}");
+    assert_untyped(name, made);
+}
+
 /// The names of what the code contradicts.
 fn contradicted(made: &Shapes) -> Vec<&'static str> {
     made.answer(&VcallOptions::default()).conflicts.remove(0).0
@@ -102,6 +109,8 @@ fn a_table_that_a_routine_writes_denies_the_class_of_the_object() {
         [vec![SAVE], with_return(&put), last()]
     };
     let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made(parts));
+    let perhaps =
+        |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_perhaps_denied(name, &made(parts));
     let untyped = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_untyped(name, &made(parts));
     let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[0, 1], &made(parts));
     denied("the table of another class", &|cells| first(cells, 2, &[]));
@@ -178,11 +187,11 @@ fn a_table_that_a_routine_writes_denies_the_class_of_the_object() {
         let part = vec![Bytes(&[0x8d, 0x43, 4])];
         [[before, part].concat(), routine, after]
     });
-    kept("before a call that may write there", &|cells| {
+    perhaps("before a call that may write there", &|cells| {
         let [before, routine, after] = first(cells, 2, &[]);
         [before, routine, [vec![UNKNOWN_CALL], after].concat()]
     });
-    kept("over another table, before one that may stay", &|cells| {
+    perhaps("over another table, before one that may stay", &|cells| {
         // mov dword [eax], address; the routine writes in the object of ECX
         let put = put_at(&[], cells.vmts[2]);
         let before = [vec![SAVE], put, vec![Bytes(&[0x8b, 0xc1])]].concat();
@@ -197,6 +206,8 @@ fn an_object_that_a_routine_puts_in_a_field_denies_its_class() {
     let last = || vec![BACK, FIELD, TABLE, BY_EDX, POP];
     let put = |address| [vec![SAVE], with_return(&put_at(&[8], address)), last()];
     let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made(parts));
+    let perhaps =
+        |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_perhaps_denied(name, &made(parts));
     let untyped = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_untyped(name, &made(parts));
     let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[2], &made(parts));
     denied("an object of another class", &|cells| put(cells.square));
@@ -212,7 +223,7 @@ fn an_object_that_a_routine_puts_in_a_field_denies_its_class() {
         [vec![SAVE], with_return(&all), last()]
     });
     kept("an object of the class", &|cells| put(cells.other));
-    kept("an address of no object", &|cells| put(cells.start));
+    perhaps("an address of no object", &|cells| put(cells.start));
     kept("nothing", &|_| {
         // mov dword [eax+8], 0
         let zero = Bytes(&[0xc7, 0x40, 8, 0, 0, 0, 0]);
@@ -233,7 +244,7 @@ fn an_object_that_a_routine_puts_in_a_field_denies_its_class() {
             [vec![first, UNKNOWN_CALL, BACK], routine, after]
         },
     );
-    kept(
+    perhaps(
         "the table of an object whose field may be another one",
         &|cells| {
             let after = vec![BACK, FIELD, TABLE, BY_EDX, POP];
@@ -256,7 +267,7 @@ fn an_object_that_a_routine_puts_in_a_field_denies_its_class() {
         let write = vec![Bytes(&[0x89, 0x73, 8])];
         [before, routine, [write, after].concat()]
     });
-    kept("before a call that may write there", &|cells| {
+    perhaps("before a call that may write there", &|cells| {
         let [before, routine, after] = put(cells.square);
         [before, routine, [vec![UNKNOWN_CALL], after].concat()]
     });
@@ -444,11 +455,17 @@ fn an_answer_says_that_a_routine_puts_more_in_an_object_than_is_told() {
             ("incomplete", 1),
             "{more}"
         );
-        // What is left out is no address, or is not where the field is.
+        // What is left out is no address, or is not where the field is. The table of the object is
+        // cleared with the rest.
+        let level = if clears { "candidate" } else { "conditional" };
         let number = |_: &Cells| put(8 + FAR, 5);
-        assert_eq!(after(more, clears, &number, true), ("conditional", 0));
+        assert_eq!(after(more, clears, &number, true), (level, 0), "{more}");
         let before = |cells: &Cells| put(4 + FAR, cells.square);
-        assert_eq!(after(more, clears, &before, true), ("conditional", 0));
+        assert_eq!(
+            after(more, clears, &before, true),
+            (level, 0),
+            "before {more}"
+        );
     }
 }
 
@@ -508,7 +525,8 @@ fn a_field_that_a_summary_leaves_out_stays_so_until_a_write() {
         let all = [clear_to(FAR + 16)].into_iter().chain(near);
         all.chain(last).collect()
     };
-    assert_eq!(after(FAR, &given, false, &nothing), ("conditional", 0));
+    // The table of the object is cleared too.
+    assert_eq!(after(FAR, &given, false, &nothing), ("candidate", 0));
 }
 
 /// The states follow what a routine leaves in the frame of the function, and only a search back from
@@ -733,14 +751,11 @@ fn an_answer_names_what_the_write_of_a_routine_rests_on() {
             ),
         ];
         for (field, classes, other, own) in cases {
-            let named = |put: Put| {
-                let made = made(ways, field, &put);
-                assert_kept("under a name", classes, &made);
-                names(&made)
-            };
-            assert_eq!(named(other), [true; 2], "{field}");
+            assert_perhaps_denied("under a name", &made(ways, field, &other));
             // What the object can have anyway changes nothing.
-            assert_ne!(named(own), [true; 2], "{field}");
+            let right = made(ways, field, &own);
+            assert_kept("of its own", classes, &right);
+            assert_ne!(names(&right), [true; 2], "{field}");
             for name in NAMES {
                 let seen = made(ways, field, &other).answer(&refusing(&[name]));
                 assert_eq!(seen.level, "candidate", "{field} {name}");
@@ -878,9 +893,7 @@ fn an_object_that_is_passed_on_keeps_no_class_that_a_routine_changed() {
     let by_register = |table| with_return(&put_at(&[], table));
     let both = |writes, keeps| vec![BOTH, Call(keeps), BY_ESI, Call(writes), BY_EDI];
     // The call of KEEPER may be of any routine, so not every caller of the last one is known.
-    for (is_other, missing, are_named) in
-        [(true, "object-type", true), (false, "every-caller", false)]
-    {
+    for (is_other, missing) in [(true, "object-type"), (false, "every-caller")] {
         let (mut made, cells) = empty();
         let table = cells.vmts[if is_other { 2 } else { 0 }];
         let parts: (&dyn Fn(u32, u32) -> Part, _) = (&|writes, _| pushed(writes), POP);
@@ -891,9 +904,8 @@ fn an_object_that_is_passed_on_keeps_no_class_that_a_routine_changed() {
         let (mut made, _) = empty();
         let site = pass_on(&mut made, NAME, &by_register(table), (&both, POP_BOTH));
         let seen = one(&[&made.package.build()], site, &VcallOptions::default());
-        assert_eq!(seen.missing, ["every-caller"]);
-        let named = NAMES.map(|name| seen.assumed.contains(&name));
-        assert_eq!(named == [true; 2], are_named);
+        assert_eq!(seen.missing, [missing]);
+        assert_ne!(NAMES.map(|name| seen.assumed.contains(&name)), [true; 2]);
     }
 
     // In both orders.
@@ -939,16 +951,14 @@ fn an_answer_names_what_the_word_that_a_routine_reads_rests_on() {
             })
         })
     };
-    for (table, is_named) in [
-        ((|cells| cells.vmts[2]) as fn(&Cells) -> u32, true),
-        (|cells| cells.vmts[0], false),
-    ] {
-        let made = made(table);
-        assert_kept("in a register", &[0, 1], &made);
-        let seen = made.answer(&VcallOptions::default());
-        assert_eq!(seen.assumed.contains(&"private-locals"), is_named);
-        let refused = made.answer(&refusing(&["private-locals"]));
-        assert_eq!(refused.level == "candidate", is_named);
+    let other = made(|cells| cells.vmts[2]);
+    assert_perhaps_denied("in a register", &other);
+    let own = made(|cells| cells.vmts[0]);
+    for options in [VcallOptions::default(), refusing(&["private-locals"])] {
+        assert_eq!(other.answer(&options).level, "candidate");
+        let seen = own.answer(&options);
+        assert_eq!(seen.level, "conditional");
+        assert!(!seen.assumed.contains(&"private-locals"));
     }
 }
 
@@ -989,8 +999,7 @@ fn an_answer_names_what_the_write_of_the_function_rests_on() {
             })
         };
         let wrong = made(other);
-        assert_kept("by the other register", classes, &wrong);
-        assert_eq!(names(&wrong), [true; 2]);
+        assert_perhaps_denied("by the other register", &wrong);
         for name in NAMES {
             assert_eq!(
                 wrong.answer(&refusing(&[name])).level,
@@ -998,7 +1007,9 @@ fn an_answer_names_what_the_write_of_the_function_rests_on() {
                 "{name}"
             );
         }
-        assert_ne!(names(&made(own)), [true; 2]);
+        let right = made(own);
+        assert_kept("of its own", classes, &right);
+        assert_ne!(names(&right), [true; 2]);
     }
 }
 
@@ -1012,7 +1023,7 @@ fn a_field_that_the_function_puts_in_a_known_object_keeps_the_answer() {
         let load = [Bytes(&[0x8b, 0x43, 8]), TABLE, BY_EDX, POP];
         [vec![SAVE], vec![RET], [&put[..], &load].concat()]
     });
-    assert_kept("by one register", &[2], &made);
+    assert_perhaps_denied("by one register", &made);
     assert_eq!(names(&made), [false; 2]);
 }
 
@@ -1050,10 +1061,10 @@ fn the_names_of_an_answer_do_not_depend_on_the_order_of_the_ways() {
             |cells| [cells.vmts[0], cells.vmts[2]],
         ] {
             let made = made(tables, is_first);
-            assert_kept("on one way", &[0, 1], &made);
-            assert_eq!(names(&made), [true; 2]);
+            assert_perhaps_denied("on one way", &made);
         }
         let own = made(|cells| [cells.vmts[0], cells.vmts[1]], is_first);
+        assert_kept("two of its own", &[0, 1], &own);
         assert_ne!(names(&own), [true; 2]);
     }
 }
@@ -1169,11 +1180,15 @@ fn every_reader_after_one_write_knows_it() {
 /// whichever is asked first.
 #[test]
 fn the_work_of_many_readers_of_a_block_grows_as_they_do() {
-    type Form = (&'static [Code<'static>], fn(&Cells, u32) -> [Part; 2]);
+    type Form = (
+        &'static str,
+        &'static [Code<'static>],
+        fn(&Cells, u32) -> [Part; 2],
+    );
     let forms: [(&str, Form); 2] = [
         (
             "a field that the function puts",
-            (&[VARIABLE], |cells, _| {
+            ("candidate", &[VARIABLE], |cells, _| {
                 // mov dword [eax+8], address; mov edx, [ebp-4]; mov eax, [edx+8]
                 let load = Bytes(&[0x8b, 0x55, 0xfc, 0x8b, 0x42, 8]);
                 let put = [&[AGAIN], &put_at(&[8], cells.square)[..]].concat();
@@ -1182,7 +1197,7 @@ fn the_work_of_many_readers_of_a_block_grows_as_they_do() {
         ),
         (
             "a table that a routine puts",
-            (&[SAVE], |cells, start| {
+            ("conditional", &[SAVE], |cells, start| {
                 // push ebx; the routine; pop ecx
                 let give = [Bytes(&[0x53]), Call(start), Bytes(&[0x59])];
                 let put = vec![PUSHED, Bytes(&[0xc7]), Address(1, cells.vmts[0]), RET];
@@ -1190,7 +1205,7 @@ fn the_work_of_many_readers_of_a_block_grows_as_they_do() {
             }),
         ),
     ];
-    for (name, (open, parts)) in forms {
+    for (name, (level, open, parts)) in forms {
         let work = [50, 100, 200].map(|count: u32| {
             let stride = std::cell::Cell::new(0);
             let made = shapes(Kind::default(), |cells| {
@@ -1210,18 +1225,16 @@ fn the_work_of_many_readers_of_a_block_grows_as_they_do() {
                 (answers.unwrap(), budget.used().work)
             };
             let (mut answers, work) = run(&sites);
-            assert!(
-                answers.iter().all(|seen| seen.level == "conditional"),
-                "{name}"
-            );
+            assert!(answers.iter().all(|seen| seen.level == level), "{name}");
             answers.reverse();
             let turned: Vec<_> = sites.iter().rev().copied().collect();
             assert_eq!(run(&turned).0, answers, "{name}");
             work
         });
         let [first, second] = [work[1] - work[0], work[2] - work[1]];
-        // The second step has twice as many, which would take over three times the work of the first.
-        assert!(2 * second <= 5 * first, "{name}: {work:?}");
+        // The second step has twice as many, and each reader goes through the writes before it, since
+        // none is certain to be in its object.
+        assert!(2 * second <= 7 * first, "{name}: {work:?}");
     }
 }
 

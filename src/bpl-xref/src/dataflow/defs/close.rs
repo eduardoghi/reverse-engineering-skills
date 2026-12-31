@@ -38,10 +38,15 @@ use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
 use crate::semantics::notes::Note;
 use crate::sorting::{sort_held, sort_held_by_key, sort_room};
-use crate::{Budget, Va};
+use crate::{Budget, PeView, Va};
 
+mod reached;
 mod writes;
 
+use reached::Reaches;
+#[cfg(test)]
+pub(crate) use reached::WORK as REACHED_WORK;
+pub use reached::{Reached, ReachedValue};
 pub(crate) use writes::FirstDwords;
 use writes::{Changed, Counts, Room, Touch};
 pub use writes::{Reader, TableSource, Written, WrittenValue};
@@ -195,6 +200,9 @@ pub(crate) struct Positions {
     found: Vec<(u32, Position)>,
 }
 
+/// The stores as displacement, operation and register, and the first and the last operation of loops.
+type Slots = (Vec<(i32, u32, Gpr)>, Vec<(u32, u32)>);
+
 /// What one load finds.
 #[derive(Clone, Copy, Debug)]
 enum Position {
@@ -304,6 +312,15 @@ pub(crate) struct Closing {
     /// addresses of the arguments that do it.
     pub(crate) changers: Vec<(DefSite, Pointed)>,
     pub(super) followed: Followed,
+    reaches: Reaches,
+    /// The stores of a whole register in the frame by EBP, by the displacement and the operation,
+    /// and the loops of the function, once a name asks for them.
+    slots: Option<Slots>,
+    /// What some path may leave in the places that the list reads.
+    pub(crate) reached: Vec<Reached>,
+    /// The tables that the function writes at fixed addresses, by the address, when it may put one
+    /// of those in a field.
+    pub(crate) objects: Vec<(u32, u32)>,
 }
 
 const UNREAD: (u32, u32) = (u32::MAX, 0);
@@ -320,6 +337,7 @@ pub(super) struct Read<'c> {
     pub(super) calls: &'c [CallRef],
     pub(super) relocations: &'c RelocationIndex,
     pub(super) base: u64,
+    pub(super) image: &'c PeView<'c>,
     pub(super) solved: &'c Solved,
     pub(super) solution: &'c Solution,
     /// The address after the last instruction of each block.
@@ -347,6 +365,9 @@ impl Closing {
         self.tables.clear();
         self.written.clear();
         self.sources.clear();
+        self.reached.clear();
+        self.objects.clear();
+        self.slots = None;
         self.counts.forget();
         budget.allocate(&mut self.seen, words)?;
         budget.allocate(&mut self.parts, program.blocks.len())?;
@@ -413,8 +434,9 @@ pub(super) fn close(
     read.find_writes(found, &asked, closing, meter)?;
     if !closing.touches.is_empty() {
         read.follow(&mut at, false, closing, wants, meter)?;
-        read.list_written(&mut at, found, asked, closing, wants, meter)?;
+        read.list_written(&mut at, found, &asked, closing, wants, meter)?;
     }
+    read.list_reached(&mut at, found, &asked, closing, wants, meter)?;
     read.find_changers(closing, meter)
 }
 
@@ -425,7 +447,7 @@ impl Read<'_> {
         &self,
         at: &mut usize,
         found: &[Option<Defined>],
-        asked: impl Fn(usize) -> (u32, Option<Gpr>),
+        asked: &dyn Fn(usize) -> (u32, Option<Gpr>),
         closing: &mut Closing,
         wants: &mut Wants<'_>,
         meter: &mut FlowMeter<'_, '_>,

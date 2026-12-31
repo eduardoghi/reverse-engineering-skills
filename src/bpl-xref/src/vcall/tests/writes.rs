@@ -320,46 +320,46 @@ fn a_number_that_a_call_is_supposed_to_keep_denies_the_class() {
     }
 }
 
-/// A value that comes from outside of the function can be any table.
+/// A value that comes from outside of the function can be any table, and the place only keeps the one
+/// that it had.
 #[test]
-fn a_value_from_outside_keeps_the_answer() {
+fn a_value_from_outside_denies_the_class() {
     let after = |first: &[Code<'static>]| [first, &[TABLE, BY_EDX, RET]].concat();
-    let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
-        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+    let denied = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_perhaps_denied(name, |cells| {
             after(&[&put_table(cells.vmts[2])[..], &code(cells)].concat())
         });
     };
     // mov [eax], ecx
-    kept("what the function received", &|_| {
+    denied("what the function received", &|_| {
         vec![Bytes(&[0x89, 0x08])]
     });
     // push ecx; pop dword [eax]
-    kept("what the function received, by the stack", &|_| {
+    denied("what the function received, by the stack", &|_| {
         vec![Bytes(&[0x51, 0x8f, 0x00])]
     });
     // push dword [ecx+4]; pop dword [eax]
-    kept("a field of it, by the stack", &|_| {
+    denied("a field of it, by the stack", &|_| {
         vec![Bytes(&[0xff, 0x71, 4, 0x8f, 0x00])]
     });
     // Four times test edx, edx; je past; mov ecx, address. Then mov [eax], ecx.
-    kept("one of many, with what the function received", &|cells| {
+    denied("one of many, with what the function received", &|cells| {
         let way = [Bytes(&[0x85, 0xd2, 0x74, 5]), Address(0xb9, cells.vmts[2])];
         [&way.repeat(4)[..], &[Bytes(&[0x89, 0x08])]].concat()
     });
     // mov ecx, [ecx+4]; mov [eax], ecx
-    kept("a field of it", &|_| {
+    denied("a field of it", &|_| {
         vec![Bytes(&[0x8b, 0x49, 4, 0x89, 0x08])]
     });
     // mov ecx, [ecx+edx*4]; mov [eax], ecx
-    kept("one of a list", &|_| {
+    denied("one of a list", &|_| {
         vec![Bytes(&[0x8b, 0x0c, 0x91, 0x89, 0x08])]
     });
     // mov ecx, fs:[0]; mov [eax], ecx
-    kept("one of the thread", &|_| {
+    denied("one of the thread", &|_| {
         vec![Bytes(&[0x64, 0x8b, 0x0d, 0, 0, 0, 0, 0x89, 0x08])]
     });
-    let assumed = ["abi-assumed", "declared-types"];
-    assert_kept("what a routine gives back", &assumed, &[0, 1], |cells| {
+    assert_perhaps_denied("what a routine gives back", |cells| {
         // push ebx; mov ebx, eax; call; mov [ebx], eax; mov eax, ebx; the call; pop ebx
         let save = Bytes(&[0x53, 0x8b, 0xd8]);
         let put = Bytes(&[0x89, 0x03, 0x8b, 0xc3]);
@@ -368,12 +368,17 @@ fn a_value_from_outside_keeps_the_answer() {
     });
 }
 
-/// A value that is not known may be the table that the function has at hand.
+/// The class stays only when what is not known is certain to be a table that the object may have.
 #[test]
-fn a_value_that_can_be_the_own_table_keeps_the_answer() {
+fn a_value_that_is_only_perhaps_the_own_table_denies_the_class() {
     let after = |first: &[Code<'static>]| [first, &[TABLE, BY_EDX, RET]].concat();
     let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
         assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            after(&[&put_table(cells.vmts[2])[..], &code(cells)].concat())
+        });
+    };
+    let denied = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_perhaps_denied(name, |cells| {
             after(&[&put_table(cells.vmts[2])[..], &code(cells)].concat())
         });
     };
@@ -386,30 +391,30 @@ fn a_value_that_can_be_the_own_table_keeps_the_answer() {
         // push address; pop dword [eax]
         vec![Address(0x68, cells.vmts[0]), Bytes(&[0x8f, 0x00])]
     });
-    kept("one that has the address by a lea", &|cells| {
+    denied("one that has the address by a lea", &|cells| {
         // lea ecx, [address]; bswap ecx; bswap ecx; mov [eax], ecx
         let steps = Bytes(&[0x0f, 0xc9, 0x0f, 0xc9, 0x89, 0x08]);
         vec![Bytes(&[0x8d]), Address(0x0d, cells.vmts[0]), steps]
     });
-    kept("one with too many definitions", &|cells| {
+    denied("one with too many definitions", &|cells| {
         // Four times test edx, edx; je past; mov ecx, address. Then mov [eax], ecx.
         let way = [Bytes(&[0x85, 0xd2, 0x74, 5]), Address(0xb9, cells.vmts[0])];
         [&way.repeat(4)[..], &[Bytes(&[0x89, 0x08])]].concat()
     });
-    kept("a table that a later turn of a loop reads", &|_| {
+    denied("a table that a later turn of a loop reads", &|_| {
         // mov [eax], ecx; mov ecx, [edi]; dec edx; jne to the write
         vec![Bytes(&[0x89, 0x08, 0x8b, 0x0f, 0x4a, 0x75, 0xf9])]
     });
-    kept("the table of what is in a field of the object", &|_| {
+    denied("the table of what is in a field of the object", &|_| {
         // mov ecx, [eax+8]; mov ecx, [ecx]; mov [eax], ecx
         vec![Bytes(&[0x8b, 0x48, 8, 0x8b, 0x09, 0x89, 0x08])]
     });
-    kept("a half after the other", &|cells| {
+    denied("a half after the other", &|cells| {
         // mov ecx, address; mov [eax], cx; shr ecx, 16; mov [eax+2], cx
         let halves = Bytes(&[0x66, 0x89, 0x08, 0xc1, 0xe9, 16, 0x66, 0x89, 0x48, 2]);
         vec![Address(0xb9, cells.vmts[0]), halves]
     });
-    kept("the third dword of what was read at an address", &|cells| {
+    denied("the third dword of what was read at an address", &|cells| {
         // movups xmm0, [cell-8]; movhps [eax], xmm0
         let load = [
             Bytes(&[0x0f, 0x10]),
@@ -424,13 +429,16 @@ fn a_table_that_was_read_before_can_be_given_back() {
     let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
         assert_kept(name, &["declared-types"], &[0, 1], code);
     };
+    let denied = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_perhaps_denied(name, code);
+    };
     kept("by the stack", &|cells| {
         // push dword [eax]; the write; pop dword [eax]
         let [put, address] = put_table(cells.vmts[2]);
         let (save, back) = (Bytes(&[0xff, 0x30]), Bytes(&[0x8f, 0x00]));
         vec![save, put, address, back, TABLE, BY_EDX, RET]
     });
-    kept("by a field", &|cells| {
+    denied("by a field", &|cells| {
         // mov ecx, [eax]; mov [eax+4], ecx; the write; mov ecx, [eax+4]; mov [eax], ecx
         let [put, address] = put_table(cells.vmts[2]);
         let save = Bytes(&[0x8b, 0x08, 0x89, 0x48, 4]);
@@ -448,8 +456,7 @@ fn a_table_that_was_read_before_can_be_given_back() {
 
 /// An object that can be in the frame may be what a write in the frame changes.
 #[test]
-fn a_write_in_the_frame_keeps_the_answer_of_an_object_that_can_be_there() {
-    let assumed = ["declared-types", "published-field"];
+fn a_write_in_the_frame_does_not_bring_the_class_of_an_object_that_can_be_there_back() {
     let made = |cells: &Cells, is_out: bool| {
         // push ebp; mov ebp, esp; sub esp, 32; lea ecx, [ebp-32]; mov [eax+8], ecx or edx;
         // mov eax, [eax+8]; mov dword [eax], address; mov dword [ebp-32], address
@@ -466,9 +473,7 @@ fn a_write_in_the_frame_keeps_the_answer_of_an_object_that_can_be_there() {
         let last = [TABLE, BY_EDX, Bytes(&[0x8b, 0xe5, 0x5d]), RET];
         [&[Bytes(first), FIELD, put, address][..], &back, &last].concat()
     };
-    assert_kept("an address that got out", &assumed, &[2], |cells| {
-        made(cells, true)
-    });
+    assert_perhaps_denied("an address that got out", |cells| made(cells, true));
     assert_denied("none that got out", |cells| made(cells, false));
 }
 
@@ -590,6 +595,9 @@ fn a_table_written_in_an_object_put_in_a_field_denies_its_class() {
     let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
         assert_kept(name, &assumed, &[2], code);
     };
+    let denied = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_perhaps_denied(name, code);
+    };
     kept("a table of its class", &|cells| {
         join(&[&[PUT, Address(2, cells.vmts[2]), store]])
     });
@@ -622,7 +630,7 @@ fn a_table_written_in_an_object_put_in_a_field_denies_its_class() {
         let other = [PUT, Address(1, cells.vmts[0])];
         join(&[&table(cells), &[store], &other])
     });
-    kept("a write over a part of the field", &|cells| {
+    denied("a write over a part of the field", &|cells| {
         // mov [eax+9], edx
         join(&[&table(cells), &[Bytes(&[0x89, 0x50, 9])]])
     });
@@ -643,17 +651,20 @@ fn a_table_written_in_an_object_put_in_a_field_denies_its_class() {
             join(&[&table(cells), &[store, Bytes(&[0x89, 0x4a, 4])]])
         },
     );
-    kept("half of the field", &|cells| {
+    denied("half of the field", &|cells| {
         // mov [eax+8], dx
         join(&[&table(cells), &[Bytes(&[0x66, 0x89, 0x50, 8])]])
     });
 }
 
 #[test]
-fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
+fn a_write_denies_the_class_when_one_path_may_have_it() {
     let after = |first: &[Code<'static>]| [first, &[TABLE, BY_EDX, RET]].concat();
     let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
         assert_kept(name, &["declared-types"], &[0, 1], code);
+    };
+    let denied = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_perhaps_denied(name, code);
     };
     kept("its own table", &|cells| after(&put_table(cells.vmts[0])));
     kept("the table of a class below", &|cells| {
@@ -671,20 +682,20 @@ fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
         // mov dword [ecx], address
         after(&[PUT, Address(1, cells.vmts[2])])
     });
-    kept("a write whose extent is not known", &|cells| {
+    denied("a write whose extent is not known", &|cells| {
         // mov ecx, 2; mov edi, eax; rep stosd
         let [put, address] = put_table(cells.vmts[2]);
         let fill = Bytes(&[0xb9, 2, 0, 0, 0, 0x8b, 0xf8, 0xf3, 0xab]);
         after(&[put, address, fill])
     });
-    kept("a loop to the start of the function", &|cells| {
+    denied("a loop to the start of the function", &|cells| {
         // mov edx, [eax]; dec ecx; je past; the write; jmp to the start
         let [put, address] = put_table(cells.vmts[2]);
         let again = Bytes(&[0xeb, 0xf3]);
         let past = Bytes(&[0x49, 0x74, 8]);
         vec![TABLE, past, put, address, again, BY_EDX, RET]
     });
-    kept("one of two ways", &|cells| {
+    denied("one of two ways", &|cells| {
         // test edx, edx; je past the write
         let [put, address] = put_table(cells.vmts[2]);
         after(&[Bytes(&[0x85, 0xd2, 0x74, 6]), put, address])
@@ -698,12 +709,12 @@ fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
         let [put, address] = put_table(cells.vmts[2]);
         after(&[put, address, put, Address(0, cells.vmts[0])])
     });
-    kept("a write that may be to the same place", &|cells| {
+    denied("a write that may be to the same place", &|cells| {
         // mov [ecx], edx
         let [put, address] = put_table(cells.vmts[2]);
         after(&[put, address, Bytes(&[0x89, 0x11])])
     });
-    kept("a write that may not happen", &|cells| {
+    denied("a write that may not happen", &|cells| {
         // mov ecx, [cell]; mov edx, eax; xor eax, eax; cmpxchg [edx], ecx; mov eax, edx
         let maybe = Bytes(&[0x8b, 0xd0, 0x33, 0xc0, 0x0f, 0xb1, 0x0a, 0x8b, 0xc2]);
         after(&[ECX, Address(ECX_CELL, cells.other), maybe])
@@ -717,7 +728,7 @@ fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
         &[0xc4, 0xe2, 0x71, 0x2e, 0x00],
     ];
     for bytes in masked {
-        kept("a write by a mask", &|_| after(&[Bytes(bytes)]));
+        denied("a write by a mask", &|_| after(&[Bytes(bytes)]));
     }
     kept(
         "a write by a register of which only a byte had something added",
@@ -732,8 +743,7 @@ fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
         let [put, address] = put_table(cells.vmts[2]);
         after(&[Bytes(&[0x85, 0xd2, 0x74, 7]), put, address, RET])
     });
-    let assumed = ["abi-assumed", "declared-types"];
-    assert_kept("a way of a loop", &assumed, &[0, 1], |cells| {
+    assert_perhaps_denied("a way of a loop", |cells| {
         // The second turn reads what the first one wrote. mov ebx, eax; mov edx, [ebx];
         // mov eax, ebx; call [edx+4]; mov dword [ebx], address; jmp to the first load
         vec![
@@ -748,9 +758,19 @@ fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
 
 /// A write through ESP is one as any other.
 #[test]
-fn a_write_by_the_stack_that_may_reach_the_table_keeps_the_answer() {
+fn a_write_by_the_stack_keeps_the_answer_when_it_reaches_the_table() {
     let kept = |name, before: Code<'static>, write: &dyn Fn(u32) -> [Code<'static>; 2]| {
         assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            // mov ecx, esp; the write of another table; `before`; `write`; mov esp, ecx
+            let [put, address] = put_table(cells.vmts[2]);
+            let [own, table] = write(cells.vmts[0]);
+            let back = Bytes(&[0x8b, 0xe1]);
+            let first = [Bytes(&[0x8b, 0xcc]), put, address, before, own, table, back];
+            [&first[..], &[TABLE, BY_EDX, RET]].concat()
+        });
+    };
+    let denied = |name, before: Code<'static>, write: &dyn Fn(u32) -> [Code<'static>; 2]| {
+        assert_perhaps_denied(name, |cells| {
             // mov ecx, esp; the write of another table; `before`; `write`; mov esp, ecx
             let [put, address] = put_table(cells.vmts[2]);
             let [own, table] = write(cells.vmts[0]);
@@ -768,11 +788,11 @@ fn a_write_by_the_stack_that_may_reach_the_table_keeps_the_answer() {
         [Bytes(&[0xc7, 0x04]), Address(0x24, table)]
     });
     // push address; pop dword [esp], which writes where ESP is after it
-    kept("a pop above the frame", Bytes(&[]), &|table| {
+    denied("a pop above the frame", Bytes(&[]), &|table| {
         [Address(0x68, table), Bytes(&[0x8f, 0x04, 0x24])]
     });
     // mov dword [esp+4], address, where the caller can have the object
-    kept("above the frame", Bytes(&[]), &|table| {
+    denied("above the frame", Bytes(&[]), &|table| {
         [Bytes(&[0xc7, 0x44, 0x24]), Address(4, table)]
     });
 }
@@ -831,7 +851,7 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
             after(start, address(code, cells.vmts[0]))
         });
     }
-    let kept: [(&str, &'static [u8]); 9] = [
+    let kept: [(&str, &'static [u8]); 6] = [
         // [eax*2+0]
         ("a scale with no base", &[0xc7, 0x04, 0x45, 0, 0, 0, 0]),
         // mov ecx, 4; [ecx+eax]
@@ -849,6 +869,15 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
             "before the object",
             &[0xb9, 2, 0, 0, 0, 0xc7, 0x44, 0x88, 0xf4],
         ),
+    ];
+    for (name, code) in kept {
+        let start = &code[..code.len() - 1];
+        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            after(start, address(code, cells.vmts[2]))
+        });
+    }
+    // Any place of the object may be the one of the table.
+    let anywhere: [(&str, &'static [u8]); 3] = [
         ("not known", &[0xc7, 0x04, 0x88]),
         // mov ecx, [edx]
         ("loaded", &[0x8b, 0x0a, 0xc7, 0x04, 0x88]),
@@ -858,11 +887,9 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
             &[0x31, 0xc9, 0x85, 0xd2, 0x74, 1, 0x41, 0xc7, 0x04, 0x88],
         ),
     ];
-    for (name, code) in kept {
+    for (name, code) in anywhere {
         let start = &code[..code.len() - 1];
-        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
-            after(start, address(code, cells.vmts[2]))
-        });
+        assert_perhaps_denied(name, |cells| after(start, address(code, cells.vmts[2])));
     }
     // The table of the class, and then xor ecx, ecx; [ecx+eax*2]
     assert_kept(
@@ -903,8 +930,7 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
         &[0x53, 0x56, 0x8b, 0xd8, 0x31, 0xf6, 0xeb, 0],
     ];
     for first in first {
-        let assumed = ["abi-assumed", "declared-types"];
-        assert_kept("after a call", &assumed, &[0, 1], |cells| {
+        assert_perhaps_denied("after a call", |cells| {
             let first = Bytes(first);
             let write = [Bytes(&[0xc7, 0x04]), Address(0xb3, cells.vmts[2])];
             let last = [
@@ -1010,9 +1036,9 @@ fn an_answer_does_not_depend_on_what_other_functions_write() {
     let bodies = [
         // mov dword [ecx], 1, or its own table
         ("candidate", after(&[Bytes(&[0xc7, 0x01, 1, 0, 0, 0])])),
-        ("conditional", after(&[PUT, Address(1, shape)])),
+        ("candidate", after(&[PUT, Address(1, shape)])),
         ("candidate", past(returns)),
-        ("conditional", past(writes)),
+        ("candidate", past(writes)),
         ("candidate", field(shape)),
         ("conditional", field(other)),
         // lea esp, [eax+4], or [eax+8]
@@ -1022,7 +1048,7 @@ fn an_answer_does_not_depend_on_what_other_functions_write() {
         ("candidate", push(&[0x8d, 0x20, 0x66, 0x83, 0xc4, 4])),
         // mov dword [edx+eax], address, or [eax+edx]
         ("candidate", vec![Bytes(&[0xc7, 4]), Address(2, other)]),
-        ("conditional", vec![Bytes(&[0xc7, 4]), Address(0x10, other)]),
+        ("candidate", vec![Bytes(&[0xc7, 4]), Address(0x10, other)]),
         ("candidate", by_frame(other)),
         ("conditional", by_frame(shape)),
     ];
@@ -1228,12 +1254,9 @@ fn a_write_that_is_not_followed_denies_the_class() {
                 have the address of its table (possible, not certain on every way)\n";
     assert!(by_place.contains(told), "{by_place}");
     // mov dword [eax+edx], address, as for an item of an array that is in the object
-    assert_kept(
-        "the object in the base",
-        &["declared-types"],
-        &[0, 1],
-        |cells| by_index(cells, &[0xc7, 0x04], 0x10),
-    );
+    assert_perhaps_denied("the object in the base", |cells| {
+        by_index(cells, &[0xc7, 0x04], 0x10)
+    });
     // push ebp; mov ebp, esp; sub esp, 8; mov [ebp-4], eax; mov eax, [ebp-4];
     // mov dword [eax], address; a call that can write; mov eax, [ebp-4]; the call by the table
     let by_frame = |cells: &Cells, table: u32| {
@@ -1263,12 +1286,12 @@ fn a_write_that_is_not_followed_denies_the_class() {
         ];
         [&first[..], &[TABLE, BY_EDX, Bytes(&[0xc9]), RET]].concat()
     });
-    let kept = |name, table: fn(&Cells) -> u32| {
-        let seen = method(|cells| by_frame(cells, table(cells))).answer(&VcallOptions::default());
-        assert_eq!((seen.level, seen.form), ("conditional", "object"), "{name}");
+    let level = |table: fn(&Cells) -> u32| {
+        let made = method(|cells| by_frame(cells, table(cells)));
+        made.answer(&VcallOptions::default()).level
     };
-    kept("its own table", |cells| cells.vmts[0]);
-    kept("an address of no class", |cells| cells.start);
+    assert_eq!(level(|cells| cells.vmts[0]), "conditional");
+    assert_eq!(level(|cells| cells.start), "candidate");
 }
 
 /// Where a step of ESP leaves it is followed once, so many of them do not end a quota.
@@ -1334,8 +1357,10 @@ fn a_repeated_write_of_one_dword_denies_the_class() {
         let right = Address(0xbb, cells.vmts[0]);
         [&[right][..], &made(cells, first[0], 2)].concat()
     });
-    let kept: [(&str, &'static [u8]); 4] = [
-        ("a count that is not known", &[0x8b, 0xd0, 0x8b, 0xf8]),
+    assert_perhaps_denied("a count that is not known", |cells| {
+        made(cells, &[0x8b, 0xd0, 0x8b, 0xf8], 2)
+    });
+    let kept: [(&str, &'static [u8]); 3] = [
         // xor ecx, ecx
         ("none", &[0x8b, 0xd0, 0x8b, 0xf8, 0x31, 0xc9]),
         // lea edi, [eax+4]
@@ -1547,8 +1572,7 @@ fn a_write_after_a_call_denies_what_reads_the_same_register() {
         let branch = Bytes(&[0x85, 0xc9, 0x74, 1, 0x90, 0x8b, 0xc3]);
         after(cells, &[&write[..], &[branch]].concat())
     });
-    let assumed = ["abi-assumed", "declared-types"];
-    assert_kept("on one of two ways", &assumed, &[0, 1], |cells| {
+    assert_perhaps_denied("on one of two ways", |cells| {
         // test ecx, ecx; je past the write; mov eax, ebx
         let branch = Bytes(&[0x85, 0xc9, 0x74, 6, 0xc7]);
         after(
@@ -1556,23 +1580,18 @@ fn a_write_after_a_call_denies_what_reads_the_same_register() {
             &[branch, Address(3, cells.vmts[2]), Bytes(&[0x8b, 0xc3])],
         )
     });
-    assert_kept(
-        "a register that changes on the way",
-        &assumed,
-        &[0, 1],
-        |cells| {
-            // push esi; mov esi, eax; the call; mov dword [esi], address; test ecx, ecx; je past a
-            // mov esi, ebx; mov eax, esi
-            let first = [
-                Bytes(&[0x53, 0x56, 0x8b, 0xd8, 0x8b, 0xf0]),
-                Call(cells.start),
-            ];
-            let write = [Bytes(&[0xc7]), Address(6, cells.vmts[2])];
-            let branch = Bytes(&[0x85, 0xc9, 0x74, 2, 0x8b, 0xf3, 0x8b, 0xc6]);
-            let last = [branch, TABLE, BY_EDX, Bytes(&[0x5e, 0x5b]), RET];
-            [&first[..], &write, &last].concat()
-        },
-    );
+    assert_perhaps_denied("a register that changes on the way", |cells| {
+        // push esi; mov esi, eax; the call; mov dword [esi], address; test ecx, ecx; je past a
+        // mov esi, ebx; mov eax, esi
+        let first = [
+            Bytes(&[0x53, 0x56, 0x8b, 0xd8, 0x8b, 0xf0]),
+            Call(cells.start),
+        ];
+        let write = [Bytes(&[0xc7]), Address(6, cells.vmts[2])];
+        let branch = Bytes(&[0x85, 0xc9, 0x74, 2, 0x8b, 0xf3, 0x8b, 0xc6]);
+        let last = [branch, TABLE, BY_EDX, Bytes(&[0x5e, 0x5b]), RET];
+        [&first[..], &write, &last].concat()
+    });
     let field = |table: usize| {
         move |cells: &Cells| {
             // mov ecx, [ebx+8]; mov dword [ecx], address; mov eax, [ebx+8]
@@ -1590,17 +1609,17 @@ fn a_write_after_a_call_denies_what_reads_the_same_register() {
     );
 }
 
-/// The call may keep one register and not another one, which the write goes through or stores.
+/// The object of the write is that of the read only if the call keeps both registers, which is
+/// enough to take the class away.
 #[test]
-fn a_write_by_another_register_after_a_call_keeps_the_answer() {
-    let assumed = ["abi-assumed", "declared-types"];
+fn a_write_by_another_register_after_a_call_denies_the_class() {
     // push ebx; push esi; mov ebx, eax; mov esi, eax; call; `code`; pop esi; pop ebx
     let after = |cells: &Cells, code: &[Code<'static>]| {
         let first = Bytes(&[0x53, 0x56, 0x8b, 0xd8, 0x8b, 0xf0]);
         let last = [TABLE, BY_EDX, Bytes(&[0x5e, 0x5b]), RET];
         [&[first, Call(cells.start)][..], code, &last].concat()
     };
-    assert_kept("the object", &assumed, &[0, 1], |cells| {
+    assert_perhaps_denied("the object", |cells| {
         // mov dword [ebx], address; mov eax, esi
         let write = [
             Bytes(&[0xc7]),
@@ -1609,12 +1628,12 @@ fn a_write_by_another_register_after_a_call_keeps_the_answer() {
         ];
         after(cells, &write)
     });
-    assert_kept("a call before the copy", &assumed, &[0, 1], |cells| {
+    assert_perhaps_denied("a call before the copy", |cells| {
         // mov dword [esi], address; call; mov eax, esi
         let write = [Bytes(&[0xc7]), Address(6, cells.vmts[2]), Call(cells.start)];
         after(cells, &[&write[..], &[Bytes(&[0x8b, 0xc6])]].concat())
     });
-    assert_kept("in the block before", &assumed, &[0, 1], |cells| {
+    assert_perhaps_denied("in the block before", |cells| {
         // mov dword [esi], address; test ecx, ecx; je to the end of the block; mov eax, ebx
         let write = [Bytes(&[0xc7]), Address(6, cells.vmts[2])];
         let branch = Bytes(&[0x85, 0xc9, 0x74, 1, 0x90, 0x8b, 0xc3]);
@@ -1622,7 +1641,7 @@ fn a_write_by_another_register_after_a_call_keeps_the_answer() {
     });
     // The second turn reads by EBX what ESI had in the first one.
     for (name, is_before) in [("before", true), ("after", false)] {
-        assert_kept(name, &assumed, &[0, 1], |cells| {
+        assert_perhaps_denied(name, |cells| {
             // mov dword [ebx], address; and in a loop mov edx, [ebx] with, before it,
             // mov dword [esi], address, or after it, mov dword [ebx], address, and then
             // mov ebx, esi; dec ecx; jne to its start. Then mov eax, ebx.
@@ -1643,8 +1662,7 @@ fn a_write_by_another_register_after_a_call_keeps_the_answer() {
             [&first[..], start, &turn, &last].concat()
         });
     }
-    let assumed = ["abi-assumed", "declared-types", "published-field"];
-    assert_kept("the place of the object", &assumed, &[2], |cells| {
+    assert_perhaps_denied("the place of the object", |cells| {
         // mov ecx, [ebx+8]; mov dword [ecx], address; mov eax, [esi+8]
         let load = Bytes(&[0x8b, 0x4b, 8, 0xc7]);
         after(
@@ -1694,13 +1712,13 @@ fn a_table_of_a_cell_is_known_when_nothing_can_change_it() {
         let change = |_: &Shapes, file: &mut [u8]| put32(file, SECTIONS + 36, flags);
         made.with(change).0.level
     };
-    for (flags, other) in [(0x6000_0020, "candidate"), (0xe000_0020, "conditional")] {
-        assert_eq!(level(false, flags), other);
+    for flags in [0x6000_0020, 0xe000_0020] {
+        assert_eq!(level(false, flags), "candidate");
         assert_eq!(level(true, flags), "conditional");
     }
 }
 
-/// With the own table at hand, one that can change may have that one.
+/// One that can change may have any table, with the own one at hand or not.
 #[test]
 fn a_cell_that_can_change_is_not_known() {
     let made = method(|cells| {
@@ -1709,9 +1727,9 @@ fn a_cell_that_can_change_is_not_known() {
         let write = [Address(ECX_CELL, cells.other), Bytes(&[0x89, 0x08])];
         [&first[..], &write, &[TABLE, BY_EDX, RET]].concat()
     });
-    for (flags, level) in [(0x6000_0020, "candidate"), (0xe000_0020, "conditional")] {
+    for flags in [0x6000_0020, 0xe000_0020] {
         let change = |_: &Shapes, file: &mut [u8]| put32(file, SECTIONS + 36, flags);
-        assert_eq!(made.with(change).0.level, level);
+        assert_eq!(made.with(change).0.level, "candidate");
     }
 }
 
@@ -1732,10 +1750,9 @@ fn a_table_of_a_class_that_was_not_read_keeps_the_answer() {
     );
 }
 
-/// What the frame has after a call is only supposed, so it says nothing of the table.
+/// What the frame has after a call is only supposed, so it is not certain to be the table.
 #[test]
-fn a_value_that_a_call_may_change_in_the_frame_denies_nothing() {
-    let assumed = ["abi-assumed", "declared-types"];
+fn a_value_that_a_call_may_change_in_the_frame_denies_the_class() {
     let made = |cells: &Cells, is_popped: bool| {
         // push ebx; mov ebx, eax; push address; call; test ecx, ecx; je to the second way;
         // mov dword [ebx], address; pop ecx; jmp past the second way; pop dword [ebx] or
@@ -1750,16 +1767,15 @@ fn a_value_that_a_call_may_change_in_the_frame_denies_nothing() {
         let last = [Bytes(&[0x8b, 0xc3]), TABLE, BY_EDX, Bytes(&[0x5b]), RET];
         [&first[..], &branch, &write, &two, &last].concat()
     };
-    assert_kept("a pop", &assumed, &[0, 1], |cells| made(cells, true));
+    assert_perhaps_denied("a pop", |cells| made(cells, true));
     assert_denied("the address", |cells| made(cells, false));
 }
 
 /// A write through a register that only a call kept, at a place of the frame that EBP gives after
-/// the call, may be anywhere.
+/// the call, may be anywhere, and does not bring the class back.
 #[test]
-fn a_write_in_the_frame_after_a_call_keeps_the_answer() {
-    let assumed = ["abi-assumed", "declared-types"];
-    assert_kept("by EBP", &assumed, &[0, 1], |cells| {
+fn a_write_in_the_frame_after_a_call_does_not_bring_the_class_back() {
+    assert_perhaps_denied("by EBP", |cells| {
         // push ebp; mov ebp, esp; push ecx; push ebx; mov ebx, eax; call;
         // mov dword [ebx], address; mov [ebp-4], ecx; mov eax, ebx
         let first = Bytes(&[0x55, 0x8b, 0xec, 0x51, 0x53, 0x8b, 0xd8]);
@@ -1814,10 +1830,13 @@ fn each_way_can_write_through_a_load_of_its_own() {
     let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
         assert_kept(name, &assumed, &[2], code);
     };
-    kept("another field in one of the ways", &|cells| {
+    let denied = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_perhaps_denied(name, code);
+    };
+    denied("another field in one of the ways", &|cells| {
         ways(cells, &[0x8b, 0x48, 12, 0xc7])
     });
-    kept("a field that changed between the two loads", &|cells| {
+    denied("a field that changed between the two loads", &|cells| {
         // push ebx; mov ecx, [eax+8]; mov [eax+8], edx; mov ebx, [eax+8]; test edx, edx; je to
         // the second way; mov dword [ebx], address; jmp past the second one; mov dword [ecx],
         // address
@@ -1830,7 +1849,7 @@ fn each_way_can_write_through_a_load_of_its_own() {
         let last = [FIELD, TABLE, BY_EDX, Bytes(&[0x5b]), RET];
         [&[first][..], &one, &two, &last].concat()
     });
-    kept(
+    denied(
         "a change before the load that the code has first",
         &|cells| {
             // push ebx; jmp to the first load. mov [eax+8], edx; mov ecx, [eax+8]; jmp past.
@@ -1849,7 +1868,7 @@ fn each_way_can_write_through_a_load_of_its_own() {
             [&first[..], &one, &two, &last].concat()
         },
     );
-    kept("a write elsewhere between a load and its write", &|cells| {
+    denied("a write elsewhere between a load and its write", &|cells| {
         // mov ecx, [eax+8]; mov [edx], edx; mov dword [ecx], address
         let put = Bytes(&[0x8b, 0x48, 8, 0x89, 0x12, 0xc7]);
         vec![put, Address(1, cells.vmts[0]), FIELD, TABLE, BY_EDX, RET]
@@ -1998,38 +2017,36 @@ fn an_object_put_in_a_field_long_before_denies_its_class() {
     }
 }
 
-/// The table of an object that the function puts in a field may have been
-/// changed before, so the class of that object says nothing of the field.
+/// The class of what the function puts in a field is compared with that of the field.
 #[test]
-fn an_object_put_in_a_field_keeps_the_class_of_the_field() {
-    let assumed = ["declared-types", "published-field"];
-    let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
-        assert_kept(name, &assumed, &[2], code);
+fn an_object_put_in_a_field_counts_by_its_class() {
+    let denied = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_perhaps_denied(name, code);
     };
-    kept("a new object of another class", &|cells| {
+    denied("a new object of another class", &|cells| {
         // push ebx; mov ebx, eax; a new object; mov [ebx+8], eax; mov eax, [ebx+8]
         let new = [NEW, Address(EAX_CELL, cells.square), Call(cells.create)];
         let first = [&[Bytes(&[0x53, 0x8b, 0xd8])][..], &new].concat();
         let store = Bytes(&[0x89, 0x43, 8, 0x8b, 0x43, 8]);
         [&first[..], &[store, TABLE, BY_EDX, Bytes(&[0x5b]), RET]].concat()
     });
-    kept("an object that the file has", &|cells| {
+    denied("an object that the file has", &|cells| {
         // mov dword [eax+8], address, of a dword with the table of TSquare
         let put = [Bytes(&[0xc7, 0x40]), Address(8, cells.square)];
         [&put[..], &[FIELD, TABLE, BY_EDX, RET]].concat()
     });
-    kept("after the table of another one was written", &|cells| {
+    denied("after the table of another one was written", &|cells| {
         // mov ecx, [eax+8]; mov dword [ecx], address; mov [eax+8], edx
         let [put, address] = [Bytes(&[0x8b, 0x48, 8, 0xc7]), Address(1, cells.vmts[0])];
         let other = Bytes(&[0x89, 0x50, 8]);
         vec![put, address, other, FIELD, TABLE, BY_EDX, RET]
     });
-    kept("before the table of another one is written", &|cells| {
+    denied("before the table of another one is written", &|cells| {
         // mov ecx, [eax+8]; mov [eax+8], edx; mov dword [ecx], address
         let put = Bytes(&[0x8b, 0x48, 8, 0x89, 0x50, 8, 0xc7]);
         vec![put, Address(1, cells.vmts[0]), FIELD, TABLE, BY_EDX, RET]
     });
-    kept("a push in the field", &|cells| {
+    denied("a push in the field", &|cells| {
         // mov ecx, [eax+8]; mov dword [ecx], address; mov ecx, esp; lea esp, [eax+12]; push edx;
         // mov esp, ecx
         let [put, address] = [Bytes(&[0x8b, 0x48, 8, 0xc7]), Address(1, cells.vmts[0])];
@@ -2038,9 +2055,9 @@ fn an_object_put_in_a_field_keeps_the_class_of_the_field() {
     });
 }
 
-/// A routine that is called after the write may give the table back, unless it writes nothing.
+/// A routine that is called after the write may give the table back, which is not certain.
 #[test]
-fn a_call_after_the_write_keeps_the_answer() {
+fn a_call_after_the_write_does_not_bring_the_answer_back() {
     let made = |cells: &Cells, routine: u32| {
         // push ebx; mov ebx, eax; mov dword [ebx], address; call; mov eax, ebx
         let first = Bytes(&[0x53, 0x8b, 0xd8, 0xc7]);
@@ -2048,10 +2065,7 @@ fn a_call_after_the_write_keeps_the_answer() {
         let last = [Bytes(&[0x8b, 0xc3]), TABLE, BY_EDX, Bytes(&[0x5b]), RET];
         [&[first][..], &call, &last].concat()
     };
-    let assumed = ["abi-assumed", "declared-types"];
-    assert_kept("this one, which writes", &assumed, &[0, 1], |cells| {
-        made(cells, cells.start)
-    });
+    assert_perhaps_denied("this one, which writes", |cells| made(cells, cells.start));
     assert_denied("one that only returns", |cells| made(cells, cells.cast));
 }
 
@@ -2078,16 +2092,15 @@ fn a_number_written_after_the_table_can_deny_the_class() {
         // xor edx, edx; mov [ecx], edx
         after(cells, &[Bytes(&[0x33, 0xd2, 0x89, 0x11])])
     });
-    let assumed = ["declared-types"];
-    assert_kept("its own table", &assumed, &[0, 1], |cells| {
+    assert_perhaps_denied("its own table", |cells| {
         // mov dword [ecx], address
         after(cells, &[PUT, Address(0x01, cells.vmts[0])])
     });
-    assert_kept("one that is not known", &assumed, &[0, 1], |cells| {
+    assert_perhaps_denied("one that is not known", |cells| {
         // mov dword [ecx], 1; mov [ecx], dl
         after(cells, &[one, Bytes(&[0x88, 0x11])])
     });
-    assert_kept("a table that is not known", &assumed, &[0, 1], |_| {
+    assert_perhaps_denied("a table that is not known", |_| {
         // lea ecx, [ecx+edx]; mov [eax], ecx; mov dword [ecx], 1
         let write = Bytes(&[0x8d, 0x0c, 0x11, 0x89, 0x08]);
         vec![write, one, TABLE, BY_EDX, RET]
@@ -2098,8 +2111,7 @@ fn a_number_written_after_the_table_can_deny_the_class() {
         [&first[..], code, &[FIELD, TABLE, BY_EDX, RET]].concat()
     };
     assert_denied("in a field", |cells| field(cells, &[]));
-    let assumed = ["declared-types", "published-field"];
-    assert_kept("where the object was", &assumed, &[2], |cells| {
+    assert_perhaps_denied("where the object was", |cells| {
         // mov dword [edx], 1
         field(cells, &[Bytes(&[0xc7, 0x02, 1, 0, 0, 0])])
     });

@@ -1,7 +1,9 @@
 //! The tables that the function writes over what the files declare.
 
-use super::{Alt, JOIN_WORK, ObjectReader, TypeAnswer, Unknown};
-use crate::dataflow::{HypothesisSet, Origin, Part, Reaching, Reader, TableSource, WrittenValue};
+use super::{Alt, JOIN_WORK, ObjectReader, TypeAnswer, TypeEvidence, Unknown};
+use crate::dataflow::{
+    DefSite, HypothesisSet, Origin, Part, ReachedValue, Reaching, Reader, TableSource, WrittenValue,
+};
 use crate::denial::{Contrary, Denial};
 use crate::images::ImageVa;
 use crate::program::Supposition;
@@ -197,6 +199,180 @@ impl ObjectReader<'_, '_, '_> {
             denies(object, written.rests, at, Contrary::Field(number))
         };
         Ok(is_another.then(denied))
+    }
+
+    /// What denies `object`, which is what the files declare of the place that `to` reads, when by
+    /// some path the code may leave there what that cannot have. That is never certain. For a field
+    /// `object` is the type of the field. A table that is not known can be of any class, but a value that comes from
+    /// outside is supposed to be of the type of the field. `owner` is what has the place.
+    pub(super) fn denied(
+        &self,
+        image: usize,
+        trace: &Trace,
+        to: Reader,
+        object: &TypeAnswer,
+        owner: &TypeAnswer,
+        budget: &mut Budget,
+    ) -> Result<Option<Denial>> {
+        let of = object;
+        let reached = trace.reached(to, budget)?;
+        let (Some(_), Some((object, _))) = (reached.first(), object.hint()) else {
+            return Ok(None);
+        };
+        let alts = object.alts();
+        budget.work(alts.len() as u64)?;
+        let is_object = |alt: &Alt| matches!(alt, Alt::Instance { .. });
+        if alts.is_empty() || !alts.iter().all(is_object) {
+            return Ok(None);
+        }
+        let is_field = matches!(to, Reader::Field(_));
+        for one in reached {
+            budget.work(1)?;
+            // The object of the reader can be this one only when the file has it of that class.
+            if let Some(at) = one.fixed {
+                let table = self.dword_at(image, at, budget)?;
+                let owners = owner.hint().map_or(&[][..], |(owner, _)| owner.alts());
+                if self.is_another(image, table, owners, budget)? {
+                    continue;
+                }
+            }
+            let is_admitted = match (one.value, is_field) {
+                (ReachedValue::Made, _) => false,
+                (ReachedValue::Unknown, is_field) => is_field,
+                (ReachedValue::Number(number), false) => {
+                    self.is_table(image, number, alts, budget)?
+                }
+                (ReachedValue::Number(number), true) => {
+                    self.is_held(image, trace, number, alts, budget)?
+                }
+                (ReachedValue::Defined(site), false) => {
+                    self.is_table_of(image, trace, site, alts, budget)?
+                }
+                (ReachedValue::Defined(site), true) => {
+                    self.can_be_held(image, trace, site, alts, budget)?
+                }
+            };
+            if !is_admitted {
+                let at = ImageVa { image, va: one.at };
+                let what = match is_field {
+                    true => Contrary::OtherObject,
+                    false => Contrary::OtherTable,
+                };
+                let denied = denies(of, HypothesisSet::EMPTY, at, what);
+                return Ok(Some(denied.only_if(false)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether what `site` left is certain to be the table of a class that is one of `alts`.
+    fn is_table_of(
+        &self,
+        image: usize,
+        trace: &Trace,
+        site: DefSite,
+        alts: &[Alt],
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let at = trace.position(site, budget)?;
+        if let Origin::Cell { at, address: true } = trace.origins()[at].1
+            && let Some(table) = self.fixed(image, at, budget)?
+        {
+            return self.is_table(image, table, alts, budget);
+        }
+        let node = &self.nodes[at];
+        let Some((found, _)) = self.answers.get(node.found).hint() else {
+            return Ok(false);
+        };
+        let found = found.alts();
+        budget.work((found.len() * alts.len()) as u64 * JOIN_WORK)?;
+        let is_one = |found: &Alt| match *found {
+            Alt::Meta { class, exact } => alts.iter().any(|alt| self.is_of(class, exact, alt)),
+            _ => false,
+        };
+        Ok(node.reason.is_none() && !found.is_empty() && found.iter().all(is_one))
+    }
+
+    /// Whether a place that has objects of `alts` can have the address `number`. That is of an
+    /// object of the file with the table of one of them, or with one that the function writes there.
+    /// An address that no memory can have fails before it is used.
+    fn is_held(
+        &self,
+        image: usize,
+        trace: &Trace,
+        number: u32,
+        alts: &[Alt],
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        const NEVER: u32 = 0x1_0000;
+        if number < NEVER || number > NEVER.wrapping_neg() {
+            return Ok(true);
+        }
+        if let Some(table) = self.dword_at(image, number, budget)?
+            && table != 0
+            && self.is_table(image, table, alts, budget)?
+        {
+            return Ok(true);
+        }
+        for &(at, table) in trace.objects() {
+            budget.work(1)?;
+            if at == number && self.is_table(image, table, alts, budget)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a place that has objects of `alts` can have what `site` left. What only a candidate
+    /// says of it denies nothing.
+    fn can_be_held(
+        &self,
+        image: usize,
+        trace: &Trace,
+        site: DefSite,
+        alts: &[Alt],
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let at = trace.position(site, budget)?;
+        if let Origin::Constant {
+            value,
+            part: Part::Full,
+            ..
+        } = trace.origins()[at].1
+        {
+            return self.is_held(image, trace, value, alts, budget);
+        }
+        let node = &self.nodes[at];
+        let answer = self.answers.get(node.found);
+        let TypeEvidence::Proven(_) = answer.evidence() else {
+            return Ok(true);
+        };
+        let (None, Some((found, _))) = (node.reason, answer.hint()) else {
+            return Ok(true);
+        };
+        budget.work((found.alts().len() * alts.len()) as u64 * 2 * JOIN_WORK)?;
+        let can_be = |found: &Alt| match *found {
+            Alt::Instance { class, exact } => alts.iter().any(|alt| {
+                let is_above = || match *alt {
+                    Alt::Instance { class: own, .. } => {
+                        !exact
+                            && self.is_of(
+                                own,
+                                true,
+                                &Alt::Instance {
+                                    class,
+                                    exact: false,
+                                },
+                            )
+                    }
+                    _ => false,
+                };
+                self.is_of(class, exact, alt) || is_above()
+            }),
+            Alt::Meta { .. } => false,
+            _ => true,
+        };
+        Ok(found.alts().iter().all(can_be))
     }
 
     /// What it takes for a routine to change the table of `object` before `to` reads it to the one of

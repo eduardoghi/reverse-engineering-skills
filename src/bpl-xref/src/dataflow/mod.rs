@@ -82,17 +82,17 @@ mod tests;
 
 pub use census::Census;
 
-#[cfg(test)]
-pub(crate) use defs::LOST_AS_LOADS;
 pub use defs::{
     Arguments, DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite,
-    DefSites, DefinitionStats, Definitions, Origin, Reaching, Reader, TableSource, Unfollowed,
-    Written, WrittenValue, definition_ceiling,
+    DefSites, DefinitionStats, Definitions, Origin, Reached, ReachedValue, Reaching, Reader,
+    TableSource, Unfollowed, Written, WrittenValue, definition_ceiling,
 };
 pub(crate) use defs::{
     Asked, Closing, Defined, DefinitionBuffers, FirstDwords, Listing, Past, Positions, Wants,
     most_loads,
 };
+#[cfg(test)]
+pub(crate) use defs::{LOST_AS_LOADS, REACHED_WORK};
 pub use domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, SET_ATOMS, SetId,
     Sets, VALUE_HEIGHT, Value,
@@ -723,6 +723,7 @@ fn program(
         let ops = &mut program.ops;
         let first_dwords = &mut program.first_dwords;
         let (sites, summaries) = (&mut program.sites, &program.summaries);
+        first_dwords.enter();
         let walk =
             meter
                 .budget
@@ -732,6 +733,7 @@ fn program(
                         summary_index(flow, base, instruction.address)
                     });
                     first_dwords.note(ops.len() as u32, &op, summaries);
+                    first_dwords.note_test(ops.len() as u32, &op, instruction);
                     ops.push(op);
                     sites.push(site_of(base, instruction.address));
                     Visit::Continue

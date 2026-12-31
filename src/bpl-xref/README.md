@@ -874,19 +874,20 @@ a call only because it defines EAX, nor from the field that some other code writ
   can say the type of an answer, and `Objects::handed` splits a value in what the function received
   undeclared, unchanged, and the rest. `vcall` asks them.
 
-What the files declare is not used when the function itself denies it (`Unknown::Overwritten`). That
-is so when what it writes last in the first dword of the object before the read, on every way to it,
-can be the table of no class that the object may have. A number or an address says by itself whether
-it can. A value that the function received, loaded or got from a call and that is not known can be
-any table, so it denies nothing. One that the function calculates in a way that is not followed can
-only be a table that it has at hand. So it denies the class when nothing in the function gives the
-table of one that the object may have, which is its address in the code, a dword of the file that has
-it, or a load before the write that may be of the first dword of an object. A write of part of the
-dword counts as such a value too, and so do two changes in place that undo each other. So does a
-copy that goes through a register that is not a general one, as by `movd`, `movq` or `fild`, and one
-that calculations give back as it was, as two `bswap` do. An object whose own table is put back that
-way may lose its class. The list has these writes (`Trace::written` and `Trace::sources`), and only
-of a flow that shows every way.
+What the files declare is not used when the function itself denies it on every path, or on one, as
+told further down (`Unknown::Overwritten`). The first is so when what it writes last in the first
+dword of the object before the read, on every way to it, can be the table of no class that the
+object may have. A number or an address says by itself whether it can. A value that the function
+received, loaded or got from a call and that is not known can be any table, so it denies nothing.
+One that the function calculates in a way that is not followed can only be a table that it has at
+hand. So it denies the class when nothing in the function gives the table of one that the object may
+have, which is its address in the code, a dword of the file that has it, or a load before the write
+that may be of the first dword of an object. A write of part of the dword counts as such a value
+too, and so do two changes in place that undo each other. So does a copy that goes through a
+register that is not a general one, as by `movd`, `movq` or `fild`, and one that calculations give
+back as it was, as two `bswap` do. An object whose own table is put back that way may lose its
+class. The list has these writes (`Trace::written` and `Trace::sources`), and only of a flow that
+shows every way.
 
 A write that is in the object anyway denies the class also when only a hypothesis says which number
 it leaves, as one that a call is supposed to keep in a register. The object does not keep its table
@@ -915,8 +916,7 @@ place of the frame, with a number added once or not, or when both were loaded fr
 nothing changed between. A store in a dword of the file and the load of the same dword right after
 it have one value. An index is a part of the displacement when the code alone gives its value, and
 so is the base when the object is in an index without a scale. A `rep stosd` writes one dword when
-the code alone puts 1 in ECX. A write in the object with any other index or count and a write in a
-field are not seen.
+the code alone puts 1 in ECX.
 
 What a routine that the function calls leaves for certain in what it receives in EAX or EDX (see
 Call effects) counts as a write of the function there, and any other thing that the routine may
@@ -954,9 +954,51 @@ These writes of a routine are not seen, and the class stays under `known-address
   function that a nested routine receives, when the function then reads by a register. Compilers
   make these two. When the function reads the variable again, the object has no class.
 
-An object that the function puts in a published field denies the class of the field only when the
-function also wrote its table, since what created the object may have changed that. The load has to
-follow the store in one block, with nothing between them that may write in the field.
+One path is enough to take a class away. `Trace::reached` has what some path through the code may
+leave in the first dword of each object of the list, and in each field that it loads, and the class
+goes when the place cannot have that:
+
+- the table keeps what it had, so any value that is not known to be the table of a class that the
+  object may have takes the class away, one that the function received, loaded or calculated too.
+  The table itself is no such value when a load of that very place gave it and no write came
+  between;
+- a field has a declared type, so a value that comes from outside keeps the answer, under the same
+  names. An object of a class that is not above or below that of the field takes it away, and so
+  does what the function calculates, a write of a part of the dword, and an address of the module
+  that has the table of no class that the field admits, unless the function writes one there. A
+  class that is only a candidate denies nothing. Zero and any other number that no memory can have
+  as an address keep it, since the call by them fails.
+
+Whether a write is in the place is told by where its address comes from. Each address has names,
+which are what it came from (an entry, a stack argument, a call, a fixed address or a load of one of
+these) with a displacement. Two addresses with one name are of one object, so a write with an index,
+a count or a displacement that is not known may be anywhere in it. A write by an address that the
+function only calculates may be anywhere. One by another name is supposed to be of another object.
+The exception is an object that the file has at a fixed address, or a field of one. When the
+function writes over its table that of another class, or puts in its field what that cannot have,
+the object of the answer may be that one, unless the file has there one of a class that it cannot
+be.
+
+The path goes back from the read and ends at a write that is certain to be in the place and of the
+whole dword, whatever it leaves there. A call, a jump and a write at a place that is not known end
+no path. An instruction that may write nothing, as `cmpxchg`, or a `rep` with a count that is not
+known, does not end one either. A comparison of the table with a number of the code before `je` or
+`jne` counts as a write of that number on the way where both are the same, so a test that lets only
+another class through takes the class away and one that lets only its own through ends the path. An
+address has at most eight names, with at most three loads each, and at most 32 definitions are
+followed for it. What is past these is a name of its own. A load of the frame by EBP that the
+dataflow lost also has the names of every register that the function stores in that place before the
+load, or in a loop around it, and only of the last one when that is in the block of the load.
+
+What this rests on is not told apart. The class goes away also when the path holds only by something
+that the answer does not name, and `--without` never brings it back. Its `Denial` is never certain,
+so it is no contradiction, and a step of the answer says which instruction may leave something else
+there.
+
+An object that the function puts in a published field denies the class of the field by itself, on
+every path, only when the function also wrote its table, since what created the object may have
+changed that. The load has to follow the store in one block, with nothing between them that may
+write in the field.
 
 `Objects::denial` gives what denied a type as a `Denial`, with the instruction, what it leaves there
 and the names that cannot hold together. They are those that the class rests on, `declared-types`,
@@ -3183,12 +3225,14 @@ interface of the files, so such a call has candidates and no target.
 - An object keeps the class that it was created with, unless what the function itself last writes in
   place of its table, on every way to the call, can be the table of no class that it may have
   ([Objects of a function](#objects-of-a-function)). The answer is then a `candidate` with every
-  class that has the slot, and `conflicts` says where the write is when it is certain. Of the
-  writes of a routine that the function calls, only a number that it
-  leaves for certain in what it receives in EAX, EDX or the stack is seen.
+  class that has the slot, and `conflicts` says where the write is when it is certain. It is a
+  `candidate` too when only one path may leave there something that is not known to be such a table,
+  or something in a field that its declared class does not admit, and then a step says which
+  instruction does. Of the writes of a routine that the function calls, only a number that it leaves
+  for certain in what it receives in EAX, EDX or the stack is seen.
 - The class that a routine declares for what it receives is taken from the routine, and no caller is
-  asked whether it passes another one. A test of the table before the call is not read either, so
-  the classes that it excludes are still in the answer.
+  asked whether it passes another one. A test of the table before the call can take the class away
+  (Objects of a function), but the classes that it excludes are still in the answer.
 - `--without NAME` refuses an assumption by the name that the answers give it, and `all`
   refuses every one. What rests on it goes away and `missing` names it, so refusing only
   lowers an answer. Everything is read first with nothing refused, so a refusal hides no
@@ -3905,7 +3949,8 @@ Each definition has what its instruction did (`dataflow::Origin`), such as a loa
 definitions of its base, a constant or a call with those of EAX and EDX. The reader says by its
 target which calls matter, so the arguments of the others are not followed and the engine knows no
 name. The list also has the tables that the function writes in the objects that it reads
-(`Trace::written`), which can deny a type (Objects of a function). The reader is not asked about the
+(`Trace::written`) and what some path may leave there or in a field (`Trace::reached`), which can
+deny a type (Objects of a function). The reader is not asked about the
 call that links the frame of a class constructor (Local dataflow),
 whose result is the object of the constructor (`Origin::Created`) as long as nothing before it reads
 the EAX that the constructor received or writes EAX or EDX, and only a zero in DL goes around it.

@@ -46,6 +46,20 @@ fn told(what: Contrary, place: &str) -> (Missing, String) {
             );
             (Missing::ObjectType, text)
         }
+        Contrary::OtherTable => {
+            let text = format!(
+                "the instruction at {place} may leave where the object has the address of its table \
+                 something that is not known to be that of its class"
+            );
+            (Missing::ObjectType, text)
+        }
+        Contrary::OtherObject => {
+            let text = format!(
+                "the instruction at {place} may leave in the field of the object something that is \
+                 not of its class"
+            );
+            (Missing::ObjectType, text)
+        }
     }
 }
 
