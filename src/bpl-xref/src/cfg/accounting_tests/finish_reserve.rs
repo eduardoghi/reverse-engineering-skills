@@ -1543,6 +1543,7 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
             start: seen.via.flow.start,
             strength: Strength::of(seen.via.evidence),
             weakness: open,
+            limit: None,
             examined: 1,
             stop: Stop::Span,
         }
@@ -1567,6 +1568,7 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
             start: seen.via.flow.start,
             strength: Strength::of(seen.via.evidence),
             weakness: Weakness::Greedy,
+            limit: Weakness::Greedy.limit(),
             examined: 1,
             stop: Stop::Span,
         }

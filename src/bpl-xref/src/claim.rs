@@ -383,17 +383,19 @@ pub enum OwnerClaim {
         reached: u8,
     },
     /// Only weak flows hold the address. `start` is the strongest, nearest
-    /// one, `examined` the candidates and `stop` why the search ended.
+    /// one, `limit` the first limit that left out a part of its flow,
+    /// `examined` the candidates and `stop` why the search ended.
     Probable {
         start: Va,
         strength: Strength,
         weakness: Weakness,
+        limit: Option<Exhaustion>,
         examined: u8,
         stop: Stop,
     },
     /// No examined candidate holds the address. `nearest` is the nearest
     /// candidate start, not checked to reach it, and `limit` the first limit
-    /// that cut the flow of a candidate, which could hold it past the cut.
+    /// that left out a part of the flow of a candidate, which could hold it.
     NotRecovered {
         nearest: Option<Va>,
         limit: Option<Exhaustion>,
@@ -1109,6 +1111,8 @@ pub(crate) struct Candidate {
     pub reliable: bool,
     /// Reason of the first reference of its flow that leaves a path open.
     pub open: Option<UnresolvedReason>,
+    /// The first limit that kept its flow from following a reference.
+    pub cut: Option<CfgResource>,
     /// Its flow refused a table for its bound.
     pub extendable: bool,
     /// The refused extension of its flow holds the jump at the address.
@@ -1141,6 +1145,12 @@ pub(crate) struct Evidence<'c> {
 /// exact.
 fn weakness(candidate: &Candidate) -> Option<Weakness> {
     weakness_of(&candidate.via, candidate.open, candidate.reliable)
+}
+
+/// The limit that left out a part of the flow of `candidate`, as a whole or at one reference.
+fn limit(candidate: &Candidate) -> Option<Exhaustion> {
+    let whole = weakness(candidate).and_then(|weakness| weakness.limit());
+    whole.or(candidate.cut.map(Exhaustion::Cfg))
 }
 
 /// Why the flow behind `via`, with `open` the reason of its first reference
@@ -1419,13 +1429,14 @@ impl Evidence<'_> {
                 start: first.start.va,
                 strength: strength(first),
                 weakness: weakness(first).expect("only weak flows hold the address"),
+                limit: limit(first),
                 examined: self.examined(),
                 stop: self.stop(),
             };
         }
         OwnerClaim::NotRecovered {
             nearest: self.candidates.first().map(|candidate| candidate.start.va),
-            limit: (self.candidates.iter()).find_map(|candidate| weakness(candidate)?.limit()),
+            limit: (self.candidates.iter()).find_map(limit),
             examined: self.examined(),
             stop: self.stop(),
         }

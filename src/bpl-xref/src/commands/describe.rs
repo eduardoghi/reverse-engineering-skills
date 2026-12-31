@@ -1018,6 +1018,7 @@ mod tests {
                     start,
                     strength,
                     weakness: Weakness::Greedy,
+                    limit: None,
                     examined: 1,
                     stop: Stop::Span,
                 },
@@ -1059,6 +1060,7 @@ mod tests {
             start,
             strength: Strength::Weak,
             weakness,
+            limit: None,
             examined: 1,
             stop: Stop::Span,
         };

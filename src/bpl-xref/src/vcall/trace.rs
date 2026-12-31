@@ -740,10 +740,13 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 ))
             }
             OwnerClaim::Probable {
-                start, weakness, ..
+                start,
+                weakness,
+                limit,
+                ..
             } => {
                 facts.lacks = facts.lacks.with(Missing::ExactFlow);
-                facts.limit = weakness.limit();
+                facts.limit = limit;
                 Some(format!(
                     "the flow of 0x{:08x} is partial ({})",
                     start.0,

@@ -2959,9 +2959,10 @@ interface of the files, so such a call has candidates and no target.
   `missing` says that the type of the object is not known.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is under what it assumes,
-  and more work could narrow it, take a name from it or find that something enters the function past
-  its start. It also names the limit of a single flow (blocks, edges, span, recovery rounds,
-  exception depth) that cut the flow of the function of a call, whose level is `unknown`.
+  and more work could narrow it, take a name from it or find that something enters the function
+  past its start. It also names the limit of a single flow (blocks, edges, span, recovery rounds,
+  exception depth) that cut the flow of the function of a call, or left out a part of it, such as
+  the cases of a jump, whose level is `unknown`.
 - A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
   is counted on standard error with the limit, and the exit status is 2. Fewer sites in a run do not
   change that. A caller whose flow a limit cut is not counted, since the answer says that it lacks

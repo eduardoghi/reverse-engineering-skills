@@ -407,6 +407,8 @@ struct Seen {
     /// Reason of the first reference of the flow that leaves a path open,
     /// for the claims.
     open: Option<UnresolvedReason>,
+    /// The first limit that kept the flow from following a reference.
+    cut: Option<CfgResource>,
     /// The flow refused a table for its bound, and no quota weakened it, so
     /// its extension may bound the table.
     extendable: bool,
@@ -428,6 +430,7 @@ fn unseen() -> Seen {
         via: None,
         reliability: Reliability::Unreliable,
         open: None,
+        cut: None,
         extendable: false,
         contested: false,
         fact: Fact::Pending,
@@ -1769,12 +1772,14 @@ impl<'a> Locator<'a> {
         };
         // Read with the references that the reliability already paid for.
         let mut open = None;
+        let mut cut = None;
         let mut lacks_bound = false;
         if charged.is_ok() {
             for edge in &flow.unresolved {
                 if claim::opens(edge.reason) {
                     open.get_or_insert(edge.reason);
                 }
+                cut = cut.or(edge.limit);
                 lacks_bound |= edge.reason.lacks_bound();
             }
         }
@@ -1785,6 +1790,7 @@ impl<'a> Locator<'a> {
             seen.via = Some(via);
             seen.reliability = reliability;
             seen.open = open;
+            seen.cut = cut;
             seen.extendable = extendable;
             seen.fact = fact;
             seen.operand = operand;
@@ -2255,6 +2261,7 @@ fn with_evidence<T>(
         via: filler,
         reliable: false,
         open: None,
+        cut: None,
         extendable: false,
         contested: false,
         says: Says::NotCovered,
@@ -2275,6 +2282,7 @@ fn with_evidence<T>(
             via,
             reliable: seen.reliability == Reliability::Reliable,
             open: seen.open,
+            cut: seen.cut,
             extendable: seen.extendable,
             contested: seen.contested,
             says,
@@ -2393,6 +2401,7 @@ mod tests {
             via: None,
             reliability: Reliability::Unreliable,
             open: None,
+            cut: None,
             fact: Fact::Pending,
             operand: None,
             extendable: false,
@@ -2420,6 +2429,7 @@ mod tests {
                 via: Some(via),
                 reliability,
                 open: None,
+                cut: None,
                 fact,
                 operand: None,
                 extendable: false,

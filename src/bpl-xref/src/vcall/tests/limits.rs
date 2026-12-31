@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::cfg::{
-    CfgResource, FLOW_LIMIT, MAX_FLOW_BLOCKS, MAX_FLOW_EDGES, MAX_FRAME_DEPTH, MAX_RECOVERY_ROUNDS,
-    MAX_TABLE_ENTRIES,
+    CfgResource, FLOW_LIMIT, MAX_BOUND_CHAIN, MAX_FLOW_BLOCKS, MAX_FLOW_EDGES, MAX_FRAME_DEPTH,
+    MAX_RECOVERY_ROUNDS, MAX_TABLE_ENTRIES,
 };
 
 /// `ja` to the address after its four bytes, and `jmp [ecx*4+table]`.
@@ -185,6 +185,57 @@ fn a_limit_that_cuts_the_flow_is_told() {
         let run = ask(&[&file], &whole, &VcallOptions::default());
         assert_eq!(run.report.limited, Cut::default());
     }
+}
+
+/// A limit that leaves out one reference of a flow, as the search for the bound of a table that goes
+/// back over too many instructions does, is told as one that ends the flow is.
+#[test]
+fn a_limit_that_leaves_out_a_part_of_the_flow_is_told() {
+    let ask_past = |between: u32| {
+        let mut app = App::new();
+        // cmp ecx, 1; ja over the jump; the nops; jmp [ecx*4+table]
+        let package = &mut app.package;
+        let start = package.put(&[0x83, 0xf9, 1, 0x77, between as u8 + 7]);
+        package.put(&vec![0x90; between as usize]);
+        package.put(&BY_TABLE);
+        let at = package.dword(0);
+        package.put(&[0xba]);
+        package.pointer(app.leaf.vmt);
+        let site = package.put(&[0xff, 0x52, 4, 0xc3]);
+        let case = package.put(&[0xba]);
+        package.pointer(app.leaf.vmt);
+        let hidden = package.put(&[0xff, 0x52, 4, 0xc3]);
+        package.align();
+        package.patch(at, package.here());
+        package.pointer(case);
+        package.pointer(case);
+        package.export("Run", start);
+        let file = built(app);
+        let run = ask_within(
+            &[&file],
+            &[site, hidden],
+            &VcallOptions::default(),
+            &mut enough(),
+        );
+        let levels = run
+            .answers
+            .iter()
+            .map(|answer| answer.as_ref().ok().map(|seen| seen.level));
+        (levels.collect::<Vec<_>>(), run.report.limited, site)
+    };
+    // The compare, the branch and the jump count too.
+    let (levels, limited, _) = ask_past(MAX_BOUND_CHAIN - 3);
+    assert_eq!(levels, [Some("conditional"), Some("conditional")]);
+    assert_eq!(limited, Cut::default());
+    let (levels, limited, site) = ask_past(MAX_BOUND_CHAIN - 2);
+    assert_eq!(levels, [Some("unknown"), None]);
+    let limit = Exhaustion::Cfg(CfgResource::Edges);
+    let told = Cut {
+        sites: 2,
+        lowest: Some((Va(site.into()), limit)),
+        quotas: vec![(limit, 2)],
+    };
+    assert_eq!(limited, told);
 }
 
 /// A routine that a limit cut before it links a frame does not show that it returns without one,

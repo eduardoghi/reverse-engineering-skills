@@ -138,6 +138,7 @@ fn a_map_keeps_one_doubt_of_the_starts_that_the_first_claim_names() {
         start,
         strength,
         weakness: Weakness::Greedy,
+        limit: None,
         examined: 1,
         stop: Stop::Span,
     };
