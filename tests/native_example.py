@@ -468,6 +468,11 @@ class LauncherTests(ExampleTests):
                                                 env={**os.environ, "PATH": path, "EXAMPLE_TOOL_BACKEND": backend})
                         self.assertEqual(result.stdout.split(), [str(expected), "failed" if expected else "worked"], result.stderr)
 
+        def test_it_runs_with_command_extensions_off(self):
+            result = subprocess.run(f'cmd /d /e:off /s /c ""{self.launcher}" one"', capture_output=True, encoding="utf-8",
+                                    timeout=60)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
+
         def test_the_current_directory_is_not_searched(self):
             """Its files can come with what is being analyzed."""
             self.clone()
