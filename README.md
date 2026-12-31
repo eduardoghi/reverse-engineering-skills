@@ -558,6 +558,14 @@ texts, and of 65,536 keys that read the first 64 bytes of one as text. The texts
 written as unproven. When `start.ax` isn't encrypted, nothing tells which of the two ways is right, and one
 file can follow a format in one and hold something else in the other, so none is decoded.
 
+`extract` writes each file under a temporary name in the output folder and renames it when it is
+complete. A file that is already there is replaced only then, and after a failure or an interruption
+it stays as it was. That takes the right to write in the folder, even for a file that can be written
+over, and the other hard links of a replaced file keep the old content. A link, a junction, a pipe or
+a folder under the name of a file is refused, so nothing is written outside the folder. A replaced
+file keeps its permissions and the metadata that the system lets a new file have, or isn't replaced.
+`hsp-unpack extract --help` says what each system keeps and what it doesn't.
+
 An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
 when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7. Use
 `--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Automatic mode refuses other

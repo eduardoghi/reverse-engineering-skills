@@ -53,6 +53,21 @@ written as stored with .scrambled, and the script that its start gives goes besi
 .unconfirmed. That one may not be what the program reads. In all these cases extract still writes
 every file, and then exits with 2. Names can't leave DIR, and a repeated one gets a number.
 
+A file that is already in DIR is replaced only when the new one is complete. Until then, and after
+a failure or an interruption, it stays as it was. That takes the right to write in DIR, even for a
+file that can be written over. The other hard links of a replaced file keep the old content. A
+link, a junction, a pipe, a device or a folder under the name of a file is refused, while DIR
+itself can be a link. A read-only file and a running program are refused too. A refusal or a
+failure ends extract with 2 and names the file, and the files written before it stay.
+
+On Linux and macOS, a replaced file keeps its owner, group, permissions, ACL and extended
+attributes, or isn't replaced. The setuid, setgid and sticky bits and the security attributes are
+left out. DIR is opened once, so swapping it or a folder above it sends no file elsewhere, and
+extract ends with 2 when DIR moved. On Windows, a replaced file keeps its ACL, hidden and system
+attributes, streams and creation time, but not its owner, and DIR and the folders above it can't
+be renamed while extract runs. After SIGKILL or a loss of power, a file whose name starts with
+.hsp-unpack- can be left in DIR.
+
 The archive doesn't say the encoding of its names, so with auto all of them are read in the one
 that they fit. If they fit both, a warning says so, and CP1252 is used only when each character
 outside ASCII in it is an accented letter or the oe ligature, with no more than two in a row.

@@ -340,6 +340,9 @@ In these cases `extract` still writes every file, then says in stderr that the e
 exits with 2. Don't call a program clean from such an extraction, since nothing proves what those files hold.
 The archive doesn't say whether its names are in CP932 or CP1252. When they fit both, `list` and `extract`
 warn that the names may be wrong, and `--name-encoding cp932` or `cp1252` gives the other reading.
+`extract` refuses a link, a junction, a pipe or a folder under the name of one of its files and exits
+with 2. A file that is already there is replaced only when the new one is complete, which takes the right
+to write in the folder, and its other hard links keep the old content. Extract into a new folder.
 `extract` refuses an archive whose entries add up to more than the file. HSP 3.7 programs
 use a DPM2 archive, which `hsp-unpack` doesn't read.
 
