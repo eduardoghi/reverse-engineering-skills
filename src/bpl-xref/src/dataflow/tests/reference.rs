@@ -18,6 +18,7 @@ fn stack(disp: i32, size: u8) -> Mem {
         size,
         bit: NO_REG,
         segment: false,
+        prefixed: false,
         disp: disp as u32,
     }
 }

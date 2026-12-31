@@ -680,11 +680,19 @@ fn finish_peak_fits_the_held_bytes_when_the_tree_resolves() {
     assert!(meter.switches > 0, "{meter:?}");
 }
 
-/// Each address between the first instruction and the end of the last one is
-/// looked for among the kept instructions, and `finish` pays the search. An
-/// address that no instruction of the flow may hold pays nothing.
+/// Work of `finish` for `held` addresses inside a flow of `count` instructions
+/// and `bytes` bytes. It is one search each, or a map with one bit per byte,
+/// one step per instruction and one test per address, whichever is less.
+fn held_work(held: u32, count: u32, bytes: u32) -> u64 {
+    let searches = u64::from(held) * search_work(count as usize);
+    searches.min(u64::from(bytes.div_ceil(64) + count + held))
+}
+
+/// `finish` pays for each address between the first instruction and the end of
+/// the last one. An address that no instruction of the flow may hold pays
+/// nothing.
 #[test]
-fn an_address_in_the_flow_pays_one_search() {
+fn an_address_in_the_flow_pays_a_search_or_its_share_of_a_map() {
     warm_up();
     let work = |n: u32, held: u32| {
         let run = roomy(
@@ -695,18 +703,24 @@ fn an_address_in_the_flow_pays_one_search() {
         assert_eq!(run.unresolved, if held == INSIDE { n as usize } else { 0 });
         run.probe.linear_work
     };
+    let mut mapped = 0;
     for n in [1u32, 14, 100, 1000] {
         let start = BASE as u32 + TEXT_RVA;
         // The end of the `ret`.
         let end = start + 6 + 5 * n;
-        let searches = u64::from(n) * search_work(n as usize + 2);
+        let paid = held_work(n, n + 2, 6 + 5 * n);
+        mapped += u32::from(paid < u64::from(n) * search_work(n as usize + 2));
         let nothing = work(n, 0x10);
         assert_eq!(work(n, start - 1), nothing, "{n}");
         assert_eq!(work(n, end), nothing, "{n}");
         for held in [start, INSIDE, start + 5, end - 1] {
-            assert_eq!(work(n, held), nothing + searches, "{n} {held:x}");
+            // An instruction to mark pays one search more.
+            let marked = if held == INSIDE { u64::from(n) } else { 0 };
+            let paid = paid + marked * search_work(n as usize + 2);
+            assert_eq!(work(n, held), nothing + paid, "{n} {held:x}");
         }
     }
+    assert!((1..4).contains(&mapped), "{mapped}");
 }
 
 /// `cmp eax, 1 / ja X / jmp [eax*4 + TABLE]`, and `other` followed by the two
@@ -730,49 +744,22 @@ fn image_with_a_table(other: &[u8]) -> Vec<u8> {
     big_image(&code.bytes)
 }
 
-/// Rounds, and searches in each one, for the `jmp` and for the `ja`.
-const CHAIN_SEARCHES: u64 = 3 * 2;
-
-/// Every round sorts the addresses that the instructions hold, in the worst
-/// case, and every step of a chain looks for its instruction among them. A
-/// flow that holds none pays nothing.
+/// The rounds pay the same map whatever the instructions hold, and reading it
+/// is part of each step of a chain. Only `finish` pays for the addresses.
 #[test]
-fn the_held_addresses_pay_their_sort_and_one_search_for_each_step_of_a_chain() {
+fn the_rounds_pay_the_same_whatever_the_instructions_hold() {
     warm_up();
-    assert_eq!(run_with_a_table(&pushes(1, 0x10)).work, 1_141);
+    assert_eq!(run_with_a_table(&pushes(1, 0x10)).work, 1_216);
     for n in [1u32, 14, 100, 1000] {
-        let work = |held: u32| run_with_a_table(&pushes(n, held)).work;
-        let paid = work(BASE as u32 + TEXT_RVA + SITE) - work(0x10);
-        let sorts = 3 * sort_bound(n as usize).unwrap();
-        let searches = CHAIN_SEARCHES * search_work(n as usize);
-        let finish = u64::from(n) * search_work(n as usize + 7);
-        assert_eq!(paid, sorts + searches + finish, "{n}");
-        // One in the section and past the flow.
-        assert_eq!(work(BASE as u32 + TEXT_RVA + 0x6800), work(0x10), "{n}");
-    }
-}
-
-/// Each round gives back the memory of the list before the next one, so a flow
-/// needs room for one list, at most while it moves to twice its size.
-#[test]
-fn the_list_of_the_held_addresses_does_not_outlive_its_round() {
-    warm_up();
-    let n = 1000;
-    let memory = |held: u32| {
-        let data = image_with_a_table(&pushes(n, held));
-        smallest_memory_that_completes(&data, options(true, true))
-    };
-    let grown = memory(BASE as u32 + TEXT_RVA + SITE) - memory(0x10);
-    assert!(grown <= (512 + 1024) * 4, "{grown}");
-}
-
-/// The target of a call to another function is among the transfers, which pay
-/// nothing in the rounds. `finish` looks for it as for every other address.
-#[test]
-fn the_target_of_a_call_pays_no_sort_and_no_search_for_a_chain() {
-    warm_up();
-    for n in [1u32, 14, 100] {
-        let work = |target: u32| {
+        let nothing = run_with_a_table(&pushes(n, 0x10));
+        for held in [TEXT_RVA, TEXT_RVA + SITE, TEXT_RVA + 0x6800] {
+            let run = run_with_a_table(&pushes(n, BASE as u32 + held));
+            let finish = run.probe.linear_work - nothing.probe.linear_work;
+            assert_eq!(run.work - nothing.work, finish, "{n} {held:x}");
+            assert_eq!(finish == 0, held == TEXT_RVA + 0x6800, "{n} {held:x}");
+        }
+        // The targets of the calls to another function too.
+        let calls = |target: u32| {
             let mut code = Vec::new();
             for call in 0..n {
                 code.push(0xe8);
@@ -782,28 +769,59 @@ fn the_target_of_a_call_pays_no_sort_and_no_search_for_a_chain() {
             code.push(0xc3);
             run_with_a_table(&code).work
         };
-        let finish = u64::from(n) * search_work(n as usize + 6);
-        assert_eq!(work(TEXT_RVA) - work(TEXT_RVA + 0x6800), finish, "{n}");
+        let count = n + 6;
+        let finish = held_work(n, count, SITE + 5 * n + 3);
+        assert_eq!(calls(TEXT_RVA) - calls(TEXT_RVA + 0x6800), finish, "{n}");
     }
 }
 
-/// The targets of the branches are apart from the held addresses, so one held
-/// address costs the same whatever the number and the order of the branches.
+/// Each entry that repeats the one before it is left out of the sort of the
+/// targets, which every round pays in its worst case.
 #[test]
-fn a_held_address_leaves_the_work_of_the_transfers_as_it_was() {
+fn a_table_pays_the_sort_of_the_targets_that_change_from_one_entry_to_the_next() {
     warm_up();
-    for n in [1u32, 100, 1000] {
-        for forward in [true, false] {
-            // `n` times `je` to the next instruction, or to itself.
-            let branch = if forward { [0x74, 0x00] } else { [0x74, 0xfe] };
-            let work = |held: u32| {
-                let code = [branch.repeat(n as usize), pushes(1, held)].concat();
-                run_with_a_table(&code).work
-            };
-            let paid = work(BASE as u32 + TEXT_RVA + SITE) - work(0x10);
-            let finish = search_work(n as usize + 8);
-            assert_eq!(paid, CHAIN_SEARCHES * search_work(1) + finish, "{n}");
-        }
+    for entries in [8u32, 128, 1024] {
+        // The same two targets, half of the entries each.
+        let work = |grouped: bool| {
+            let tables = TEXT_RVA + SITE + 16;
+            let mut text = tables_text(1, entries, true);
+            for entry in 0..entries {
+                let second = if grouped {
+                    entry >= entries / 2
+                } else {
+                    entry % 2 == 1
+                };
+                let target = tables + 4 * entries + 2 * u32::from(second);
+                let at = (tables - TEXT_RVA + 4 * entry) as usize;
+                put32(&mut text, at, BASE as u32 + target);
+            }
+            let run = roomy(&big_image(&text), TEXT_RVA, options(true, false));
+            assert_eq!((run.status, run.tables), (FlowStatus::Complete, 1));
+            assert_eq!(run.rounds, 3);
+            run.work
+        };
+        let sorts = 3 * (sort_bound(entries as usize).unwrap() - sort_bound(2).unwrap());
+        assert_eq!(work(false) - work(true), sorts, "{entries}");
+    }
+}
+
+/// Each of the two maps of a round takes one bit per byte of the flow, and they
+/// are given back before the next round. The three rounds of these flows need
+/// the memory of one pair. What the instructions hold takes none.
+#[test]
+fn the_map_of_a_round_does_not_outlive_it() {
+    warm_up();
+    let memory = |held: u32, words: usize| {
+        let mut other = pushes(1000, held);
+        // Bytes that no instruction reaches, before the targets of the table.
+        other.resize(other.len() + 64 * words, 0xcc);
+        let data = image_with_a_table(&other);
+        smallest_memory_that_completes(&data, options(true, true))
+    };
+    let near = memory(0x10, 0);
+    assert_eq!(memory(BASE as u32 + TEXT_RVA + SITE, 0), near);
+    for words in [16, 256] {
+        assert_eq!(memory(0x10, words) - near, 2 * 8 * words as u64, "{words}");
     }
 }
 

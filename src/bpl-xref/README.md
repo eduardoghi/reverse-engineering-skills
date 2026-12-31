@@ -104,7 +104,7 @@ The owner line says no more than the owner claim:
 | Owner claim | Line |
 | --- | --- |
 | `Exclusive` | `function 0x...`, the line of the Python reference |
-| `Reached` | `reached from 0x..., not proven exclusive` |
+| `Reached` | `reached from 0x..., not proven exclusive`, and `(the table at 0x... may end before it)` when that is the only doubt |
 | `Conflict` | `owners disagree (0x... or 0x...)` |
 | `Probable` | `probably in 0x... (partial flow, not verified)`, or a greedy, open or unreliable flow |
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
@@ -1588,13 +1588,20 @@ one in, in a flow that is partial. `FlowMetrics` counts kept table sites (also
 with the option off), confirmed tables and recovery rounds.
 
 Rounds charge exploration as usual and charge in advance the resolution arrays,
-the recognizer scan, every re-decoded chain instruction, every table entry, the
-state comparison and every temporary vector. The other addresses that the kept
-instructions hold are in a list apart from the targets of the transfers. Its sort
-is charged in its worst case, and so is a search in it for each step of a chain.
-A flow that holds none pays for neither. The finish reserve grows with the
-tables of the state. The first round without a table site keeps the resolution
-without structures.
+one scan of the kept instructions for both families of structures, every
+re-decoded chain instruction, every table entry, the sorts of the tables in
+their worst case, the searches that check them, the comparison and the summary
+of the states and every temporary vector. While the explored set holds a table
+site, the scan fills two maps with one bit for each byte of the flow, and
+clearing 64 bits costs one unit. One map tells where the kept instructions start
+and the other which addresses are ways into them, so a step of a chain and the
+check of a target read one bit each. The maps grow with the distance between the
+blocks, so they are built only when clearing them costs at most the pass of the
+scan or the searches that would replace them. Otherwise each way in is searched
+in the instructions once and marked there, and each target is searched too. A
+resolution that keeps every instruction has nothing to remove and pays for no
+other pass. The finish reserve grows with the tables of the state. The first
+round without a table site keeps the resolution without structures.
 
 ### Exception frames
 
@@ -2092,7 +2099,11 @@ answers depend on the set of addresses and the budget, not on their order.
   cannot see the entry of either flow.
 - Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
-  same comparison, and its tables pass the checks of a recognized table. A
+  same comparison, alone or as the last bytes of a longer one, and its tables
+  pass the checks of a recognized table. Only a longer `cmp` that ends where the
+  found one ends contradicts it. When the real comparison is a `sub`, an `add` or
+  a `test`, or when an instruction between it and the `ja` has a constant that
+  ends like a `cmp`, the map read from the bytes may be wrong. A
   mask gives no map there, since a run does not show the entry of a function. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the
   qualifier of the Python reference.
