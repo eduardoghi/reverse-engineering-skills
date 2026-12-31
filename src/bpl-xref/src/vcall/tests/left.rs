@@ -4,6 +4,7 @@
 use super::places::{ENTER, GIVE, KEEP, LEAVE, TAKE};
 use super::received::Passing;
 use super::*;
+use crate::cfg::{FLOW_LIMIT, MAX_TABLE_ENTRIES};
 use crate::dataflow::MOST_LEFT;
 
 /// The place of [`KEEP`] from the ESP of the routine that the function calls.
@@ -44,7 +45,8 @@ fn answer(mut made: Passing, start: u32, site: u32) -> (Seen, String, u64) {
     let sites = [Va(site.into())];
     let report = run_vcall(&mut out, &[&view], &sites, &options, &mut budget).unwrap();
     let text = String::from_utf8(out).unwrap();
-    (made.answer(site), text, report.unread.sites)
+    let cut = report.unread.sites + report.incomplete.sites;
+    (made.answer(site), text, cut)
 }
 
 /// `mov dword [esp+at], value` for each, and `ret`.
@@ -247,6 +249,74 @@ fn an_answer_says_that_the_summary_of_a_callee_is_cut() {
         let (seen, text, cut) = from(count);
         assert_eq!(cut, 1, "{text}");
         assert_ne!(seen.level, "conditional");
+    }
+}
+
+/// A routine whose body a quota does not let read gives no answer that hides it. A smaller one with
+/// the same store takes the class away.
+#[test]
+fn an_answer_says_that_a_quota_refused_the_body_of_a_callee() {
+    let body = |size: usize| {
+        let mut code = vec![0x90; size];
+        code.extend(stores([(KEPT, 5)]));
+        after(&code)
+    };
+    let (seen, text, cut) = body(1_000);
+    assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
+    let (seen, text, cut) = body(40_000);
+    assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
+}
+
+/// The answer of a function that calls the routine that `write` puts, as [`after`] gives it.
+fn calling(write: impl FnOnce(&mut Package)) -> (Seen, String, u64) {
+    let mut made = Passing::new();
+    let package = &mut made.app.package;
+    package.align();
+    let routine = package.here();
+    write(package);
+    let all = [ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
+    let (start, site) = made.unnamed(&all);
+    answer(made, start, site)
+}
+
+/// A jump past the reach of a flow and a table with more entries than one may have hide the rest of
+/// a routine as a quota does, and the answer says it. A nearer jump and a smaller table are read.
+#[test]
+fn an_answer_says_that_the_reach_of_a_flow_cut_the_body_of_a_callee() {
+    let store = stores([(KEPT, 5)]);
+    let far = |distance: u32| {
+        calling(|package| {
+            // jmp over the bytes
+            package.put(&[0xe9]);
+            package.dword(distance);
+            package.put(&vec![0xcc; distance as usize]);
+            package.put(&store);
+        })
+    };
+    let table = |entries: u32| {
+        calling(|package| {
+            // cmp ecx, last; ja over the jump; jmp [ecx*4+table]
+            package.put(&[0x81, 0xf9]);
+            package.dword(entries - 1);
+            package.put(&[0x77, 7, 0xff, 0x24, 0x8d]);
+            let at = package.dword(0);
+            let next = package.put(&store);
+            package.align();
+            package.patch(at, package.here());
+            for _ in 0..entries {
+                package.pointer(next);
+            }
+        })
+    };
+    for (seen, text, cut) in [far(FLOW_LIMIT - 0x100), table(MAX_TABLE_ENTRIES)] {
+        assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
+    }
+    for ((seen, text, cut), quota) in [
+        (far(FLOW_LIMIT), "Span"),
+        (table(MAX_TABLE_ENTRIES + 1), "Edges"),
+    ] {
+        assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
+        assert!(text.contains(quota), "{text}");
     }
 }
 

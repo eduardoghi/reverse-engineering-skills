@@ -731,6 +731,24 @@ pub(super) fn cut_by_quota(flow: &Flow) -> Option<CfgResource> {
     }
 }
 
+/// The limit that left out of `flow` a part that then looks like another function, as after a jump
+/// past the reach of a flow or a table with more entries than one may have. The status of the flow
+/// does not say it.
+pub(super) fn cut_by_reach(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+) -> Result<Option<CfgResource>, CfgError> {
+    budget.charge_work(flow.unresolved.len() as u64, WorkKind::Query)?;
+    let end = flow.key.start.0 + u64::from(flow.key.options.max_span);
+    let past = |to: u32| image.image_base().0 + u64::from(to) >= end;
+    Ok(flow.unresolved.iter().find_map(|edge| match edge.reason {
+        UnresolvedReason::JumpTableTooLarge => Some(CfgResource::Edges),
+        UnresolvedReason::OutsideSpan if edge.target().is_some_and(past) => Some(CfgResource::Span),
+        _ => None,
+    }))
+}
+
 /// Whether some write of `flow` may link, with nothing known of the ways into its block.
 fn may_link_somewhere<'a>(
     budget: &mut CfgBudget<'_>,

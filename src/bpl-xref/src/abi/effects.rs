@@ -79,7 +79,7 @@ use std::collections::BTreeMap;
 use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
 use super::constructor::ConstructorFrame;
 use super::handlers::gives_frame_pointer;
-use super::linked_frame::{Walk, cut_by_quota, may_link, returns_linked};
+use super::linked_frame::{Walk, cut_by_quota, cut_by_reach, may_link, returns_linked};
 use super::managed::managed;
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::signature::constructed_class;
@@ -1270,10 +1270,14 @@ impl EffectCache {
         let mut body = read_body(budget, image, flow)?;
         self.stats.body_redecode += budget.redecode_work() - redecode;
         // what a limit cut of the flow may link a frame
-        if let Err(BodyRefusal::NotExact(_)) = body
-            && let Some(cut) = cut_by_quota(flow)
-        {
-            body = Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut)));
+        if let Err(BodyRefusal::NotExact(_)) = body {
+            let cut = match cut_by_quota(flow) {
+                Some(cut) => Some(cut),
+                None => cut_by_reach(budget, image, flow)?,
+            };
+            if let Some(cut) = cut {
+                body = Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut)));
+            }
         }
         // a body that calls a routine that returns with a frame linked proves nothing, as a
         // flow of its own that the dataflow refuses

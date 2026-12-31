@@ -1070,7 +1070,9 @@ construction ends or a flow leaves the cache (temporary).
 The first cumulative quota that refuses a charge ends the preparation, and
 every target not prepared keeps the default with that quota as its cause. A quota of one flow or
 of the live memory refuses the body of its target only, and keeps the quota
-(`BodyRefusal::Exhausted`). An effect that a quota refused, either way, has the default fields and
+(`BodyRefusal::Exhausted`). The reach of a flow does the same when it leaves out a part of the body,
+with `Span` for a jump to 256 KiB or more past the start and `Edges` for a table of more than 4096
+entries. An effect that a quota refused, either way, has the default fields and
 summary (`CallEffect::summary`, the one that `analyse`, `audit` and the value queries read),
 whatever its name and the table say, since its body could contradict them. The name and the row
 stay in the effect as what they said, and `CallEffect::refusal` gives the quota, apart from a
