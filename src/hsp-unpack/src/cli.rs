@@ -77,20 +77,23 @@ written to a temporary file that has that owner and ACL from the start and that 
 until it is in place, so nobody who is kept out of the old one can read it. Windows only lets a file
 belong to who extracts or to a group that can own files, as an elevated administrator has, so a file
 of someone else is refused even when it can be written to, and so is a file of Administrators
-without elevation. A file that Windows encrypts (EFS) is refused too. The audit entries are the ones
-that the folder gives. The process trust labels, the access filters, the extended attributes of
-NTFS, the object identifier, the short name and attributes such as archive, temporary, offline and
-pinned aren't kept or can change. None of this is told. DIR and the folders above it can't be
-renamed while extract runs, and a folder for which Windows gives no final path, as on some RAM disks
-and network shares, is refused.
+without elevation. A file that Windows encrypts (EFS) is refused too, and so is one that isn't
+encrypted in a folder that is, since the new one would be. The audit entries are the ones that the
+folder gives. The process trust labels, the access filters, the extended attributes of NTFS, the
+object identifier, the short name and attributes such as archive, temporary, offline and pinned
+aren't kept or can change. None of this is told. DIR and the folders above it can't be renamed while
+extract runs, and a folder for which Windows gives no final path, as on some RAM disks and network
+shares, is refused.
+
+An owner or content of the old file that changes right before the replacement ends extract with 2,
+with the new file in place, and so does an old file that Windows doesn't tell about any more then.
 
 After SIGKILL or a loss of power, a .hsp-unpack-*.part file can be left where a file was being
 replaced, and for a new file too where the system has no file without a name. It can be deleted. On
 Windows it is as closed as the old file was when the writing began, so it can be open to someone who
-lost access after that.
-Another program that writes in DIR can still get in the way, so the safe place is a new folder that
-only you can write. Nothing is flushed to the disk, so a power failure can also lose what was just
-written.
+lost access after that. Another program that writes in DIR can still get in the way, so the safe
+place is a new folder that only you can write. Nothing is flushed to the disk, so a power failure
+can also lose what was just written.
 
 The archive doesn't say the encoding of its names, so with auto all of them are read in the one
 that they fit. If they fit both, a warning says so, and CP1252 is used only when each character
