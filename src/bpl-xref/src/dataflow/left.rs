@@ -8,10 +8,11 @@
 //! What may have changed a place takes it out. That is a call, a write through an address that is
 //! not told by the same register or argument, one of other than a whole dword, one that may not
 //! happen and one of a value that is not known, so a body that puts back what was there leaves
-//! nothing. An address or a value that holds only under a hypothesis is not known, unless it is one
-//! that every caller supposes of its own frame after the call, as that the routines called follow
-//! the convention. The frame of the body, the variables of the module and the block of the thread
-//! are other places.
+//! nothing. A jump to other code ends the body as a return does, since that code keeps the frame of
+//! its caller by the convention, as any routine that is called. An address or a value that holds
+//! only under a hypothesis is not known, unless it is one that every caller supposes of its own
+//! frame after the call, as that the routines called follow the convention. The frame of the body,
+//! the variables of the module and the block of the thread are other places.
 //!
 //! # In the frame of the caller
 //!
@@ -274,6 +275,13 @@ pub(super) fn left(
                 }
                 transfer::apply(&mut state, op, site, &mut cx)?;
             }
+            // The code after the jump would not return to the caller. A call leaves the place in the
+            // frame unknown, and the jump is taken to find the return address as a `ret` is.
+            let entry = Kind::Entry { reg: ESP, delta: 0 };
+            let esp = state.reg(ESP).kind();
+            if block.jumps_out && esp != entry && !matches!(esp, Kind::TopF) {
+                return Ok(Left::NOTHING);
+            }
         }
         records.settle(budget, &mut touched)?;
         let mut places: Vec<Place> = Vec::with_capacity(stores);
@@ -404,9 +412,9 @@ impl Records {
     }
 }
 
-/// Whether some place may have a known value at every reached return, by the shape of the
-/// instructions alone. Most bodies end each path with a call or with values that they load, and are
-/// not read further.
+/// Whether some place may have a known value at every reached return or jump out, by the shape of
+/// the instructions alone. Most bodies end each path with a call or with values that they load, and
+/// are not read further.
 fn may_leave(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -595,9 +603,9 @@ impl Kept {
     }
 }
 
-/// The places, `count` of them, that have a known value at every reached return, by their bits, from
-/// what each block of `blocks` does to them. A block is read again only when one of them no longer
-/// has it at its start.
+/// The places, `count` of them, that have a known value at every reached return or jump out, by
+/// their bits, from what each block of `blocks` does to them. A block is read again only when one of
+/// them no longer has it at its start.
 fn kept(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -637,7 +645,9 @@ fn kept(
         }
     }
     let returns = program.blocks.iter().enumerate();
-    let returns = returns.filter(|(at, block)| block.return_pop.is_some() && states[*at].reached());
+    let returns = returns.filter(|(at, block)| {
+        (block.return_pop.is_some() || block.jumps_out) && states[*at].reached()
+    });
     let left = returns.fold(None, |left: Option<u64>, (at, _)| {
         Some(left.unwrap_or(all) & blocks[at].end())
     });

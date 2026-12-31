@@ -72,6 +72,15 @@ fn effects_with(
     data: &[u8],
     limits: (Limits, Option<CfgLimits>),
 ) -> (Vec<CallEffect>, Option<Exhaustion>) {
+    let (list, refused, _) = effects_and_work(data, limits);
+    (list, refused)
+}
+
+/// [`effects_with`], with the work that they took.
+fn effects_and_work(
+    data: &[u8],
+    limits: (Limits, Option<CfgLimits>),
+) -> (Vec<CallEffect>, Option<Exhaustion>, u64) {
     let mut budget = Budget::default();
     let image = PeView::parse(data, &mut budget).unwrap();
     let exports = ExportTable::parse(&image, &mut budget).unwrap();
@@ -114,7 +123,8 @@ fn effects_with(
         .iter()
         .map(|call| effects.effect_of(flow, call).unwrap())
         .collect();
-    (list, effects.refused())
+    let work = effects_cfg.parent_mut().used().work;
+    (list, effects.refused(), work)
 }
 
 fn effects(data: &[u8]) -> Vec<CallEffect> {
@@ -2367,6 +2377,92 @@ fn with_call(before: &[u8], after: &[u8]) -> CallEffect {
     bytes.extend(call(CALLEE + before.len() as u32, INNER));
     bytes.extend_from_slice(after);
     one(&mut pe, CALLEE, &bytes)
+}
+
+/// A jump to other code ends the body as a return does. A trap, a frame that it links or a jump that
+/// nothing tells where it goes leaves nothing told.
+#[test]
+fn a_body_tells_what_it_leaves_before_it_jumps_to_other_code() {
+    let five = [0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    let ends = |name: Option<&str>, target: u32, code: &[u8]| {
+        let mut pe = Pe::new();
+        pe.code(target, &[0xc3]);
+        if let Some(name) = name {
+            pe.export(name, target);
+        }
+        let mut bytes = [&five[..], code, &[0xe9]].concat();
+        let next = CALLEE + bytes.len() as u32 + 4;
+        bytes.extend(target.wrapping_sub(next).to_le_bytes());
+        let left = one(&mut pe, CALLEE, &bytes).summary().left;
+        left.writes().len()
+    };
+    let other = Some("@App@Other$qqrv");
+    assert_eq!(ends(None, CALLER - 0x10, &[]), 1);
+    assert_eq!(ends(other, INNER, &[]), 1);
+    // test ecx, ecx; je over the next one
+    let trap = [0x85, 0xc9, 0x74, 1, 0xcc];
+    let open = [0x85, 0xc9, 0x74, 2, 0xff, 0xe2]; // jmp edx
+    // mov fs:[0], esp
+    let link = [0x64, 0x89, 0x25, 0, 0, 0, 0];
+    for code in [&trap[..], &open, &link] {
+        assert_eq!(ends(None, CALLER - 0x10, code), 0, "{code:02x?}");
+        assert_eq!(ends(other, INNER, code), 0, "{code:02x?}");
+    }
+}
+
+/// A body that jumps to other code after a call, and one that is only a jump to such a routine, leave
+/// nothing when the routine called may return with a frame that it links, or is not in the code.
+#[test]
+fn a_body_that_calls_a_linker_leaves_nothing_before_a_jump() {
+    let leaves = |called: Option<&[u8]>, only: bool| {
+        let mut pe = Pe::new();
+        let (out, real) = (CALLER - 0x10, if only { CALLEE - 0x40 } else { CALLEE });
+        pe.code(out, &[0xc3]);
+        pe.code(INNER, called.unwrap_or(&[0xc3]));
+        let to = if called.is_some() { INNER } else { 0x10 };
+        // push ebx; mov ebx, eax; the call; mov dword [ebx+8], 5; pop ebx; and jmp or ret
+        let mut bytes = vec![0x53, 0x8b, 0xd8];
+        bytes.extend(call(real + 3, to));
+        bytes.extend([0xc7, 0x43, 8, 5, 0, 0, 0, 0x5b]);
+        let jump =
+            |at: u32, to: u32| [&[0xe9][..], &to.wrapping_sub(at + 5).to_le_bytes()].concat();
+        if only {
+            bytes.push(0xc3);
+            pe.code(real, &bytes);
+            bytes = jump(CALLEE, real);
+        } else {
+            bytes.extend(jump(real + bytes.len() as u32, out));
+        }
+        one(&mut pe, CALLEE, &bytes).summary().left.writes().len()
+    };
+    for only in [false, true] {
+        assert_eq!(leaves(Some(&[0xc3]), only), 1, "{only}");
+        // mov fs:[0], esp; ret
+        let link = [0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3];
+        assert_eq!(leaves(Some(&link), only), 0, "{only}");
+        assert_eq!(leaves(None, only), 0, "{only}");
+    }
+}
+
+/// A body that ends in other code is read further only when it may leave a number, and the search
+/// of the block of each jump is paid for.
+#[test]
+fn the_costs_of_a_body_that_jumps_to_other_code() {
+    let work = |code: &[u8]| {
+        let mut pe = Pe::new();
+        let mut bytes = [code, &[0xe9]].concat();
+        let next = CALLEE + bytes.len() as u32 + 4;
+        bytes.extend((CALLER - 0x10).wrapping_sub(next).to_le_bytes());
+        pe.code(CALLER - 0x10, &[0xc3]);
+        pe.code(CALLEE, &bytes);
+        caller(&mut pe, &[CALLEE]);
+        effects_and_work(&pe.build(), generous()).2
+    };
+    let costs = [
+        work(&[0x8b, 0xc1]),                // mov eax, ecx
+        work(&[0xc7, 0x40, 8, 5, 0, 0, 0]), // mov dword [eax+8], 5
+    ];
+    assert_eq!(costs, [291, 577]);
 }
 
 /// What a body leaves for certain is told by what it received, and what may change it hides it.

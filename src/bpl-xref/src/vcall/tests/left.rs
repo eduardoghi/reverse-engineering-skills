@@ -313,6 +313,91 @@ fn an_answer_says_that_a_limit_hides_whether_a_callee_links_a_frame() {
     assert!(text.contains("quota Edges"), "{text}");
 }
 
+/// A jump to other code ends a routine as a return does, whether or not something shows that a
+/// function starts there. That code keeps the frame of the caller by the convention.
+#[test]
+fn a_routine_that_ends_in_a_jump_leaves_what_it_wrote_before() {
+    let kept = |routine, _: &Passing| vec![ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
+    let write = stores([(KEPT, 5)]);
+    let write = &write[..write.len() - 1];
+    // sub esp, 4; the write; no add
+    let moved = [
+        &[0x83, 0xec, 4][..],
+        &stores([(KEPT + 4, 5)])[..write.len()],
+    ]
+    .concat();
+    // test ecx, ecx; je over the write
+    let maybe = [&[0x85, 0xc9, 0x74, write.len() as u8][..], write].concat();
+    // test ecx, ecx; je to the other routine; the write; ret
+    let either = |package: &mut Package, other: u32, code: &[u8]| {
+        let start = package.put(&[0x85, 0xc9, 0x0f, 0x84]);
+        package.put(&other.wrapping_sub(start + 8).to_le_bytes());
+        package.put(code);
+        package.put(&[0xc3]);
+        start
+    };
+    let jump = |package: &mut Package, other: u32, code: &[u8]| {
+        let start = package.put(code);
+        let at = package.put(&[0xe9]);
+        package.put(&other.wrapping_sub(at + 5).to_le_bytes());
+        start
+    };
+    for named in [false, true] {
+        let ends = |put: &dyn Fn(&mut Package, u32) -> u32| {
+            let routine: Routine<'_> = &|package| {
+                let other = package.method();
+                if named {
+                    package.export("@App@Other$qqrv", other);
+                }
+                package.align();
+                put(package, other)
+            };
+            let (seen, text, cut) = calling(routine, &kept);
+            let told = text.contains(" left another value in the frame");
+            // The callers of a function after a flow that is not exact give no class.
+            let honest = if named { "conditional" } else { "candidate" };
+            let level = if told { "candidate" } else { honest };
+            assert_eq!((seen.level, cut), (level, 0), "{text}");
+            told
+        };
+        assert!(ends(&|package, other| jump(package, other, write)));
+        // a routine that is only the jump, to one that writes and to one that does not
+        let whole = stores([(KEPT, 5)]);
+        for (code, leaves) in [(&whole[..], true), (&[0xc3][..], false)] {
+            let only = ends(&|package, _| {
+                let other = package.put(code);
+                if named {
+                    package.export("@App@Real$qqrv", other);
+                }
+                package.align();
+                jump(package, other, &[])
+            });
+            assert_eq!(only, leaves);
+        }
+        let on_one_path = ends(&|package, other| jump(package, other, &maybe));
+        assert!(!on_one_path);
+        if named {
+            // That code gets another stack pointer than a return would give.
+            let moved = ends(&|package, other| jump(package, other, &moved));
+            assert!(!moved);
+        }
+        let before = ends(&|package, other| either(package, other, write));
+        assert!(!before);
+        let after = ends(&|package, other| {
+            let code = [write, &[0x85, 0xc9, 0x0f, 0x84]].concat();
+            let start = package.put(&code);
+            package.put(
+                &other
+                    .wrapping_sub(start + code.len() as u32 + 4)
+                    .to_le_bytes(),
+            );
+            package.put(&[0xc3]);
+            start
+        });
+        assert!(after);
+    }
+}
+
 /// The shapes by which a body gets a number and the place where it leaves it.
 #[test]
 fn a_routine_leaves_a_number_however_it_gets_there() {

@@ -440,6 +440,16 @@ pub struct UnresolvedEdge {
 }
 
 impl UnresolvedEdge {
+    /// Whether it is a direct jump out of the flow that no limit kept from being followed. What
+    /// is there is another routine, or a part of this one that others share.
+    pub(crate) fn is_jump_out(&self) -> bool {
+        match self.reason {
+            UnresolvedReason::TargetFunction => true,
+            UnresolvedReason::OutsideSpan => self.target_known && self.limit.is_none(),
+            _ => false,
+        }
+    }
+
     pub fn target(&self) -> Option<u32> {
         self.target_known.then_some(self.target_rva)
     }

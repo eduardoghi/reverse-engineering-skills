@@ -101,7 +101,8 @@ pub use state::{MAX_KEYS, State, StateView};
 use crate::abi::ConstructorFrame;
 use crate::cfg::{
     BLOCK_FINALLY_RETURN, CfgBudget, CfgError, CfgResource, CfgSessionHandle, EDGE_EXC_HANDLER,
-    FaultSite, Flow, FlowKey, RedecodeKind, Visit, WorkKind, search_work,
+    FaultSite, Flow, FlowKey, FlowStatus, PartialReason, RedecodeKind, Visit, WorkKind,
+    search_work,
 };
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
@@ -213,6 +214,38 @@ pub fn flow_evidence(flow: &Flow) -> FlowEvidence {
         FlowEvidence::Degraded(DegradeCause::FarBranch)
     } else {
         FlowEvidence::Exact
+    }
+}
+
+/// [`flow_evidence`], where the jumps to code out of the flow are no doubt. It says nothing of that
+/// code, so it is only for what the flow does before them.
+pub(crate) fn evidence_before_jumps(flow: &Flow) -> FlowEvidence {
+    let evidence = flow_evidence(flow);
+    let FlowEvidence::Degraded(DegradeCause::Flow(_)) = evidence else {
+        return evidence;
+    };
+    // The status keeps the first cause only, and each reference has its own.
+    let followed = matches!(
+        flow.status,
+        FlowStatus::Partial(
+            PartialReason::UnresolvedTarget | PartialReason::Resource(CfgResource::Span)
+        )
+    );
+    let is_call = |site: &u32| {
+        flow.calls
+            .binary_search_by_key(site, |call| call.site_rva)
+            .is_ok()
+    };
+    let mut others = flow.unresolved.iter().filter(|edge| !edge.is_jump_out());
+    let metrics = &flow.metrics;
+    if followed
+        && metrics.frame_orphans == 0
+        && metrics.traps == 0
+        && others.all(|edge| is_call(&edge.site_rva))
+    {
+        FlowEvidence::Exact
+    } else {
+        evidence
     }
 }
 
@@ -615,6 +648,14 @@ fn program_bytes(flow: &Flow, instructions: u64) -> u64 {
         .saturating_add(calls.saturating_mul(size_of::<CallSummary>() as u64))
 }
 
+/// What the building of the program of `flow` is charged besides the decoding.
+fn setup_work(flow: &Flow) -> u64 {
+    let jumps = flow.unresolved.iter().filter(|edge| edge.is_jump_out());
+    let searches = (flow.edges.len() + jumps.count()) as u64;
+    SETUP_WORK * (flow.blocks.len() + flow.calls.len()) as u64
+        + searches.saturating_mul(search_work(flow.blocks.len()))
+}
+
 /// Decodes the blocks of `flow` into a program, charging the decoding as a
 /// semantic re-decode and the setup to `meter`.
 fn program(
@@ -625,12 +666,7 @@ fn program(
     instructions: u64,
     observer: &mut dyn Observe,
 ) -> Result<Program, Stop> {
-    let blocks = flow.blocks.len() as u64;
-    let edges = flow.edges.len() as u64;
-    meter.charge(
-        SETUP_WORK * (blocks + flow.calls.len() as u64)
-            + edges.saturating_mul(search_work(flow.blocks.len())),
-    )?;
+    meter.charge(setup_work(flow))?;
     let mut program = Program {
         blocks: Vec::with_capacity(flow.blocks.len()),
         ops: Vec::with_capacity(instructions as usize),
@@ -695,8 +731,18 @@ fn program(
             first_succ,
             succs: index(program.succs.len())? - first_succ,
             return_pop,
+            jumps_out: false,
             saves_ebp: saves_ebp.flatten(),
         });
+    }
+    for edge in flow.unresolved.iter().filter(|edge| edge.is_jump_out()) {
+        let after = starts.partition_point(|&start| start <= edge.site_rva);
+        if let Some(block) = after
+            .checked_sub(1)
+            .and_then(|at| program.blocks.get_mut(at))
+        {
+            block.jumps_out = true;
+        }
     }
     let entry = image
         .va_to_rva(flow.key.start)
@@ -829,7 +875,8 @@ pub(crate) fn kept_at_returns(
     flow: &Flow,
     leaves: bool,
 ) -> Result<Result<Option<KeptAtReturns>, Exhaustion>, CfgError> {
-    let (result, replay) = analyse_with(
+    let (result, replay) = analyse_under(
+        evidence_before_jumps,
         budget,
         image,
         flow,
@@ -934,10 +981,7 @@ pub(crate) fn kept_in_program(
     );
     let mut sets = Sets::default();
     let run = (|| {
-        meter.charge(
-            SETUP_WORK * (blocks + flow.calls.len() as u64)
-                + (flow.edges.len() as u64).saturating_mul(search_work(flow.blocks.len())),
-        )?;
+        meter.charge(setup_work(flow))?;
         let fixpoint = solve::solve_with(
             program,
             solve::Given {
@@ -1045,7 +1089,10 @@ fn returns_kept(
         }
     }
     out.replaced = replaced.finish(budget, program, states, keys, sets, summaries)?;
-    if leaves && out.reached != 0 {
+    let mut jumps = program.blocks.iter().zip(states);
+    if leaves
+        && (out.reached != 0 || jumps.any(|(block, state)| block.jumps_out && state.reached()))
+    {
         out.left = left::left(budget, program, states, keys, sets, summaries)?;
     }
     Ok(out)
@@ -1080,6 +1127,25 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     observer: &mut O,
     then: impl FnOnce(&mut CfgBudget<'p>, &Program, &Solution, &mut O) -> R,
 ) -> Result<(DataflowResult, Option<R>), CfgError> {
+    let judge = |flow: &Flow| evidence_with(flow, frame);
+    analyse_under(
+        judge, budget, image, flow, frame, effects, options, observer, then,
+    )
+}
+
+/// [`analyse_with`], with what `judge` says of the flow.
+#[allow(clippy::too_many_arguments)]
+fn analyse_under<'p, O: Observe, R>(
+    judge: impl FnOnce(&Flow) -> FlowEvidence,
+    budget: &mut CfgBudget<'p>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    frame: Option<ConstructorFrame>,
+    effects: &dyn CallEffects,
+    options: DataflowOptions,
+    observer: &mut O,
+    then: impl FnOnce(&mut CfgBudget<'p>, &Program, &Solution, &mut O) -> R,
+) -> Result<(DataflowResult, Option<R>), CfgError> {
     if flow.key.image_id != image.id() {
         return Err(CfgError::ImageMismatch);
     }
@@ -1099,7 +1165,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     if let Err(exhaustion) = meter.charge(SETUP_WORK * (flow.unresolved.len() as u64 + 1)) {
         return Ok((DataflowResult::Incomplete(exhaustion), None));
     }
-    let degraded = match evidence_with(flow, frame) {
+    let degraded = match judge(flow) {
         FlowEvidence::Incomplete(exhaustion) => {
             return Ok((DataflowResult::Incomplete(exhaustion), None));
         }

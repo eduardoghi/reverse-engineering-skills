@@ -77,6 +77,9 @@ pub(crate) struct Block {
     /// address, when the block returns from the function. A finally terminal
     /// returns into its continuation and has none.
     pub return_pop: Option<u16>,
+    /// A direct jump at its end goes to other code, which returns to the caller of the function
+    /// when ESP is where the call left it.
+    pub jumps_out: bool,
     /// The operation that pushes the frame pointer of the exception frame
     /// that the block opens, when the RTL gives it back to the handlers
     /// under the evidence of `EbpHandler`.

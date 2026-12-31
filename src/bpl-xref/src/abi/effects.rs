@@ -76,7 +76,10 @@
 
 use std::collections::BTreeMap;
 
-use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
+use super::body::{
+    BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, left_before_jumps, read_body,
+    read_work,
+};
 use super::constructor::ConstructorFrame;
 use super::handlers::gives_frame_pointer;
 use super::linked_frame::{Walk, cut_by_quota, cut_by_reach, may_link, returns_linked};
@@ -391,6 +394,10 @@ pub struct CallEffect {
     /// The reach of a flow that left a part of the body out. What the part does to the frame of the
     /// caller and to EBX, ESI, EDI and EBP is not known, and an answer that needs it says so.
     pub part_out: Option<CfgResource>,
+    /// What the body leaves before it jumps to other code, when that is why it was not read, or what
+    /// the other code leaves when the body is only the jump. A body that was read has it in its
+    /// facts.
+    pub left: Left,
     /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap or
     /// a way to another code segment, past which it may link one, or returns to another place than
     /// the one after the call. So the dataflow states nothing of a function that calls it.
@@ -411,6 +418,7 @@ impl CallEffect {
             managed: None,
             refused: None,
             part_out: None,
+            left: Left::NOTHING,
             links_frame: false,
         }
     }
@@ -672,6 +680,39 @@ pub struct EffectStats {
     pub measured_without_body: u64,
     /// Of those, the targets whose body a quota refused.
     pub measured_body_exhausted: u64,
+}
+
+/// [`read_body`] of `flow`. When the flow is not exact, `effect` says what a limit cut of it, or
+/// else what it leaves before its jumps to other code.
+fn read_what_it_leaves<'a>(
+    budget: &mut CfgBudget<'_>,
+    image: &'a PeView<'a>,
+    flow: &Flow,
+    effect: &mut CallEffect,
+) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
+    let body = read_body(budget, image, flow)?;
+    // what a limit cut of the flow may link a frame
+    if let Err(BodyRefusal::NotExact(_)) = body {
+        if let Some(cut) = cut_by_quota(flow) {
+            return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut))));
+        }
+        effect.part_out = cut_by_reach(budget, flow)?;
+        if effect.part_out.is_none() {
+            match left_before_jumps(budget, image, flow)? {
+                Ok(left) => effect.left = left,
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// Where `flow` goes, when it is only a direct jump to other code.
+fn only_jump(flow: &Flow) -> Option<u32> {
+    match (&flow.blocks[..], &flow.unresolved[..]) {
+        ([block], [edge]) if block.instruction_count == 1 && edge.is_jump_out() => edge.target(),
+        _ => None,
+    }
 }
 
 impl EffectCache {
@@ -1223,7 +1264,8 @@ impl EffectCache {
                 TableInfo::OtherVersion(row)
             };
         }
-        if let Some(&facts) = self.bodies.get(&rva) {
+        // what a routine that only jumps leaves is in the flow of where it goes
+        if let Some(&facts) = self.bodies.get(&rva).filter(|facts| !facts.only_jumps()) {
             self.stats.bodies_reused += 1;
             effect.body = BodyInfo::Facts(facts);
             return Ok(self.finish(effect, Some(facts), index, va, budget));
@@ -1275,31 +1317,48 @@ impl EffectCache {
         if let Err(exhaustion) = self.list_callees(flow, budget) {
             return Ok(Err(exhaustion));
         }
-        let leaves = flow
-            .calls
-            .iter()
-            .any(|call| leaves_the_code(target_of(call)));
+        let leaves = |flow: &Flow| {
+            let mut calls = flow.calls.iter();
+            calls.any(|call| leaves_the_code(target_of(call)))
+        };
+        let mut calls_out = leaves(flow);
         self.stats.bodies += 1;
         let redecode = budget.redecode_work();
-        let mut body = read_body(budget, image, flow)?;
+        let mut body = read_what_it_leaves(budget, image, flow, &mut effect)?;
         self.stats.body_redecode += budget.redecode_work() - redecode;
-        // what a limit cut of the flow may link a frame
-        if let Err(BodyRefusal::NotExact(_)) = body {
-            match cut_by_quota(flow) {
-                Some(cut) => body = Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut))),
-                None => effect.part_out = cut_by_reach(budget, flow)?,
+        if let Some(next) = only_jump(flow) {
+            let start = Va(image.image_base().0 + u64::from(next));
+            match flows.get(image, index, imports, start, FlowOptions::LOCATE, budget) {
+                Ok(flow) => {
+                    match read_what_it_leaves(budget, image, flow, &mut effect)? {
+                        Ok(facts) => effect.left = facts.left,
+                        Err(BodyRefusal::NotExact(_)) => {}
+                        Err(refusal) => body = Err(refusal),
+                    }
+                    // the jump makes no calls, so the ones that count are those of the other code
+                    calls_out = leaves(flow);
+                    if let Err(exhaustion) = self.list_callees(flow, budget) {
+                        return Ok(Err(exhaustion));
+                    }
+                }
+                Err(CfgError::InvalidStart) => {}
+                Err(CfgError::Exhausted(resource)) => {
+                    body = Err(BodyRefusal::Exhausted(Exhaustion::Cfg(resource)));
+                }
+                Err(error) => return Err(error),
             }
         }
         // a body that calls a routine that returns with a frame linked proves nothing, as a
-        // flow of its own that the dataflow refuses
-        if body.is_ok() {
-            let linked = match leaves {
+        // flow of its own that the dataflow refuses, and leaves nothing
+        if body.is_ok() || !effect.left.is_empty() {
+            let linked = match calls_out {
                 true => Ok(true),
                 false => self.calls_a_linker(image, index, imports, flows, budget)?,
             };
             match linked {
                 Ok(false) => {}
                 Ok(true) => {
+                    effect.left = Left::NOTHING;
                     body = Err(BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall));
                 }
                 Err(exhaustion) => body = Err(BodyRefusal::Exhausted(exhaustion)),
@@ -1494,7 +1553,10 @@ impl EffectCache {
             TableInfo::Applied(row) => Some(row),
             _ => None,
         };
-        let (fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        let (mut fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        if fields.left.is_empty() {
+            fields.left = effect.left;
+        }
         // it may go back to another place of the caller
         effect.links_frame |= facts.is_some_and(|facts| facts.stack == ReturnStack::Elsewhere);
         if let (Some(row), Some(facts)) = (table, facts.as_ref()) {

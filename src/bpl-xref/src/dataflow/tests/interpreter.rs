@@ -448,6 +448,7 @@ pub(super) fn build(
             first_succ,
             succs: program.succs.len() as u32 - first_succ,
             return_pop: None,
+            jumps_out: false,
             saves_ebp: None,
         });
         code.push(instructions);

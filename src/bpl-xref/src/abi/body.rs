@@ -71,11 +71,11 @@
 use crate::PeView;
 use crate::cfg::{
     BLOCK_FINALLY_RETURN, BLOCK_NORETURN_CALL, BasicBlock, CallKind, CfgBudget, CfgError,
-    CfgResource, EDGE_EXC_HANDLER, FaultSite, Flow, RedecodeKind, UnresolvedReason, Visit,
-    WorkKind, search_work,
+    CfgResource, EDGE_EXC_HANDLER, FaultSite, Flow, RedecodeKind, Visit, WorkKind, search_work,
 };
 use crate::dataflow::{
-    FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, Left, flow_evidence, kept_at_returns,
+    FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, Left, evidence_before_jumps,
+    flow_evidence, kept_at_returns,
 };
 use crate::locate::Exhaustion;
 use crate::semantics::ops::may_keep_destination;
@@ -215,6 +215,30 @@ pub fn read_body<'a>(
     }
 }
 
+impl BodyFacts {
+    /// Whether the body is only a jump to other code.
+    pub(crate) fn only_jumps(&self) -> bool {
+        self.instructions == 1 && self.tails == 1
+    }
+}
+
+/// What the body of `flow` leaves when it is not exact only for its jumps to code that no strong
+/// evidence shows to start a function. Nothing else is told of such a body.
+pub(crate) fn left_before_jumps<'a>(
+    budget: &mut CfgBudget<'_>,
+    image: &'a PeView<'a>,
+    flow: &Flow,
+) -> Result<Result<Left, BodyRefusal>, CfgError> {
+    let empty = flow.blocks.iter().any(|block| block.instruction_count == 0);
+    if empty || evidence_before_jumps(flow) != FlowEvidence::Exact {
+        return Ok(Ok(Left::NOTHING));
+    }
+    Ok(match read_facts(budget, image, flow)? {
+        Ok(facts) => prove_kept(budget, image, flow, facts)?.map(|facts| facts.left),
+        Err(refusal) => Err(refusal),
+    })
+}
+
 /// Reads the facts of `flow` whatever its evidence. Only the measurement of the RTL table, which
 /// states its own conditions, uses a flow that is not exact.
 pub(crate) fn read_facts<'a>(
@@ -293,6 +317,10 @@ pub(crate) fn with_proof(
             } else {
                 ReturnStack::Proven
             };
+        }
+        Plan::Dataflow if facts.tails != 0 => {
+            facts.stack = unproven;
+            facts.left = found.map_or(Left::NOTHING, |found| found.left);
         }
         Plan::Dataflow => {
             let Some(found) = found else {
@@ -379,7 +407,18 @@ pub(crate) fn plan(flow: &Flow, facts: &BodyFacts) -> Plan {
 }
 
 fn plan_of(flow: &Flow, facts: &BodyFacts, incomplete: u32, written: u16, leaves: bool) -> Plan {
-    if facts.returns == 0 || facts.tails != 0 || facts.other_exits != 0 || incomplete != 0 {
+    if facts.other_exits != 0 || incomplete != 0 {
+        return Plan::Nothing;
+    }
+    if facts.tails != 0 {
+        // the other code may change any register, and only the numbers left before it are read
+        return if leaves {
+            Plan::Dataflow
+        } else {
+            Plan::Nothing
+        };
+    }
+    if facts.returns == 0 {
         return Plan::Nothing;
     }
     let mut saved = GprMask::default();
@@ -582,7 +621,7 @@ impl<'f> BodyReader<'f> {
                 tails: flow
                     .unresolved
                     .iter()
-                    .filter(|edge| edge.reason == UnresolvedReason::TargetFunction)
+                    .filter(|edge| edge.is_jump_out())
                     .count() as u32,
                 unresolved_calls: flow
                     .calls
@@ -1014,12 +1053,11 @@ fn stack_writes(instruction: &Instruction) -> StackWrites {
     }
 }
 
-/// Whether the block ends with a jump to another function.
+/// Whether the block ends with a jump to other code.
 fn is_tail(flow: &Flow, start: u32, len: u16) -> bool {
     let end = start.saturating_add(u32::from(len));
-    flow.unresolved.iter().any(|edge| {
-        edge.reason == UnresolvedReason::TargetFunction && (start..end).contains(&edge.site_rva)
-    })
+    let mut jumps = flow.unresolved.iter().filter(|edge| edge.is_jump_out());
+    jumps.any(|edge| (start..end).contains(&edge.site_rva))
 }
 
 /// Whether every register and memory that `instruction` may change is known. The decoder has no

@@ -986,31 +986,33 @@ and may not return.
   so there the caller loses the positions of its stack unless a name or the table gives one.
 - A routine may write the words above its own return address, which are its arguments and the stack
   of its caller. The caller takes them as kept under the convention (`AbiAssumed`), unless the body
-  shows that one of them has another value at every `ret` that it reaches (`CallSummary::left`).
-  The body shows that when the last write of the dword is a number, by an address told by what it
-  received in ESP, in another register or in an argument, with no hypothesis but the ones that
-  every position of the caller rests on after the call, `AbiAssumed` and `PrivateFrame`. So one
-  that calls another routine and then writes by its own frame pointer is read. In the caller that
-  address may rest on what every position of it rests on after the call, as the ESP that an earlier
-  call gives back does, and the value then lists it. The caller has that number there, or an
-  unknown value when the number depends on the path, as after a store of its own. An object of the
-  same class is another value too, so the class of what was there is lost with it. The answer is
-  then a candidate, and a step of it names the call that left the value, and what its address rests
-  on. After a call of which nothing is known the ESP of the caller is not known either. A routine
-  that then writes by ESP above the arguments that it removes may write over any position, also
-  when it writes in its own arguments and leaves them to its caller, as a `cdecl` routine does.
-  Nothing is supposed of the positions, and a step of the answer names that call too. What may have
-  changed the dword hides the write, which is a later write by an address told by something else,
-  one of a part of it, one that may not happen or a call. A variable of the module and the block of
-  the thread are no place of a frame, so a write there hides nothing. A write of a value that is
-  not known tells nothing, since it may put back what was there. So a routine that writes on some
-  paths only, one that writes by ESP after it moved it in a loop or after a call, one that calls
-  another routine after the write, one that writes and then jumps to another routine, one that
-  writes a value that the dataflow does not follow, as `movd`, `stosd` and a `pop` into memory do,
-  and one that calculates the address leave the convention in the answer. A routine that leaves
-  more than 32 values, or that writes numbers in more than 512 places, has a summary with a mark
-  that it is cut (`dataflow::MOST_LEFT`). Then an answer that needs a position of the caller after
-  the call is `Incomplete` with the quota of the dataflow.
+  shows that one of them has another value at every `ret`, or jump to other code, that it reaches
+  (`CallSummary::left`). The body shows that when the last write of the dword is a number, by an
+  address told by what it received in ESP, in another register or in an argument, with no
+  hypothesis but the ones that every position of the caller rests on after the call, `AbiAssumed`
+  and `PrivateFrame`. So one that calls another routine and then writes by its own frame pointer is
+  read. In the caller that address may rest on what every position of it rests on after the call,
+  as the ESP that an earlier call gives back does, and the value then lists it. The caller has that
+  number there, or an unknown value when the number depends on the path, as after a store of its
+  own. An object of the same class is another value too, so the class of what was there is lost
+  with it. The answer is then a candidate, and a step of it names the call that left the value, and
+  what its address rests on. After a call of which nothing is known the ESP of the caller is not
+  known either. A routine that then writes by ESP above the arguments that it removes may write
+  over any position, also when it writes in its own arguments and leaves them to its caller, as a
+  `cdecl` routine does. Nothing is supposed of the positions, and a step of the answer names that
+  call too. What may have changed the dword hides the write, which is a later write by an address
+  told by something else, one of a part of it, one that may not happen or a call. A variable of the
+  module and the block of the thread are no place of a frame, so a write there hides nothing. The
+  code that a jump leads to is not read, and keeps the frame by the convention, as a routine that
+  is called does. A routine that is only the jump leaves what that code leaves. A write of a value
+  that is not known tells nothing, since it may put back what was there. So a routine that writes
+  on some paths only, one that writes by ESP after it moved it in a loop or after a call, one that
+  calls another routine after the write, one that writes a value that the dataflow does not follow,
+  as `movd`, `stosd` and a `pop` into memory do, and one that calculates the address leave the
+  convention in the answer. A routine that leaves more than 32 values, or that writes numbers in
+  more than 512 places, has a summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an
+  answer that needs a position of the caller after the call is `Incomplete` with the quota of the
+  dataflow.
 - The constructor of a record has the name form of the one of a class and takes no flag in DL,
   so with two parameters or more it removes 4 bytes less than the name of the other says. When
   the two readings of a name differ, its count is used only if the image shows that the owner is
