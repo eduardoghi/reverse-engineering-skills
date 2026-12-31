@@ -1,0 +1,113 @@
+//! Writes the files of `extract`, each one under its name only when it is complete.
+//!
+//! A file is written under a temporary name beside its destination and then renamed over it, so a
+//! failure leaves the file that was there as it was. Only a new name or a regular file is written.
+//! A link, a junction, a pipe or a folder in its place is refused. `Folder` holds DIR open, and what
+//! that protects against differs between the systems, as `unix.rs` and `windows.rs` say.
+
+use std::cell::Cell;
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as system;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as system;
+
+/// How many names are tried for one temporary file.
+const TRIES: u32 = 100;
+
+/// The folder that `extract` writes to.
+pub struct Folder {
+    system: system::Folder,
+    next: Cell<u32>,
+}
+
+impl Folder {
+    /// Opens DIR, which exists and can be a link.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let next = Cell::new(0);
+        let system = system::Folder::open(path, &next)?;
+        Ok(Self { system, next })
+    }
+
+    /// Writes what `fill` puts in a file under `name`, which is one component. `input` is still
+    /// read, so it isn't replaced, by any of its names. `failed` turns an error into the one of the
+    /// tool.
+    pub fn publish<E>(
+        &self,
+        name: &str,
+        input: &Path,
+        failed: impl Fn(io::Error) -> E,
+        fill: impl FnOnce(&File) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let old = self.system.existing(name, input).map_err(&failed)?;
+        let created = create_free(&self.next, "part", |temporary| {
+            self.system.create(temporary, old.as_ref())
+        });
+        let (temporary, file) = created.map_err(&failed)?;
+        // Declared before the file, so that the file is closed before its name is removed.
+        let mut temporary = Temporary {
+            folder: &self.system,
+            name: Some(temporary),
+        };
+        let file = file;
+        fill(&file)?;
+        let done = match &temporary.name {
+            Some(from) => self.system.commit(file, from, name, old, &self.next),
+            None => Ok(()),
+        };
+        done.map_err(&failed)?;
+        temporary.name = None;
+        Ok(())
+    }
+
+    /// Fails when DIR no longer leads to the folder that was written to.
+    pub fn check_place(&self, path: &Path) -> io::Result<()> {
+        self.system.check_place(path)
+    }
+}
+
+/// A file that this created, which is removed unless it gets the name of its destination.
+struct Temporary<'a> {
+    folder: &'a system::Folder,
+    name: Option<String>,
+}
+
+impl Drop for Temporary<'_> {
+    fn drop(&mut self) {
+        if let Some(name) = &self.name {
+            // There is nothing more to do about a file that can't be removed.
+            let _ = self.folder.remove(name);
+        }
+    }
+}
+
+/// A name of this process. The names of the entries never start with a dot, so none of them is one.
+fn temporary_name(number: u32, kind: &str) -> String {
+    format!(".hsp-unpack-{}-{number}.{kind}", std::process::id())
+}
+
+/// Calls `create` with one name after another until one is free. `create` must fail on a name that
+/// is taken.
+fn create_free<T>(
+    next: &Cell<u32>,
+    kind: &str,
+    create: impl Fn(&str) -> io::Result<T>,
+) -> io::Result<(String, T)> {
+    for _ in 0..TRIES {
+        let number = next.get();
+        next.set(number.wrapping_add(1));
+        let name = temporary_name(number, kind);
+        match create(&name) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            done => return done.map(|file| (name, file)),
+        }
+    }
+    Err(io::Error::other("no free name for a temporary file"))
+}

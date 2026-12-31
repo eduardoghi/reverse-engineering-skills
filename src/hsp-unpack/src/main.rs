@@ -17,6 +17,7 @@ mod interrupt;
 mod mnemonics;
 mod output;
 mod proof;
+mod publish;
 mod report;
 mod runtime;
 mod scramble;

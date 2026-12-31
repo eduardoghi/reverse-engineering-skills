@@ -24,6 +24,14 @@ encoding_rs = "=0.8.44"
 lexopt = "=0.3.2"
 memchr = "=2.8.4"
 
+[target.'cfg(unix)'.dependencies]
+# Only for a close that tells of an error.
+nix = { version = "=0.32.0", default-features = false }
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "=0.0.29", features = ["kernel"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 signal-hook = { version = "=0.4.7", default-features = false }
 
