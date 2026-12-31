@@ -337,6 +337,7 @@ pub(super) fn summaries() -> Vec<CallSummary> {
             caller_frame: false,
             proof: HypothesisSet::EMPTY,
             left: crate::dataflow::Left::NOTHING,
+            writes_nothing: false,
             moves_stack: false,
             gives_eax: false,
         },
@@ -572,6 +573,7 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: crate::dataflow::Left::NOTHING,
+        writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
     };

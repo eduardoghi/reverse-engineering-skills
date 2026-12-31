@@ -7,7 +7,8 @@
 //!
 //! A write is only given when the flow has every way, it certainly happens and nothing between it
 //! and the read may have changed the table again. A call may, and so may a write through an address
-//! that is not known to be of another place. Another part of the same object is another place. So
+//! that is not known to be of another place. One that puts a number is given too, since that may leave
+//! no table of the class wherever it is. A routine that writes nothing in memory changes none. Another part of the same object is another place. So
 //! is one of the frame below what the caller has, unless the object can be there, which one of an
 //! entry of the function is not, nor any other one while no address of the frame got out. Two
 //! registers have one object when one definition gives both. An object can
@@ -30,7 +31,7 @@ use std::cell::Cell;
 
 use super::{
     BinOp, Closing, DefSite, Definitions, Effect, Gpr, HypothesisSet, Id, Kind, Mem, NO_REG, Op,
-    Origin, PLACES, Part, Reaching, Read, Segment, Src, UNREAD, Value, of_frame, operation,
+    Origin, PLACES, Part, Reaching, Read, Segment, Src, State, UNREAD, Value, of_frame, operation,
     reads_of, spend, step_work, transfer,
 };
 use crate::cfg::search_work;
@@ -68,6 +69,9 @@ pub enum WrittenValue {
     Register(Reaching),
     /// Nothing that can be told, or not one whole dword at the start of the object.
     Unknown,
+    /// This number in so many bytes, after the last write and wherever that is. It may have changed
+    /// any part of the dword.
+    Later { number: u32, size: u8 },
 }
 
 /// Where a function has an address that can be the one of a table, for a value that is not known.
@@ -375,6 +379,29 @@ fn disp_of(mem: &Mem, [index, base]: [Option<u32>; 2]) -> Option<(bool, i32)> {
     Some((true, past(number)))
 }
 
+/// The number that `op` writes in `state` and in how many bytes, when the code gives it.
+fn number_stored(op: &Op, state: &State) -> Option<(u32, u8)> {
+    let (src, size) = match *op {
+        Op::Store { mem, src } => (src, mem.size),
+        Op::Push { delta: -4, src } => (src?, 4),
+        _ => return None,
+    };
+    let number = match src {
+        Src::Imm(number) => number,
+        Src::Reg(view) if view.part == Part::Full => number_of(state.reg(view.reg))?,
+        _ => return None,
+    };
+    (1..=4).contains(&size).then_some((number, size))
+}
+
+/// The number of `value`, when no hypothesis but the one of the frame gives it.
+fn number_of(value: Value) -> Option<u32> {
+    match value.kind() {
+        Kind::Const(number) if value.hypotheses().is_of_the_frame() => Some(number),
+        _ => None,
+    }
+}
+
 /// Whether the write of `op` happens each time that it runs, a `rep stosd` by its count.
 fn happens(op: &Op) -> bool {
     match *op {
@@ -427,9 +454,20 @@ pub(super) struct Room {
     through: Vec<Through>,
     /// The operations of the blocks looked at that write only below what the caller has, and the
     /// part of each block there.
-    own: Vec<u32>,
+    own: Vec<(u32, Apart)>,
+    /// The writes after them that can be anywhere, each with its number and in how many bytes.
+    later: Vec<(u32, u32, u8)>,
     looked: Vec<(u32, u32)>,
     numbers: Numbers,
+}
+
+/// What is known of a write that is not known to be in an object.
+#[derive(Clone, Copy, Debug, Default)]
+struct Apart {
+    /// All of it is in the frame of the function, below what the caller has.
+    is_own: bool,
+    /// The number that it writes and in how many bytes, when the code gives it.
+    number: Option<(u32, u8)>,
 }
 
 /// The values of the registers in one block, a number for each. The first ones are of the entry of
@@ -653,6 +691,7 @@ impl Read<'_> {
         };
         let what = &self.program.ops[op];
         let (mut mem, src) = match *what {
+            Op::Call { summary } if self.writes_nothing(summary) => return Ok(None),
             Op::Push { .. } | Op::PushAll { .. } if !self.moves_stack() => {
                 return Ok(Some(touch));
             }
@@ -729,10 +768,6 @@ impl Read<'_> {
     ) -> Result<(), Stop> {
         let block = &self.program.blocks[at];
         let (entry, ops) = (&self.solution.states[at], self.program.ops(block));
-        let known = |value: Value| match value.kind() {
-            Kind::Const(number) if value.hypotheses().is_of_the_frame() => Some(number),
-            _ => None,
-        };
         counts.block = None;
         counts.found.clear();
         meter.charge(ops.len() as u64)?;
@@ -741,7 +776,7 @@ impl Read<'_> {
         for (index, op) in ops.iter().enumerate() {
             if let Some(regs) = counted(op) {
                 let id = block.first_op + index as u32;
-                let numbers = regs.map(|reg| known(entry.reg(reg)));
+                let numbers = regs.map(|reg| number_of(entry.reg(reg)));
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut counts.found, (id, numbers))?;
                 if regs.iter().any(|reg| changed & 1 << reg != 0) {
@@ -762,7 +797,7 @@ impl Read<'_> {
                 if let Some((_, numbers)) = found.next_if(|(op, _)| *op as usize == index)
                     && let Some(regs) = counted(&self.program.ops[index])
                 {
-                    *numbers = regs.map(|reg| known(state.reg(reg)));
+                    *numbers = regs.map(|reg| number_of(state.reg(reg)));
                 }
                 Ok(())
             })?;
@@ -779,7 +814,10 @@ impl Read<'_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
         meter.charge(closing.written.len() as u64)?;
-        let is_open = |one: &Written| !matches!(one.value, WrittenValue::Address(_));
+        let is_open = |one: &Written| {
+            use WrittenValue as W;
+            matches!(one.value, W::Register(_) | W::Unknown)
+        };
         if !closing.written.iter().any(is_open) {
             return Ok(());
         }
@@ -1025,6 +1063,15 @@ impl Read<'_> {
             let budget = meter.budget.parent_mut();
             budget.push(&mut closing.written, written)?;
         }
+        for &(op, number, size) in &ways.room.later {
+            let written = Written {
+                to,
+                at: Va(self.base + u64::from(self.program.sites[op as usize])),
+                value: WrittenValue::Later { number, size },
+            };
+            let budget = meter.budget.parent_mut();
+            budget.push(&mut closing.written, written)?;
+        }
         Ok(())
     }
 
@@ -1105,6 +1152,12 @@ impl Read<'_> {
         let [_, stored] = self.look(before, closing, meter)?;
         let is_one = matches!(stored.from, Definitions::One(_)) && stored.values.is_of_the_frame();
         Ok(is_one.then_some(stored))
+    }
+
+    /// Whether the routine of a call only writes below what the function has.
+    fn writes_nothing(&self, summary: u32) -> bool {
+        let summary = self.program.summaries.get(summary as usize);
+        summary.is_some_and(|summary| summary.writes_nothing)
     }
 
     /// Whether a write by ESP can be in an object.
@@ -1479,6 +1532,7 @@ impl Ways<'_, '_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
         self.room.found.clear();
+        self.room.later.clear();
         self.room.through.clear();
         let near = (!base.values.is_of_the_frame()).then_some(op);
         let Definitions::One(base) = base.from else {
@@ -1698,12 +1752,12 @@ impl Ways<'_, '_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
         let Some(place) = touch.place else {
-            return self.passes(touch.op, object, meter);
+            return self.passes(touch.op, step, object, meter);
         };
         let base = self.root(place.base, meter)?;
         if step == Step::Held {
             if base != object.base || !self.is_same(touch, &place, object, meter)? {
-                return self.passes(touch.op, object, meter);
+                return self.passes(touch.op, step, object, meter);
             }
             if place.is_apart(0) {
                 return Ok(true);
@@ -1746,7 +1800,7 @@ impl Ways<'_, '_> {
             _ => false,
         };
         if !same {
-            return self.passes(touch.op, object, meter);
+            return self.passes(touch.op, step, object, meter);
         }
         if !is_apart || place.is_apart(0) {
             return Ok(is_apart);
@@ -1768,14 +1822,26 @@ impl Ways<'_, '_> {
     }
 
     /// Whether what `op` writes is known not to be in `object`, nor in the place that it was loaded
-    /// from, because it is in the frame of the function and they are not.
+    /// from, because it is in the frame of the function and they are not. A number that may be in an
+    /// object that was already loaded goes to `later`, since who reads the types can tell what it
+    /// leaves there.
     fn passes(
         &mut self,
         op: u32,
+        step: Step,
         object: &Object,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
-        Ok(self.is_own(op, meter)? && self.is_outside(object, meter)?)
+        let apart = self.apart(op, meter)?;
+        if apart.is_own && self.is_outside(object, meter)? {
+            return Ok(true);
+        }
+        let Some((number, size)) = apart.number.filter(|_| step == Step::Held) else {
+            return Ok(false);
+        };
+        let budget = meter.budget.parent_mut();
+        budget.push(&mut self.room.later, (op, number, size))?;
+        Ok(true)
     }
 
     /// Whether `object` is not in the frame of the function. One that the function received is not.
@@ -1798,8 +1864,8 @@ impl Ways<'_, '_> {
         Ok(outside)
     }
 
-    /// Whether all that `op` writes is in the frame of the function, below what the caller has.
-    fn is_own(&mut self, op: u32, meter: &mut FlowMeter<'_, '_>) -> Result<bool, Stop> {
+    /// What is known of the write of `op` wherever the object is.
+    fn apart(&mut self, op: u32, meter: &mut FlowMeter<'_, '_>) -> Result<Apart, Stop> {
         let block = self.read.block_of(op as usize, meter)?;
         if self.room.looked[block] == UNREAD {
             let first = self.room.own.len() as u32;
@@ -1809,11 +1875,11 @@ impl Ways<'_, '_> {
         let (first, last) = self.room.looked[block];
         let own = &self.room.own[first as usize..last as usize];
         meter.charge(search_work(own.len()))?;
-        let found = own.binary_search_by(|other| {
+        let found = own.binary_search_by(|(other, _)| {
             spend(1);
             other.cmp(&op)
         });
-        Ok(found.is_ok())
+        Ok(found.map_or_else(|_| Apart::default(), |at| own[at].1))
     }
 
     fn find_own(&mut self, at: usize, meter: &mut FlowMeter<'_, '_>) -> Result<(), Stop> {
@@ -1825,9 +1891,14 @@ impl Ways<'_, '_> {
         }
         let (sets, own) = (&self.read.solution.sets, &mut self.room.own);
         self.read.each_state(at, count, meter, |index, state, _| {
-            let mem = transfer::stored(&self.read.program.ops[index]);
-            if mem.is_some_and(|mem| transfer::is_own(state, mem, sets)) {
-                own.push(index as u32);
+            let op = &self.read.program.ops[index];
+            let mem = transfer::stored(op);
+            let apart = Apart {
+                is_own: mem.is_some_and(|mem| transfer::is_own(state, mem, sets)),
+                number: number_stored(op, state),
+            };
+            if apart.is_own || apart.number.is_some() {
+                own.push((index as u32, apart));
             }
             Ok(())
         })

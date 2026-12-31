@@ -1617,19 +1617,71 @@ fn an_object_put_in_a_field_keeps_the_class_of_the_field() {
     });
 }
 
-/// A routine that is called after the write may give the table back.
+/// A routine that is called after the write may give the table back, unless it writes nothing.
 #[test]
 fn a_call_after_the_write_keeps_the_answer() {
-    let made = method(|cells| {
+    let made = |cells: &Cells, routine: u32| {
         // push ebx; mov ebx, eax; mov dword [ebx], address; call; mov eax, ebx
         let first = Bytes(&[0x53, 0x8b, 0xd8, 0xc7]);
-        let call = [Address(3, cells.vmts[2]), Call(cells.cast)];
+        let call = [Address(3, cells.vmts[2]), Call(routine)];
         let last = [Bytes(&[0x8b, 0xc3]), TABLE, BY_EDX, Bytes(&[0x5b]), RET];
         [&[first][..], &call, &last].concat()
+    };
+    let assumed = ["abi-assumed", "declared-types"];
+    assert_kept("this one, which writes", &assumed, &[0, 1], |cells| {
+        made(cells, cells.start)
     });
-    let seen = made.answer(&VcallOptions::default());
-    assert_eq!((seen.level, seen.form), ("conditional", "object"));
-    assert_eq!(seen.rows, [made.row(0), made.row(1)]);
+    assert_denied("one that only returns", |cells| made(cells, cells.cast));
+}
+
+/// The bytes of a number say which tables it can leave in an object, wherever it is written.
+#[test]
+fn a_number_written_after_the_table_can_deny_the_class() {
+    let after = |cells: &Cells, code: &[Code<'static>]| {
+        let last = [TABLE, BY_EDX, RET];
+        [&put_table(cells.vmts[2])[..], code, &last].concat()
+    };
+    // mov dword [ecx], 1
+    let one = Bytes(&[0xc7, 0x01, 1, 0, 0, 0]);
+    assert_denied("at an address", |cells| {
+        // mov dword [cell], 1
+        let at = Address(0x05, cells.other);
+        after(cells, &[Bytes(&[0xc7]), at, Bytes(&[1, 0, 0, 0])])
+    });
+    assert_denied("by a register", |cells| after(cells, &[one]));
+    assert_denied("a byte", |cells| {
+        // mov byte [ecx], 1
+        after(cells, &[Bytes(&[0xc6, 0x01, 1])])
+    });
+    assert_denied("from a register", |cells| {
+        // xor edx, edx; mov [ecx], edx
+        after(cells, &[Bytes(&[0x33, 0xd2, 0x89, 0x11])])
+    });
+    let assumed = ["declared-types"];
+    assert_kept("its own table", &assumed, &[0, 1], |cells| {
+        // mov dword [ecx], address
+        after(cells, &[PUT, Address(0x01, cells.vmts[0])])
+    });
+    assert_kept("one that is not known", &assumed, &[0, 1], |cells| {
+        // mov dword [ecx], 1; mov [ecx], dl
+        after(cells, &[one, Bytes(&[0x88, 0x11])])
+    });
+    assert_kept("a table that is not known", &assumed, &[0, 1], |_| {
+        // lea ecx, [ecx+edx]; mov [eax], ecx; mov dword [ecx], 1
+        let write = Bytes(&[0x8d, 0x0c, 0x11, 0x89, 0x08]);
+        vec![write, one, TABLE, BY_EDX, RET]
+    });
+    let field = |cells: &Cells, code: &[Code<'static>]| {
+        // mov ecx, [eax+8]; mov dword [ecx], address; `code`; mov eax, [eax+8]
+        let first = [Bytes(&[0x8b, 0x48, 8, 0xc7]), Address(1, cells.vmts[0])];
+        [&first[..], code, &[FIELD, TABLE, BY_EDX, RET]].concat()
+    };
+    assert_denied("in a field", |cells| field(cells, &[]));
+    let assumed = ["declared-types", "published-field"];
+    assert_kept("where the object was", &assumed, &[2], |cells| {
+        // mov dword [edx], 1
+        field(cells, &[Bytes(&[0xc7, 0x02, 1, 0, 0, 0])])
+    });
 }
 
 /// What a caller writes in the object that it passes denies the class that it

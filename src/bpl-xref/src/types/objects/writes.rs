@@ -8,6 +8,41 @@ use crate::types::Class;
 use crate::values::Trace;
 use crate::{Budget, Result, Va};
 
+/// The values that each of the first two bytes of a table can have, one bit for each. They are
+/// those of the tables that the function wrote there and any byte of the numbers that it wrote after
+/// them, which can be over any part of it.
+#[derive(Default)]
+struct Bytes {
+    can: [[u64; 4]; 2],
+    is_later: bool,
+}
+
+impl Bytes {
+    fn add(&mut self, at: usize, byte: u8) {
+        self.can[at][usize::from(byte >> 6)] |= 1 << (byte & 63);
+    }
+
+    fn take(&mut self, table: u32) {
+        let [first, second, ..] = table.to_le_bytes();
+        self.add(0, first);
+        self.add(1, second);
+    }
+
+    fn take_any(&mut self, number: u32, size: u8) {
+        self.is_later = true;
+        for &byte in number.to_le_bytes().iter().take(size.into()) {
+            self.add(0, byte);
+            self.add(1, byte);
+        }
+    }
+
+    fn can_be(&self, table: u32) -> bool {
+        let has =
+            |(can, byte): (&[u64; 4], u8)| can[usize::from(byte >> 6)] & 1 << (byte & 63) != 0;
+        self.can.iter().zip(table.to_le_bytes()).all(has)
+    }
+}
+
 impl ObjectReader<'_, '_, '_> {
     /// Whether the function wrote, on every way to `to`, in the first dword of `object`, which has
     /// the address of its table, and what it last wrote there is no table of a class that the
@@ -33,9 +68,18 @@ impl ObjectReader<'_, '_, '_> {
             return Ok(false);
         }
         let mut unknown = None;
+        let mut bytes = Bytes::default();
         for one in written {
+            budget.work(1)?;
             let found = match &one.value {
-                &WrittenValue::Address(at) => Some(self.is_table(image, at, alts, budget)?),
+                &WrittenValue::Address(at) => {
+                    bytes.take(at);
+                    Some(self.is_table(image, at, alts, budget)?)
+                }
+                &WrittenValue::Later { number, size } => {
+                    bytes.take_any(number, size);
+                    continue;
+                }
                 WrittenValue::Register(read) => {
                     match self.has_table(image, trace, read, alts, budget)? {
                         None => return Ok(false),
@@ -49,6 +93,9 @@ impl ObjectReader<'_, '_, '_> {
                 Some(false) => {}
                 None => unknown = unknown.max(Some(one.at)),
             }
+        }
+        if bytes.is_later {
+            return Ok(unknown.is_none() && !self.can_be_made(&bytes, alts, budget)?);
         }
         let Some(last) = unknown else {
             return Ok(true);
@@ -68,6 +115,18 @@ impl ObjectReader<'_, '_, '_> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether `bytes` can be the start of the table of a class that is one of `alts`. A module that
+    /// is moved keeps the first two bytes of each of its addresses.
+    fn can_be_made(&self, bytes: &Bytes, alts: &[Alt], budget: &mut Budget) -> Result<bool> {
+        let classes = self.classes();
+        budget.work(classes.classes().len() as u64 * (1 + alts.len() as u64 * JOIN_WORK))?;
+        Ok(classes.classes().any(|class| {
+            let mut alts = alts.iter();
+            bytes.can_be(classes.vmt(class).va.0 as u32)
+                && alts.any(|alt| self.is_of(Class::Known(class), true, alt))
+        }))
     }
 
     /// Whether some definition of `read` gives the table of a class that is one of `alts`, `None`
@@ -180,6 +239,29 @@ impl ObjectReader<'_, '_, '_> {
                 below.is_none_or(|below| below.fact || !below.program.is_empty())
             }
             _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Bytes;
+
+    #[test]
+    fn a_number_can_put_any_of_its_bytes_in_any_part_of_a_table() {
+        let mut bytes = Bytes::default();
+        bytes.take(0x0040_2010);
+        assert!(bytes.can_be(0x0041_2010) && !bytes.can_be(0x0040_2011));
+        bytes.take_any(0x1234_5678, 2);
+        for (table, can) in [
+            (0x7878, true),
+            (0x2056, true),
+            (0x7810, true),
+            (0x5634, false),
+            (0x1200, false),
+            (0x1020, false),
+        ] {
+            assert_eq!(bytes.can_be(table), can, "{table:#x}");
         }
     }
 }

@@ -286,6 +286,7 @@ fn walked(top: &[&[u8]], callee: bool) -> Value {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: crate::dataflow::Left::NOTHING,
+        writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
     };

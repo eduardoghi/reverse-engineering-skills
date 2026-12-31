@@ -198,6 +198,9 @@ pub struct BodyFacts {
     pub writes_result: bool,
     /// Every reached normal return has in EAX what the body received there.
     pub gives_eax: bool,
+    /// No instruction writes in memory but by a push below the return address, and nothing else
+    /// runs before the body returns.
+    pub writes_nothing: bool,
     pub instructions: u64,
 }
 
@@ -611,6 +614,8 @@ pub(crate) struct BodyReader<'f> {
     raised: i32,
     /// Whether a push may write above the return address.
     pushes_above: bool,
+    /// Whether an instruction that is no push writes in memory.
+    stores: bool,
     /// Blocks read to their end.
     done: usize,
     /// What each block does with EBP, empty when a quota refused its memory.
@@ -665,6 +670,7 @@ impl<'f> BodyReader<'f> {
             numbers: false,
             raised: 0,
             pushes_above: false,
+            stores: false,
             done: 0,
             frames,
             ends: [0; STARTS.len()],
@@ -717,6 +723,7 @@ impl<'f> BodyReader<'f> {
             Mnemonic::Push | Mnemonic::Pushad | Mnemonic::Pushfd
         );
         self.pushes_above |= pushes && self.raised > 0;
+        self.stores |= !pushes && writes_memory(instruction);
         self.raised = raised(self.raised, instruction);
         if let Ok(frames) = &mut self.frames {
             for frame in &mut frames[at].after {
@@ -841,6 +848,10 @@ impl<'f> BodyReader<'f> {
             return Err(CfgError::Internal("a body read before its end"));
         }
         self.facts.leaves = self.leaves();
+        let writes = self.stores || self.pushes_above || self.incomplete != 0;
+        let runs_more = !self.flow.calls.is_empty()
+            || self.facts.unresolved_calls != 0
+            || has_handlers(self.flow);
         let facts = &mut self.facts;
         facts.ret_pops = self.pops.filter(|_| !facts.pops_conflict);
         // another exit may leave with another count
@@ -856,6 +867,10 @@ impl<'f> BodyReader<'f> {
             facts.stack_writes = StackWrites::Other;
         }
         facts.pops_frame &= self.to_frame;
+        facts.writes_nothing = !writes
+            && !runs_more
+            && facts.pops.is_some()
+            && facts.stack_writes != StackWrites::Other;
         facts.incomplete_accesses = self.incomplete;
         // a reload may restore only a value the body read, and even then nothing is proven
         facts.unrestored = GprMask(self.written & !(self.restorable & self.read));
@@ -1105,6 +1120,20 @@ fn is_tail(flow: &Flow, start: u32, len: u16) -> bool {
 fn is_described(instruction: &Instruction) -> bool {
     instruction.lists_its_changes()
         || matches!(instruction.mnemonic, Mnemonic::Pushad | Mnemonic::Popad)
+}
+
+/// Whether `instruction` writes in memory, by an operand or not.
+fn writes_memory(instruction: &Instruction) -> bool {
+    let writes = |access| {
+        use OpAccess as A;
+        matches!(
+            access,
+            A::Write | A::CondWrite | A::ReadWrite | A::ReadCondWrite
+        )
+    };
+    let mut operands = instruction.operands().iter();
+    operands.any(|one| matches!(one.kind, OperandKind::Memory(_)) && writes(one.access))
+        || (instruction.access.implicit_memory().iter()).any(|one| writes(one.access))
 }
 
 /// Whether `instruction` puts in memory, through a register, a number or a value of its own. `Some`

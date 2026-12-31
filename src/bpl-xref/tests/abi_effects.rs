@@ -720,6 +720,59 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
     }
 }
 
+/// A routine that only pushes below its return address writes nothing that its caller can have.
+#[test]
+fn a_body_says_whether_it_writes_in_memory() {
+    let cases: [(&str, &[u8], bool); 13] = [
+        ("nothing", &[], true),
+        // push ebp; mov ebp, esp; push ebx; mov eax, [eax]; pop ebx; pop ebp
+        (
+            "a frame",
+            &[0x55, 0x8b, 0xec, 0x53, 0x8b, 0x00, 0x5b, 0x5d],
+            true,
+        ),
+        // cmp [eax], ecx
+        ("a comparison", &[0x39, 0x08], true),
+        // mov [eax], ecx
+        ("a store", &[0x89, 0x08], false),
+        // inc dword [eax]
+        ("a change in place", &[0xff, 0x00], false),
+        // push ecx; mov [esp], eax; pop ecx
+        (
+            "a store in its frame",
+            &[0x51, 0x89, 0x04, 0x24, 0x59],
+            false,
+        ),
+        // stosd
+        ("an implicit store", &[0xab], false),
+        // push ecx; pop dword [eax]
+        ("a pop", &[0x51, 0x8f, 0x00], false),
+        // pop ecx; push eax; mov eax, [esp]; pop edx; push ecx
+        (
+            "a push over the return address",
+            &[0x59, 0x50, 0x8b, 0x04, 0x24, 0x5a, 0x51],
+            false,
+        ),
+        // mov ecx, esp; mov esp, eax; push edx; mov esp, ecx
+        (
+            "a push elsewhere",
+            &[0x8b, 0xcc, 0x8b, 0xe0, 0x52, 0x8b, 0xe1],
+            false,
+        ),
+        // call eax
+        ("a call", &[0xff, 0xd0], false),
+        // int 0x2e
+        ("a call of the system", &[0xcd, 0x2e], false),
+        // int3
+        ("an interruption", &[0xcc], false),
+    ];
+    for (name, code, expected) in cases {
+        let mut pe = Pe::new();
+        let effect = one(&mut pe, CALLEE, &[code, &[0xc3]].concat());
+        assert_eq!(effect.summary().writes_nothing, expected, "{name}");
+    }
+}
+
 /// A name tells the arguments of a routine. It stands beside a body that changes ESP by amounts
 /// that its instructions tell, a number of times that is not known, and not beside one that
 /// moves it by a value. The measured bytes of a row tell more than either.

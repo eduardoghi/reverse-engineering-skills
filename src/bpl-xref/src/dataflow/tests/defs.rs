@@ -142,6 +142,7 @@ fn a_call_defines_every_register_that_it_does_not_keep() {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: crate::dataflow::Left::NOTHING,
+        writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
     };

@@ -157,6 +157,9 @@ pub struct Fields {
     pub private: bool,
     /// What the body leaves for certain in what it receives (`body::BodyFacts::left`).
     pub left: Left,
+    /// The body writes nothing in memory but below the frame of its caller
+    /// (`body::BodyFacts::writes_nothing`).
+    pub writes_nothing: bool,
     /// The body does not show where it leaves ESP and no call of it explains that, and no source
     /// tells the count.
     pub moves_stack: bool,
@@ -181,6 +184,7 @@ impl Fields {
         caller_frame: Sourced::new(false, EffectEvidence::AbiAssumed),
         private: false,
         left: Left::NOTHING,
+        writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
     };
@@ -217,6 +221,7 @@ impl Fields {
             caller_frame: self.caller_frame.value,
             proof,
             left: self.left,
+            writes_nothing: self.writes_nothing,
             moves_stack: self.moves_stack,
             gives_eax: self.gives_eax,
         }
@@ -258,6 +263,7 @@ impl Fields {
             } else {
                 Left::NOTHING
             },
+            writes_nothing: self.writes_nothing && other.writes_nothing,
             moves_stack: self.moves_stack || other.moves_stack,
             gives_eax: self.gives_eax && other.gives_eax,
         }
@@ -279,6 +285,7 @@ impl Fields {
             && (other.flow.value == CallFlow::MayNotReturn || self.flow == other.flow)
             && (other.caller_frame.value || self.caller_frame == other.caller_frame)
             && (other.left.is_empty() || self.left == other.left)
+            && (self.writes_nothing || !other.writes_nothing)
             && (other.moves_stack || !self.moves_stack)
             && (self.gives_eax || !other.gives_eax)
     }
@@ -552,6 +559,8 @@ pub fn combine(
         fields.caller_frame = Sourced::new(true, EffectEvidence::BodyProven);
     }
     fields.left = body.map_or(Left::NOTHING, |facts| facts.left);
+    fields.writes_nothing =
+        body.is_some_and(|facts| facts.writes_nothing && facts.stack == ReturnStack::Proven);
     let body_unrestored = body.map_or(0, |facts| saved_bits(facts.unrestored));
     if body_unrestored != 0 {
         conflicts |= Conflicts::BODY_REGISTERS;

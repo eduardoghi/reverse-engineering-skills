@@ -101,6 +101,7 @@ fn a_local_written_after_a_store_under_a_hypothesis_drops_that_hypothesis() {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: crate::dataflow::Left::NOTHING,
+        writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
     };

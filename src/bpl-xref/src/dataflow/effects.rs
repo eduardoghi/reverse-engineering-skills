@@ -104,6 +104,8 @@ pub struct CallSummary {
     pub proof: HypothesisSet,
     /// What the callee leaves for certain in what it receives.
     pub left: Left,
+    /// The callee writes nothing in memory but below the frame of its caller.
+    pub writes_nothing: bool,
     /// The callee may leave ESP over the frame of its caller, since its body calls nothing and
     /// does not show where its returns find it. Then nothing is supposed of where the caller
     /// writes by the stack after the call.
@@ -132,6 +134,7 @@ impl CallSummary {
         if call.runs_finally {
             self.caller_frame = true;
             self.clobbers.0 |= 1 << EBX | 1 << ESI | 1 << EDI;
+            self.writes_nothing = false;
         }
         if call.goes_to_the_next() {
             self.stack = StackDelta::Unknown;
@@ -178,6 +181,7 @@ impl ConservativeEffects {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: Left::NOTHING,
+        writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
     };
@@ -203,6 +207,7 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     caller_frame: false,
     proof: HypothesisSet::EMPTY,
     left: Left::NOTHING,
+    writes_nothing: false,
     moves_stack: false,
     gives_eax: false,
 };

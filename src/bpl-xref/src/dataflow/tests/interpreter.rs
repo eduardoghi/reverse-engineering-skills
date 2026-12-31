@@ -394,6 +394,7 @@ fn summary(random: &mut Random) -> CallSummary {
             _ => HypothesisSet::EMPTY,
         },
         left: Left::NOTHING,
+        writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
     }
@@ -1917,6 +1918,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: Left::NOTHING,
+        writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
     };
