@@ -908,7 +908,10 @@ pub fn extract(
     } else {
         pool.alone(&mut publisher)
     };
-    let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
+    // An empty folder goes without a free descriptor, which remove_dir_all needs.
+    let cleaned = fs::remove_dir(&staging)
+        .or_else(|_| fs::remove_dir_all(&staging))
+        .map_err(at(&staging));
     // What is left to say can wait for a reader, so a signal ends that too.
     let end = release(&held, done.and(cleaned));
     publisher.report_mismatches();

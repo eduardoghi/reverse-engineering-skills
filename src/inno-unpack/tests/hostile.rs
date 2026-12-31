@@ -1482,6 +1482,18 @@ fn descriptors_that_threads_run_out_of_are_enough_for_one() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn no_descriptor_for_a_file_leaves_no_temporary_folder() {
+    // The installer takes the last ones, so no file can be written.
+    let limit = ulimit("-n 5");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(4, 1 << 16);
+    let (code, message, left) = extract_under("no-descriptor", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert_eq!(left, Vec::<String>::new(), "{message}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_limit_on_the_address_space_takes_threads_away() {
     let data = many(64, 1 << 16);
     // In KiB. The first leaves no room for a thread, and the second for a few.
