@@ -1202,18 +1202,18 @@ fn a_caller_that_writes_another_table_takes_the_type_away() {
 /// The callers found are not all when one of them calls the function by an address that it computes.
 #[test]
 fn a_caller_that_calls_by_a_register_takes_the_type_away() {
-    for past in [0, 1] {
+    for (to, opens) in [(-1, false), (0, true), (1, true)] {
         let mut made = Passing::new();
         let (start, site) = made.unnamed(&BODY);
         let leaf = made.app.leaf;
         let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
-        let number = (start - 1 + past).to_le_bytes();
+        let number = start.wrapping_add_signed(to - 1).to_le_bytes();
         // mov ecx, number; inc ecx; call ecx
         let by_register = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
         let code = [&by_register[..], &[load, of, cast, Call(start), RET]].concat();
         made.app.function(&code);
         let seen = made.answer(site);
-        if past == 0 {
+        if opens {
             assert_eq!(
                 (seen.level, &seen.missing[..]),
                 ("candidate", &["every-caller"][..])

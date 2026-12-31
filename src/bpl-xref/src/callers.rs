@@ -124,7 +124,8 @@ pub enum OpenCause {
     /// A jump that is certain to be an instruction goes to the middle of a caller
     /// from outside of it.
     InsideJumped,
-    /// The function or a caller calls it through a register.
+    /// The function or a caller has a call through a register that enters the function, or a
+    /// caller past its start, or a call through the stack by ESP.
     CalledByRegister,
 }
 

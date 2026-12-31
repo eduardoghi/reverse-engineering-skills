@@ -3,9 +3,10 @@
 //! No relocation shows an address that the code computes, and a closed list supposes that none
 //! enters the function. The code that was read to close the list can deny that, when one of its
 //! calls goes through a register, or through a place of its frame, that has the start of the
-//! function. A session reads each function once, for every list that it is in.
+//! function or an address past it, there or in a caller. A session reads each function once, for
+//! every list that it is in.
 
-use super::{CallerSession, Stop, exact, parent_exhaustion};
+use super::{CallerSession, Inside, OpenCause, Stop, exact, parent_exhaustion};
 use crate::analysis::{Analysis, FlowRefusal};
 use crate::cfg::{CfgResource, QuotaKind, search_work};
 use crate::claim::FlowDoubt;
@@ -22,6 +23,9 @@ pub(super) const READ_INSTRUCTIONS: u32 = 4096;
 /// The registers in the order of their numbers in an instruction.
 const NUMBERED: [Gpr; 8] = [EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI];
 
+/// The base of an address by ESP in its last byte.
+const ESP_BASE: u8 = 4;
+
 /// Bytes charged for one function that was read, as for a kept answer.
 const REGISTERS_ENTRY: u64 = 2 * size_of::<(Va, Registers)>() as u64;
 
@@ -33,15 +37,22 @@ pub(super) struct Registers {
     last: u32,
     /// The instructions of the function, 0 when it has no such call.
     size: u32,
+    /// From the first to past the last of the bytes of its flow, when that is exact.
+    from: u32,
+    to: u32,
+    /// Whether one of its calls goes through the stack by ESP. What is there often rests on what
+    /// a routine called before gives back, so it is taken for any address.
+    by_stack: bool,
     /// What left some of them unread.
     cut: Option<Exhaustion>,
 }
 
 impl Analysis<'_, '_> {
-    /// Whether `function`, or one of its callers from `first` on, calls it through a register that
-    /// has its start on every way, by the code alone. A value that a routine called before gives
-    /// back only under a hypothesis does not count. A quota that leaves some of them unread stops
-    /// the search, unless another one calls it.
+    /// Whether `function`, or one of its callers from `first` on, has a call through a register that
+    /// enters it, or that enters a caller past its start and goes on to the branch, on every way
+    /// and by the code alone. A value that a routine called before gives back only under a
+    /// hypothesis does not count, but for one in the stack by ESP, which is not read. A quota that
+    /// leaves some of them unread stops the search, unless another one calls it.
     pub(super) fn calls_by_register(
         &mut self,
         session: &mut CallerSession,
@@ -63,6 +74,9 @@ impl Analysis<'_, '_> {
         starts.dedup();
         let mut left = READ_INSTRUCTIONS;
         let mut cut = None;
+        let mut ways: Vec<Inside> = Vec::new();
+        let mut bodies: Vec<(Va, Registers)> = Vec::new();
+        budget.allocate(&mut bodies, starts.len())?;
         for start in starts {
             let read = self.registers_of(session, start, start == function)?;
             // Whether it was read for another list changes nothing here.
@@ -74,13 +88,79 @@ impl Analysis<'_, '_> {
                 }
             }
             let aims = &session.aims[read.first as usize..read.last as usize];
-            self.budget().work(search_work(aims.len()))?;
-            if aims.binary_search(&function).is_ok() {
+            let budget = self.budget();
+            budget.work(search_work(aims.len()) + aims.len() as u64)?;
+            if read.by_stack || aims.binary_search(&function).is_ok() {
                 return Ok(true);
             }
+            let cause = OpenCause::CalledByRegister;
+            for &at in aims {
+                let way = Inside {
+                    cause,
+                    at,
+                    into: at,
+                    from: None,
+                    cut: None,
+                };
+                budget.push(&mut ways, way)?;
+            }
+            bodies.push((start, read));
             cut = cut.or(read.cut);
         }
+        for (start, read) in bodies {
+            if self.is_entered_past(session, (function, first), (start, read), &ways)? {
+                return Ok(true);
+            }
+        }
         cut.map_or(Ok(false), |cause| Err(Stop::Quota(cause)))
+    }
+
+    /// Whether one of `ways` enters the function at `start` past it, which is `function`, or goes
+    /// on there to a branch to it.
+    fn is_entered_past(
+        &mut self,
+        session: &CallerSession,
+        (function, first): (Va, usize),
+        (start, read): (Va, Registers),
+        ways: &[Inside],
+    ) -> std::result::Result<bool, Stop> {
+        let base = self.image().image_base().0;
+        let body = Va(base + u64::from(read.from))..Va(base + u64::from(read.to));
+        self.budget().work(ways.len() as u64)?;
+        let is_near = |way: &&Inside| way.at != start && body.contains(&way.at);
+        if !ways.iter().any(|way| is_near(&way)) {
+            return Ok(false);
+        }
+        let mut inside: Vec<Inside> = Vec::new();
+        self.with_exact_flow(start, |_, flow, cfg| {
+            let flow = exact(flow)?;
+            let budget = cfg.parent_mut();
+            let starts = flow.block_starts();
+            for way in ways.iter().filter(is_near) {
+                budget.work(search_work(starts.len()))?;
+                let at = (way.at.0 - base) as u32;
+                let block = starts.partition_point(|&one| one <= at).checked_sub(1);
+                let holds = block.is_some_and(|block| {
+                    let block = &flow.blocks[block];
+                    at - block.start_rva < u32::from(block.len)
+                });
+                if holds {
+                    budget.push(&mut inside, *way)?;
+                }
+            }
+            Ok::<_, Stop>(())
+        })??;
+        if start == function {
+            return Ok(!inside.is_empty());
+        }
+        let callers = &session.callers[first..];
+        self.budget().work(callers.len() as u64)?;
+        for caller in callers.iter().filter(|caller| caller.function == start) {
+            if self.leads_to(&inside, start, caller.site, &[])?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// What the calls through a register of the function at `start` go to, which is read the first
@@ -109,10 +189,18 @@ impl Analysis<'_, '_> {
             };
             let budget = cfg.parent_mut();
             budget.work(flow.calls.len() as u64)?;
+            if let (Some(first), Some(last)) = (flow.blocks.first(), flow.blocks.last()) {
+                (read.from, read.to) = (first.start_rva, last.start_rva + u32::from(last.len));
+            }
             for call in flow.calls.iter().filter(|call| !call.target_known) {
                 let site = Rva(call.site_rva);
-                let Some(location) = called_through(tables.image, site, budget)? else {
-                    continue;
+                let location = match called_through(tables.image, site, budget)? {
+                    Some(Through::Known(location)) => location,
+                    Some(Through::Stack) => {
+                        read.by_stack = true;
+                        continue;
+                    }
+                    None => continue,
                 };
                 let query = ValueQuery {
                     function: start,
@@ -166,9 +254,17 @@ impl Analysis<'_, '_> {
     }
 }
 
-/// The register, or the place of the frame, that the call at `site` goes through, `None` when it is
-/// another call.
-fn called_through(image: &PeView<'_>, site: Rva, budget: &mut Budget) -> Result<Option<Location>> {
+/// What a call goes through.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Through {
+    /// A register, or a place of the frame by EBP.
+    Known(Location),
+    /// A place of the stack by ESP.
+    Stack,
+}
+
+/// What the call at `site` goes through, `None` when it is another call.
+fn called_through(image: &PeView<'_>, site: Rva, budget: &mut Budget) -> Result<Option<Through>> {
     // The end of a section can cut what is not such a call. A quota is told.
     let mut read = |at: Rva, size: u32| match image.read(at, size, budget) {
         Err(error) if parent_exhaustion(&error).is_some() => Err(error),
@@ -184,7 +280,14 @@ fn called_through(image: &PeView<'_>, site: Rva, budget: &mut Budget) -> Result<
                 continue;
             }
             Some(&[0xff, modrm @ 0xd0..=0xd7]) => {
-                return Ok(Some(Location::Reg(NUMBERED[usize::from(modrm & 7)])));
+                let reg = NUMBERED[usize::from(modrm & 7)];
+                return Ok(Some(Through::Known(Location::Reg(reg))));
+            }
+            // `call [esp+disp]`, with an index or not.
+            Some([0xff, 0x14 | 0x54 | 0x94]) => {
+                let by_stack =
+                    matches!(read(Rva(at.0 + 2), 1)?, Some(&[sib]) if sib & 7 == ESP_BASE);
+                return Ok(by_stack.then_some(Through::Stack));
             }
             // `call [ebp+disp]`.
             Some([0xff, 0x55]) if at == site => 1,
@@ -196,7 +299,7 @@ fn called_through(image: &PeView<'_>, site: Rva, budget: &mut Budget) -> Result<
             Some(&[one, two, three, four]) => i32::from_le_bytes([one, two, three, four]),
             _ => return Ok(None),
         };
-        return Ok(Some(Location::Frame(disp)));
+        return Ok(Some(Through::Known(Location::Frame(disp))));
     }
 }
 
@@ -209,17 +312,22 @@ mod tests {
     /// The place of a call is read with a quota, whose end is no call of another kind.
     #[test]
     fn a_quota_that_ends_in_a_call_is_told() {
-        let calls: [(&[u8], Option<Location>); 6] = [
-            (&[0xff, 0xd1], Some(Location::Reg(ECX))),
-            (&[0xf2, 0x3e, 0xff, 0xd3], Some(Location::Reg(EBX))),
-            (&[0xff, 0x55, 0xfc], Some(Location::Frame(-4))),
-            (
-                &[0xff, 0x95, 0, 0xff, 0xff, 0xff],
-                Some(Location::Frame(-256)),
-            ),
-            // Through what a register has, and through the stack.
+        let reg = |reg| Some(Through::Known(Location::Reg(reg)));
+        let frame = |disp| Some(Through::Known(Location::Frame(disp)));
+        let calls: [(&[u8], Option<Through>); 11] = [
+            (&[0xff, 0xd1], reg(ECX)),
+            (&[0xf2, 0x3e, 0xff, 0xd3], reg(EBX)),
+            (&[0xff, 0x55, 0xfc], frame(-4)),
+            (&[0xff, 0x95, 0, 0xff, 0xff, 0xff], frame(-256)),
+            (&[0xff, 0x14, 0x24], Some(Through::Stack)),
+            (&[0x3e, 0xff, 0x54, 0x24, 4], Some(Through::Stack)),
+            (&[0xff, 0x94, 0x24, 0, 1, 0, 0], Some(Through::Stack)),
+            // call [esp+eax*4]
+            (&[0xff, 0x14, 0x84], Some(Through::Stack)),
+            // Through what a register has, with an index or not.
             (&[0xff, 0x11], None),
-            (&[0xff, 0x54, 0x24, 4], None),
+            (&[0xff, 0x14, 0x83], None),
+            (&[0xff, 0x54, 0x83, 4], None),
         ];
         for (bytes, expected) in calls {
             let mut package = Package::new("app.bpl");

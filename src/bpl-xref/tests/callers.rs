@@ -1412,6 +1412,9 @@ fn a_quota_never_hides_a_call_by_a_register() {
     let mut pe = image();
     put(&mut pe, F, &[&[0x90; 40], &computes(F), &[0xc3]]);
     cut_everywhere(&pe.build(), found, 1);
+    let mut pe = image();
+    put(&mut pe, F, &[&computes(G + 5), &[0xc3]]);
+    cut_everywhere(&pe.build(), found, 1);
 }
 
 /// The registers of a caller are read once for every function that it calls.
@@ -1511,9 +1514,9 @@ fn the_costs_of_the_callers() {
         found.push(costs(&data, Some(limits), &[None, f, f]));
     }
     let expected: [&[[u64; 3]]; 5] = [
-        &[[24719, 48, 0], [4888, 45903, 768], [2, 0, 0], [9, 64, 0]],
+        &[[24719, 48, 0], [4888, 46047, 768], [2, 0, 0], [9, 64, 0]],
         &[[32980, 48, 0]],
-        &[[24752, 144, 0], [3910, 49885, 800]],
+        &[[24752, 144, 0], [3910, 49981, 800]],
         &[[24672, 48, 0], [134, 32043, 49], [2, 0, 0]],
         &[[24672, 48, 0], [130, 31979, 45], [71, 0, 25]],
     ];
@@ -1556,6 +1559,79 @@ fn a_call_by_a_register_with_the_address_opens_the_list() {
     let mut pe = image();
     put(&mut pe, F, &[&computes(F), &[0xc3]]);
     assert_eq!(open(&pe.build(), cause), [CALLED]);
+    // Through the stack by ESP, whatever is there. push ecx; call [esp]; pop ecx, and then
+    // call [esp+4] and call [esp+eax*4+256]
+    let stack: [&[u8]; 3] = [
+        &[0x51, 0xff, 0x14, 0x24, 0x59],
+        &[0xff, 0x54, 0x24, 4],
+        &[0xff, 0x94, 0x84, 0, 1, 0, 0],
+    ];
+    for code in stack {
+        let (pe, caller) = image_with(code);
+        assert_eq!(open(&pe.build(), cause), [caller], "{code:x?}");
+    }
+}
+
+/// An address past the start of the function enters it too, and one past the start of a caller may
+/// go on to its branch.
+#[test]
+fn a_call_by_a_register_past_a_start_opens_the_list() {
+    let cause = OpenCause::CalledByRegister;
+    // To the second byte of the function, by which it is not read, and to its last one.
+    for to in [F + 1, F + 2] {
+        let (pe, caller) = image_with(&computes(to));
+        assert_eq!(open(&pe.build(), cause), [caller], "{to:x}");
+    }
+    let (pe, caller) = image_with(&computes(F + 3));
+    closed(&pe, &[caller]);
+    // The function has a call to the branch of its caller, to the instruction before it, or to the
+    // start of the caller.
+    for (to, state) in [
+        (G + 5, CallerState::Open(cause)),
+        (G + 1, CallerState::Open(cause)),
+        (G, CallerState::Closed),
+        (G - 1, CallerState::Closed),
+    ] {
+        let mut pe = image();
+        put(&mut pe, F, &[&computes(to), &[0xc3]]);
+        assert_eq!(asked(&pe.build(), F), (state, vec![CALLED]), "{to:x}");
+    }
+    // `dec edx; jne +1; nop; ret` after the branch of the caller. Who enters at the `nop` does not
+    // go back to it.
+    let mut pe = image();
+    pe.code(G + 10, &[0x4a, 0x75, 1, 0x90, 0xc3]);
+    enters(&mut pe, K, &branch(&[0xe8], K + 5, F));
+    put(&mut pe, F, &[&computes(G + 13), &[0xc3]]);
+    let edges = [CALLED, (K, K + 5, EdgeKind::Call)];
+    closed(&pe, &edges);
+    // What the function jumps over is not of it. jmp +1; nop; ret
+    let (mut pe, caller) = image_with(&computes(F + 2));
+    pe.code(F, &[0xeb, 1, 0x90, 0xc3]);
+    closed(&pe, &[caller]);
+    // Each caller is asked, and only of the addresses that are in it.
+    let mut pe = image();
+    enters(&mut pe, K, &branch(&[0xe8], K + 5, F));
+    put(&mut pe, F, &[&computes(K + 5), &[0xc3]]);
+    assert_eq!(open(&pe.build(), cause), edges);
+    // Two callers of two functions. One calls the block of the other between its two branches, from
+    // which it goes on only to the second.
+    let (big, second) = (0x1900, F + 0x40);
+    let mut pe = image();
+    pe.code(second, &[0x89, 0xc1, 0xc3]);
+    let site = put(&mut pe, K, &[&computes(big + 8)]);
+    let next = put(&mut pe, site, &[&branch(&[0xe8], site, F)]);
+    put(&mut pe, next, &[&branch(&[0xe8], next, second), &[0xc3]]);
+    pe.export("@Unit@Both$qqrv", K);
+    let first = [&branch(&[0xe8], big, F)[..], &[0x4a, 0x75, 1, 0x90]];
+    let other = put(&mut pe, big, &first);
+    put(&mut pe, other, &[&branch(&[0xe8], other, second), &[0xc3]]);
+    pe.export("@Unit@Big$qqrv", big);
+    let data = pe.build();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    assert_eq!(answer(&mut analysis, second).0, CallerState::Open(cause));
+    assert_eq!(answer(&mut analysis, F).0, CallerState::Closed);
 }
 
 #[test]
@@ -1565,7 +1641,8 @@ fn a_call_by_a_register_with_another_value_leaves_the_list_closed() {
         &[0xff, 0xd1][..],
         &[0xff, 0x11],
         &computes(H),
-        &computes(F + 1),
+        // call [ebx+eax*4], which is not of the stack
+        &[0xff, 0x14, 0x83],
     ] {
         let (pe, caller) = image_with(code);
         closed(&pe, &[caller]);
