@@ -689,7 +689,7 @@ fn program(
         let first_op = index(program.ops.len())?;
         let ops = &mut program.ops;
         let first_dwords = &mut program.first_dwords;
-        let sites = &mut program.sites;
+        let (sites, summaries) = (&mut program.sites, &program.summaries);
         let walk =
             meter
                 .budget
@@ -698,7 +698,7 @@ fn program(
                     let op = transfer::lower(instruction, || {
                         summary_index(flow, base, instruction.address)
                     });
-                    first_dwords.note(ops.len() as u32, &op);
+                    first_dwords.note(ops.len() as u32, &op, summaries);
                     ops.push(op);
                     sites.push(site_of(base, instruction.address));
                     Visit::Continue

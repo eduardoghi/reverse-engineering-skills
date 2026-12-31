@@ -501,7 +501,7 @@ fn may_leave(
 }
 
 /// Whether `op` may write in memory.
-fn touches(op: &Op) -> bool {
+pub(super) fn touches(op: &Op) -> bool {
     matches!(
         op,
         Op::Store { .. }

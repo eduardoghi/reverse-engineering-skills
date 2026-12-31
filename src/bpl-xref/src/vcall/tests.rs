@@ -12,6 +12,7 @@ use crate::values::DefEvidence;
 use crate::values::local::LocalQuery;
 
 mod called;
+mod changed;
 mod created;
 mod entered;
 mod interfaces;

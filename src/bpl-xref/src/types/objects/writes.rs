@@ -139,6 +139,54 @@ impl ObjectReader<'_, '_, '_> {
         Ok(true)
     }
 
+    /// Whether the load at `at` in the list gets from a field the address of an object of the
+    /// module that a routine called just before left there, and the table that the file has in that
+    /// object is the one of a class that the field cannot have.
+    pub(super) fn is_changed(
+        &self,
+        image: usize,
+        trace: &Trace,
+        at: usize,
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let to = Reader::Field(trace.origins()[at].0);
+        let written = trace.written(to, budget)?;
+        let Some(&WrittenValue::Address(number)) = written.first().map(|one| &one.value) else {
+            return Ok(false);
+        };
+        let Some((found, _)) = self.answers.get(self.nodes[at].found).hint() else {
+            return Ok(false);
+        };
+        let table = self.dword_at(image, number, budget)?;
+        self.is_another(image, table, found.alts(), budget)
+    }
+
+    /// What the file has in the dword at `at`.
+    pub(super) fn dword_at(
+        &self,
+        image: usize,
+        at: u32,
+        budget: &mut Budget,
+    ) -> Result<Option<u32>> {
+        self.classes().set().images()[image].field(Va(u64::from(at)), budget)
+    }
+
+    /// Whether `table` is the one of a class that was read and that is none of `alts`.
+    pub(super) fn is_another(
+        &self,
+        image: usize,
+        table: Option<u32>,
+        alts: &[Alt],
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let Some(table) = table.filter(|_| !alts.is_empty()) else {
+            return Ok(false);
+        };
+        let va = Va(u64::from(table));
+        let class = self.classes().find(ImageVa { image, va }, budget)?;
+        Ok(class.is_some() && !self.is_table(image, table, alts, budget)?)
+    }
+
     /// Whether `bytes` can be the start of the table of a class that is one of `alts`. A module that
     /// is moved keeps the first two bytes of each of its addresses.
     fn can_be_made(&self, bytes: &Bytes, alts: &[Alt], budget: &mut Budget) -> Result<bool> {

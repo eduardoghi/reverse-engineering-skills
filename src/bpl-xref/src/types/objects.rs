@@ -399,7 +399,10 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     continue;
                 }
                 let object = self.found(trace, &base, budget)?;
-                if self.is_overwritten(image, trace, Reader::Load(site), &object, budget)? {
+                let to = Reader::Load(site);
+                if self.is_overwritten(image, trace, to, &object, budget)?
+                    || self.is_changed(image, trace, at, budget)?
+                {
                     let stop = TypeAnswer::unknown(Unknown::Overwritten);
                     let id = self.answers.keep(stop, budget)?;
                     budget.push(&mut self.stopped, (id, at as u32))?;

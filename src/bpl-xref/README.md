@@ -912,11 +912,23 @@ place of the frame, with a number added once or not, or when both were loaded fr
 nothing changed between. A store in a dword of the file and the load of the same dword right after
 it have one value. An index is a part of the displacement when the code alone gives its value, and
 so is the base when the object is in an index without a scale. A `rep stosd` writes one dword when
-the code alone puts 1 in ECX. A write in the object with any other index or count, a write in a
-field and what a routine that the function calls writes are not seen. An object that the function
-puts in a published field denies the class of the field only when the function also wrote its table,
-since what created the object may have changed that. The load has to follow the store in one block,
-with nothing between them that may write in the field.
+the code alone puts 1 in ECX. A write in the object with any other index or count and a write in a
+field are not seen.
+
+What a routine that the function calls leaves for certain in what it receives in EAX or EDX (see
+Call effects) counts as a write of the function there, and any other thing that the routine may
+write ends the search as before. The caller has the object after the call in a register that the
+routine keeps, so the answer rests on that and the write may rest on it too. The table that the
+routine puts in the first dword is told from those of the object as above. When it puts a number in
+a published field that the function loads after the call, in the same block and with no write
+between the two, the number may be the address of an object of the module. The class of the field is
+denied when the file has there the table of a class that the field cannot have. The file only says
+what that object is when the module is loaded, so this denies a class and never gives one. A routine
+that writes by another register, by an argument or on some paths only is not seen.
+
+An object that the function puts in a published field denies the class of the field only when the
+function also wrote its table, since what created the object may have changed that. The load has to
+follow the store in one block, with nothing between them that may write in the field.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
@@ -3085,7 +3097,8 @@ interface of the files, so such a call has candidates and no target.
 - An object keeps the class that it was created with, unless what the function itself last writes in
   place of its table, on every way to the call, can be the table of no class that it may have
   ([Objects of a function](#objects-of-a-function)). The answer is then a `candidate` with every
-  class that has the slot. A write in a routine that the function calls is not seen.
+  class that has the slot. Of the writes of a routine that the function calls, only a number that it
+  leaves for certain in what it receives in EAX or EDX is seen.
 - The class that a routine declares for what it receives is taken from the routine, and no caller is
   asked whether it passes another one. A test of the table before the call is not read either, so
   the classes that it excludes are still in the answer.

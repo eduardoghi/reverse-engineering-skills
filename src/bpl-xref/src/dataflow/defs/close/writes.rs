@@ -9,7 +9,7 @@
 //! and the read may have changed the table again. A call may, and so may a write through an address
 //! that is not known to be of another place. One that puts a number is given too, since that may
 //! leave no table of the class wherever it is. A routine that writes nothing in memory changes
-//! none. Another part of the same object is another place. So is one of the frame below what the
+//! none, and what one leaves for certain in what it receives is a write of the call. Another part of the same object is another place. So is one of the frame below what the
 //! caller has, unless the object can be there, which one of an entry of the function is not, nor
 //! any other one while no address of the frame got out. Two registers have one object when one
 //! definition gives both. An object can also have been in a place of the frame or have had a number
@@ -38,7 +38,7 @@ use super::{
 use crate::cfg::search_work;
 use crate::dataflow::domain::{EAX, EBP, ECX, EDX, ESP, GPRS};
 use crate::dataflow::solve::Meter;
-use crate::dataflow::{FlowMeter, Stop};
+use crate::dataflow::{CallSummary, FlowMeter, Received, Stop, left};
 use crate::semantics::ops::{Also, View};
 use crate::sorting::{sort_by_key, sort_held};
 use crate::{Budget, Va};
@@ -60,6 +60,9 @@ pub enum Reader {
     Load(DefSite),
     /// Who has the object in a register asked, by the position of the question.
     Asked(u32),
+    /// The load of a field, by the definition that it makes. The write is of the field, and not of
+    /// the table of the object that has it.
+    Field(DefSite),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +115,8 @@ pub(crate) struct FirstDwords {
     /// Whether it gets what EBP has, and EBP what another one than ESP has.
     by_frame: bool,
     moves_frame: bool,
+    /// Whether a routine that it calls leaves a number in what it receives in EAX or EDX.
+    pub(super) is_changed: bool,
 }
 
 /// Some operations, in order.
@@ -131,7 +136,18 @@ impl Noted {
 }
 
 impl FirstDwords {
-    pub(crate) fn note(&mut self, at: u32, op: &Op) {
+    pub(crate) fn note(&mut self, at: u32, op: &Op, summaries: &[CallSummary]) {
+        if let &Op::Call { summary } = op
+            && let Some(summary) = summaries.get(summary as usize)
+            && received_by(summary).is_some()
+        {
+            self.is_changed = true;
+            // The nearest to what was received is the first one.
+            if number_left(summary, 0).is_some() {
+                self.plain.add(at);
+                self.based.add(at);
+            }
+        }
         self.moves_stack |= gives(op, ESP).is_some_and(|from| from != EBP);
         self.by_frame |= gives(op, ESP) == Some(EBP);
         self.moves_frame |= gives(op, EBP).is_some_and(|from| from != ESP);
@@ -172,6 +188,27 @@ impl FirstDwords {
         let listed = noted.count.min(FIRST_DWORDS);
         (&noted.first[..listed], noted.count > FIRST_DWORDS)
     }
+}
+
+/// Which of the two registers that are read at a call its routine leaves something through.
+fn received_by(summary: &CallSummary) -> Option<usize> {
+    let left = &summary.left;
+    let Received::Register(base) = left.base() else {
+        return None;
+    };
+    let which = [EAX, EDX].iter().position(|&reg| reg == base)?;
+    (!left.writes().is_empty()).then_some(which)
+}
+
+/// The number that the routine of a call leaves in the dword at `disp` of what it receives there.
+fn number_left(summary: &CallSummary, disp: i32) -> Option<(usize, u32)> {
+    let which = received_by(summary)?;
+    let mut writes = summary.left.writes().iter();
+    let number = match disp {
+        0 => writes.next().filter(|write| write.disp == 0)?.value()?,
+        _ => writes.find(|write| write.disp == disp)?.value()?,
+    };
+    Some((which, number))
 }
 
 /// The other register whose value `op` leaves in `to`, with a number added or not, or that has the
@@ -285,11 +322,16 @@ pub(super) struct Place {
     by: u32,
     /// Whether it has it in the index of its address.
     by_index: bool,
-    /// Whether that is the definition without any hypothesis.
-    sure: bool,
+    /// What it takes for that to be the definition.
+    values: HypothesisSet,
 }
 
 impl Place {
+    /// Whether that is the definition without any hypothesis.
+    fn sure(&self) -> bool {
+        self.values.is_of_the_frame()
+    }
+
     /// Whether it has no byte of the dword at `disp` of the same object.
     fn is_apart(&self, disp: i32) -> bool {
         self.size != 0 && !reaches(self.disp, self.size, disp)
@@ -557,6 +599,9 @@ impl Read<'_> {
         if !self.flow.exhaustive() {
             return Ok(());
         }
+        if self.program.first_dwords.is_changed {
+            self.find_changed(closing, meter)?;
+        }
         let (listed, has_more) = self.program.first_dwords.list();
         let rest = match listed.last() {
             Some(&last) if has_more => last as usize + 1..self.program.ops.len(),
@@ -640,6 +685,9 @@ impl Read<'_> {
     ) -> Result<bool, Stop> {
         meter.charge(1)?;
         let what = &self.program.ops[op];
+        if let Some((which, _)) = self.table_left(op) {
+            return self.may_have_object([EAX, EDX][which], op, loads, closing, meter);
+        }
         let written = write_of(what).filter(|_| happens(what));
         let Some(base) = written.and_then(|(mem, _)| base_of(&mem)) else {
             return Ok(false);
@@ -861,6 +909,21 @@ impl Read<'_> {
             puts: None,
         };
         let what = &self.program.ops[op];
+        if let Some((which, _)) = self.table_left(op) {
+            let base = self.look(op, closing, meter)?[which];
+            if let Definitions::One(from) = base.from {
+                touch.sure = true;
+                touch.place = Some(Place {
+                    base: from,
+                    disp: 0,
+                    size: 4,
+                    by: op as u32,
+                    by_index: false,
+                    values: base.values,
+                });
+            }
+            return Ok(Some(touch));
+        }
         let (mut mem, src) = match *what {
             Op::Call { summary } if self.writes_nothing(summary) => return Ok(None),
             Op::Push { .. } | Op::PushAll { .. } if !self.moves_stack() => {
@@ -896,7 +959,7 @@ impl Read<'_> {
                 size: mem.size,
                 by: op as u32,
                 by_index,
-                sure: base.values.is_of_the_frame(),
+                values: base.values,
             };
             let place = self.below_stack(place, closing, meter)?;
             touch.place = Some(self.without_addition(place, closing, meter)?);
@@ -1077,6 +1140,9 @@ impl Read<'_> {
     ) -> Result<Option<WrittenValue>, Stop> {
         meter.charge(1)?;
         let op = touch.op as usize;
+        if let Some((_, number)) = self.table_left(op) {
+            return Ok(Some(WrittenValue::Address(number)));
+        }
         let is_whole = matches!(
             touch.place,
             Some(Place {
@@ -1413,6 +1479,78 @@ impl Read<'_> {
         Ok(None)
     }
 
+    /// The number that the routine of the call `op` leaves in the first dword of what it receives,
+    /// and in which of the two registers that are read there it receives that.
+    fn table_left(&self, op: usize) -> Option<(usize, u32)> {
+        let &Op::Call { summary } = &self.program.ops[op] else {
+            return None;
+        };
+        number_left(self.program.summaries.get(summary as usize)?, 0)
+    }
+
+    /// Finds the loads of the list that get from a field the number that a routine left there.
+    fn find_changed(
+        &self,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        for at in 0..closing.origins.len() {
+            meter.charge(1)?;
+            let (site, origin) = closing.origins[at];
+            if let Origin::Load { base, disp } = origin
+                && let Some(op) = self.op_of(site, meter)?
+                && let Some((call, number)) = self.left_before(op, (&base, disp), closing, meter)?
+            {
+                let written = Written {
+                    to: Reader::Field(site),
+                    at: Va(self.base + u64::from(self.program.sites[call])),
+                    value: WrittenValue::Address(number),
+                };
+                let budget = meter.budget.parent_mut();
+                budget.push(&mut closing.written, written)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The call whose routine left a number at `disp` of what `base` has, with the number, when it
+    /// is in the block of the load `op` and nothing between the two writes in memory. What tells
+    /// that both have one object is all in what `base` rests on, as the answer is.
+    fn left_before(
+        &self,
+        op: usize,
+        (base, disp): (&Reaching, i32),
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<(usize, u32)>, Stop> {
+        let program = self.program;
+        let first = program.blocks[self.block_of(op, meter)?].first_op as usize;
+        if !matches!(base.from, Definitions::One(_)) {
+            return Ok(None);
+        }
+        for at in (first..op).rev() {
+            meter.charge(1)?;
+            let before = &program.ops[at];
+            let summary = match *before {
+                Op::Call { summary } if self.writes_nothing(summary) => continue,
+                Op::Call { summary } => program.summaries.get(summary as usize),
+                _ if left::touches(before) => None,
+                _ => continue,
+            };
+            let Some(summary) = summary else {
+                return Ok(None);
+            };
+            meter.charge(summary.left.writes().len() as u64)?;
+            let Some((which, number)) = number_left(summary, disp) else {
+                return Ok(None);
+            };
+            let given = self.look(at, closing, meter)?[which];
+            let is_same = given.from == base.from && given.values.is_subset(base.values);
+            return Ok(is_same.then_some((at, number)));
+        }
+        Ok(None)
+    }
+
     /// Whether the routine of a call only writes below what the function has.
     fn writes_nothing(&self, summary: u32) -> bool {
         let summary = self.program.summaries.get(summary as usize);
@@ -1469,7 +1607,8 @@ impl Read<'_> {
     ) -> Result<Place, Stop> {
         let mut first = None;
         // A `pop` of EBP and a `leave` move ESP and give EBP another value.
-        while place.sure && self.moves_stack() && matches!(place.base, DefSite::Operation(_, ESP)) {
+        while place.sure() && self.moves_stack() && matches!(place.base, DefSite::Operation(_, ESP))
+        {
             let Some(op) = self.op_of(place.base, meter)? else {
                 break;
             };
@@ -1500,7 +1639,7 @@ impl Read<'_> {
                 disp: place.disp.wrapping_add(step),
                 by: op as u32,
                 by_index: false,
-                sure: from.values.is_of_the_frame(),
+                values: from.values,
                 ..place
             };
         }
@@ -1536,12 +1675,12 @@ impl Read<'_> {
         };
         let [from, _] = self.look(op, closing, meter)?;
         Ok(match from.from {
-            Definitions::One(base) if place.sure => Place {
+            Definitions::One(base) if place.sure() => Place {
                 base,
                 disp: place.disp.wrapping_add(disp),
                 by: op as u32,
                 by_index: false,
-                sure: from.values.is_of_the_frame(),
+                values: from.values,
                 ..place
             },
             _ => place,
@@ -1604,6 +1743,8 @@ struct Object {
     base: DefSite,
     /// The reader, when it has the object only under a hypothesis.
     near: Option<usize>,
+    /// What it takes for the reader to have it.
+    values: HypothesisSet,
     /// The operation that reads.
     reader: usize,
     /// Whether it was loaded from a place of the frame that the states lost, or can be there.
@@ -1800,6 +1941,10 @@ impl Ways<'_, '_> {
         Ok(one.is_some_and(|[one, _]| both == Some([one; 2])))
     }
 
+    fn is_call(&self, touch: &Touch) -> bool {
+        matches!(self.read.program.ops[touch.op as usize], Op::Call { .. })
+    }
+
     /// Whether `touch` writes through what the reader of `object` has.
     fn is_same(
         &mut self,
@@ -1809,8 +1954,13 @@ impl Ways<'_, '_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
         let Some(reader) = object.near else {
-            return Ok(place.sure);
+            return Ok(place.sure());
         };
+        // What the routine of a call changes is read after the call, by a register that it keeps.
+        // The answer rests on that too.
+        if self.is_call(touch) {
+            return Ok(place.values.is_subset(object.values));
+        }
         if self.is_near((place.by, place.by_index, touch.op), reader, meter)? {
             return Ok(true);
         }
@@ -1833,14 +1983,14 @@ impl Ways<'_, '_> {
     fn find(
         &mut self,
         op: usize,
-        base: &Reaching,
+        read: &Reaching,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
         self.room.found.clear();
         self.room.later.clear();
         self.room.through.clear();
-        let near = (!base.values.is_of_the_frame()).then_some(op);
-        let Definitions::One(base) = base.from else {
+        let near = (!read.values.is_of_the_frame()).then_some(op);
+        let Definitions::One(base) = read.from else {
             return Ok(false);
         };
         let has = base;
@@ -1868,6 +2018,7 @@ impl Ways<'_, '_> {
         let mut object = Object {
             base,
             near,
+            values: read.values,
             reader: op,
             framed,
             outside: Cell::new(None),
@@ -2061,7 +2212,10 @@ impl Ways<'_, '_> {
         object: &Object,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
-        let Some(place) = touch.place else {
+        // The routine of a call may also change any other place.
+        let place = touch.place;
+        let place = place.filter(|_| step == Step::Held || !self.is_call(touch));
+        let Some(place) = place else {
             return self.passes(touch.op, step, object, meter);
         };
         let base = self.root(place.base, meter)?;
@@ -2091,20 +2245,20 @@ impl Ways<'_, '_> {
         let is_apart = place.is_apart(from_disp);
         let in_place = base == from
             && match object.near_place {
-                None => place.sure,
+                None => place.sure(),
                 Some(near) => self.is_near((place.by, place.by_index, touch.op), near, meter)?,
             };
         if in_place {
             return Ok(is_apart && (step == Step::Written || place.is_apart(0)));
         }
         if step == Step::Written
-            && place.sure
+            && place.sure()
             && object.earlier.is_some_and(|(earlier, _)| earlier == base)
         {
             return Ok(is_apart);
         }
         let same = match self.loaded(base, meter)? {
-            Some((loaded, sure)) if step == Step::Loaded && place.sure => {
+            Some((loaded, sure)) if step == Step::Loaded && place.sure() => {
                 loaded == (from, from_disp)
                     && match (object.near_place, self.read.op_of(base, meter)?) {
                         (None, _) => sure,
