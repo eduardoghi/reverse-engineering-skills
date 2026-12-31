@@ -2861,11 +2861,12 @@ Samba server doesn't show it, so there the audit entries are lost and not told. 
 file lets extract write it, but the new one only gets what the folder gives, which can open a
 restricted file to others, and the owner, DACL and named streams of the old one are gone. The
 extended attributes of NTFS, the object identifier, the short name and attributes such as archive,
-temporary, offline and pinned aren't kept or can change, and none of this is told. An owner, a SACL or content of the old file that changes right as it is
-replaced is told with status 2, and so is an old file that can't be read again then. The new file is
-in place in both. FAT, exFAT, some network folders and others don't replace a file that is open, so
-there the old file is looked at for the last time right before it is closed, and a change between
-that and the replacement is lost and not told. In a folder that Windows encrypts, a file that isn't
+temporary, offline and pinned aren't kept or can change, and none of this is told. An owner, a
+SACL or content of the old file that changes right as it is replaced is told with status 2, and
+so is an old file that can't be read again then. The new file is in place in both. FAT, exFAT,
+some network folders and others don't replace a file that is open, so there the old file is
+looked at for the last time right before it is closed, and a change between that and the
+replacement is lost and not told. In a folder that Windows encrypts, a file that isn't
 encrypted is refused, since the new one would be.
 
 Nothing is written through a link, a junction, a pipe, a socket, a device or a folder that has

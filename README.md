@@ -615,6 +615,10 @@ that writes there while `extract` runs can still get in the way:
   a file that is open, the window is larger. The old file is looked at for the last time right before it is
   closed, and a change between that and the replacement is lost without a message.
 
+`inno-unpack extract` has a race of its own. It looks at where each folder of the output leads before it
+writes, and a program that puts a link in the place of one after that can have files written elsewhere. So
+extract with it into such a new folder too.
+
 An extraction that is killed, or a loss of power, can leave files in the folder, and so can a failure that
 names the file in its message:
 
@@ -622,8 +626,9 @@ names the file in its message:
   the owner and the ACL that the old file had when the writing began, so it can be open to someone who lost
   access after that.
 
-Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS and network
-folders weren't tested, and FAT and exFAT only were on Windows.
+Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, OneDrive and
+network folders weren't tested, and neither was an extraction killed at the very instant of a replacement.
+FAT, exFAT and ReFS were tested only on virtual disks of Windows.
 
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
