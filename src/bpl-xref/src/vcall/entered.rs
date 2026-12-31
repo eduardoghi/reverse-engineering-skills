@@ -71,8 +71,7 @@ pub(super) fn ask(
     solved: &Solved<'_, '_>,
     ascending: &[usize],
 ) -> Result<Vec<Option<Entry>>, AnalysisError> {
-    let traced = &solved.traced;
-    let sites = &traced.sites;
+    let sites = &solved.traced.sites;
     let mut entries = Vec::new();
     #[cfg(test)]
     if SKIPPED.get() {
@@ -83,11 +82,14 @@ pub(super) fn ask(
     let mut found: Vec<Entry> = Vec::new();
     let mut stop = None;
     let mut ready = |budget: &mut Budget| {
-        let each = LEVEL + 5 * search_work(sites.len());
+        // Each one is found here and again below.
+        let each = LEVEL + 10 * search_work(sites.len());
         budget.work(sites.len() as u64 * each + ascending.len() as u64 * SAID)?;
-        for (_, read) in sites {
-            let facts = read.facts.iter();
-            let known: usize = facts.map(|facts| traced.alternatives(facts).len()).sum();
+        for at in 0..sites.len() {
+            let place = solved.found(at);
+            let facts = place.traced.sites[place.at].1.facts.iter();
+            let known = facts.map(|facts| place.traced.alternatives(facts).len());
+            let known: usize = known.sum();
             budget.work((known * (known + 1) / 2) as u64)?;
         }
         budget.sort(sites.len())?;

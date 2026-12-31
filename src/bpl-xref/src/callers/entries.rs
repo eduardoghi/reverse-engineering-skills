@@ -195,12 +195,17 @@ impl Analysis<'_, '_> {
     ) -> Result<(), AnalysisError> {
         let mut session = std::mem::take(&mut self.callers);
         let mut ways = std::mem::take(&mut session.ways);
-        let kept = session.maps.remove(&function);
+        let paid = self.budget().work(search_work(session.maps.len()));
+        let kept = match paid {
+            Ok(()) => session.maps.remove(&function),
+            Err(_) => None,
+        };
         let is_kept = kept.is_some();
         let mut map = kept.unwrap_or_else(|| std::mem::take(&mut session.map));
-        let read = match is_kept {
-            true => Ok(()),
-            false => self.read_map(&mut map, function),
+        let read = match (paid, is_kept) {
+            (Err(error), _) => Err(error.into()),
+            (Ok(()), true) => Ok(()),
+            (Ok(()), false) => self.read_map(&mut map, function),
         };
         let (mut looked, left) = match read {
             Ok(()) => (Ok(()), sites),
@@ -267,8 +272,11 @@ impl Analysis<'_, '_> {
             let searched = self.ways_into(session, &map.places, bytes, ways);
             // Those of the calls by bytes that are not certain to be one.
             let mut doubted = 0;
-            // Each way was paid for when it was found, and so was the search here.
             for &way in &*ways {
+                let leads = search_work(blocks.len()) + 2 * search_work(sites.len());
+                let searches = 1 + u64::from(way.doubt == Some(Doubt::Inside));
+                let own = search_work(map.own.len());
+                self.budget().work(1 + own + searches * leads)?;
                 let from = way.from.map_or(0, |from| (from.0 - base) as u32);
                 let goes_on = way.kind == WayKind::Called && map.own.binary_search(&from).is_ok();
                 if goes_on {
