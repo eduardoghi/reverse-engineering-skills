@@ -10,6 +10,9 @@ use bpl_xref::cfg::{
 use bpl_xref::code_index::StartEvidence;
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Rva, Va};
 
+#[path = "support/held_addresses.rs"]
+mod held_addresses;
+
 const BASE: u64 = 0x400000;
 const TEXT_RVA: u32 = 0x1000;
 const DATA_RVA: u32 = 0x3000;
@@ -1646,6 +1649,169 @@ fn far_branch_is_recorded_without_following_a_target() {
 }
 
 #[test]
+fn a_far_pointer_into_the_flow_is_not_a_target() {
+    // nop / call far 0x23:0x401000 / jmp far 0x23:0x401001
+    let pointer = |opcode: u8, low: u8| [opcode, low, 0x10, 0x40, 0x00, 0x23, 0x00];
+    let code = [&[0x90], &pointer(0x9a, 0x00)[..], &pointer(0xea, 0x01)].concat();
+    let data = image(&code);
+    let (view, _e, imports, _c, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.calls.len(), 1);
+    assert_eq!(flow.calls[0].target(), None);
+    let far = CallKind::Unresolved(UnresolvedReason::FarBranch);
+    assert_eq!(flow.calls[0].kind, far);
+    assert_eq!(flow.unresolved.len(), 2);
+    for edge in &flow.unresolved {
+        assert_eq!(
+            (edge.reason, edge.target()),
+            (UnresolvedReason::FarBranch, None)
+        );
+    }
+}
+
+/// Where [`beside_a_mov`] puts its code.
+const BESIDE: u32 = 0x1010;
+
+/// `test edx, edx / jne BESIDE / mov edi, 0x90909090 / ret`, with the `mov` at
+/// 0x1004, and `code` at `BESIDE`.
+fn beside_a_mov(code: &[u8]) -> Fixture {
+    let mut fixture = Fixture::new(BASE);
+    fixture.text(TEXT_RVA, &[0xcc; 0x40]);
+    fixture.text(TEXT_RVA, &[0x85, 0xd2, 0x75, 0x0c, 0xbf]);
+    fixture.text(0x1005, &[0x90, 0x90, 0x90, 0x90, 0xc3]);
+    fixture.text(BESIDE, code);
+    fixture
+}
+
+/// Code at `BESIDE` that holds `address`, by its text.
+fn beside_that_hold(address: u32) -> Vec<(&'static str, Vec<u8>)> {
+    let absolute = BASE as u32 + address;
+    let relative = address.wrapping_sub(BESIDE + 5);
+    let mut shapes = held_addresses::holders(absolute);
+    let call = [&[0xe8], &relative.to_le_bytes()[..], &[0xc3]].concat();
+    let far = [&[0xea], &absolute.to_le_bytes()[..], &[0x23, 0x00]].concat();
+    shapes.extend([("call address / ret", call), ("jmp 0x23:address", far)]);
+    shapes
+}
+
+fn inside_instructions(flow: &Snapshot) -> Vec<&UnresolvedEdge> {
+    let inside = |edge: &&UnresolvedEdge| edge.reason == UnresolvedReason::InsideInstruction;
+    flow.unresolved.iter().filter(inside).collect()
+}
+
+#[test]
+fn an_address_inside_an_instruction_leaves_the_flow_in_conflict() {
+    // Each address, and whether it is inside the `test`, the `jne` or the
+    // `mov`. The others start an instruction or are in none.
+    let addresses = [
+        (0x1000, false),
+        (0x1001, true),
+        (0x1002, false),
+        (0x1003, true),
+        (0x1004, false),
+        (0x1005, true),
+        (0x1006, true),
+        (0x1007, true),
+        (0x1008, true),
+        (0x1009, false),
+        (0x100a, false),
+        (0x100f, false),
+        (0x1030, false),
+    ];
+    for (address, inside) in addresses {
+        for (text, code) in beside_that_hold(address) {
+            let data = beside_a_mov(&code).data;
+            let (view, _e, imports, _c, index) = indexes(&data);
+            let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+            check_snapshot(&view, &flow);
+            let found = inside_instructions(&flow);
+            if !inside {
+                assert_eq!(flow.status, FlowStatus::Complete, "{address:x} {text}");
+                assert!(found.is_empty(), "{address:x} {text}");
+                continue;
+            }
+            let conflict = FlowStatus::Partial(PartialReason::StructuralConflict);
+            assert_eq!(flow.status, conflict, "{address:x} {text}");
+            assert_eq!(found.len(), 1, "{address:x} {text}");
+            assert_eq!(found[0].target(), Some(address), "{address:x} {text}");
+            assert!(found[0].site_rva >= BESIDE, "{address:x} {text}");
+            // It stands for the reference that a far pointer leaves. The call
+            // itself says what it is.
+            let far = UnresolvedReason::FarBranch;
+            assert!(flow.unresolved.iter().all(|edge| edge.reason != far));
+            if text == "call 0x23:address / ret" {
+                assert_eq!(flow.calls[0].kind, CallKind::Unresolved(far));
+                assert_eq!(flow.calls[0].target(), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_address_that_a_register_completes_is_not_held() {
+    // 0x401006 is inside the `mov`, and each one adds a register to it. The
+    // address of a table is not an RVA either, which 0x1006 would be.
+    let shapes: [(&str, &[u8], &[u8]); 4] = [
+        ("mov edx, [ebx + address] / ret", &[0x8b, 0x93], &[0xc3]),
+        (
+            "mov edx, [ebx*4 + address] / ret",
+            &[0x8b, 0x14, 0x9d],
+            &[0xc3],
+        ),
+        (
+            "lea edx, [ebx*4 + address] / ret",
+            &[0x8d, 0x14, 0x9d],
+            &[0xc3],
+        ),
+        ("jmp [ebx*4 + address]", &[0xff, 0x24, 0x9d], &[]),
+    ];
+    for (text, before, after) in shapes {
+        for address in [BASE as u32 + 0x1006, 0x1006] {
+            let code = [before, &address.to_le_bytes(), after].concat();
+            let data = beside_a_mov(&code).data;
+            let (view, _e, imports, _c, index) = indexes(&data);
+            let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+            assert!(inside_instructions(&flow).is_empty(), "{address:x} {text}");
+        }
+    }
+}
+
+#[test]
+fn a_jump_to_a_function_inside_an_instruction_leaves_the_flow_in_conflict() {
+    // jmp address, and je address / ret
+    for code in [vec![0xeb, 0xf4], vec![0x74, 0xf4, 0xc3]] {
+        for (start, inside) in [(None, true), (Some(0x1006), true), (Some(0x1004), false)] {
+            let mut fixture = beside_a_mov(&code);
+            if let Some(start) = start {
+                fixture.export("@Unit@Inner$qqrv", start);
+                fixture.text(BESIDE + 1, &[(start.wrapping_sub(BESIDE + 2)) as u8]);
+            }
+            let (view, _e, imports, _c, index) = indexes(&fixture.data);
+            let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+            check_snapshot(&view, &flow);
+            let conflict = FlowStatus::Partial(PartialReason::StructuralConflict);
+            let expected = if inside {
+                conflict
+            } else {
+                FlowStatus::Complete
+            };
+            assert_eq!(flow.status, expected, "{code:x?} {start:x?}");
+            let [edge] = &flow.unresolved[..] else {
+                panic!("one reference expected in {flow:?}");
+            };
+            let reason = if inside {
+                UnresolvedReason::InsideInstruction
+            } else {
+                UnresolvedReason::TargetFunction
+            };
+            let target = start.unwrap_or(0x1006);
+            assert_eq!((edge.reason, edge.target()), (reason, Some(target)));
+        }
+    }
+}
+
+#[test]
 fn interrupt_and_invalid_terminators_do_not_fall_through() {
     for bytes in [vec![0xcc, 0xc3], vec![0x0f, 0x0b, 0xc3]] {
         let data = image(&bytes);
@@ -2819,6 +2985,33 @@ fn inside_instruction_target_is_deferred_when_its_instruction_has_no_block() {
             && edge.target_rva == 0x1006
             && edge.reason == UnresolvedReason::Deferred
     }));
+}
+
+// The same for an address that is no branch target.
+#[test]
+fn a_held_address_is_deferred_when_the_instruction_around_it_has_no_block() {
+    // push 0x401011 / je 0x1010 / nop / ret, and mov edi, 0x90909090 / ret at
+    // 0x1010.
+    let mut text = vec![0x68, 0x11, 0x10, 0x40, 0x00, 0x74, 0x09, 0x90, 0xc3];
+    text.resize(0x10, 0xcc);
+    text.extend_from_slice(&[0xbf, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    let data = image(&text);
+    let blocks = PartialReason::Resource(CfgResource::Blocks);
+    for (max_blocks, status, reason) in [
+        (
+            100,
+            PartialReason::StructuralConflict,
+            UnresolvedReason::InsideInstruction,
+        ),
+        (2, blocks, UnresolvedReason::Deferred),
+    ] {
+        let flow = build_with_max_blocks(&data, max_blocks);
+        assert_eq!(flow.status, FlowStatus::Partial(status));
+        let held = |edge: &&UnresolvedEdge| edge.site_rva == 0x1000;
+        let found: Vec<&UnresolvedEdge> = flow.unresolved.iter().filter(held).collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].target_rva, found[0].reason), (0x1011, reason));
+    }
 }
 
 // Every block quota over overlapping code keeps InsideInstruction targets
