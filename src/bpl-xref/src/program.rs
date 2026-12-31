@@ -123,6 +123,16 @@ listed! {
         /// nothing but paths open, the image itself tells of its start and some path
         /// gets to the jump past no call. Any other jump of such a flow, and its running
         /// into what comes after it, is code that this says does not enter.
+        ///
+        /// An answer of `vcall` names it when code that no exact flow shows may be
+        /// next to a part of the function, or when bytes read as a branch into it and
+        /// are not certain to be that branch. Those bytes may be inside another
+        /// instruction, one of the function too, unless the call is reached from
+        /// there anyway. It also names it when something else has the address of a
+        /// table of the function that leads there, when the image has no
+        /// relocations, where nothing tells an address of the function from a
+        /// number, and when the search of the file for those ways in did not end or
+        /// was not made.
         IndexedOwners = "indexed-owners",
         /// Each call to a routine of the RTL that clears managed values, in a `finally` of the
         /// function that goes on to its epilogue, takes whole variables, from the address given up

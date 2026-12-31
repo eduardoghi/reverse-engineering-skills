@@ -13,6 +13,7 @@ use crate::values::local::LocalQuery;
 
 mod called;
 mod created;
+mod entered;
 mod interfaces;
 mod limits;
 mod places;
@@ -65,7 +66,7 @@ fn ask_within(files: &[&[u8]], sites: &[u32], options: &VcallOptions, budget: &m
             let Ok(facts) = &one.facts else {
                 return Err(traced.text(one.text).to_owned());
             };
-            let answer = Answer::of(traced, lists, at, facts);
+            let answer = Answer::of(&place, facts);
             let rows = answer.lists.iter().flat_map(|list| lists.rows(list));
             let known = |name: &&str| *name == "known-addresses";
             let entered = answer.assumed.names().any(|name| known(&name));
@@ -155,6 +156,12 @@ const RET: Code<'static> = Bytes(&[0xc3]);
 /// `call [ecx]`, of which nothing is known.
 const UNKNOWN_CALL: Code<'static> = Bytes(&[0xff, 0x11]);
 
+/// Keeps what comes next from what the data before it may enter as code, by its end or by the bytes
+/// of a short jump, which may go to one of the 64 bytes before a part.
+fn apart(package: &mut Package) {
+    package.put(&[0xcc; 224]);
+}
+
 /// Adds a function to `package` and returns its start and the last site.
 fn put(package: &mut Package, pieces: &[Code<'_>]) -> (u32, u32) {
     package.align();
@@ -200,6 +207,7 @@ impl App {
             name: b"TObject",
             ..Class::default()
         });
+        apart(&mut package);
         Self {
             package,
             methods,
@@ -697,6 +705,7 @@ fn an_answer_depends_on_no_other_site_and_on_no_lot() {
 /// Whatever the quota, an answer is the whole one or says that it is not.
 #[test]
 fn a_quota_leaves_sites_incomplete_and_never_with_less() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let (file, sites) = many();
     let whole = ask(&[&file], &sites, &VcallOptions::default()).answers;
     let mut counts = std::collections::BTreeSet::new();
@@ -812,10 +821,14 @@ fn a_function_not_proven_the_only_one_is_said_beside_the_level() {
         file, start, site, ..
     } = entered(crate::locate::MAX_CANDIDATES);
     let seen = one(&[&file], site, &VcallOptions::default());
-    assert_eq!((seen.level, seen.missing), ("conditional", vec![]));
+    assert_eq!(
+        (seen.level, seen.missing),
+        ("candidate", vec!["base-definition"])
+    );
     let text = written(&file, &[site], false);
     let level = format!(
-        "    evidence: conditional for executions that enter at 0x{start:08x}; assumes known-addresses\n"
+        "    evidence: candidate for executions that enter at 0x{start:08x}; assumes known-addresses; \
+         missing base-definition\n"
     );
     assert!(text.contains(&level), "{text}");
     let reached = format!(
@@ -1105,6 +1118,7 @@ fn written_and_told(solved: &Solved<'_, '_>, places: &[usize]) -> (u64, u64) {
 /// the first, and nothing is written that was not paid for.
 #[test]
 fn the_work_of_the_budget_may_end_in_any_part() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let Across { library, app, site } = across("lib.bpl");
     let mut app = app;
     let leaf = app.leaf.vmt;
@@ -1136,7 +1150,7 @@ fn the_work_of_the_budget_may_end_in_any_part() {
                     .iter()
                     .map(|&at| {
                         let facts = traced.sites[at].1.facts.as_ref().unwrap();
-                        let answer = Answer::of(traced, lists, at, facts);
+                        let answer = Answer::of(&solved.place(at), facts);
                         let rows = answer.lists.iter().map(|list| lists.rows(list).len());
                         (answer.level, rows.sum::<usize>())
                     })
@@ -1485,10 +1499,11 @@ fn a_copy_of_an_answer_costs_its_bytes_in_either_format() {
         let [(short, text), (long, object)] = extra;
         assert_eq!(short, long);
         let bytes = text.max(object);
-        // 512 bytes for what the lists decide, the name of the module not
-        // given and what sorting the copies and the rows takes.
+        // 512 bytes for what the lists decide, 256 for what enters the function,
+        // the name of the module not given and what sorting the copies and the
+        // rows takes.
         assert!(
-            (bytes..bytes + 200 * 950).contains(&short),
+            (bytes..bytes + 200 * 1210).contains(&short),
             "{short} for {bytes}"
         );
     }
@@ -1920,6 +1935,7 @@ fn constructor(app: &mut App, inner: &[Code<'_>]) -> (u32, u32) {
 /// The code of that function up to its `ret`.
 fn framed<'c>(package: &mut Package, inner: &[Code<'c>]) -> Vec<Code<'c>> {
     let slot = package.import("rtl.bpl", "@System@@ClassCreate$qqrv");
+    apart(package);
     let create = package.put(&[0xff, 0x25]);
     package.pointer(slot);
     let after = package.method();
@@ -2798,7 +2814,7 @@ fn the_costs_of_the_lists_of_a_query() {
                 used.work - before.work,
                 used.memory_bytes - before.memory_bytes,
             ];
-            assert_eq!(spent, [758_379, 47_225]);
+            assert_eq!(spent, [758_611, 47_225]);
             Ok(())
         },
     )
@@ -2903,7 +2919,7 @@ fn the_order_of_the_text_takes_no_more_than_what_was_paid() {
             // The price of the text has it, with three passes more.
             let place = solved.place(places[0]);
             let facts = place.traced.sites[place.at].1.facts.as_ref().unwrap();
-            let answer = Answer::of(place.traced, place.lists, place.at, facts);
+            let answer = Answer::of(&place, facts);
             let [list] = &answer.lists[..] else {
                 panic!("one list")
             };

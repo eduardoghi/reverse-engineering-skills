@@ -2858,12 +2858,39 @@ interface of the files, so such a call has candidates and no target.
   can also be something else that none of the readings above knew. A quota that ends there does the
   same, so this takes nothing from any other answer. `--without declared-types` and `--without
   plain-new-instance` leave it out.
+- The ways to the call past the start of its function are looked for at the end of the run, once for
+  each function that has an answer with targets. They are an export or a published method, the entry
+  point or a TLS callback, a relocated dword with the address and the bytes of a `call`, a `jmp`, a
+  branch with a condition, `loop` or `jecxz` to it. Only what goes on to the call by the edges of the
+  flow counts. A `call` of the function to the instruction after it, by which code gets its own
+  address, does not when the flow goes on there, since the dataflow keeps nothing of the stack past
+  it. One that is certain, as a branch in an exact flow, leaves the answer a `candidate`
+  that lacks `base-definition`, and a step says where it is. The answer names `indexed-owners` when
+  something is not certain:
+  - bytes that no exact flow has are right before a part of the function that goes on to the call.
+    The padding between the two is looked through as for the callers ([Callers](#callers)), and a
+    branch to it is a way to the call too. Nothing falls out of a `jmp` or a `ret` of an exact flow;
+  - bytes read as a branch to it, and it is not certain that they are one, by the same rule as for
+    the callers. They may be inside another instruction, one of the function too. A branch read
+    inside of an instruction of the function that itself goes on to the call adds nothing, since who
+    runs those bytes is already on a path to the call;
+  - a name or a relocated address leads to the bytes right before such a part, which may be data and
+    would run into the part as code;
+  - a relocated dword that is not the operand of the jump of the function has the address of a table
+    of the function that leads to the call;
+  - the image has no relocations, or the exports or the entries of the loader were not all read;
+  - a quota ended the search or came before it, or the search ran into a fixed limit of one flow.
+    The answer keeps its level, `quota` names it and the exit status is 2.
+
+  `--without indexed-owners` does not leave the search out, and an answer that would name it is a
+  `candidate`.
 - An object that the caller keeps in a field of a record of its own stack, or in a variable there,
   and whose address it passes is not followed. The call then has every class with the slot, and
   `missing` says that the type of the object is not known.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
-  `incomplete` there is no list. With any other, the answer holds as it is, and more work could
-  only narrow it. It also names the limit of a single flow (blocks, edges, span, recovery rounds,
+  `incomplete` there is no list. With any other, the answer holds as it is under what it assumes,
+  and more work could narrow it, take a name from it or find that something enters the function past
+  its start. It also names the limit of a single flow (blocks, edges, span, recovery rounds,
   exception depth) that cut the flow of the function of a call, whose level is `unknown`.
 - A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
   is counted on standard error with the limit, and the exit status is 2. Fewer sites in a run do not

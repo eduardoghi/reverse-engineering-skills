@@ -216,6 +216,7 @@ fn the_answers_of_called_starts_depend_on_no_other_site() {
 /// no owner was found only when it was examined whole.
 #[test]
 fn a_quota_of_the_second_examination_takes_no_answer_away() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let (file, sites) = every_kind();
     let mut free = Budget::default();
     let image = PeView::parse(&file, &mut free).unwrap();

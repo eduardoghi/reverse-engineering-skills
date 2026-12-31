@@ -406,6 +406,7 @@ fn the_slot_of_a_class_of_another_module_follows_that_one() {
 /// without an answer, and never with a candidate.
 #[test]
 fn the_relocations_of_another_module_are_read_once() {
+    let _rest = crate::vcall::entered::Skipped::new();
     const ENTRIES: u64 = 20_000;
     let files = |entries| {
         let mut far = Package::new("far.bpl");
@@ -1006,6 +1007,7 @@ fn a_class_by_two_ways_is_listed_once() {
 /// takes the memory of all of them.
 #[test]
 fn the_rows_of_two_classes_are_put_in_order_together() {
+    let _rest = crate::vcall::entered::Skipped::new();
     const CLASSES: usize = 1024;
     let mut app = App::new();
     let cast = app.package.method();
@@ -1300,7 +1302,7 @@ fn a_long_name_is_paid_for_each_time() {
             .lines()
             .find(|line| line.ends_with(" has no slot there"));
         let facts = traced.sites[places[1]].1.facts.as_ref().unwrap();
-        let answer = Answer::of(traced, lists, places[1], facts);
+        let answer = Answer::of(&solved.place(places[1]), facts);
         let [list] = &answer.lists[..] else {
             panic!("{text}")
         };
@@ -1355,6 +1357,7 @@ fn the_search_for_a_module_not_given_is_paid_for() {
 /// lists a quota ends in. The class is of the second file.
 #[test]
 fn a_quota_in_the_lists_writes_nothing_that_is_not_paid_for() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let mut far = Package::new("far.bpl");
     let methods = [(); 2].map(|()| far.method());
     let class = far.class(Class {

@@ -210,6 +210,9 @@ pub enum Unknown {
 /// How far a type may be trusted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypeEvidence {
+    /// The type holds for the flow of the function. Who states something of an
+    /// execution of the program also supposes
+    /// [`Supposition::KnownAddresses`](crate::program::Supposition::KnownAddresses).
     Proven(Basis),
     /// It would be proven if what is missing held.
     Candidate {

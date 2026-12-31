@@ -679,6 +679,7 @@ pub(super) fn each_of(
 /// leaves those that they did not narrow as they were, but for what says so.
 #[test]
 fn a_quota_in_the_callers_leaves_every_first_answer() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let mut made = Passing::new();
     let (start, site) = made.unnamed(&BODY);
     made.passes(made.app.leaf, start);
@@ -981,6 +982,7 @@ fn live_memory_never_leaves_a_caller_out_in_silence() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_costs_of_what_the_callers_pass() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let (file, sites) = partly_known();
     let mut free = Budget::default();
     let image = PeView::parse(&file, &mut free).unwrap();
@@ -997,7 +999,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [76_975, 112_538]);
+    assert_eq!(spent, [76_332, 112_538]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

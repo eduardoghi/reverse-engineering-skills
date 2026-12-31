@@ -526,6 +526,7 @@ fn a_unit_with_dots_is_the_same_in_a_name() {
 #[test]
 fn an_interface_of_another_file_supposes_that_file() {
     let mut made = Made::new("app.bpl");
+    super::apart(&mut made.package);
     let site = made.calls(&takes("", "Lib@IShape"));
     let mut lib = Made::new("lib.bpl");
     let shape = lib.declare("Lib", "IShape", 0, guid(1));
@@ -550,6 +551,7 @@ fn only_the_rows_that_need_a_refused_file_go_away() {
     let own = made.implement("TShape", guid(1), shape, 3);
     let below = made.implement("TSquare", guid(2), square, 3);
     let inherited = made.implement_by_vmt("TRound", guid(2), square);
+    super::apart(&mut made.package);
     let site = made.calls(&takes("", "App@IShape"));
     made.package.export("@$xp$10App@IShape", shape + 4);
     let mut lib = Made::new("lib.bpl");
@@ -657,6 +659,7 @@ fn a_caller_gives_no_interface_when_the_declarations_are_refused() {
 /// that is enough for the first answers they are all there.
 #[test]
 fn a_quota_in_the_interfaces_leaves_every_first_answer() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let (mut made, _) = shapes();
     for number in 0..40 {
         made.declare("App", &format!("IMore{number}"), 0, guid(100 + number));
@@ -849,6 +852,7 @@ fn two_parameters(modifiers: &str) -> (Vec<u8>, [u32; 2]) {
 /// Compares the answers of two files that differ only in what tells the
 /// interface of the first `interfaces` sites, which the second one lacks.
 fn take_nothing<const N: usize>(files: [(Vec<u8>, [u32; N]); 2], interfaces: usize) {
+    let _rest = crate::vcall::entered::Skipped::new();
     let options = VcallOptions::default();
     let run = |view: &PeView<'_>, sites: &[u32; N], limits| {
         let sites = sites.map(|site| Va(site.into()));
@@ -857,7 +861,7 @@ fn take_nothing<const N: usize>(files: [(Vec<u8>, [u32; N]); 2], interfaces: usi
             let each = places.iter().map(|&at| {
                 let place = solved.place(at);
                 let facts = place.traced.sites[place.at].1.facts.unwrap();
-                let level = Answer::of(place.traced, place.lists, place.at, &facts).level;
+                let level = Answer::of(&place, &facts).level;
                 let mut out = Vec::new();
                 write::write(&mut out, solved, &[at], false).unwrap();
                 (
@@ -929,6 +933,7 @@ fn take_nothing<const N: usize>(files: [(Vec<u8>, [u32; N]); 2], interfaces: usi
 /// a quota that ends there leaves the answer that this one has.
 #[test]
 fn the_objects_of_constructors_take_nothing_from_any_other_answer() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let (mut made, leaf, cast) = with_leaf();
     let takes = takes("", "App@IShape");
     // One constructor has the call of its object before that of the interface,
@@ -1237,7 +1242,7 @@ fn prices_of_the_list(file: &[u8], site: u32) -> (u64, u64) {
     let then = |_, solved: &Solved<'_, '_>, places: &[usize]| {
         let place = solved.place(places[0]);
         let facts = place.traced.sites[place.at].1.facts.as_ref().unwrap();
-        let answer = Answer::of(place.traced, place.lists, place.at, facts);
+        let answer = Answer::of(&place, facts);
         let list = answer.lists[0];
         let mut silent = list.clone();
         silent.untied = 0;
@@ -1408,6 +1413,7 @@ fn a_list_without_its_only_class_does_not_say_that_none_implements_it() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_costs_of_the_interfaces() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let [with, without] = ["x", "r"].map(|modifiers| {
         let (file, sites) = five(modifiers, 40);
         let (_, work, memory) = spent(&[&file], &sites, false, Budget::default().limits());
@@ -1415,7 +1421,7 @@ fn the_costs_of_the_interfaces() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [18_672, 60_442]
+        [18_667, 60_442]
     );
 }
 
@@ -1425,6 +1431,7 @@ fn the_costs_of_the_interfaces() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_costs_of_the_objects_of_constructors() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let (mut made, ..) = with_leaf();
     let sites = [(); 8].map(|()| made.constructor("", &[KEPT, TABLE, BY_EDX]));
     let file = made.build();
@@ -1436,7 +1443,7 @@ fn the_costs_of_the_objects_of_constructors() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [84_884, 56_162]
+        [84_920, 56_162]
     );
 }
 
@@ -1593,6 +1600,7 @@ fn a_table_without_a_known_end_is_an_entry_of_the_interface() {
 /// listed, once to be counted and once to be written, in each pass that has it.
 #[test]
 fn an_answer_is_looked_for_as_many_times_as_is_paid() {
+    let _rest = crate::vcall::entered::Skipped::new();
     type Put = fn(&mut Made, Vmt, u32, &str) -> u32;
     let by_caller: Put = |made, leaf, cast, _| {
         let (start, site) = put(&mut made.package, &[TABLE, BY_EDX, RET]);
@@ -1674,6 +1682,7 @@ fn an_answer_is_looked_for_as_many_times_as_is_paid() {
 /// pass pays for both, and asks only the calls that are for it.
 #[test]
 fn each_of_the_last_passes_looks_for_every_call() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let (mut made, ..) = with_leaf();
     let mut sites = Vec::new();
     for _ in 0..8 {

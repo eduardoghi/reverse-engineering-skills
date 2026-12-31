@@ -302,6 +302,7 @@ fn an_object_past_a_variable_that_the_function_clears_keeps_its_class() {
 /// one as it was, but for what says so, and never takes a place for one that has nothing.
 #[test]
 fn a_quota_in_the_frame_leaves_every_first_answer() {
+    let _rest = crate::vcall::entered::Skipped::new();
     // mov [ebp-0Ch], eax and mov eax, [ebp-0Ch]
     let again = [
         Bytes(&[0x89, 0x45, 0xf4]),
@@ -356,6 +357,7 @@ fn a_quota_in_the_frame_leaves_every_first_answer() {
 /// quota for everything else. The site then has its first answer and the quota too.
 #[test]
 fn a_pass_that_ends_with_part_of_the_answers_is_told_in_the_site() {
+    let _rest = crate::vcall::entered::Skipped::new();
     // mov [ebp-0Ch], eax and mov eax, [ebp-0Ch]
     let again = [
         Bytes(&[0x89, 0x45, 0xf4]),
@@ -413,6 +415,7 @@ fn a_pass_that_ends_with_part_of_the_answers_is_told_in_the_site() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_costs_of_the_places_in_the_answers() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let costs = |file: &[u8], site: u32, refused: &[&str]| {
         let without = [refused, &["private-locals"]].concat();
         let [first, whole] = [&without[..], refused].map(|names| {
@@ -440,7 +443,7 @@ fn the_costs_of_the_places_in_the_answers() {
     let file = made.app.package.build();
     let received = [&[][..], &["indexed-owners"]].map(|names| costs(&file, site, names));
     assert_eq!([place, both], [[8670, 27561], [9822, 31230]]);
-    assert_eq!(received, [[14452, 66110], [2560, 16245]]);
+    assert_eq!(received, [[14672, 66110], [2560, 16245]]);
 }
 
 /// A list ends at a place that the dataflow lost, and does not go on to who gave the EBP of the

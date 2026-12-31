@@ -56,10 +56,16 @@
 //! the sites without an owner ([`gained`]). What it answers goes through all of
 //! the above. A quota that ends there leaves such a site incomplete, since an
 //! owner may be hidden.
+//!
+//! What the file shows of the ways to a call past the start of its function is
+//! read after everything else, for the answers that name targets ([`entered`]).
+//! One that is certain takes the targets away. A quota that ends there leaves
+//! the answer, which then rests on `indexed-owners` and names the quota.
 
 use std::io::{self, Write};
 
 use crate::analysis::{Analysis, AnalysisError};
+use crate::callers::Entry;
 use crate::cfg::{CfgLimits, search_work};
 use crate::classes::{ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::{Hypothesis, HypothesisSet};
@@ -74,6 +80,7 @@ use crate::sorting::sort_by_key;
 use crate::types::{self, MissingSet, ObjectReader};
 use crate::{Budget, Error, FileTables, PeView, Va};
 
+mod entered;
 mod flows;
 mod lists;
 mod passed;
@@ -312,6 +319,9 @@ pub struct VcallReport {
     pub incomplete: Cut,
     /// Those with one that what was left unread could have narrowed.
     pub unread: Cut,
+    /// Those with one whose function may be entered past its start, since the
+    /// search for that did not end.
+    pub unentered: Cut,
     /// Those that the flow that a limit of its own cut does not settle. Fewer
     /// sites would not give them more.
     pub limited: Cut,
@@ -465,7 +475,11 @@ impl<'t> Answer<'t> {
         self.lists.iter().map(|list| list.lacking).sum()
     }
 
-    fn of(traced: &'t Trace, lists: &'t Lists<'_, '_>, at: usize, facts: &'t Facts) -> Self {
+    /// The one of `place`, whose facts are `facts`.
+    fn of(place: &Place<'t, '_, '_>, facts: &'t Facts) -> Self {
+        let &Place {
+            traced, lists, at, ..
+        } = place;
         let mut answer = Answer {
             level: Level::Unknown,
             assumed: facts.assumed,
@@ -533,7 +547,30 @@ impl<'t> Answer<'t> {
         } else {
             Level::Candidate
         };
+        if answer.level.has_targets() {
+            answer.enter(place);
+        }
         answer
+    }
+
+    /// Takes in what the file shows of the ways to the call past the start of
+    /// the function.
+    fn enter(&mut self, place: &Place<'_, '_, '_>) {
+        let owners = Assumptions::program(ProgramSet::of(Supposition::IndexedOwners));
+        match place.entry {
+            None | Some(Entry::Closed) => {}
+            Some(Entry::Unexamined | Entry::Unread(_)) => {
+                let refused = owners.without(place.accepted);
+                self.assumed = self.assumed.union(owners.without(refused));
+                self.lacks = self.lacks.refusing(refused);
+            }
+            Some(Entry::Open(_)) => self.lacks = self.lacks.with(Missing::BaseDefinition),
+        }
+        self.level = match self.lacks == Lacks::default() {
+            false => Level::Candidate,
+            true if self.assumed.is_empty() => Level::Proven,
+            true => Level::Conditional,
+        };
     }
 }
 
@@ -547,6 +584,10 @@ struct Place<'t, 's, 'a> {
     told: Option<&'t str>,
     /// The quota that left what may narrow the answer unread.
     unread: Option<Exhaustion>,
+    /// What was found of the ways to the call past the start of its function,
+    /// once that was looked for, in an answer with targets.
+    entry: Option<Entry>,
+    accepted: Assumptions,
 }
 
 /// The answers of a run.
@@ -558,6 +599,10 @@ struct Solved<'s, 'a> {
     /// Those that each of [`LAST`] did, after everything else.
     last: [Option<(Second, Lists<'s, 'a>)>; LAST.len()],
     gained: Option<Owned<'s, 'a>>,
+    /// The ways to each site of the first trace past the start of its function,
+    /// none while they were not looked for ([`entered`]).
+    entries: Vec<Option<Entry>>,
+    accepted: Assumptions,
 }
 
 /// The answers of the sites that only the second examination gives an owner, or
@@ -573,10 +618,19 @@ struct Owned<'s, 'a> {
 impl<'s, 'a> Solved<'s, 'a> {
     /// The best answer for the site at `at` of the first trace.
     fn place<'t>(&'t self, at: usize) -> Place<'t, 's, 'a> {
+        let entry = self.entries.get(at).copied().flatten();
+        Place {
+            entry,
+            ..self.found(at)
+        }
+    }
+
+    /// [`Solved::place`] without the ways to the site.
+    fn found<'t>(&'t self, at: usize) -> Place<'t, 's, 'a> {
         if let Some(gained) = &self.gained
             && let Some(here) = gained::find(&gained.sites, at)
         {
-            return gained.solved.place(here);
+            return gained.solved.found(here);
         }
         let first = Place {
             traced: &self.traced,
@@ -584,6 +638,8 @@ impl<'s, 'a> Solved<'s, 'a> {
             at,
             told: None,
             unread: None,
+            entry: None,
+            accepted: self.accepted,
         };
         let Some(open) = self.traced.sites[at]
             .1
@@ -622,8 +678,7 @@ impl<'s, 'a> Solved<'s, 'a> {
                     traced: &second.trace,
                     lists,
                     at: here,
-                    told: None,
-                    unread: None,
+                    ..first
                 };
                 match better.stopped() {
                     None => return better,
@@ -829,6 +884,8 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
             second: None,
             last: [None, None],
             gained: None,
+            entries: Vec::new(),
+            accepted: self.options.accepted,
         };
         solved.second =
             self.ask_again(analysis, again, &solved.traced, Pass::Others, &asked, stop)?;
@@ -922,6 +979,8 @@ fn solve<T>(
         second: None,
         last: [None, None],
         gained: None,
+        entries: Vec::new(),
+        accepted: options.accepted,
     };
     let mut stop = solved.traced.stop.or(solved.lists.stop());
     let sites = &asked.ascending;
@@ -956,6 +1015,7 @@ fn solve<T>(
                 world.ask_again(&mut analysis, owned, traced, pass, asked, &mut stop)?;
         }
     }
+    solved.entries = entered::ask(&mut analysis, &solved, sites)?;
     drop(analysis);
     let mut report = VcallReport {
         distinct: asked.distinct.len() as u64,
@@ -969,6 +1029,9 @@ fn solve<T>(
         }
         if let Some(cause) = place.unread {
             report.unread.add(site, cause);
+        }
+        if let Some(cause) = entered::unread(place.entry) {
+            report.unentered.add(site, cause);
         }
         if let Some(cause) = place.limit() {
             report.limited.add(site, cause);

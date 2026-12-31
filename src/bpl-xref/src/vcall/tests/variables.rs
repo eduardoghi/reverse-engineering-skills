@@ -799,6 +799,7 @@ fn the_uses_are_not_read_when_the_declarations_are_refused() {
 /// quota that ends there leaves each one as it was, but for what says so.
 #[test]
 fn a_quota_in_the_uses_leaves_every_first_answer() {
+    let _rest = crate::vcall::entered::Skipped::new();
     let mut made = Shapes::new();
     let shape = made.own[SHAPE];
     made.hand(shape);

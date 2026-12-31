@@ -624,14 +624,16 @@ object comes from what the function declares, from its callers, from a
 constructor or from a published field, and the answer says from which. Without
 one, the table may be of any class or interface.
 
-Each answer has one level of evidence. `proven` and `conditional` prove the
-class of the object and name the targets, the second under what it assumes. The
-call goes to one of them for sure only when `open` is empty, that is, when the
-line of the targets does not say that more may exist. `candidate` lists what the
-call may reach, without a proof that it reaches any of it. `unknown` has no
-table to look at, or one of a known class without the slot, and `incomplete` ran
-out of a quota. Every answer is about the executions that enter at the start of
-the function that it names and reach the call. When another function may have the
+Each answer has one level of evidence. `conditional` proves the class of the
+object and names the targets, under what it assumes. No answer is `proven`,
+since every one of those assumes `known-addresses` at least, that nothing which
+the files do not show enters the function or changes what it does. The call goes
+to one of them for sure only when `open` is empty, that is, when the line of the
+targets does not say that more may exist. `candidate` lists what the call may
+reach, without a proof that it reaches any of it. `unknown` has no table to look
+at, or one of a known class without the slot, and `incomplete` ran out of a
+quota. Every answer is about the executions that enter at the start of the
+function that it names and reach the call. When another function may have the
 call too, the answer says why.
 
 Inside a class constructor every answer that says something of the register
@@ -659,8 +661,10 @@ options:
 
 One quota serves all the sites and what is written of them, and those that look
 cheaper are answered first. What only narrows an answer is read after the last
-one. When the quota runs out, the sites left are `incomplete`, or say that not
-all that could narrow them was read, and the status is 2. Ask for those again in
+one, and then the ways into the function past its start, which can take the
+targets of an answer away or make it assume `indexed-owners`. When the quota
+runs out, the sites left are `incomplete`, or say that not all of that was read,
+and the status is 2. Ask for those again in
 more runs, with fewer sites in each. A large file may need it with 100 sites or
 less.
 ";
@@ -1425,7 +1429,7 @@ fn vcall_answer<'a>(
 }
 
 /// What the quotas of a run left without an answer, or with one that more work
-/// could have narrowed.
+/// could have narrowed or taken away.
 fn unanswered(report: &VcallReport) -> Option<String> {
     let cuts = [
         told(report, &report.incomplete, "without an answer", "quota"),
@@ -1433,6 +1437,12 @@ fn unanswered(report: &VcallReport) -> Option<String> {
             report,
             &report.unread,
             "answered without all that could narrow them",
+            "quota",
+        ),
+        told(
+            report,
+            &report.unentered,
+            "answered without all that may enter their functions past the start",
             "quota",
         ),
     ];

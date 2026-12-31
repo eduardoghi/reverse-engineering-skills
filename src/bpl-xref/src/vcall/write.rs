@@ -15,7 +15,7 @@ use std::io::{self, Write};
 
 use super::lists::{List, Lists, Row, Tables};
 use super::trace::{Alternative, Form, Function, Trace, Typing};
-use super::{Answer, Level, Place, Solved};
+use super::{Answer, Assumptions, Level, Place, Solved, entered};
 use crate::case::{exhaustion_text, gap_text};
 use crate::classes::{ClassId, OpenCause};
 use crate::dataflow::Hypothesis;
@@ -98,6 +98,8 @@ pub(super) fn site_bytes(
             at,
             told: None,
             unread: None,
+            entry: None,
+            accepted: Assumptions::ALL,
         };
         object(out, &place)?;
         outside(out, lists, tables)
@@ -370,13 +372,14 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         at,
         told,
         unread,
+        ..
     } = place;
     let (site, one) = &traced.sites[at];
     let Ok(facts) = &one.facts else {
         writeln!(out, "0x{:08x}: {}", site.0, traced.text(one.text))?;
         return Ok(false);
     };
-    let answer = Answer::of(traced, lists, at, facts);
+    let answer = Answer::of(place, facts);
     writeln!(out, "0x{:08x} {}", site.0, traced.text(one.text))?;
     // What the level holds for comes before anything else on its line.
     write!(out, "    evidence: {}", answer.level.as_str())?;
@@ -395,7 +398,8 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
     if !missing.is_empty() {
         write!(out, "; missing {missing}")?;
     }
-    if let Some(cause) = answer.stopped.or(unread) {
+    let unentered = entered::unread(place.entry);
+    if let Some(cause) = answer.stopped.or(unread).or(unentered) {
         write!(out, "; quota {}", exhaustion_text(cause))?;
     }
     writeln!(out)?;
@@ -415,11 +419,22 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
     if unread.is_some() {
         writeln!(out, "    what could narrow the class was not all read")?;
     }
+    if unentered.is_some() {
+        writeln!(
+            out,
+            "    what enters the function past its start was not all looked for"
+        )?;
+    }
     if lists.is_unpaid(at) {
         writeln!(out, "    the methods were not listed")?;
         return Ok(false);
     }
-    for step in traced.steps(facts.steps).chain(told) {
+    let entered = entered::step(place.entry);
+    for step in traced
+        .steps(facts.steps)
+        .chain(told)
+        .chain(entered.as_deref())
+    {
         writeln!(out, "    {step}")?;
     }
     let mut alternatives = traced.alternatives(facts).iter().peekable();
@@ -810,6 +825,7 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
         at,
         told,
         unread,
+        ..
     } = place;
     let (site, one) = &traced.sites[at];
     let text = traced.text(one.text);
@@ -819,7 +835,7 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
         quoted(out, text)?;
         return write!(out, "\n }}");
     };
-    let answer = Answer::of(traced, lists, at, facts);
+    let answer = Answer::of(place, facts);
     key(out, "call")?;
     quoted(out, &format!("0x{:08x} {text}", site.0))?;
     key(out, "evidence")?;
@@ -881,6 +897,8 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
     let own = alternatives.filter(|one| last.replace(one.steps) != Some(one.steps));
     let steps = steps.chain(own.flat_map(|one| traced.steps(one.steps)));
     let steps = steps.chain(told.filter(|_| paid));
+    let entered = entered::step(place.entry);
+    let steps = steps.chain(entered.as_deref());
     key(out, "steps")?;
     strings(out, steps)?;
     let targets = answer.level.has_targets();
@@ -897,7 +915,8 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
     key(out, "without_slot")?;
     write!(out, "{}", answer.lacking())?;
     key(out, "quota")?;
-    match answer.stopped.or(unread).or(facts.limit) {
+    let unentered = entered::unread(place.entry);
+    match answer.stopped.or(unread).or(unentered).or(facts.limit) {
         None => write!(out, "null")?,
         Some(cause) => quoted(out, &exhaustion_text(cause))?,
     }

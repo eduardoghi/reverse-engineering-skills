@@ -283,3 +283,97 @@ fn a_quota_and_a_limit_of_one_call_are_both_told() {
     assert_eq!(json.matches(&named(quota)).count(), copies.len());
     assert!(!json.contains(&named(limit)));
 }
+
+/// The search for who enters past the start reads the flow of another function that a limit cuts.
+/// Only the calls that it may enter are not known, and each one gets what it gets alone. A jump
+/// that the limit left unread is not told from the others of the same part.
+#[test]
+fn a_flow_that_a_limit_cut_leaves_the_calls_that_it_may_enter_unread() {
+    // test ecx, ecx; je over the first call and a ret; or a nop
+    let (over, ret) = (&[0x85, 0xc9, 0x74, 9][..], &[0xc3][..]);
+    for (opcode, before, between) in [
+        (0xe8, &[][..], &[0x90][..]),
+        (0xe8, over, ret),
+        (0xe9, over, ret),
+    ] {
+        let mut app = App::new();
+        let load = Address(0xba, app.leaf.vmt);
+        let pieces = [
+            Bytes(before),
+            load,
+            BY_EDX,
+            Bytes(between),
+            load,
+            BY_EDX,
+            RET,
+        ];
+        let (_, second) = app.function(&pieces);
+        let first = second - 9;
+        app.package.align();
+        let other = app.package.here();
+        app.package.export("@App@Long$qqrv", other);
+        pass(&mut app.package, 0, CfgResource::Blocks);
+        app.package.put(&[opcode]);
+        let after = app.package.here() + 4;
+        app.package.dword(second.wrapping_sub(after));
+        app.package.put(&[0xc3]);
+        let file = built(app);
+        let read = |sites: &[u32]| {
+            let run = ask_within(&[&file], sites, &VcallOptions::default(), &mut enough());
+            let levels = run.answers.into_iter().map(|answer| {
+                let answer = answer.unwrap();
+                (answer.level, answer.assumed.contains(&"indexed-owners"))
+            });
+            (levels.collect::<Vec<_>>(), run.report.unentered)
+        };
+        let (levels, unread) = read(&[first, second]);
+        assert_eq!(
+            levels,
+            [("conditional", false), ("conditional", true)],
+            "{opcode:x}"
+        );
+        assert_eq!(
+            (unread.sites, unread.quotas[0].0),
+            (1, Exhaustion::Cfg(CfgResource::Blocks))
+        );
+        for (at, site) in [first, second].into_iter().enumerate() {
+            let (alone, unread) = read(&[site]);
+            assert_eq!(
+                (alone[0], unread.sites),
+                (levels[at], at as u64),
+                "{opcode:x}"
+            );
+        }
+    }
+}
+
+/// What else is not certain of another call, as the bytes of a jump that no flow has, is no
+/// matter of the limit.
+#[test]
+fn the_limit_of_a_flow_is_not_told_of_a_call_that_only_other_bytes_may_enter() {
+    let mut app = App::new();
+    let load = Address(0xba, app.leaf.vmt);
+    let (_, second) = app.function(&[load, BY_EDX, load, BY_EDX, RET]);
+    let first = second - 8;
+    let put = |app: &mut App, opcode, to: u32| {
+        app.package.put(&[opcode]);
+        let after = app.package.here() + 4;
+        app.package.dword(to.wrapping_sub(after));
+    };
+    put(&mut app, 0xe9, first);
+    app.package.align();
+    let other = app.package.here();
+    app.package.export("@App@Long$qqrv", other);
+    pass(&mut app.package, 0, CfgResource::Blocks);
+    put(&mut app, 0xe8, second);
+    app.package.put(&[0xc3]);
+    let file = built(app);
+    let options = VcallOptions::default();
+    let run = ask_within(&[&file], &[first, second], &options, &mut enough());
+    for answer in run.answers {
+        let answer = answer.unwrap();
+        assert_eq!(answer.level, "conditional");
+        assert!(answer.assumed.contains(&"indexed-owners"));
+    }
+    assert_eq!(run.report.unentered.sites, 1);
+}

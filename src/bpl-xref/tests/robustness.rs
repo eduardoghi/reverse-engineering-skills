@@ -769,8 +769,8 @@ struct Answer {
     text: String,
     rank: u8,
     rows: BTreeSet<String>,
-    /// Whether it has a level and still names a quota, which left the callers
-    /// of the function unread.
+    /// Whether it has a level and still names a quota, which left unread the
+    /// callers of the function or what enters it past its start.
     unread: bool,
 }
 
@@ -900,13 +900,20 @@ fn mutants_of_class_images_keep_vcall_honest() {
                 if let Some(report) = &report {
                     let answers = Answer::all(&String::from_utf8_lossy(&out));
                     let cuts = [
-                        (&report.incomplete, answers.iter().any(|a| a.rank == 0)),
-                        (&report.unread, answers.iter().any(|a| a.unread)),
+                        (
+                            &[&report.incomplete][..],
+                            answers.iter().any(|a| a.rank == 0),
+                        ),
+                        (
+                            &[&report.unread, &report.unentered],
+                            answers.iter().any(|a| a.unread),
+                        ),
                     ];
-                    if cuts
-                        .iter()
-                        .any(|&(cut, told)| [cut.sites > 0, cut.lowest.is_some()] != [told; 2])
-                    {
+                    if cuts.iter().any(|(cuts, told)| {
+                        let sites = cuts.iter().any(|cut| cut.sites > 0);
+                        let lowest = cuts.iter().any(|cut| cut.lowest.is_some());
+                        [sites, lowest] != [*told; 2]
+                    }) {
                         broken.push("a status that the sites do not give".to_owned());
                     }
                 }
@@ -949,9 +956,12 @@ fn mutants_of_class_images_keep_vcall_honest() {
                     found.push(format!("another count of answers under {caps:?}"));
                 }
                 for (full, limited) in full.iter().zip(&limited) {
-                    // Callers left unread only leave an answer as wide as it was.
+                    // Callers left unread only leave an answer as wide as it was, and
+                    // a way into the function that was not looked for denies nothing.
+                    let undenied = limited.text.contains("indexed-owners")
+                        && full.text.contains("base-definition");
                     let wider = limited.unread
-                        && limited.rank <= full.rank
+                        && (limited.rank <= full.rank || undenied)
                         && limited.rows.is_superset(&full.rows);
                     if full.text != limited.text && limited.rank != 0 && !wider {
                         found.push(format!(

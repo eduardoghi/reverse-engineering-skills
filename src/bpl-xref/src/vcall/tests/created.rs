@@ -172,6 +172,7 @@ fn a_way_around_the_test_of_the_flag_may_bring_a_class() {
 /// other pass. Nothing is asked when what the class of the object rests on is refused.
 #[test]
 fn what_may_be_the_object_or_something_else_is_asked_once_more() {
+    let _rest = crate::vcall::entered::Skipped::new();
     // The two get to one load of the table, or each one to its own.
     for apart in [false, true] {
         let mut made = Passing::new();

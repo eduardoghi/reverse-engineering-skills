@@ -42,9 +42,11 @@ use crate::x86::{FlowControl, Instruction};
 use crate::xref::ReferenceSource;
 use crate::{Budget, Error, PeView, Rva, Va};
 
+mod entries;
 mod received;
 #[cfg(test)]
 mod ways_tests;
+pub(crate) use entries::Entry;
 pub use received::{Param, Part, Passed, Received, ReceivedState};
 
 /// What a closed list of callers supposes.
