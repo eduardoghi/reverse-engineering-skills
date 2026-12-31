@@ -438,13 +438,19 @@ fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
     (read, write)
 }
 
-/// Extracts after `trap` into a folder with files of the user. The program is stopped in the middle
-/// of the second file, gets the signals and goes on. With `unread`, its stderr is a pipe that nobody
-/// reads.
+/// Extracts after `trap` into a folder with files of the user, to which `add` puts more. The
+/// program is stopped in the middle of the second file, gets the signals and goes on. With `unread`,
+/// its stderr is a pipe that nobody reads.
 #[cfg(target_os = "linux")]
 // Clippy only lets a test panic.
 #[allow(clippy::panic)]
-fn signalled(test: &str, trap: &str, signals: &[&str], unread: bool) -> Left {
+fn signalled(
+    test: &str,
+    trap: &str,
+    signals: &[&str],
+    unread: bool,
+    add: fn(&std::path::Path),
+) -> Left {
     use std::io::Write;
     use std::os::unix::fs::FileExt;
     let folder = folder(test);
@@ -465,6 +471,7 @@ fn signalled(test: &str, trap: &str, signals: &[&str], unread: bool) -> Left {
         fs::create_dir(&out).unwrap();
         fs::write(out.join("user.txt"), "mine").unwrap();
         fs::write(out.join("last"), "old").unwrap();
+        add(&out);
         let full = unread.then(full_pipe);
         let (reader, stderr) = match full {
             Some((reader, writer)) => (Some(reader), writer.into()),
@@ -555,7 +562,10 @@ fn an_interruption_that_the_caller_does_not_ignore_leaves_no_cut_file() {
         ("", &["-HUP"]),
         ("", &["-INT", "-TERM", "-HUP"]),
     ];
-    let done = cases.map(|(trap, signals)| (trap, signals, signalled("cut", trap, signals, false)));
+    let done = cases.map(|(trap, signals)| {
+        let left = signalled("cut", trap, signals, false, |_| {});
+        (trap, signals, left)
+    });
     assert_eq!(
         done,
         cases.map(|(trap, signals)| (trap, signals, expected(true)))
@@ -567,7 +577,8 @@ fn an_interruption_that_the_caller_does_not_ignore_leaves_no_cut_file() {
 fn an_interruption_that_the_caller_ignores_changes_nothing() {
     for signal in ["INT", "TERM", "HUP"] {
         let trap = format!("trap '' {signal};");
-        let done = signalled("ignored", &trap, &[&format!("-{signal}")], false);
+        let sent = format!("-{signal}");
+        let done = signalled("ignored", &trap, &[&sent], false, |_| {});
         assert_eq!(done, expected(false), "{signal}");
     }
 }
@@ -576,9 +587,116 @@ fn an_interruption_that_the_caller_ignores_changes_nothing() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_interruption_ends_the_program_even_if_nothing_takes_its_message() {
-    let done = signalled("unread", "trap '' HUP;", &["-TERM"], true);
+    let done = signalled("unread", "trap '' HUP;", &["-TERM"], true, |_| {});
     let (code, _, files) = expected(true);
     assert_eq!(done, (code, false, files));
+}
+
+/// The first file goes to a device, and the signals are held again for the one after it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_after_a_device_is_not_left_cut() {
+    let done = signalled("device", "trap '' HUP;", &["-TERM"], false, |out| {
+        std::os::unix::fs::symlink("/dev/null", out.join("first")).unwrap();
+    });
+    let (code, said, mut files) = expected(true);
+    // The size of the link itself.
+    files[0].1 = "/dev/null".len() as u64;
+    assert_eq!(done, (code, said, files));
+}
+
+/// A read lease on a file, so that who opens it to write waits until this is dropped. Rust has no
+/// safe call that takes one.
+#[cfg(target_os = "linux")]
+struct Lease(Running);
+
+#[cfg(target_os = "linux")]
+impl Lease {
+    fn new(path: &std::path::Path) -> Self {
+        use std::io::BufRead;
+        // The kernel sends SIGIO to the holder when someone waits. It can't give a lease while another
+        // program has the file open to write, as a test that starts one can for a moment.
+        const HOLD: &str = "
+import fcntl, os, signal, sys, time
+signal.signal(signal.SIGIO, signal.SIG_IGN)
+file = os.open(sys.argv[1], os.O_RDONLY)
+for attempt in range(1000):
+    try:
+        fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        break
+    except BlockingIOError:
+        time.sleep(0.01)
+else:
+    sys.exit('no lease')
+print(flush=True)
+sys.stdin.read()
+";
+        let mut holder = Command::new("python3");
+        holder.args(["-I", "-B", "-c", HOLD]).arg(path);
+        holder
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut holder = Running(holder.spawn().unwrap());
+        let mut line = String::new();
+        let out = holder.0.stdout.take().unwrap();
+        std::io::BufReader::new(out).read_line(&mut line).unwrap();
+        assert_eq!(line, "\n", "no lease on {}", path.display());
+        Self(holder)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // The holder ends at the end of its input, and the lease with it.
+        drop(self.0.0.stdin.take());
+        let _ = self.0.0.wait();
+    }
+}
+
+/// The signal comes while the last file, which is empty, is being opened, so no check of the copy
+/// comes after it. It doesn't come again, and is found when the signals are released.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interruption_during_the_last_file_is_not_forgotten() {
+    use std::io::Read;
+    for (trap, code) in [("", 0), ("trap '' HUP;", 130)] {
+        let folder = folder("last-file");
+        let file = folder.join("a.dpm");
+        fs::write(&file, archive(&[("first", b"data"), ("last", b"")])).unwrap();
+        let out = folder.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("last"), "old").unwrap();
+        let lease = Lease::new(&out.join("last"));
+        let mut command = shell(trap);
+        command.arg("extract").args([&file, &out]);
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = Running(command.spawn().unwrap());
+        let wchan = format!("/proc/{}/wchan", child.0.id());
+        let is_waiting = || fs::read_to_string(&wchan).is_ok_and(|at| at.contains("break_lease"));
+        assert_eq!(wait_until(&mut child.0, is_waiting), None, "{trap}");
+        send("-TERM", child.0.id());
+        drop(lease);
+        let status = wait_until(&mut child.0, || false).unwrap();
+        let (mut printed, mut complained) = (String::new(), String::new());
+        let pipe = child.0.stdout.as_mut().unwrap();
+        pipe.read_to_string(&mut printed).unwrap();
+        let pipe = child.0.stderr.as_mut().unwrap();
+        pipe.read_to_string(&mut complained).unwrap();
+        assert_eq!(status.code(), Some(code), "{trap} {complained}");
+        let is_interrupted = code == 130;
+        assert_eq!(printed.is_empty(), is_interrupted, "{trap} {printed}");
+        let expected = if is_interrupted {
+            "hsp-unpack: interrupted\n"
+        } else {
+            ""
+        };
+        assert_eq!(complained, expected, "{trap}");
+        assert_eq!(fs::read(out.join("first")).unwrap(), b"data");
+        assert_eq!(fs::read(out.join("last")).unwrap(), b"");
+    }
 }
 
 /// Where the program waits for someone to take what it writes.
