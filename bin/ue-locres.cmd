@@ -1,6 +1,6 @@
 @echo off
 rem Runs ue-locres on cmd and PowerShell. See src\native\launch.cmd.
-setlocal DisableDelayedExpansion
+setlocal EnableExtensions DisableDelayedExpansion
 set "native_tool=ue-locres"
 set "native_default=rust-or-python"
 set "native_backend=%UE_LOCRES_BACKEND%"

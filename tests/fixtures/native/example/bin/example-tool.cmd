@@ -1,6 +1,6 @@
 @echo off
 rem Runs example-tool on cmd and PowerShell. See src\native\launch.cmd.
-setlocal DisableDelayedExpansion
+setlocal EnableExtensions DisableDelayedExpansion
 set "native_tool=example-tool"
 set "native_default=rust"
 set "native_backend=%EXAMPLE_TOOL_BACKEND%"
