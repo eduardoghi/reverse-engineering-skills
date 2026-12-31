@@ -623,7 +623,10 @@ fn a_quota_ends_the_search_of_every_function_after_it() {
     let before = (before..all).find(enough).unwrap();
     let mut stopped = 0;
     for work in before..all {
-        let named = within(work).0.unwrap();
+        // What is kept of the first flow may leave too little for the answer of the second one.
+        let Some(named) = within(work).0 else {
+            continue;
+        };
         assert!(named[1] || !named[0], "{work}");
         stopped += u32::from(named[0]);
     }

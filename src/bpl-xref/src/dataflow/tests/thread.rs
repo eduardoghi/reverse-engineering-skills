@@ -309,6 +309,7 @@ fn walked(top: &[&[u8]], callee: bool) -> Value {
     for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
         let mut cx = Cx {
             summaries: &program.summaries,
+            changes: &program.changes,
             keys: &fixpoint.keys,
             arena: Arena::Reading(&sets),
             pay: &mut |_| Ok(()),

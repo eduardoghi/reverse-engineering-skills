@@ -163,6 +163,7 @@ impl Replaced {
             let mut cx = Cx {
                 summaries,
                 keys,
+                changes: &program.changes,
                 arena: Arena::Reading(sets),
                 pay: &mut pay,
                 ranks: None,

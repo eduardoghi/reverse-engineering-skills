@@ -48,7 +48,7 @@ use crate::dataflow::defs::{self, Asked, DEFINITIONS, DefSite, Defined, Definiti
 use crate::dataflow::domain::{ESP, GPRS, Gpr, Part};
 use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
 use crate::dataflow::points::Located;
-use crate::dataflow::solve::{self, Meter, Program, VisitOrder};
+use crate::dataflow::solve::{self, Meter, Program, VisitOrder, argument_bit, changed_at};
 use crate::dataflow::state::{defer, spend};
 use crate::dataflow::transfer::{Op, Src};
 use crate::locate::Exhaustion;
@@ -513,6 +513,8 @@ struct Point<'s> {
     wanders: bool,
     /// What the areas that the function clears rest on.
     cleanup: HypothesisSet,
+    /// The arguments that the operation changes, as [`solve::Changes`] has them.
+    changed: u32,
 }
 
 impl Point<'_> {
@@ -581,6 +583,9 @@ impl Point<'_> {
                     regs,
                     ..
                 } => {
+                    if argument_bit(position, 4) & self.changed != 0 {
+                        return Change::Define(0, own);
+                    }
                     let through = regs != 0 && argument(position);
                     let own = own.assuming(Hypothesis::PrivateFrame);
                     Change::Keep(if through {
@@ -766,6 +771,10 @@ impl Loads {
                         given,
                         wanders: frame.wanders,
                         cleanup: frame.pass.cleanup_hypotheses(),
+                        changed: match program.changes.is_empty() {
+                            true => 0,
+                            false => changed_at(&program.changes, program.sites[step.op as usize]),
+                        },
                     };
                     let id = operation(blocks, step.op);
                     for event in step.events {

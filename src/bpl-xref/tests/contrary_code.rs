@@ -5,7 +5,7 @@
 
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::CfgResource;
-use bpl_xref::dataflow::{DegradeCause, EBP, EBX, Gpr, Hypothesis};
+use bpl_xref::dataflow::{DegradeCause, EBP, EBX, ESI, Gpr, Hypothesis};
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::values::{Evidence, Location, Point, Value, ValueAnswer, ValueQuery};
 use bpl_xref::{Budget, PeView, Va};
@@ -455,4 +455,32 @@ fn an_address_below_the_stack_pointer_refuses_the_function() {
         let value = answer.hint().map(|(value, ..)| value);
         assert_eq!(value, Some(&Value::Const(1)), "{name}: {answer:?}");
     }
+}
+
+/// The function calls itself with the address of an argument of that call, writes through it and
+/// uses that argument.
+#[test]
+fn an_argument_whose_address_a_register_gives_has_no_value() {
+    // `lea edx, [esp+at]` goes before the call of the function to itself.
+    let itself = |at: u8, uses: bool| {
+        let mut code = Code::default();
+        // push ebp; mov ebp, esp; push esi; mov dword ptr [edx], 5
+        code.place("start");
+        code.put(&[0x55, 0x8b, 0xec, 0x56, 0xc7, 2, 5, 0, 0, 0]);
+        if uses {
+            // mov esi, [ebp+8]
+            code.put(&[0x8b, 0x75, 8]);
+        }
+        // push 1; lea edx, [esp+at]
+        code.place("used").put(&[0x6a, 1, 0x8d, 0x54, 0x24, at]);
+        // pop esi; pop ebp; ret 4
+        code.call("start").put(&[0x5e, 0x5d, 0xc2, 4, 0]);
+        let answer = ask(&mut code, "used", ESI);
+        let value = answer.hint().map(|(value, ..)| value);
+        !matches!(value, None | Some(Value::Top(_)))
+    };
+    assert!(!itself(0, true));
+    assert!(itself(0, false));
+    // The word above the argument, where the function keeps ESI.
+    assert!(itself(4, true));
 }

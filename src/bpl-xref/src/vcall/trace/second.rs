@@ -313,13 +313,13 @@ impl Second {
                 *needs = other;
             }
         }
-        let mut wanted: Vec<(Va, Param)> = Vec::new();
+        let mut wanted: Vec<(Va, Option<Param>)> = Vec::new();
         for (one, needs) in asked.iter().zip(&needs) {
             let Needs::Callers(params) = needs else {
                 continue;
             };
             for param in params.iter() {
-                let pair = (one.function, param);
+                let pair = (one.function, Some(param));
                 analysis.budget().push(&mut wanted, pair)?;
             }
         }

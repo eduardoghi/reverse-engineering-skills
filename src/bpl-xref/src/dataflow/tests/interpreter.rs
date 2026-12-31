@@ -1830,6 +1830,7 @@ fn check_fixpoint(
                 }
                 let mut cx = Cx {
                     summaries: &program.summaries,
+                    changes: &program.changes,
                     keys,
                     arena: Arena::Reading(sets),
                     pay: &mut |_| Ok(()),

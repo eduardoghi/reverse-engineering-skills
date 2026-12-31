@@ -35,6 +35,7 @@ fn solve_sample(program: &Program, sets: &mut Sets) -> Fixpoint {
 fn solved<'a>(program: &'a Program, fixpoint: &'a Fixpoint, sets: &'a Sets) -> Solved<'a> {
     Solved {
         summaries: &program.summaries,
+        changes: &program.changes,
         states: &fixpoint.entry,
         keys: &fixpoint.keys,
         sets,

@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::super::{Missing, TypeAnswer};
 use super::{Role, Through};
-use crate::dataflow::Gpr;
+use crate::dataflow::{Gpr, Pointed};
 use crate::images::ImageVa;
 use crate::{Budget, Result, Va};
 
@@ -132,6 +132,9 @@ pub struct Passed {
     pub first: Option<Va>,
     /// The variables of other modules that part of its type comes from.
     pub through: Option<Through>,
+    /// The addresses of its frame that one of them gives the routine. Only the question that is for
+    /// ESP asks them all.
+    pub(crate) given: Pointed,
 }
 
 impl Passed {

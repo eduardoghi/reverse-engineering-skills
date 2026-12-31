@@ -89,6 +89,7 @@ fn frame_sample(random: &mut Random) -> Sample {
 fn events_of(sample: &Sample, fixpoint: &Fixpoint, sets: &Sets) -> Events {
     let solved = Solved {
         summaries: &sample.program.summaries,
+        changes: &sample.program.changes,
         states: &fixpoint.entry,
         keys: &fixpoint.keys,
         sets,
@@ -576,6 +577,7 @@ fn the_events_tell_what_the_transfer_does_to_the_positions() {
         let keys = &fixpoint.keys;
         let mut cx = Cx {
             summaries: &program.summaries,
+            changes: &program.changes,
             keys,
             arena: Arena::Reading(&sets),
             pay: &mut |_| Ok(()),

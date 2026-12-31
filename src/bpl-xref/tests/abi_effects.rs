@@ -3887,7 +3887,7 @@ fn a_body_that_changes_to_another_stack_by_ebp_or_by_a_known_place_gives_back_no
     let mut pe = Pe::new();
     pe.code(CALLEE, &own);
     caller(&mut pe, &[CALLEE]);
-    assert_eq!(effects_and_work(&pe.build(), generous()).2, 3740);
+    assert_eq!(effects_and_work(&pe.build(), generous()).2, 3746);
 }
 
 /// What goes into a value that the domain does not follow, by each operand that can bring it.

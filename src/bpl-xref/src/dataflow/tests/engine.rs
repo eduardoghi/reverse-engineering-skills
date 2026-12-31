@@ -666,6 +666,7 @@ fn every_register(flow: &Flow) -> DefinitionBuffers {
     DefinitionBuffers {
         located: vec![points::Located::Absent; vas.len()],
         found: vec![None; asked.len()],
+        given: Vec::new(),
         loads: Vec::with_capacity(most_loads(asked.len())),
         follow: true,
         vas,

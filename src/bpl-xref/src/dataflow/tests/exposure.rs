@@ -196,6 +196,7 @@ impl<'s> Solution<'s> {
     fn solved(&self) -> Solved<'_> {
         Solved {
             summaries: &self.sample.program.summaries,
+            changes: &self.sample.program.changes,
             states: &self.fixpoint.entry,
             keys: &self.fixpoint.keys,
             sets: &self.sets,

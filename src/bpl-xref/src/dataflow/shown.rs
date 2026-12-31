@@ -76,6 +76,7 @@ pub(super) fn walk(
     let mut cx = Cx {
         summaries: &program.summaries,
         keys: &fixpoint.keys,
+        changes: &program.changes,
         arena: Arena::Reading(sets),
         pay: &mut pay,
         ranks: None,

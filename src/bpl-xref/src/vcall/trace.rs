@@ -614,7 +614,6 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         analysis: &mut Analysis<'a, '_>,
         asked: &mut [Asked],
     ) -> Result<Option<Exhaustion>, AnalysisError> {
-        let mut stop = None;
         analysis.budget().sort(asked.len())?;
         sort_by_key(asked, analysis.budget(), |one| (one.function, one.site))?;
         analysis.budget().work(asked.len() as u64)?;
@@ -637,7 +636,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         };
         let mut reader = FlowReader::new(objects, queries.len(), analysis.budget())?;
         analysis.traces(&queries, &mut reader)?;
-        let flows = reader.flows;
+        let mut flows = reader.flows;
+        let mut stop = super::passed::deny(analysis, objects, &mut flows)?;
         let mut kept = None;
         for (one, asked) in asked.iter().zip(queries.as_chunks::<2>().0) {
             analysis.budget().work(1)?;

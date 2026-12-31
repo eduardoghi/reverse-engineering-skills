@@ -385,6 +385,7 @@ pub(crate) struct Solved<'a> {
     /// The entry state of each block.
     pub states: &'a [State],
     pub keys: &'a Keys,
+    pub changes: &'a [(u32, u32)],
     pub sets: &'a Sets,
 }
 
@@ -394,6 +395,7 @@ impl<'a> Solved<'a> {
             summaries: &solution.summaries,
             states: &solution.states,
             keys: &solution.keys,
+            changes: &solution.changes,
             sets: &solution.sets,
         }
     }
@@ -414,6 +416,7 @@ pub(crate) fn read(
         summaries,
         states,
         keys,
+        changes,
         sets,
     } = solved;
     let room = room(program, states);
@@ -443,6 +446,7 @@ pub(crate) fn read(
             let mut cx = Cx {
                 summaries,
                 keys,
+                changes,
                 arena: Arena::Reading(sets),
                 pay: &mut pay,
                 ranks: ranks.as_ref(),

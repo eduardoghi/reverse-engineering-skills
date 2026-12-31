@@ -68,6 +68,7 @@
 //! is linear and has no fixed point, so it is charged to the session alone. A flow whose
 //! definitions are within the ceiling never loses them for the loads.
 
+mod changers;
 mod close;
 
 use std::cmp::Reverse;
@@ -78,7 +79,7 @@ use super::effects::{CallEffects, CallFlow, CallSummary, UNKNOWN_CALL};
 use super::frame::events::Noting;
 use super::hypotheses::HypothesisSet;
 use super::points::{Finder, Located, locate_work};
-use super::solve::{self, Meter, Program, VisitOrder};
+use super::solve::{self, Meter, Pointed, Program, VisitOrder};
 use super::state::spend;
 use super::transfer::{BinOp, Mem, NO_REG, Op, Segment, Src, View};
 use super::{FlowMeter, Observe, Solution, Stop};
@@ -919,6 +920,8 @@ pub(crate) struct DefinitionBuffers {
     pub(crate) located: Vec<Located>,
     pub(crate) asked: Vec<Asked>,
     pub(crate) found: Vec<Option<Defined>>,
+    /// For a list, what [`Solution::given_at`] says of the point of each query.
+    pub(crate) given: Vec<Pointed>,
     /// Whether the loads among the definitions are followed, and those of the pass.
     pub(crate) follow: bool,
     pub(crate) loads: Vec<Loaded>,
@@ -1006,7 +1009,8 @@ impl Solution {
             _ => super::program(&mut meter, image, flow, &applied, instructions, &mut noting),
         };
         let notes = noting.notes;
-        let run = decoded.and_then(|program| {
+        let run = decoded.and_then(|mut program| {
+            program.changes.clone_from(&self.changes);
             let solved = solve_definitions(
                 &program,
                 &program.summaries,

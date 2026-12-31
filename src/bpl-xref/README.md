@@ -3246,7 +3246,11 @@ changes no position. Any other store through `fs:`, and every access through
 `gs:`, whose segment is flat on a 64-bit Windows, may reach any position.
 Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
-the incoming arguments under `NoAlias`. Positions left below ESP become unknown. Which ones those are
+the incoming arguments under `NoAlias`. A function that calls itself with the
+address of an argument of that call, and writes through it, has no value where
+one would list `NoAlias`, and the search of `vcall` in the callers compares that
+address with the arguments that the type rests on. It tells apart the addresses
+from 32 bytes below the first argument to 92 above it. Positions left below ESP become unknown. Which ones those are
 rests on the hypotheses of ESP, and the value of a position that stays does
 not list them. If the real ESP is above it, only the system writes there on
 its own, for an exception or an asynchronous call, since the next `push` or

@@ -124,6 +124,7 @@ pub(crate) use solve::Program;
 pub(crate) use solve::STEP_WORK;
 #[cfg(test)]
 pub(crate) use solve::xorshift;
+pub(crate) use solve::{Pointed, Through};
 /// Work that the replays for the points charged for the positions so far in this thread.
 #[cfg(test)]
 pub(crate) fn replayed() -> u64 {
@@ -321,6 +322,11 @@ pub struct Solution {
     summaries: Vec<CallSummary>,
     /// Whether some callee leaves values in what it received ([`Left`]).
     leaves: bool,
+    /// [`solve::Fixpoint::given`].
+    given: Vec<Pointed>,
+    changes: solve::Changes,
+    /// What the function writes from the addresses that it receives.
+    through: Through,
     /// The registers with an address of the frame that the values do not have, by the operation.
     shown: Vec<Known>,
     keys: Vec<i32>,
@@ -348,6 +354,8 @@ impl Drop for Solution {
     fn drop(&mut self) {
         drop(std::mem::take(&mut self.states));
         drop(std::mem::take(&mut self.summaries));
+        drop(std::mem::take(&mut self.given));
+        drop(std::mem::take(&mut self.changes));
         drop(std::mem::take(&mut self.shown));
         drop(std::mem::take(&mut self.keys));
         drop(std::mem::take(&mut self.sets));
@@ -424,6 +432,12 @@ impl Solution {
     /// the analysis applied there.
     pub(crate) fn summary(&self, index: usize) -> Option<&CallSummary> {
         self.summaries.get(index)
+    }
+
+    /// The arguments whose address the callee of the call at `site` of `flow` receives.
+    pub(crate) fn given_at(&self, flow: &Flow, site: u32) -> Pointed {
+        let call = flow.calls.binary_search_by_key(&site, |call| call.site_rva);
+        call.map_or(Pointed::default(), |at| self.given[at])
     }
 
     /// The entry states, in the order of `Flow::blocks`, for the tests. A
@@ -504,6 +518,7 @@ impl Solution {
                     let mut cx = Cx {
                         summaries: &self.summaries,
                         keys: &self.keys,
+                        changes: &self.changes,
                         arena: Arena::Reading(&self.sets),
                         pay: &mut pay,
                         ranks: None,
@@ -660,7 +675,9 @@ fn program_bytes(flow: &Flow, instructions: u64) -> u64 {
         .saturating_mul((size_of::<Op>() + size_of::<u32>()) as u64)
         .saturating_add(blocks.saturating_mul(size_of::<Block>() as u64))
         .saturating_add(edges.saturating_mul(size_of::<Succ>() as u64))
-        .saturating_add(calls.saturating_mul(size_of::<CallSummary>() as u64))
+        .saturating_add(
+            calls.saturating_mul((size_of::<CallSummary>() + size_of::<solve::Pointed>()) as u64),
+        )
 }
 
 /// What the building of the program of `flow` is charged besides the decoding.
@@ -690,6 +707,7 @@ fn program(
         entry: 0,
         summaries: Vec::with_capacity(flow.calls.len()),
         first_dwords: FirstDwords::default(),
+        changes: solve::Changes::new(),
     };
     program
         .summaries
@@ -1003,7 +1021,7 @@ pub(crate) fn kept_in_program(
         return Err(Exhaustion::Cfg(CfgResource::Dataflow));
     }
     let temp = memory_ceiling(instructions)
-        .saturating_add((calls * size_of::<CallSummary>()) as u64)
+        .saturating_add((calls * (size_of::<CallSummary>() + size_of::<solve::Pointed>())) as u64)
         .saturating_add(solve::solver_bytes(blocks));
     meter
         .budget
@@ -1092,6 +1110,7 @@ fn returns_kept(
         let mut cx = Cx {
             summaries,
             keys,
+            changes: &program.changes,
             arena: Arena::Reading(sets),
             pay: &mut pay,
             ranks: None,
@@ -1162,6 +1181,7 @@ fn switches_stack(
         let mut cx = Cx {
             summaries,
             keys,
+            changes: &program.changes,
             arena: Arena::Reading(sets),
             pay: &mut pay,
             ranks: None,
@@ -1309,10 +1329,24 @@ fn analyse_under<'p, O: Observe, R>(
             shown = found.registers;
             stack.handlers_replaced = u32::from(found.handler);
             stack.returns_elsewhere += u32::from(found.below);
-            if stack.conflict().is_none() && !found.frames.is_empty() {
+            let code = shown::Code {
+                program: &program,
+                fixpoint: &fixpoint,
+                sets: &sets,
+            };
+            let start = (flow.key.start.0 - image.image_base().0) as u32;
+            let own = flow.calls.iter().enumerate();
+            let own = own.filter(|(_, call)| call.target() == Some(start));
+            let changes = solve::changes(code, own.map(|(at, _)| at), &mut meter)?;
+            let again = !found.frames.is_empty() || !changes.is_empty();
+            if stack.conflict().is_none() && again {
                 for &block in &found.frames {
                     program.blocks[block as usize].saves_ebp = None;
                 }
+                // The program has one copy and the solution another one.
+                let bytes = 2 * changes.capacity() * size_of::<(u32, u32)>();
+                meter.memory = meter.memory.saturating_sub(bytes as u64);
+                program.changes = changes;
                 sets = Sets::default();
                 fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
                 stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
@@ -1337,12 +1371,17 @@ fn analyse_under<'p, O: Observe, R>(
         entry: states,
         exit_esp,
         notes,
+        given,
         counts,
         phases,
         hypotheses,
         keys,
     } = fixpoint;
+    let through = notes
+        .iter()
+        .fold(Through::default(), |all, noted| all.union(noted.through));
     drop((exit_esp, notes));
+    let changes = program.changes.clone();
     if let (Some(cause), false) = (cause, options.diagnostics) {
         drop((states, summaries, program, keys, sets));
         meter.budget.release_temp(temp, FaultSite::DataflowTemp);
@@ -1358,6 +1397,8 @@ fn analyse_under<'p, O: Observe, R>(
     // are their capacities, reserved first when they pass the reservation.
     let retained = (states.capacity() * size_of::<State>()
         + summaries.capacity() * size_of::<CallSummary>()
+        + given.capacity() * size_of::<Pointed>()
+        + changes.capacity() * size_of::<(u32, u32)>()
         + shown.capacity() * size_of::<Known>()
         + keys.capacity() * size_of::<i32>()) as u64
         + states.iter().map(State::heap_bytes).sum::<u64>()
@@ -1398,6 +1439,9 @@ fn analyse_under<'p, O: Observe, R>(
         states,
         summaries,
         leaves,
+        given,
+        changes,
+        through,
         shown,
         keys,
         sets,
@@ -1565,6 +1609,7 @@ pub(crate) fn audit_program(
             let mut cx = Cx {
                 summaries: &program.summaries,
                 keys,
+                changes: &program.changes,
                 arena: Arena::Building(&mut sets),
                 pay: &mut pay,
                 ranks: None,
@@ -1575,6 +1620,7 @@ pub(crate) fn audit_program(
                 &mut cx,
                 &mut seen,
                 &mut solve::Noted::default(),
+                &mut [],
             )?
         };
         for succ in program.succs(block) {
@@ -1612,6 +1658,7 @@ pub(crate) fn audit_program(
                 let mut cx = Cx {
                     summaries: &program.summaries,
                     keys,
+                    changes: &program.changes,
                     arena: Arena::Building(&mut sets),
                     pay: &mut pay,
                     ranks: None,

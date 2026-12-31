@@ -10,7 +10,7 @@ use super::trace::span;
 use crate::abi::Target;
 use crate::callers::Param;
 use crate::cfg::search_work;
-use crate::dataflow::{DefSite, Definitions, EAX, HypothesisSet, Origin, Reaching};
+use crate::dataflow::{DefSite, Definitions, EAX, HypothesisSet, Origin, Pointed, Reaching};
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
@@ -122,6 +122,15 @@ pub(super) struct Left {
     pub gives_eax: Option<DefSite>,
 }
 
+/// A register whose type a caller of its function can deny.
+pub(super) struct Doubt {
+    pub function: Va,
+    /// Its place among the registers.
+    pub at: usize,
+    /// [`TypeAnswer::changers`].
+    pub changers: Pointed,
+}
+
 #[derive(Default)]
 pub(super) struct Flows<'a> {
     /// In the order of the queries.
@@ -133,6 +142,8 @@ pub(super) struct Flows<'a> {
     /// What the callers of each function that declares nothing pass, by address
     /// and register, for those with a source in it.
     passed: Vec<((Va, Param), Passed)>,
+    /// Those that no caller was asked about yet, in the order of the queries.
+    pub doubted: Vec<Doubt>,
 }
 
 impl<'a> Flows<'a> {
@@ -144,6 +155,21 @@ impl<'a> Flows<'a> {
             .binary_search_by_key(query, |&(asked, _)| asked);
         let at = at.map_err(|_| Error::Malformed("a register without an answer"))?;
         Ok(self.registers[at].1)
+    }
+
+    /// Takes the type from the register at `at`.
+    pub fn untype(&mut self, at: usize) {
+        if let Register::Defined { typed, left, .. } = &mut self.registers[at].1 {
+            *typed = None;
+            for left in &mut self.left[span(*left)] {
+                left.typed = None;
+            }
+        }
+    }
+
+    /// Leaves the register at `at` without an answer for `cause`.
+    pub fn stop(&mut self, at: usize, cause: Exhaustion) {
+        self.registers[at].1 = Register::Stopped(cause);
     }
 
     pub fn left(&self, left: (u32, u32)) -> &[Left] {
@@ -223,6 +249,16 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                     let typed = if query.reg != EAX || alone {
                         let answer = objects.get(at);
                         open = Open::of(answer);
+                        let changers = answer.changers();
+                        if changers != Pointed::NONE {
+                            let at = self.flows.registers.len();
+                            let doubt = Doubt {
+                                function,
+                                at,
+                                changers,
+                            };
+                            budget.push(&mut self.flows.doubted, doubt)?;
+                        }
                         typed(answer)
                     } else {
                         None

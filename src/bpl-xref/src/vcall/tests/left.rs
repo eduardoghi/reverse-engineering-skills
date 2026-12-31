@@ -735,5 +735,5 @@ fn the_cost_of_a_number_of_the_frame() {
         let file = made.app.package.build();
         spent(&[&file], &[site], false, Budget::default().limits()).1
     });
-    assert_eq!(costs, [22_557, 25_217]);
+    assert_eq!(costs, [22_565, 25_229]);
 }

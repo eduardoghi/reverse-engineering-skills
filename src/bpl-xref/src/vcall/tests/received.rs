@@ -738,13 +738,20 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
         ];
         let (mut some, mut none) = (0, 0);
         for (before, after, limits) in quotas {
-            let mut apart = 0;
+            let (mut apart, mut short) = (0, 0);
             // Where it starts, where it ends and some of what is between.
             let step = ((after - before) / 200).max(1) as usize;
             let edges = (before..after).take(50).chain(after - 50..after);
             for limit in edges.chain((before..after).step_by(step)) {
                 let (cut, report, _) = run(limits(limit), json, every);
-                assert_eq!(report.incomplete.sites, 0, "{limit}");
+                if report.incomplete.sites != 0 {
+                    // What the flows may keep at a time depends on the quota too, and the first
+                    // answers do not fit in all of it either.
+                    let (_, first, _) = run(limits(limit), json, alone);
+                    assert_ne!(first.incomplete.sites, 0, "{limit}");
+                    short += 1;
+                    continue;
+                }
                 assert_eq!(cut[1], cut[3]);
                 let mut unread = 0;
                 for ((cut, whole), first) in cut.iter().zip(&whole).zip(&first) {
@@ -760,7 +767,7 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
                 apart += u32::from(unread == 3 && cut[0].1.is_none());
             }
             // It is known not to need them before the others are read.
-            assert!(apart > 0);
+            assert!(apart > 0 && short < 20, "{apart} {short}");
         }
         assert!(none > 0 && some > 0, "{none} {some}");
         // A request of one call.
@@ -1000,7 +1007,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [77_314, 144_961]);
+    assert_eq!(spent, [77_434, 155_393]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

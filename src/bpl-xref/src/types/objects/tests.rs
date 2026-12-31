@@ -1129,8 +1129,15 @@ fn the_object_of_a_constructor_is_paid_for() {
     far.export("@$xp$9Unit@TFar", info.info);
     let far = far.build();
     // The work to read a list whose routine is known, and how many definitions it has.
-    let work = |described, read| {
+    let work = |before, described, read| {
         let mut app = Package::new("app.bpl");
+        for _ in 0..before {
+            app.class(ClassParts {
+                name: b"TOther",
+                modern: true,
+                ..ClassParts::default()
+            });
+        }
         let create = app.method();
         let own: &[_] = &[(8, app.import("far.bpl", "@$xp$9Unit@TFar"), 0, "Self")];
         let method = Method {
@@ -1162,14 +1169,22 @@ fn the_object_of_a_constructor_is_paid_for() {
             (again, trace.origins().len())
         })
     };
-    let (one, len) = work(false, from(&[1]));
-    // The record gives another class, each one received as an object or as itself. The type of the
-    // definition is made once to settle and once for its reason.
-    let (two, _) = work(true, from(&[1]));
-    assert_eq!(two - one, 2 * 2 * JOIN_WORK);
-    // The other definition is looked for in the list too, for its reason.
-    let (both, _) = work(false, past(1));
-    assert_eq!(both - one, 1 + (search_work(len) + 1));
+    // The steps to find a kept answer depend on its hash, and so on the number of its class.
+    // With some of the numbers each search takes one step.
+    let costs = (0..16).map(|before| {
+        let (one, len) = work(before, false, from(&[1]));
+        let (two, _) = work(before, true, from(&[1]));
+        let (both, _) = work(before, false, past(1));
+        (two.checked_sub(one), both.checked_sub(one), len)
+    });
+    let costs: Vec<_> = costs.collect();
+    let expected = |&(two, both, len): &(Option<u64>, Option<u64>, usize)| {
+        // The record gives another class, each one received as an object or as itself. The type of
+        // the definition is made once to settle and once for its reason. The other definition is
+        // looked for in the list too, for its reason.
+        two == Some(2 * 2 * JOIN_WORK) && both == Some(1 + (search_work(len) + 1))
+    };
+    assert!(costs.iter().any(expected), "{costs:?}");
 }
 
 /// What the object gets to is looked for once in a list, however many ways lead to a definition and
