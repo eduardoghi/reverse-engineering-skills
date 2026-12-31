@@ -2539,6 +2539,21 @@ fn a_body_tells_the_values_that_it_only_writes() {
     }
 }
 
+/// A write by `fs` that is of no exception frame of the flow keeps the body from being exact. What
+/// it leaves is told when it returns with no frame linked.
+#[test]
+fn a_body_that_writes_in_the_block_of_the_thread_tells_what_it_leaves() {
+    let five = [0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    // mov dword fs:[14h], 0; and the same with a trap that test ecx, ecx; je goes over
+    let field = [0x64, 0xc7, 0x05, 0x14, 0, 0, 0, 0, 0, 0, 0];
+    let trap = [0x85, 0xc9, 0x74, 1, 0xcc];
+    let link = [0x64, 0x89, 0x25, 0, 0, 0, 0]; // mov fs:[0], esp
+    let left = |code: &[&[u8]]| left_by_eax(&[&five[..], &code.concat(), &[0xc3]].concat());
+    assert_eq!(left(&[&field]), [(8, Some(5))]);
+    assert_eq!(left(&[&field, &trap]), []);
+    assert_eq!(left(&[&link]), []);
+}
+
 /// A body that ends in other code is read further only when it may leave a number, and the search
 /// of the block of each jump is paid for.
 #[test]

@@ -219,19 +219,22 @@ pub fn flow_evidence(flow: &Flow) -> FlowEvidence {
     }
 }
 
-/// [`flow_evidence`], where the jumps to code out of the flow are no doubt. It says nothing of that
-/// code, so it is only for what the flow does before them.
+/// [`flow_evidence`], where the jumps to code out of the flow and the writes by `fs` of no frame of it
+/// are no doubt. It says nothing of that code nor of a handler, so it is only for what the flow does
+/// before the jumps and its returns.
 pub(crate) fn evidence_before_jumps(flow: &Flow) -> FlowEvidence {
     let evidence = flow_evidence(flow);
-    let FlowEvidence::Degraded(DegradeCause::Flow(_)) = evidence else {
+    let FlowEvidence::Degraded(DegradeCause::Flow(_) | DegradeCause::FrameOrphans) = evidence
+    else {
         return evidence;
     };
     // The status keeps the first cause only, and each reference has its own.
     let followed = matches!(
         flow.status,
-        FlowStatus::Partial(
-            PartialReason::UnresolvedTarget | PartialReason::Resource(CfgResource::Span)
-        )
+        FlowStatus::Complete
+            | FlowStatus::Partial(
+                PartialReason::UnresolvedTarget | PartialReason::Resource(CfgResource::Span)
+            )
     );
     let is_call = |site: &u32| {
         flow.calls
@@ -240,11 +243,7 @@ pub(crate) fn evidence_before_jumps(flow: &Flow) -> FlowEvidence {
     };
     let mut others = flow.unresolved.iter().filter(|edge| !edge.is_jump_out());
     let metrics = &flow.metrics;
-    if followed
-        && metrics.frame_orphans == 0
-        && metrics.traps == 0
-        && others.all(|edge| is_call(&edge.site_rva))
-    {
+    if followed && metrics.traps == 0 && others.all(|edge| is_call(&edge.site_rva)) {
         FlowEvidence::Exact
     } else {
         evidence

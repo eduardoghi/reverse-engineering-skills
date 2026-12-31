@@ -235,7 +235,7 @@ impl BodyFacts {
 }
 
 /// What the body of `flow` leaves when it is not exact only for its jumps to code that no strong
-/// evidence shows to start a function. Nothing else is told of such a body.
+/// evidence shows to start a function, or for its writes by `fs`. Nothing else is told of such a body.
 pub(crate) fn left_before_jumps<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,

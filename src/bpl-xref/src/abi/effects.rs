@@ -387,9 +387,9 @@ pub struct CallEffect {
     /// quota that refused the body of this target alone is in `body`
     /// (`BodyRefusal::Exhausted`).
     pub refused: Option<Exhaustion>,
-    /// What the body leaves before it jumps to other code, when that is why it was not read, or what
-    /// the other code leaves when the body is only the jump. A body that was read has it in its
-    /// facts.
+    /// What the body leaves before it jumps to other code or returns, when only the jump or a write
+    /// by `fs` is why it was not read, or what the other code leaves when the body is only the jump.
+    /// A body that was read has it in its facts.
     pub left: Left,
     /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap or
     /// a way to another code segment, past which it may link one, or returns to another place than
@@ -693,9 +693,12 @@ fn read_what_it_leaves<'a>(
         if let Some(cut) = cut {
             return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut))));
         }
-        match left_before_jumps(budget, image, flow)? {
-            Ok(left) => effect.left = left,
-            Err(refusal) => return Ok(Err(refusal)),
+        // nothing is asked of a function that calls one that returns with a frame linked
+        if !effect.links_frame {
+            match left_before_jumps(budget, image, flow)? {
+                Ok(left) => effect.left = left,
+                Err(refusal) => return Ok(Err(refusal)),
+            }
         }
     }
     Ok(body)
