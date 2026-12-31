@@ -1098,24 +1098,28 @@ and may not return.
   After a call of which nothing is known the ESP of the caller is not known either. A routine that
   then writes by ESP above the arguments that it removes may write over any position, also when it
   writes in its own arguments and leaves them to its caller, as a `cdecl` routine does. Nothing is
-  supposed of the positions, and a step of the answer names that call too. What may have changed
-  the dword hides the write, which is a later write by an address told by something else, one of a
-  part of it, which is told in its place, one that may not happen or a call. A variable of the
-  module and the block of the thread are no place of a frame, so a write there hides nothing. The
-  code that a jump leads to is not read, and keeps the frame by the convention, as a routine that
-  is called does. A routine that is only the jump leaves what that code leaves, which is read once
-  for all the routines that only jump there. A write by `fs` of no exception frame of the flow
-  keeps a body from being exact, and what it leaves is read too when it returns with no frame
-  linked. A value of any size that an instruction writes without reading memory, as `stosd`,
-  `movd`, `movq` and `fstp` do, and a register with one of some numbers leave an unknown one there.
-  A write of any other value that is not known tells nothing, since it may put back what was there.
-  So a routine that writes on some paths only, one that writes by ESP after it moved it in a loop
-  or after a call, one that calls another routine after the write, one that writes a value that the
-  dataflow does not follow, as an `add` or a `cmpxchg` of memory, an `imul` and a `rep stosd` of
-  more than one do, and one that calculates the address leave the convention in the answer. A
-  routine that leaves more than 32 values, or that writes numbers in more than 512 places, has a
-  summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an answer that needs a position
-  of the caller after the call is `Incomplete` with the quota of the dataflow.
+  supposed of the positions, and a step of the answer names that call too. A number in a part of a
+  dword changes it, also when each path writes another part. What may have changed the dword hides
+  the write, which is a later write by an address told by something else, one of a value that is not
+  known, one that may not happen or a call. Of two writes over the same bytes in a block only the
+  last one counts. A variable of the module and the block of the thread are no place of a frame, so
+  a write there hides nothing. The code that a jump leads to is not read, and keeps the frame by the
+  convention, as a routine that is called does. A routine that is only the jump leaves what that
+  code leaves, which is read once for all the routines that only jump there. A write by `fs` of no
+  exception frame of the flow keeps a body from being exact, and what it leaves is read too when it
+  returns with no frame linked. A value of any size that an instruction writes without reading
+  memory, as `stosd`, `movd`, `movq` and `fstp` do, and a register with one of some numbers leave an
+  unknown one there. A write of any other value that is not known tells nothing, since it may put
+  back what was there. One of what the routine received counts when the caller knows what it passes.
+  When it does not, as with an argument of its own, the routine may be putting back what was there,
+  and the answer keeps `private-locals`. That is so too of a routine that clears the place first, on
+  all of its paths. So a routine that writes on some paths only, one that writes by ESP after it
+  moved it in a loop or after a call, one that calls another routine after the write, one that
+  writes a value that the dataflow does not follow, as an `add` or a `cmpxchg` of memory, an `imul`
+  and a `rep stosd` of more than one do, and one that calculates the address leave the convention in
+  the answer. A routine that leaves more than 32 values, or that writes numbers in more than 512
+  places, has a summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an answer that
+  needs a position of the caller after the call is `Incomplete` with the quota of the dataflow.
 - The body also shows when every `ret` that it reaches has in EAX what the routine received there
   (`CallSummary::gives_eax`), or one number, whatever hypotheses it rests on. A constructor that
   receives a class reference and gives it back made no object, so it gives no type, and a step of

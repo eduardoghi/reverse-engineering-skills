@@ -6,14 +6,15 @@
 //! The places are the dwords at a distance from what a register or a stack argument had at the
 //! entry, and from ESP above the return address. A wider write is one in each of its dwords.
 //!
-//! What may have changed a place takes it out. That is a call, a write through an address that is
-//! not told by the same register or argument, one of other than a whole dword, one that may not
-//! happen and one of a value that is not known, so a body that puts back what was there leaves
-//! nothing. A jump to other code ends the body as a return does, since that code keeps the frame of
-//! its caller by the convention, as any routine that is called. An address or a value that holds
-//! only under a hypothesis is not known, unless it is one that every caller supposes of its own
-//! frame after the call, as that the routines called follow the convention. The frame of the body,
-//! the variables of the module and the block of the thread are other places.
+//! A number in a part of a dword changes the dword. What may have changed a place takes it out.
+//! That is a call, a write through an address that is not told by the same register or argument,
+//! one of a part of what was received, one that may not happen and one of a value that is not
+//! known, so a body that puts back what was there leaves nothing. A jump to other code ends the
+//! body as a return does, since that code keeps the frame of its caller by the convention, as any
+//! routine that is called. An address or a value that holds only under a hypothesis is not known,
+//! unless it is one that every caller supposes of its own frame after the call, as that the
+//! routines called follow the convention. The frame of the body, the variables of the module and
+//! the block of the thread are other places.
 //!
 //! # In the frame of the caller
 //!
@@ -69,11 +70,14 @@ pub enum Put {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Write {
     pub disp: i32,
-    /// How many bytes it changes from there, in each dword the fewest when the paths differ.
+    /// How many bytes it changes from there. In a dword where the paths differ they are the ones that
+    /// every path changes, or the ones of all the paths when none is of every one.
     pub size: u8,
     /// The dword that it leaves. `None` when it is one of some numbers, no dword, or what an
     /// instruction that only writes puts there.
     pub value: Option<Put>,
+    /// Some paths leave one of some numbers there, and not the `value` that it received.
+    pub or_number: bool,
 }
 
 /// What a routine leaves for certain. The places are all told by one base, since a write by another
@@ -101,6 +105,7 @@ impl Left {
             disp: 0,
             size: 0,
             value: None,
+            or_number: false,
         }; MOST_LEFT],
         cut: None,
     };
@@ -170,27 +175,42 @@ struct Touch {
 }
 
 impl Touch {
-    /// It by the dwords that it changes for certain, each one a place, so that another write over one
-    /// of them leaves the others. One that may not change them stays whole.
+    /// It by the dwords that it changes for certain, so that another write over one of them leaves the
+    /// others. A write of one dword and one that may not happen stay whole.
     fn dwords(self) -> impl Iterator<Item = Self> {
-        let place = self.place.filter(|_| self.value.is_some());
-        let size = if place.is_some() { self.size } else { 0 };
-        let dwords = (0..size.max(1)).step_by(DWORD.into());
-        dwords.map(move |from| match place {
-            Some(Place { base, disp }) => {
-                let disp = disp.wrapping_add(from.into());
-                Self {
-                    place: Some(Place { base, disp }),
-                    size: DWORD.min(size - from),
-                    ..self
-                }
-            }
-            None => self,
+        let whole = self.value.is_none() || self.size == DWORD;
+        let place = self.place.filter(|_| !whole);
+        let mut from = 0;
+        std::iter::from_fn(move || {
+            let Some(Place { base, disp }) = place else {
+                return (std::mem::replace(&mut from, 1) == 0).then_some(self);
+            };
+            let disp = disp.wrapping_add(from.into());
+            let size = (DWORD - disp.rem_euclid(DWORD.into()) as u8).min(self.size - from);
+            from += size;
+            let place = Some(Place { base, disp });
+            (size != 0).then_some(Self {
+                place,
+                size,
+                ..self
+            })
         })
+    }
+
+    /// The dword where it leaves a known value. A write of one dword has its own, wherever it is, and
+    /// the others are in the one at a multiple of four, which the next dword is not over.
+    fn dword(&self) -> Option<Place> {
+        let Place { base, disp } = self.place.filter(|_| self.value.is_some())?;
+        let more = match self.size {
+            DWORD => 0,
+            _ => disp.rem_euclid(DWORD.into()),
+        };
+        let disp = disp - more;
+        Some(Place { base, disp })
     }
 }
 
-/// The most places that `op` writes in, by its dwords.
+/// The most writes that [`Touch::dwords`] makes of `op`.
 fn most_places(op: &Op) -> usize {
     let size = match *op {
         _ if !touches(op) => return 0,
@@ -204,48 +224,227 @@ fn most_places(op: &Op) -> usize {
         } => mem.size,
         _ => DWORD,
     };
-    usize::from(size.div_ceil(DWORD).max(1))
+    match size {
+        0 | DWORD => 1,
+        size => (usize::from(size) + 2) / usize::from(DWORD) + 1,
+    }
 }
 
 /// What the writes of known values leave in a place.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Values {
+    #[default]
     None,
     One(Put),
-    /// So many bytes, the fewest when the paths differ, of one of some numbers, of no dword or of
-    /// what an instruction that only writes puts there.
-    Numbers(u8),
-    /// One of some values, and what the routine received may be one, so a caller cannot tell it
-    /// from what was there.
+    /// The bytes of the dword from the first to before the second one are of one of some numbers, of
+    /// no dword or of what an instruction that only writes puts there.
+    Numbers(u8, u8),
+    /// What it received on some paths and numbers on the others.
+    OrNumber(Put),
+    /// One of some values that it received or that are not told, so a caller cannot tell it from what
+    /// was there.
     Any,
 }
 
 impl Values {
-    /// With what `touch` leaves there too.
-    fn with(self, touch: &Touch) -> Self {
-        let size = match self {
-            Self::Numbers(size) => size.min(touch.size),
-            _ => touch.size,
+    /// What `touch` alone leaves in the dword at `disp`, `None` when that is not known.
+    fn of(touch: &Touch, disp: i32) -> Self {
+        let (Some(place), Some(value)) = (touch.place, touch.value) else {
+            return Self::None;
         };
-        match (self, touch.value) {
-            (Self::None, Some(Some(value))) => Self::One(value),
-            (Self::One(one), Some(Some(value))) if one == value => self,
-            (
-                Self::None | Self::One(Put::Number(_)) | Self::Numbers(_),
-                Some(None | Some(Put::Number(_))),
-            ) => Self::Numbers(size),
+        match value {
+            Some(value) if place.disp == disp => Self::One(value),
+            Some(Put::Received(..)) => Self::None,
+            _ => {
+                let from = i64::from(place.disp) - i64::from(disp);
+                let to = from + i64::from(touch.size);
+                let [from, to] = [from, to].map(|at| at.clamp(0, DWORD.into()) as u8);
+                Self::Numbers(from, to)
+            }
+        }
+    }
+
+    /// The bytes that are of numbers.
+    fn numbers(self) -> Option<(u8, u8)> {
+        match self {
+            Self::One(Put::Number(_)) => Some((0, DWORD)),
+            Self::Numbers(from, to) => Some((from, to)),
+            _ => None,
+        }
+    }
+
+    /// After `next`, which goes over it.
+    fn then(self, next: Self) -> Self {
+        match (self.numbers(), next) {
+            (Some((from, to)), Self::Numbers(low, high)) => {
+                Self::Numbers(from.min(low), to.max(high))
+            }
+            _ => next,
+        }
+    }
+
+    /// This one on some paths and `other` on the others, in the dword at `disp`.
+    fn or(self, other: Self, disp: i32) -> Self {
+        if self == Self::None || self == other {
+            return other;
+        }
+        if other == Self::None {
+            return self;
+        }
+        let ((from, to), (low, high)) = match (self.numbers(), other.numbers()) {
+            (Some(one), Some(other)) => (one, other),
+            (Some(part), None) => return other.or_number(part, disp),
+            (None, Some(part)) => return self.or_number(part, disp),
+            (None, None) => {
+                return match (self, other) {
+                    (Self::One(one), Self::OrNumber(other))
+                    | (Self::OrNumber(one), Self::One(other))
+                        if one == other =>
+                    {
+                        Self::OrNumber(one)
+                    }
+                    _ => Self::Any,
+                };
+            }
+        };
+        if from.max(low) < to.min(high) {
+            return Self::Numbers(from.max(low), to.min(high));
+        }
+        // Each path changes other bytes. They are of one dword of the caller, whose places are at
+        // multiples of four, or of two that only some of the paths change.
+        let (from, to) = (from.min(low), to.max(high));
+        let dword = |at: u8| (i64::from(disp) + i64::from(at)).div_euclid(DWORD.into());
+        match dword(from) == dword(to - 1) {
+            true => Self::Numbers(from, to),
+            false => Self::Any,
+        }
+    }
+
+    /// What was received on some paths, and on the others a number in the bytes `part` of the dword at
+    /// `disp`. The caller has there one dword that both change.
+    fn or_number(self, part: (u8, u8), disp: i32) -> Self {
+        let is_whole = part == (0, DWORD) || disp.rem_euclid(DWORD.into()) == 0;
+        match self {
+            Self::One(value) | Self::OrNumber(value) if is_whole => Self::OrNumber(value),
             _ => Self::Any,
         }
     }
 
-    /// What the summary says of it, with its bytes.
-    fn told(self) -> Option<(u8, Option<Put>)> {
-        match self {
-            Self::One(value) => Some((DWORD, Some(value))),
-            Self::Numbers(size) => Some((size, None)),
-            Self::None | Self::Any => None,
-        }
+    /// What the summary says of it in `place`.
+    fn told(self, place: Place) -> Option<(Received, Write)> {
+        let (from, to, value) = match self {
+            Self::One(value) | Self::OrNumber(value) => (0, DWORD, Some(value)),
+            Self::Numbers(from, to) => (from, to, None),
+            Self::None | Self::Any => return None,
+        };
+        let disp = place.disp.wrapping_add(from.into());
+        let size = to - from;
+        let or_number = matches!(self, Self::OrNumber(_));
+        let write = Write {
+            disp,
+            size,
+            value,
+            or_number,
+        };
+        Some((place.base, write))
     }
+}
+
+/// What the writes that were read leave in a place.
+#[derive(Clone, Copy, Debug, Default)]
+struct Found {
+    /// In the blocks before `block`.
+    before: Values,
+    block: u32,
+    /// Which write was the last one there, and what the ones of the block leave together.
+    last: usize,
+    now: Values,
+    /// A number went over others in some block, as a field after the write that clears its object.
+    over: bool,
+    /// A dword that starts elsewhere goes over a part of it.
+    crossed: bool,
+}
+
+impl Found {
+    /// Goes past `touch`, which is the write number `at`, in the dword at `disp`. What is there from
+    /// before the write number `since` is lost.
+    fn step(&mut self, touch: &Touch, at: usize, since: usize, disp: i32) {
+        let value = Values::of(touch, disp);
+        self.crossed |= touch.dword().is_some_and(|own| own.disp != disp);
+        let block = touch.block;
+        if self.block != block {
+            self.before = self.all(disp);
+            self.now = Values::None;
+        } else if self.last < since {
+            self.now = Values::None;
+        }
+        self.block = block;
+        self.last = at;
+        self.over |= self.now.numbers().is_some() && value != self.now;
+        // One that another goes over in the same block reaches no return.
+        self.now = self.now.then(value);
+    }
+
+    fn all(&self, disp: i32) -> Values {
+        self.before.or(self.now, disp)
+    }
+
+    fn told(&self, place: Place) -> Option<Told> {
+        let (base, write) = self.all(place.disp).told(place)?;
+        if write.or_number && self.crossed {
+            return None;
+        }
+        let over = self.over && matches!(write.value, Some(Put::Number(_)));
+        Some(Told { base, write, over })
+    }
+}
+
+/// What the summary may say of a place.
+#[derive(Clone, Copy, Debug)]
+struct Told {
+    base: Received,
+    write: Write,
+    /// [`Found::over`], of a number.
+    over: bool,
+}
+
+/// Puts together the bytes that follow each other without a value, as the dwords of a wider write
+/// are, so that they are one of the [`MOST_LEFT`]. A dword with a value takes its bytes from the ones
+/// without. `found` is in the order of the addresses, and at each one the dword with a value is first.
+fn join(found: &mut Vec<Told>) {
+    let end = |told: &Told| i64::from(told.write.disp) + i64::from(told.write.size);
+    found.dedup_by(|next, last| {
+        let over = end(last) - i64::from(next.write.disp);
+        if next.base != last.base || over < 0 {
+            return false;
+        }
+        match (last.write.value, next.write.value) {
+            (None, None) => {
+                let more = (end(next) - end(last)).max(0);
+                let size = u8::try_from(i64::from(last.write.size) + more);
+                last.write.size = size.unwrap_or(last.write.size);
+                size.is_ok()
+            }
+            (None, Some(_)) => {
+                last.write.size -= over as u8;
+                let is_empty = last.write.size == 0;
+                if is_empty {
+                    std::mem::swap(last, next);
+                }
+                is_empty
+            }
+            (Some(_), None) => {
+                let over = over.min(next.write.size.into()) as u8;
+                next.write.disp = next.write.disp.wrapping_add(over.into());
+                next.write.size -= over;
+                next.write.size == 0
+            }
+            (Some(_), Some(_)) => {
+                debug_assert_eq!(over, 0, "{last:?} {next:?}");
+                false
+            }
+        }
+    });
 }
 
 /// What an operation does to the places, which are in the order of their base and distance.
@@ -256,8 +455,9 @@ struct Reach {
     own: (u16, u16),
     /// Of those, the ones that it changes.
     near: (u16, u16),
-    /// The one where it leaves a known value.
-    known: Option<u16>,
+    /// The ones that have a known value after it, which are all of `near` when it is a number, since a
+    /// part of them is of it.
+    known: (u16, u16),
 }
 
 impl Reach {
@@ -282,10 +482,15 @@ impl Reach {
             0 => own,
             size => (before(disp - 3), before(disp + i64::from(size))),
         };
-        let known = touch
-            .value
-            .map(|_| before(disp))
-            .filter(|&found| places.get(usize::from(found)) == Some(&at));
+        let known = match touch.value {
+            None => (0, 0),
+            Some(None | Some(Put::Number(_))) => near,
+            Some(Some(Put::Received(..))) => {
+                let found = before(disp);
+                let is_there = places.get(usize::from(found)) == Some(&at);
+                (found, found + u16::from(is_there))
+            }
+        };
         Self {
             block,
             own,
@@ -304,9 +509,7 @@ impl Reach {
             below(to) & !below(from)
         };
         kept.touch(!bits(self.own) | bits(self.near), false);
-        if let Some(at) = self.known {
-            kept.touch(bits((at, at + 1)), true);
-        }
+        kept.touch(bits(self.known), true);
     }
 }
 
@@ -328,7 +531,7 @@ pub(super) fn left(
     let blocks = program.blocks.len() * (size_of::<Kept>() + size_of::<u32>());
     let room = stores * (size_of::<Touch>() + size_of::<Place>());
     let room = room + blocks + program.ops.len() * size_of::<u32>();
-    let each = size_of::<Values>() + size_of::<(Place, (u8, Option<Put>))>();
+    let each = size_of::<Found>() + size_of::<Told>();
     let room = room + stores * size_of::<Reach>() + stores.min(PLACES) * each;
     budget
         .reserve_temp(room as u64)
@@ -376,8 +579,7 @@ pub(super) fn left(
         debug_assert!(touched.len() <= stores, "more places than were reserved");
         records.settle(budget, &mut touched)?;
         let mut places: Vec<Place> = Vec::with_capacity(stores);
-        let known = touched.iter().filter(|touch| touch.value.is_some());
-        places.extend(known.filter_map(|touch| touch.place));
+        places.extend(touched.iter().filter_map(Touch::dword));
         charge_budget(budget, sort_work(places.len()))?;
         places.sort_unstable_by_key(Place::order);
         places.dedup();
@@ -391,18 +593,30 @@ pub(super) fn left(
         let each = 5 * search_work(places.len()) + batches;
         charge_budget(budget, each * touched.len() as u64)?;
         let mut reaches = Vec::with_capacity(stores);
-        // What the writes of a known value leave in each one, and the bytes that all of them write,
-        // whether or not each write reaches a return.
-        let mut values = vec![Values::None; places.len()];
-        for touch in &touched {
+        // What the writes of a known value leave in each one, whether or not each write reaches a
+        // return.
+        let mut values = vec![Found::default(); places.len()];
+        // The first write since the last one that may have changed every place of the base.
+        let mut since = 0;
+        let mut base = None;
+        for (at, touch) in touched.iter().enumerate() {
             let reach = Reach::of(touch, &places);
-            if let Some(at) = reach.known {
-                let value = &mut values[usize::from(at)];
-                *value = value.with(touch);
-            }
             reaches.push(reach);
+            let own = touch.place.filter(|_| touch.size != 0);
+            let own = own.map(|place| place.base);
+            if own.is_none() || own != base {
+                (since, base) = (at, own);
+            }
+            if own.is_none() {
+                continue;
+            }
+            let near = usize::from(reach.near.0)..usize::from(reach.near.1);
+            charge_budget(budget, near.len() as u64)?;
+            for (place, found) in places[near.clone()].iter().zip(&mut values[near]) {
+                found.step(touch, at, since, place.disp);
+            }
         }
-        let mut found: Vec<(Place, (u8, Option<Put>))> = Vec::with_capacity(places.len());
+        let mut found: Vec<Told> = Vec::with_capacity(places.len());
         for (batch, some) in places.chunks(BATCH).enumerate() {
             let first = batch * BATCH;
             let mut blocks = vec![Kept::default(); program.blocks.len()];
@@ -411,33 +625,34 @@ pub(super) fn left(
             }
             let kept = kept(budget, program, states, blocks, some.len())?;
             let left = (0..some.len()).filter(|at| kept >> at & 1 != 0);
-            found.extend(left.filter_map(|at| Some((some[at], values[first + at].told()?))));
+            found.extend(left.filter_map(|at| values[first + at].told(some[at])));
         }
-        charge_budget(budget, sort_work(found.len()))?;
-        found.sort_unstable_by_key(|(place, _)| place.order());
-        for (place, (size, value)) in found {
-            let count = usize::from(left.count);
-            debug_assert!(count == 0 || left.base == place.base);
-            left.base = place.base;
-            // The next bytes of a write that tells no value, as of a wider one, are of the same.
-            if let Some(last) = left.writes[..count].last_mut()
-                && last.value.is_none()
-                && value.is_none()
-                && i64::from(last.disp) + i64::from(last.size) == i64::from(place.disp)
-                && let Some(all) = last.size.checked_add(size)
-            {
-                last.size = all;
-                continue;
+        charge_budget(budget, 2 * sort_work(found.len()))?;
+        found.sort_unstable_by_key(|Told { base, write, .. }| {
+            (*base, write.disp, write.value.is_none())
+        });
+        join(&mut found);
+        if found.len() > MOST_LEFT {
+            // Without the numbers that went over a write of more, which they part.
+            charge_budget(budget, found.len() as u64)?;
+            for told in found.iter_mut().filter(|told| told.over) {
+                told.write.value = None;
             }
+            join(&mut found);
+        }
+        found.sort_unstable_by_key(|&Told { base, write, .. }| {
+            let disp = write.disp;
+            Place { base, disp }.order()
+        });
+        for Told { base, write, .. } in found {
+            let count = usize::from(left.count);
+            debug_assert!(count == 0 || left.base == base);
+            left.base = base;
             if count == MOST_LEFT {
                 left.cut = Some(CEILING);
                 break;
             }
-            left.writes[count] = Write {
-                disp: place.disp,
-                size,
-                value,
-            };
+            left.writes[count] = write;
             left.count += 1;
         }
         Ok(left)
@@ -1120,7 +1335,7 @@ pub(crate) fn written(
                     let Some(value) = known.filter(|value| !same(value)) else {
                         continue;
                     };
-                    Some(value)
+                    (!write.or_number).then_some(value)
                 }
                 None => None,
             };
@@ -1207,7 +1422,7 @@ mod tests {
     use crate::dataflow::tests::interpreter::Random;
 
     /// What `touch` does to the dword at `place`, read from the two alone. That is nothing, or to
-    /// leave a known value there or another.
+    /// leave there a known value, a part of it included when that is a number, or another.
     fn on(touch: &Touch, place: Place) -> Option<bool> {
         let Some(own) = touch.place.filter(|own| own.base == place.base) else {
             return Some(false);
@@ -1217,7 +1432,11 @@ mod tests {
         let apart = written.end <= dword.start || dword.end <= written.start;
         match apart && touch.size != 0 {
             true => None,
-            false => Some(own == place && touch.value.is_some()),
+            false => Some(match touch.value {
+                None => false,
+                Some(Some(Put::Received(..))) => own == place,
+                Some(None | Some(Put::Number(_))) => true,
+            }),
         }
     }
 
@@ -1249,8 +1468,12 @@ mod tests {
                         block: 0,
                         place: (at % 13 != 12).then_some(place),
                         size,
-                        value: (size == 4 && places.contains(&place))
-                            .then_some(Some(Put::Number(5))),
+                        value: match (size, at % 3) {
+                            (4, 0) => Some(Some(Put::Number(5))),
+                            (4, 1) => Some(Some(Put::Received(Received::Record, 0))),
+                            (1..=4, 2) => Some(None),
+                            _ => None,
+                        },
                         records: [None; 2],
                     }
                 })

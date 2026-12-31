@@ -526,6 +526,7 @@ fn what_a_callee_leaves_lists_what_its_address_rests_on() {
         disp: 0,
         size: 4,
         value: Some(Put::Number(5)),
+        ..Write::default()
     };
     let left = Left::of(Received::Register(EBP), &[write], false);
     let shared = HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame);
@@ -568,6 +569,7 @@ fn what_a_callee_leaves_by_an_argument_lists_what_the_stack_pointer_rests_on() {
         disp: 0,
         size: 4,
         value: Some(Put::Number(5)),
+        ..Write::default()
     };
     let mut state = State::entry();
     state.regs[usize::from(ESP)] = Value::entry(ESP, -16).assuming(BODY);
@@ -578,4 +580,38 @@ fn what_a_callee_leaves_by_an_argument_lists_what_the_stack_pointer_rests_on() {
     };
     run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
     assert_eq!(state.slot(1, &keys), Value::constant(5).assuming(BODY));
+}
+
+/// What a callee received and leaves on some paths, with a number on the others, is no value that the
+/// caller has there. It is what was there when that is what the caller passes.
+#[test]
+fn what_a_callee_leaves_on_some_paths_is_not_known() {
+    let keys = [-12];
+    let left = |or_number| {
+        let write = Write {
+            disp: 0,
+            size: 4,
+            value: Some(Put::Received(Received::Register(EDX), 0)),
+            or_number,
+        };
+        Left::of(Received::Register(EBP), &[write], false)
+    };
+    let after = |or_number, passed| {
+        let mut state = State::entry();
+        state.regs[usize::from(ESP)] = Value::entry(ESP, -16);
+        state.regs[usize::from(EBP)] = Value::entry(ESP, -12);
+        state.regs[usize::from(EDX)] = Value::constant(passed);
+        state.set_slot(0, Value::constant(1), &keys);
+        let callee = CallSummary {
+            left: left(or_number),
+            ..callee(Preservation::BodyProven, HypothesisSet::EMPTY)
+        };
+        run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
+        state.slot(0, &keys).kind()
+    };
+    assert_eq!(after(false, 5), Kind::Const(5));
+    assert!(matches!(after(true, 5), Kind::Top));
+    for or_number in [false, true] {
+        assert_eq!(after(or_number, 1), Kind::Const(1));
+    }
 }

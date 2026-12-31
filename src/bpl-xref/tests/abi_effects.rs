@@ -2731,12 +2731,16 @@ fn a_body_tells_each_dword_of_a_wider_write() {
     let second: &[u8] = &[0xc7, 0x40, 12, 5, 0, 0, 0]; // mov dword [eax+12], 5
     let ret: &[u8] = &[0xc3];
     let cases: [(&str, &[&[u8]], Vec<_>); 5] = [
-        ("a dword after it", &[movq, dword, ret], vec![(8, 8, None)]),
+        (
+            "a dword after it",
+            &[movq, dword, ret],
+            vec![(8, 4, Some(Put::Number(5))), (12, 4, None)],
+        ),
         (
             "a byte after it",
             // mov byte [eax+8], 0
             &[movq, &[0xc6, 0x40, 8, 0], ret],
-            vec![(8, 1, None), (12, 4, None)],
+            vec![(8, 8, None)],
         ),
         (
             "a load after it",
@@ -2778,9 +2782,228 @@ fn a_body_tells_each_dword_of_a_wider_write() {
     let number = (8, 4, Some(Put::Number(5)));
     assert_eq!(left(&[dword, after, ret]), [number, (12, 8, None)]);
     // movups [eax+disp], xmm0, over more dwords than a routine is told to leave
-    let store = |at: u32| [&[0x0f, 0x11, 0x80][..], &(16 * at).to_le_bytes()].concat();
+    let store = |at: u32| [&[0x0f, 0x11, 0x80][..], &at.wrapping_mul(16).to_le_bytes()].concat();
     let many: Vec<u8> = (0..15).flat_map(store).collect();
     assert_eq!(left(&[&many, ret]), [(0, 240, None)]);
+    // The same below the pointer, across it, and by words, in both orders.
+    for from in [-15_i32, -5] {
+        let many: Vec<u8> = (from..from + 10).flat_map(|at| store(at as u32)).collect();
+        assert_eq!(left(&[&many, ret]), [(16 * from, 160, None)]);
+    }
+    // mov word [eax+disp], 5
+    let word = |at: u32| [&[0x66, 0xc7, 0x80][..], &(2 * at).to_le_bytes(), &[5, 0]].concat();
+    let up: Vec<u8> = (0..100).flat_map(word).collect();
+    let down: Vec<u8> = (0..100).rev().flat_map(word).collect();
+    assert_eq!(left(&[&up, ret]), [(0, 200, None)]);
+    assert_eq!(left(&[&down, ret]), [(0, 200, None)]);
+    // mov dword [eax+disp], 5, in every other dword of what was cleared, which keep their numbers
+    // when there is room for all
+    let field = |at: u32| [&[0xc7, 0x80][..], &(8 * at).to_le_bytes(), &[5, 0, 0, 0]].concat();
+    let fields = |count: u32| (0..count).flat_map(field).collect::<Vec<_>>();
+    assert_eq!(left(&[&many, &fields(16), ret]).len(), 32);
+    assert_eq!(left(&[&many, &fields(17), ret]), [(0, 240, None)]);
+}
+
+/// What the routine received and leaves over a part of a wider write is told, since no return has
+/// the number that was there before it. One that only some paths leave says that the others have it.
+#[test]
+fn a_body_tells_what_it_received_over_a_wider_write() {
+    let left = |bytes: &[&[u8]]| {
+        let left = one(&mut Pe::new(), CALLEE, &bytes.concat()).summary().left;
+        let writes = left.writes().iter();
+        writes
+            .map(|one| (one.disp, one.size, one.value, one.or_number))
+            .collect::<Vec<_>>()
+    };
+    let wide: &[u8] = &[0x0f, 0x11, 0x00]; // movups [eax], xmm0
+    let word: &[u8] = &[0x66, 0xc7, 0x40, 4, 5, 0]; // mov word [eax+4], 5
+    let dword: &[u8] = &[0xc7, 0x40, 4, 5, 0, 0, 0]; // mov dword [eax+4], 5
+    let given: &[u8] = &[0x89, 0x50, 4]; // mov [eax+4], edx
+    let over: &[u8] = &[0x85, 0xd2, 0x74, 3]; // test edx, edx; je past it
+    let ret: &[u8] = &[0xc3];
+    let value = Some(Put::Received(Received::Register(EDX), 0));
+    let edx = (4, 4, value, false);
+    let around = [(0, 4, None, false), (8, 8, None, false)];
+    assert_eq!(left(&[wide, given, ret]), [around[0], edx, around[1]]);
+    assert_eq!(left(&[word, given, ret]), [edx]);
+    assert_eq!(left(&[dword, given, ret]), [edx]);
+    let edx = (4, 4, value, true);
+    assert_eq!(left(&[wide, over, given, ret]), [around[0], edx, around[1]]);
+    assert_eq!(left(&[word, over, given, ret]), [edx]);
+    assert_eq!(left(&[wide, given, wide, ret]), [(0, 16, None, false)]);
+    // mov [eax+4], ecx, which is another one
+    assert_eq!(left(&[given, over, &[0x89, 0x48, 4], ret]), []);
+}
+
+/// A dword changes when each path writes a number in some part of it, whatever the size of each write
+/// is and whichever other dword it goes over too.
+#[test]
+fn a_body_tells_a_dword_that_each_path_changes_in_part() {
+    let left = |bytes: &[&[u8]]| {
+        let left = one(&mut Pe::new(), CALLEE, &bytes.concat()).summary().left;
+        let writes = left.writes().iter();
+        writes
+            .map(|one| (one.disp, one.size, one.value))
+            .collect::<Vec<_>>()
+    };
+    let either = |one: &[u8], other: &[u8]| {
+        // test edx, edx; je over the first one and a jmp over the other
+        let over = [0x85, 0xd2, 0x74, one.len() as u8 + 2];
+        left(&[&over, one, &[0xeb, other.len() as u8], other, &[0xc3]])
+    };
+    let dword = |at: u8| [0xc7, 0x40, at, 5, 0, 0, 0]; // mov dword [eax+at], 5
+    let word = |at: u8| [0x66, 0xc7, 0x40, at, 5, 0]; // mov word [eax+at], 5
+    let cases: [(&[u8], &[u8], &[_]); 5] = [
+        (&dword(4), &word(6), &[(6, 2, None)]),
+        (&word(4), &word(6), &[(4, 4, None)]),
+        // The number of the dword that starts in the middle is not the one of a return.
+        (&dword(4), &dword(6), &[(6, 2, None)]),
+        (&word(2), &dword(4), &[]),
+        // mov word [eax+4], cx, which may be what was there
+        (&dword(4), &[0x66, 0x89, 0x48, 4], &[]),
+    ];
+    for (one, other, expected) in cases {
+        assert_eq!(either(one, other), expected, "{one:x?} {other:x?}");
+        assert_eq!(either(other, one), expected, "{other:x?} {one:x?}");
+    }
+    let five = Some(Put::Number(5));
+    let next = [(8, 4, five), (6, 2, None)];
+    assert_eq!(left(&[&word(6), &dword(8), &[0xc3]]), [next[1], next[0]]);
+    // A dword that starts in the middle of another keeps its number, and the other its own bytes.
+    let middle = [(0, 2, None), (2, 4, five)];
+    assert_eq!(left(&[&word(0), &dword(2), &[0xc3]]), middle);
+    let middle = [(2, 4, five), (6, 2, None)];
+    assert_eq!(left(&[&word(6), &dword(2), &[0xc3]]), middle);
+    // mov [edx], ecx, and mov ecx, [edx]; mov [ecx], eax, which may go over what was there
+    for other in [&[0x89, 0x0a][..], &[0x8b, 0x0a, 0x89, 0x01]] {
+        assert_eq!(left(&[&word(4), other, &word(6), &[0xc3]]), [(6, 2, None)]);
+    }
+    // test edx, edx; je to the next one, which is of another block
+    let over = [0x85, 0xd2, 0x74, 0];
+    assert_eq!(
+        left(&[&word(6), &over, &dword(8), &[0xc3]]),
+        [next[1], next[0]]
+    );
+}
+
+/// The bytes of a dword of each path of random writes say when it changes, and with what.
+#[test]
+fn what_a_body_leaves_is_what_the_bytes_of_every_path_say() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Byte {
+        Kept,
+        Number(u8),
+        Some,
+        Given,
+        Unknown,
+    }
+    /// The code of a block and what it writes, by the first byte.
+    type Block = (Vec<u8>, Vec<(usize, Vec<Byte>)>);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |count: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) % count
+    };
+    let mut seen = [0; 5];
+    for round in 0..4000 {
+        // Without them, whatever changes is told.
+        let aligned = round % 2 == 0;
+        let mut parts: [Block; 4] = Default::default();
+        for (code, writes) in &mut parts {
+            for _ in 0..below(4) {
+                let at = below(17) as u8;
+                let start = if aligned { at & !3 } else { at };
+                let number = below(3) as u8;
+                let known = |size: usize| {
+                    let zeros = (1..size).map(|_| Byte::Number(0));
+                    std::iter::once(Byte::Number(number)).chain(zeros).collect()
+                };
+                let (bytes, at, left): (Vec<u8>, _, _) = match below(8) {
+                    0 => (vec![0xc6, 0x40, at, number], at, known(1)),
+                    1 => (vec![0x66, 0xc7, 0x40, at, number, 0], at, known(2)),
+                    2 | 3 => (vec![0xc7, 0x40, start, number, 0, 0, 0], start, known(4)),
+                    4 => (vec![0x66, 0x0f, 0xd6, 0x40, at], at, vec![Byte::Some; 8]),
+                    5 => (vec![0x0f, 0x11, 0x40, at], at, vec![Byte::Some; 16]),
+                    // mov [eax+start], ecx, with what was read
+                    6 => (vec![0x89, 0x48, start], start, vec![Byte::Unknown; 4]),
+                    // mov [eax+start], edx
+                    _ => (vec![0x89, 0x50, start], start, vec![Byte::Given; 4]),
+                };
+                code.extend(bytes);
+                writes.push((at.into(), left));
+            }
+        }
+        let [(before, _), (one_way, _), (other_way, _), (after, _)] = &parts;
+        let code = [
+            &[0x8b, 0x0a], // mov ecx, [edx]
+            &before[..],
+            &[0x85, 0xd2, 0x74, one_way.len() as u8 + 2],
+            one_way,
+            &[0xeb, other_way.len() as u8],
+            other_way,
+            after,
+            &[0xc3],
+        ];
+        let left = one(&mut Pe::new(), CALLEE, &code.concat()).summary().left;
+        assert_eq!(left.cut(), None);
+        let paths = [1, 2].map(|way| {
+            let mut bytes = [Byte::Kept; 40];
+            for (at, left) in [0, way, 3].into_iter().flat_map(|part| &parts[part].1) {
+                bytes[*at..at + left.len()].copy_from_slice(left);
+            }
+            bytes
+        });
+        let is_number = |byte: &Byte| matches!(byte, Byte::Number(_) | Byte::Some);
+        let writes = left.writes();
+        for write in writes {
+            let at = write.disp as usize;
+            let expected = match write.value {
+                Some(Put::Number(number)) => number.to_le_bytes().map(Byte::Number),
+                Some(Put::Received(from, more)) => {
+                    assert_eq!((from, more), (Received::Register(EDX), 0));
+                    if write.or_number {
+                        for path in paths.iter().map(|path| &path[at..at + 4]) {
+                            let is_given = path == [Byte::Given; 4];
+                            assert!(is_given || path.iter().any(is_number), "{write:?} {path:?}");
+                        }
+                        seen[4] += 1;
+                        continue;
+                    }
+                    [Byte::Given; 4]
+                }
+                None => {
+                    for dword in at / 4..(at + usize::from(write.size)).div_ceil(4) {
+                        let dword = 4 * dword..4 * dword + 4;
+                        let changed = |path: &[Byte; 40]| path[dword.clone()].iter().any(is_number);
+                        assert!(paths.iter().all(changed), "{write:?} {paths:?}");
+                    }
+                    seen[0] += 1;
+                    continue;
+                }
+            };
+            for path in &paths {
+                assert_eq!(path[at..at + 4], expected, "{write:?}");
+            }
+            seen[1 + usize::from(expected == [Byte::Given; 4])] += 1;
+        }
+        for dword in (0..40).step_by(4).filter(|_| aligned) {
+            let changed = |path: &[Byte; 40]| {
+                let bytes = &path[dword..dword + 4];
+                bytes == [Byte::Given; 4] || bytes.iter().any(is_number)
+            };
+            if paths.iter().all(changed) {
+                let told = writes.iter().any(|write| {
+                    let at = write.disp as usize;
+                    at < dword + 4 && at + usize::from(write.size) > dword
+                });
+                assert!(told, "{dword}: {writes:?} {paths:?}");
+                seen[3] += 1;
+            }
+        }
+    }
+    assert!(seen.iter().all(|&count| count > 200), "{seen:?}");
 }
 
 /// A write by `fs` that is of no exception frame of the flow keeps the body from being exact. What
@@ -2816,7 +3039,7 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
         work(&[0x8b, 0xc1]),                // mov eax, ecx
         work(&[0xc7, 0x40, 8, 5, 0, 0, 0]), // mov dword [eax+8], 5
     ];
-    assert_eq!(costs, [297, 586]);
+    assert_eq!(costs, [297, 588]);
 }
 
 /// The returns have in EAX what the body received there, or a number, only when each of them shows it.
@@ -3245,7 +3468,7 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
         (
             "a part of it after",
             [&eax[..], &[0xc6, 0x40, 0x0b, 1], &ret].concat(),
-            (Received::Register(EAX), Some((11, None))),
+            (Received::Register(EAX), Some((8, None))),
         ),
         // mov ecx, [ecx] before it and mov [edx], ecx, a value of the memory that may go to the same
         // place

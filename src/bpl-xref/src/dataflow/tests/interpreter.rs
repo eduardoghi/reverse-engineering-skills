@@ -1493,6 +1493,7 @@ impl Machine {
         let mut leave = |write: &Write, random: &mut Random| {
             let at = base.wrapping_add(write.disp as u32);
             let (value, frame) = match write.value {
+                _ if write.or_number && random.coin(2) => (random.imm32(), false),
                 Some(Put::Number(number)) => (number, false),
                 Some(Put::Received(from, more)) => {
                     let (value, frame) = received(from, random);
@@ -1508,7 +1509,7 @@ impl Machine {
             let any = Write {
                 disp,
                 size: 4,
-                value: None,
+                ..Write::default()
             };
             out.insert(0, leave(&any, random));
         }
@@ -2043,7 +2044,13 @@ fn left(random: &mut Random) -> Left {
             _ => (4, Some(Put::Number(random.imm32()))),
         };
         if writes.iter().all(|other| other.disp != disp) {
-            writes.push(Write { disp, size, value });
+            let received = matches!(value, Some(Put::Received(..)));
+            writes.push(Write {
+                disp,
+                size,
+                value,
+                or_number: received && disp & 8 != 0,
+            });
         }
     }
     Left::of(base, &writes, random.coin(6))

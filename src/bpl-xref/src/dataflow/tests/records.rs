@@ -241,6 +241,7 @@ fn a_write_in_a_constructor_rests_on_the_place_of_its_record() {
                     disp: 8,
                     size: 4,
                     value,
+                    ..Write::default()
                 }],
                 false,
             );
@@ -285,6 +286,7 @@ fn a_callee_writes_over_every_record_that_may_be_the_one_of_the_thread() {
                 disp,
                 size: 4,
                 value,
+                ..Write::default()
             }],
             false,
         );
@@ -321,6 +323,7 @@ fn the_costs_of_what_a_callee_leaves_over_a_record() {
             disp,
             size: 4,
             value,
+            ..Write::default()
         });
         [0, 1, 3].map(|count| {
             let left = Left::of(base, &writes[..count], false);
@@ -345,6 +348,7 @@ fn a_callee_replaces_the_handler_and_the_frame() {
                 disp,
                 size: 4,
                 value,
+                ..Write::default()
             }],
             false,
         );
@@ -393,6 +397,7 @@ fn a_callee_that_puts_the_same_frame_back_changes_nothing() {
                 disp: link + 8,
                 size: 4,
                 value,
+                ..Write::default()
             }],
             false,
         );
@@ -425,6 +430,7 @@ fn a_callee_that_leaves_more_than_it_says_ends_the_search() {
             disp: 40,
             size: 4,
             value: Some(Put::Number(1)),
+            ..Write::default()
         }],
         true,
     );

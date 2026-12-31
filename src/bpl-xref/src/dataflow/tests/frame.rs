@@ -83,7 +83,7 @@ fn the_costs_of_what_a_body_leaves() {
         work(&[NUMBER, ONE, RET]),
         work(&[NUMBER, ONE, OTHER, RET]),
     ];
-    assert_eq!(costs, [(2, 73), (0, 15), (1, 48), (2, 82)]);
+    assert_eq!(costs, [(2, 79), (0, 15), (1, 50), (2, 88)]);
 }
 
 /// A body may write in many places, and each write is paid for by the searches of the places and
