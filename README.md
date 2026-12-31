@@ -555,20 +555,32 @@ without privilege may not see, are then lost. What else the folder gives a new f
 of btrfs, stays. The creation time and the file flags, such as the ones of `chattr`, aren't kept.
 
 On Windows they are the owner, the primary group, the DACL with what it takes from the folder, the hidden,
-system, not content indexed and compressed attributes, the named streams and the creation time. The new content is written to a file that has the owner and the ACL of the old
-one from its creation and that nobody else can open until it is in place, so who can't read the old file can't
-read the new one. Windows only lets a file belong to who extracts or to a group that can own files, as an
-elevated administrator has, so a file of someone else is refused even when it can be written to, and so is one
-of `Administrators` without elevation. A file that Windows encrypts (EFS) is refused too, since the new content
+system, not content indexed and compressed attributes, the named streams and the creation time. The new
+content is written to a file that has the owner and the DACL of the old one from its creation and that nobody
+else can open until it is in place, so who can't read the old file can't read the new one. Windows only lets a
+file belong to who extracts or to a group that can own files, as an elevated administrator has, so a file of
+someone else is refused even when it can be written to, and so is one of `Administrators` without elevation. A file that Windows encrypts (EFS) is refused too, since the new content
 would be on the disk in clear. So is a file that isn't encrypted in a folder that is, since the new one would be
 born encrypted. The extended attributes of NTFS, the object identifier, the short name and attributes such as
 archive, temporary, offline and pinned aren't kept or can change, and none of this is told.
 
 A file that can have audit entries is refused as well, since reading them takes a privilege that `extract`
-doesn't ask for. Windows only tells that a file has the list that they are in, the SACL, so a file is refused
-even when its entries are the ones that the folder gives, and when the list only has an integrity label, a
-resource attribute or a central policy. To write over such a file, delete it first, and the new one gets what
-the folder gives. A new file gets the audit entries of the folder.
+doesn't ask for. On NTFS, on ReFS and on a share of Windows, a program without it still sees that a file has
+the list that they are in, the SACL. When that list looks empty, it has entries that aren't shown, or on ReFS
+it can be one without any, and when it shows an integrity label, a resource attribute or a central policy,
+there may be others beside them. Both are refused, and the message tells which it is. So these can't be written
+over, not even by who wrote them:
+
+- a file in a folder whose audit entries are inherited, as a company can set on a share
+- a file in `AppData\LocalLow` or another folder that gives an integrity label
+- a file made by a process of low integrity, as some sandboxes are, since Windows gives it a label
+
+A Samba server, by its source code, doesn't show the list to who can't read it, so there the audit entries of a
+replaced file are lost without a message. Other servers weren't tried.
+
+Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
+could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and
+the audit entries of the old one are gone. A new file gets the audit entries of the folder.
 
 This is what the version in Python does. The one in Rust, in `src/hsp-unpack`, still writes in place and
 follows a link that is already in the output folder.

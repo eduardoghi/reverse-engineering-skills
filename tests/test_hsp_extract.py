@@ -371,6 +371,8 @@ class WindowsRules(unittest.TestCase):
         self.assertEqual([one.auditable for one in (none, null, hidden, labeled)], [False, False, True, True])
         self.assertTrue(hsp.is_same_security(none, null))
         self.assertFalse(hsp.is_same_security(none, hidden))
+        self.assertIn("can't keep the audit entries of the old one", str(hsp.may_be_audited("b.bin", hidden)))
+        self.assertIn("whether it has audit entries too", str(hsp.may_be_audited("b.bin", labeled)))
         # The folder can have the new file audited when the old one isn't.
         self.assertTrue(hsp.is_same_access(none, hidden) and hsp.is_same_access(hidden, none))
         self.assertFalse(hsp.is_same_access(labeled, hidden) or hsp.is_same_access(hidden, labeled))
@@ -1223,7 +1225,7 @@ if os.name == "nt":
                     self.assertIn("(AU;", before)
                     result = self.extract()
                     self.assert_refused(result)
-                    self.assertIn("audit entries", result[2])
+                    self.assertIn("has an integrity label" if low in changes else "keep the audit entries", result[2])
                     self.assertEqual(self.file.read_bytes(), OLD)
                     self.assertEqual(self.audited(self.file), before)
                     self.assert_no_leftover()
