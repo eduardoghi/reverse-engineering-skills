@@ -190,11 +190,21 @@ fn a_number_left_by_an_unknown_stack_pointer_leaves_nothing_supposed() {
     let mut above = stores([(8, 5)]);
     above.pop();
     above.extend([0xc2, 4, 0]);
+    // test eax, eax; je over the first of the two, that remove different counts
+    let mut counts = vec![0x85, 0xc0, 0x74, above.len() as u8];
+    counts.extend(&above);
+    counts.extend(&above);
+    let last = counts.len() - 2;
+    counts[last] = 8;
+    // mov dword [edx+1Ch], 5; ret, where nothing says that EDX is an address of the frame
+    let foreign = vec![0xc7, 0x42, KEPT as u8, 5, 0, 0, 0, 0xc3];
     for (code, level) in [
         (stores([(KEPT, 5)]), "candidate"),
         (stores([(4, 5)]), "candidate"),
         (above, "candidate"),
+        (counts, "candidate"),
         (own, "conditional"),
+        (foreign, "conditional"),
         (vec![0xc3], "conditional"),
     ] {
         let (seen, text, cut) = around(&[UNKNOWN_CALL], &code, &[]);
@@ -267,13 +277,13 @@ fn an_answer_says_that_a_quota_refused_the_body_of_a_callee() {
     assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
 }
 
-/// The answer of a function that calls the routine that `write` puts, as [`after`] gives it.
-fn calling(write: impl FnOnce(&mut Package)) -> (Seen, String, u64) {
+/// The answer of a function that calls the routine that `write` puts and gives the start of, as
+/// [`after`] gives it.
+fn calling(write: impl FnOnce(&mut Package) -> u32) -> (Seen, String, u64) {
     let mut made = Passing::new();
     let package = &mut made.app.package;
     package.align();
-    let routine = package.here();
-    write(package);
+    let routine = write(package);
     let all = [ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
     let (start, site) = made.unnamed(&all);
     answer(made, start, site)
@@ -287,16 +297,18 @@ fn an_answer_says_that_the_reach_of_a_flow_cut_the_body_of_a_callee() {
     let far = |distance: u32| {
         calling(|package| {
             // jmp over the bytes
-            package.put(&[0xe9]);
+            let start = package.put(&[0xe9]);
             package.dword(distance);
+            package.leave_unrelocated(start + 1);
             package.put(&vec![0xcc; distance as usize]);
             package.put(&store);
+            start
         })
     };
     let table = |entries: u32| {
         calling(|package| {
             // cmp ecx, last; ja over the jump; jmp [ecx*4+table]
-            package.put(&[0x81, 0xf9]);
+            let start = package.put(&[0x81, 0xf9]);
             package.dword(entries - 1);
             package.put(&[0x77, 7, 0xff, 0x24, 0x8d]);
             let at = package.dword(0);
@@ -306,11 +318,22 @@ fn an_answer_says_that_the_reach_of_a_flow_cut_the_body_of_a_callee() {
             for _ in 0..entries {
                 package.pointer(next);
             }
+            start
         })
     };
     for (seen, text, cut) in [far(FLOW_LIMIT - 0x100), table(MAX_TABLE_ENTRIES)] {
         assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
     }
+    // A jump to before the routine leaves its flow without passing its reach.
+    let (seen, text, cut) = calling(|package| {
+        package.put(&store);
+        // mov ecx, edx, since a routine that only jumps is read as where it goes; jmp
+        let start = package.put(&[0x8b, 0xca, 0xeb]);
+        package.put(&[(-4 - store.len() as i32) as u8]);
+        start
+    });
+    assert_eq!(cut, 0, "{text}");
+    assert_ne!(seen.level, "incomplete");
     for ((seen, text, cut), quota) in [
         (far(FLOW_LIMIT), "Span"),
         (table(MAX_TABLE_ENTRIES + 1), "Edges"),
