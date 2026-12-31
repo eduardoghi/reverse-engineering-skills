@@ -9,7 +9,8 @@
 //! accesses through a frame address name (`solve::find_keys`), and the
 //! second solves with them, unless there are none. The domain and the
 //! transfer rules are in `domain`, `state` and `transfer`, the iteration in
-//! `solve`.
+//! `solve`. A pass apart (`defs`) says which instruction left the value of a register, only when
+//! a query asks, and gives nothing back to this analysis.
 //!
 //! # Evidence
 //!
@@ -58,6 +59,7 @@
 //! `Incomplete(Cfg(CfgResource::Dataflow))`. No global limit changes.
 
 mod census;
+mod defs;
 mod domain;
 mod effects;
 mod hypotheses;
@@ -70,6 +72,11 @@ mod transfer;
 mod tests;
 
 pub use census::Census;
+pub(crate) use defs::{Asked, Defined, DefinitionBuffers, most_loads};
+pub use defs::{
+    DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite, DefSites,
+    DefinitionStats, Definitions, definition_ceiling,
+};
 pub use domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, SET_ATOMS, SetId,
     Sets, VALUE_HEIGHT, Value,
@@ -97,7 +104,6 @@ pub(crate) use solve::Program;
 pub(crate) use solve::STEP_WORK;
 #[cfg(test)]
 pub(crate) use solve::xorshift;
-pub(crate) use transfer::may_keep_destination;
 /// Work that the replays for the points charged for the positions so far in this thread.
 #[cfg(test)]
 pub(crate) fn replayed() -> u64 {
@@ -537,16 +543,21 @@ fn index(len: usize) -> Result<u32, Stop> {
 /// Temporary bytes of the analysis of `flow`, an upper bound reserved
 /// before anything is allocated.
 fn temp_bytes(flow: &Flow, instructions: u64) -> u64 {
+    program_bytes(flow, instructions)
+        .saturating_add(memory_ceiling(instructions))
+        .saturating_add(solve::solver_bytes(flow.blocks.len() as u64))
+}
+
+/// Bytes of the program of `flow`.
+fn program_bytes(flow: &Flow, instructions: u64) -> u64 {
     let blocks = flow.blocks.len() as u64;
     let edges = flow.edges.len() as u64;
     let calls = flow.calls.len() as u64;
     instructions
         .saturating_mul((size_of::<Op>() + size_of::<u32>()) as u64)
-        .saturating_add(memory_ceiling(instructions))
         .saturating_add(blocks.saturating_mul(size_of::<Block>() as u64))
         .saturating_add(edges.saturating_mul(size_of::<Succ>() as u64))
         .saturating_add(calls.saturating_mul(size_of::<CallSummary>() as u64))
-        .saturating_add(solve::solver_bytes(blocks))
 }
 
 /// Decodes the blocks of `flow` into a program, charging the decoding as a
@@ -960,7 +971,7 @@ pub(crate) trait Observe {
     fn instruction(&mut self, block: usize, instruction: &Instruction);
 }
 
-struct Unobserved;
+pub(crate) struct Unobserved;
 
 impl Observe for Unobserved {
     fn instruction(&mut self, _block: usize, _instruction: &Instruction) {}

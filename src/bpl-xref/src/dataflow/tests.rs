@@ -6,10 +6,11 @@
 //! their inputs, `stores` checks what a write through an address that rests on a
 //! hypothesis leaves behind, `control` checks the instructions that give the control to
 //! other code, `engine` checks the analysis of real flows, its evidence and
-//! its quotas, and `points` checks the states at points of
-//! a kept solution and their charges.
+//! its quotas, `defs` checks the pass of the definitions against the transfers and its
+//! charges, and `points` checks the states at points of a kept solution and their charges.
 
 mod control;
+mod defs;
 mod engine;
 mod interpreter;
 mod lattice;

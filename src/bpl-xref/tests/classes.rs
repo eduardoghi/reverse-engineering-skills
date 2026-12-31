@@ -74,8 +74,8 @@ fn far(class: ClassId) -> ClassLink<'static> {
 #[test]
 fn a_class_is_its_vmt_and_not_its_name() {
     let mut app = Package::new("");
-    let shape = class(&mut app, "TShape", 0);
-    let sound = class(&mut app, "TSound", 0);
+    let shape = class(&mut app, "TObject", 0);
+    let sound = class(&mut app, "TObject", 0);
     // Two units with a `TItem` each, and a class below each `TItem`.
     let item_of_shape = class(&mut app, "TItem", shape.cell);
     let item_of_sound = class(&mut app, "TItem", sound.cell);
@@ -110,7 +110,7 @@ fn an_imported_parent_is_found_by_module_and_symbol() {
     let mut files = Vec::new();
     for module in ["one.bpl", "two.bpl"] {
         let mut lib = Package::new(module);
-        let thing = class(&mut lib, "TThing", 0);
+        let thing = class(&mut lib, "TObject", 0);
         lib.export("@Lib@TThing@", thing.vmt);
         files.push((lib.build(), thing));
     }
@@ -169,7 +169,7 @@ fn a_parent_in_two_images_of_one_module_name_is_not_chosen() {
     for padding in 0..2 {
         let mut lib = Package::new("lib.bpl");
         lib.put(&vec![0x90; padding]);
-        let thing = class(&mut lib, "TThing", 0);
+        let thing = class(&mut lib, "TObject", 0);
         lib.export("@Lib@TThing@", thing.vmt);
         files.push(lib.build());
     }
@@ -201,7 +201,7 @@ fn a_parent_in_two_images_of_one_module_name_is_not_chosen() {
 #[test]
 fn every_link_of_a_cycle_is_cut() {
     let mut app = Package::new("");
-    let own = class(&mut app, "TOwn", 0);
+    let own = class(&mut app, "TObject", 0);
     app.patch(own.cell + PARENT, own.cell);
     let ring: Vec<_> = (0..3)
         .map(|n| class(&mut app, &format!("TRing{n}"), 0))
@@ -254,7 +254,7 @@ fn a_cell_without_a_class_is_invalid_and_not_a_root() {
     let code = lib.method();
     lib.export("@Lib@Code$qqrv", code);
     let mut app = Package::new("app.bpl");
-    let alone = class(&mut app, "TAlone", 0);
+    let alone = class(&mut app, "TObject", 0);
     app.align();
     let to_code = app.pointer(alone.vmt + 4);
     let slot = app.import("lib.bpl", "@Lib@Code$qqrv");
@@ -280,14 +280,14 @@ fn a_cell_without_a_class_is_invalid_and_not_a_root() {
 #[test]
 fn a_parent_field_that_an_import_fills_is_not_read_from_the_file() {
     let mut lib = Package::new("lib.bpl");
-    let base = class(&mut lib, "TBase", 0);
+    let base = class(&mut lib, "TObject", 0);
     let beyond = lib.import("core.bpl", "@Core@TObject@");
     lib.export("Cell", base.cell);
     lib.export("Beyond", beyond);
     let empty = lib.dword(0x10);
     lib.export("Empty", empty);
     let mut app = Package::new("app.bpl");
-    let decoy = class(&mut app, "TDecoy", 0);
+    let decoy = class(&mut app, "TObject", 0);
     let mut own = |symbol| {
         let own = class(&mut app, "TOwn", decoy.cell);
         app.import("lib.bpl", symbol);
@@ -418,7 +418,7 @@ fn both_layouts_tie_their_classes() {
 #[test]
 fn a_smaller_budget_refuses_and_never_changes_the_parents() {
     let mut lib = Package::new("lib.bpl");
-    let thing = class(&mut lib, "TThing", 0);
+    let thing = class(&mut lib, "TObject", 0);
     lib.export("@Lib@TThing@", thing.vmt);
     let mut app = Package::new("app.bpl");
     let slot = app.import("lib.bpl", "@Lib@TThing@");

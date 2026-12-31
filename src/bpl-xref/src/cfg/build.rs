@@ -22,6 +22,8 @@ use crate::x86::{
 };
 use crate::{PeView, Rva, Va};
 
+mod address_map;
+mod bound;
 mod exceptions;
 mod overlap;
 #[cfg(test)]
@@ -29,9 +31,12 @@ pub(crate) use overlap::{take_meter, with_ceiling};
 mod rounds;
 mod rtl;
 mod tables;
+#[cfg(test)]
+mod work_tests;
 
+use address_map::AddressMap;
 use exceptions::{FramePoints, PointRole};
-use rounds::StructureState;
+use rounds::{Candidates, StructureState};
 use rtl::Mark;
 #[cfg(test)]
 pub(crate) use tables::table_record_size;
@@ -58,8 +63,9 @@ struct Decoded {
     len: u8,
     flow: FlowControl,
     condition: ConditionCode,
-    /// Direct branch target, call target for calls, or table displacement
-    /// of a `jmp [index*4+disp32]`.
+    /// Direct branch target, call target for calls, table displacement of a
+    /// `jmp [index*4+disp32]`, or the address that any other instruction
+    /// holds.
     target: Option<u32>,
     /// Why a branch target is not followed, or why a call is unresolved.
     issue: Option<UnresolvedReason>,
@@ -69,6 +75,9 @@ struct Decoded {
     /// Role of the instruction in exception handling, set only with
     /// `include_exceptions`.
     mark: Mark,
+    /// The address that the instruction holds ([`Decoded::other_entry`]) is
+    /// inside a kept instruction. Set by `finish`.
+    inside: bool,
 }
 
 impl Decoded {
@@ -103,15 +112,34 @@ impl Decoded {
         }
     }
 
-    /// Target of a direct jump or call that leaves for another function. The
-    /// start of that function may still be an instruction of this flow, which
-    /// the transfer then enters.
-    fn left_for(&self) -> Option<u32> {
-        if self.call == CallClass::Local || self.issue == Some(UnresolvedReason::TargetFunction) {
+    /// Whether it is a direct jump that exploration follows.
+    fn jumps(&self) -> bool {
+        self.flow == FlowControl::UnconditionalBranch && self.followed_branch().is_some()
+    }
+
+    /// Address that the instruction holds and that is no edge of the flow,
+    /// which is the target of a jump or call that leaves for another function
+    /// or goes through a far pointer, the one of an `xbegin`, or a constant,
+    /// which a `ret` or an indirect call may go to. When it is an instruction
+    /// of this flow, the flow may be entered there.
+    fn other_entry(&self) -> Option<u32> {
+        if self.table_index == Register::None && self.followed_branch().is_none() {
             self.target
         } else {
             None
         }
+    }
+
+    /// Address where the flow may be entered because of the instruction.
+    fn way_in(&self) -> Option<u32> {
+        self.followed_branch().or_else(|| self.other_entry())
+    }
+
+    /// Target that an unresolved reference shows. The one of a far pointer
+    /// depends on its segment too.
+    fn shown_target(&self) -> Option<u32> {
+        self.target
+            .filter(|_| self.issue != Some(UnresolvedReason::FarBranch))
     }
 
     /// Intraprocedural successors inside the span.
@@ -287,6 +315,8 @@ struct Builder<'a, 'b, 'c> {
     /// Exploration started from a structure target, so the explored set may
     /// hold candidates that only an abandoned structure reaches.
     structural_roots: bool,
+    /// The decoded instructions that a round reads.
+    candidates: Candidates,
     #[cfg(test)]
     reverse_pending: bool,
     /// Push candidates examined for finally continuations.
@@ -403,6 +433,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             unsettled: false,
             resolved: false,
             structural_roots: false,
+            candidates: Candidates::default(),
             #[cfg(test)]
             reverse_pending: false,
             #[cfg(test)]
@@ -535,11 +566,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         call: CallClass::None,
                         table_index: form.index(),
                         mark: Mark::None,
+                        inside: false,
                     };
                 }
                 None => (None, None, CallClass::None),
             },
-            _ => (None, None, CallClass::None),
+            _ => (self.held_address(instruction), None, CallClass::None),
         };
         let mut decoded = Decoded {
             len: instruction.len,
@@ -550,11 +582,37 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             call,
             table_index: Register::None,
             mark: Mark::None,
+            inside: false,
         };
         if self.options.include_exceptions {
             decoded.mark = self.mark(instruction, &decoded);
         }
         decoded
+    }
+
+    /// Address that an instruction which is no jump or call holds, its 32-bit
+    /// immediate or else the displacement of an operand without registers. It
+    /// is a constant that may become a code pointer, as in `push imm32`,
+    /// `mov [m], imm32` and `lea reg, [disp32]`.
+    fn held_address(&self, instruction: &Instruction) -> Option<u32> {
+        // The immediate, when there is one, is the last operand.
+        let held = instruction
+            .operands()
+            .iter()
+            .rev()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Immediate { value, size: 4, .. } => Some(value),
+                OperandKind::NearBranch { target, .. } => Some(target),
+                OperandKind::Memory(memory)
+                    if memory.base == Register::None && memory.index == Register::None =>
+                {
+                    Some(memory.displacement)
+                }
+                _ => None,
+            })?;
+        self.image
+            .va_to_rva(Va(u64::from(held)))
+            .map(|address| address.0)
     }
 
     /// Role of an instruction in exception handling. A `push ebp` that
@@ -747,6 +805,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 return;
             }
             let record = self.record(&instruction);
+            self.candidates.add(&record, self.options);
             self.decoded.insert(pc, record);
             for successor in record.successors(pc, self.end_rva).into_iter().flatten() {
                 self.enqueue(successor);
@@ -824,6 +883,79 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         Ok(())
     }
 
+    /// Whether a kept instruction holds the byte at `address` past its first
+    /// one.
+    fn inside_kept(&self, address: u32) -> bool {
+        self.decoded
+            .range(..address)
+            .next_back()
+            .is_some_and(|(&start, decoded)| address < decoded.end(start))
+    }
+
+    /// Marks the kept instructions that hold an address inside a kept one
+    /// ([`Decoded::inside`]). The code that starts there is not in the flow.
+    ///
+    /// The addresses are listed in one pass, part of the linear work of
+    /// `finish` ([`super::FINISH_WORK_PER_INSTRUCTION`]). Each one is searched
+    /// in the kept instructions, or read from a map of the bytes past their
+    /// first one when building it takes less work, and each instruction to mark
+    /// is searched. A map of 16 words per instruction or more is not built, so
+    /// it and the list hold fewer bytes than decoding holds for the lists of
+    /// `finish`, which starts them later.
+    fn mark_inside(&mut self) -> Result<(), CfgStop> {
+        let Some((&last, decoded)) = self.decoded.last_key_value() else {
+            return Ok(());
+        };
+        let span = self.start_rva..decoded.end(last);
+        let mut holders: Vec<(u32, u32)> = Vec::new();
+        for (&start, decoded) in &self.decoded {
+            if let Some(held) = decoded.other_entry().filter(|held| span.contains(held)) {
+                push_accounted(
+                    &mut holders,
+                    (start, held),
+                    self.budget,
+                    &mut self.temp_bytes,
+                )?;
+            }
+        }
+        if holders.is_empty() {
+            return Ok(());
+        }
+        let count = self.decoded.len();
+        let held = holders.len() as u64;
+        let search = search_work(count);
+        let searches = held.saturating_mul(search);
+        let words = AddressMap::words(span.start, span.end);
+        let mapped = words.saturating_add(count as u64).saturating_add(held);
+        let by_map = mapped < searches && words < 16 * count as u64;
+        let work = if by_map { mapped } else { searches };
+        self.budget.charge_work(work, WorkKind::Construction)?;
+        if by_map {
+            let bytes = AddressMap::bytes(words);
+            self.temp_reserve(bytes)?;
+            let mut interior = AddressMap::new(span.start, words);
+            for (&start, decoded) in &self.decoded {
+                interior.insert_run(start + 1, u32::from(decoded.len) - 1);
+            }
+            holders.retain(|&(_, held)| interior.contains(held));
+            drop(interior);
+            self.temp_release(bytes);
+        } else {
+            holders.retain(|&(_, held)| self.inside_kept(held));
+        }
+        let marks = (holders.len() as u64).saturating_mul(search);
+        self.budget.charge_work(marks, WorkKind::Construction)?;
+        for (start, _) in &holders {
+            if let Some(decoded) = self.decoded.get_mut(start) {
+                decoded.inside = true;
+            }
+        }
+        let bytes = (holders.capacity() * size_of::<(u32, u32)>()) as u64;
+        drop(holders);
+        self.temp_release(bytes);
+        Ok(())
+    }
+
     /// Classifies a required successor that is not a block start.
     fn missing_successor(&self, target: u32) -> (UnresolvedReason, PartialReason) {
         if target < self.start_rva || target >= self.end_rva {
@@ -841,12 +973,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             };
             return (UnresolvedReason::InvalidInstruction, reason);
         }
-        let inside = self
-            .decoded
-            .range(..target)
-            .next_back()
-            .is_some_and(|(&start, decoded)| target < decoded.end(start));
-        if inside {
+        if self.inside_kept(target) {
             return (
                 UnresolvedReason::InsideInstruction,
                 PartialReason::StructuralConflict,
@@ -920,6 +1047,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 &mut status,
                 PartialReason::Resource(CfgResource::RecoveryRounds),
             );
+        }
+
+        if let Err(stop) = self.mark_inside() {
+            return self.empty_result(key, resource_reason(stop));
         }
 
         // Leaders are derived directly from the resolved, ordered map.
@@ -1089,6 +1220,23 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             {
                 cursor = site.checked_add(1);
                 last = Some((site, decoded));
+                // This reference stands for the one that says why the site is
+                // not followed.
+                if decoded.inside
+                    && let Some(target) = decoded.target
+                {
+                    let edge = UnresolvedEdge {
+                        site_rva: site,
+                        target_rva: target,
+                        target_known: true,
+                        reason: UnresolvedReason::InsideInstruction,
+                    };
+                    if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                    mark_partial(&mut status, PartialReason::StructuralConflict);
+                }
                 if let Some(kind) = decoded.call_kind() {
                     if let Err(stop) = self.budget.charge_work(CALL_WORK, WorkKind::Construction) {
                         edge_failure = Some(resource_reason(stop));
@@ -1096,8 +1244,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     }
                     let call = CallRef {
                         site_rva: site,
-                        target_rva: decoded.target.unwrap_or(0),
-                        target_known: decoded.target.is_some(),
+                        target_rva: decoded.shown_target().unwrap_or(0),
+                        target_known: decoded.shown_target().is_some(),
                         runs_finally: decoded.mark == Mark::TryFinallyExit,
                         kind,
                     };
@@ -1107,11 +1255,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         edge_failure = Some(resource_reason(stop));
                         break 'blocks;
                     }
-                    if let CallKind::Unresolved(reason) = kind {
+                    if let CallKind::Unresolved(reason) = kind
+                        && !decoded.inside
+                    {
                         let edge = UnresolvedEdge {
                             site_rva: site,
-                            target_rva: decoded.target.unwrap_or(0),
-                            target_known: decoded.target.is_some(),
+                            target_rva: decoded.shown_target().unwrap_or(0),
+                            target_known: decoded.shown_target().is_some(),
                             reason,
                         };
                         if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
@@ -1199,11 +1349,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     } else {
                         0
                     };
-                    if let Some(reason) = last.issue {
+                    if last.inside {
+                        // Its reference is already there.
+                    } else if let Some(reason) = last.issue {
                         let edge = UnresolvedEdge {
                             site_rva: last_start,
-                            target_rva: last.target.unwrap_or(0),
-                            target_known: last.target.is_some(),
+                            target_rva: last.shown_target().unwrap_or(0),
+                            target_known: last.shown_target().is_some(),
                             reason,
                         };
                         if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
@@ -2345,8 +2497,9 @@ fn branch_target(
                     None => (None, Some(UnresolvedReason::OutsideCode)),
                 };
             }
-            OperandKind::FarBranch { .. } => {
-                return (None, Some(UnresolvedReason::FarBranch));
+            OperandKind::FarBranch { offset, .. } => {
+                let mapped = image.va_to_rva(Va(u64::from(offset)));
+                return (mapped.map(|rva| rva.0), Some(UnresolvedReason::FarBranch));
             }
             _ => {}
         }
@@ -2402,8 +2555,12 @@ fn call_target(
                     None => (None, CallKind::Unresolved(UnresolvedReason::OutsideCode)),
                 };
             }
-            OperandKind::FarBranch { .. } => {
-                return (None, CallKind::Unresolved(UnresolvedReason::FarBranch));
+            OperandKind::FarBranch { offset, .. } => {
+                let mapped = image.va_to_rva(Va(u64::from(offset)));
+                return (
+                    mapped.map(|rva| rva.0),
+                    CallKind::Unresolved(UnresolvedReason::FarBranch),
+                );
             }
             _ => {}
         }
@@ -2569,6 +2726,7 @@ mod tests {
             call: CallClass::None,
             table_index: Register::None,
             mark: rtl::Mark::None,
+            inside: false,
         });
         // A set has the layout of a map with unit values.
         crate::test_alloc::start();
@@ -2593,7 +2751,7 @@ mod tests {
         data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn fixture(text: &[u8]) -> Vec<u8> {
+    pub(super) fn fixture(text: &[u8]) -> Vec<u8> {
         let headers = 0x400usize;
         let raw = text.len().next_multiple_of(0x200).max(0x200);
         let mut data = vec![0u8; headers + raw];
@@ -2699,6 +2857,7 @@ mod tests {
                     call: CallClass::None,
                     table_index: Register::None,
                     mark: Mark::None,
+                    inside: false,
                 },
             ),
             (
@@ -2712,6 +2871,7 @@ mod tests {
                     call: CallClass::None,
                     table_index: Register::None,
                     mark: Mark::None,
+                    inside: false,
                 },
             ),
             (
@@ -2725,6 +2885,7 @@ mod tests {
                     call: CallClass::None,
                     table_index: Register::None,
                     mark: Mark::None,
+                    inside: false,
                 },
             ),
             (
@@ -2738,6 +2899,7 @@ mod tests {
                     call: CallClass::None,
                     table_index: Register::None,
                     mark: Mark::None,
+                    inside: false,
                 },
             ),
         ]);
@@ -2836,6 +2998,7 @@ mod tests {
                 call: CallClass::None,
                 table_index: Register::None,
                 mark: Mark::None,
+                inside: false,
             },
         )]);
         let mut blocks = vec![BasicBlock {
@@ -3239,26 +3402,27 @@ mod tests {
         assert!(rejected > 50, "only {rejected} flows with a rejected stub");
     }
 
-    /// `frames` finally openings that share one body `L`, and `jumps` kept
-    /// `jmp L` sites, each behind a `jz` over it. Every stub is `jmp
-    /// HandleFinally; jmp L` with 32-bit displacements.
-    fn shared_finally_text(frames: u32, jumps: u32) -> Vec<u8> {
+    /// `frames` finally openings that share `bodies` bodies of one byte, and
+    /// `jumps` kept jumps to them, from the last body to the first, each behind
+    /// a `jz` over it. Every stub is `jmp HandleFinally` and a jump to its
+    /// body, with 32-bit displacements.
+    fn shared_finally_text(frames: u32, jumps: u32, bodies: u32) -> Vec<u8> {
         let mut text = Vec::new();
         let rel32 = |from: u32, to: u32| to.wrapping_sub(from + 5).to_le_bytes();
         let body = 0x1000 + 12 * frames + 7 * jumps;
-        let stubs = body + 1;
+        let stubs = body + bodies;
         for frame in 0..frames {
             text.extend_from_slice(&[0x55, 0x68]);
             text.extend_from_slice(&(0x40_0000 + stubs + 10 * frame).to_le_bytes());
             text.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
         }
-        for _ in 0..jumps {
+        for index in 0..jumps {
             let jump = 0x1000 + text.len() as u32 + 2;
             text.extend_from_slice(&[0x74, 0x05, 0xe9]);
-            text.extend_from_slice(&rel32(jump, body));
+            text.extend_from_slice(&rel32(jump, body + bodies - 1 - index % bodies));
         }
-        text.push(0xc3);
-        for _ in 0..frames {
+        text.resize(text.len() + bodies as usize, 0xc3);
+        for frame in 0..frames {
             let stub = 0x1000 + text.len() as u32;
             text.push(0xe9);
             text.extend_from_slice(&rel32(
@@ -3266,7 +3430,7 @@ mod tests {
                 0x1600 + 0x40 * rtl::Routine::HandleFinally as u32,
             ));
             text.push(0xe9);
-            text.extend_from_slice(&rel32(stub + 5, body));
+            text.extend_from_slice(&rel32(stub + 5, body + frame % bodies));
         }
         assert!(text.len() <= 0x600);
         text.resize(0x1000, 0xcc);
@@ -3319,16 +3483,24 @@ mod tests {
 
     #[test]
     fn finally_continuations_are_read_once_per_body() {
-        for (frames, jumps) in [(8u32, 20u32), (16, 40), (32, 80)] {
-            let (probes, flow) = continuation_probes(&shared_finally_text(frames, jumps));
+        for (frames, jumps, bodies) in [
+            (8u32, 20u32, 1u32),
+            (16, 40, 1),
+            (32, 80, 1),
+            (8, 20, 4),
+            (3, 20, 4),
+        ] {
+            let text = shared_finally_text(frames, jumps, bodies);
+            let (probes, flow) = continuation_probes(&text);
             assert_eq!(flow.exception_frames.len(), frames as usize, "{flow:?}");
-            // `L - 5` and the site before each `jmp L`, once per round for
-            // the body shared by every frame.
+            // The bytes before each body of a frame and before each jump to
+            // it, once per round for all the frames of the body.
             let rounds = u64::from(flow.metrics.recovery_rounds);
+            let read = frames.min(bodies) * (1 + jumps / bodies);
             assert_eq!(
                 probes,
-                rounds * (u64::from(jumps) + 1),
-                "{frames} frames and {jumps} jumps"
+                rounds * u64::from(read),
+                "{frames} frames, {jumps} jumps and {bodies} bodies"
             );
         }
     }
@@ -3373,11 +3545,15 @@ mod tests {
         // The `push H` lost an overlap, the other three instructions stay.
         let push = resolution.keys.binary_search(&0x1003).unwrap();
         resolution.kept[push] = false;
+        let scan = builder
+            .scan_kept(&resolution, &StructureState::default())
+            .unwrap();
         let set = builder
-            .recognize_frames(&resolution, &FrameSet::default())
+            .recognize_frames(&resolution, &FrameSet::default(), &scan)
             .unwrap();
         let record = set.record(0x1002).copied();
         builder.drop_frame_set(set);
+        builder.drop_scan(scan);
         builder.release_resolution(resolution);
         let record = record.expect("a record for the kept push ebp");
         assert_eq!(record.reason, Some(UnresolvedReason::ExceptionOpening));
@@ -3452,6 +3628,72 @@ mod tests {
         eprintln!("tree check, {switched:?} tree runs, {rejected:?} flows with rejections");
         assert!(switched.iter().all(|&runs| runs > 150), "{switched:?}");
         assert!(rejected.iter().all(|&flows| flows > 100), "{rejected:?}");
+    }
+
+    /// [`generated_text_with_frames`] that starts with a jump table of four
+    /// entries into it.
+    fn frames_after_a_table(state: &mut u64) -> Vec<u8> {
+        let mut text = generated_text_with_frames(state);
+        // cmp eax, 3; ja; jmp [eax*4 + table]
+        let mut table = vec![
+            0x83,
+            0xf8,
+            0x03,
+            0x77,
+            *state as u8 % 0x70,
+            0xff,
+            0x24,
+            0x85,
+        ];
+        table.extend_from_slice(&0x40_100cu32.to_le_bytes());
+        for entry in 0..4 {
+            let target = 0x40_1020 + (*state >> (8 * entry + 8)) as u32 % 0x100;
+            table.extend_from_slice(&target.to_le_bytes());
+        }
+        text[..table.len()].copy_from_slice(&table);
+        text
+    }
+
+    /// Every scan on the maps, every scan on the marks and the choice between
+    /// them build the same flows.
+    #[test]
+    fn the_marks_of_a_scan_build_the_same_flows_as_its_maps() {
+        let tables = FlowOptions {
+            include_jump_tables: true,
+            ..FlowOptions::default()
+        };
+        let both = FlowOptions {
+            include_exceptions: true,
+            ..tables
+        };
+        let mut states = [0x7ab1_e003u64, 0x00e5_ce99];
+        let mut found = [[0u32; 2]; 2];
+        let mut framed = 0;
+        for _ in 0..2_000 {
+            let cases = [
+                (generated_text_with_tables(&mut states[0]), tables),
+                (frames_after_a_table(&mut states[1]), both),
+            ];
+            for (kind, (text, options)) in cases.into_iter().enumerate() {
+                let build = || build_with_order_options(&text, false, None, options);
+                let maps = rounds::with_maps(true, build);
+                let marks = rounds::with_maps(false, build);
+                assert!(
+                    same_flow(&maps, &marks) && same_flow(&maps, &build()),
+                    "{text:02x?}\nmaps {maps:?}\nmarks {marks:?}"
+                );
+                found[kind][0] += u32::from(!maps.jump_tables.is_empty());
+                let refused =
+                    |edge: &UnresolvedEdge| edge.reason == UnresolvedReason::JumpTableTargetInvalid;
+                found[kind][1] += u32::from(maps.unresolved.iter().any(refused));
+                framed += u32::from(!maps.exception_frames.is_empty());
+            }
+        }
+        eprintln!(
+            "scan forms, {found:?} flows with a table and with a refused target, {framed} with frames"
+        );
+        assert!(found.iter().flatten().all(|&flows| flows > 50), "{found:?}");
+        assert!(framed > 50, "{framed}");
     }
 
     #[test]

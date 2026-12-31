@@ -60,6 +60,44 @@ impl From<Error> for Fail {
     }
 }
 
+/// What a decorated name has before its signature.
+pub(crate) struct Head {
+    /// Where the `$` of the marker is, `None` for a name of data.
+    pub marker: Option<usize>,
+    pub components: u32,
+    /// The last two `@` between components, 0 without them.
+    pub separators: (usize, usize),
+}
+
+/// Splits a name that starts with `@`, `None` when its templates do not hold together. The
+/// arguments of a template can have other templates. The `%` that opens one comes after an `@`,
+/// and any other closes the last one open.
+pub(crate) fn head(name: &[u8]) -> Option<Head> {
+    let mut depth = 0u32;
+    let mut head = Head {
+        marker: None,
+        components: 1,
+        separators: (0, 0),
+    };
+    for (index, pair) in name.windows(2).enumerate() {
+        let index = index + 1;
+        match pair {
+            b"@%" => depth += 1,
+            [_, b'%'] => depth = depth.checked_sub(1)?,
+            [_, b'$'] if depth == 0 => {
+                head.marker = Some(index);
+                return Some(head);
+            }
+            [_, b'@'] if depth == 0 => {
+                head.components = head.components.saturating_add(1);
+                head.separators = (head.separators.1, index);
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(head)
+}
+
 pub(super) fn decode(name: &[u8], budget: &mut Budget) -> Result<Decoded, Stop> {
     // one unit per byte pays the component scan and every byte the parameters read
     budget.work(1 + name.len() as u64)?;
@@ -75,35 +113,16 @@ pub(super) fn decode(name: &[u8], budget: &mut Budget) -> Result<Decoded, Stop> 
     if name.first() != Some(&b'@') {
         return Ok(out);
     }
-    let mut template = false;
-    let mut components = 1u32;
-    let mut separators = (0usize, 0usize);
-    let mut dollar = None;
-    for (index, &byte) in name.iter().enumerate().skip(1) {
-        match byte {
-            b'%' => template = !template,
-            b'$' if !template => {
-                dollar = Some(index);
-                break;
-            }
-            b'@' if !template => {
-                components = components.saturating_add(1);
-                separators = (separators.1, index);
-            }
-            _ => {}
-        }
-    }
-    let Some(dollar) = dollar else {
-        // a template still open at the end breaks the grammar, a name without `$` is data
-        out.grammar = if template {
-            Grammar::Invalid
-        } else {
-            Grammar::NoMarker
-        };
+    let Some(head) = head(name) else {
+        out.grammar = Grammar::Invalid;
         return Ok(out);
     };
-    out.components = components;
-    out.helper = components >= 3 && separators.1 == separators.0 + 1;
+    let Some(dollar) = head.marker else {
+        out.grammar = Grammar::NoMarker;
+        return Ok(out);
+    };
+    out.components = head.components;
+    out.helper = head.components >= 3 && head.separators.1 == head.separators.0 + 1;
     let rest = &name[dollar + 1..];
     let start = dollar + 1;
     match marker(rest) {

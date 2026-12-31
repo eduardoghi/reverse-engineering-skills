@@ -289,7 +289,7 @@ pub(crate) struct Fixpoint {
 
 /// Priority of each block in `order`, lower first, and whether it is a loop
 /// head. Blocks that the search does not reach keep `u64::MAX`.
-fn priorities(
+pub(super) fn priorities(
     program: &Program,
     order: VisitOrder,
     meter: &mut dyn Meter,

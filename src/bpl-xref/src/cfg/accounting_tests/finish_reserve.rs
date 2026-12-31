@@ -12,6 +12,7 @@
 use super::super::budget::{FinishProbe, LAST_FINISH};
 use super::super::build::{FINISH_LOSSES, FinishLoss, take_meter, with_ceiling};
 use super::*;
+use crate::code_index::sort_bound;
 
 mod exhaustion;
 mod large_flows;
@@ -81,6 +82,9 @@ struct Run {
     overlap_resolution: OverlapResolution,
     /// Successful runs of the greedy fallback during the build.
     fallbacks: u64,
+    /// Work of the whole flow, and its recovery rounds.
+    work: u64,
+    rounds: u32,
 }
 
 impl Run {
@@ -142,7 +146,7 @@ fn run_on(
         )
         .unwrap();
     let after = FINISH_LOSSES.with(std::cell::Cell::get);
-    let run = Run {
+    let mut run = Run {
         status: lease.status,
         blocks: lease.blocks.len(),
         unresolved: lease.unresolved.len(),
@@ -153,6 +157,8 @@ fn run_on(
         coherent: coherent(&lease, start),
         overlap_resolution: lease.overlap_resolution,
         fallbacks: super::super::build::FALLBACK.with(|meter| meter.get().runs) - fallbacks,
+        work: 0,
+        rounds: lease.metrics.recovery_rounds,
     };
     // The flow tells whether the greedy fallback chose its instructions,
     // and such a flow is never complete.
@@ -166,6 +172,7 @@ fn run_on(
         "{run:?}"
     );
     drop(lease);
+    run.work = budget.flow_work();
     assert!(budget.accounting_consistent());
     run
 }
@@ -274,6 +281,56 @@ fn overlap(n: u32) -> Vec<u8> {
     text
 }
 
+/// An address inside the first instruction of the shapes below.
+const INSIDE: u32 = BASE as u32 + TEXT_RVA + 2;
+
+/// `mov edi, 0x90909090`, `n` times `push held`, and `ret`.
+fn pushes(n: u32, held: u32) -> Vec<u8> {
+    let mut text = vec![0xbf, 0x90, 0x90, 0x90, 0x90];
+    for _ in 0..n {
+        text.push(0x68);
+        text.extend_from_slice(&held.to_le_bytes());
+    }
+    text.push(0xc3);
+    text
+}
+
+fn push_inside(n: u32) -> Vec<u8> {
+    pushes(n, INSIDE)
+}
+
+/// The same `mov`, and `je` over a call to its middle, so the call is a block.
+fn call_inside(n: u32) -> Vec<u8> {
+    let mut text = pushes(0, 0);
+    text.pop();
+    for _ in 0..n {
+        text.extend_from_slice(&[0x74, 0x05]);
+        let end = TEXT_RVA + text.len() as u32 + 5;
+        text.push(0xe8);
+        text.extend_from_slice(&rel32(end, i64::from(TEXT_RVA + 2)));
+    }
+    text.push(0xc3);
+    text
+}
+
+/// The same `mov`, and a call through a far pointer to its middle and a `jcc`
+/// to nowhere per pair, one block, one edge, one call and two unresolved
+/// references.
+fn far_inside(n: u32) -> Vec<u8> {
+    let mut text = pushes(0, 0);
+    text.pop();
+    for _ in 0..n {
+        text.push(0x9a);
+        text.extend_from_slice(&INSIDE.to_le_bytes());
+        text.extend_from_slice(&[0x23, 0x00]);
+        let end = TEXT_RVA + text.len() as u32 + 6;
+        text.extend_from_slice(&[0x0f, 0x84]);
+        text.extend_from_slice(&rel32(end, 0x7000_0000));
+    }
+    text.push(0xc3);
+    text
+}
+
 type Shape = (&'static str, fn(u32) -> Vec<u8>);
 
 const SHAPES: &[Shape] = &[
@@ -284,6 +341,9 @@ const SHAPES: &[Shape] = &[
     ("calli_over", calli_over),
     ("calli_jccout", calli_jccout),
     ("call_jcc", call_jcc),
+    ("push_inside", push_inside),
+    ("call_inside", call_inside),
+    ("far_inside", far_inside),
 ];
 
 /// Small sizes, where the part per flow counts, and sizes just above a
@@ -618,6 +678,151 @@ fn finish_peak_fits_the_held_bytes_when_the_tree_resolves() {
     }
     let meter = super::super::build::take_meter();
     assert!(meter.switches > 0, "{meter:?}");
+}
+
+/// Work of `finish` for `held` addresses inside a flow of `count` instructions
+/// and `bytes` bytes. It is one search each, or a map with one bit per byte,
+/// one step per instruction and one test per address, whichever is less.
+fn held_work(held: u32, count: u32, bytes: u32) -> u64 {
+    let searches = u64::from(held) * search_work(count as usize);
+    searches.min(u64::from(bytes.div_ceil(64) + count + held))
+}
+
+/// `finish` pays for each address between the first instruction and the end of
+/// the last one. An address that no instruction of the flow may hold pays
+/// nothing.
+#[test]
+fn an_address_in_the_flow_pays_a_search_or_its_share_of_a_map() {
+    warm_up();
+    let work = |n: u32, held: u32| {
+        let run = roomy(
+            &big_image(&pushes(n, held)),
+            TEXT_RVA,
+            options(false, false),
+        );
+        assert_eq!(run.unresolved, if held == INSIDE { n as usize } else { 0 });
+        run.probe.linear_work
+    };
+    let mut mapped = 0;
+    for n in [1u32, 14, 100, 1000] {
+        let start = BASE as u32 + TEXT_RVA;
+        // The end of the `ret`.
+        let end = start + 6 + 5 * n;
+        let paid = held_work(n, n + 2, 6 + 5 * n);
+        mapped += u32::from(paid < u64::from(n) * search_work(n as usize + 2));
+        let nothing = work(n, 0x10);
+        assert_eq!(work(n, start - 1), nothing, "{n}");
+        assert_eq!(work(n, end), nothing, "{n}");
+        for held in [start, INSIDE, start + 5, end - 1] {
+            // An instruction to mark pays one search more.
+            let marked = if held == INSIDE { u64::from(n) } else { 0 };
+            let paid = paid + marked * search_work(n as usize + 2);
+            assert_eq!(work(n, held), nothing + paid, "{n} {held:x}");
+        }
+    }
+    assert!((1..4).contains(&mapped), "{mapped}");
+}
+
+/// `cmp eax, 1 / ja X / jmp [eax*4 + TABLE]`, and `other` followed by the two
+/// cases, which starts with `X`.
+fn run_with_a_table(other: &[u8]) -> Run {
+    let run = roomy(&image_with_a_table(other), TEXT_RVA, options(true, true));
+    assert_eq!((run.status, run.tables), (FlowStatus::Complete, 1));
+    assert_eq!(run.rounds, 3);
+    run
+}
+
+fn image_with_a_table(other: &[u8]) -> Vec<u8> {
+    const TABLE: u32 = TEXT_RVA + 0x6000;
+    let mut code = Asm::new(0x7000);
+    let end = TEXT_RVA + SITE + other.len() as u32;
+    code.site(TEXT_RVA, 2, TEXT_RVA + SITE, TABLE);
+    code.at(TEXT_RVA + SITE, other);
+    code.at(end, &[0xc3, 0xc3]);
+    code.dword(TABLE, BASE as u32 + end);
+    code.dword(TABLE + 4, BASE as u32 + end + 1);
+    big_image(&code.bytes)
+}
+
+/// The rounds pay the same map whatever the instructions hold, and reading it
+/// is part of each step of a chain. Only `finish` pays for the addresses.
+#[test]
+fn the_rounds_pay_the_same_whatever_the_instructions_hold() {
+    warm_up();
+    assert_eq!(run_with_a_table(&pushes(1, 0x10)).work, 1_216);
+    for n in [1u32, 14, 100, 1000] {
+        let nothing = run_with_a_table(&pushes(n, 0x10));
+        for held in [TEXT_RVA, TEXT_RVA + SITE, TEXT_RVA + 0x6800] {
+            let run = run_with_a_table(&pushes(n, BASE as u32 + held));
+            let finish = run.probe.linear_work - nothing.probe.linear_work;
+            assert_eq!(run.work - nothing.work, finish, "{n} {held:x}");
+            assert_eq!(finish == 0, held == TEXT_RVA + 0x6800, "{n} {held:x}");
+        }
+        // The targets of the calls to another function too.
+        let calls = |target: u32| {
+            let mut code = Vec::new();
+            for call in 0..n {
+                code.push(0xe8);
+                let end = TEXT_RVA + SITE + 5 * (call + 1);
+                code.extend_from_slice(&rel32(end, i64::from(target)));
+            }
+            code.push(0xc3);
+            run_with_a_table(&code).work
+        };
+        let count = n + 6;
+        let finish = held_work(n, count, SITE + 5 * n + 3);
+        assert_eq!(calls(TEXT_RVA) - calls(TEXT_RVA + 0x6800), finish, "{n}");
+    }
+}
+
+/// Each entry that repeats the one before it is left out of the sort of the
+/// targets, which every round pays in its worst case.
+#[test]
+fn a_table_pays_the_sort_of_the_targets_that_change_from_one_entry_to_the_next() {
+    warm_up();
+    for entries in [8u32, 128, 1024] {
+        // The same two targets, half of the entries each.
+        let work = |grouped: bool| {
+            let tables = TEXT_RVA + SITE + 16;
+            let mut text = tables_text(1, entries, true);
+            for entry in 0..entries {
+                let second = if grouped {
+                    entry >= entries / 2
+                } else {
+                    entry % 2 == 1
+                };
+                let target = tables + 4 * entries + 2 * u32::from(second);
+                let at = (tables - TEXT_RVA + 4 * entry) as usize;
+                put32(&mut text, at, BASE as u32 + target);
+            }
+            let run = roomy(&big_image(&text), TEXT_RVA, options(true, false));
+            assert_eq!((run.status, run.tables), (FlowStatus::Complete, 1));
+            assert_eq!(run.rounds, 3);
+            run.work
+        };
+        let sorts = 3 * (sort_bound(entries as usize).unwrap() - sort_bound(2).unwrap());
+        assert_eq!(work(false) - work(true), sorts, "{entries}");
+    }
+}
+
+/// Each of the two maps of a round takes one bit per byte of the flow, and they
+/// are given back before the next round. The three rounds of these flows need
+/// the memory of one pair. What the instructions hold takes none.
+#[test]
+fn the_map_of_a_round_does_not_outlive_it() {
+    warm_up();
+    let memory = |held: u32, words: usize| {
+        let mut other = pushes(1000, held);
+        // Bytes that no instruction reaches, before the targets of the table.
+        other.resize(other.len() + 64 * words, 0xcc);
+        let data = image_with_a_table(&other);
+        smallest_memory_that_completes(&data, options(true, true))
+    };
+    let near = memory(0x10, 0);
+    assert_eq!(memory(BASE as u32 + TEXT_RVA + SITE, 0), near);
+    for words in [16, 256] {
+        assert_eq!(memory(0x10, words) - near, 2 * 8 * words as u64, "{words}");
+    }
 }
 
 #[test]

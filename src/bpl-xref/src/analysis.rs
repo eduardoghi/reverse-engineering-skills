@@ -45,11 +45,13 @@ use crate::claim::{
 };
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
+use crate::dataflow::DefinitionStats;
 use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable};
 use crate::values::{
-    self, Buffers, VALUE_BATCH, ValueAnswer, ValueQuery, ValueSession, ValueStats,
+    self, Buffers, DefinitionAnswer, DefinitionQuery, Load, VALUE_BATCH, ValueAnswer, ValueQuery,
+    ValueSession, ValueStats,
 };
 use crate::xref::ReferenceIndex;
 use crate::{Budget, ClassIndex, Error, PeView, Va};
@@ -801,6 +803,112 @@ impl<'a, 'p> Analysis<'a, 'p> {
         })
     }
 
+    /// The definitions of registers at points of functions, in the order of `queries`. An empty
+    /// query builds and charges nothing. The queries are deduplicated and sorted by function
+    /// and point, charged with the memory of the answers before any flow, and each function is
+    /// asked once with all its queries. A cumulative quota of the session that refuses a
+    /// function ends the query there, and the functions after it are answered with that quota.
+    /// See [`crate::values::DefinitionQuery`].
+    pub fn definitions(
+        &mut self,
+        queries: &[DefinitionQuery],
+    ) -> Result<DefinitionAnswers, AnalysisError> {
+        self.define(queries, None)
+    }
+
+    /// The answers of [`Analysis::definitions`] and, for each definition of theirs that loads the
+    /// register through another one, the definitions of that one before the load, found in the
+    /// same pass of the function. A quota that refuses the loads of a function refuses its
+    /// answers too.
+    pub fn definitions_and_loads(
+        &mut self,
+        queries: &[DefinitionQuery],
+    ) -> Result<(DefinitionAnswers, Loads), AnalysisError> {
+        let mut loads = Vec::new();
+        let answers = self.define(queries, Some(&mut loads))?;
+        Ok((answers, Loads(loads)))
+    }
+
+    fn define(
+        &mut self,
+        queries: &[DefinitionQuery],
+        mut loads: Option<&mut Vec<Load>>,
+    ) -> Result<DefinitionAnswers, AnalysisError> {
+        if queries.is_empty() {
+            return Ok(DefinitionAnswers::default());
+        }
+        self.ensure_code_index()?;
+        let budget = self.funds.budget();
+        let count = queries.len();
+        let mut sites: Vec<DefinitionQuery> = Vec::new();
+        budget.allocate(&mut sites, count)?;
+        let mut per_site: Vec<DefinitionAnswer> = Vec::new();
+        budget.allocate(&mut per_site, count)?;
+        let mut answers: Vec<DefinitionAnswer> = Vec::new();
+        budget.allocate(&mut answers, count)?;
+        // Once to sort and once to map each query back by binary search, the linear passes, and
+        // a search per function among the functions that a value query refused.
+        budget.sort(count)?;
+        budget.sort(count)?;
+        budget.work((count as u64).saturating_mul(VALUE_PASSES))?;
+        budget.work((count as u64).saturating_mul(self.values.search_work(count)))?;
+        sites.extend_from_slice(queries);
+        sites.sort_unstable();
+        sites.dedup();
+
+        self.ensure_session();
+        let Funds::Session { cache, cfg } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let tables = FlowTables {
+            image: self.image,
+            exports: self.exports.as_ref().unwrap(),
+            imports: self.imports.as_ref().unwrap(),
+            index: self.code_index.as_ref().unwrap(),
+        };
+        let mut buffers = Default::default();
+        let mut stop = None;
+        while let Some(first) = sites.get(per_site.len()) {
+            let at = per_site.len();
+            if let Some(stop) = stop {
+                per_site.extend(sites[at..].iter().map(|query| values::unasked(query, stop)));
+                break;
+            }
+            let group = at + sites[at..].partition_point(|query| query.function == first.function);
+            stop = values::answer_definitions(
+                &mut self.values,
+                &tables,
+                cache,
+                cfg,
+                &sites[at..group],
+                &mut buffers,
+                &mut per_site,
+                loads.as_deref_mut(),
+            )
+            .map_err(AnalysisError::Flow)?;
+        }
+        let first_refusal =
+            sites
+                .iter()
+                .zip(&per_site)
+                .find_map(|(query, answer)| match answer.evidence() {
+                    values::DefEvidence::Incomplete(cause) => Some((*query, cause)),
+                    _ => None,
+                });
+        for query in queries {
+            answers.push(per_site[sites.partition_point(|site| site < query)]);
+        }
+        Ok(DefinitionAnswers {
+            answers,
+            first_refusal,
+        })
+    }
+
+    /// Counters of the queries of definitions of the session.
+    pub fn definition_stats(&self) -> DefinitionStats {
+        self.values.definitions
+    }
+
     /// The CFG session, `None` until a flow query opens it, for its
     /// counters and pools.
     pub fn session_budget(&self) -> Option<&CfgBudget<'p>> {
@@ -933,6 +1041,32 @@ impl Flows<'_, '_> {
 pub struct Values {
     pub answers: Vec<ValueAnswer>,
     pub first_refusal: Option<(ValueQuery, Exhaustion)>,
+}
+
+/// Answers of a query of definitions, in the order of its queries, and the first distinct
+/// query, in sorted order, that a quota refused.
+#[derive(Debug, Default)]
+pub struct DefinitionAnswers {
+    pub answers: Vec<DefinitionAnswer>,
+    pub first_refusal: Option<(DefinitionQuery, Exhaustion)>,
+}
+
+/// The loads of a query of definitions, by function and then by address.
+#[derive(Debug, Default)]
+pub struct Loads(Vec<Load>);
+
+impl Loads {
+    pub fn as_slice(&self) -> &[Load] {
+        &self.0
+    }
+
+    /// The load at `site` in the flow of `function`, `None` when no answer has a definition there
+    /// that reads through a register. One binary search.
+    pub fn at(&self, function: Va, site: Va) -> Option<&Load> {
+        let key = |load: &Load| (load.function, load.site);
+        let at = self.0.binary_search_by_key(&(function, site), key).ok()?;
+        self.0.get(at)
+    }
 }
 
 /// Claims of a query, in the order of its addresses, and the attribution

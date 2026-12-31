@@ -37,10 +37,14 @@ mod tests;
 pub struct ClassId(u32);
 
 impl ClassId {
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self.0 as usize
     }
 }
+
+/// The only class without a parent. The language gives any other one that
+/// declares none this parent.
+const ROOT: &[u8] = b"TObject";
 
 /// The class that a class cell names. A VMT has a cell for its parent, a
 /// published field one for its class, and code one for each class it uses.
@@ -50,7 +54,8 @@ pub enum ClassLink<'a> {
     /// An import that the images do not resolve.
     External(External<'a>),
     /// The cell cannot be read or names no class of the images, or it closes
-    /// a cycle of parents, with what the way there supposes.
+    /// a cycle of parents, with what the way there supposes. A class with
+    /// no cell for its parent has this one too, unless it is `TObject`.
     Invalid(ProgramSet),
 }
 
@@ -59,24 +64,50 @@ pub enum ClassLink<'a> {
 pub enum OpenCause {
     /// Another module can import a class of the list and descend from it.
     Exported,
-    /// A class of the images has a parent cell that names no class, so it may
-    /// descend from any.
+    /// A class of the images has a parent cell that names no class, or none
+    /// and is not `TObject`, so it may descend from any.
     InvalidLine,
     /// An image may have classes that were not found, since its relocations
     /// are damaged, its file is cut or something in it has the shape of a
     /// class that [`crate::ClassIndex`] does not take, as one whose name is
     /// not in ASCII, and names a known class as its parent.
     UnseenClasses,
+    /// The class asked about is in a module that was not given, which may have
+    /// others below it.
+    ClassNotGiven,
+    /// Any other module can have a class or a table of the kind asked about.
+    OtherModules,
+    /// No structure of its own class ends a table, so the slot may be past its
+    /// end.
+    TableEndUnknown,
+    /// A slot does not hold the address of code, or an import may fill it.
+    UnreadSlot,
+    /// A class has an entry of an interface that may be the one asked about,
+    /// but the images do not have the type of the interface or its line.
+    UnknownInterface,
+    /// A class gives an interface of the kind asked about by a property and
+    /// has no table of methods for it. The call reads that of the object that
+    /// the property gives.
+    MethodTableMissing,
+    /// The table with the interfaces of a class cannot be read.
+    UnreadInterfaces,
 }
 
 impl OpenCause {
-    pub const ALL: [OpenCause; 3] = [
+    pub const ALL: [OpenCause; 10] = [
         OpenCause::Exported,
         OpenCause::InvalidLine,
         OpenCause::UnseenClasses,
+        OpenCause::ClassNotGiven,
+        OpenCause::OtherModules,
+        OpenCause::TableEndUnknown,
+        OpenCause::UnreadSlot,
+        OpenCause::UnknownInterface,
+        OpenCause::MethodTableMissing,
+        OpenCause::UnreadInterfaces,
     ];
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u16 {
         1 << self as u8
     }
 
@@ -85,6 +116,13 @@ impl OpenCause {
             OpenCause::Exported => "exported",
             OpenCause::InvalidLine => "invalid-line",
             OpenCause::UnseenClasses => "unseen-classes",
+            OpenCause::ClassNotGiven => "class-not-given",
+            OpenCause::OtherModules => "other-modules",
+            OpenCause::TableEndUnknown => "table-end-unknown",
+            OpenCause::UnreadSlot => "unread-slot",
+            OpenCause::UnknownInterface => "unknown-interface",
+            OpenCause::MethodTableMissing => "method-table-missing",
+            OpenCause::UnreadInterfaces => "unread-interfaces",
         }
     }
 }
@@ -93,13 +131,17 @@ impl OpenCause {
 /// under what it supposes and the condition on the shape of the classes in the
 /// documentation of this module.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub struct OpenSet(u8);
+pub struct OpenSet(u16);
 
 impl OpenSet {
     pub const CLOSED: OpenSet = OpenSet(0);
 
     pub const fn with(self, cause: OpenCause) -> Self {
         OpenSet(self.0 | cause.bit())
+    }
+
+    pub const fn union(self, other: OpenSet) -> Self {
+        OpenSet(self.0 | other.0)
     }
 
     pub const fn contains(self, cause: OpenCause) -> bool {
@@ -175,17 +217,14 @@ struct Node {
     below: ProgramSet,
 }
 
-// `Node::given` counts the links of one supposition. One more needs its own
-// count, or an answer would drop it.
-const _: () = assert!(Supposition::ALL.len() == 1);
+/// The only supposition that a link between two classes makes, which is what
+/// `Node::given` counts. Another one would need its own count, or an answer
+/// would drop it.
+const LINKS: ProgramSet = ProgramSet::of(Supposition::GivenModules);
 
 /// What a way with `given` links that suppose the images given supposes.
 fn supposed(given: u32) -> ProgramSet {
-    if given == 0 {
-        ProgramSet::EMPTY
-    } else {
-        ProgramSet::of(Supposition::GivenModules)
-    }
+    if given == 0 { ProgramSet::EMPTY } else { LINKS }
 }
 
 /// The classes of the images of a set, by image and VMT.
@@ -228,7 +267,7 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
         for (image, tables) in set.images().iter().enumerate() {
             for class in tables.classes().classes() {
                 let id = ClassId(world.nodes.len() as u32);
-                let (link, program) = world.read_parent(image, id, class.vmt, budget)?;
+                let (link, program) = world.read_parent(image, id, class, budget)?;
                 let node = Node {
                     link,
                     program,
@@ -259,6 +298,11 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
     /// Every class, by image and then by VMT.
     pub fn classes(&self) -> impl ExactSizeIterator<Item = ClassId> + use<> {
         (0..self.nodes.len() as u32).map(ClassId)
+    }
+
+    /// Every class, each one before the ones below it.
+    pub(crate) fn in_order(&self) -> &[ClassId] {
+        &self.order
     }
 
     pub fn vmt(&self, class: ClassId) -> ImageVa {
@@ -298,7 +342,7 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
         })
     }
 
-    /// The parent of `class`, `None` for a class that declares none.
+    /// The parent of `class`, `None` for `TObject`.
     pub fn parent(&self, class: ClassId) -> Option<ClassLink<'a>> {
         let node = &self.nodes[class.index()];
         Some(match node.link {
@@ -312,10 +356,56 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
         })
     }
 
+    /// The parent of `class` when its own image has it, which no other image
+    /// changes. A cycle that goes through another one cuts the links here.
+    pub(crate) fn own_parent(
+        &self,
+        class: ClassId,
+        budget: &mut Budget,
+    ) -> Result<Option<ClassId>> {
+        budget.work(1)?;
+        let node = &self.nodes[class.index()];
+        let link = match node.link {
+            Link::Known(parent) => (parent, node.program),
+            Link::Invalid if !node.program.is_empty() => {
+                let ImageVa { image, va } = self.vmt(class);
+                let offset = self.set.images()[image].classes().parent_offset();
+                let Some(field) = va.0.checked_add_signed(i64::from(offset)) else {
+                    return Ok(None);
+                };
+                let field = ImageVa {
+                    image,
+                    va: Va(field),
+                };
+                match self.follow_parent(field, budget)? {
+                    Some(ClassLink::Known(parent)) => (parent.fact, parent.program),
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(link.1.is_empty().then_some(link.0))
+    }
+
     /// The classes whose parent is an import that the images do not resolve,
     /// in order. The line of each class below them leaves the images there.
     pub fn external(&self) -> &[(ClassId, External<'a>)] {
         &self.external
+    }
+
+    /// The reasons that open the list of the classes below any class.
+    pub(crate) fn open(&self) -> OpenSet {
+        self.open
+    }
+
+    /// The reason that opens a list of every class of the images, if any. How
+    /// they descend from one another does not matter to it.
+    pub(crate) fn unseen(&self) -> OpenSet {
+        if self.open.contains(OpenCause::UnseenClasses) {
+            OpenSet::CLOSED.with(OpenCause::UnseenClasses)
+        } else {
+            OpenSet::CLOSED
+        }
     }
 
     /// The last known class up the line of `class`, itself when its parent is
@@ -472,15 +562,23 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
         &mut self,
         image: usize,
         class: ClassId,
-        vmt: Va,
+        entry: &ClassEntry,
         budget: &mut Budget,
     ) -> Result<(Link, ProgramSet)> {
         let offset = self.set.images()[image].classes().parent_offset();
-        let Some(va) = vmt.0.checked_add_signed(i64::from(offset)).map(Va) else {
+        let field = entry.vmt.0.checked_add_signed(i64::from(offset));
+        let Some(va) = field.map(Va) else {
             return Ok((Link::Invalid, ProgramSet::EMPTY));
         };
         let link = match self.follow_parent(ImageVa { image, va }, budget)? {
-            None => Link::Root,
+            None => {
+                budget.work(ROOT.len() as u64)?;
+                if entry.name == ROOT {
+                    Link::Root
+                } else {
+                    Link::Invalid
+                }
+            }
             Some(ClassLink::Known(parent)) => {
                 return Ok((Link::Known(parent.fact), parent.program));
             }
@@ -582,8 +680,9 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                 // The parent was placed before, so its count is known.
                 let given = match node.link {
                     Link::Known(parent) => {
+                        debug_assert!(node.program.is_subset(LINKS), "a supposition is dropped");
                         let above = self.nodes[parent.index()].given;
-                        above + u32::from(node.program.contains(Supposition::GivenModules))
+                        above + u32::from(!node.program.is_empty())
                     }
                     _ => 0,
                 };

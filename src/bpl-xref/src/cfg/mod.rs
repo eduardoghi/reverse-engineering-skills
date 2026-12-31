@@ -39,10 +39,11 @@ const RECENT_EVICTIONS: usize = 128;
 /// One reachability pass of overlap resolution, per candidate.
 const RESOLVE_WORK: u64 = 2;
 /// Finish work kept aside per decoded instruction. It covers the linear
-/// part of `finish`, including the detection of overlaps and the first pass
-/// of their resolution. The rest of the resolution grows with candidates
-/// times conflicts, so no reserve per instruction bounds it, and it may only
-/// use the work above the reserve.
+/// part of `finish`, including the detection of overlaps, the first pass of
+/// their resolution and two searches of the kept instructions for each one that
+/// holds an address, to find what is there and to mark it. The rest of the
+/// resolution grows with candidates times conflicts, so no reserve per
+/// instruction bounds it, and it may only use the work above the reserve.
 const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
 /// Finish work kept aside per candidate for the greedy fallback while the
 /// candidates fit in 17 bits, and the least per candidate at any size.
@@ -89,12 +90,13 @@ const SINGLE_FLOW_PER_INSTRUCTION: u64 = 12;
 /// Largest number of bytes that `finish` holds at once per decoded
 /// instruction, from the element sizes. One instruction ends at most one
 /// block, with its index entry, and adds at most one call reference and two
-/// unresolved references (a call whose target and return are both
-/// unresolved), or one unresolved successor. Edges between local blocks are
-/// at most two per block, which the two unresolved references cover. A
-/// vector's capacity reaches twice its length, and the vector that grows
-/// keeps its old buffer until the new one is filled, which adds at most two
-/// unresolved references more. Table and frame edges are covered per target.
+/// unresolved references, one for the address that it holds, as the target of
+/// a call or of a jump, and one for the instruction after it. Edges between
+/// local blocks are at most two per block, which the two unresolved references
+/// cover. A vector's capacity reaches twice its length, and the vector that
+/// grows keeps its old buffer until the new one is filled, which adds at most
+/// two unresolved references more. Table and frame edges are covered per
+/// target.
 const fn finish_bytes_per_instruction() -> u64 {
     let per_instruction = size_of::<BasicBlock>()
         + size_of::<u32>()
@@ -225,6 +227,21 @@ pub enum FlowStatus {
     Failed(FlowFailure),
 }
 
+/// What a flow has and does not follow, though the program may go on there and
+/// come back to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unfollowed {
+    /// The code after an instruction that [`FlowMetrics::traps`] counts.
+    Trap,
+    /// The handler of a frame that [`FlowMetrics::frame_orphans`] shows.
+    Frame,
+    /// Where an unresolved reference that is no call and no jump to another
+    /// function leads.
+    Reference(UnresolvedReason),
+    /// Another function that a direct jump of the flow goes to.
+    OtherFunction,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FlowMetrics {
     pub instructions: u32,
@@ -313,6 +330,9 @@ pub enum UnresolvedReason {
     OutsideCode,
     Unbacked,
     OutsideSpan,
+    /// The target of a branch, or an address that another kind of instruction
+    /// holds, is inside a kept instruction. The code that starts there is not
+    /// in the flow.
     InsideInstruction,
     /// Rejected by overlap resolution without lying inside a kept
     /// instruction. Its own bytes cover a kept instruction that it depends on.
@@ -569,6 +589,12 @@ pub(crate) fn search_work(len: usize) -> u64 {
     u64::from(usize::BITS - len.leading_zeros()) + 1
 }
 
+/// Comparisons of an unstable sort of `entries` keys.
+pub(crate) fn sort_work(entries: usize) -> u64 {
+    let levels = u64::from(entries.max(1).ilog2() + 1);
+    (entries as u64).saturating_mul(levels)
+}
+
 impl Flow {
     pub fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
         let index = self.block_index.partition_point(|&start| start <= rva.0);
@@ -613,19 +639,38 @@ impl Flow {
         options.include_exceptions
             && options.include_jump_tables
             && self.status == FlowStatus::Complete
-            && self.metrics.frame_orphans == 0
-            && self.metrics.traps == 0
-            && self.unresolved.iter().all(|edge| {
-                edge.reason == UnresolvedReason::TargetFunction
-                    || self
-                        .calls
-                        .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
-                        .is_ok_and(|at| self.calls[at].kind == CallKind::Unresolved(edge.reason))
-            })
+            && matches!(self.unfollowed(), None | Some(Unfollowed::OtherFunction))
     }
 
-    /// Upper bound of the work of `exhaustive`, one binary search over the
-    /// calls for every unresolved reference, charged before it runs.
+    /// The first thing that the flow does not follow, in the order of
+    /// [`Unfollowed`]. `OtherFunction` means that there is nothing else, and
+    /// does not prevent the flow from being exhaustive, which also depends on
+    /// its status and its options.
+    pub fn unfollowed(&self) -> Option<Unfollowed> {
+        if self.metrics.traps > 0 {
+            return Some(Unfollowed::Trap);
+        }
+        if self.metrics.frame_orphans > 0 {
+            return Some(Unfollowed::Frame);
+        }
+        let mut other_function = None;
+        for edge in &self.unresolved {
+            if edge.reason == UnresolvedReason::TargetFunction {
+                other_function = Some(Unfollowed::OtherFunction);
+            } else if !self
+                .calls
+                .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
+                .is_ok_and(|at| self.calls[at].kind == CallKind::Unresolved(edge.reason))
+            {
+                return Some(Unfollowed::Reference(edge.reason));
+            }
+        }
+        other_function
+    }
+
+    /// Upper bound of the work of `exhaustive` and of `unfollowed`, one binary
+    /// search over the calls for every unresolved reference, charged before
+    /// each one runs.
     pub fn exhaustive_work(&self) -> u64 {
         (self.unresolved.len() as u64).saturating_mul(search_work(self.calls.len()))
     }

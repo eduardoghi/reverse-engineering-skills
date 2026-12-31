@@ -640,6 +640,175 @@ fn the_work_grows_with_the_entries_of_the_map() {
     assert!(large >= small + 96 * 4, "{small} {large}");
 }
 
+/// Work that `sites` add to the maps of `first`, in one session.
+fn work_of_the_last(pe: &Pe, first: &[u32], last: u32) -> u64 {
+    let data = pe.build();
+    let work = |sites: &[u32]| {
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let sites: Vec<Va> = sites.iter().map(|&rva| va(rva)).collect();
+        let report = case_maps(&mut analysis, &sites).unwrap();
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, CaseOutcome::Map(_)))
+        );
+        drop(analysis);
+        budget.used().work
+    };
+    work(&[first, &[last]].concat()) - work(first)
+}
+
+/// Every map reads the open references of its flow once, however many entries
+/// it has.
+#[test]
+fn a_map_pays_one_pass_over_the_open_references_of_its_flow() {
+    // Two tables of `entries` values, then `calls` calls through a cell that
+    // is no import.
+    let work = |entries: u32, calls: u32| {
+        let mut pe = Pe::new();
+        pe.export("Wide", 0x1100);
+        for (at, next, data) in [(0x1100, 0x1120, 0x1400), (0x1120, 0x1140, 0x1600)] {
+            pe.code(at, &[0x83, 0xf8, entries as u8 - 1]);
+            short(&mut pe, at + 3, 0x77, next);
+            table_jump(&mut pe, at + 5, 0x85, data);
+            table(&mut pe, data, &vec![0x1140; entries as usize]);
+        }
+        for call in 0..calls {
+            pe.code(0x1140 + 6 * call, &[0xff, 0x15]);
+            pe.pointer(0x1142 + 6 * call, 0x1800);
+        }
+        pe.code(0x1140 + 6 * calls, &[0xc3]);
+        work_of_the_last(&pe, &[0x1105], 0x1125)
+    };
+    for entries in [4u32, 60] {
+        let none = work(entries, 0);
+        assert_eq!(work(entries, 10) - none, 10, "{entries}");
+        assert_eq!(work(entries, 60) - none, 60, "{entries}");
+    }
+}
+
+/// The targets of a table that lie outside the span of the flow pay their
+/// sort and a second pass over the open references, and each entry a search.
+#[test]
+fn a_map_pays_for_the_targets_outside_the_span() {
+    // Two tables, one with a target before the function and one with `count`
+    // of them, among 60 entries.
+    let image = |count: u32| {
+        let mut pe = Pe::new();
+        pe.export("Wide", 0x1100);
+        for (at, next, data, outside) in
+            [(0x1100, 0x1120, 0x1400, 1), (0x1120, 0x1140, 0x1600, count)]
+        {
+            pe.code(at, &[0x83, 0xf8, 59]);
+            short(&mut pe, at + 3, 0x77, next);
+            table_jump(&mut pe, at + 5, 0x85, data);
+            // From the highest address to the lowest.
+            let target = |entry| {
+                if entry < outside {
+                    0x1080 - entry
+                } else {
+                    0x1140
+                }
+            };
+            table(&mut pe, data, &Vec::from_iter((0..60).map(target)));
+        }
+        pe.code(0x1040, &[0xc3; 0x41]);
+        pe.code(0x1140, &[0xc3]);
+        pe
+    };
+    let none = work_of_the_last(&image(0), &[0x1105], 0x1125);
+    for (count, sort, search) in [(1u32, 0, 2), (4, 10, 4), (40, 352, 7)] {
+        let pe = image(count);
+        let work = work_of_the_last(&pe, &[0x1105], 0x1125);
+        let references = u64::from(count) + 1;
+        assert_eq!(work - none, 2 * references - 1 + sort + 60 * search);
+        let maps = outcomes(&pe.build(), &[va(0x1125)]);
+        let [CaseOutcome::Map(map)] = &maps[..] else {
+            panic!("{maps:?}");
+        };
+        for slot in &map.slots {
+            assert_eq!(slot.outside_span, slot.value < count, "{count}");
+        }
+    }
+}
+
+/// Every run of the window pays for the instructions that it joins and for
+/// the walk back from the jump.
+#[test]
+fn a_run_without_a_flow_pays_for_each_of_its_instructions() {
+    // Before the `steps` come prefixes, which no run crosses.
+    let work = |steps: usize| {
+        let mut code = vec![0xf0; 0x40];
+        code.extend(vec![0x90; steps]);
+        code.extend([0x83, 0xf8, 0x02]);
+        let mut pe = Pe::new();
+        pe.code(0x1200, &code);
+        let ja = 0x1200 + code.len() as u32;
+        short(&mut pe, ja, 0x77, 0x1290);
+        table_jump(&mut pe, ja + 2, 0x85, 0x1280);
+        table(&mut pe, 0x1280, &[0x1290, 0x1292, 0x1290]);
+        returns(&mut pe, &[0x1290, 0x1292]);
+        work_of_the_last(&pe, &[], ja + 2)
+    };
+    // The step `i` starts a run of `i` steps and of the bound, which pays each
+    // of them twice. All else is the same for every step.
+    let runs = |steps: u64| steps * (steps + 1);
+    let straight = runs(20) - 2 * runs(10);
+    assert_eq!(work(20) + work(0), 2 * work(10) + straight);
+}
+
+/// A run that is refused with evidence of a bound is read once more, to see
+/// whether it holds the comparison that another one found.
+#[test]
+fn a_refused_run_pays_a_pass_when_it_bounds_something() {
+    for steps in [0u32, 10, 20] {
+        // cmp `reg`, 0x3d; add eax, 0x77000000; nop, then `steps` more, and
+        // jmp [eax*4 + 0x1280]. From the third byte, cmp eax, 5; ja 0x11d9.
+        let jump = 0x1249 + steps;
+        let work = |modrm: u8| {
+            let mut pe = Pe::new();
+            pe.code(0x1200, &[0xf0; 0x40]);
+            pe.code(0x1240, &[0x83, modrm, 0x3d, 0x05, 0, 0, 0, 0x77, 0x90]);
+            pe.code(0x1249, &vec![0x90; steps as usize]);
+            table_jump(&mut pe, jump, 0x85, 0x1280);
+            table(&mut pe, 0x1280, &[0x1298; 6]);
+            returns(&mut pe, &[0x1298, 0x11d9]);
+            work_of_the_last(&pe, &[], jump)
+        };
+        let (eax, ecx) = (0xf8, 0xf9);
+        assert_eq!(work(eax) - work(ecx), 4 + u64::from(steps));
+    }
+}
+
+/// An entry of the table may go to an instruction of the run, which it looks
+/// up in the whole run, and not into the middle of one.
+#[test]
+fn an_entry_that_goes_back_into_the_run_pays_a_pass_over_it() {
+    for steps in [0u32, 10, 20] {
+        // cmp eax, 2; ja 0x1290; `steps` times nop; jmp [eax*4 + 0x1280]
+        let compare = 0x1240;
+        let jump = compare + 5 + steps;
+        let with_entry = |entry: u32| {
+            let mut pe = Pe::new();
+            pe.code(0x1200, &[0xf0; 0x40]);
+            pe.code(compare, &[0x83, 0xf8, 0x02]);
+            short(&mut pe, compare + 3, 0x77, 0x1290);
+            pe.code(compare + 5, &vec![0x90; steps as usize]);
+            table_jump(&mut pe, jump, 0x85, 0x1280);
+            table(&mut pe, 0x1280, &[0x1290, entry, 0x1290]);
+            returns(&mut pe, &[0x1290, 0x1292]);
+            pe
+        };
+        let work = |entry| work_of_the_last(&with_entry(entry), &[], jump);
+        assert_eq!(work(compare) - work(0x1292), 3 + u64::from(steps));
+        let inside = outcomes(&with_entry(compare + 1).build(), &[va(jump)]);
+        assert!(!matches!(inside[..], [CaseOutcome::Map(_)]), "{inside:?}");
+    }
+}
+
 #[test]
 fn site_addresses_are_read_as_the_python_reference_reads_them() {
     for (text, value) in [
