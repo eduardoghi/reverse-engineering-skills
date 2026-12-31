@@ -1883,7 +1883,7 @@ class OutputFolder:
                     self._write(name, path, data, old)
             finally:
                 if old:
-                    os.close(old[0])
+                    old[0].close()
         except OSError as error:
             # The calls take a name in the folder, and the message has the whole path.
             raise OSError(error.errno, error.strerror, path) from error
@@ -1896,7 +1896,7 @@ class OutputFolder:
             raise not_written_over(path, NOT_A_FILE.get(stat.S_IFMT(info.st_mode), "something that isn't a file"))
 
     def _open_old(self, name, path):
-        """The descriptor and the state of the file at name, or None if there is none."""
+        """The file at name, open, and the state of it, or None if there is none."""
         try:
             # Looked at before it is opened, since opening a device can act on it.
             self._require_replaced(self._stat(name), path)
@@ -1916,10 +1916,10 @@ class OutputFolder:
             self._require_replaced(info, path)
             if os.path.samestat(info, self.source):
                 raise input_as_output(path)
+            return open(old, "wb", buffering=0), info
         except BaseException:
             os.close(old)
             raise
-        return old, info
 
     def _require_replaced(self, info, path):
         self._require_file(info, path)
@@ -2017,9 +2017,9 @@ class OutputFolder:
         except OSError as error:
             raise not_kept(path, "owner and group", error) from error
         if hasattr(os, "listxattr"):
-            keep_attributes(old, new, path)
+            keep_attributes(old.fileno(), new, path)
         elif sys.platform == "darwin":
-            keep_mac_attributes(old, new, info, path)
+            keep_mac_attributes(old.fileno(), new, info, path)
         # Never setuid, setgid or sticky. A file system without permissions already shows the same ones for both.
         mode = info.st_mode & 0o777
         try:
@@ -2039,6 +2039,8 @@ class OutputFolder:
                 now = None
             if now is None or is_changed(old[1], now):
                 raise changed_meanwhile(path)
+            # A network share can refuse a rename over a file that is open.
+            old[0].close()
         else:
             # Unlike a rename, a link doesn't replace what appeared at the name meanwhile.
             try:
