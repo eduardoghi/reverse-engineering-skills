@@ -1107,17 +1107,33 @@ fn is_described(instruction: &Instruction) -> bool {
         || matches!(instruction.mnemonic, Mnemonic::Pushad | Mnemonic::Popad)
 }
 
-/// Whether `instruction` puts a number in memory, when it puts there that or a register, through a
-/// register.
+/// Whether `instruction` puts in memory, through a register, a number or a value of its own. `Some`
+/// also when it puts a register there, which may have a number.
 fn writes_through(instruction: &Instruction) -> Option<bool> {
     use Mnemonic as M;
-    let writes = matches!(instruction.mnemonic, M::Mov | M::Xchg | M::Stosd)
-        && instruction.operands().iter().any(|operand| {
-            matches!(operand.kind, OperandKind::Memory(memory)
-                if (memory.base, memory.index) != (Register::None, Register::None)
-                    && operand.access != OpAccess::Read)
-        });
-    writes.then(|| has_immediate(instruction))
+    let mut writes = None;
+    for operand in instruction.operands() {
+        let OperandKind::Memory(memory) = operand.kind else {
+            continue;
+        };
+        if operand.access == OpAccess::Read {
+            return None;
+        }
+        if (memory.base, memory.index) != (Register::None, Register::None) {
+            writes = Some((operand.access, memory));
+        }
+    }
+    let (access, memory) = writes?;
+    let disp = memory.displacement as i32;
+    match instruction.mnemonic {
+        M::Mov | M::Xchg => Some(has_immediate(instruction)),
+        // a local and the word at ESP are no place of the caller
+        _ if memory.base == Register::EBP && disp < 0 => None,
+        _ if memory.base == Register::ESP && disp < 4 => None,
+        _ if access == OpAccess::Write && memory.size.size() == 4 => Some(true),
+        M::Stosd => Some(false),
+        _ => None,
+    }
 }
 
 fn has_immediate(instruction: &Instruction) -> bool {

@@ -56,7 +56,7 @@ pub enum Received {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Write {
     pub disp: i32,
-    /// `None` when it is one of some numbers.
+    /// `None` when it is one of some numbers, or what an instruction that only writes puts there.
     pub value: Option<u32>,
 }
 
@@ -141,8 +141,8 @@ struct Touch {
     /// Where it writes, `None` when that may be anywhere out of the frame.
     place: Option<Place>,
     size: u8,
-    /// What it leaves there for certain.
-    value: Option<u32>,
+    /// What it leaves there for certain, `Some(None)` when nothing tells which value.
+    value: Option<Option<u32>>,
     /// The load that gave the address of a place of [`Received::Record`], if that is what it read.
     record: Option<u32>,
 }
@@ -255,7 +255,7 @@ pub(super) fn left(
             for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
                 records.see(&state, op, site, sets);
                 if touches(op)
-                    && let Some(touch) = touch(&state, op, at as u32, sets)
+                    && let Some(touch) = touch(&state, op, site, at as u32, &mut cx)?
                 {
                     touched.push(touch);
                 }
@@ -293,11 +293,8 @@ pub(super) fn left(
             let reach = Reach::of(touch, &places);
             if let Some(at) = reach.known {
                 let value = &mut values[usize::from(at)];
-                *value = Some(
-                    touch
-                        .value
-                        .filter(|_| value.is_none_or(|one| one == touch.value)),
-                );
+                let same = value.is_none_or(|one| Some(one) == touch.value);
+                *value = Some(touch.value.flatten().filter(|_| same));
             }
             reaches.push(reach);
         }
@@ -415,7 +412,7 @@ fn may_leave(
         }
         // The registers that may have a number.
         let mut numbers = (0..GPRS as u8)
-            .filter(|&reg| matches!(state.reg(reg).kind(), Kind::Const(_)))
+            .filter(|&reg| matches!(state.reg(reg).kind(), Kind::Const(_) | Kind::Set(_)))
             .fold(0, |numbers, reg| numbers | 1 << reg);
         let number = |numbers: u8, src: Src| match src {
             Src::Imm(_) => true,
@@ -438,6 +435,9 @@ fn may_leave(
                     also: Also::Fills, ..
                 } if number(numbers, EAX_WHOLE) => blocks[at].touch(1, true),
                 Op::PushAll { .. } if numbers != 0 => blocks[at].touch(1, true),
+                // The word may have been there before the block.
+                Op::Pop { store: Some(_), .. } => blocks[at].touch(1, true),
+                _ if only_writes(op).is_some() => blocks[at].touch(1, true),
                 _ => {}
             }
             numbers = match *op {
@@ -472,8 +472,62 @@ fn touches(op: &Op) -> bool {
     )
 }
 
-/// What `op` does in `state`, `None` when it only writes in the frame of the body.
-fn touch(state: &State, op: &Op, block: u32, sets: &Sets) -> Option<Touch> {
+/// Where `op` writes a value of its own, as `stosd`, `movd` and `fstp` do, without a load that could
+/// bring what was there.
+fn only_writes(op: &Op) -> Option<Mem> {
+    match *op {
+        Op::Generic {
+            also: Also::Nothing,
+            incomplete: false,
+            load: None,
+            store,
+            ..
+        } => store,
+        _ => None,
+    }
+}
+
+/// The number that `value` is, `Some(None)` when it is one of some.
+fn number(value: Value, sets: &Sets) -> Option<Option<u32>> {
+    if !value.hypotheses().is_subset(SHARED) {
+        return None;
+    }
+    match value.kind() {
+        Kind::Const(number) => Some(Some(number)),
+        Kind::Set(set) => {
+            let mut atoms = sets.atoms(set).iter();
+            atoms
+                .all(|one| matches!(one.kind(), Kind::Const(_)))
+                .then_some(None)
+        }
+        _ => None,
+    }
+}
+
+/// What the instruction `op` at `site` does in `state`, `None` when it only writes in the frame of
+/// the body.
+fn touch(
+    state: &State,
+    op: &Op,
+    site: u32,
+    block: u32,
+    cx: &mut Cx<'_>,
+) -> Result<Option<Touch>, Exhaustion> {
+    let popped = match *op {
+        Op::Pop { store: Some(_), .. } => Some(transfer::load(state, Mem::stack(0, 4), site, cx)?),
+        _ => None,
+    };
+    Ok(touch_of(state, op, popped, block, cx.arena.sets()))
+}
+
+/// [`touch`], where a `pop` brings the value `popped`.
+fn touch_of(
+    state: &State,
+    op: &Op,
+    popped: Option<Value>,
+    block: u32,
+    sets: &Sets,
+) -> Option<Touch> {
     let anywhere = Touch {
         block,
         place: None,
@@ -533,16 +587,11 @@ fn touch(state: &State, op: &Op, block: u32, sets: &Sets) -> Option<Touch> {
         Kind::Const(_) => return None,
         _ => return Some(anywhere),
     };
-    let value = match src {
-        Some(Src::Imm(value)) => Some(value),
-        Some(Src::Reg(view)) if view.part == Part::Full => {
-            let value = state.reg(view.reg);
-            match value.kind() {
-                Kind::Const(number) if value.hypotheses().is_subset(SHARED) => Some(number),
-                _ => None,
-            }
-        }
-        _ => None,
+    let value = match (src, popped) {
+        (Some(Src::Imm(value)), _) => Some(Some(value)),
+        (Some(Src::Reg(view)), _) if view.part == Part::Full => number(state.reg(view.reg), sets),
+        (_, Some(popped)) => number(popped, sets),
+        _ => only_writes(op).map(|_| None),
     };
     Some(Touch {
         block,
@@ -793,7 +842,7 @@ mod tests {
                         block: 0,
                         place: (at % 13 != 12).then_some(place),
                         size,
-                        value: (size == 4 && places.contains(&place)).then_some(5),
+                        value: (size == 4 && places.contains(&place)).then_some(Some(5)),
                         record: None,
                     }
                 })

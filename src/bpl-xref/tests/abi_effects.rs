@@ -2444,6 +2444,101 @@ fn a_body_that_calls_a_linker_leaves_nothing_before_a_jump() {
     }
 }
 
+/// The writes of the callee `bytes` in what it received in EAX, each at its distance.
+fn left_by_eax(bytes: &[u8]) -> Vec<(i32, Option<u32>)> {
+    let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
+    let writes = left.writes().iter();
+    assert!(left.is_empty() || left.base() == Received::Register(EAX));
+    writes.map(|one| (one.disp, one.value)).collect()
+}
+
+/// A value that comes from no memory and that the dataflow does not know is another one. One that a
+/// load may bring is told only when the dataflow knows it.
+#[test]
+fn a_body_tells_the_values_that_it_only_writes() {
+    /// The value told of a write, if any is.
+    type Written = Option<Option<u32>>;
+    let (five, other, nothing) = (Some(Some(5)), Some(None), None);
+    // mov ecx, 5; mov edx, 6; test eax, eax; and mov [eax+8], ecx
+    let numbers = [0xb9, 5, 0, 0, 0, 0xba, 6, 0, 0, 0, 0x85, 0xc0];
+    let store = [0x89, 0x48, 8];
+    // test edx, edx; je to the next instruction
+    let ways = [0x85, 0xd2, 0x74, 0];
+    let cases: [(&str, Vec<u8>, Written); 16] = [
+        // push 5; pop [eax+8]
+        ("a pop", vec![0x6a, 5, 0x8f, 0x40, 8], five),
+        (
+            "a pop in another block",
+            [&[0x6a, 5][..], &ways, &[0x8f, 0x40, 8]].concat(),
+            five,
+        ),
+        // lock xadd [eax+8], ecx
+        (
+            "an exchange that adds",
+            vec![0xf0, 0x0f, 0xc1, 0x48, 8],
+            nothing,
+        ),
+        // push [edx]; pop [eax+8]
+        ("a pop of a load", vec![0xff, 0x32, 0x8f, 0x40, 8], nothing),
+        // push edx; pop [eax+8]
+        ("a pop of a register", vec![0x52, 0x8f, 0x40, 8], nothing),
+        ("movd", vec![0x66, 0x0f, 0x7e, 0x40, 8], other),
+        ("fstp of 4 bytes", vec![0xd9, 0x58, 8], other),
+        ("fstp of 8 bytes", vec![0xdd, 0x58, 8], nothing),
+        // lea edi, [eax+8]
+        ("stosd", vec![0x8d, 0x78, 8, 0xab], other),
+        ("rep stosd", vec![0x8d, 0x78, 8, 0xf3, 0xab], nothing),
+        ("movsd", vec![0x8d, 0x78, 8, 0xa5], nothing),
+        // add [eax+8], ecx
+        ("a sum", vec![0x01, 0x48, 8], nothing),
+        // cmove ecx, edx
+        (
+            "one of two numbers",
+            [&numbers[..], &[0x0f, 0x44, 0xca], &store].concat(),
+            other,
+        ),
+        (
+            "one of two numbers in another block",
+            [&numbers[..], &[0x0f, 0x44, 0xca], &ways, &store].concat(),
+            other,
+        ),
+        // cmove ecx, ebx
+        (
+            "a number or a register",
+            [&numbers[..], &[0x0f, 0x44, 0xcb], &store].concat(),
+            nothing,
+        ),
+        // je over mov [eax+8], ecx; jmp over movd
+        (
+            "one of two writes",
+            [
+                &numbers[..],
+                &[0x74, 5],
+                &store,
+                &[0xeb, 5, 0x66, 0x0f, 0x7e, 0x40, 8],
+            ]
+            .concat(),
+            other,
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        let alone: Vec<_> = expected.into_iter().map(|value| (8, value)).collect();
+        assert_eq!(
+            left_by_eax(&[&bytes[..], &[0xc3]].concat()),
+            alone,
+            "{name}"
+        );
+        // a repeated one may write there too
+        if name == "rep stosd" {
+            continue;
+        }
+        // mov dword [eax+16], 9, so that the body is read whatever the other write is
+        let read = [&[0xc7, 0x40, 16, 9, 0, 0, 0][..], &bytes, &[0xc3]].concat();
+        let both = [alone, vec![(16, Some(9))]].concat();
+        assert_eq!(left_by_eax(&read), both, "{name}, after another write");
+    }
+}
+
 /// A body that ends in other code is read further only when it may leave a number, and the search
 /// of the block of each jump is paid for.
 #[test]
