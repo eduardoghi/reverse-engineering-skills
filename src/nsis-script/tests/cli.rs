@@ -288,6 +288,33 @@ fn a_stream_that_takes_nothing_gives_an_exit_code() {
     assert_eq!(status.code(), Some(2));
 }
 
+/// The end of the output with a limit on the memory that the program can ask for, in MiB. Going over it leaves none.
+#[cfg(target_os = "linux")]
+fn run_within(memory: usize, file: &Path) -> String {
+    let mut shell = Command::new("sh");
+    let limit = format!("ulimit -v {} && exec \"$0\" \"$1\"", memory << 10);
+    shell.args(["-c", &limit, env!("CARGO_BIN_EXE_nsis-script")]);
+    let output = shell.arg(file).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.lines().last().unwrap_or_default().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compressed_data_is_not_kept_in_memory() {
+    // A header of 24 MiB, and after it as much of the file as is read of the data for one of this size.
+    let mut header = header(&[EXEC, RETURN], 97);
+    header.resize(24 << 20, 0);
+    let whole = [&(header.len() as u32).to_le_bytes(), &header[..]].concat();
+    let blocks: Vec<u8> = whole.chunks(0xffff).flat_map(stored_block).collect();
+    let path = write("large", &installer(&code(true), header.len(), &blocks));
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(128 << 20).unwrap();
+    let ends = [16, 48].map(|memory| run_within(memory, &path));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(ends, ["", "1\tReturn"]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_pipe_is_refused_without_waiting_for_its_writer() {
