@@ -48,7 +48,7 @@ use super::super::domain::{
 };
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
-use super::super::left::{LEFT_PLACES, Left, Received, Write};
+use super::super::left::{LEFT_PLACES, Left, Put, Received, Write};
 use super::super::points::{self, Position, Read};
 use super::super::solve::{
     self, Block, Fixpoint, Program, Succ, Unmetered, VisitOrder, state_height, xorshift,
@@ -1405,8 +1405,8 @@ impl Machine {
             let value = random.imm32();
             self.write(at, 4, value, false, true);
         }
-        for (at, value, frame) in left {
-            self.write(at, 4, value, false, frame);
+        for (at, value, [frame, own]) in left {
+            self.write(at, 4, value, frame, own);
         }
         self.in_callee = false;
         if summary.flow != CallFlow::Returns {
@@ -1459,25 +1459,36 @@ impl Machine {
 
     /// Where the callee leaves the values of `summary`, and whether that is by an address of the
     /// frame.
-    fn left(&mut self, summary: &CallSummary, random: &mut Random) -> Vec<(u32, u32, bool)> {
+    fn left(&mut self, summary: &CallSummary, random: &mut Random) -> Vec<(u32, u32, [bool; 2])> {
         let esp = usize::from(ESP);
         let entry = self.regs[esp].wrapping_sub(4);
-        self.in_callee = true;
-        let (base, frame) = match summary.left.base() {
-            Received::Register(ESP) => (entry, self.frame[esp]),
-            Received::Register(reg) => {
-                let reg = usize::from(reg);
-                (self.regs[reg], self.frame[reg])
-            }
-            Received::Argument(at) => self.read(entry.wrapping_add(at as u32), 4, random),
-            Received::Record => (0, false),
+        let mut received = |from: Received, random: &mut Random| {
+            self.in_callee = true;
+            let (value, frame) = match from {
+                Received::Register(ESP) => (entry, self.frame[esp]),
+                Received::Register(reg) => {
+                    let reg = usize::from(reg);
+                    (self.regs[reg], self.frame[reg])
+                }
+                Received::Argument(at) => self.read(entry.wrapping_add(at as u32), 4, random),
+                Received::Record => (0, false),
+            };
+            self.in_callee = false;
+            (value, frame)
         };
-        self.in_callee = false;
+        let (base, own) = received(summary.left.base(), random);
         let writes = summary.left.writes().iter();
-        let leave = |write: &Write, random: &mut Random| {
+        let mut leave = |write: &Write, random: &mut Random| {
             let at = base.wrapping_add(write.disp as u32);
-            let value = write.value.unwrap_or_else(|| random.imm32());
-            (at, value, frame)
+            let (value, frame) = match write.value {
+                Some(Put::Number(number)) => (number, false),
+                Some(Put::Received(from, more)) => {
+                    let (value, frame) = received(from, random);
+                    (value.wrapping_add(more as u32), frame)
+                }
+                None => (random.imm32(), false),
+            };
+            (at, value, [frame, own])
         };
         let mut out: Vec<_> = writes.map(|write| leave(write, random)).collect();
         if summary.left.cut().is_some() && !out.is_empty() {
@@ -1824,7 +1835,13 @@ fn check_fixpoint(
                 machine.check(&state, keys, sets, broken, random)?;
                 checked += 1;
                 machine.site = site;
-                if !machine.step(instruction, &program.summaries, &mut call, broken, random) {
+                let mut summaries = program.summaries.clone();
+                if let transfer::Op::Call { summary } = *op
+                    && let Some(summary) = summaries.get_mut(summary as usize)
+                {
+                    *summary = summary.supposed_in(&state, keys);
+                }
+                if !machine.step(instruction, &summaries, &mut call, broken, random) {
                     alive = false;
                     break;
                 }
@@ -1994,7 +2011,17 @@ fn left(random: &mut Random) -> Left {
     let mut writes: Vec<Write> = Vec::new();
     for _ in 0..random.below(5) {
         let disp = first + 4 * random.below(6) as i32;
-        let value = (!random.coin(4)).then(|| random.imm32());
+        let value = match random.below(4) {
+            0 => None,
+            1 => Some(Put::Received(
+                [
+                    Received::Register(random.below(8) as u8),
+                    Received::Argument(4 + 4 * random.below(2) as i32),
+                ][random.below(2) as usize],
+                4 * random.below(3) as i32 - 4,
+            )),
+            _ => Some(Put::Number(random.imm32())),
+        };
         if writes.iter().all(|other| other.disp != disp) {
             writes.push(Write { disp, value });
         }

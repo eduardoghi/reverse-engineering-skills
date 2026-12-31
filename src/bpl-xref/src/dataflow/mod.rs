@@ -99,7 +99,7 @@ pub use effects::{
     CallEffects, CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta,
 };
 pub use hypotheses::{Hypothesis, HypothesisSet};
-pub use left::{Left, MOST_LEFT, Received, Write};
+pub use left::{Left, MOST_LEFT, Put, Received, Write};
 pub use solve::{Counts, PhaseCounts, STATE_HEIGHT, StackCheck, VisitOrder, state_height};
 pub use state::{MAX_KEYS, State, StateView};
 

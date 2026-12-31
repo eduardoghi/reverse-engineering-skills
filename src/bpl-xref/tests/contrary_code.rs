@@ -433,6 +433,8 @@ fn a_write_over_a_record_outside_another_changes_it() {
     let honest = [
         two(&[], &[0x90], &[]),
         two(&[], &[0x90], around),
+        // mov [ebp-28], ebp, the same EBP in the outer one
+        two(&[], &[0x90], &[0x89, 0x6d, 0xe4]),
         two(&[], around, &[]),
     ];
     for mut code in honest {

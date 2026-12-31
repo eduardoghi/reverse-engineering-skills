@@ -2,8 +2,10 @@
 
 use super::exposure::blocks;
 use super::frame::Paid;
-use crate::cfg::search_work;
-use crate::dataflow::records;
+use crate::cfg::{CfgResource, search_work};
+use crate::dataflow::domain::{EAX, EBP, ECX, ESP};
+use crate::dataflow::left::{Left, Put, Received, Write};
+use crate::dataflow::records::{self, Found};
 use crate::dataflow::solve::{self, Meter, Unmetered, VisitOrder};
 use crate::dataflow::state::SPENT;
 use crate::dataflow::transfer::Op;
@@ -33,6 +35,11 @@ fn work(text: &str) -> (u64, usize) {
 /// the handler of a record. Each one with `OPEN`, which ends it, has a block with `handler` of its
 /// own.
 fn replaces(parts: &[&str], handler: &str) -> Option<HypothesisSet> {
+    found(parts, handler, Left::NOTHING).unwrap().handler
+}
+
+/// What is found when every callee leaves `left`.
+fn found(parts: &[&str], handler: &str, left: Left) -> Result<Found, Exhaustion> {
     let (last, mut texts) = (parts.len(), parts.to_vec());
     let mut edges = vec![Vec::new(); last];
     for (at, part) in parts.iter().enumerate() {
@@ -45,12 +52,30 @@ fn replaces(parts: &[&str], handler: &str) -> Option<HypothesisSet> {
         }
     }
     edges.resize(texts.len(), Vec::new());
-    let program = blocks(&texts, &edges).program;
+    found_in(&texts, &edges, left, &mut Unmetered)
+}
+
+/// The same in the blocks `texts`, with the ways of `edges`.
+fn found_in(
+    texts: &[&str],
+    edges: &[Vec<(u32, bool)>],
+    left: Left,
+    meter: &mut dyn Meter,
+) -> Result<Found, Exhaustion> {
+    let mut program = blocks(texts, edges).program;
+    for summary in &mut program.summaries {
+        summary.left = left;
+    }
+    let blocks = program.blocks.iter_mut().zip(texts);
+    for (block, _) in blocks.filter(|(_, text)| text.ends_with("OPEN")) {
+        // `push ebp`, the second of the five that open the record.
+        block.saves_ebp = Some(block.first_op + block.ops - 4);
+    }
     let mut sets = Sets::default();
     let order = VisitOrder::ReversePostorder;
     let fixpoint = solve::solve(&program, order, &mut Unmetered, &mut sets).unwrap();
-    let found = records::search(&program, None, &fixpoint, &sets, &mut Unmetered);
-    found.unwrap().handler
+    SPENT.with(|spent| spent.set(0));
+    records::search(&program, None, &fixpoint, &sets, meter)
 }
 
 /// Each payment, with the work done before it.
@@ -173,12 +198,38 @@ fn a_write_rests_on_no_more_than_the_record() {
     assert_eq!(of(&["FRAME OPEN", &both, "CLOSE"]), nothing);
 }
 
+/// The EBP of the record put back under a hypothesis that the record does not have may be another.
+#[test]
+fn the_same_frame_under_a_hypothesis_is_another() {
+    let frames = |text: &str| {
+        let found = found(&["FRAME OPEN", text, "CLOSE"], "90", Left::NOTHING);
+        found.unwrap().frames.len()
+    };
+    // mov [esp+8], ebp
+    assert_eq!(frames("896c2408"), 0);
+    // The record has the EBP that a call before it may have changed, and so has the write.
+    let after = found(
+        &["FRAME known OPEN", "896c2408", "CLOSE"],
+        "90",
+        Left::NOTHING,
+    );
+    assert_eq!(after.unwrap().frames.len(), 0);
+    // mov ebx, ebp; mov [esp+8], ebx, and the same with a call between them that may change EBX
+    assert_eq!(frames("89eb 895c2408"), 0);
+    assert_eq!(frames("89eb known 895c2408"), 1);
+}
+
 /// The dataflow has no position where ESP is not known, after the call that links the record of a
 /// constructor, so what the write rests on is what the place of that record does.
 #[test]
 fn a_write_in_a_constructor_rests_on_the_place_of_its_record() {
-    let of = |before: &str| {
-        let program = blocks(&[&format!("{before} links {OVER}")], &[vec![]]).program;
+    let of = |before: &str, after: &str| {
+        let mut program = blocks(&[&format!("{before} links {after}")], &[vec![]]).program;
+        // The handler, past the return address and the link.
+        let value = Some(Put::Number(1));
+        for summary in &mut program.summaries {
+            summary.left = Left::of(Received::Register(ESP), &[Write { disp: 8, value }], false);
+        }
         let links = |op: &Op| match *op {
             Op::Call { summary } => {
                 program.summaries[summary as usize].stack == StackDelta::LinksFrame
@@ -193,6 +244,155 @@ fn a_write_in_a_constructor_rests_on_the_place_of_its_record() {
         found.unwrap().handler
     };
     let abi = HypothesisSet::of(Hypothesis::AbiAssumed);
-    assert_eq!(of("FRAME"), Some(HypothesisSet::EMPTY));
-    assert_eq!(of("FRAME guessed"), Some(abi));
+    for after in [OVER, "known"] {
+        assert_eq!(of("FRAME", after), Some(HypothesisSet::EMPTY));
+        assert_eq!(of("FRAME guessed", after), Some(abi));
+    }
+}
+
+/// On one of the paths `fs:[0]` has the inner record, and on the other the outer one.
+#[test]
+fn a_callee_writes_over_every_record_that_may_be_the_one_of_the_thread() {
+    // push ebp; push 0; push 0
+    let texts = ["FRAME OPEN", "OPEN", "55 6a00 6a00", "known", "90", "90"];
+    let edges = [
+        vec![(1, false), (2, false), (4, true)],
+        vec![(3, false), (5, true)],
+        vec![(3, false)],
+        vec![],
+        vec![],
+        vec![],
+    ];
+    let of = |disp, value| {
+        let left = Left::of(Received::Record, &[Write { disp, value }], false);
+        let found = found_in(&texts, &edges, left, &mut Unmetered).unwrap();
+        (found.handler.is_some(), found.frames.len())
+    };
+    for value in [None, Some(Put::Number(1))] {
+        assert_eq!(of(0, value), (true, 0));
+        assert_eq!(of(4, value), (true, 0));
+        assert_eq!(of(8, value), (false, 2));
+        assert_eq!(of(-4, value), (false, 0));
+    }
+}
+
+/// Each write of a callee is looked at against every record, and what it received is looked for.
+#[test]
+fn the_costs_of_what_a_callee_leaves_over_a_record() {
+    // lea eax, [esp]
+    let texts = ["FRAME OPEN", "8d0424 known", "90"];
+    let edges = [vec![(1, false), (2, true)], vec![], vec![]];
+    let received = Received::Register(EBP);
+    let costs = [
+        (Received::Record, Put::Number(1)),
+        (Received::Register(EAX), Put::Number(1)),
+        (Received::Register(EAX), Put::Received(received, 0)),
+        (
+            Received::Register(EAX),
+            Put::Received(Received::Argument(4), 0),
+        ),
+    ]
+    .map(|(base, value)| {
+        let value = Some(value);
+        let writes = [40, 44, 48].map(|disp| Write { disp, value });
+        [0, 1, 3].map(|count| {
+            let left = Left::of(base, &writes[..count], false);
+            let mut paid = Paid::default();
+            found_in(&texts, &edges, left, &mut paid).unwrap();
+            paid.units
+        })
+    });
+    assert_eq!(
+        costs,
+        [[22, 86, 90], [22, 87, 107], [22, 97, 137], [22, 102, 156]]
+    );
+}
+
+/// A callee writes over a record by the address that it receives, by its own ESP or by `fs:[0]`.
+#[test]
+fn a_callee_replaces_the_handler_and_the_frame() {
+    let of = |parts: &[&str], base, disp, value| {
+        let left = Left::of(base, &[Write { disp, value }], false);
+        let found = found(parts, "90", left).unwrap();
+        (found.handler.is_some(), found.frames.len())
+    };
+    let (another, one_of_some) = (Some(Put::Number(0x40_3000)), None);
+    let linked = ["FRAME OPEN", "8d0424 known", "CLOSE"];
+    for value in [another, one_of_some] {
+        // The return address is between the ESP of the callee and the record.
+        for (base, link) in [
+            (Received::Register(ESP), 4),
+            (Received::Register(EAX), 0),
+            (Received::Record, 0),
+        ] {
+            assert_eq!(of(&linked, base, link - 4, value), (false, 0));
+            assert_eq!(of(&linked, base, link, value), (true, 0));
+            assert_eq!(of(&linked, base, link + 4, value), (true, 0));
+            assert_eq!(of(&linked, base, link + 8, value), (false, 1));
+            assert_eq!(of(&linked, base, link + 12, value), (false, 0));
+        }
+    }
+    // The call before the record is linked and the one after it is closed.
+    for parts in [
+        ["FRAME known OPEN", "90", "CLOSE"],
+        ["FRAME OPEN", "90", "CLOSE known"],
+    ] {
+        assert_eq!(of(&parts, Received::Record, 4, another), (false, 0));
+    }
+    // The inner one of two is the record of `fs:[0]`.
+    let nested = ["FRAME OPEN", "OPEN", "known", "CLOSE"];
+    assert_eq!(of(&nested, Received::Record, 8, another), (false, 1));
+    assert_eq!(of(&nested, Received::Record, 20, another), (false, 1));
+}
+
+/// A callee that puts the same EBP in the record changes nothing, whatever it tells the address by.
+#[test]
+fn a_callee_that_puts_the_same_frame_back_changes_nothing() {
+    // The record is 40 bytes below the EBP of the function.
+    let linked = ["FRAME OPEN", "8d0424 known", "CLOSE"];
+    let of = |base, link: i32, from, more| {
+        let value = Some(Put::Received(from, more));
+        let left = Left::of(
+            base,
+            &[Write {
+                disp: link + 8,
+                value,
+            }],
+            false,
+        );
+        let found = found(&linked, "90", left).unwrap();
+        (found.handler.is_some(), found.frames.len())
+    };
+    let [ebp, eax, esp] = [EBP, EAX, ESP].map(Received::Register);
+    let record = Received::Record;
+    for (base, link) in [(esp, 4), (eax, 0), (record, 0)] {
+        for (from, same) in [(ebp, 0), (eax, 40), (record, 40), (esp, 44)] {
+            assert_eq!(of(base, link, from, same), (false, 0), "{base:?} {from:?}");
+            assert_eq!(
+                of(base, link, from, same - 8),
+                (false, 1),
+                "{base:?} {from:?}"
+            );
+        }
+        // ECX has nothing known, and it may be the same.
+        assert_eq!(of(base, link, Received::Register(ECX), 0), (false, 1));
+    }
+}
+
+/// A summary that a ceiling cut may leave out a write over the record, so the search gives no
+/// answer. Where no record is linked, it says nothing of one.
+#[test]
+fn a_callee_that_leaves_more_than_it_says_ends_the_search() {
+    let left = Left::of(
+        Received::Record,
+        &[Write {
+            disp: 40,
+            value: Some(Put::Number(1)),
+        }],
+        true,
+    );
+    let of = |parts: &[&str]| found(parts, "90", left);
+    let stop = Exhaustion::Cfg(CfgResource::Dataflow);
+    assert_eq!(of(&["FRAME OPEN", "known", "CLOSE"]).unwrap_err(), stop);
+    assert!(of(&["FRAME OPEN", "90", "CLOSE known"]).is_ok());
 }

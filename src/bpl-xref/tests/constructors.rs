@@ -681,8 +681,9 @@ fn a_handler_that_the_code_replaces_refuses_the_function() {
 
 /// A routine that the function calls replaces the handler of its `try`.
 #[test]
-fn a_handler_that_a_called_routine_replaces_is_supposed_not_to_exist() {
-    does_not_see_the_handler(|code| {
+fn a_handler_that_a_called_routine_replaces_refuses_the_function() {
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
+    refuses_for(replaced, &[true, false], |code| {
         // push ebx; push esi
         code.put(&[0x53, 0x56]);
         opens_a_frame(code, "K");

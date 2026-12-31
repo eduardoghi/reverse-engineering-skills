@@ -14,6 +14,10 @@
 //! there after the call, rests on it too, and to no other. A write that may start at one of many known
 //! places goes to every record there.
 //!
+//! A call writes there what the body of its callee leaves for certain ([`super::left`]), by an address
+//! of the frame that it receives or by the record that `fs:[0]` has. A callee that may leave more than
+//! its summary holds ends the search.
+//!
 //! `TryFinallyExit` runs the finally body of the last record with the EBP of the call, so an EBP there
 //! that is not the one of the record is a change too.
 //!
@@ -29,6 +33,7 @@
 use super::domain::{EBP, ECX, EDI, ESP, Kind, OriginKind, Part, Value};
 use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::Hypothesis;
+use super::left::{self, Put, Received};
 use super::shown::{self, Code, Known, Pay, Shown, based, changed, spread, walk, writes};
 use super::solve::{Fixpoint, Meter, Program, Succ};
 use super::state::{State, spend};
@@ -98,7 +103,40 @@ struct Lot<'a> {
     frames: u64,
     /// Where EDI is after the string instructions of the block, which the dataflow does not follow,
     /// and what that rests on. The convention leaves the direction flag clear, so they go up.
-    edi: Option<(i64, Option<HypothesisSet>)>,
+    edi: Option<(i64, Asks)>,
+}
+
+/// Whether some callee leaves values in what it receives, and whether one of those is the record of
+/// `fs:[0]`.
+#[derive(Clone, Copy)]
+struct Leaves {
+    any: bool,
+    first: bool,
+}
+
+/// A write in the frame.
+#[derive(Clone, Copy)]
+struct Write {
+    at: i64,
+    size: i64,
+    value: Option<Value>,
+}
+
+/// When a write by an address under some hypotheses is over a record.
+#[derive(Clone, Copy)]
+enum Asks {
+    /// Always. The answer supposes them whatever it uses of the frame.
+    Nothing(HypothesisSet),
+    /// Where the place of the record, or what is there, rests on them too.
+    Shared(HypothesisSet),
+}
+
+impl Asks {
+    fn hypotheses(self) -> HypothesisSet {
+        match self {
+            Self::Nothing(hypotheses) | Self::Shared(hypotheses) => hypotheses,
+        }
+    }
 }
 
 /// Where [`Look::First`] puts the record of a load that is not always the same one. No record is there.
@@ -188,6 +226,11 @@ pub(super) fn search(
             Ok(())
         })?;
     }
+    meter.charge(program.summaries.len() as u64)?;
+    let mut left = program.summaries.iter().map(|one| &one.left);
+    let any = left.clone().any(|left| !left.is_empty());
+    let first = left.any(|left| !left.is_empty() && left.base() == Received::Record);
+    let leaves = Leaves { any, first };
     let mut first = Vec::new();
     let mut untold = Vec::new();
     // What the only lot has linked, which the writes ask for again.
@@ -209,7 +252,7 @@ pub(super) fn search(
                     lot.follow(code, at, &mut Look::First(&mut first), meter)?;
                 }
             }
-            only = (lots <= 1).then_some((lot.entry, lot.seen));
+            only = (lots <= 1).then_some((lot.entry, lot.seen, lot.mixed));
         }
         // The lowest record of every lot is the last one.
         sort_held(&mut first);
@@ -234,10 +277,19 @@ pub(super) fn search(
     };
     for records in records.chunks_mut(LOT) {
         let mut lot = match only.take() {
-            Some((entry, seen)) => Lot::with(records, entry, seen),
-            None => Lot::of(records, code, meter)?,
+            Some((entry, seen, mixed)) => Lot {
+                mixed,
+                ..Lot::with(records, entry, seen)
+            },
+            None => {
+                let mut lot = Lot::of(records, code, meter)?;
+                if leaves.first {
+                    lot.mix(code, meter)?;
+                }
+                lot
+            }
         };
-        lot.look(code, &writes, &untold, meter)?;
+        lot.look(code, &writes, &untold, leaves.any, meter)?;
         if let Some(under) = lot.handler {
             found.handler = Some(least(found.handler, under));
         }
@@ -400,9 +452,17 @@ impl<'a> Lot<'a> {
         code: Code<'_>,
         shown: &[(u32, i32)],
         untold: &[u32],
+        leaves: bool,
         meter: &mut dyn Meter,
     ) -> Result<(), Exhaustion> {
         let program = code.program;
+        let left = |op: &Op| match *op {
+            Op::Call { summary } => {
+                let summary = program.summaries.get(summary as usize);
+                summary.is_some_and(|summary| !summary.left.is_empty())
+            }
+            _ => false,
+        };
         let blocks = program.blocks.len();
         meter.charge((blocks * self.records.len()) as u64)?;
         for at in 0..blocks {
@@ -430,10 +490,13 @@ impl<'a> Lot<'a> {
             meter.charge(search_work(shown.len()))?;
             let through = shown.partition_point(|&(op, _)| op < block.first_op);
             let through = shown.get(through).is_some_and(|&(op, _)| op <= last);
+            meter.charge(if leaves { block.ops.into() } else { 0 })?;
+            let left = leaves && program.ops(block).iter().any(left);
             let reaches = i64::from(noted.low) < highest + END
                 || i64::from(noted.high) > lowest
                 || noted.blind
                 || through
+                || left
                 || !untold.is_empty();
             if reaches {
                 self.follow(code, at, &mut Look::Writes(shown, untold), meter)?;
@@ -486,6 +549,11 @@ impl<'a> Lot<'a> {
                         let found = shown.binary_search_by_key(&index, |&(op, _)| op);
                         let shown = found.ok().map(|at| shown[at].1);
                         self.see(code, state, &op, linked, shown, untold, pay)?;
+                        if let Op::Call { summary } = op
+                            && let Some(summary) = program.summaries.get(summary as usize)
+                        {
+                            self.receive(code, state, summary, linked, pay)?;
+                        }
                     }
                 }
             }
@@ -577,22 +645,14 @@ impl<'a> Lot<'a> {
             }
         });
         let from = from.map(|((from, hypotheses), more)| {
-            (i64::from(from) + i64::from(more), Some(hypotheses))
+            (i64::from(from) + i64::from(more), Asks::Shared(hypotheses))
         });
         let plain = mem.index == NO_REG && mem.bit == NO_REG && mem.segment == Segment::Flat;
-        let low = linked.low.filter(|_| {
-            let unknown = !matches!(state.reg(ESP).kind(), Kind::Entry { reg: ESP, .. });
-            plain && mem.base == ESP && unknown
-        });
-        // How far it is from the last record is certain, whatever the place of that rests on.
-        let low = low.zip(self.last(linked.records));
-        let low = low.map(|(low, last)| {
-            let hypotheses = self.records[last].hypotheses;
-            (low + i64::from(mem.disp as i32), Some(hypotheses))
-        });
-        let shown = shown.map(|shown| (i64::from(shown), None));
+        let low = self.low(state, linked).filter(|_| plain && mem.base == ESP);
+        let low = low.map(|(low, asks)| (low + i64::from(mem.disp as i32), asks));
+        let shown = shown.map(|shown| (i64::from(shown), Asks::Nothing(HypothesisSet::EMPTY)));
         let edi = edi.filter(|_| plain && mem.base == EDI);
-        let edi = edi.map(|(at, hypotheses)| (at + i64::from(mem.disp as i32), hypotheses));
+        let edi = edi.map(|(at, asks)| (at + i64::from(mem.disp as i32), asks));
         let size = match repeats(state, op) {
             Some(bytes) => bytes,
             None => mem.size.into(),
@@ -602,10 +662,17 @@ impl<'a> Lot<'a> {
             Some(Src::Imm(number)) => Some(Value::constant(number)),
             _ => None,
         };
-        let Some((at, hypotheses)) = from.or(low).or(shown).or(edi) else {
+        let Some((at, asks)) = from.or(low).or(shown).or(edi) else {
+            let there = HypothesisSet::EMPTY;
             if let Some((low, high, under)) = spread(state, mem) {
-                let places = self.places(Some(under), HypothesisSet::EMPTY);
-                self.over(low, high - low + size, linked.records, places, None, under);
+                let size = high - low + size;
+                let places = linked.records & self.places(Asks::Shared(under), there);
+                let write = Write {
+                    at: low,
+                    size,
+                    value: None,
+                };
+                self.over(write, places, under);
                 return Ok(());
             }
             let Some(base) = state.regs.get(usize::from(mem.base)).filter(|_| plain) else {
@@ -622,12 +689,13 @@ impl<'a> Lot<'a> {
                 && untold.binary_search(&site).is_ok()
             {
                 let under = base.hypotheses();
-                let places = self.places(Some(under), HypothesisSet::EMPTY);
+                let places = linked.records & self.places(Asks::Shared(under), there);
                 let count = self.records.len();
                 pay((count * count) as u64)?;
                 for index in 0..count {
                     if let Some(start) = self.records[index].at {
-                        self.over(start + more, size, linked.records, places, value, under);
+                        let at = start + more;
+                        self.over(Write { at, size, value }, places, under);
                     }
                 }
             }
@@ -637,8 +705,101 @@ impl<'a> Lot<'a> {
             && also.step() != 0
             && size != 0
         {
-            self.edi = Some((at + size, hypotheses));
+            self.edi = Some((at + size, asks));
         }
+        self.write(code, state, Write { at, size, value }, linked, asks, pay)
+    }
+
+    /// ESP where the dataflow does not know it. How far it is from the last record is certain,
+    /// whatever the place of that rests on.
+    fn low(&self, state: &State, linked: Linked) -> Option<(i64, Asks)> {
+        let unknown = !matches!(state.reg(ESP).kind(), Kind::Entry { reg: ESP, .. });
+        let low = linked.low.filter(|_| unknown)?;
+        let last = self.last(linked.records)?;
+        Some((low, Asks::Shared(self.records[last].hypotheses)))
+    }
+
+    /// Looks at what the callee of `summary` leaves while the records of `linked` are there.
+    fn receive(
+        &mut self,
+        code: Code<'_>,
+        state: &State,
+        summary: &CallSummary,
+        linked: Linked,
+        pay: &mut Pay<'_>,
+    ) -> Result<(), Exhaustion> {
+        if summary.left.is_empty() {
+            return Ok(());
+        }
+        let keys = &code.fixpoint.keys;
+        let reached = left::written(state, summary, keys, &mut *pay)?;
+        if let Some(cut) = reached.cut {
+            return Err(Exhaustion::Cfg(cut));
+        }
+        let writes = summary.left.writes();
+        pay(writes.len() as u64 * (1 + self.records.len() as u64))?;
+        let some = linked.records & self.mixed != 0;
+        let last = self.last(linked.records).filter(|_| !some);
+        let last =
+            last.and_then(|last| Some((self.records[last].at?, self.records[last].hypotheses)));
+        let base = match summary.left.base() {
+            Received::Record => last.map(|(at, _)| (at, Asks::Nothing(HypothesisSet::EMPTY))),
+            // The callee has the return address at its ESP.
+            Received::Register(ESP) => self.low(state, linked).map(|(low, asks)| (low - 4, asks)),
+            _ => None,
+        };
+        // Every position of the frame rests on the same after the call.
+        let framed = reached.base.map(i64::from);
+        let framed = framed.map(|base| (base, Asks::Nothing(reached.hypotheses)));
+        let base = framed.or(base);
+        // `fs:[0]` has one of the records on some paths, and another on the others.
+        let any = some && summary.left.base() == Received::Record;
+        if base.is_none() && !any {
+            return Ok(());
+        }
+        for left in writes {
+            let value = match left.value {
+                Some(Put::Number(number)) => Some(Value::constant(number)),
+                Some(Put::Received(Received::Record, more)) => last.map(|(at, rests)| {
+                    let delta = (at + i64::from(more)) as i32;
+                    Value::new(Kind::Entry { reg: ESP, delta }, rests)
+                }),
+                Some(Put::Received(from, more)) => left::given(state, from, more, keys, &mut *pay)?,
+                None => None,
+            };
+            let write = |base: i64| Write {
+                at: base + i64::from(left.disp),
+                size: 4,
+                value,
+            };
+            if let Some((base, asks)) = base {
+                self.write(code, state, write(base), linked, asks, pay)?;
+                continue;
+            }
+            for index in 0..self.records.len() {
+                if let Some(start) = self.records[index].at {
+                    self.over(
+                        write(start),
+                        linked.records & 1 << index,
+                        HypothesisSet::EMPTY,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks at one write, by an address under `asks`, while the records of `linked` are there.
+    fn write(
+        &mut self,
+        code: Code<'_>,
+        state: &State,
+        write: Write,
+        linked: Linked,
+        asks: Asks,
+        pay: &mut Pay<'_>,
+    ) -> Result<(), Exhaustion> {
+        let Write { at, size, value } = write;
         let reaches = |(index, record): (usize, &Record)| {
             let start = record.at.filter(|_| linked.records & 1 << index != 0);
             start.is_some_and(|start| at < start + END && at + size > start)
@@ -667,37 +828,32 @@ impl<'a> Lot<'a> {
             return Ok(());
         }
         let there = there.map_or(HypothesisSet::EMPTY, |(_, there)| there.hypotheses());
-        let places = self.places(hypotheses, there);
-        let under = hypotheses.unwrap_or_default();
-        self.over(at, size, linked.records, places, value, under);
+        let places = linked.records & self.places(asks, there);
+        self.over(write, places, asks.hypotheses());
         Ok(())
     }
 
-    /// The records, by their bits, that a write whose address rests on `hypotheses` counts for, where
-    /// what is there rests on `there`.
-    fn places(&self, hypotheses: Option<HypothesisSet>, there: HypothesisSet) -> u64 {
+    /// The records, by their bits, that a write by an address under `asks` counts for, where what is
+    /// there rests on `there`.
+    fn places(&self, asks: Asks, there: HypothesisSet) -> u64 {
         let there = there.union(HypothesisSet::of(Hypothesis::EbpHandler));
         let places = self.records.iter().enumerate();
-        let places = places.filter(|(_, record)| {
-            let shared = record.hypotheses.union(there);
-            hypotheses.is_none_or(|hypotheses| hypotheses.is_subset(shared))
+        let places = places.filter(|(_, record)| match asks {
+            Asks::Nothing(_) => true,
+            Asks::Shared(rests) => rests.is_subset(record.hypotheses.union(there)),
         });
         places.fold(0, |all, (index, _)| all | 1 << index)
     }
 
-    /// Notes what `size` bytes written at `offset` of the frame change in the records `places`, of
-    /// the ones `linked`. The address rests on `under`.
-    fn over(
-        &mut self,
-        offset: i64,
-        size: i64,
-        linked: u64,
-        places: u64,
-        value: Option<Value>,
-        under: HypothesisSet,
-    ) {
+    /// Notes what `write` changes in the records `places`. Its address rests on `under`.
+    fn over(&mut self, write: Write, places: u64, under: HypothesisSet) {
+        let Write {
+            at: offset,
+            size,
+            value,
+        } = write;
         for (index, record) in self.records.iter().enumerate() {
-            let Some(at) = record.at.filter(|_| linked & places & 1 << index != 0) else {
+            let Some(at) = record.at.filter(|_| places & 1 << index != 0) else {
                 continue;
             };
             let over = |word: i64| {
@@ -709,11 +865,13 @@ impl<'a> Lot<'a> {
             if over(HANDLER) || over(0) {
                 self.handler = Some(least(self.handler, under));
             }
-            let same = offset == at + FRAME
-                && size == 4
-                && value
-                    .zip(record.ebp)
-                    .is_some_and(|(one, other)| one.kind() == other.kind());
+            // The same EBP under a hypothesis that the record does not have may be another one.
+            let same = value.zip(record.ebp).is_some_and(|(one, other)| {
+                let shared = other.hypotheses().union(record.hypotheses);
+                let shared = shared.with(Hypothesis::EbpHandler);
+                one.kind() == other.kind() && one.hypotheses().is_subset(shared)
+            });
+            let same = same && offset == at + FRAME && size == 4;
             self.frames |= u64::from(over(FRAME) && !same) << index;
         }
     }

@@ -613,10 +613,9 @@ pub(crate) struct BodyReader<'f> {
     ebp_as_data: bool,
     /// EBP has a word of the stack at this point of the block.
     popped: bool,
-    /// Whether an instruction puts a number in memory, or a register, through a register.
-    writes: [bool; 2],
-    /// Whether an instruction gives a number to a register or to the stack.
-    numbers: bool,
+    /// Whether an instruction puts in memory, through a register, a register, a number or a value
+    /// of its own.
+    writes: bool,
     /// Bytes that the instructions of the block moved ESP up by so far, from the last address that
     /// EBP gave it if any. The calls do not count, since nothing that a body writes after one is
     /// certain.
@@ -677,8 +676,7 @@ impl<'f> BodyReader<'f> {
             to_frame: false,
             ebp_as_data: false,
             popped: false,
-            writes: [false; 2],
-            numbers: false,
+            writes: false,
             raised: 0,
             pushes_above: false,
             stores: false,
@@ -738,10 +736,7 @@ impl<'f> BodyReader<'f> {
             self.popped = matches!(instruction.mnemonic, M::Pop | M::Popad | M::Leave);
         }
         self.ebp_as_data |= sets_ebp_as_data(instruction);
-        if let Some(number) = writes_through(instruction) {
-            self.writes[usize::from(!number)] = true;
-        }
-        self.numbers |= gives_a_number(instruction);
+        self.writes |= writes_through(instruction);
         self.facts.writes_result |= instruction.access.write_gpr.contains(Register::EAX);
         self.facts.sets_result |= sets_result(instruction);
         // ESP only gets above the entry when some block raises it more than it lowers it.
@@ -831,9 +826,7 @@ impl<'f> BodyReader<'f> {
 
     /// Whether the body may leave a known value in what it received.
     fn leaves(&self) -> bool {
-        let [number, register] = self.writes;
-        let pushes = self.pushes_above || self.facts.stack_writes == StackWrites::Other;
-        number || (register || pushes) && self.numbers
+        self.writes || self.pushes_above || self.facts.stack_writes == StackWrites::Other
     }
 
     /// Whether every block of the flow was read to its end.
@@ -1163,9 +1156,9 @@ fn writes_memory(instruction: &Instruction) -> bool {
         || (instruction.access.implicit_memory().iter()).any(|one| writes(one.access))
 }
 
-/// Whether `instruction` puts in memory, through a register, a number or a value of its own. `Some`
-/// also when it puts a register there, which may have a number.
-fn writes_through(instruction: &Instruction) -> Option<bool> {
+/// Whether `instruction` puts in memory, through a register, a register, a number or a value of its
+/// own.
+fn writes_through(instruction: &Instruction) -> bool {
     use Mnemonic as M;
     let mut writes = None;
     for operand in instruction.operands() {
@@ -1173,40 +1166,22 @@ fn writes_through(instruction: &Instruction) -> Option<bool> {
             continue;
         };
         if operand.access == OpAccess::Read {
-            return None;
+            return false;
         }
         if (memory.base, memory.index) != (Register::None, Register::None) {
             writes = Some((operand.access, memory));
         }
     }
-    let (access, memory) = writes?;
+    let Some((access, memory)) = writes else {
+        return false;
+    };
     let disp = memory.displacement as i32;
     match instruction.mnemonic {
-        M::Mov | M::Xchg => Some(has_immediate(instruction)),
+        M::Mov | M::Xchg | M::Stosd => true,
         // a local and the word at ESP are no place of the caller
-        _ if memory.base == Register::EBP && disp < 0 => None,
-        _ if memory.base == Register::ESP && disp < 4 => None,
-        _ if access == OpAccess::Write && memory.size.size() == 4 => Some(true),
-        M::Stosd => Some(false),
-        _ => None,
-    }
-}
-
-fn has_immediate(instruction: &Instruction) -> bool {
-    let mut operands = instruction.operands().iter();
-    operands.any(|operand| matches!(operand.kind, OperandKind::Immediate { .. }))
-}
-
-/// Whether `instruction` may give a number to a register or to the stack, by an immediate, as the
-/// zero of `xor eax, eax` or as an address without registers.
-fn gives_a_number(instruction: &Instruction) -> bool {
-    use Mnemonic as M;
-    match (instruction.mnemonic, instruction.operands()) {
-        (M::Xor | M::Sub, [one, other]) if one.kind == other.kind => true,
-        (M::Lea, [_, address]) => matches!(address.kind, OperandKind::Memory(memory)
-            if memory.base == Register::None && memory.index == Register::None),
-        (M::Mov | M::Push | M::And | M::Or, _) => has_immediate(instruction),
-        _ => false,
+        _ if memory.base == Register::EBP && disp < 0 => false,
+        _ if memory.base == Register::ESP && disp < 4 => false,
+        _ => access == OpAccess::Write && memory.size.size() == 4,
     }
 }
 

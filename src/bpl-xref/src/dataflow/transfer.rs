@@ -1192,9 +1192,7 @@ pub(crate) fn call(
         let near = below(one.at.saturating_sub(3))..below(one.at.saturating_add(4));
         (cx.pay)(work(one.at.saturating_sub(3)) + work(one.at.saturating_add(4)))?;
         let sets = cx.arena.sets();
-        let new = one
-            .value
-            .map_or(Value::top(HypothesisSet::EMPTY), Value::constant);
+        let new = one.value.unwrap_or(Value::top(HypothesisSet::EMPTY));
         // As the store of the caller itself in `store`.
         let rests = written.hypotheses;
         state.rewrite(keys, near, &mut cx.pay, |index, old| {

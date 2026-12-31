@@ -12,7 +12,7 @@ use bpl_xref::cfg::{BuildKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOp
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
     self, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause, EAX, EBP,
-    EBX, ECX, EDI, EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, MOST_LEFT, Preservation,
+    EBX, ECX, EDI, EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, MOST_LEFT, Preservation, Put,
     Received, StackDelta, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
@@ -2502,7 +2502,13 @@ fn left_by_eax(bytes: &[u8]) -> Vec<(i32, Option<u32>)> {
     let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
     let writes = left.writes().iter();
     assert!(left.is_empty() || left.base() == Received::Register(EAX));
-    writes.map(|one| (one.disp, one.value)).collect()
+    let number = |put: Put| match put {
+        Put::Number(number) => number,
+        Put::Received(..) => panic!("{put:?}"),
+    };
+    writes
+        .map(|one| (one.disp, one.value.map(number)))
+        .collect()
 }
 
 /// A value that comes from no memory and that the dataflow does not know is another one. One that a
@@ -2678,6 +2684,92 @@ fn a_body_tells_that_it_gives_back_what_it_received_in_eax() {
     assert!(!with_call(&open, &close).summary().gives_eax);
 }
 
+/// A body also leaves what it received, with a number added to it.
+#[test]
+fn a_body_tells_what_it_leaves_of_what_it_received() {
+    let of = |bytes: &[u8]| {
+        let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
+        let found = left.writes().iter().map(|one| (one.disp, one.value));
+        (left.base(), found.collect::<Vec<_>>())
+    };
+    let put = |from, more| Some(Put::Received(from, more));
+    let [eax, ecx, edx] = [EAX, ECX, EDX].map(Received::Register);
+    let (esp, record) = (Received::Register(ESP), Received::Record);
+    let nothing = (esp, vec![]);
+    // mov [eax+8], ecx; ret
+    assert_eq!(of(&[0x89, 0x48, 8, 0xc3]), (eax, vec![(8, put(ecx, 0))]));
+    // xchg [eax+8], ecx; ret
+    assert_eq!(of(&[0x87, 0x48, 8, 0xc3]), (eax, vec![(8, put(ecx, 0))]));
+    // mov edx, ecx; mov [eax+8], edx; ret
+    let copied = [0x8b, 0xd1, 0x89, 0x50, 8, 0xc3];
+    assert_eq!(of(&copied), (eax, vec![(8, put(ecx, 0))]));
+    // mov ecx, fs:[0]; mov [eax+8], ecx; ret
+    let of_fs = [0x64, 0x8b, 0x0d, 0, 0, 0, 0, 0x89, 0x48, 8, 0xc3];
+    assert_eq!(of(&of_fs), (eax, vec![(8, put(record, 0))]));
+    // mov [esp+4], ecx; ret
+    let argument = [0x89, 0x4c, 0x24, 4, 0xc3];
+    assert_eq!(of(&argument), (esp, vec![(4, put(ecx, 0))]));
+    // add esp, 12 or lea esp, [esp+12]; push ecx; sub esp, 8; ret
+    for up in [&[0x83, 0xc4, 12][..], &[0x8d, 0x64, 0x24, 12]] {
+        let pushed = [up, &[0x51, 0x83, 0xec, 8, 0xc3]].concat();
+        assert_eq!(of(&pushed), (esp, vec![(8, put(ecx, 0))]));
+    }
+    // push ebp; mov ebp, esp; leave; add esp, 12; push ecx; sub esp, 8; ret
+    let left = [
+        0x55, 0x8b, 0xec, 0xc9, 0x83, 0xc4, 12, 0x51, 0x83, 0xec, 8, 0xc3,
+    ];
+    assert_eq!(of(&left), (esp, vec![(8, put(ecx, 0))]));
+    // lea ecx, [esp+8]; mov [esp+12], ecx; ret
+    let by_esp = [0x8d, 0x4c, 0x24, 8, 0x89, 0x4c, 0x24, 12, 0xc3];
+    assert_eq!(of(&by_esp), (esp, vec![(12, put(esp, 8))]));
+    // push ebp; mov ebp, esp; lea ecx, [ebp+16]; mov [ebp+12], ecx; pop ebp; ret
+    let by_ebp = [0x55, 0x8b, 0xec, 0x8d, 0x4d, 16, 0x89, 0x4d, 12, 0x5d, 0xc3];
+    assert_eq!(of(&by_ebp), (esp, vec![(8, put(esp, 12))]));
+    // mov ecx, [esp+4]; add ecx, 4; mov [edx], ecx; ret
+    let argument = [0x8b, 0x4c, 0x24, 4, 0x83, 0xc1, 4, 0x89, 0x0a, 0xc3];
+    let given = put(Received::Argument(4), 4);
+    assert_eq!(of(&argument), (edx, vec![(0, given)]));
+    // mov ecx, [esp+4]; mov [edx], ecx; ret
+    let as_given = [0x8b, 0x4c, 0x24, 4, 0x89, 0x0a, 0xc3];
+    let given = put(Received::Argument(4), 0);
+    assert_eq!(of(&as_given), (edx, vec![(0, given)]));
+    // push ebp; mov ebp, esp; push ecx; mov ecx, [ebp-4]; mov [edx], ecx; mov esp, ebp; pop ebp; ret
+    let kept = [
+        0x55, 0x8b, 0xec, 0x51, 0x8b, 0x4d, 0xfc, 0x89, 0x0a, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    assert_eq!(of(&kept), (edx, vec![(0, put(ecx, 0))]));
+    // mov ecx, fs:[0]; lea edx, [ecx+4]; sub edx, 8; mov [ecx+8], edx; ret
+    let load = [0x64, 0x8b, 0x0d, 0, 0, 0, 0];
+    let of_record = [0x8d, 0x51, 4, 0x83, 0xea, 8, 0x89, 0x51, 8, 0xc3];
+    let by_record = [&load[..], &of_record].concat();
+    assert_eq!(of(&by_record), (record, vec![(8, put(record, -4))]));
+    // The same with mov dword fs:[0], 0 before it, so the load gives another record.
+    let written = [0x64, 0xc7, 0x05, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(of(&[&written[..], &by_record].concat()), nothing);
+    // mov ecx, fs:[0]; lea edx, [ecx+4]; movzx edx, byte [eax]; mov [ecx+8], edx; ret
+    let replaced = [0x8d, 0x51, 4, 0x0f, 0xb6, 0x10, 0x89, 0x51, 8, 0xc3];
+    assert_eq!(of(&[&load[..], &replaced].concat()), nothing);
+    // mov ecx, [esp+4]; mov [esp+4], ecx; ret, what was there
+    let same = [0x8b, 0x4c, 0x24, 4, 0x89, 0x4c, 0x24, 4, 0xc3];
+    assert_eq!(of(&same), nothing);
+    // mov byte [edx], 1; mov ecx, [esp+4]; mov [edx+8], ecx; ret, where the argument may be another
+    let supposed = [0xc6, 0x02, 1, 0x8b, 0x4c, 0x24, 4, 0x89, 0x4a, 8, 0xc3];
+    assert_eq!(of(&supposed), nothing);
+    // mov ecx, [ecx]; mov [eax+8], ecx; ret, a value of the memory
+    assert_eq!(of(&[0x8b, 0x09, 0x89, 0x48, 8, 0xc3]), nothing);
+    // test edx, edx; je +4; mov [eax+8], ecx; ret; mov [eax+8], edx; ret, where one may be what
+    // was there
+    let either = [
+        0x85, 0xd2, 0x74, 4, 0x89, 0x48, 8, 0xc3, 0x89, 0x50, 8, 0xc3,
+    ];
+    assert_eq!(of(&either), nothing);
+    // push ebp; mov ebp, esp; push ecx; mov [ebp-4], edx; mov esp, ebp; pop ebp; ret
+    let own = [
+        0x55, 0x8b, 0xec, 0x51, 0x89, 0x55, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    assert_eq!(of(&own), nothing);
+}
+
 /// What a body leaves for certain is told by what it received, and what may change it hides it.
 #[test]
 fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
@@ -2848,10 +2940,10 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
             [&eax[..], &[0xc6, 0x40, 0x0b, 1], &ret].concat(),
             nothing,
         ),
-        // mov [edx], ecx, which may be the same place
+        // mov byte [edx], 1, which may be the same place
         (
             "another address after",
-            [&eax[..], &[0x89, 0x0a], &ret].concat(),
+            [&eax[..], &[0xc6, 0x02, 1], &ret].concat(),
             nothing,
         ),
         (
@@ -2885,11 +2977,12 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
     ];
     for (name, bytes, (base, write)) in cases {
         let left = one(&mut Pe::new(), CALLEE, &bytes).summary().left;
-        let found: Vec<_> = left
-            .writes()
-            .iter()
-            .map(|one| (one.disp, one.value))
-            .collect();
+        let number = |one: &dataflow::Write| match one.value {
+            Some(Put::Number(number)) => Some((one.disp, Some(number))),
+            Some(Put::Received(..)) => None,
+            None => Some((one.disp, None)),
+        };
+        let found: Vec<_> = left.writes().iter().filter_map(number).collect();
         assert_eq!(found, write.into_iter().collect::<Vec<_>>(), "{name}");
         assert_eq!((left.base(), left.cut().is_some()), (base, false), "{name}");
     }
