@@ -2133,9 +2133,9 @@ SECURITY_READABLE = 0x1 | 0x2 | DACL_INFORMATION | 0x10 | 0x20 | 0x40
 LARGEST_SECURITY, LARGEST_STREAM_LIST = 1 << 18, 1 << 24
 
 # labels are the entries of the SACL that can be read, as the ones of the file itself. auditable is whether there is a
-# SACL, which can have audit entries that aren't shown. access is None for a DACL that lets everyone in. revisions only
-# tells which kinds of entry the two lists can have, and Windows can write others.
-Security = namedtuple("Security", "owner group access protected inherited labels auditable revisions")
+# SACL, which can have audit entries that aren't shown. access is None for a DACL that lets everyone in. revision only tells
+# which kinds of entry the DACL can have, and Windows can write another one.
+Security = namedtuple("Security", "owner group access protected inherited labels auditable revision")
 # What tells one file from another, and whether it was written to or its attributes set.
 FileState = namedtuple("FileState", "device number size written attributes")
 
@@ -2175,22 +2175,22 @@ def parse_security(data):
         revision, _, control, owner, group, sacl, dacl = struct.unpack_from("<BBHIIII", data)
         if revision != 1 or not control & SE_SELF_RELATIVE:
             return None
-        labels, label_revision = entries(sacl, control & SE_SACL_PRESENT)
-        access, access_revision = entries(dacl, control & SE_DACL_PRESENT)
+        labels, _ = entries(sacl, control & SE_SACL_PRESENT)
+        access, revision = entries(dacl, control & SE_DACL_PRESENT)
         return Security(sid(owner), sid(group), access, bool(control & SE_DACL_PROTECTED),
-                        bool(control & SE_DACL_AUTO_INHERITED), own_entries(labels or ()), labels is not None,
-                        (access_revision, label_revision))
+                        bool(control & SE_DACL_AUTO_INHERITED), own_entries(labels or ()), labels is not None, revision)
     except (IndexError, ValueError, struct.error):
         return None
 
 
-def security_bytes(control, owner=b"", group=b"", labels=b"", access=b""):
-    """A self-relative security descriptor of these parts, where an empty one isn't there."""
+def security_bytes(control, owner=b"", group=b"", access=b""):
+    """A self-relative security descriptor of these parts, where an empty one isn't there. It has no SACL, with which a
+    new file wouldn't get the audit entries of the folder."""
     at, starts = 20, []
-    for part in (owner, group, labels, access):
+    for part in (owner, group, b"", access):
         starts.append(at if part else 0)
         at += len(part)
-    return struct.pack("<BBHIIII", 1, 0, SE_SELF_RELATIVE | control, *starts) + owner + group + labels + access
+    return struct.pack("<BBHIIII", 1, 0, SE_SELF_RELATIVE | control, *starts) + owner + group + access
 
 
 def acl_bytes(revision, entries):
@@ -2201,13 +2201,8 @@ def descriptor_to_create(security):
     """The descriptor to create a file with, so that it has this owner and access from the start and nothing of the
     folder. SE_DACL_PROTECTED keeps Windows from adding the entries of the folder, and no entry is marked as coming
     from it, which Windows could leave out."""
-    control, labels, access = SE_DACL_PRESENT | SE_DACL_PROTECTED, b"", b""
-    if security.labels:
-        control |= SE_SACL_PRESENT
-        labels = acl_bytes(security.revisions[1], security.labels)
-    if security.access is not None:
-        access = acl_bytes(security.revisions[0], own_entries(security.access))
-    return security_bytes(control, security.owner, security.group, labels, access)
+    access = b"" if security.access is None else acl_bytes(security.revision, own_entries(security.access))
+    return security_bytes(SE_DACL_PRESENT | SE_DACL_PROTECTED, security.owner, security.group, access)
 
 
 def letting_change_access(security):
@@ -2225,7 +2220,7 @@ def descriptor_of_access(security):
         control |= SE_DACL_PROTECTED
     if security.inherited:  # Windows drops the mark unless it is asked to keep it
         control |= SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ
-    access = b"" if security.access is None else acl_bytes(security.revisions[0], security.access)
+    access = b"" if security.access is None else acl_bytes(security.revision, security.access)
     return security_bytes(control, access=access)
 
 
@@ -2233,7 +2228,7 @@ def is_same_security(one, other):
     """Whether both say the same, also about what comes from the folder. None is a file system without it."""
     if one is None or other is None:
         return one is other
-    return one[:-1] == other[:-1]  # all but the revisions
+    return one[:-1] == other[:-1]  # all but the revision
 
 
 def is_same_access(one, other):

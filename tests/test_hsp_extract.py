@@ -310,19 +310,16 @@ class WindowsRules(unittest.TestCase):
     def test_new_file_gets_the_same_access_and_nothing_of_the_folder(self):
         old = hsp.parse_security(self.sample())
         new = hsp.parse_security(hsp.descriptor_to_create(old))
-        self.assertEqual((new.owner, new.group, new.labels), (old.owner, old.group, old.labels))
+        self.assertEqual((new.owner, new.group), (old.owner, old.group))
         self.assertEqual(new.access, (self.ENTRIES[0], ace(0, 0, 1, EVERYONE_SID)))
         self.assertEqual((new.protected, new.inherited), (True, False))
-        # Without a label there is no SACL, since even an empty one takes a privilege to give.
+        # With a SACL the new file wouldn't get the audit entries of the folder.
+        self.assertEqual((old.auditable, new.auditable), (True, False))
         plain = hsp.parse_security(descriptor(0x4, SYSTEM_SID, SYSTEM_SID, access=windows_acl(revision=4)))
         written = hsp.descriptor_to_create(plain)
         self.assertEqual(struct.unpack_from("<H", written, 2)[0], 0x9004)
         # The kinds of entry with an object need revision 4, so it stays.
         self.assertEqual(written[struct.unpack_from("<I", written, 16)[0]], 4)
-        # Each of the two lists keeps its own.
-        labeled = descriptor(LISTS, SYSTEM_SID, SYSTEM_SID, windows_acl(self.LABEL, revision=4), windows_acl())
-        written = hsp.descriptor_to_create(hsp.parse_security(labeled))
-        self.assertEqual([written[struct.unpack_from("<I", written, at)[0]] for at in (12, 16)], [4, 2])
 
     def test_list_to_create_with_where_changing_it_is_denied_only_adds_that_for_one(self):
         old = hsp.parse_security(self.sample())
@@ -336,7 +333,7 @@ class WindowsRules(unittest.TestCase):
                 old = hsp.parse_security(self.sample(LISTS | marks))
                 written = hsp.descriptor_of_access(old)
                 self.assertEqual(hsp.parse_security(written),
-                                 old._replace(owner=b"", group=b"", labels=(), auditable=False, revisions=(2, 0)))
+                                 old._replace(owner=b"", group=b"", labels=(), auditable=False))
                 # Windows drops the mark unless it is asked to keep it.
                 self.assertEqual(struct.unpack_from("<H", written, 2)[0] & 0x100 != 0, marks & 0x400 != 0)
 
@@ -362,7 +359,7 @@ class WindowsRules(unittest.TestCase):
         ):
             with self.subTest(field=field, value=value):
                 self.assertFalse(hsp.is_same_security(base, base._replace(**{field: value})))
-        self.assertTrue(hsp.is_same_security(base, base._replace(revisions=(4, 4))))
+        self.assertTrue(hsp.is_same_security(base, base._replace(revision=4)))
         self.assertTrue(hsp.is_same_security(None, None))
         self.assertFalse(hsp.is_same_security(base, None))
         self.assertFalse(hsp.is_same_security(None, base))
