@@ -113,7 +113,13 @@ impl Folder {
         // the place of the file doesn't block.
         let flags =
             OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-        let file = File::from(rustix::fs::openat(&self.dir, name, flags, Mode::empty())?);
+        let file = match rustix::fs::openat(&self.dir, name, flags, Mode::empty()) {
+            // Another program has a lease on it, as a file server does, and has to give it up.
+            #[cfg(target_os = "linux")]
+            Err(Errno::WOULDBLOCK) => self.open_leased(name)?,
+            opened => opened?,
+        };
+        let file = File::from(file);
         let found = rustix::fs::fstat(&file)?;
         self.check_replaced(&found)?;
         if is_same(&found, &rustix::fs::stat(input)?) {
@@ -140,6 +146,18 @@ impl Folder {
             return Err(refused("a file of another user in a shared sticky folder"));
         }
         Ok(())
+    }
+
+    /// Opens a file for writing and waits for its lease, as writing in place did. The file is found
+    /// first without opening it, so nothing that takes its place, such as a pipe, is waited for.
+    #[cfg(target_os = "linux")]
+    fn open_leased(&self, name: &str) -> io::Result<OwnedFd> {
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let found = rustix::fs::openat(&self.dir, name, flags, Mode::empty())?;
+        check_is_file(&rustix::fs::fstat(&found)?)?;
+        let path = format!("{}/{}", self.descriptors, found.as_raw_fd());
+        let flags = OFlags::WRONLY | OFlags::NOCTTY | OFlags::CLOEXEC;
+        Ok(rustix::fs::open(path, flags, Mode::empty())?)
     }
 
     /// A new file gets the permissions that the umask leaves. One that replaces another is only of
