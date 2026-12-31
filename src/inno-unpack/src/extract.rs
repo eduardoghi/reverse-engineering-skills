@@ -23,7 +23,7 @@ use crate::destination::{
 };
 use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
-use crate::interrupt;
+use crate::interrupt::{self, Hold};
 use crate::layout::Method;
 use crate::output::{Output, fold_char, utf16};
 use crate::report::{
@@ -348,6 +348,9 @@ fn is_about_the_name(error: &io::Error) -> bool {
 }
 
 /// Gives the complete files their names, in order.
+///
+/// It says nothing while it does, because a write to stderr can wait for as long as nothing reads it, and the staging
+/// folder is still there.
 struct Publisher<'a> {
     staging: &'a Path,
     root: &'a Path,
@@ -355,6 +358,9 @@ struct Publisher<'a> {
     written: HashSet<Arc<Path>>,
     numbered: HashSet<Arc<Path>>,
     changed: HashSet<Arc<Path>>,
+    /// The names that have a file with a wrong hash, or would have had it, in order, and whether it was kept. The plan
+    /// holds the names, so this stays small however many there are.
+    mismatched: Vec<(&'a Target, bool)>,
     skipped: usize,
     failed: usize,
     kept: usize,
@@ -375,6 +381,7 @@ impl<'a> Publisher<'a> {
             written: HashSet::new(),
             numbered: HashSet::new(),
             changed: HashSet::new(),
+            mismatched: Vec::new(),
             skipped: 0,
             failed: 0,
             kept: 0,
@@ -385,14 +392,7 @@ impl<'a> Publisher<'a> {
         }
     }
 
-    fn publish(&mut self, job: &Job, outcome: &Outcome) -> Result<()> {
-        let root = self.root;
-        let report = |what, target: &Target| {
-            complain(
-                TOOL,
-                &format!("{what}\t{}", shown(&root.join(&target.path))),
-            );
-        };
+    fn publish(&mut self, job: &'a Job, outcome: &Outcome) -> Result<()> {
         let matches = match outcome {
             Outcome::Complete { matches } => *matches,
             Outcome::Locked => {
@@ -413,14 +413,24 @@ impl<'a> Publisher<'a> {
         if !matches {
             self.failed += 1;
             self.kept += kept.len();
-            for target in kept {
-                report("hash mismatch, kept because Setup doesn't check it", target);
-            }
-            for target in removed {
-                report("hash mismatch, removed", target);
-            }
+            let kept = kept.into_iter().map(|target| (target, true));
+            let removed = removed.into_iter().map(|target| (target, false));
+            self.mismatched.extend(kept.chain(removed));
         }
         Ok(())
+    }
+
+    /// Says which files have a wrong hash, one line each, in the order in which they were published.
+    fn report_mismatches(&self) {
+        for &(target, kept) in &self.mismatched {
+            let what = if kept {
+                "hash mismatch, kept because Setup doesn't check it"
+            } else {
+                "hash mismatch, removed"
+            };
+            let path = shown(&self.root.join(&target.path));
+            complain(TOOL, &format!("{what}\t{path}"));
+        }
     }
 
     /// Publishes a file under each of its names and returns the ones that the system takes.
@@ -765,7 +775,7 @@ fn first(block: &mut [u8], left: u64) -> &mut [u8] {
 type Results = mpsc::Receiver<(usize, Result<Outcome>)>;
 
 /// Publishes the files in order while other threads finish them in any other, up to the first error.
-fn publish(jobs: &[Job], results: &Results, publisher: &mut Publisher) -> Result<()> {
+fn publish<'a>(jobs: &'a [Job], results: &Results, publisher: &mut Publisher<'a>) -> Result<()> {
     // Finished files that wait for an earlier one.
     let mut waiting = BTreeMap::new();
     for job in jobs {
@@ -805,6 +815,8 @@ pub fn extract(
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
     let plan = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &plan.jobs)?;
+    // Until the staging folder is gone, a signal doesn't end the program by itself.
+    let held = Hold::new(&INTERRUPTED);
     let staging = staging_folder(&root.path).map_err(at(&root.path))?;
     let pool = Pool {
         setup,
@@ -829,7 +841,13 @@ pub fn extract(
         done
     });
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
+    // What is left to say can wait for a reader, so a signal ends that too.
+    let was_signalled = held.release();
+    publisher.report_mismatches();
     done.and(cleaned)?;
+    if was_signalled {
+        return Err(Error::Interrupted);
+    }
     publisher.complain(setup, &plan, only.is_empty())?;
     let (written, root) = (publisher.written.len(), shown(&root.path));
     let (skipped, failed) = (publisher.skipped, publisher.failed);

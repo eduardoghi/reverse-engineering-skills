@@ -746,12 +746,66 @@ fn files_in(folder: &std::path::Path, under: &str, found: &mut Vec<(String, u64)
     }
 }
 
+/// A program that doesn't outlive its test, also when the test fails.
+#[cfg(target_os = "linux")]
+struct Running(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A pipe that takes nothing more until something reads it.
+#[cfg(target_os = "linux")]
+fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NONBLOCK on the processors that CI has.
+    const NONBLOCKING: i32 = 0o4000;
+    let (read, write) = std::io::pipe().unwrap();
+    // A description of its own, so that the one that the program gets still waits.
+    let path = format!("/proc/self/fd/{}", write.as_raw_fd());
+    let mut options = fs::OpenOptions::new();
+    let mut filler = options
+        .write(true)
+        .custom_flags(NONBLOCKING)
+        .open(path)
+        .unwrap();
+    for size in [4096, 1] {
+        let full = loop {
+            if let Err(error) = filler.write(&[b'x'; 4096][..size]) {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    (read, write)
+}
+
+/// The tool as a shell starts it after `trap`.
+#[cfg(target_os = "linux")]
+fn shell(trap: &str) -> Command {
+    let mut words = default_signals().to_vec();
+    words.extend(["sh", "-c"]);
+    let mut command = Command::new(words[0]);
+    command
+        .args(&words[1..])
+        .arg(format!("{trap} exec \"$0\" \"$@\""))
+        .arg(env!("CARGO_BIN_EXE_inno-unpack"));
+    command
+}
+
 /// Extracts after `trap` into a folder that holds files of the user and the temporary folder of another run. The program
-/// is stopped in the middle of the second file, gets the signals and goes on, and gets them again until it ends.
+/// is stopped in the middle of the second file, gets the signals and goes on. With `unread`, its stderr is a pipe that
+/// nobody reads.
 #[cfg(target_os = "linux")]
 // Clippy only lets a test panic.
 #[allow(clippy::panic)]
-fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
+fn signalled(test: &str, trap: &str, signals: &[&str], unread: bool) -> Left {
     let folder = Folder::new(test);
     // The second file is a chunk of zeros that takes no disk. Nobody checks the hashes of these files.
     let files = [file("first", 0, 8), file("big", 12, BIG)].map(|file| File {
@@ -774,15 +828,16 @@ fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
         fs::write(out.join(".inno-unpack-0-0/1"), "other").unwrap();
         fs::write(out.join("user.txt"), "mine").unwrap();
         fs::write(out.join("big"), "old").unwrap();
-        let mut command = default_signals().to_vec();
-        command.extend(["sh", "-c"]);
-        let mut child = Command::new(command[0])
-            .args(&command[1..])
-            .arg(format!("{trap} exec \"$0\" \"$@\""))
-            .args([env!("CARGO_BIN_EXE_inno-unpack"), "extract"])
+        let full = unread.then(full_pipe);
+        let (reader, stderr) = match full {
+            Some((reader, writer)) => (Some(reader), writer.into()),
+            None => (None, std::process::Stdio::piped()),
+        };
+        let mut child = shell(trap)
+            .arg("extract")
             .args([&path, &out])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         let id = child.id();
@@ -821,12 +876,17 @@ fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
         send_all();
         send_all();
         send("-CONT", id);
+        // When a signal is ignored, the others end the program again after the cleanup, so sending them more than once
+        // would end it by one of them.
         let resend = || {
-            send_all();
+            if trap.is_empty() {
+                send_all();
+            }
             false
         };
         assert!(wait_until(&mut child, resend).is_some());
         let done = child.wait_with_output().unwrap();
+        drop(reader);
         let mut left = Vec::new();
         files_in(&out, "", &mut left);
         left.sort();
@@ -842,10 +902,23 @@ fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
         }
         fs::remove_dir_all(&out).unwrap();
         let said = done.stderr.ends_with(b"inno-unpack: interrupted\n");
+        if said {
+            // The file that was published before the signal is still told, and before the interruption.
+            let err = String::from_utf8(done.stderr).unwrap();
+            let lines: Vec<_> = err.lines().collect();
+            assert_eq!(lines.len(), 2, "{err}");
+            assert!(
+                lines[0].starts_with(KEPT) && lines[0].ends_with("/first"),
+                "{err}"
+            );
+        }
         return (done.status.code(), said, left);
     }
     panic!("the program was never stopped in time: {tries:?}");
 }
+
+#[cfg(unix)]
+const KEPT: &str = "inno-unpack: hash mismatch, kept because Setup doesn't check it\t";
 
 /// What an extraction leaves when it is interrupted in the middle of the second file, and when it isn't interrupted.
 #[cfg(target_os = "linux")]
@@ -866,8 +939,9 @@ fn expected(is_interrupted: bool) -> Left {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_interruption_that_the_caller_does_not_ignore_cleans_up() {
-    let cases: [(&str, &[&str]); 11] = [
+    let cases: [(&str, &[&str]); 12] = [
         ("trap '' HUP;", &["-HUP", "-INT"]),
+        ("trap '' HUP;", &["-INT", "-TERM"]),
         ("trap '' HUP;", &["-HUP", "-TERM"]),
         ("trap '' INT;", &["-INT", "-TERM"]),
         ("trap '' INT;", &["-INT", "-HUP"]),
@@ -879,7 +953,7 @@ fn an_interruption_that_the_caller_does_not_ignore_cleans_up() {
         ("", &["-HUP"]),
         ("", &["-INT", "-TERM", "-HUP"]),
     ];
-    let done = cases.map(|(trap, signals)| (trap, signals, signalled("cut", trap, signals)));
+    let done = cases.map(|(trap, signals)| (trap, signals, signalled("cut", trap, signals, false)));
     assert_eq!(
         done,
         cases.map(|(trap, signals)| (trap, signals, expected(true)))
@@ -891,8 +965,169 @@ fn an_interruption_that_the_caller_does_not_ignore_cleans_up() {
 fn an_interruption_that_the_caller_ignores_changes_nothing() {
     for signal in ["INT", "TERM", "HUP"] {
         let trap = format!("trap '' {signal};");
-        let done = signalled("ignored", &trap, &[&format!("-{signal}")]);
+        let done = signalled("ignored", &trap, &[&format!("-{signal}")], false);
         assert_eq!(done, expected(false), "{signal}");
+    }
+}
+
+/// The one signal has come before the tool says which files have a wrong hash and that it was interrupted, and nothing
+/// takes those lines. The temporary folder is gone before them.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interruption_ends_the_program_even_if_nothing_takes_its_messages() {
+    let done = signalled("unread", "trap '' HUP;", &["-TERM"], true);
+    let (code, _, files) = expected(true);
+    assert_eq!(done, (code, false, files));
+}
+
+/// Two files with a wrong hash, one that Setup doesn't check and one that it does.
+#[cfg(unix)]
+fn two_wrong_hashes() -> Vec<u8> {
+    let files = [file("first", 0, 4), file("second", 8, 4)];
+    let [first, second] = files;
+    let first = File {
+        unchecked: true,
+        ..first
+    };
+    // A file without PE headers would add a line of its own to stderr.
+    program_with(&[first, second], b"zlb\x1adatazlb\x1amore", false, &[], 0)
+}
+
+/// The names in a folder.
+#[cfg(unix)]
+fn names_in(folder: &std::path::Path) -> Vec<String> {
+    let entries = fs::read_dir(folder).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The lines that say what became of the two files, in the order of the installer.
+#[cfg(unix)]
+fn tells_both(said: &str) -> bool {
+    let lines: Vec<_> = said.lines().collect();
+    let removed = "inno-unpack: hash mismatch, removed\t";
+    matches!(lines[..], [first, second]
+        if first.starts_with(KEPT) && first.ends_with("/first")
+            && second.starts_with(removed) && second.ends_with("/second"))
+}
+
+/// Runs an extraction after `trap` up to where it waits for someone to read, its summary or its lines about the files.
+/// The temporary folder is gone by then. Sends it SIGTERM once and checks that the signal ends it when `trap` ignores
+/// another one. When nothing is ignored, the signal doesn't end it, and it goes on once something reads.
+#[cfg(target_os = "linux")]
+fn waiting(trap: &str, on_stdout: bool) {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    let case = format!("{trap} stdout={on_stdout}");
+    let folder = Folder::new("waiting");
+    let path = folder.write("setup.exe", &two_wrong_hashes());
+    let out = folder.0.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("user.txt"), "mine").unwrap();
+    let (mut reader, writer) = full_pipe();
+    let mut command = shell(trap);
+    command.arg("extract").args([&path, &out]);
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if on_stdout {
+        command.stdout(writer);
+    } else {
+        command.stderr(writer);
+    }
+    let mut child = Running(command.spawn().unwrap());
+    // It keeps the end of the pipe that writes until it is dropped.
+    drop(command);
+    let wchan = format!("/proc/{}/wchan", child.0.id());
+    let is_waiting = || fs::read_to_string(&wchan).is_ok_and(|at| at.contains("pipe_write"));
+    assert_eq!(wait_until(&mut child.0, is_waiting), None, "{case}");
+    assert_eq!(names_in(&out), ["first", "user.txt"], "{case}");
+    send("-TERM", child.0.id());
+    let taken = trap.is_empty().then(|| {
+        std::thread::spawn(move || {
+            let mut taken = Vec::new();
+            reader.read_to_end(&mut taken).map(|_| taken)
+        })
+    });
+    let status = wait_until(&mut child.0, || false).unwrap();
+    let ended = (status.code(), status.signal());
+    if let Some(taken) = taken {
+        assert_eq!(ended, (Some(1), None), "{case}");
+        let taken = String::from_utf8(taken.join().unwrap().unwrap()).unwrap();
+        let said = taken.trim_start_matches('x');
+        if on_stdout {
+            assert!(said.starts_with("1 files written to "), "{case} {said}");
+        } else {
+            assert!(tells_both(said), "{case} {said}");
+        }
+    } else {
+        assert_eq!(ended, (None, Some(15)), "{case}");
+    }
+    assert_eq!(names_in(&out), ["first", "user.txt"], "{case}");
+    assert_eq!(fs::read(out.join("first")).unwrap(), b"data");
+    assert_eq!(fs::read(out.join("user.txt")).unwrap(), b"mine");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_waits_for_a_reader_is_ended_as_without_a_handler() {
+    for trap in ["", "trap '' HUP;", "trap '' INT;"] {
+        for on_stdout in [true, false] {
+            waiting(trap, on_stdout);
+        }
+    }
+}
+
+/// The lines about the files come out after the temporary folder is gone, also when the extraction ends in an error.
+#[cfg(unix)]
+#[test]
+fn files_with_a_wrong_hash_are_told_when_the_extraction_fails() {
+    let folder = Folder::new("told-on-failure");
+    // The second file is larger than what the shell lets the program write.
+    let files = [file("first", 0, 4), file("big", 8, 1 << 20)].map(|file| File {
+        unchecked: true,
+        ..file
+    });
+    let mut chunks = b"zlb\x1adatazlb\x1a".to_vec();
+    chunks.resize(chunks.len() + (1 << 20), 7);
+    let path = folder.write("setup.exe", &program_with(&files, &chunks, false, &[], 0));
+    let out = folder.0.join("out");
+    let mut shell = Command::new("sh");
+    shell.args([
+        "-c",
+        "trap '' XFSZ; ulimit -f 64; exec \"$0\" extract \"$1\" \"$2\"",
+        env!("CARGO_BIN_EXE_inno-unpack"),
+    ]);
+    let output = shell.arg(&path).arg(&out).output().unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    let lines: Vec<_> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(
+        lines[0].starts_with(KEPT) && lines[0].ends_with("/first"),
+        "{err}"
+    );
+    assert!(lines[1].contains("/.inno-unpack-"), "{err}");
+    assert_eq!(names_in(&out), ["first"]);
+}
+
+/// The lines about the files are still part of what makes a success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_line_about_a_file_that_is_lost_is_not_a_success() {
+    let folder = Folder::new("lost-line");
+    let path = folder.write("setup.exe", &two_wrong_hashes());
+    for (stderr, expected) in [("/dev/null", 1), ("/dev/full", 2)] {
+        let out = folder.0.join(expected.to_string());
+        let stderr = fs::File::options().write(true).open(stderr).unwrap();
+        let mut extract = Command::new(env!("CARGO_BIN_EXE_inno-unpack"));
+        extract.arg("extract").args([&path, &out]).stderr(stderr);
+        let status = extract.stdout(std::process::Stdio::null()).status();
+        assert_eq!(status.unwrap().code(), Some(expected));
+        assert_eq!(names_in(&out), ["first"]);
     }
 }
 
