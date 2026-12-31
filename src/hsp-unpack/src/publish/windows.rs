@@ -275,6 +275,8 @@ fn create_temporary(path: &Path, security: Option<&Security>, attributes: u32) -
     if security.is_some() && created.as_ref().is_err_and(is_denied) {
         created = create_new(path, None, attributes);
     }
+    #[cfg(test)]
+    tests::note(&created);
     created.map_err(|error| match error.raw_os_error() {
         Some(ERROR_INVALID_OWNER) => not_kept("owner", error),
         Some(ERROR_PRIVILEGE_NOT_HELD) => not_kept(ACCESS, error),
@@ -546,6 +548,7 @@ fn tell(file: &File) -> io::Result<Found> {
 /// which the documentation alone doesn't prove.
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::io::Write;
     use std::os::windows::fs::{FileTimesExt, symlink_file};
     use std::process::{Command, Stdio};
@@ -558,8 +561,18 @@ mod tests {
     use crate::publish::Folder as Output;
 
     thread_local! {
+        /// What each temporary file of this test was created with.
+        static CREATED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// The call that is to fail once in this test, and with which error.
         static FAILURE: Cell<Option<(&'static str, i32)>> = const { Cell::new(None) };
+    }
+
+    /// Keeps what a temporary file has before it is given anything.
+    pub(super) fn note(created: &io::Result<File>) {
+        if let Ok(file) = created {
+            let told = format!("{:?}", security(file).unwrap());
+            CREATED.with_borrow_mut(|all| all.push(told));
+        }
     }
 
     /// Puts the error that a test asks for in place of what a call gave.
@@ -1216,9 +1229,18 @@ mod tests {
         for path in [&own, &protected] {
             let name = path.file_name().unwrap().to_str().unwrap();
             let before = security_at(path);
+            CREATED.take();
             scratch.publish(name, "new").unwrap();
             assert_eq!(security_at(path), before, "{name}");
             assert_eq!(text_of(path), "new");
+            // The second file lets who extracts change the list and is otherwise like the first.
+            let [first, second] = &CREATED.take()[..] else {
+                panic!("{name} wasn't created twice");
+            };
+            let own = first.strip_prefix("Some(owner ").unwrap();
+            let own = own.split(',').next().unwrap();
+            let list = format!("access [(0 0 40000 {own})");
+            assert_eq!(*second, first.replacen("access [", &list, 1), "{name}");
         }
 
         // Of the folder, which gives it to each file and takes no descriptor for a new one. A file
@@ -1237,6 +1259,28 @@ mod tests {
             names(&scratch.out),
             ["inherited", "other", "own", "protected"]
         );
+    }
+
+    /// The new file gets the audit entries of the folder, which the old one lacks, and its list can't be
+    /// changed.
+    #[test]
+    fn a_folder_that_denies_changing_lists_and_has_its_files_audited_takes_the_new_file() {
+        if !accounts::are_allowed() {
+            return;
+        }
+        let scratch = Scratch::new("denied-audit");
+        audit("Folder", &scratch.out, FOLDER_AUDIT);
+        icacls(&scratch.out, &["/grant"], &["*S-1-3-4:(OI)(CI)F"]);
+        icacls(&scratch.out, &["/deny"], &["*S-1-1-0:(OI)(CI)(WDAC)"]);
+        let old = scratch.old("old");
+        audit("File", &old, "S:P");
+        assert!(!audited(&old).contains("(AU;"), "{}", audited(&old));
+        let before = sddl(&old);
+        scratch.publish("old", "new").unwrap();
+        assert_eq!(text_of(&old), "new");
+        assert!(audited(&old).contains("(AU;ID"), "{}", audited(&old));
+        assert_eq!(sddl(&old), before);
+        assert_eq!(names(&scratch.out), ["old"]);
     }
 
     #[test]
