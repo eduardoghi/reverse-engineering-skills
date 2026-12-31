@@ -68,10 +68,11 @@ with data still unread. Any other error of the output, such as a full disk, prin
 that was analysed. These rules hold for the help texts too. A command that has nothing to
 write to a reader that left keeps its own status and message.
 
-A standard output that is closed, or open only for reading, takes the answer without an
-error, because the standard library puts `/dev/null` in the place of a closed one and
-ignores `EBADF`. The command then exits as if the answer had been read, with status 0
-when it succeeds.
+A standard output open only for reading, as with `1</dev/null`, refuses the write, and that
+is an error like a full disk. One that is closed, as with `>&-`, takes the answer without an
+error, because the standard library puts `/dev/null` in its place before the command starts
+and, on Windows, takes a missing handle as written. The command then exits as if the answer
+had been read, with status 0 when it succeeds.
 
 Diagnostics go to standard error under the same rules. A reader that left there, as in
 `2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a wrong

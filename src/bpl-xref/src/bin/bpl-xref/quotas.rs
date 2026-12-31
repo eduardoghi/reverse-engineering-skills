@@ -37,12 +37,12 @@ pub mod outside {
         }
     }
 
-    pub fn stdout() -> Stdout {
-        Stdout(0)
+    pub fn stdout() -> io::Result<Stdout> {
+        Ok(Stdout(0))
     }
 
-    pub fn stderr() -> Stdout {
-        Stdout(1)
+    pub fn stderr() -> io::Result<Stdout> {
+        Ok(Stdout(1))
     }
 
     pub fn limits(mut limits: Limits) -> Limits {

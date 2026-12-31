@@ -31,16 +31,48 @@ use bpl_xref::{
 /// The streams and the limits of a run, which the tests replace.
 #[cfg(not(test))]
 mod outside {
-    use std::io::{self, StderrLock, StdoutLock};
+    use std::io;
 
-    pub type Stdout = StdoutLock<'static>;
+    // On Unix, `io::Stdout` and `io::Stderr` report a write refused with
+    // `EBADF`, as by a descriptor open only for reading, as done. A `File` over
+    // a duplicate of the descriptor reports the error. It has no buffer. A
+    // closed descriptor is out of reach, as the standard library opens
+    // `/dev/null` in its place before `main`.
+    #[cfg(unix)]
+    pub type Stdout = std::fs::File;
+    #[cfg(unix)]
+    pub type Stderr = std::fs::File;
 
-    pub fn stdout() -> Stdout {
-        io::stdout().lock()
+    #[cfg(unix)]
+    pub fn stdout() -> io::Result<Stdout> {
+        duplicate(io::stdout())
     }
 
-    pub fn stderr() -> StderrLock<'static> {
-        io::stderr().lock()
+    #[cfg(unix)]
+    pub fn stderr() -> io::Result<Stderr> {
+        duplicate(io::stderr())
+    }
+
+    #[cfg(unix)]
+    fn duplicate(stream: impl std::os::fd::AsFd) -> io::Result<std::fs::File> {
+        stream.as_fd().try_clone_to_owned().map(Into::into)
+    }
+
+    // On Windows the standard streams report that error, and only they write
+    // UTF-8 to a console.
+    #[cfg(not(unix))]
+    pub type Stdout = io::StdoutLock<'static>;
+    #[cfg(not(unix))]
+    pub type Stderr = io::StderrLock<'static>;
+
+    #[cfg(not(unix))]
+    pub fn stdout() -> io::Result<Stdout> {
+        Ok(io::stdout().lock())
+    }
+
+    #[cfg(not(unix))]
+    pub fn stderr() -> io::Result<Stderr> {
+        Ok(io::stderr().lock())
     }
 
     pub fn limits(limits: bpl_xref::Limits) -> bpl_xref::Limits {
@@ -147,7 +179,7 @@ type Output<W = outside::Stdout> = BufWriter<Tracked<W>>;
 
 /// Runs `write` over standard output. Every answer goes through here.
 fn write_output<T>(write: impl FnOnce(&mut Output) -> T) -> io::Result<T> {
-    write_through(outside::stdout(), write)
+    write_through(outside::stdout()?, write)
 }
 
 /// Runs `write` over a buffer of `inner`, flushes it and returns what `write`
@@ -169,7 +201,9 @@ fn write_through<W: Write, T>(inner: W, write: impl FnOnce(&mut Output<W>) -> T)
 }
 
 fn diagnose(message: fmt::Arguments<'_>) -> io::Result<()> {
-    writeln!(outside::stderr(), "{message}")
+    // Stderr has no buffer, so the line goes whole and not piece by piece.
+    let line = format!("{message}\n");
+    outside::stderr()?.write_all(line.as_bytes())
 }
 
 /// Writes a warning or a summary of a run that goes on.
