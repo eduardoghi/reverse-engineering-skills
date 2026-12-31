@@ -344,19 +344,27 @@ fn too_little_memory_is_not_a_corrupt_header() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_call_with_many_long_parameters_is_not_kept_in_memory() {
-    // Each instruction pushes the same text, longer than the installer uses, and the last one is a call that takes them all.
-    let mut entries = vec![[31, 1, 0, 0, 0, 0, 0]; 400_000];
-    entries.extend([[44, 1, 1, 0, 0, 0, 0], RETURN]);
-    let mut header = header(&entries, 97);
-    let text = header.len() - 2;
-    header.splice(text..text, [97, 0].repeat(1100));
-    let end = (header.len() as u32).to_le_bytes();
-    header[36..40].copy_from_slice(&end);
-    let path = write("calls", &stored(&header));
-    let ends = [8, 96].map(|memory| run_within(memory, &path));
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(ends, ["", "1\tReturn"]);
+fn a_call_with_many_parameters_is_not_kept_in_memory() {
+    // Each instruction pushes the same text and the last one is a call that takes them all. The first text is longer than the
+    // installer uses, and the parameters don't fit in the output. The ones with the other do, in 4 bytes for each character.
+    let letter = [97, 0];
+    let face = [0x3d, 0xd8, 0, 0xde];
+    for (name, count, text, least, most) in [
+        ("long", 400_000, letter.repeat(1100), 8, 96),
+        ("short", 100_000, face.repeat(62), 4, 20),
+    ] {
+        let mut entries = vec![[31, 1, 0, 0, 0, 0, 0]; count];
+        entries.extend([[44, 1, 1, 0, 0, 0, 0], RETURN]);
+        let mut header = header(&entries, 97);
+        let place = header.len() - 2;
+        header.splice(place..place, text);
+        let end = (header.len() as u32).to_le_bytes();
+        header[36..40].copy_from_slice(&end);
+        let path = write(name, &stored(&header));
+        let ends = [least, most].map(|memory| run_within(memory, &path));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(ends, ["", "1\tReturn"], "{name}");
+    }
 }
 
 #[cfg(target_os = "linux")]

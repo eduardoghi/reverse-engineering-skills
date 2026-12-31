@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::rc::Rc;
 
 use crate::actions::{Action, action, count_name};
 use crate::script::{MAX_WORK, OutOfWork, Script};
@@ -15,8 +16,12 @@ const STOP_ROOM: usize = 1024;
 /// writing a text there, nested language strings included, so the installer uses no more of what the file stores.
 const RUNTIME_STRLEN: usize = 1024;
 const LARGE_RUNTIME_STRLEN: usize = 8192;
-/// The bytes of a text that is worth more to keep once than to copy.
+/// The bytes of a text that is never copied to its line, and of a line that no longer takes a copy of a text that the cache has
+/// too.
 const LONG_TEXT: usize = 256;
+const LONG_LINE: usize = 4096;
+/// Holds the place in a line of a text that is kept apart from it. No text has it, since it prints as an escape.
+const PLACE: char = '\0';
 /// The instruction that pushes a text or pops one.
 const PUSH_POP: i64 = 31;
 
@@ -61,9 +66,9 @@ fn print_action(
     action: Action,
     out: &mut Output<impl Write>,
 ) -> io::Result<Result<(), Stop>> {
-    // An instruction can have millions of parameters, so this keeps the line, up to what fits, and not each text. Only a long
-    // one stays apart, with its place in the line, since the same one can come again and again.
-    let mut long = Vec::new();
+    // An instruction can have millions of parameters, so a text that nothing else has goes into the line, which takes less than
+    // to keep each one. One that the cache has too can come again and again, so in a long line it stays apart.
+    let mut apart = Vec::new();
     let (mut line, mut notes) = (String::with_capacity(256), String::new());
     line.push_str(&action.name);
     let mut characters = line.len();
@@ -98,10 +103,12 @@ fn print_action(
             continue;
         }
         line.push('\t');
-        if shown.len() < LONG_TEXT {
-            line.push_str(shown);
+        let is_shared = Rc::strong_count(&parameter) > 1 && shown.len() > size_of_val(&parameter);
+        if shown.len() >= LONG_TEXT || is_shared && line.len() >= LONG_LINE {
+            line.push(PLACE);
+            apart.push(Rc::clone(&parameter));
         } else {
-            long.push((line.len(), parameter.clone()));
+            line.push_str(shown);
         }
         if prints {
             printed = (line.len(), characters);
@@ -112,13 +119,13 @@ fn print_action(
     if !fits || !out.take(characters + notes.len()) {
         return Ok(Err(Stop::Room));
     }
-    let mut from = 0;
-    for (at, parameter) in long {
-        let before = line.get(from..at).unwrap_or_default();
-        write!(out.out, "{before}{}", parameter.text.shown())?;
-        from = at;
+    let mut pieces = line.split(PLACE);
+    out.out
+        .write_all(pieces.next().unwrap_or_default().as_bytes())?;
+    for (parameter, piece) in apart.iter().zip(pieces) {
+        write!(out.out, "{}{piece}", parameter.text.shown())?;
     }
-    writeln!(out.out, "{}{notes}", line.get(from..).unwrap_or_default())?;
+    writeln!(out.out, "{notes}")?;
     Ok(Ok(()))
 }
 
