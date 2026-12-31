@@ -2518,12 +2518,14 @@ list is closed only when all of these hold.
   gives back. A value that the code puts in memory and takes back, or calls through, before the next
   call is the same whatever the register of that place has, so it is followed to the register that
   had it. A value that is known only because a routine called before keeps the register is left to
-  `known-addresses`, and so are a place that another write may have changed and a call by the callers
-  of a caller. A session reads each function once for all the lists. For one list, the
-  registers are read in functions with up to 4,096 instructions in all, in the order of their
-  addresses. When one is left past that and no other opens the list, the list is refused by its
-  quota of instructions, as when any other quota ends. The answer of `vcall` is then the one without
-  the callers, and the run says so and ends with 2.
+  `known-addresses`, and so is a place that another write may have changed. The callers of a caller
+  are only read when the class comes from there. Then their calls count for every list on the way
+  (`Analysis::calls_near`), and for no list that the class does not come through. A session reads
+  each function once for all the lists. For one list, the registers are read in functions with up to
+  4,096 instructions in all, in the order of their addresses. When one is left past that and no
+  other opens the list, the list is refused by its quota of instructions, as when any other quota
+  ends. The answer of `vcall` is then the one without the callers, and the run says so and ends with
+  2.
 
 A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
 accept that. `known-addresses` is that only the code of the executable sections runs, and that it

@@ -7,14 +7,17 @@
 //! before the call is followed back to the register that had it ([`super::kept`]). A session reads
 //! each function once, for every list that it is in.
 
+use std::ops::Range;
+
 use super::kept::{Room, called_from_memory};
 use super::{CallerSession, Inside, OpenCause, Stop, exact, parent_exhaustion};
-use crate::analysis::{Analysis, FlowRefusal};
+use crate::analysis::{Analysis, AnalysisError, FlowRefusal};
 use crate::cfg::{CfgResource, QuotaKind, search_work};
 use crate::claim::FlowDoubt;
 use crate::dataflow::DegradeCause;
 use crate::locate::Exhaustion;
 use crate::semantics::ops::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, Gpr, NO_REG};
+use crate::sorting::sort_held;
 use crate::values::{Evidence, Location, Point, Value, ValueQuery};
 use crate::{Budget, PeView, Result, Rva, Va};
 
@@ -47,6 +50,26 @@ pub(super) struct Registers {
     by_stack: bool,
     /// What left some of them unread.
     cut: Option<Exhaustion>,
+}
+
+/// The calls through a register that may enter some functions, which are given by their places.
+#[derive(Default)]
+pub(crate) struct Near {
+    /// The function that each address is of, or a caller of it, in order.
+    pub into: Vec<(u32, Va)>,
+    /// The functions whose lists have a call to each of the same addresses, in order.
+    pub from: Vec<(Va, u32)>,
+}
+
+/// The quota that ended a search apart from the errors that end the run.
+fn told<T>(
+    found: std::result::Result<T, Stop>,
+) -> std::result::Result<std::result::Result<T, Exhaustion>, AnalysisError> {
+    match found {
+        Ok(found) => Ok(Ok(found)),
+        Err(Stop::Quota(cause)) => Ok(Err(cause)),
+        Err(Stop::Failed(error)) => Err(error),
+    }
 }
 
 impl Analysis<'_, '_> {
@@ -110,11 +133,154 @@ impl Analysis<'_, '_> {
             cut = cut.or(read.cut);
         }
         for (start, read) in bodies {
-            if self.is_entered_past(session, (function, first), (start, read), &ways)? {
+            let last = session.callers.len();
+            if self.is_entered_past(session, (function, first..last), (start, read), &ways)? {
                 return Ok(true);
             }
         }
         cut.map_or(Ok(false), |cause| Err(Stop::Quota(cause)))
+    }
+
+    /// The calls through a register that may enter one of `functions`, among those of the functions
+    /// that were read for the list of any of them. Each has a closed list, so all of those were.
+    pub(crate) fn calls_near(
+        &mut self,
+        functions: &[Va],
+    ) -> std::result::Result<std::result::Result<Near, Exhaustion>, AnalysisError> {
+        let mut session = std::mem::take(&mut self.callers);
+        let found = self.find_near(&mut session, functions);
+        self.callers = session;
+        told(found)
+    }
+
+    fn find_near(
+        &mut self,
+        session: &mut CallerSession,
+        functions: &[Va],
+    ) -> std::result::Result<Near, Stop> {
+        let mut near = Near::default();
+        if session.aims.is_empty() {
+            return Ok(near);
+        }
+        let budget = self.budget();
+        let mut aims: Vec<Va> = Vec::new();
+        budget.allocate(&mut aims, session.aims.len())?;
+        aims.extend_from_slice(&session.aims);
+        budget.sort(aims.len())?;
+        sort_held(&mut aims);
+        aims.dedup();
+        let base = self.image().image_base().0;
+        let mut starts: Vec<Va> = Vec::new();
+        for (at, &function) in functions.iter().enumerate() {
+            self.readers(session, function, &mut starts)?;
+            for &start in &starts {
+                let read = self.registers_of(session, start, start == function)?;
+                let body = Va(base + u64::from(read.from))..Va(base + u64::from(read.to));
+                let budget = self.budget();
+                budget.work(2 * search_work(aims.len()))?;
+                if start == function && aims.binary_search(&function).is_ok() {
+                    budget.push(&mut near.into, (at as u32, function))?;
+                }
+                let first = aims.partition_point(|&aim| aim < body.start);
+                for &aim in aims[first..].iter().take_while(|&&aim| aim < body.end) {
+                    budget.work(1)?;
+                    if aim != start {
+                        budget.push(&mut near.into, (at as u32, aim))?;
+                    }
+                }
+            }
+        }
+        if near.into.is_empty() {
+            return Ok(near);
+        }
+        let budget = self.budget();
+        budget.sort(near.into.len())?;
+        sort_held(&mut near.into);
+        near.into.dedup();
+        aims.clear();
+        aims.extend(near.into.iter().map(|&(_, aim)| aim));
+        budget.sort(aims.len())?;
+        sort_held(&mut aims);
+        aims.dedup();
+        for (at, &function) in functions.iter().enumerate() {
+            self.readers(session, function, &mut starts)?;
+            for &start in &starts {
+                let read = self.registers_of(session, start, start == function)?;
+                let own = &session.aims[read.first as usize..read.last as usize];
+                let budget = self.budget();
+                budget.work(own.len() as u64 * search_work(aims.len()))?;
+                for &aim in own.iter().filter(|aim| aims.binary_search(aim).is_ok()) {
+                    budget.push(&mut near.from, (aim, at as u32))?;
+                }
+            }
+        }
+        let budget = self.budget();
+        budget.sort(near.from.len())?;
+        sort_held(&mut near.from);
+        near.from.dedup();
+        Ok(near)
+    }
+
+    /// Whether a call to `aim` enters `function`, as in [`Analysis::calls_by_register`].
+    pub(crate) fn is_entered_at(
+        &mut self,
+        function: Va,
+        aim: Va,
+    ) -> std::result::Result<std::result::Result<bool, Exhaustion>, AnalysisError> {
+        let mut session = std::mem::take(&mut self.callers);
+        let found = self.enters(&mut session, function, aim);
+        self.callers = session;
+        told(found)
+    }
+
+    fn enters(
+        &mut self,
+        session: &mut CallerSession,
+        function: Va,
+        aim: Va,
+    ) -> std::result::Result<bool, Stop> {
+        if aim == function {
+            return Ok(true);
+        }
+        let way = Inside {
+            cause: OpenCause::CalledByRegister,
+            at: aim,
+            into: aim,
+            from: None,
+            cut: None,
+        };
+        let mut starts: Vec<Va> = Vec::new();
+        self.readers(session, function, &mut starts)?;
+        for &start in &starts {
+            let read = self.registers_of(session, start, start == function)?;
+            let set = self.callers_in(session, function)?;
+            let list = (function, set.first..set.first + set.len);
+            if self.is_entered_past(session, list, (start, read), &[way])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Puts in `starts` the functions that were read for the list of `function`, itself and its
+    /// callers.
+    fn readers(
+        &mut self,
+        session: &mut CallerSession,
+        function: Va,
+        starts: &mut Vec<Va>,
+    ) -> std::result::Result<(), Stop> {
+        let set = self.callers_in(session, function)?;
+        let budget = self.budget();
+        starts.clear();
+        budget.allocate(starts, set.len + 1)?;
+        budget.sort(set.len + 1)?;
+        starts.push(function);
+        let callers = &session.callers[set.first..set.first + set.len];
+        starts.extend(callers.iter().map(|caller| caller.function));
+        sort_held(starts);
+        starts.dedup();
+        Ok(())
     }
 
     /// Whether one of `ways` enters the function at `start` past it, which is `function`, or goes
@@ -122,7 +288,7 @@ impl Analysis<'_, '_> {
     fn is_entered_past(
         &mut self,
         session: &CallerSession,
-        (function, first): (Va, usize),
+        (function, callers): (Va, Range<usize>),
         (start, read): (Va, Registers),
         ways: &[Inside],
     ) -> std::result::Result<bool, Stop> {
@@ -155,7 +321,7 @@ impl Analysis<'_, '_> {
         if start == function {
             return Ok(!inside.is_empty());
         }
-        let callers = &session.callers[first..];
+        let callers = &session.callers[callers];
         self.budget().work(callers.len() as u64)?;
         for caller in callers.iter().filter(|caller| caller.function == start) {
             if self.leads_to(&inside, start, caller.site, &[])?.is_some() {
@@ -283,7 +449,7 @@ impl Analysis<'_, '_> {
             budget.push(&mut session.aims, aim)?;
         }
         budget.sort(session.aims.len() - first)?;
-        crate::sorting::sort_held(&mut session.aims[first..]);
+        sort_held(&mut session.aims[first..]);
         (read.first, read.last) = (first as u32, session.aims.len() as u32);
         // Another quota than those of one flow may not end the next reading.
         let stands = read

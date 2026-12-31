@@ -71,6 +71,14 @@ impl Pair {
     fn is_settled(&self) -> bool {
         self.found.hint().is_none()
     }
+
+    /// Whether every list on the way of what it can be is closed, so that a call that enters one
+    /// of them still changes the answer.
+    fn is_closed(&self) -> bool {
+        let is_open = matches!(self.found.evidence(), TypeEvidence::Candidate { missing, .. }
+            if missing.contains(Missing::EveryCaller));
+        self.asked && !self.is_settled() && self.stopped.is_none() && !is_open
+    }
 }
 
 /// The register of a caller right before its branch to the function of a pair.
@@ -185,6 +193,42 @@ impl Search {
         Ok(())
     }
 
+    /// Marks in `marks` the pairs of `open`, which it empties, and those that got what they
+    /// received from one of them, straight or through others. `hands` is in the order of who hands
+    /// on.
+    fn mark(&self, open: &mut Vec<u32>, marks: &mut Vec<bool>, budget: &mut Budget) -> Result<()> {
+        budget.work(self.pairs.len() as u64)?;
+        marks.clear();
+        budget.allocate(marks, self.pairs.len())?;
+        marks.resize(self.pairs.len(), false);
+        while let Some(at) = open.pop() {
+            budget.work(1)?;
+            if std::mem::replace(&mut marks[at as usize], true) {
+                continue;
+            }
+            budget.work(search_work(self.hands.len()))?;
+            let first = self.hands.partition_point(|hand| hand.upper < at);
+            let hands = self.hands[first..].iter();
+            for hand in hands.take_while(|hand| hand.upper == at) {
+                budget.push(open, hand.lower)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes in the pairs of `both` that a call through a register enters a function that their
+    /// class comes through, or the quota that left that open.
+    fn deny(&mut self, both: &[u32], entered: std::result::Result<bool, Exhaustion>) {
+        for &at in both {
+            let pair = &mut self.pairs[at as usize];
+            match entered {
+                Ok(false) => {}
+                Ok(true) => pair.found = pair.found.lacking(Missing::EveryCaller),
+                Err(cause) => pair.stopped = pair.stopped.or(Some(cause)),
+            }
+        }
+    }
+
     /// Joins what each function received to what those that it hands it on to
     /// did, until nothing changes. A function comes after the ones that it was
     /// found by, so the last ones go first and one pass is enough when no
@@ -277,6 +321,9 @@ pub(super) fn read(
             }
         }
     }
+    if let Some(cause) = join_calls(analysis, &mut search)? {
+        return Ok(Some(cause));
+    }
     for pair in search.pairs.iter().filter(|pair| pair.asked) {
         let Pair { found, stopped, .. } = *pair;
         let answer = match (found.hint(), stopped) {
@@ -295,6 +342,71 @@ pub(super) fn read(
         };
         let budget = analysis.budget();
         objects.keep_passed(code(pair.function), pair.param.reg(), passed, budget)?;
+    }
+    Ok(None)
+}
+
+/// Counts for each list on the way of a class the calls through a register that were read for the
+/// others. Only the pairs that rest on both lists are looked at, so what is asked together with a
+/// function changes nothing for it. Gives the quota that ends the session.
+fn join_calls(
+    analysis: &mut Analysis<'_, '_>,
+    search: &mut Search,
+) -> std::result::Result<Option<Exhaustion>, AnalysisError> {
+    if search.hands.is_empty() {
+        return Ok(None);
+    }
+    let budget = analysis.budget();
+    budget.sort(search.hands.len())?;
+    sort_by_key(&mut search.hands, budget, |hand| hand.upper)?;
+    let mut closed: Vec<u32> = Vec::new();
+    let mut functions: Vec<Va> = Vec::new();
+    budget.work(search.pairs.len() as u64)?;
+    for (at, pair) in search.pairs.iter().enumerate() {
+        if pair.is_closed() {
+            budget.push(&mut closed, at as u32)?;
+            budget.push(&mut functions, pair.function)?;
+        }
+    }
+    let near = match analysis.calls_near(&functions)? {
+        Ok(near) => near,
+        Err(cause) if cause.spent() => return Ok(Some(cause)),
+        Err(cause) => {
+            search.deny(&closed, Err(cause));
+            return Ok(None);
+        }
+    };
+    let (mut open, mut both) = (Vec::new(), Vec::new());
+    let (mut below, mut reading) = (Vec::new(), Vec::new());
+    for ways in near.into.chunk_by(|one, next| one.0 == next.0) {
+        let into = closed[ways[0].0 as usize];
+        analysis.budget().push(&mut open, into)?;
+        search.mark(&mut open, &mut below, analysis.budget())?;
+        for &(_, aim) in ways {
+            let budget = analysis.budget();
+            budget.work(search_work(near.from.len()) + closed.len() as u64)?;
+            let first = near.from.partition_point(|&(from, _)| from < aim);
+            let from = near.from[first..].iter();
+            for &(_, at) in from.take_while(|&&(from, _)| from == aim) {
+                budget.push(&mut open, closed[at as usize])?;
+            }
+            search.mark(&mut open, &mut reading, budget)?;
+            both.clear();
+            for &at in &closed {
+                if below[at as usize] && reading[at as usize] {
+                    budget.push(&mut both, at)?;
+                }
+            }
+            if both.is_empty() {
+                continue;
+            }
+            budget.work(both.len() as u64)?;
+            let function = search.pairs[into as usize].function;
+            match analysis.is_entered_at(function, aim)? {
+                Err(cause) if cause.spent() => return Ok(Some(cause)),
+                entered => search.deny(&both, entered),
+            }
+        }
     }
     Ok(None)
 }
@@ -575,5 +687,53 @@ pub(super) fn code(function: Va) -> ImageVa {
     ImageVa {
         image: 0,
         va: function,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cfg::CfgResource;
+
+    /// The pairs that rest on both lists get what was found, and a quota that left it open is kept
+    /// apart from a call that does not enter.
+    #[test]
+    fn a_call_changes_only_what_rests_on_both_lists() {
+        let cause = Exhaustion::Cfg(CfgResource::LiveMemory);
+        for (entered, is_open, stopped) in [
+            (Ok(false), false, None),
+            (Ok(true), true, None),
+            (Err(cause), false, Some(cause)),
+        ] {
+            let mut budget = Budget::default();
+            let mut search = Search::default();
+            for at in 0..6 {
+                search.pair(Va(at), Param::Eax, &mut budget).unwrap();
+            }
+            // 3 hands on to 1 and 2, which hand on to 0 and to each other, and 5 to 4.
+            search.hands = [(1, 0), (1, 2), (2, 0), (2, 1), (3, 1), (3, 2), (5, 4)]
+                .map(|(upper, lower)| Hand { upper, lower })
+                .to_vec();
+            let mut marks = Vec::new();
+            for (from, expected) in [
+                (3, [true, true, true, true, false, false]),
+                (1, [true, true, true, false, false, false]),
+                (5, [false, false, false, false, true, true]),
+            ] {
+                search
+                    .mark(&mut vec![from], &mut marks, &mut budget)
+                    .unwrap();
+                assert_eq!(marks, expected, "{from}");
+            }
+            search.deny(&[1, 2], entered);
+            for (at, pair) in search.pairs.iter().enumerate() {
+                let (is_open, stopped) = match at {
+                    1 | 2 => (is_open, stopped),
+                    _ => (false, None),
+                };
+                assert_eq!(pair.stopped, stopped, "{at}");
+                assert_eq!(pair.found != TypeAnswer::nothing(), is_open, "{at}");
+            }
+        }
     }
 }

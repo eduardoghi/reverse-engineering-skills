@@ -771,6 +771,24 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
     }
 }
 
+/// Each site has its level alone and beside each other one, before it and after it.
+fn assert_alone_and_beside(package: &Package, sites: &[(u32, &str)]) {
+    let file = package.build();
+    let levels = |sites: &[u32]| {
+        let run = ask(&[&file], sites, &VcallOptions::default());
+        let answers = run.answers.into_iter().map(|answer| answer.unwrap().level);
+        answers.collect::<Vec<_>>()
+    };
+    let alone: Vec<_> = sites.iter().map(|&(one, _)| levels(&[one])[0]).collect();
+    let expected: Vec<_> = sites.iter().map(|&(_, level)| level).collect();
+    assert_eq!(alone, expected);
+    for &(one, level) in sites {
+        for &(other, beside) in sites {
+            assert_eq!(levels(&[one, other]), [level, beside], "{one:x} {other:x}");
+        }
+    }
+}
+
 /// What was read of one function says nothing of another one in the same run.
 #[test]
 fn an_answer_does_not_depend_on_the_other_sites_of_the_run() {
@@ -803,18 +821,39 @@ fn an_answer_does_not_depend_on_the_other_sites_of_the_run() {
             (site, *level)
         })
         .collect();
-    let file = made.app.package.build();
-    let levels = |sites: &[u32]| {
-        let run = ask(&[&file], sites, &VcallOptions::default());
-        let answers = run.answers.into_iter().map(|answer| answer.unwrap().level);
-        answers.collect::<Vec<_>>()
-    };
-    for &(one, level) in &sites {
-        assert_eq!(levels(&[one]), [level]);
-        for &(other, beside) in &sites {
-            assert_eq!(levels(&[one, other]), [level, beside]);
-        }
+    assert_alone_and_beside(&made.app.package, &sites);
+}
+
+/// A call through a register is counted for the lists on the way to one site, and one asked together
+/// with it does not pay for that nor get anything from it, however long its own way is.
+#[test]
+fn a_long_way_to_a_site_does_not_pay_for_the_calls_of_another_one() {
+    let mut made = Passing::new();
+    let (long, long_site) = made.unnamed(&BODY);
+    let mut above = long;
+    for _ in 0..1_200 {
+        above = made.unnamed(&[Call(above), RET]).0;
     }
+    made.passes(made.app.leaf, above);
+    let mut by_register = |aim: u32| {
+        let (short, short_site) = made.unnamed(&BODY);
+        let number = aim.wrapping_sub(1).to_le_bytes();
+        let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
+        let (between, _) = made.unnamed(&[Call(short), RET]);
+        // mov ecx, number; inc ecx; call ecx
+        let by = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
+        let pass = [load, of, cast, Call(between)];
+        let code = [&pass[..], &by, &[RET]].concat();
+        made.app.function(&code);
+        short_site
+    };
+    // One that enters a function on the long way, and one that enters nothing of any way.
+    let sites = [
+        (long_site, "conditional"),
+        (by_register(long), "conditional"),
+        (by_register(0), "conditional"),
+    ];
+    assert_alone_and_beside(&made.app.package, &sites);
 }
 
 /// Nor does what was read of one caller say anything of another one.
@@ -1772,6 +1811,49 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
     // mov [ebp-4], ecx; another call; call [ebp-4]
     let called = |_| vec![Bytes(&[0x89, 0x4d, 0xfc, 0xff, 0xd0, 0xff, 0x55, 0xfc])];
     assert_eq!(answer(&called), ("conditional", vec![]));
+}
+
+/// The class can come from a caller of the caller, which was read then. A call of that one through a
+/// register denies the list of any function on the way.
+#[test]
+fn a_call_by_the_caller_of_a_caller_takes_the_type_away() {
+    // The start of the function, of the one between, of another one, and past each start.
+    for (to, opens) in [
+        (None, false),
+        (Some((0, 0)), true),
+        (Some((1, 0)), true),
+        (Some((2, 0)), false),
+        (Some((0, 2)), true),
+        (Some((1, 5)), true),
+    ] {
+        for deep in [false, true] {
+            let mut made = Passing::new();
+            let (start, site) = made.unnamed(&BODY);
+            // call the function; nop; ret
+            let hands = |to| [Call(to), Bytes(&[0x90]), RET];
+            let (between, _) = made.unnamed(&hands(start));
+            let (above, _) = match deep {
+                true => made.unnamed(&hands(between)),
+                false => (between, 0),
+            };
+            let (other, _) = made.unnamed(&[RET]);
+            let leaf = made.app.leaf;
+            let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
+            let pass = [load, of, cast, Call(above)];
+            let aim = to.map_or(0, |(which, past)| [start, between, other][which] + past);
+            let number = (aim.wrapping_sub(1)).to_le_bytes();
+            // mov ecx, number; inc ecx; call ecx
+            let by = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
+            made.app.function(&[&pass[..], &by, &[RET]].concat());
+            let seen = made.answer(site);
+            let expected = match opens {
+                true => ("candidate", &["every-caller"][..]),
+                false => ("conditional", &[][..]),
+            };
+            let name = format!("{to:?} {deep}");
+            assert_eq!((seen.level, &seen.missing[..]), expected, "{name}");
+        }
+    }
 }
 
 /// One that is too long to be read may call it that way. The answer is then the one without the
