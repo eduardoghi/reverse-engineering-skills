@@ -647,10 +647,11 @@ class Failures(ToolCase):
     def test_absurd_header_size_is_refused(self):
         data = bytearray(installer(header(ACTIONS), "stored"))
         position = data.index(MAGIC) + len(MAGIC)
-        struct.pack_into("<I", data, position, 1 << 31)
-        code, out, err = self.run_tool(bytes(data))
-        self.assertEqual(code, 2)
-        self.assertIn("makes no sense", err)
+        for size, said in ((0, "makes no sense"), ((1 << 26) + 1, "has 67108865 bytes, more than the 67108864 that this reads")):
+            struct.pack_into("<I", data, position, size)
+            code, out, err = self.run_tool(bytes(data))
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn(said, err)
 
     def test_code_that_the_header_does_not_count_is_refused(self):
         cases = {"callback": (108, 7), "jump": (300 + 4, 9), "text": (300 + 28 * 2 + 4, 4000), "page": (4, 236)}
@@ -766,6 +767,16 @@ class Failures(ToolCase):
         block = bytearray(language_header([(EXEC, -1), (RET,)], [(1033, ["a.exe"])]))
         struct.pack_into("<I", block, 100, 9)
         self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], 2)
+
+    def test_more_languages_than_there_are_numbers_for_are_a_doubt(self):
+        block = bytearray(language_header([(DELETE, -1), (RET,)], [(1033, ["a"])]))
+        count_at = 4 + 8 * 4 + 4
+        block += block[-14:] * (1 << 16)
+        for count, status, text, said in ((1 << 16, 0, "a", ""), ((1 << 16) + 1, 2, "$LANG(0)", "outside the blocks")):
+            struct.pack_into("<I", block, count_at, count)
+            code, out, err = self.run_tool(installer(bytes(block), "lzma"))
+            self.assertEqual((code, out.split("\n")[0]), (status, "DeleteFile\t" + text))
+            self.assertIn(said, err)
 
     def test_a_text_that_goes_on_past_the_table_is_refused(self):
         block = header([(DELETE, "a.txt"), (RET,)])

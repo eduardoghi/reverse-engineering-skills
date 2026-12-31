@@ -188,9 +188,15 @@ fn a_header_of_the_wrong_size_is_refused() {
         refusal("cut", &plain[..plain.len() - 1]),
         "the first header declares more data than the file holds, so the installer refuses it"
     );
-    for size in [0, (1 << 26) + 1] {
+    for (size, expected) in [
+        (0, "header size makes no sense"),
+        (
+            (1 << 26) + 1,
+            "the header has 67108865 bytes, more than the 67108864 that this reads",
+        ),
+    ] {
         let odd = installer(&code(false), size, &plain[540..]);
-        assert_eq!(refusal("odd", &odd), "header size makes no sense");
+        assert_eq!(refusal("odd", &odd), expected);
     }
 }
 

@@ -162,8 +162,13 @@ pub fn read(file: &mut File) -> io::Result<(Vec<u8>, Build)> {
             "the first header declares more data than the file holds, so the installer refuses it",
         );
     }
-    if size == 0 || size > MAX_HEADER {
+    if size == 0 {
         return refuse("header size makes no sense");
+    }
+    if size > MAX_HEADER {
+        return refuse(format!(
+            "the header has {size} bytes, more than the {MAX_HEADER} that this reads"
+        ));
     }
     let header = read_header(file, start + FIRST_HEADER, total, size, &build)?;
     Ok((header, build))

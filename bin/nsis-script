@@ -61,6 +61,7 @@ FIRST_HEADER = 28
 HEADER_ALIGN = 512
 FH_FLAGS_MASK = 15
 COMPRESSED_FLAG = 0x80000000
+# The longest header this tool unpacks.
 MAX_HEADER = 1 << 26
 ENTRY_SIZE = 28
 PAGES_BLOCK, SECTIONS_BLOCK, ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK, COLORS_BLOCK = 0, 1, 2, 3, 4, 5
@@ -109,6 +110,8 @@ MULTIPLY = re.compile(rb"(?=\x69[\xc0-\xff](..\0\0))", re.DOTALL)
 # NSIS_MAX_STRLEN of the official build with the shortest strings, in characters.
 SHORTEST_LIMIT = 1024
 LANGTABLE_TOP = 10
+# A LANGID has 16 bits, and makensis writes one table for each language.
+MAX_LANGUAGES = 1 << 16
 # Limits of this tool, which reads hostile files: what language strings add to one text, the
 # nesting of language strings, which also stops a loop, the characters it decodes in all, which
 # bounds the work on every text before it is grouped, escaped or kept, the characters it prints in
@@ -317,8 +320,10 @@ def read_header(data, start, build):
     _, _, size, following = struct.unpack_from("<I16sII", data, start)
     if following > len(data) - start:
         raise NsisError("the first header declares more data than the file holds, so the installer refuses it")
-    if not 0 < size <= MAX_HEADER:
+    if not size:
         raise NsisError("header size makes no sense")
+    if size > MAX_HEADER:
+        raise NsisError(f"the header has {size} bytes, more than the {MAX_HEADER} that this reads")
     body = data[start + FIRST_HEADER:]
     if build.method:
         return header_block(body, size, build.method, build.solid)
@@ -449,18 +454,16 @@ class Script:
         return max(starts) >= 0 and struct.unpack_from("<I", self.header, strings[0] - ENTRY_SIZE)[0] != RETURN
 
     def language_tables(self, offset, count):
-        """The LANGID and the string offsets of each language table, or none if they don't fit."""
-        if len(self.header) < LANGTABLE_SIZE_AT + 4:
+        """The LANGID of each language table and where its string offsets start, or none if they don't fit or there are
+        too many."""
+        if len(self.header) < LANGTABLE_SIZE_AT + 4 or count > MAX_LANGUAGES:
             return []
         size = struct.unpack_from("<I", self.header, LANGTABLE_SIZE_AT)[0]
         if size < LANGTABLE_TOP or (size - LANGTABLE_TOP) % 4 or offset + count * size > len(self.header):
             return []
-        tables = []
-        for index in range(count):
-            start = offset + index * size
-            strings = struct.unpack_from(f"<{(size - LANGTABLE_TOP) // 4}i", self.header, start + LANGTABLE_TOP)
-            tables.append((struct.unpack_from("<H", self.header, start)[0], strings))
-        return tables
+        self.language_strings = (size - LANGTABLE_TOP) // 4
+        return [(struct.unpack_from("<H", self.header, start)[0], start + LANGTABLE_TOP)
+                for start in range(offset, offset + count * size, size)]
 
     def string(self, offset, transform=None):
         """The text of a parameter, with variables spelled out and language strings resolved as the
@@ -582,8 +585,10 @@ class Script:
         # counts against the limit, since that is what can repeat. A placeholder is work too, and
         # a text decoded below charges its own characters.
         placeholder = f"$LANG({index})"
-        strings = self.languages[language][1] if language is not None else ()
-        listed = index < len(strings) and 0 <= strings[index] * 2 < len(self.table)
+        offset = -1
+        if language is not None and index < self.language_strings:
+            offset = struct.unpack_from("<i", self.header, self.languages[language][1] + 4 * index)[0]
+        listed = 0 <= offset * 2 < len(self.table)
         self.hidden += language is not None and not listed
         # The installer repeats one that holds itself until its buffer is full, and then uses that text.
         stops = index in nested or len(nested) >= MAX_NESTING
@@ -591,7 +596,7 @@ class Script:
         if not listed or stops or budget[0] <= 0:
             self.charge(len(placeholder))
             return placeholder
-        return self.decode(strings[index], language, budget, nested + (index,))
+        return self.decode(offset, language, budget, nested + (index,))
 
     def action(self, entry, text=None, pushed=()):
         """The name of an instruction that touches the system and its texts, or None when it is
