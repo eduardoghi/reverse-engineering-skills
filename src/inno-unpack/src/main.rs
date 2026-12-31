@@ -225,7 +225,17 @@ fn run(request: &Request, out: &mut Output) -> Result<u8> {
     Ok(0)
 }
 
+/// A write past the limit on the size of a file raises SIGXFSZ, which ends the program and leaves its temporary directory
+/// there. With a handler the write fails instead, as in Python, which ignores that signal.
+#[cfg(target_os = "linux")]
+fn keep_running_at_the_file_size_limit() {
+    // Without a handler the signal ends the program, and there is nothing else to do.
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGXFSZ, std::sync::Arc::default());
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    keep_running_at_the_file_size_limit();
     let request = match parse(lexopt::Parser::from_env()) {
         Ok(request) => request,
         Err(message) => return usage_error(TOOL, USAGE, &message),

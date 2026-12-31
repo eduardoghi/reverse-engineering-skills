@@ -1393,3 +1393,67 @@ fn the_size_of_a_file_does_not_hide_what_was_added() {
         assert!(message.contains(&expected), "{message}");
     }
 }
+
+/// An installer with this many files of this size, each in a chunk of its own, that Setup installs without checking. Their
+/// hashes don't match, so a run that extracts them all ends with 1.
+#[cfg(target_os = "linux")]
+fn many(count: u32, size: usize) -> Vec<u8> {
+    let chunk = [&b"zlb\x1a"[..], &vec![7; size]].concat();
+    let files: Vec<_> = (0..count)
+        .map(|number| File {
+            unchecked: true,
+            ..file(
+                &number.to_string(),
+                number * chunk.len() as u32,
+                size as u64,
+            )
+        })
+        .collect();
+    // A file without PE headers would be read whole, which takes memory of its own.
+    program_with(&files, &chunk.repeat(count as usize), false, &[], 0)
+}
+
+/// Extracts under a limit that the words before the program set, and returns the exit code, the last line of stderr and
+/// what is in the output.
+#[cfg(target_os = "linux")]
+fn extract_under(
+    test: &str,
+    limit: &[&str],
+    data: &[u8],
+    threads: &str,
+) -> (Option<i32>, String, Vec<String>) {
+    let folder = Folder::new(test);
+    let path = folder.write("setup.exe", data);
+    let out = folder.0.join("out");
+    let output = Command::new(limit[0])
+        .args(&limit[1..])
+        .arg(env!("CARGO_BIN_EXE_inno-unpack"))
+        .args(["extract".as_ref(), path.as_os_str(), out.as_os_str()])
+        .args(["--threads", threads])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let last = said.lines().last().unwrap_or_default().to_owned();
+    (output.status.code(), last, names_in(&out))
+}
+
+/// Words that run a program after `ulimit`. The descriptors that the tests may hand down are closed, so that a limit on
+/// them means the same everywhere.
+#[cfg(target_os = "linux")]
+fn ulimit(limit: &str) -> [String; 3] {
+    let script =
+        format!("exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ulimit {limit} && exec \"$0\" \"$@\"");
+    ["sh".to_owned(), "-c".to_owned(), script]
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_past_the_size_limit_is_an_error_that_leaves_no_temporary_folder() {
+    let limit = ulimit("-f 8");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(4, 1 << 16);
+    let (code, message, left) = extract_under("file-size", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert!(message.contains("File too large"), "{message}");
+    assert_eq!(left, [""; 0]);
+}
