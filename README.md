@@ -554,10 +554,16 @@ and macOS they are the owner, the group and the extended attributes, and on Linu
 without privilege may not see, are then lost. What else the folder gives a new file, such as the compression
 of btrfs, stays. The creation time and the file flags, such as the ones of `chattr`, aren't kept.
 
-On Windows they are the owner, the ACL, the hidden and system attributes, the named streams and the creation
-time. The audit entries of the ACL, the integrity label, the primary group and the extended attributes of
-NTFS aren't kept or compared. A file that Windows encrypts (EFS) is refused, since the new content would be on
-the disk in clear until the replacement.
+On Windows they are the owner, the primary group, the ACL with what it takes from the folder, the integrity
+label, the resource attributes, the hidden, system, not content indexed and compressed attributes, the named
+streams and the creation time. The new content is written to a file that has the owner and the ACL of the old
+one from its creation and that nobody else can open until it is in place, so who can't read the old file can't
+read the new one. Windows only lets a file belong to who extracts or to a group that can own files, as an
+elevated administrator has, so a file of someone else is refused even when it can be written to, and so is one
+of `Administrators` without elevation. A file that Windows encrypts (EFS) is refused too, since the new content
+would be on the disk in clear. The audit entries of the ACL are the ones that the folder gives. The process
+trust labels, the access filters, the extended attributes of NTFS, the object identifier, the short name and
+attributes such as archive, temporary, offline and pinned aren't kept or can change, and none of this is told.
 
 This is what the version in Python does. The one in Rust, in `src/hsp-unpack`, still writes in place and
 follows a link that is already in the output folder.
@@ -573,7 +579,8 @@ the place of the other.
 The output folder is opened once, so a link put in its place later isn't followed. On Linux and macOS,
 `extract` exits with 2 when the folder was moved or replaced meanwhile, and the files are in the one that
 was there when it started. On Windows it holds the folder, so neither it nor the ones above it can be renamed,
-and it refuses a volume that gives no final path for the folder, as some RAM disks and network shares do.
+and it refuses a volume that gives no final path for the folder, as some RAM disks and network shares do. The
+new file is renamed over the old one, in one step on NTFS.
 
 Extract into a new folder that only you can write and that nothing else writes in meanwhile. Another program
 that writes there while `extract` runs can still get in the way:
@@ -582,17 +589,17 @@ that writes there while `extract` runs can still get in the way:
   with status 0, and so is what it writes later through a file that it already had open. A change before
   that is seen by the size, the times and what else the system tells, except one that keeps size, mode and
   owner within one tick of the clock of the file system.
-- It can swap the temporary file before it gets its name, and its own is then published, with status 0.
-- On Windows, what happens to a link that it puts at the name right before the replacement isn't documented.
+- On Linux and macOS, it can swap the temporary file before it gets its name, and its own is then published,
+  with status 0. On Windows it can't open the temporary file to write, rename or remove it.
+- On Windows, an owner or content that changes right before the replacement is told with status 2, with the
+  new file in place, and an ACL that changes then is given to the new one.
 
 An extraction that is killed, or a loss of power, can leave files in the folder, and so can a failure that
 names the file in its message:
 
-- `.hsp-unpack-PID-N.part` is a new file that may be cut. Remove it and extract again.
-- `.hsp-unpack-PID-N.old`, only on Windows, holds the old file, or is empty when the kill came before the
-  replacement. Its name doesn't say which file that was, and `list` gives the names to look for. If nothing
-  has the name of the old file any more, rename the `.old` back. If the name is there, remove an empty
-  `.old`, and compare the two before removing any other.
+- `.hsp-unpack-PID-N.part` is a new file that may be cut. Remove it and extract again. On Windows it has
+  the owner and the ACL that the old file had when the writing began, so it can be open to someone who lost
+  access after that.
 
 Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, FAT and network
 folders weren't tested.
