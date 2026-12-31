@@ -152,6 +152,7 @@ impl ClaimQuery for HolderQuery {
             refusal: claim.refusal,
             weakened: claim.weakened,
             extendable: claim.extendable,
+            limit: claim.limit,
         }
     }
 }

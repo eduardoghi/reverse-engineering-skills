@@ -96,6 +96,12 @@ pub enum CfgResource {
     /// Work or state memory of the local dataflow of one flow, whose ceilings
     /// derive from the size of the flow (`crate::dataflow`).
     Dataflow,
+    /// How far the search for the bound of one jump table goes, in the
+    /// instructions of its chain (`MAX_BOUND_CHAIN`) and in what the paths into
+    /// its jump may take.
+    BoundSearch,
+    /// Entries of one jump table (`MAX_TABLE_ENTRIES`).
+    TableEntries,
 }
 
 /// How a quota behaves once it refused a charge, by how its budget counts
@@ -109,8 +115,8 @@ pub enum QuotaKind {
     Cumulative,
     /// The count starts again with each flow or analysis. The work, the
     /// instructions, blocks, edges, span, bytes, recovery rounds and frame
-    /// depth of one flow, the ceilings of its dataflow, and the flows of one
-    /// batch of the locator.
+    /// depth of one flow, the ceilings of its dataflow and of its tables, and
+    /// the flows of one batch of the locator.
     PerOperation,
     /// Live memory, which comes back when a construction ends or a flow
     /// leaves the cache. The temporary, retained and total live bytes.
@@ -133,7 +139,9 @@ impl CfgResource {
             | Self::SingleFlow
             | Self::RecoveryRounds
             | Self::ExceptionDepth
-            | Self::Dataflow => QuotaKind::PerOperation,
+            | Self::Dataflow
+            | Self::BoundSearch
+            | Self::TableEntries => QuotaKind::PerOperation,
         }
     }
 }

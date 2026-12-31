@@ -607,6 +607,7 @@ impl Builder<'_, '_, '_> {
             return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
         }
         if bound.count > u64::from(MAX_TABLE_ENTRIES) {
+            self.come_to(CfgResource::TableEntries);
             return Ok(Err(UnresolvedReason::JumpTableTooLarge));
         }
         let bound_count = bound.count as u32;
@@ -806,6 +807,7 @@ impl Builder<'_, '_, '_> {
                 }
             }
         }
+        self.come_to(CfgResource::BoundSearch);
         Ok(Err(UnresolvedReason::JumpTableNoBound))
     }
 
@@ -832,6 +834,7 @@ impl Builder<'_, '_, '_> {
                 return Ok(value.cuts_register());
             }
             if left == 0 {
+                self.come_to(CfgResource::BoundSearch);
                 break;
             }
             let Some(previous) = resolution.previous_kept(current) else {
@@ -1211,8 +1214,12 @@ fn run_falls_through(instruction: &Instruction) -> bool {
 /// rules of the bound chain of a flow (`Builder::bound_chain`). A run holds
 /// nothing about the transfers into it, so it cannot check that no other
 /// path enters the chain after the comparison. Its bound is read from the
-/// bytes, never proven to dominate the jump.
-pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReason> {
+/// bytes, never proven to dominate the jump. Without one, `limit` has the limit
+/// that ended the walk.
+pub(crate) fn run_bound(
+    run: &[Instruction],
+    limit: &mut Option<CfgResource>,
+) -> Result<RunBound, UnresolvedReason> {
     let Some(jump) = run.last() else {
         return Err(UnresolvedReason::JumpTableNoBound);
     };
@@ -1227,6 +1234,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
     let (count, bound) = loop {
         let step = (run.len() - current) as u32;
         if step >= MAX_BOUND_CHAIN {
+            *limit = Some(CfgResource::BoundSearch);
             return Err(UnresolvedReason::JumpTableNoBound);
         }
         let Some(previous) = current.checked_sub(1) else {
@@ -1285,6 +1293,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
         return Err(UnresolvedReason::JumpTableAmbiguousBound);
     }
     if count > u64::from(MAX_TABLE_ENTRIES) {
+        *limit = Some(CfgResource::TableEntries);
         return Err(UnresolvedReason::JumpTableTooLarge);
     }
     Ok(RunBound {

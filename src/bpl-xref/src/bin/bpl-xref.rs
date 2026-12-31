@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bpl_xref::analysis::{Analysis, AnalysisError};
-use bpl_xref::case::{CaseError, exhaustion_text, parse_site, run_case};
+use bpl_xref::case::{CaseError, exhaustion_kind_text, exhaustion_text, parse_site, run_case};
 use bpl_xref::vcall::{Assumptions, Cut, VcallError, VcallOptions, VcallReport, run_vcall};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CommandError, DfmCommandError, DfmOptions, DfmReport,
@@ -1325,7 +1325,7 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Ans
     answer.tables(&analysis.tables_read())?;
     if let Some((site, cause)) = report.cut_short_at {
         answer.missing(format_args!(
-            "bpl-xref: case: {} of {} sites whose flow a limit cut short before their table (limit {}, first at site 0x{:08x})",
+            "bpl-xref: case: {} of {} sites whose flow or table a limit cut short (limit {}, first at site 0x{:08x})",
             report.cut_short,
             report.distinct,
             exhaustion_text(cause),
@@ -1334,19 +1334,19 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Ans
     }
     if let Some((site, cause)) = report.stopped_at.filter(|_| report.not_analyzed > 0) {
         answer.missing(format_args!(
-            "bpl-xref: case: {} of {} sites not analyzed (budget {}, stopped at site 0x{:08x})",
+            "bpl-xref: case: {} of {} sites not analyzed ({}, stopped at site 0x{:08x})",
             report.not_analyzed,
             report.distinct,
-            exhaustion_text(cause),
+            exhaustion_kind_text(cause),
             site.0
         ))?;
     }
     if let Some(cause) = report.unchecked_cause {
         answer.missing(format_args!(
-            "bpl-xref: case: {} of {} sites not checked (budget {})",
+            "bpl-xref: case: {} of {} sites not checked ({})",
             report.unchecked,
             report.distinct,
-            exhaustion_text(cause)
+            exhaustion_kind_text(cause)
         ))?;
     }
     Ok(answer)

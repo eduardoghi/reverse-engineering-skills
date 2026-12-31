@@ -27,6 +27,7 @@ use crate::{PeView, Va};
 
 const FLOW_SLOT_BYTES: u64 = size_of::<Flow>() as u64;
 const KEY_SLOT_BYTES: u64 = size_of::<FlowKey>() as u64;
+const REFUSAL_SLOT_BYTES: u64 = size_of::<Refusal>() as u64;
 const FACT_SLOT_BYTES: u64 = size_of::<Option<Solution>>() as u64;
 const BOUNDS_SLOT_BYTES: u64 = size_of::<Vec<RegionBound>>() as u64;
 /// Linear lookup over at most `FLOW_CACHE_ENTRIES` keys and the LRU move.
@@ -86,6 +87,21 @@ enum AdminVec {
     Refusals,
 }
 
+/// The key of a refused extension, field by field so that the limit fits in its
+/// size, and the limit that refused it.
+struct Refusal {
+    image_id: ImageId,
+    start: Va,
+    options: FlowOptions,
+    limit: Option<CfgResource>,
+}
+
+impl Refusal {
+    fn is_of(&self, key: &FlowKey) -> bool {
+        self.start == key.start && self.image_id == key.image_id && self.options == key.options
+    }
+}
+
 pub struct FlowCache {
     /// Least recently used first.
     entries: Vec<Flow>,
@@ -97,9 +113,12 @@ pub struct FlowCache {
     /// then on.
     bounds: Vec<Vec<RegionBound>>,
     recent_evictions: VecDeque<FlowKey>,
-    /// Keys whose extension was refused by its rules, never by a quota, and
-    /// left no flow. Forgetting one only costs its construction again.
-    refusals: VecDeque<FlowKey>,
+    /// Extensions refused by their rules or by a limit that no budget changes,
+    /// never by a quota, that left no flow. Forgetting one only costs its
+    /// construction again.
+    refusals: VecDeque<Refusal>,
+    /// The one of the last answer ([`FlowCache::extension_limit`]).
+    extension_limit: Option<CfgResource>,
     scratch: Option<Flow>,
     scratch_bounds: Vec<RegionBound>,
     scratch_bytes: u64,
@@ -116,6 +135,7 @@ impl FlowCache {
             bounds: Vec::new(),
             recent_evictions: VecDeque::new(),
             refusals: VecDeque::new(),
+            extension_limit: None,
             scratch: None,
             scratch_bounds: Vec::new(),
             scratch_bytes: 0,
@@ -220,7 +240,7 @@ impl FlowCache {
             + history
             + self.facts.capacity() as u64 * FACT_SLOT_BYTES
             + self.bounds.capacity() as u64 * BOUNDS_SLOT_BYTES
-            + self.refusals.capacity() as u64 * KEY_SLOT_BYTES
+            + self.refusals.capacity() as u64 * REFUSAL_SLOT_BYTES
     }
 
     fn bind_or_check(&mut self, budget: &CfgBudget<'_>) -> Result<(), CfgError> {
@@ -318,7 +338,7 @@ impl FlowCache {
                 self.refusals.capacity(),
                 self.refusals.is_empty(),
                 RECENT_EVICTIONS,
-                KEY_SLOT_BYTES,
+                REFUSAL_SLOT_BYTES,
             ),
         };
         if capacity >= slots {
@@ -422,6 +442,7 @@ impl FlowCache {
             start,
             options,
         };
+        self.extension_limit = None;
         let slot = if options.extend {
             self.fetch_extended(image, index, imports, key, budget, contest)?
         } else {
@@ -434,6 +455,12 @@ impl FlowCache {
                 self.bounds.last().map_or(&[], Vec::as_slice),
             ),
         })
+    }
+
+    /// The limit that the last flow asked for came to in its extension, when that
+    /// refused it. A higher one could give the flow its bounds.
+    pub fn extension_limit(&self) -> Option<CfgResource> {
+        self.extension_limit
     }
 
     /// Lookup and LRU update, paid before they run. Without that work the
@@ -512,8 +539,9 @@ impl FlowCache {
         }
         self.stats.misses += 1;
         self.release_scratch(budget);
-        if self.refusals.contains(&key) {
+        if let Some(refusal) = self.refusals.iter().find(|refusal| refusal.is_of(&key)) {
             self.stats.extensions.remembered += 1;
+            self.extension_limit = refusal.limit;
         } else {
             let before = budget.session_work();
             let (mut flow, extension) = self.build(image, index, imports, key, budget)?;
@@ -533,6 +561,10 @@ impl FlowCache {
             if ended != Ended::Refused {
                 return Ok(self.store(flow, extension.bounds, budget));
             }
+            self.extension_limit = extension.limit.or(match flow.status {
+                FlowStatus::Partial(PartialReason::Resource(resource)) => Some(resource),
+                _ => None,
+            });
             if flow.blocks.is_empty() {
                 self.remember(key, budget);
             } else {
@@ -637,7 +669,12 @@ impl FlowCache {
         if self.refusals.len() >= RECENT_EVICTIONS {
             self.refusals.pop_front();
         }
-        self.refusals.push_back(key);
+        self.refusals.push_back(Refusal {
+            image_id: key.image_id,
+            start: key.start,
+            options: key.options,
+            limit: self.extension_limit,
+        });
     }
 
     /// Whether the cache holds the flow of `key`.

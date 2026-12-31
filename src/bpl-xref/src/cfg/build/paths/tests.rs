@@ -289,6 +289,8 @@ struct Small {
     paid: usize,
     /// The payment that is refused.
     refuses: Option<usize>,
+    /// The ceiling that ended the last search.
+    ended: Option<Ceiling>,
     /// A node that something besides its edges may enter.
     unseen: Option<u32>,
 }
@@ -342,6 +344,7 @@ impl Small {
             ops,
             paid: 0,
             refuses: None,
+            ended: None,
             unseen: None,
         }
     }
@@ -363,6 +366,7 @@ impl Small {
     fn bound(&mut self, limits: Limits) -> Option<Bound> {
         let site = self.site();
         self.paid = 0;
+        self.ended = None;
         let Ok(bound) = bound(self, site, 0, WORD, limits);
         bound
     }
@@ -469,6 +473,10 @@ impl Small {
 impl Host for Small {
     type Stop = Infallible;
 
+    fn ended(&mut self, ceiling: Ceiling) {
+        self.ended = Some(ceiling);
+    }
+
     fn entry(&mut self, node: u32) -> Result<Option<Entry>, Infallible> {
         Ok(Some(match node {
             0 => Entry::Unseen,
@@ -528,6 +536,7 @@ impl Host for Small {
                         }
                         When::Above => return Ok(Step::Above),
                         When::Unknown => return Ok(Step::Unknown),
+                        When::Full => return Ok(Step::Ended(Ceiling::Facts)),
                     }
                 }
                 return Ok(Step::Next(edges));
@@ -665,16 +674,20 @@ fn a_ceiling_admits_what_it_says_and_one_less_refuses() {
         ..LIMITS
     };
     assert_eq!(recorded(&diamond().bound(exact).unwrap()), 0b11_1111);
-    let less: [fn(&mut Limits); 4] = [
-        |limits| limits.nodes -= 1,
-        |limits| limits.steps -= 1,
-        |limits| limits.states -= 1,
-        |limits| limits.entries -= 1,
-    ];
-    for less in less {
+    let less = |change: fn(&mut Limits)| {
         let mut limits = exact;
-        less(&mut limits);
-        assert!(diamond().bound(limits).is_none(), "{limits:?}");
+        change(&mut limits);
+        limits
+    };
+    for (ceiling, limits) in [
+        (Ceiling::Nodes, less(|limits| limits.nodes -= 1)),
+        (Ceiling::Steps, less(|limits| limits.steps -= 1)),
+        (Ceiling::States, less(|limits| limits.states -= 1)),
+        (Ceiling::Entries, less(|limits| limits.entries -= 1)),
+    ] {
+        let mut program = diamond();
+        assert!(program.bound(limits).is_none(), "{limits:?}");
+        assert_eq!(program.ended, Some(ceiling));
     }
     // The values 0 and 2 come before the 1 that joins them.
     let mut program = Small::new(&[
@@ -690,7 +703,53 @@ fn a_ceiling_admits_what_it_says_and_one_less_refuses() {
     ]);
     let runs = |runs| Limits { runs, ..LIMITS };
     assert_eq!(recorded(&program.bound(runs(2)).unwrap()), 0b111);
+    assert_eq!(program.ended, None);
     assert!(program.bound(runs(1)).is_none());
+    assert_eq!(program.ended, Some(Ceiling::Runs));
+}
+
+/// What refuses a bound for what the code does is no ceiling, and neither are the
+/// values of a jump that no table of the address space could have.
+#[test]
+fn a_refusal_of_the_code_names_no_ceiling() {
+    let limits = Limits {
+        entries: 2,
+        ..LIMITS
+    };
+    let refused = |ops: &[Op]| {
+        let mut program = Small::new(ops);
+        assert!(program.bound(limits).is_none());
+        program.ended
+    };
+    let guarded = |last| {
+        refused(&[
+            Op::Compare(last),
+            Op::Branch(Condition::Above, OUT),
+            Op::Site,
+            Op::Stop,
+        ])
+    };
+    assert_eq!(guarded(limits.entries), Some(Ceiling::Entries));
+    assert_eq!(guarded(WORD.size() / 4 - 1), Some(Ceiling::Entries));
+    assert_eq!(guarded(WORD.size() / 4), None);
+    // A load after the test, no test and a hole.
+    let loaded = [
+        Op::Compare(5),
+        Op::Branch(Condition::Above, OUT),
+        Op::Load,
+        Op::Site,
+        Op::Stop,
+    ];
+    assert_eq!(refused(&loaded), None);
+    assert_eq!(refused(&[Op::Site]), None);
+    let holed = [
+        Op::Branch(Condition::Below, 3),
+        Op::Set(0),
+        Op::Jump(4),
+        Op::Set(2),
+        Op::Site,
+    ];
+    assert_eq!(refused(&holed), None);
 }
 
 #[test]
@@ -732,7 +791,7 @@ fn a_path_remembers_so_many_fields_and_no_more() {
         state.compare(0, 1, 32, false);
         let next = state.when(Condition::NotEqual);
         if field == MAX_FACTS {
-            assert!(matches!(next, When::Unknown));
+            assert!(matches!(next, When::Full));
         } else {
             let When::States(states) = next else {
                 panic!("{field}");

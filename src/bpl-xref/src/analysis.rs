@@ -677,6 +677,14 @@ impl<'a, 'p> Analysis<'a, 'p> {
         )
     }
 
+    /// Whether every start before `va` in its section is farther than a flow
+    /// goes, so that none was examined and one could hold the address.
+    pub(crate) fn past_every_span(&mut self, va: Va) -> Result<bool, Error> {
+        self.prepare_locator()?;
+        self.funds.budget().work(LEFT_OUT_WORK)?;
+        Ok(self.locator()?.past_every_span(va))
+    }
+
     /// Whether the first examination of `va`, which no start holds, left out
     /// one that only a call or a jump gives.
     pub(crate) fn leaves_a_called_start(&mut self, va: Va) -> Result<bool, Error> {
@@ -1001,11 +1009,14 @@ impl<'a, 'p> Analysis<'a, 'p> {
             }
             for (&answer, positions) in answers.iter().zip(waiting.by_ref()) {
                 match answer {
-                    Again::Nothing { extendable: false } => {}
-                    Again::Nothing { extendable: true } => {
+                    Again::Nothing {
+                        extendable: false,
+                        limit: None,
+                    } => {}
+                    Again::Nothing { extendable, limit } => {
                         for &(_, at) in positions {
                             let claim = &mut claims.claims[at as usize];
-                            *claim = claim.extendable();
+                            *claim = claim.read(extendable, limit);
                         }
                     }
                     Again::Cut(cause) => cut_address(claims, positions, cause),

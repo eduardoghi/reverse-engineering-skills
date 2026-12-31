@@ -113,7 +113,8 @@ fn quota_of(error: &AnalysisError) -> Option<Exhaustion> {
 }
 
 /// What [`super::answer_sites`] does for the sites at `positions`, over the
-/// extended flows. A site gets a map or the quota that stopped the work. When
+/// extended flows. A site gets a map or the quota that stopped the work, or the
+/// limit that refused an extension ([`AddressClaim::limit`]). When
 /// no exact flow gives it a map it gets nothing, or, if its map was read from
 /// the bytes and names no flow, what the ones that hold the jump say
 /// ([`without_a_map`]). `pending` holds, for each map whose arithmetic a flow
@@ -238,6 +239,8 @@ fn answers(
             } else {
                 owner_map(claim, &mut group).map(Ok)
             };
+            // A flow that came to a limit could give the map under a higher one.
+            let map = map.or_else(|| claim.limit.map(Err));
             let owner = || &first[order[picked[jump]]].owner;
             let without = match (&map, turn) {
                 // A map that already names the flows that give none keeps them.

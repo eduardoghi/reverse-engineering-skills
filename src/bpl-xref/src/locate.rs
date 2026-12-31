@@ -367,10 +367,22 @@ pub(crate) enum Again<S> {
     /// ([`AddressClaim::adds_an_owner`]).
     Owner(AddressClaim<S>),
     /// It adds none, and had nothing left to look at or nothing to find.
-    /// `extendable` when some flow that it read refused a table for its bound.
-    Nothing { extendable: bool },
+    /// `extendable` when some flow that it read refused a table for its bound,
+    /// and `limit` is the first one that no budget changes that cut one short.
+    Nothing {
+        extendable: bool,
+        limit: Option<Exhaustion>,
+    },
     /// A quota kept it from being made whole, so an owner may be hidden.
     Cut(Exhaustion),
+}
+
+/// What the second examination of an address says besides its owner.
+enum Told {
+    Cut(Exhaustion),
+    /// It gives no owner. Whether some flow that it read refused a table for its
+    /// bound, and the first limit that cut one short ([`Seen::limit`]).
+    Nothing(bool, Option<Exhaustion>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -405,6 +417,9 @@ struct Seen {
     extendable: bool,
     /// The refused extension of the flow holds the jump at the address.
     contested: bool,
+    /// The first limit that no budget changes that cut the flow short or refused
+    /// its extension.
+    limit: Option<CfgResource>,
     fact: Fact,
     /// The operand field that starts at the address inside the instruction
     /// that holds it, for the claims of operand sites.
@@ -423,6 +438,7 @@ fn unseen() -> Seen {
         open: None,
         extendable: false,
         contested: false,
+        limit: None,
         fact: Fact::Pending,
         operand: None,
     }
@@ -1114,8 +1130,10 @@ impl<'a> Locator<'a> {
         }
         let mut members: Vec<Member> = Vec::with_capacity(queries.len() * MAX_CANDIDATES);
         let mut offsets: Vec<u32> = Vec::with_capacity(queries.len());
-        let nothing = |extendable| Again::Nothing { extendable };
-        answers.extend(queries.iter().map(|_| nothing(false)));
+        answers.extend(queries.iter().map(|_| Again::Nothing {
+            extendable: false,
+            limit: None,
+        }));
         let again = self.second_examination(
             cache,
             budget,
@@ -1123,7 +1141,12 @@ impl<'a> Locator<'a> {
             &mut members,
             &mut offsets,
             reserved,
-            &mut |at, cut| answers[at] = cut.map_or(nothing(true), Again::Cut),
+            &mut |at, told| {
+                answers[at] = match told {
+                    Told::Cut(cause) => Again::Cut(cause),
+                    Told::Nothing(extendable, limit) => Again::Nothing { extendable, limit },
+                };
+            },
         )?;
         members.clear();
         for (number, item) in firsts.iter_mut().enumerate() {
@@ -1249,6 +1272,19 @@ impl<'a> Locator<'a> {
     /// candidate of the first one holds it.
     pub(crate) fn has_left_out(&self, va: Va) -> bool {
         self.second_candidates(va).1 > 0
+    }
+
+    /// Whether the starts before `va` in its section are all out of the span.
+    pub(crate) fn past_every_span(&self, va: Va) -> bool {
+        let Place::Code { section, .. } = self.place(va) else {
+            return false;
+        };
+        let section = self.image.sections().get(section);
+        let first = section.and_then(|section| self.image.rva_to_va(section.rva));
+        self.index.previous_start(va).is_some_and(|start| {
+            first.is_some_and(|first| start.va >= first)
+                && va.0 - start.va.0 >= u64::from(FlowOptions::LOCATE.max_span)
+        })
     }
 
     /// Whether only a call or a jump gives one of those starts.
@@ -1565,7 +1601,7 @@ impl<'a> Locator<'a> {
         members: &mut Vec<Member>,
         offsets: &mut Vec<u32>,
         distinct_bytes: &mut u64,
-        told: &mut dyn FnMut(usize, Option<Exhaustion>),
+        told: &mut dyn FnMut(usize, Told),
     ) -> std::result::Result<Vec<Planned>, CfgError> {
         let unowned = || {
             planned
@@ -1581,7 +1617,7 @@ impl<'a> Locator<'a> {
         }
         if budget.parent_mut().work(search).is_err() {
             let cause = Exhaustion::Cfg(CfgResource::ParentWork);
-            unowned().for_each(|(at, _)| told(at, Some(cause)));
+            unowned().for_each(|(at, _)| told(at, Told::Cut(cause)));
             return Ok(Vec::new());
         }
         // The observations, and the positions that count against the ceiling.
@@ -1590,7 +1626,7 @@ impl<'a> Locator<'a> {
             .saturating_add((MAX_BATCH_FLOWS * size_of::<u32>()) as u64);
         if let Err(stop) = budget.reserve_temp(bytes) {
             let cause = Exhaustion::Cfg(stop.resource());
-            unowned().for_each(|(at, _)| told(at, Some(cause)));
+            unowned().for_each(|(at, _)| told(at, Told::Cut(cause)));
             return Ok(Vec::new());
         }
         *distinct_bytes = distinct_bytes.saturating_add(bytes);
@@ -1618,7 +1654,7 @@ impl<'a> Locator<'a> {
                 continue;
             }
             if let Err(stop) = budget.charge_work(PLAN_WORK, WorkKind::Query) {
-                told(at, Some(Exhaustion::Cfg(stop.resource())));
+                told(at, Told::Cut(Exhaustion::Cfg(stop.resource())));
                 continue;
             }
             let positions = &positions[..usize::from(found)];
@@ -1627,7 +1663,7 @@ impl<'a> Locator<'a> {
                 .filter(|position| counted.binary_search(position).is_err())
                 .count();
             if counted.len() + new > MAX_BATCH_FLOWS {
-                told(at, Some(Exhaustion::BatchFlows));
+                told(at, Told::Cut(Exhaustion::BatchFlows));
                 continue;
             }
             for &position in positions {
@@ -1648,11 +1684,16 @@ impl<'a> Locator<'a> {
             Err(error) => return Err(error),
         };
         for item in &again {
-            let cut = item.quota_cut(stopped);
-            if (cut.is_some() || item.seen().iter().any(|seen| seen.extendable))
-                && let Ok(at) = planned.binary_search_by_key(&item.va, |other| other.va)
-            {
-                told(at, cut);
+            let seen = || item.seen().iter();
+            let says = match item.quota_cut(stopped) {
+                Some(cause) => Told::Cut(cause),
+                None => {
+                    let limit = seen().find_map(|seen| seen.limit).map(Exhaustion::Cfg);
+                    Told::Nothing(seen().any(|seen| seen.extendable), limit)
+                }
+            };
+            if let Ok(at) = planned.binary_search_by_key(&item.va, |other| other.va) {
+                told(at, says);
             }
         }
         again.retain(Planned::answers_for_itself);
@@ -1703,6 +1744,13 @@ impl<'a> Locator<'a> {
                     .take_while(|member| member.position == position)
                     .count();
             self.observe_flow(cache, budget, planned, &members[group..end], offsets)?;
+            if let Some(limit) = cache.extension_limit() {
+                for member in &members[group..end] {
+                    let item = &mut planned[member.planned as usize];
+                    let seen = &mut item.seen[usize::from(member.slot)];
+                    seen.limit.get_or_insert(limit);
+                }
+            }
             group = end;
         }
         Ok(())
@@ -1763,8 +1811,27 @@ impl<'a> Locator<'a> {
         // Read with the references that the reliability already paid for.
         let mut open = None;
         let mut lacks_bound = false;
+        // A flow reads nothing before its start under any limit, so only a
+        // successor at the end of the span is cut by it. The status has only the
+        // first cause, and names the span for the ones before the start too.
+        let mut limit = claim::fixed_limit(flow.status).filter(|&limit| limit != CfgResource::Span);
         if charged.is_ok() {
+            let span_end = flow.key.start.0 - base + u64::from(flow.key.options.max_span);
             for edge in &flow.unresolved {
+                let past = match edge.reason {
+                    UnresolvedReason::OutsideSpan => u64::from(edge.target_rva) >= span_end,
+                    // An instruction that crosses the end.
+                    UnresolvedReason::InvalidInstruction => {
+                        (span_end - 14..span_end).contains(&u64::from(edge.target_rva))
+                    }
+                    _ => false,
+                };
+                if past {
+                    limit.get_or_insert(CfgResource::Span);
+                }
+                if let Some(refused) = edge.reason.limit() {
+                    limit.get_or_insert(refused);
+                }
                 if claim::opens(edge.reason) {
                     open.get_or_insert(edge.reason);
                 }
@@ -1779,6 +1846,7 @@ impl<'a> Locator<'a> {
             seen.reliability = reliability;
             seen.open = open;
             seen.extendable = extendable;
+            seen.limit = limit;
             seen.fact = fact;
             seen.operand = operand;
         };
@@ -2070,7 +2138,9 @@ fn shared_quota(resource: CfgResource) -> bool {
         | CfgResource::SingleFlow
         | CfgResource::RecoveryRounds
         | CfgResource::ExceptionDepth
-        | CfgResource::Dataflow => false,
+        | CfgResource::Dataflow
+        | CfgResource::BoundSearch
+        | CfgResource::TableEntries => false,
     }
 }
 
@@ -2250,6 +2320,7 @@ fn with_evidence<T>(
         open: None,
         extendable: false,
         contested: false,
+        limit: None,
         says: Says::NotCovered,
         operand: None,
     }; 2 * MAX_CANDIDATES];
@@ -2270,6 +2341,7 @@ fn with_evidence<T>(
             open: seen.open,
             extendable: seen.extendable,
             contested: seen.contested,
+            limit: seen.limit,
             says,
             operand: seen.operand,
         };
@@ -2390,6 +2462,7 @@ mod tests {
             operand: None,
             extendable: false,
             contested: false,
+            limit: None,
         };
         let mut item = Planned {
             va: Va(0x40_1010),
@@ -2417,6 +2490,7 @@ mod tests {
                 operand: None,
                 extendable: false,
                 contested: false,
+                limit: None,
             };
         }
         item

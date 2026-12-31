@@ -415,7 +415,7 @@ impl Builder<'_, '_, '_> {
     ) -> Result<Option<(StructureState, Resolution, Ended)>, CfgStop> {
         let mut state = self.intersect(settled, settled)?;
         let mut grown = None;
-        let mut left = Ok(Extended::Refused);
+        let mut left = Ok(Extended::Grew);
         for round in rounds + 1..=MAX_RECOVERY_ROUNDS {
             self.metrics.recovery_rounds = round;
             left = self.extension_round(settled, first, &mut state, &mut grown, decoder, kind);
@@ -425,6 +425,10 @@ impl Builder<'_, '_, '_> {
         }
         let ended = match left {
             Ok(Extended::Settled) => Ended::Accepted,
+            Ok(Extended::Grew) => {
+                self.come_to(CfgResource::RecoveryRounds);
+                Ended::Refused
+            }
             _ => Ended::Refused,
         };
         if let Some(resolution) = grown {

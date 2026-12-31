@@ -55,6 +55,12 @@
 //! so a smaller budget only turns answers into that line, or the arithmetic of
 //! a map into unknown.
 //!
+//! A limit that no budget changes ([`crate::claim::is_fixed`]) is told too. A
+//! site that nothing gives a map, after the limit ended the search for a bound
+//! or the flow of a start near the site, is `not analyzed` with its name. A map
+//! and a refusal that no bound would change stay, and [`CaseReport::cut_short`]
+//! or [`CaseReport::unchecked`] counts the ones that the limit leaves in doubt.
+//!
 //! The arithmetic on the selector right before the comparison is listed as
 //! the Python reference lists it. In a flow it is read from the block of the
 //! comparison, so it dominates the comparison, and it is unknown when the
@@ -117,7 +123,9 @@ use crate::cfg::{
     OverlapResolution, PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedEdge,
     UnresolvedReason, Visit, WorkKind, run_bound, run_table, search_work, table_form,
 };
-use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
+use crate::claim::{
+    AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause, is_fixed,
+};
 use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
 use crate::locate::{Coverage, Exhaustion, Place};
@@ -184,8 +192,8 @@ pub enum FromBytes {
     /// No owner was found for the jump. `nearest` is the nearest candidate
     /// start, not checked to reach it.
     Uncovered { nearest: Option<Va> },
-    /// The quota `cause` kept the flow of a function from answering, so that
-    /// nothing says that none covers the jump.
+    /// The quota or the limit `cause` kept the flow of a function from
+    /// answering, so that nothing says that none covers the jump.
     Cut {
         cause: Exhaustion,
         nearest: Option<Va>,
@@ -214,7 +222,7 @@ fn without_map(answer: &CaseOutcome) -> Option<FromBytes> {
         } => Some(FromBytes::NoMap {
             start,
             refusal: Some(reason),
-            limit: weakness.and_then(|weakness| weakness.limit()),
+            limit: weakness.and_then(limit_behind).or(limit_of(reason)),
         }),
         CaseOutcome::NotHeld { start } | CaseOutcome::Inside { start, .. } => {
             Some(FromBytes::NoMap {
@@ -395,7 +403,9 @@ pub enum CaseOutcome {
     },
     /// A quota stopped the work for the address, refused a candidate or
     /// weakened the flow of one ([`AddressClaim::weakened`]), so a larger
-    /// budget could give another answer.
+    /// budget could give another answer. Or a limit that no budget changes
+    /// ([`is_fixed`]) ended the search for the bound of a table or the flow of a
+    /// start near the address.
     NotAnalyzed(Exhaustion),
     /// The address is in no executable code with file bytes.
     NotCode(Place),
@@ -413,8 +423,54 @@ impl CaseOutcome {
                 | Self::NotHeld { .. }
                 | Self::OwnersDisagree { .. }
                 | Self::NotRecovered { .. }
-        )
+        ) || self.at_a_limit()
     }
+
+    /// Whether only a limit of the search for a bound kept the site from a map.
+    /// Another flow may still answer, as after a refusal.
+    fn at_a_limit(&self) -> bool {
+        matches!(self, Self::NotAnalyzed(cause) if is_fixed(*cause))
+    }
+
+    /// Whether the answer rests on no flow giving a map there, so that a flow that
+    /// a limit cut short leaves it open. A map that already says what kept a flow
+    /// from answering stays.
+    fn cut_by_a_limit(&self) -> bool {
+        match self {
+            Self::Map(map) => matches!(
+                map.evidence,
+                CaseEvidence::Unanchored {
+                    why: FromBytes::Uncovered { .. } | FromBytes::NoMap { limit: None, .. }
+                }
+            ),
+            _ => self.lacks_a_map() && !self.at_a_limit() && !self.stands_at_a_limit(),
+        }
+    }
+
+    /// Whether the refusal of the table stays when a limit cut short a flow that
+    /// could reach the site. No bound would change it, or its line has the limit
+    /// of its own flow.
+    fn stands_at_a_limit(&self) -> bool {
+        match *self {
+            Self::Refused {
+                reason, weakness, ..
+            } => !reason.lacks_bound() || weakness.and_then(limit_behind).is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// The limit that refuses a table with `reason`.
+fn limit_of(reason: UnresolvedReason) -> Option<Exhaustion> {
+    reason.limit().map(Exhaustion::Cfg)
+}
+
+/// The limit behind a weak flow, or behind the table that left its path open.
+fn limit_behind(weakness: Weakness) -> Option<Exhaustion> {
+    weakness.limit().or(match weakness {
+        Weakness::OpenPath { edge: Some(edge) } => limit_of(edge),
+        _ => None,
+    })
 }
 
 /// Answers for the sites of one query. A site asked more than once has one
@@ -425,7 +481,7 @@ pub struct CaseReport {
     answers: Vec<Option<CaseOutcome>>,
     /// The place in `answers` of each site asked.
     places: Vec<usize>,
-    /// Distinct sites, and those that a quota stopped.
+    /// Distinct sites, and those that a quota or a limit stopped.
     pub distinct: u64,
     pub not_analyzed: u64,
     /// Where a quota stopped the work and which. The claims stop first, in
@@ -439,9 +495,10 @@ pub struct CaseReport {
     /// answered again, and the quota of the first.
     pub unchecked: u64,
     pub unchecked_cause: Option<Exhaustion>,
-    /// Distinct sites whose table was refused in a flow that a limit cut
-    /// short, so the refusal is not proven, with the first of them. A site
-    /// keeps counting when a map read from the bytes answers it.
+    /// Distinct sites whose map or refusal comes from a flow that a limit cut
+    /// short, so it is not proven, or whose table a limit refused, with the
+    /// first of them. A site keeps counting when a map read from the bytes
+    /// answers it.
     pub cut_short: u64,
     pub cut_short_at: Option<(Va, Exhaustion)>,
 }
@@ -603,8 +660,8 @@ type Text<'t, 'a, 'b> = dyn FnMut(&mut Analysis<'a, 'b>, usize, &CaseOutcome, &m
 /// Maps that have less than they could, and the quota of the first.
 type Unchecked = Option<(u64, Exhaustion)>;
 
-/// What a quota that keeps a site from being answered again does to its
-/// answer. A map states something, so it stays and is counted, and one that no
+/// What a quota or a limit that keeps a site from being answered again does to
+/// its answer. A map states something, so it stays and is counted, and one that no
 /// owner was found for names the quota instead. An answer that found no map in
 /// the flows gives way, since the flow of another start or an extended one could
 /// give it. The others are facts of the bytes at the site or of an exact flow
@@ -612,10 +669,22 @@ type Unchecked = Option<(u64, Exhaustion)>;
 fn cut(outcome: &mut Option<CaseOutcome>, cause: Exhaustion, unchecked: &mut Unchecked) {
     match outcome {
         Some(CaseOutcome::Map(map)) => {
-            if let CaseEvidence::Unanchored { why } = &mut map.evidence
-                && let FromBytes::Uncovered { nearest } = *why
-            {
-                *why = FromBytes::Cut { cause, nearest };
+            if let CaseEvidence::Unanchored { why } = &mut map.evidence {
+                match why {
+                    FromBytes::Uncovered { nearest } => {
+                        *why = FromBytes::Cut {
+                            cause,
+                            nearest: *nearest,
+                        };
+                    }
+                    // Its line has the limit, and the count of the ones that a
+                    // limit cut short has the site.
+                    FromBytes::NoMap { limit, .. } if is_fixed(cause) => {
+                        limit.get_or_insert(cause);
+                        return;
+                    }
+                    _ => {}
+                }
             }
             unchecked.get_or_insert((0, cause)).0 += 1;
         }
@@ -703,7 +772,7 @@ fn answer_again<'a, 'b>(
     for position in positions() {
         // The bytes may give a map to a site that a quota stopped, which an
         // answer without one would not replace.
-        if matches!(distinct[position], Some(CaseOutcome::NotAnalyzed(_)))
+        if matches!(distinct[position], Some(CaseOutcome::NotAnalyzed(cause)) if !is_fixed(cause))
             && !matches!(again[position], Some(CaseOutcome::Map(_)))
         {
             again[position] = None;
@@ -732,7 +801,10 @@ fn answer_again<'a, 'b>(
             continue;
         }
         if let Some(CaseOutcome::NotAnalyzed(cause)) = again[position] {
-            cut(&mut distinct[position], cause, unchecked);
+            let first = distinct[position].as_ref();
+            if !(is_fixed(cause) && first.is_some_and(CaseOutcome::stands_at_a_limit)) {
+                cut(&mut distinct[position], cause, unchecked);
+            }
             again[position] = None;
             continue;
         }
@@ -992,6 +1064,24 @@ fn answers_of<'a, 'b>(
             )?;
         }
     }
+    // A limit that no budget changes that cut short a flow near the site. A
+    // higher one could show that the flow reaches it.
+    for (outcome, &at) in distinct.iter_mut().zip(&order) {
+        if !outcome.as_ref().is_some_and(CaseOutcome::cut_by_a_limit) {
+            continue;
+        }
+        let claim = &claims.claims[at];
+        let alone = matches!(claim.owner, OwnerClaim::NotRecovered { examined: 0, .. });
+        let limit = match claim.limit {
+            None if alone && analysis.past_every_span(sites[at])? => {
+                Some(Exhaustion::Cfg(CfgResource::Span))
+            }
+            limit => limit,
+        };
+        if let Some(cause) = limit {
+            cut(outcome, cause, &mut unchecked);
+        }
+    }
     // Without room for that text there is no second examination nor second
     // pass, and the part that still prints may not deny that code covers an
     // address that none looked at again, nor a map that the pass could give.
@@ -1015,16 +1105,16 @@ fn answers_of<'a, 'b>(
                 stopped_at.get_or_insert((sites[at], *cause));
                 None
             }
-            Some(CaseOutcome::Refused { weakness, .. }) => {
-                weakness.and_then(|weakness| weakness.limit())
-            }
-            Some(CaseOutcome::Map(CaseMap {
-                evidence:
-                    CaseEvidence::Unanchored {
-                        why: FromBytes::NoMap { limit, .. },
-                    },
-                ..
-            })) => *limit,
+            Some(CaseOutcome::Refused {
+                reason, weakness, ..
+            }) => weakness.and_then(limit_behind).or(limit_of(*reason)),
+            Some(CaseOutcome::Map(map)) => match map.evidence {
+                CaseEvidence::Unanchored {
+                    why: FromBytes::NoMap { limit, .. },
+                } => limit,
+                CaseEvidence::PartialFlow { weakness, .. } => limit_behind(weakness),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(cause) = limit {
@@ -1208,6 +1298,7 @@ fn prepare(
                 Unanchored::Map(map) => CaseOutcome::Map(*map),
                 Unanchored::NoBound => CaseOutcome::NoBound,
                 Unanchored::Unsettled => CaseOutcome::NotRecovered { nearest },
+                Unanchored::AtALimit(limit) => CaseOutcome::NotAnalyzed(Exhaustion::Cfg(limit)),
             }));
         }
         OwnerClaim::NotCode(_) | OwnerClaim::NotAnalyzed { .. } => unreachable!(),
@@ -1828,6 +1919,8 @@ fn falls_into_with_step(
 struct Run {
     instructions: Vec<Instruction>,
     bound: Result<RunBound, UnresolvedReason>,
+    /// The limit that kept a bound from it.
+    limit: Option<CfgResource>,
 }
 
 /// What the bytes before a jump without an owner give.
@@ -1837,6 +1930,8 @@ enum Unanchored {
     NoBound,
     /// The runs disagree, or refuse the bound or the table they find.
     Unsettled,
+    /// None finds a bound, one of them for this limit.
+    AtALimit(CfgResource),
 }
 
 /// The map read from the bytes before `site`, for which no owner was found.
@@ -1868,6 +1963,9 @@ fn unanchored(
         .iter()
         .find_map(|run| Some((run, *run.bound.as_ref().ok()?)))
     else {
+        if let Some(limit) = runs.iter().find_map(|run| run.limit) {
+            return Ok(Unanchored::AtALimit(limit));
+        }
         let none = runs
             .iter()
             .all(|run| run.bound == Err(UnresolvedReason::JumpTableNoBound));
@@ -2018,7 +2116,8 @@ fn decode_runs(
             // The walk back from the jump reads each instruction once.
             let steps = (instructions.len() as u64).saturating_mul(RUN_STEP_WORK);
             cfg.charge_work(steps, WorkKind::Query)?;
-            let bound = run_bound(&instructions);
+            let mut limit = None;
+            let bound = run_bound(&instructions, &mut limit);
             if runs.len() == runs.capacity() {
                 let next = (runs.capacity() * 2).max(8);
                 cfg.parent_mut()
@@ -2028,6 +2127,7 @@ fn decode_runs(
             runs.push(Run {
                 instructions,
                 bound,
+                limit,
             });
         }
     }
@@ -2134,12 +2234,18 @@ pub fn gap_text(gap: Gap) -> String {
     }
 }
 
-/// Name of the quota that stopped the work.
+/// Name of the quota or the limit that stopped the work.
 pub fn exhaustion_text(cause: Exhaustion) -> String {
     match cause {
         Exhaustion::Cfg(resource) => format!("{resource:?}"),
         Exhaustion::BatchFlows => "BatchFlows".to_owned(),
     }
+}
+
+/// [`exhaustion_text`] after what it is, a limit when no budget changes it.
+pub fn exhaustion_kind_text(cause: Exhaustion) -> String {
+    let kind = if is_fixed(cause) { "limit" } else { "budget" };
+    format!("{kind} {}", exhaustion_text(cause))
 }
 
 /// Prints the answer for each site, `(argument, address)`, in order, as the
@@ -2341,6 +2447,10 @@ fn write_outcome<W: Write>(
             )?,
             None => writeln!(out, "{argument}: no owner was found for this address")?,
         },
+        CaseOutcome::NotAnalyzed(cause) if is_fixed(*cause) => {
+            let limit = exhaustion_kind_text(*cause);
+            writeln!(out, "{argument}: not analyzed ({limit})")?;
+        }
         CaseOutcome::NotAnalyzed(_) => {
             writeln!(out, "{argument}: not analyzed (work budget)")?;
         }
@@ -2492,15 +2602,22 @@ fn write_map<W: Write>(
                 FromBytes::Cut { cause, nearest } => {
                     write!(
                         out,
-                        "the budget {} ended before the flow of a function could answer",
-                        exhaustion_text(cause)
+                        "the {} ended before the flow of a function could answer",
+                        exhaustion_kind_text(cause)
                     )?;
                     nearest
                 }
-                FromBytes::NoMap { start, refusal, .. } => {
+                FromBytes::NoMap {
+                    start,
+                    refusal,
+                    limit,
+                } => {
                     write!(out, "the flow of 0x{:08x} gives no map there", start.0)?;
                     if let Some(reason) = refusal {
                         write!(out, " ({})", refusal_text(reason))?;
+                    }
+                    if let Some(cause) = limit {
+                        write!(out, " ({})", exhaustion_kind_text(cause))?;
                     }
                     None
                 }

@@ -411,6 +411,15 @@ impl UnresolvedReason {
     pub(crate) fn lacks_bound(self) -> bool {
         matches!(self, Self::JumpTableNoBound | Self::JumpTableAmbiguousBound)
     }
+
+    /// The limit that no budget changes that gives this reason.
+    pub(crate) fn limit(self) -> Option<CfgResource> {
+        match self {
+            Self::JumpTableTooLarge => Some(CfgResource::TableEntries),
+            Self::StructureUnsettled => Some(CfgResource::RecoveryRounds),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -595,6 +604,9 @@ pub(crate) enum Ended {
 #[derive(Debug, Default)]
 pub(crate) struct Extension {
     pub ended: Ended,
+    /// The first limit that no budget changes that left one of its tables
+    /// without a bound, or that ended its rounds.
+    pub limit: Option<CfgResource>,
     /// By site, for the tables that no chain bounds.
     pub bounds: Vec<RegionBound>,
 }
@@ -807,7 +819,10 @@ impl Flow {
 
 #[cfg(test)]
 mod tests {
-    use super::{FINISH_WORK_PER_OVERLAPPING_INSTRUCTION, fallback_work, search_work};
+    use super::{
+        CfgResource, FINISH_WORK_PER_OVERLAPPING_INSTRUCTION, UnresolvedReason, fallback_work,
+        search_work,
+    };
     use std::cell::Cell;
 
     /// Most comparator and predicate calls of `binary_search_by_key` and
@@ -849,6 +864,24 @@ mod tests {
         assert_eq!(size_of::<crate::x86::Register>(), 1);
         assert_eq!(size_of::<super::JumpTable>(), 32);
         assert_eq!(super::build::table_record_size(), 40);
+    }
+
+    #[test]
+    fn only_a_reason_that_a_limit_gives_names_it() {
+        for (reason, limit) in [
+            (
+                UnresolvedReason::JumpTableTooLarge,
+                Some(CfgResource::TableEntries),
+            ),
+            (
+                UnresolvedReason::StructureUnsettled,
+                Some(CfgResource::RecoveryRounds),
+            ),
+            (UnresolvedReason::JumpTableNoBound, None),
+            (UnresolvedReason::JumpTableUnrelocated, None),
+        ] {
+            assert_eq!(reason.limit(), limit, "{reason:?}");
+        }
     }
 
     #[test]

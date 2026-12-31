@@ -21,7 +21,8 @@ arguments, and captured process observations. Keep reports from local corpora ou
 - A case may give the exit status and the stderr of the candidate (`candidate_status` and
   `candidate_stderr`) where its answer lacks something. The candidate then ends with 2 and says
   what is missing, and the reference ends with 0 and says nothing. The rest of the output is
-  compared as in any other case.
+  compared as in any other case. A jump that a limit leaves without a map is `not analyzed
+  (limit NAME)` for the candidate, where the reference says that it found no bound. No case has one.
 - JSON contracts compare typed values. Key order and whitespace are presentation details.
   Array order, duplicate keys, scalar types, and the presence of fields affect the comparison.
 - The candidate prints version 2 fingerprints. Its text cases compare with the reference run

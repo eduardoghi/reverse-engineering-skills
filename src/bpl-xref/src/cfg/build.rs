@@ -1801,6 +1801,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
     }
 
+    /// Keeps the first limit that no budget changes that the extension comes to.
+    fn come_to(&mut self, limit: CfgResource) {
+        if let Some(extension) = self.extension.as_mut() {
+            extension.limit.get_or_insert(limit);
+        }
+    }
+
     fn end_extension(&mut self, ended: Ended) {
         if let Some(extension) = self.extension.as_mut() {
             extension.ended = ended;

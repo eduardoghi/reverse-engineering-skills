@@ -45,9 +45,9 @@ and a line on standard error always says what is missing. A search that found no
 ends with 2 when a part of it is missing, since the absence is not proven. A doubt that the
 answer itself describes, such as `ref?`, `probably`, `reached from`, `owners disagree`, a line
 of `evidence:` or `partial: open path`, is not a missing part. Neither is `nearest prologue` nor
-`no owner was found` in `calls`, `str` and `case`, though a limit of a single flow, such as the
-one of its edges, may have emptied the flow that held the address. Only `vcall` and `fingerprint`
-tell that limit.
+`no owner was found` in `calls` and `str`, though a limit of a single flow, such as the one of
+its edges, may have emptied the flow that held the address. `case`, `vcall` and `fingerprint`
+tell that limit, and `case` also tells the ones of the search for the bound of a table.
 
 A quota or a limit that stops a command before its end, as `FILE: memory limit exceeded` or
 `FILE: file size limit exceeded` says on standard error, also ends it with 2, in every command
@@ -2252,7 +2252,9 @@ fallback after the exact resolution ran out of work) is kept apart in
 `AddressClaim::weakened`. That flow counts as any weak flow, and a command
 whose answer must not change with the budget reads the mark. The structural
 limits of a flow (instructions, blocks, edges, span, recovery rounds,
-exception depth) do not depend on the budget and leave no mark.
+exception depth) and the ones of its tables do not depend on the budget and leave
+no mark there. `AddressClaim::limit` keeps the first one that cut short the flow
+of a candidate or refused its extension.
 
 ### Analysis session
 
@@ -2572,13 +2574,38 @@ question gives the map of a flow, which the line of the maps not checked counts.
 A quota leaves every later address `not analyzed (work budget)`. The exit status
 is then 2, and one line on stderr counts those addresses. It is also 2, with a
 line of its own, when a quota left the reading of a map unchecked and when a
-limit cut short the flow of a site before its table, since a longer flow could
-accept a table that this one refused, also when a map read from the bytes answers
-the site. A malformed address is a usage error with exit 2, where the Python
+limit cut short the flow of a site or refused its table, since a longer flow could
+accept a table that this one refused or bring other ways into the jump, also when a
+map read from the bytes answers the site. A malformed address is a usage error with exit 2, where the Python
 reference ends with a traceback. A hexadecimal address is always read as an
 address. A far `jmp` (which Capstone names `ljmp`) prints the `no jump at` line
 of the Python reference unless an exact flow starts an instruction there, since
 nothing else shows that its bytes are code.
+
+The limits that no budget changes are told too, and the exit status is then 2. A
+limit takes the place of an answer that says that nothing gives a map, as `no owner
+was found for this address` or a bound that was not found. The line is `not analyzed
+(limit NAME)`, and the other sites go on. A map stays, with the limit in its
+`evidence:` line when it was read from the bytes. So does the refusal of a table
+that no bound would change. The first limit met has its name in the line:
+
+- `BoundSearch` when the search for a bound went as far as it goes, which is 32
+  instructions above the jump or one of the ceilings of [Bounds from every
+  path](#bounds-from-every-path);
+- `TableEntries` when the bound found is above 4,096 entries. The refusal `the bound
+  exceeds 4096 entries` keeps its line;
+- `RecoveryRounds` when the tables of a flow did not settle in 16 rounds;
+- `Instructions`, `Blocks`, `Edges`, `Span` and `ExceptionDepth` when the flow of a
+  start near the site stopped there. It is also `Span` when every known start before
+  the site is farther than a flow goes.
+
+The limit may be of the flow of another start than the one that holds the site,
+since past the limit that flow could reach it. A jump beyond the span counts, and
+one to before the start of its flow does not, since no limit keeps a flow from
+there. Two limits stay a doubt of the line and leave the status at 0. Only the
+nearest starts are looked at, and a line of `evidence:` says so in a map, but `no
+owner was found` does not. Without a flow, the bytes are read from at most 0x40
+before the jump.
 
 #### Bounds from every path
 
@@ -2659,6 +2686,13 @@ An address that the flow shows does count. When it is one of the instructions
 between the tests and the jump, or is inside one of them, there is no map. Nor is
 there one when an exported function, a published method, a VMT slot or the entry
 point of the image is one of those instructions.
+
+The search has a ceiling for its instructions, its steps, the values and the tests
+that it keeps, the entries and its work, for each jump and for all the ones of a
+flow. A jump that one of them leaves without a map is `not analyzed (limit
+BoundSearch)`, or `TableEntries` for the entries, and never has a map with less than
+the paths bring. What the search does not tell apart, such as values with a gap, a
+call on the way or a test that it does not read, is a refusal and not a limit.
 
 A map may also have more values than the table, because the search stops at the
 nearest tests that end the values. A tighter test farther from the jump, one made
