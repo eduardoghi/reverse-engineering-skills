@@ -48,7 +48,7 @@ use crate::symbols::ImportTable;
 use crate::x86::{
     FlowControl, GprMask, Instruction, MemoryOperand, Mnemonic, OpAccess, OperandKind, Register,
 };
-use crate::{PeView, Rva, Va};
+use crate::{CodeClass, PeView, Rva, Va};
 
 /// The flow leaves the routine from the block.
 const LEAVES: u8 = 1;
@@ -154,6 +154,9 @@ pub(crate) struct Walk {
     open: Vec<u32>,
     /// The instructions that [`may_link`] has reached, ascending by address.
     pub(super) seen: Vec<Arrival>,
+    /// Where the code of the routine that [`may_link`] read last is, when it starts with a jump to
+    /// code that no flow of it reaches and that starts no function.
+    pub(super) elsewhere: Option<u32>,
     /// The memory that the walks charged for the buffers since who asks last took it.
     pub(crate) charged: u64,
 }
@@ -334,7 +337,9 @@ fn writes(access: OpAccess) -> bool {
 /// is code of its own, for a link inside a frame that is not of a finally, for what takes out the
 /// frame of an opening without the push of its closing, for a link put back after a constant, for a
 /// finally body whose `ret` goes where it did not see, for a trap, for a way to another code segment,
-/// for a jump through a table and past [`READ_LIMIT`] readings.
+/// for a jump through a table and past [`READ_LIMIT`] readings. It also answers `true`
+/// for a routine that is only a jump to code out of its flow and says where ([`Walk::elsewhere`]),
+/// unless it `follows` such a jump, and then the routine is the code there.
 /// Each reading is charged to the parent budget before it is decoded, and each look for the routine
 /// of a handler before it is made.
 pub(crate) fn may_link<'a>(
@@ -343,6 +348,7 @@ pub(crate) fn may_link<'a>(
     index: &CodeIndex<'a>,
     imports: &ImportTable<'a>,
     start: Va,
+    follows: bool,
     walk: &mut Walk,
 ) -> Result<bool, CfgError> {
     let Some(entry) = image.va_to_rva(start) else {
@@ -357,11 +363,13 @@ pub(crate) fn may_link<'a>(
     grown.map_err(|error| CfgError::Exhausted(CfgStop::Budget(error).resource()))?;
     walk.seen.clear();
     walk.open.clear();
+    walk.elsewhere = None;
     let mut reading = Reading {
         image,
         index,
         imports,
         entry: entry.0,
+        follows,
         walk,
     };
     let at_the_entry = State {
@@ -401,6 +409,8 @@ struct Reading<'r, 'a> {
     index: &'r CodeIndex<'a>,
     imports: &'r ImportTable<'a>,
     entry: u32,
+    /// Whether a routine that is only a jump to code out of its flow is read there.
+    follows: bool,
     walk: &'r mut Walk,
 }
 
@@ -455,13 +465,14 @@ impl Reading<'_, '_> {
         (from < FLOW_LIMIT).then_some(to)
     }
 
-    /// Where the routine is, when it starts with a jump to `va` past what a flow of it reaches. It is
-    /// read from there, as its flow is.
-    fn past_reach(&self, va: u32) -> Option<u32> {
-        let to = self.image.va_to_rva(Va(u64::from(va)))?;
-        let from = to.0.checked_sub(self.entry)?;
-        let same = self.image.section_at(to)?.rva == self.image.section_at(Rva(self.entry))?.rva;
-        (from >= FLOW_LIMIT && same).then_some(to.0)
+    /// The position of the code at `va`, where no flow of the routine goes and no function starts. A
+    /// flow stays in its section.
+    fn elsewhere(&self, va: u32) -> Option<u32> {
+        let to = self.image.va_to_rva(Va(u64::from(va)))?.0;
+        let is_far = self.inside(va).is_none()
+            || section_of(self.image, to) != section_of(self.image, self.entry);
+        let is_out = is_far && is_code(self.image, to);
+        (is_out && !starts_a_function(self.index, Va(u64::from(va)))).then_some(to)
     }
 
     /// Arrives where `instruction`, at `rva`, goes on. `false` when the flow has to tell.
@@ -532,11 +543,16 @@ impl Reading<'_, '_> {
             if target.is_none() {
                 return Ok(false);
             }
-            if rva == self.entry
-                && instruction.flow == FlowControl::UnconditionalBranch
-                && let Some(to) = target.and_then(|target| self.past_reach(target))
-            {
-                self.entry = to;
+            if rva == self.entry && instruction.flow == FlowControl::UnconditionalBranch {
+                charge_a_look(budget)?;
+                match target.and_then(|target| self.elsewhere(target)) {
+                    Some(to) if self.follows => self.entry = to,
+                    None => {}
+                    to => {
+                        self.walk.elsewhere = to;
+                        return Ok(false);
+                    }
+                }
             }
             match target.and_then(|target| self.inside(target)) {
                 // a flow leaves where a function starts, and a frame linked here stays so
@@ -660,6 +676,18 @@ impl Reading<'_, '_> {
         self.arrive(to, there)
             .then_some(Pushed::Continuation(state.linked))
     }
+}
+
+/// The start of the section that holds `rva`, or zero.
+pub(super) fn section_of(image: &PeView<'_>, rva: u32) -> u32 {
+    image
+        .section_at(Rva(rva))
+        .map_or(0, |section| section.rva.0)
+}
+
+/// Whether `rva` is code of the image.
+pub(super) fn is_code(image: &PeView<'_>, rva: u32) -> bool {
+    image.code_class(Va(image.image_base().0 + u64::from(rva))) == CodeClass::Code
 }
 
 /// Charges to the parent budget a look for the routine that a handler stub jumps to.

@@ -53,7 +53,7 @@ fn read_naming(code: &[u8], named: Option<(u32, &str)>, work: u64) -> Result<boo
     let mut budget = CfgBudget::new(&mut parent, limits);
     let start = Va(u64::from(START));
     let walk = &mut Walk::default();
-    may_link(&mut budget, &image, &index, &imports, start, walk)
+    may_link(&mut budget, &image, &index, &imports, start, false, walk)
 }
 
 fn says(parts: &[&[u8]]) -> bool {

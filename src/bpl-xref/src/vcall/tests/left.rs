@@ -36,9 +36,13 @@ fn around(before: &[Code<'static>], code: &[u8], next: &[Code<'static>]) -> (See
 /// The answer of the call at `site` of the function at `start`, that receives an object in EAX.
 fn answer(mut made: Passing, start: u32, site: u32) -> (Seen, String, u64) {
     made.passes(made.app.leaf, start);
-    let file = made.app.package.build();
+    answer_in(&made.app.package.build(), site)
+}
+
+/// The answer of the call at `site` of `file`.
+fn answer_in(file: &[u8], site: u32) -> (Seen, String, u64) {
     let mut budget = Budget::default();
-    let view = PeView::parse(&file, &mut budget).unwrap();
+    let view = PeView::parse(file, &mut budget).unwrap();
     let options = VcallOptions {
         json: false,
         ..VcallOptions::default()
@@ -48,7 +52,8 @@ fn answer(mut made: Passing, start: u32, site: u32) -> (Seen, String, u64) {
     let report = run_vcall(&mut out, &[&view], &sites, &options, &mut budget).unwrap();
     let text = String::from_utf8(out).unwrap();
     let cut = report.unread.sites + report.incomplete.sites + report.limited.sites;
-    (made.answer(site), text, cut)
+    let seen = one(&[file], site, &VcallOptions::default());
+    (seen, text, cut)
 }
 
 /// `mov dword [esp+at], value` for each, and `ret`.
@@ -546,6 +551,30 @@ fn far_to(package: &mut Package, first: &[u8], distance: u32, code: &[u8]) -> u3
     start
 }
 
+/// Puts `code` and, after `distance` bytes, a jump back to it.
+fn behind(package: &mut Package, distance: u32, code: &[u8]) -> u32 {
+    let to = package.put(code);
+    package.put(&vec![0xcc; distance as usize]);
+    super::put(package, &[Jump(to)]).0
+}
+
+/// A routine that is called or, when `is_called`, one that only calls it.
+fn itself_or_who_calls(package: &mut Package, routine: u32, is_called: bool) -> u32 {
+    if !is_called {
+        return routine;
+    }
+    apart(package);
+    super::put(package, &[Call(routine), RET]).0
+}
+
+/// The code of a function that keeps its object in EBX over a call of `routine`.
+fn in_ebx(routine: u32, _: &Passing) -> Vec<Code<'static>> {
+    // push ebx; mov ebx, eax; the call; mov eax, ebx; and pop ebx; ret
+    let [keep, hand] = [Bytes(&[0x53, 0x8b, 0xd8]), Bytes(&[0x8b, 0xc3])];
+    let leave = Bytes(&[0x5b, 0xc3]);
+    vec![keep, Call(routine), hand, TABLE, BY_EDX, leave]
+}
+
 /// Puts a jump through a table of `entries` to the same store.
 fn table(package: &mut Package, entries: u32) -> u32 {
     // cmp ecx, last; ja over the jump; jmp [ecx*4+table]
@@ -609,14 +638,8 @@ fn an_answer_says_that_the_reach_of_a_flow_cut_the_body_of_a_callee() {
         let (seen, text, cut) = calling(routine, &kept);
         assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
     }
-    let in_ebx = |routine, _: &Passing| {
-        // push ebx; mov ebx, eax; the call; mov eax, ebx; and pop ebx; ret
-        let [keep, hand] = [Bytes(&[0x53, 0x8b, 0xd8]), Bytes(&[0x8b, 0xc3])];
-        let leave = Bytes(&[0x5b, 0xc3]);
-        vec![keep, Call(routine), hand, TABLE, BY_EDX, leave]
-    };
     let in_ebp = |routine, _: &Passing| {
-        // The same with EBP.
+        // as `in_ebx`, with EBP
         let [keep, hand] = [Bytes(&[0x55, 0x8b, 0xe8]), Bytes(&[0x8b, 0xc5])];
         let leave = Bytes(&[0x5d, 0xc3]);
         vec![keep, Call(routine), hand, TABLE, BY_EDX, leave]
@@ -665,64 +688,306 @@ fn a_part_left_out_of_a_callee_takes_every_answer_of_its_callers() {
     }
 }
 
+/// `xor ebx, ebx; ret`.
+const CLEARS: &[u8] = &[0x33, 0xdb, 0xc3];
+/// `pop ecx; xor eax, eax; push ebp; push ecx; push fs:[eax]; mov fs:[eax], esp; jmp ecx`.
+const LINKS: &[u8] = &[
+    0x59, 0x33, 0xc0, 0x55, 0x51, 0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0xff, 0xe1,
+];
+/// What a routine does, with the level of the answer when the function calls it and when another
+/// routine does.
+const CODES: [(&[u8], [&str; 2]); 4] = [
+    // push ebx; pop ebx; ret
+    (&[0x53, 0x5b, 0xc3], ["conditional"; 2]),
+    (CLEARS, ["candidate", "conditional"]),
+    // xor ebp, ebp; ret
+    (&[0x33, 0xed, 0xc3], ["conditional"; 2]),
+    (LINKS, ["unknown", "conditional"]),
+];
+
 /// The code of a routine that only jumps is where it goes, however far that is. All that it does to
 /// who calls it, directly or by another routine, is known there.
 #[test]
 fn a_routine_that_only_jumps_is_the_code_where_it_goes() {
-    let in_ebx = |routine, _: &Passing| {
-        // push ebx; mov ebx, eax; the call; mov eax, ebx; and pop ebx; ret
-        let [keep, hand] = [Bytes(&[0x53, 0x8b, 0xd8]), Bytes(&[0x8b, 0xc3])];
-        vec![
-            keep,
-            Call(routine),
-            hand,
-            TABLE,
-            BY_EDX,
-            Bytes(&[0x5b, 0xc3]),
-        ]
-    };
-    // With the level of the answer when the function calls it and when another routine does.
-    let codes: [(&[u8], [&str; 2]); 4] = [
-        // push ebx; pop ebx; ret
-        (&[0x53, 0x5b, 0xc3], ["conditional"; 2]),
-        // xor ebx, ebx; ret
-        (&[0x33, 0xdb, 0xc3], ["candidate", "conditional"]),
-        // xor ebp, ebp; ret
-        (&[0x33, 0xed, 0xc3], ["conditional"; 2]),
-        // pop ecx; xor eax, eax; push ebp; push ecx; push fs:[eax]; mov fs:[eax], esp; jmp ecx
-        (
-            &[
-                0x59, 0x33, 0xc0, 0x55, 0x51, 0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0xff, 0xe1,
-            ],
-            ["unknown", "conditional"],
-        ),
-    ];
-    for (code, levels) in codes {
+    for (code, levels) in CODES {
         for is_called in [false, true] {
-            let seen = [0, FLOW_LIMIT, 2 * FLOW_LIMIT].map(|distance| {
-                let routine = |package: &mut Package| {
-                    let start = far_to(package, &[], distance, code);
-                    // No other code is in the reach of the routine, whatever the distance.
-                    package.put(&vec![0xcc; FLOW_LIMIT as usize]);
-                    if !is_called {
-                        return start;
-                    }
-                    apart(package);
-                    // a call and a return
-                    super::put(package, &[Call(start), RET]).0
-                };
-                let (seen, text, cut) = calling(&routine, &in_ebx);
-                assert_eq!(cut, 0, "{text}");
-                (seen.level, seen.missing, seen.assumed)
-            });
+            let ahead = [0, FLOW_LIMIT, 2 * FLOW_LIMIT].map(|distance| (false, distance));
+            let back = [0, FLOW_LIMIT].map(|distance| (true, distance));
+            let seen = [&ahead[..], &back].concat();
+            let seen: Vec<_> = seen
+                .into_iter()
+                .map(|(is_behind, distance)| {
+                    let routine = |package: &mut Package| {
+                        let start = match is_behind {
+                            true => behind(package, distance, code),
+                            false => far_to(package, &[], distance, code),
+                        };
+                        // No other code is in the reach of the routine, whatever the distance.
+                        package.put(&vec![0xcc; FLOW_LIMIT as usize]);
+                        itself_or_who_calls(package, start, is_called)
+                    };
+                    let (seen, text, cut) = calling(&routine, &in_ebx);
+                    assert_eq!(cut, 0, "{text}");
+                    (seen.level, seen.missing, seen.assumed)
+                })
+                .collect();
             assert_eq!(
                 seen[0].0,
                 levels[usize::from(is_called)],
                 "{code:x?} {is_called}"
             );
-            assert_eq!(seen[0], seen[1], "{code:x?} {is_called}");
-            assert_eq!(seen[0], seen[2], "{code:x?} {is_called}");
+            for other in &seen[1..] {
+                assert_eq!(&seen[0], other, "{code:x?} {is_called}");
+            }
         }
+    }
+}
+
+/// Where the header of the last section of `file` is, the address of the section and its bytes.
+fn last_section(file: &[u8]) -> (usize, u32, usize) {
+    let at = file.windows(5).position(|name| name == b".more").unwrap();
+    let field = |of: usize| u32::from_le_bytes(file[at + of..][..4].try_into().unwrap());
+    (at, BASE + field(12), field(20) as usize)
+}
+
+/// Makes `code` all that the last section of `file` has.
+fn fill_the_last_section(file: &mut Vec<u8>, code: &[u8]) {
+    let (at, start, data) = last_section(file);
+    let size = code.len() as u32;
+    let image = (start - BASE + size).next_multiple_of(0x1000);
+    // the virtual size, the size in the file, the flags of code and the size of the image
+    let sizes = [(at + 8, size), (at + 16, size), (at + 36, 0x6000_0020)];
+    let header = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+    for (at, value) in sizes.into_iter().chain([(header + 0x50, image)]) {
+        file[at..][..4].copy_from_slice(&value.to_le_bytes());
+    }
+    file.truncate(data);
+    file.extend(code);
+}
+
+/// The answer of the function that calls a routine, or one that calls it, which is a jump to `code`
+/// in another section, with `part` after the jump, given the distance from there to the part.
+fn in_another_section(
+    part: &[u8],
+    code: &dyn Fn(u32) -> Vec<u8>,
+    is_called: bool,
+) -> (Seen, String, u64) {
+    // The function that asks is before the routine, out of its reach.
+    let made = |asked, distance| {
+        let mut made = Passing::new();
+        made.app.package.more_sections = 1;
+        let (caller, site) = made.unnamed(&in_ebx(asked, &made));
+        made.passes(made.app.leaf, caller);
+        let package = &mut made.app.package;
+        apart(package);
+        package.align();
+        let start = package.put(&[0xe9]);
+        package.dword(distance);
+        package.leave_unrelocated(start + 1);
+        package.put(part);
+        let asked = itself_or_who_calls(package, start, is_called);
+        (package.build(), asked, start + 5, site)
+    };
+    let (file, asked, next, _) = made(BASE, 0);
+    let distance = last_section(&file).1 - next;
+    let (mut file, .., site) = made(asked, distance);
+    let mut code = code(distance.wrapping_neg());
+    code.resize(0x200, 0xcc);
+    fill_the_last_section(&mut file, &code);
+    answer_in(&file, site)
+}
+
+/// The code of a routine that only jumps to another section is there, near as the section may be,
+/// and no flow holds what it does after it comes back.
+#[test]
+fn a_routine_that_only_jumps_to_another_section_is_the_code_there() {
+    for is_called in [false, true] {
+        for (code, levels) in CODES {
+            let near = |package: &mut Package| {
+                let start = far_to(package, &[], 0, code);
+                package.put(&vec![0xcc; FLOW_LIMIT as usize]);
+                itself_or_who_calls(package, start, is_called)
+            };
+            let (near, ..) = calling(&near, &in_ebx);
+            let (seen, text, cut) = in_another_section(&[], &|_| code.to_vec(), is_called);
+            let told = (seen.level, cut);
+            assert_eq!(
+                told,
+                (levels[usize::from(is_called)], 0),
+                "{code:x?} {text}"
+            );
+            assert_eq!(seen.assumed, near.assumed, "{code:x?} {is_called}");
+        }
+        // jmp
+        let back = |to: u32| [&[0xe9][..], &to.wrapping_sub(5).to_le_bytes()].concat();
+        let (seen, text, cut) = in_another_section(LINKS, &back, is_called);
+        assert_eq!((seen.level, cut), ("incomplete", 1), "{is_called} {text}");
+    }
+}
+
+/// The code of a routine that only jumps may end its section with a call that does not return. What
+/// comes after the call is no code, so the routine does not come back.
+#[test]
+fn a_routine_that_ends_its_section_from_far_does_not_come_back() {
+    let made = |distance: u32, is_called, routine, asked| {
+        let mut made = Passing::new();
+        made.app.package.more_sections = 1;
+        // jmp to itself
+        let (stops, _) = made.unnamed(&[Bytes(&[0xeb, 0xfe])]);
+        let (caller, site) = made.unnamed(&in_ebx(asked, &made));
+        made.passes(made.app.leaf, caller);
+        // The routine starts the last section.
+        let asked = itself_or_who_calls(&mut made.app.package, routine, is_called);
+        let mut file = made.app.package.build();
+        let start = last_section(&file).1;
+        let mut code = [&[0xe9][..], &distance.to_le_bytes()].concat();
+        code.resize(code.len() + distance as usize, 0xcc);
+        code.extend(OTHER);
+        code.push(0xe8);
+        let next = start + code.len() as u32 + 4;
+        code.extend(stops.wrapping_sub(next).to_le_bytes());
+        fill_the_last_section(&mut file, &code);
+        (file, start, asked, site)
+    };
+    for is_called in [false, true] {
+        let [near, far] = [0, FLOW_LIMIT].map(|distance| {
+            let (_, start, ..) = made(distance, is_called, BASE, BASE);
+            let (_, _, asked, _) = made(distance, is_called, start, BASE);
+            let (file, .., site) = made(distance, is_called, start, asked);
+            let (seen, text, cut) = answer_in(&file, site);
+            assert_eq!((seen.level, cut), ("conditional", 0), "{distance} {text}");
+            (seen.missing, seen.assumed)
+        });
+        assert_eq!(near, far, "{is_called}");
+    }
+}
+
+/// No flow holds a routine that jumps far and comes back to what follows the jump, so the limit is
+/// the answer. A flow of one that jumps near holds both parts.
+#[test]
+fn a_routine_that_comes_back_from_far_is_cut() {
+    // nothing; mov ecx, edx; and ret after a jump that is taken when eax is zero
+    let ways: [(&[u8], &[u8]); 3] = [
+        (&[], &[0xe9]),
+        (OTHER, &[0xe9]),
+        (&[0x85, 0xc0], &[0x0f, 0x84]),
+    ];
+    for (first, jump) in ways {
+        for (part, near, is_called) in [
+            (CLEARS, "candidate", false),
+            (LINKS, "unknown", false),
+            (LINKS, "conditional", true),
+        ] {
+            for distance in [0, FLOW_LIMIT] {
+                let routine = |package: &mut Package| {
+                    let start = package.put(&[0xe9]);
+                    package.dword(part.len() as u32 + distance);
+                    package.leave_unrelocated(start + 1);
+                    let back = package.put(part);
+                    package.put(&vec![0xcc; distance as usize]);
+                    package.put(&[first, jump].concat());
+                    let at = package.here();
+                    package.dword(back.wrapping_sub(at + 4));
+                    package.leave_unrelocated(at);
+                    package.put(&[0xc3]);
+                    package.put(&vec![0xcc; FLOW_LIMIT as usize]);
+                    itself_or_who_calls(package, start, is_called)
+                };
+                let (seen, text, cut) = calling(&routine, &in_ebx);
+                let told = match distance {
+                    0 => (near, 0),
+                    _ => ("incomplete", 1),
+                };
+                assert_eq!((seen.level, cut), told, "{jump:x?} {is_called} {text}");
+            }
+        }
+    }
+}
+
+/// The limit is the answer too when a routine only jumps to an exported one that comes back.
+#[test]
+fn a_routine_that_jumps_to_one_that_comes_back_is_cut() {
+    for (distance, told) in [(0, ("conditional", 0)), (FLOW_LIMIT, ("incomplete", 1))] {
+        let routine = |package: &mut Package| {
+            let start = package.put(&[0xe9]);
+            package.dword(CLEARS.len() as u32 + distance);
+            package.leave_unrelocated(start + 1);
+            package.export("@App@Comes$qqrv", start);
+            let back = package.put(CLEARS);
+            package.put(&vec![0xcc; distance as usize]);
+            super::put(package, &[Jump(back)]);
+            package.put(&vec![0xcc; FLOW_LIMIT as usize]);
+            super::put(package, &[Jump(start)]).0
+        };
+        let (seen, text, cut) = calling(&routine, &in_ebx);
+        assert_eq!((seen.level, cut), told, "{text}");
+    }
+}
+
+/// The code of such a routine that goes on far ahead does not come back. A routine that calls it
+/// keeps what it says of the frames, as when it calls one that goes on there itself.
+#[test]
+fn a_routine_that_goes_on_from_far_does_not_come_back() {
+    let onward = [&[0xe9][..], &FLOW_LIMIT.to_le_bytes()].concat();
+    for first in [&[][..], OTHER] {
+        let code = [first, &onward].concat();
+        let routine = |package: &mut Package| {
+            let start = far_to(package, &[], FLOW_LIMIT, &code);
+            package.leave_unrelocated(package.here() - 4);
+            package.put(&vec![0xcc; FLOW_LIMIT as usize]);
+            package.put(&[0xc3]);
+            itself_or_who_calls(package, start, true)
+        };
+        let (seen, text, cut) = calling(&routine, &in_ebx);
+        assert_eq!((seen.level, cut), ("conditional", 0), "{first:x?} {text}");
+    }
+}
+
+/// The code where routines only jump is read once however many they are, and what is said of each
+/// does not depend on which was asked first.
+#[test]
+fn the_code_where_routines_only_jump_is_read_once() {
+    let asked = |routines: usize, size: usize, is_called: bool, is_reversed: bool| {
+        let mut made = Passing::new();
+        let package = &mut made.app.package;
+        package.align();
+        let code = [&OTHER.repeat(size)[..], &[0xc3]].concat();
+        let to = package.put(&code);
+        package.put(&vec![0xcc; FLOW_LIMIT as usize]);
+        let routines: Vec<_> = (0..routines)
+            .map(|_| {
+                let start = super::put(package, &[Jump(to)]).0;
+                let start = itself_or_who_calls(package, start, is_called);
+                apart(package);
+                start
+            })
+            .collect();
+        let mut sites: Vec<_> = routines
+            .iter()
+            .map(|&routine| {
+                let (start, site) = made.unnamed(&in_ebx(routine, &made));
+                made.passes(made.app.leaf, start);
+                site
+            })
+            .collect();
+        if is_reversed {
+            sites.reverse();
+        }
+        let file = made.app.package.build();
+        let (out, work, _) = spent(&[&file], &sites, false, Budget::default().limits());
+        let text = String::from_utf8(out).unwrap();
+        let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        lines.sort();
+        (lines, work)
+    };
+    for is_called in [false, true] {
+        // The work that a longer code adds.
+        let [one, many] = [1, 6].map(|routines| {
+            asked(routines, 200, is_called, false).1 - asked(routines, 100, is_called, false).1
+        });
+        assert!(many < one + one / 2, "{is_called} {one} {many}");
+        let [first, last] = [false, true].map(|reversed| asked(6, 100, is_called, reversed));
+        assert_eq!(first, last, "{is_called}");
     }
 }
 

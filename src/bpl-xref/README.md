@@ -1206,11 +1206,16 @@ of the live memory refuses the body of its target only, and keeps the quota
 (`BodyRefusal::Exhausted`). A fixed limit that leaves out a part of the body does the same, with
 `Span` for a jump in the section of the start to 256 KiB or more past it, and `Edges` for a table of
 more than 4096 entries, one whose bound may be further up than the `MAX_BOUND_CHAIN` instructions
-before its jump and an `on` table of more than `MAX_ON_ENTRIES`. A routine that is only such a far
-jump is read where it goes instead, from there with a reach of its own. The edge that is not followed keeps
-it (`UnresolvedEdge::limit`). The part may give back another EBP, remove any number of bytes or
-return with a frame linked, so every answer of a caller names the limit, one before the call
-included, and the exit code is 2. An effect that a quota refused, either way, has the default fields
+before its jump and an `on` table of more than `MAX_ON_ENTRIES`. The edge that is not followed keeps
+it (`UnresolvedEdge::limit`). A routine that is only a jump to code that starts no function, out of
+its flow for being far ahead, before it or in another section, is read where it goes instead, with a
+reach from there. That code is read once for all the routines that only jump there. When it goes on
+in code that starts no function, at the routine or after it in the same section, no flow holds both
+parts, and the body is refused with `Span` too. In both cases code starts a function when it has an
+exported name or is a published method or a VMT slot. A call from another routine does not make it
+one. A part left out may give back another EBP, remove any number of bytes or return
+with a frame linked, so every answer of a caller names the limit, one before the call included, and
+the exit code is 2. An effect that a quota refused, either way, has the default fields
 and summary (`CallEffect::summary`, the one that `analyse`, `audit` and the value queries read),
 whatever its name and the table say, since its body could contradict them. The name and the row
 stay in the effect as what they said, and `CallEffect::refusal` gives the quota, apart from a
