@@ -59,7 +59,8 @@ pub(super) struct Found {
     pub handler: bool,
     /// The blocks that open the records whose EBP another one replaces.
     pub frames: Vec<u32>,
-    /// [`Shown::registers`].
+    /// [`Shown::below`] and [`Shown::registers`].
+    pub below: bool,
     pub registers: Vec<Known>,
 }
 
@@ -202,10 +203,15 @@ pub(super) fn search(
         first.retain(|&(_, at)| at != UNTOLD);
     }
     let room = held + (first.capacity() * size_of::<(u32, i32)>()) as u64;
-    let Shown { registers, writes } = shown::shown(code, &first, room, meter)?;
+    let Shown {
+        registers,
+        writes,
+        below,
+    } = shown::shown(code, &first, room, meter)?;
     let mut found = Found {
         handler: false,
         frames: Vec::with_capacity(all.iter().map(|lot| lot.records.len()).sum()),
+        below,
         registers,
     };
     for lot in &mut all {

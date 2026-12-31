@@ -45,6 +45,8 @@ pub(super) struct Shown {
     pub registers: Vec<Known>,
     /// The writes through such a register, and the offset where they start.
     pub writes: Vec<(u32, i32)>,
+    /// A callee uses an address below ESP that it receives in one of them.
+    pub below: bool,
 }
 
 /// The register `reg` has the address of the frame at `at` after the operation `op`.
@@ -206,6 +208,7 @@ struct Pass<'a> {
 struct Done {
     set: [Option<(Gpr, i32)>; 2],
     wrote: Option<i32>,
+    below: bool,
 }
 
 impl Pass<'_> {
@@ -351,6 +354,11 @@ impl Pass<'_> {
                 if summary.gives_eax {
                     set[0] = self.at(held, state, EAX).map(|at| (EAX, at));
                     self.beyond.set(true);
+                }
+                if let Some(esp) = offset(state.reg(ESP)) {
+                    let used = (0..=EDX).filter(|&reg| summary.uses.0 & 1 << reg != 0);
+                    let mut used = used.filter_map(|reg| held[usize::from(reg)]);
+                    done.below = used.any(|at| at < esp);
                 }
             }
             _ => {}
@@ -559,6 +567,7 @@ pub(super) fn shown(
             out.registers
                 .extend(set.map(|(reg, at)| Known { op, reg, at }));
             out.writes.extend(done.wrote.map(|at| (op, at)));
+            out.below |= done.below;
         })?;
     }
     Ok(out)

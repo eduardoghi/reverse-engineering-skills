@@ -1308,6 +1308,7 @@ fn analyse_under<'p, O: Observe, R>(
             record_work = apart.spent;
             shown = found.registers;
             stack.handlers_replaced = u32::from(found.handler);
+            stack.returns_elsewhere += u32::from(found.below);
             if stack.conflict().is_none() && !found.frames.is_empty() {
                 for &block in &found.frames {
                     program.blocks[block as usize].saves_ebp = None;

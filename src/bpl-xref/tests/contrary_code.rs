@@ -5,7 +5,7 @@
 
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::CfgResource;
-use bpl_xref::dataflow::{DegradeCause, EBP, Gpr, Hypothesis};
+use bpl_xref::dataflow::{DegradeCause, EBP, EBX, Gpr, Hypothesis};
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::values::{Evidence, Location, Point, Value, ValueAnswer, ValueQuery};
 use bpl_xref::{Budget, PeView, Va};
@@ -359,4 +359,100 @@ fn a_body_that_the_exit_runs_has_the_ebp_of_the_call() {
     assert!(!kept(&[0x83, 0xc5, 4], false));
     // What the callee leaves in EBP is not known.
     assert!(!kept(&[], true));
+}
+
+/// A function that keeps 1 in EBX and has 24 bytes of locals, with `before` ahead of a call.
+fn calling(before: fn(&mut Code)) -> ValueAnswer {
+    let mut code = Code::default();
+    // push ebp; mov ebp, esp; sub esp, 24; push ebx; push esi; mov ebx, 1
+    code.place("start");
+    code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18, 0x53, 0x56]);
+    code.put(&[0xbb, 1, 0, 0, 0]);
+    before(&mut code);
+    // pop esi; pop ebx; mov esp, ebp; pop ebp; ret
+    code.call("other").place("back");
+    code.put(&[0x5e, 0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+    ask(&mut code, "back", EBX)
+}
+
+/// `mov [variable], esp`.
+fn puts_esp(code: &mut Code) -> &mut Code {
+    code.put(&[0x89, 0x25]).put(&VARIABLE)
+}
+
+/// `mov eax, [variable]`.
+fn loads_it(code: &mut Code) -> &mut Code {
+    code.put(&[0xa1]).put(&VARIABLE)
+}
+
+/// A callee uses an address where its return address and what it keeps go.
+#[test]
+fn an_address_below_the_stack_pointer_refuses_the_function() {
+    let below = Evidence::Degraded(DegradeCause::ReturnsElsewhere);
+    let cases: [Body; 5] = [
+        ("lea eax, [esp-4]", |code| {
+            code.put(&[0x8d, 0x44, 0x24, 0xfc]);
+        }),
+        ("lea ecx, [esp-8]", |code| {
+            code.put(&[0x8d, 0x4c, 0x24, 0xf8]);
+        }),
+        ("lea edx, [ebp-40]", |code| {
+            code.put(&[0x8d, 0x55, 0xd8]);
+        }),
+        // It comes back from there, and goes below ESP then.
+        ("mov eax, [variable]; sub eax, 4", |code| {
+            loads_it(puts_esp(code)).put(&[0x83, 0xe8, 4]);
+        }),
+        ("mov eax, [variable]; lea eax, [eax-4]", |code| {
+            loads_it(puts_esp(code)).put(&[0x8d, 0x40, 0xfc]);
+        }),
+    ];
+    for (name, before) in cases {
+        assert_eq!(calling(before).evidence(), below, "{name}");
+    }
+    let cases: [Body; 10] = [
+        ("nothing", |_| {}),
+        ("lea eax, [esp]", |code| {
+            code.put(&[0x8d, 0x04, 0x24]);
+        }),
+        ("lea ecx, [ebp-24]", |code| {
+            code.put(&[0x8d, 0x4d, 0xe8]);
+        }),
+        (
+            "mov eax, [variable]; sub eax, 4; call one that does not use it; xor eax, eax",
+            |code| {
+                loads_it(puts_esp(code)).put(&[0x83, 0xe8, 4]).call("idle");
+                code.put(&[0x33, 0xc0]);
+            },
+        ),
+        // Nothing says that a callee reads the variable.
+        ("lea esi, [esp-4]; mov [variable], esi", |code| {
+            code.put(&[0x8d, 0x74, 0x24, 0xfc, 0x89, 0x35]);
+            code.put(&VARIABLE);
+        }),
+        // No callee gets ESI.
+        ("lea esi, [esp-4]", |code| {
+            code.put(&[0x8d, 0x74, 0x24, 0xfc]);
+        }),
+        // In the frame no callee looks for it.
+        ("lea esi, [esp-4]; mov [ebp-8], esi", |code| {
+            code.put(&[0x8d, 0x74, 0x24, 0xfc, 0x89, 0x75, 0xf8]);
+        }),
+        ("mov eax, [variable]", |code| {
+            loads_it(puts_esp(code));
+        }),
+        ("mov eax, [variable]; add eax, 4; sub eax, 4", |code| {
+            loads_it(puts_esp(code)).put(&[0x83, 0xc0, 4, 0x83, 0xe8, 4]);
+        }),
+        // mov dword ptr [variable], 0
+        ("another value in the variable", |code| {
+            puts_esp(code).put(&[0xc7, 0x05]).put(&VARIABLE);
+            loads_it(code.put(&[0; 4])).put(&[0x83, 0xe8, 4]);
+        }),
+    ];
+    for (name, before) in cases {
+        let answer = calling(before);
+        let value = answer.hint().map(|(value, ..)| value);
+        assert_eq!(value, Some(&Value::Const(1)), "{name}: {answer:?}");
+    }
 }

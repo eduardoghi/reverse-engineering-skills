@@ -113,6 +113,8 @@ pub struct CallSummary {
     /// Its body shows that it gives back in EAX what it received there, so a constructor made no
     /// object. Only what denies an answer reads it.
     pub gives_eax: bool,
+    /// EAX, ECX and EDX that the body of the callee uses as it receives them.
+    pub uses: GprMask,
 }
 
 impl CallSummary {
@@ -141,6 +143,7 @@ impl CallSummary {
             self.stack = StackDelta::Unknown;
             self.stack_hypotheses = HypothesisSet::EMPTY;
             self.gives_eax = false;
+            self.uses = GprMask(0);
         }
         self
     }
@@ -186,6 +189,7 @@ impl ConservativeEffects {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
+        uses: GprMask(0),
     };
 }
 
@@ -212,4 +216,5 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     writes_nothing: false,
     moves_stack: false,
     gives_eax: false,
+    uses: GprMask(0),
 };

@@ -289,6 +289,7 @@ fn walked(top: &[&[u8]], callee: bool) -> Value {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
+        uses: GprMask(0),
     };
     let sample = build(
         &[

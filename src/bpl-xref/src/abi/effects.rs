@@ -165,6 +165,8 @@ pub struct Fields {
     pub moves_stack: bool,
     /// The body gives back in EAX what it received there.
     pub gives_eax: bool,
+    /// What the body uses of what it receives in EAX, ECX and EDX (`body::BodyFacts::uses`).
+    pub uses: GprMask,
 }
 
 /// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
@@ -187,6 +189,7 @@ impl Fields {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
+        uses: GprMask(0),
     };
 
     /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
@@ -224,6 +227,7 @@ impl Fields {
             writes_nothing: self.writes_nothing,
             moves_stack: self.moves_stack,
             gives_eax: self.gives_eax,
+            uses: self.uses,
         }
     }
 
@@ -266,6 +270,7 @@ impl Fields {
             writes_nothing: self.writes_nothing && other.writes_nothing,
             moves_stack: self.moves_stack || other.moves_stack,
             gives_eax: self.gives_eax && other.gives_eax,
+            uses: GprMask(self.uses.0 & other.uses.0),
         }
     }
 
@@ -288,6 +293,7 @@ impl Fields {
             && (self.writes_nothing || !other.writes_nothing)
             && (other.moves_stack || !self.moves_stack)
             && (self.gives_eax || !other.gives_eax)
+            && subset(other.uses, self.uses)
     }
 }
 
@@ -534,6 +540,7 @@ pub fn combine(
         (None, None, _) => unknown,
     };
     fields.gives_eax = body.is_some_and(|facts| facts.gives_eax);
+    fields.uses = body.map_or(GprMask(0), |facts| facts.uses);
     fields.moves_stack =
         stack == Some(ReturnStack::Moved) && fields.stack.value == StackDelta::Unknown;
     // a count the name does not admit, a range or an exact one, is a conflict with the name

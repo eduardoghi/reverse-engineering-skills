@@ -4819,6 +4819,41 @@ fn a_body_that_uses_the_received_frame_pointer_works_in_the_frame_of_its_caller(
     }
 }
 
+/// A body uses what its first block reads before it writes it and before it calls. The bits are the
+/// ones of the registers, 1 for EAX, 4 for ECX and 8 for EDX.
+#[test]
+fn a_body_says_which_registers_it_uses_as_it_receives_them() {
+    let cases: [(&str, &[u8], u16); 7] = [
+        ("ret", &[0xc3], 0),
+        ("test ecx, edx; ret", &[0x85, 0xd1, 0xc3], 12),
+        ("push ecx; pop ecx; ret", &[0x51, 0x59, 0xc3], 0),
+        (
+            "mov ecx, 1; test ecx, ecx; ret",
+            &[0xb9, 1, 0, 0, 0, 0x85, 0xc9, 0xc3],
+            0,
+        ),
+        (
+            "test eax, eax; je over the next one; mov eax, 1; ret",
+            &[0x85, 0xc0, 0x74, 5, 0xb8, 1, 0, 0, 0, 0xc3],
+            1,
+        ),
+        (
+            "jmp to the next one; test edx, edx; ret",
+            &[0xeb, 0, 0x85, 0xd2, 0xc3],
+            0,
+        ),
+        (
+            "test ecx, ecx; call itself; test edx, edx; ret",
+            &[0x85, 0xc9, 0xe8, 0xf9, 0xff, 0xff, 0xff, 0x85, 0xd2, 0xc3],
+            4,
+        ),
+    ];
+    for (name, bytes, uses) in cases {
+        let effect = one(&mut Pe::new(), CALLEE, bytes);
+        assert_eq!(effect.summary().uses.0, uses, "{name}");
+    }
+}
+
 /// An except body runs with the frame pointer that its frame saved, which is the one of the
 /// caller in a routine that has no frame of its own. Only the edge to the handler reaches it.
 #[test]

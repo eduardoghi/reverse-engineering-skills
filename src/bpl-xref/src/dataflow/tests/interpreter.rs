@@ -398,6 +398,7 @@ fn summary(random: &mut Random) -> CallSummary {
         moves_stack: false,
         // Apart, so that the other draws do not depend on it.
         gives_eax: Random(random.0 ^ 0x5be0_cd19_137e_2179).coin(6),
+        uses: GprMask(0),
     }
 }
 
@@ -1922,6 +1923,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
+        uses: GprMask(0),
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
     let mut sets = Sets::default();

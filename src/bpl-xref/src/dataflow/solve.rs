@@ -861,7 +861,8 @@ pub struct StackCheck {
     /// Returns whose ESP is known and is not the entry ESP.
     pub unbalanced_returns: u32,
     /// Blocks with a return that finds a known address other than the one that
-    /// the function received, or with a call that gives an address below ESP.
+    /// the function received, or with a call that gives an address below ESP,
+    /// and one more when [`super::shown`] follows such an address to a call.
     pub returns_elsewhere: u32,
     /// Records of the function whose handler it replaces.
     pub handlers_replaced: u32,

@@ -28,6 +28,7 @@ fn callee(evidence: Preservation, stack: HypothesisSet) -> CallSummary {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
+        uses: GprMask(0),
     }
 }
 

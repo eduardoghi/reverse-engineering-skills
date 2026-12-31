@@ -340,6 +340,7 @@ pub(super) fn summaries() -> Vec<CallSummary> {
             writes_nothing: false,
             moves_stack: false,
             gives_eax: false,
+            uses: GprMask(0),
         },
         CallSummary {
             stack: StackDelta::CalleePops(0),
@@ -576,6 +577,7 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         writes_nothing: false,
         moves_stack: false,
         gives_eax: false,
+        uses: GprMask(0),
     };
     for (stack, caller_pops) in [
         (StackDelta::CalleePops(0), true),
