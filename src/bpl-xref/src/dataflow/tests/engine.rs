@@ -585,12 +585,13 @@ fn the_work_charged_is_the_work_done() {
                     metrics.work,
                     evidence + setup_work + 2 * (blocks + edges) + solve
                 );
-                assert_eq!(budget.stats().dataflow_work - before.1, metrics.work);
+                let charged = metrics.work + metrics.record_work;
+                assert_eq!(budget.stats().dataflow_work - before.1, charged);
                 assert_eq!(metrics.decode_work, budget.redecode_work() - redecode);
                 assert_eq!(metrics.decode_work, 64 * metrics.instructions);
                 assert_eq!(
                     budget.session_work() - before.0,
-                    metrics.work + metrics.decode_work
+                    charged + metrics.decode_work
                 );
                 assert!(metrics.work <= work_ceiling(metrics.instructions));
                 assert_eq!(
@@ -968,6 +969,7 @@ fn no_combination_turns_doubt_into_a_fact() {
                                                 cause,
                                                 DegradeCause::StackConflict
                                                     | DegradeCause::ReturnsElsewhere
+                                                    | DegradeCause::HandlerReplaced
                                             ))
                                         }
                                         FlowEvidence::Incomplete(_) => panic!("{result:?}"),

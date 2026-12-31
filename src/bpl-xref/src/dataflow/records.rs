@@ -1,0 +1,608 @@
+//! Whether the code changes a word of an exception record that it links.
+//!
+//! The flow gives a record the handler that its opening pushes, and gives EBP back to the handler
+//! under [`Hypothesis::EbpHandler`]. Neither holds once the function writes over the word that says
+//! so while the record is linked, and neither is supposed then. A handler over another one leaves the
+//! flow without an edge ([`DegradeCause::HandlerReplaced`]), and an EBP over another one leaves the
+//! handlers without it ([`Found::frames`]).
+//!
+//! A write goes to the record when its address is a known one of the frame, with no hypothesis, or
+//! one that [`super::shown`] follows, the one that `fs:[0]` has included. Any other pointer may go
+//! there too, and the answer keeps the hypothesis. A record whose place rests on a hypothesis is
+//! only reached by an address that `super::shown` follows, as the one that `fs:[0]` has is the one
+//! of the record wherever that is.
+//!
+//! `TryFinallyExit` runs the finally body of the last record with the EBP of the call, so an EBP there
+//! that is not the one of the record is a change too.
+//!
+//! # Cost
+//!
+//! A block is read again only when what the fixed point noted of it ([`super::solve::Noted`]) says
+//! that it may change what is linked, or write as high as a record.
+//!
+//! [`Hypothesis::EbpHandler`]: super::Hypothesis::EbpHandler
+//! [`DegradeCause::HandlerReplaced`]: super::DegradeCause::HandlerReplaced
+
+use super::domain::{EBP, ECX, EDI, ESP, Kind, Part, Value};
+use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
+use super::shown::{self, Code, based, frame_in, walk, writes};
+use super::solve::{Fixpoint, Meter, Program, Succ};
+use super::state::State;
+use super::transfer::{self, BinOp, Mem, NO_REG, Op, Place, Segment, Src, View};
+use crate::cfg::{search_work, sort_work};
+use crate::dataflow::Sets;
+use crate::locate::Exhaustion;
+use crate::sorting::sort_held;
+
+/// Where the handler and the EBP are in a record, and its end.
+const HANDLER: i64 = 4;
+const FRAME: i64 = 8;
+const END: i64 = 12;
+/// Records looked at together, one bit each.
+const LOT: usize = u64::BITS as usize;
+
+/// Work units of the ceiling of the search per instruction, and once per flow. It bounds one flow
+/// only, apart from the ceiling of the dataflow, so the search takes no work from the values.
+const RECORD_WORK_PER_INSTRUCTION: u64 = 1024;
+const RECORD_WORK_PER_FLOW: u64 = 4096;
+
+/// Ceiling of the work of [`search`] over a flow with `instructions` instructions.
+pub(crate) fn record_ceiling(instructions: u64) -> u64 {
+    instructions
+        .saturating_mul(RECORD_WORK_PER_INSTRUCTION)
+        .saturating_add(RECORD_WORK_PER_FLOW)
+}
+
+/// What [`search`] finds.
+#[derive(Debug, Default)]
+pub(super) struct Found {
+    pub handler: bool,
+    /// The blocks that open the records whose EBP another one replaces.
+    pub frames: Vec<u32>,
+}
+
+/// A record, linked by the last operation of its block or, for the one of a constructor, by a call
+/// inside.
+#[derive(Clone, Copy, Debug)]
+struct Record {
+    block: u32,
+    /// The operation that links it.
+    op: u32,
+    /// `None` until a path gives it, for one that the dataflow does not place, as the ones inside a
+    /// constructor.
+    at: Option<i64>,
+    /// Its place rests on no hypothesis.
+    sure: bool,
+    /// The EBP that it keeps, `None` when nothing gives it back to a handler.
+    ebp: Option<Value>,
+}
+
+/// The records looked at together, and what was found of them.
+struct Lot<'a> {
+    records: &'a mut [Record],
+    /// What is linked at the entry of each block, and the blocks where that is told.
+    entry: Vec<Linked>,
+    seen: Vec<bool>,
+    /// The records that are linked on some of the paths to a block and not on others, by their bits,
+    /// once [`Lot::mix`] looked for them.
+    mixed: u64,
+    handler: bool,
+    /// The records whose EBP another one replaces, by their bits.
+    frames: u64,
+}
+
+/// Where [`Look::First`] puts the record of a load that is not always the same one. No record is there.
+const UNTOLD: i32 = i32::MIN;
+
+/// What a walk looks at besides what is linked.
+enum Look<'a> {
+    Nothing,
+    /// The loads of `fs:[0]`, by their address, and the record that it has there.
+    First(&'a mut Vec<(u32, i32)>),
+    /// The writes, with the ones that the dataflow does not place.
+    Writes(&'a [(u32, i32)]),
+}
+
+/// What a point of a path has.
+#[derive(Clone, Copy, Debug, Default)]
+struct Linked {
+    records: u64,
+    /// ESP where the dataflow does not know it, on the path that links the record of a constructor,
+    /// which its other paths do not have in the stack.
+    low: Option<i64>,
+}
+
+/// The records of `program` that its code changes while they are linked, and the addresses that it
+/// shows. `constructor` is the call that links the record of a constructor.
+pub(super) fn search(
+    program: &Program,
+    constructor: Option<u32>,
+    fixpoint: &Fixpoint,
+    sets: &Sets,
+    meter: &mut dyn Meter,
+) -> Result<Found, Exhaustion> {
+    let code = Code {
+        program,
+        fixpoint,
+        sets,
+    };
+    let blocks = program.blocks.len();
+    meter.charge((2 * blocks + program.succs.len()) as u64)?;
+    let opens = |at: usize| {
+        let mut succs = program.succs(&program.blocks[at]).iter();
+        fixpoint.entry[at].reached() && succs.any(|succ| succ.exceptional)
+    };
+    let count = (0..blocks).filter(|&at| opens(at)).count() + usize::from(constructor.is_some());
+    let states = fixpoint.entry.iter().map(State::heap_bytes).sum::<u64>() + sets.bytes();
+    let lots = count.div_ceil(LOT);
+    let list = count * (size_of::<Record>() + size_of::<u32>()) + lots * size_of::<Lot<'_>>();
+    let visits = blocks * lots * (size_of::<Linked>() + size_of::<bool>())
+        + blocks * (size_of::<bool>() + size_of::<u32>());
+    let held = states + (list + visits) as u64;
+    meter.hold(held)?;
+    let mut records = Vec::with_capacity(count);
+    for at in (0..blocks).filter(|&at| opens(at)) {
+        let block = &program.blocks[at];
+        let esp = fixpoint.exit_esp[at];
+        let known = match esp.kind() {
+            Kind::Entry { reg: ESP, delta } => Some(delta.into()),
+            // Only the record of a constructor leaves such an ESP with a place on one path.
+            _ if constructor.is_some() => None,
+            _ => continue,
+        };
+        records.push(Record {
+            block: at as u32,
+            op: block.first_op + block.ops - 1,
+            at: known,
+            sure: known.is_some() && esp.hypotheses().is_empty(),
+            ebp: fixpoint.notes[at].ebp,
+        });
+    }
+    if let Some(op) = constructor {
+        let next = program.blocks.partition_point(|block| block.first_op <= op);
+        let at = next - 1;
+        walk(code, at, meter, |here, _, state| {
+            if here == op
+                && let Kind::Entry { reg: ESP, delta } = state.reg(ESP).kind()
+            {
+                records.push(Record {
+                    block: at as u32,
+                    op,
+                    at: Some(delta.into()),
+                    sure: state.reg(ESP).hypotheses().is_empty(),
+                    ebp: Some(state.reg(EBP)),
+                });
+            }
+        })?;
+    }
+    let mut all = Vec::with_capacity(lots);
+    for records in records.chunks_mut(LOT) {
+        all.push(Lot::of(records, code, meter)?);
+    }
+    let mut first = Vec::new();
+    let reads = |at: usize| fixpoint.notes[at].takes_first();
+    if !all.is_empty() && (0..blocks).any(reads) {
+        let ops = program.ops.iter();
+        let loads = ops.filter(|op| first_load(op).is_some()).count();
+        let bytes = (loads * lots + (loads * lots).div_ceil(2)) * size_of::<(u32, i32)>();
+        meter.charge(program.ops.len() as u64 + sort_work(loads * lots))?;
+        meter.hold(held + bytes as u64)?;
+        first.reserve_exact(loads * lots);
+        for lot in &mut all {
+            lot.mix(code, meter)?;
+            for at in (0..blocks).filter(|&at| lot.seen[at]).collect::<Vec<_>>() {
+                lot.follow(code, at, &mut Look::First(&mut first), meter)?;
+            }
+        }
+        // The lowest record of every lot is the last one.
+        sort_held(&mut first);
+        first.dedup_by_key(|&mut (site, _)| site);
+        first.retain(|&(_, at)| at != UNTOLD);
+    }
+    let room = held + (first.capacity() * size_of::<(u32, i32)>()) as u64;
+    let writes = shown::shown(code, &first, room, meter)?;
+    let mut found = Found {
+        handler: false,
+        frames: Vec::with_capacity(all.iter().map(|lot| lot.records.len()).sum()),
+    };
+    for lot in &mut all {
+        lot.look(code, &writes, meter)?;
+        found.handler |= lot.handler;
+        let changed = lot.records.iter().enumerate();
+        let changed = changed.filter(|&(index, _)| lot.frames & 1 << index != 0);
+        found.frames.extend(changed.map(|(_, record)| record.block));
+    }
+    Ok(found)
+}
+
+/// The load of `op` that may be of `fs:[0]`.
+fn first_load(op: &Op) -> Option<Mem> {
+    let (Op::Move {
+        src: Src::Load(mem),
+        ..
+    }
+    | Op::Push {
+        src: Some(Src::Load(mem)),
+        ..
+    }) = *op
+    else {
+        return None;
+    };
+    (mem.segment == Segment::Fs && mem.size == 4).then_some(mem)
+}
+
+impl<'a> Lot<'a> {
+    /// What each block has linked at its entry. A block is seen again only when more records are.
+    fn of(
+        records: &'a mut [Record],
+        code: Code<'_>,
+        meter: &mut dyn Meter,
+    ) -> Result<Self, Exhaustion> {
+        let program = code.program;
+        let blocks = program.blocks.len();
+        let mut queued = vec![false; blocks];
+        let mut queue = Vec::with_capacity(blocks);
+        for record in &*records {
+            if !std::mem::replace(&mut queued[record.block as usize], true) {
+                queue.push(record.block);
+            }
+        }
+        let mut lot = Lot {
+            records,
+            entry: vec![Linked::default(); blocks],
+            seen: vec![false; blocks],
+            mixed: 0,
+            handler: false,
+            frames: 0,
+        };
+        while let Some(at) = queue.pop() {
+            let at = at as usize;
+            queued[at] = false;
+            lot.seen[at] = true;
+            let exit = lot.exit(code, at, meter)?;
+            let block = &program.blocks[at];
+            meter.charge(u64::from(block.succs))?;
+            for succ in program.succs(block) {
+                let target = succ.target as usize;
+                let out = lot.given(at, exit, succ);
+                let to = &mut lot.entry[target];
+                if out.records & !to.records != 0 && code.fixpoint.entry[target].reached() {
+                    to.records |= out.records;
+                    to.low = to.low.or(out.low);
+                    if !std::mem::replace(&mut queued[target], true) {
+                        queue.push(succ.target);
+                    }
+                }
+            }
+        }
+        Ok(lot)
+    }
+
+    /// What `succ`, a way out of the block at `at`, starts with when the block ends with `exit`.
+    fn given(&self, at: usize, exit: Linked, succ: &Succ) -> Linked {
+        if !succ.exceptional {
+            return exit;
+        }
+        // The RTL takes the record of a handler out, with the ones inside it.
+        Linked {
+            records: exit.records & self.entry[at].records,
+            low: None,
+        }
+    }
+
+    /// Finds the records that not every path to a block links.
+    fn mix(&mut self, code: Code<'_>, meter: &mut dyn Meter) -> Result<(), Exhaustion> {
+        let program = code.program;
+        meter.charge((program.blocks.len() + program.succs.len()) as u64)?;
+        self.mixed = self.entry[program.entry as usize].records;
+        for (at, block) in program.blocks.iter().enumerate() {
+            if !code.fixpoint.entry[at].reached() {
+                continue;
+            }
+            let exit = match self.seen[at] {
+                true => self.exit(code, at, meter)?,
+                false => Linked::default(),
+            };
+            for succ in program.succs(block) {
+                let target = succ.target as usize;
+                if code.fixpoint.entry[target].reached() {
+                    let given = self.given(at, exit, succ).records;
+                    self.mixed |= given ^ self.entry[target].records;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The records that the block at `at` links, by their bits.
+    fn linked_by(&self, at: usize) -> impl Iterator<Item = (usize, &Record)> {
+        let records = self.records.iter().enumerate();
+        records.filter(move |(_, record)| record.block as usize == at)
+    }
+
+    /// What is linked at the end of the block at `at`.
+    fn exit(
+        &mut self,
+        code: Code<'_>,
+        at: usize,
+        meter: &mut dyn Meter,
+    ) -> Result<Linked, Exhaustion> {
+        meter.charge(1 + self.records.len() as u64)?;
+        let block = &code.program.blocks[at];
+        let last = block.first_op + block.ops - 1;
+        let links = code.fixpoint.notes[at].links;
+        let esp = match code.fixpoint.exit_esp[at].kind() {
+            Kind::Entry { reg: ESP, delta } => Some(i64::from(delta)),
+            _ => None,
+        };
+        let mut own = 0;
+        // The operation that links a record is the first of the block that changes `fs:[0]`, or
+        // the block has to be read.
+        let mut plain = links == 0 || links == block.ops;
+        for (index, record) in self.linked_by(at) {
+            own |= 1 << index;
+            plain &= record.op == last;
+        }
+        if plain && esp.is_some() && (links == 0) == (own == 0) {
+            return Ok(Linked {
+                records: self.entry[at].records | own,
+                low: esp,
+            });
+        }
+        self.follow(code, at, &mut Look::Nothing, meter)
+    }
+
+    /// Looks at the writes of the blocks that may reach a record.
+    fn look(
+        &mut self,
+        code: Code<'_>,
+        shown: &[(u32, i32)],
+        meter: &mut dyn Meter,
+    ) -> Result<(), Exhaustion> {
+        let program = code.program;
+        let blocks = program.blocks.len();
+        meter.charge((blocks * self.records.len()) as u64)?;
+        for at in 0..blocks {
+            if !self.seen[at] {
+                continue;
+            }
+            let block = &program.blocks[at];
+            let noted = &code.fixpoint.notes[at];
+            let last = block.first_op + block.ops - 1;
+            let mut linked = self.entry[at].records;
+            for (index, record) in self.linked_by(at) {
+                if record.op != last {
+                    linked |= 1 << index;
+                }
+            }
+            let ats = self.records.iter().enumerate();
+            let ats = ats.filter(|&(index, _)| linked & 1 << index != 0);
+            let ats = ats.filter_map(|(_, record)| record.at);
+            let Some((lowest, highest)) = ats.fold(None, |span: Option<(i64, i64)>, at| {
+                let (low, high) = span.unwrap_or((at, at));
+                Some((low.min(at), high.max(at)))
+            }) else {
+                continue;
+            };
+            meter.charge(search_work(shown.len()))?;
+            let through = shown.partition_point(|&(op, _)| op < block.first_op);
+            let through = shown.get(through).is_some_and(|&(op, _)| op <= last);
+            let reaches = i64::from(noted.low) < highest + END
+                || i64::from(noted.high) > lowest + HANDLER
+                || noted.blind
+                || through;
+            if reaches {
+                self.follow(code, at, &mut Look::Writes(shown), meter)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What is linked at the end of the block at `at`, read one operation at a time.
+    fn follow(
+        &mut self,
+        code: Code<'_>,
+        at: usize,
+        look: &mut Look<'_>,
+        meter: &mut dyn Meter,
+    ) -> Result<Linked, Exhaustion> {
+        let Code { program, sets, .. } = code;
+        let mut linked = self.entry[at];
+        let ops = program.blocks[at].ops as usize;
+        let each = match look {
+            Look::Writes(shown) => search_work(shown.len()) + self.records.len() as u64,
+            _ => 0,
+        };
+        meter.charge(self.records.len() as u64 + ops as u64 * (1 + each))?;
+        walk(code, at, meter, |index, site, state| {
+            let op = program.ops[index as usize];
+            let esp = match state.reg(ESP).kind() {
+                Kind::Entry { reg: ESP, delta } => Some(i64::from(delta)),
+                _ => linked.low,
+            };
+            let links = self.records.iter().position(|record| record.op == index);
+            if linked.records != 0 {
+                match look {
+                    Look::Nothing => {}
+                    Look::First(first) => {
+                        if let Some(mem) = first_load(&op)
+                            && transfer::place(state, mem, sets).0 == Place::Thread(Some(0))
+                            && let Some(last) = self.last(linked.records)
+                        {
+                            let told = linked.records & self.mixed == 0;
+                            let at = self.records[last].at.filter(|_| told);
+                            first.push((site, at.map_or(UNTOLD, |at| at as i32)));
+                        }
+                    }
+                    Look::Writes(shown) => {
+                        let found = shown.binary_search_by_key(&index, |&(op, _)| op);
+                        let shown = found.ok().map(|at| shown[at].1);
+                        self.see(state, &op, linked, shown);
+                    }
+                }
+            }
+            if links.is_none() && linked.records != 0 {
+                if let Op::Call { summary } = op {
+                    let summary = program.summaries.get(summary as usize);
+                    if summary.unwrap_or(&UNKNOWN_CALL).caller_frame
+                        && let Some(last) = self.last(linked.records)
+                    {
+                        // `TryFinallyExit`, which gives the body the EBP of its call. What a
+                        // routine that was read leaves there is another one.
+                        let now = state.reg(EBP).kind();
+                        let other = self.records[last].ebp;
+                        let other = other.is_some_and(|kept| kept.kind() != now);
+                        self.frames |= u64::from(other) << last;
+                        linked.records &= !(1 << last);
+                    }
+                }
+                let mut unlinks = false;
+                writes(&op, |mem, _| {
+                    unlinks |= transfer::place(state, mem, sets).0 == Place::Thread(Some(0));
+                });
+                if unlinks {
+                    // The one that goes out is above ESP by then.
+                    let up = match op {
+                        Op::Pop { delta, .. } => i64::from(delta),
+                        _ => 0,
+                    };
+                    for (index, record) in self.records.iter().enumerate() {
+                        if esp.zip(record.at).is_none_or(|(esp, at)| at < esp + up) {
+                            linked.records &= !(1 << index);
+                        }
+                    }
+                }
+            }
+            linked.low = esp.and_then(|esp| Some(esp + stepped(&op, &program.summaries)?));
+            if let Some(own) = links {
+                if self.records[own].at.is_none() && linked.records != 0 {
+                    // As far from the one that it goes over as the path says.
+                    let sure = self
+                        .last(linked.records)
+                        .map(|last| self.records[last].sure);
+                    self.records[own].at = linked.low;
+                    self.records[own].sure = sure == Some(true);
+                }
+                if let Some(at) = self.records[own].at {
+                    linked.records |= 1 << own;
+                    linked.low = Some(at);
+                }
+            }
+        })?;
+        Ok(linked)
+    }
+
+    /// Looks at what `op` writes while the records of `linked` are there. `shown` is where it writes
+    /// when the dataflow does not say.
+    fn see(&mut self, state: &State, op: &Op, linked: Linked, shown: Option<i32>) {
+        writes(op, |mem, src| {
+            let from = based(state, mem, |reg| frame_in(state, reg));
+            let from = from.map(|(from, more)| i64::from(from) + i64::from(more));
+            let plain = mem.index == NO_REG && mem.bit == NO_REG && mem.segment == Segment::Flat;
+            let low = linked.low.filter(|_| {
+                let unknown = !matches!(state.reg(ESP).kind(), Kind::Entry { reg: ESP, .. });
+                plain && mem.base == ESP && unknown
+            });
+            let at = from.or(low.map(|low| low + i64::from(mem.disp as i32)));
+            let sure = at.is_some();
+            let Some(at) = at.or(shown.map(i64::from)) else {
+                return;
+            };
+            let value = match src {
+                Some(Src::Reg(view)) if view.part == Part::Full => Some(state.reg(view.reg)),
+                _ => None,
+            };
+            let size = if repeats(state, op) { 1 } else { mem.size };
+            let places = self.records.iter().enumerate();
+            let places = places.filter(|(_, record)| record.sure || !sure);
+            let places = places.fold(0, |all, (index, _)| all | 1 << index);
+            self.over(at, size, linked.records & places, value);
+        });
+    }
+
+    /// Notes what `size` bytes written at `offset` of the frame change in the records `linked`.
+    fn over(&mut self, offset: i64, size: u8, linked: u64, value: Option<Value>) {
+        for (index, record) in self.records.iter().enumerate() {
+            let Some(at) = record.at.filter(|_| linked & 1 << index != 0) else {
+                continue;
+            };
+            let over = |word: i64| {
+                let word = at + word;
+                offset < word + 4 && offset + i64::from(size) > word
+            };
+            self.handler |= over(HANDLER);
+            let same = offset == at + FRAME
+                && size == 4
+                && value
+                    .zip(record.ebp)
+                    .is_some_and(|(one, other)| one.kind() == other.kind());
+            self.frames |= u64::from(over(FRAME) && !same) << index;
+        }
+    }
+
+    /// The record that was linked last, the lowest one.
+    fn last(&self, linked: u64) -> Option<usize> {
+        let linked = (0..self.records.len()).filter(|&index| linked & 1 << index != 0);
+        linked.min_by_key(|&index| self.records[index].at)
+    }
+}
+
+/// Whether `op` is a string instruction that repeats a known count of times other than none, so it
+/// writes at EDI at least once, up or down from there.
+pub(super) fn repeats(state: &State, op: &Op) -> bool {
+    const BOTH: u8 = 1 << EDI | 1 << ECX;
+    let Op::Generic {
+        writes,
+        store: Some(mem),
+        ..
+    } = *op
+    else {
+        return false;
+    };
+    let count = state.reg(ECX);
+    writes & BOTH == BOTH
+        && (mem.base, mem.size) == (EDI, 0)
+        && matches!(count.kind(), Kind::Const(1..))
+        && count.hypotheses().is_empty()
+}
+
+/// How far up `op` moves ESP, `None` when that is not known.
+fn stepped(op: &Op, summaries: &[CallSummary]) -> Option<i64> {
+    let own = |view: View| view.reg == ESP;
+    match *op {
+        Op::Push { delta, .. } | Op::PushAll { delta } => Some(delta.into()),
+        Op::Pop { dst, .. } if dst.is_some_and(own) => None,
+        Op::Pop { delta, .. } => Some(delta.into()),
+        Op::Binary {
+            op: op @ (BinOp::Add | BinOp::Sub),
+            dst,
+            src: Src::Imm(number),
+        } if own(dst) => {
+            let number = i64::from(number as i32);
+            Some(if op == BinOp::Add { number } else { -number })
+        }
+        Op::Call { summary } => {
+            let summary = summaries.get(summary as usize)?;
+            match summary.stack {
+                StackDelta::CalleePops(bytes) if summary.stack_hypotheses.is_empty() => {
+                    Some(bytes.into())
+                }
+                _ => None,
+            }
+        }
+        Op::Leave | Op::PopAll { .. } | Op::Ret { .. } => None,
+        Op::Move { dst, .. } | Op::Binary { dst, .. } | Op::CondMove { dst, .. } if own(dst) => {
+            None
+        }
+        Op::Lea { dst: ESP, .. } => None,
+        Op::Xchg { a, b } if own(a) || own(b) => None,
+        Op::Generic {
+            writes,
+            partial,
+            conditional,
+            incomplete,
+            ..
+        } if incomplete || (writes | partial | conditional) & 1 << ESP != 0 => None,
+        _ => Some(0),
+    }
+}

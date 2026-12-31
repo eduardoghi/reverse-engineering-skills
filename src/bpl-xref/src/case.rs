@@ -2104,6 +2104,9 @@ pub fn degrade_text(cause: DegradeCause) -> String {
             "it or a routine that it calls may return to another address than the one after the call"
                 .to_owned()
         }
+        DegradeCause::HandlerReplaced => {
+            "it writes another handler over the one of an exception frame that it links".to_owned()
+        }
     }
 }
 

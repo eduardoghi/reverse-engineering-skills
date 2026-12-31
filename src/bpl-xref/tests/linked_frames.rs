@@ -677,7 +677,7 @@ fn linker(code: &mut Code) {
 }
 
 /// The forms that the rule does not see, each with the answer that it still gives.
-const OPEN: [(&str, Program); 12] = [
+const OPEN: [(&str, Program); 11] = [
     ("the address goes by the memory", |code| {
         caller(code, |code| {
             code.call("callee");
@@ -791,17 +791,6 @@ const OPEN: [(&str, Program); 12] = [
             code.put(&[0x5d, 0xc3]);
         },
     ),
-    ("the handler of a frame of its own is replaced", |code| {
-        code.place("start")
-            .put(&[0x55, 0x8b, 0xec, 0xbf, 1, 0, 0, 0]);
-        opens_a_frame(code, "finally");
-        // mov dword [esp+4], 0
-        code.put(&[0xc7, 0x44, 0x24, 4, 0, 0, 0, 0]);
-        // asked inside the frame, before the way through its handler joins
-        code.place("back");
-        closes_a_frame(code, ["finally", "body", "next"]);
-        code.put(&[0x8b, 0xe5, 0x5d, 0xc3]);
-    }),
 ];
 
 #[test]
@@ -813,6 +802,24 @@ fn the_forms_that_are_not_seen_keep_their_answer() {
         println!("{name}");
         gives_one(edi(&code));
     }
+}
+
+/// The function writes another handler in a frame of its own, so what runs then is not in its flow.
+#[test]
+fn a_frame_of_its_own_with_another_handler_refuses_the_function() {
+    let mut code = Code::default();
+    code.place("start")
+        .put(&[0x55, 0x8b, 0xec, 0xbf, 1, 0, 0, 0]);
+    opens_a_frame(&mut code, "finally");
+    // mov dword [esp+4], 0
+    code.put(&[0xc7, 0x44, 0x24, 4, 0, 0, 0, 0]);
+    // asked inside the frame, before the way through its handler joins
+    code.place("back");
+    closes_a_frame(&mut code, ["finally", "body", "next"]);
+    code.put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+    runtime(&mut code);
+    let cause = DegradeCause::HandlerReplaced;
+    assert_eq!(edi(&code).evidence(), Evidence::Degraded(cause));
 }
 
 /// A way that the flow lacks may leave the frame linked, so a routine whose flow is partial and

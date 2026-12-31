@@ -551,12 +551,24 @@ fn with_a_handler(constructor: bool, body: fn(&mut Code)) -> World {
 /// A routine that `body` calls links a frame and returns with it linked, so the function is
 /// refused, a constructor too, whose only explained call is the one of `ClassCreate`.
 fn refuses_the_link_in(forms: &[bool], body: fn(&mut Code)) {
+    refuses_for(LINKED, forms, body);
+}
+
+/// The same, with this evidence.
+fn refuses_for(evidence: Evidence, forms: &[bool], body: fn(&mut Code)) {
     for &constructor in forms {
         let world = with_a_handler(constructor, body);
         let queries = ["read", "H", "S"].map(|place| world.point("start", place, EDI));
         world.session(SUPPOSED, CfgLimits::default(), |mut analysis| {
             let answers = values(&mut analysis, &queries);
-            assert!(answers.iter().all(|answer| answer.evidence() == LINKED));
+            assert_eq!(answers[0].evidence(), evidence);
+            for answer in &answers[1..] {
+                let unseen = Evidence::NotAnalyzed(NotAnalyzed::NotInFlow);
+                assert!(
+                    [evidence, unseen].contains(&answer.evidence()),
+                    "{answer:?}"
+                );
+            }
         });
     }
 }
@@ -639,11 +651,11 @@ fn a_frame_of_a_called_routine_that_a_try_hides_refuses_the_function() {
     });
 }
 
-/// The function replaces the handler in the frame of a `try` of its own, or a routine that it calls
-/// does.
+/// The function replaces the handler in the frame of a `try` of its own.
 #[test]
-fn a_handler_that_replaces_another_is_supposed_not_to_exist() {
-    does_not_see_the_handler(|code| {
+fn a_handler_that_the_code_replaces_refuses_the_function() {
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced);
+    refuses_for(replaced, &[true, false], |code| {
         // push ebx; push esi
         code.put(&[0x53, 0x56]);
         opens_a_frame(code, "K");
@@ -654,6 +666,22 @@ fn a_handler_that_replaces_another_is_supposed_not_to_exist() {
         // add esp, 8
         code.put(&[0x83, 0xc4, 8]);
     });
+    refuses_for(replaced, &[true, false], |code| {
+        // push ebx; push esi
+        code.put(&[0x53, 0x56]);
+        opens_a_frame(code, "K");
+        // push eax; mov dword [esp+8], S; pop eax; mov eax, [0]
+        code.put(&[0x50]).address(&[0xc7, 0x44, 0x24, 8], "S");
+        code.put(&[0x58, 0xa1, 0, 0, 0, 0]).place("read");
+        closes_a_frame(code, ["K", "finally", "next"]);
+        // add esp, 8
+        code.put(&[0x83, 0xc4, 8]);
+    });
+}
+
+/// A routine that the function calls replaces the handler of its `try`.
+#[test]
+fn a_handler_that_a_called_routine_replaces_is_supposed_not_to_exist() {
     does_not_see_the_handler(|code| {
         // push ebx; push esi
         code.put(&[0x53, 0x56]);

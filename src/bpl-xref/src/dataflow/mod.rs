@@ -68,7 +68,9 @@ pub(crate) mod frame;
 mod hypotheses;
 mod left;
 pub(crate) mod points;
+mod records;
 mod replaced;
+mod shown;
 mod solve;
 mod state;
 mod transfer;
@@ -184,6 +186,9 @@ pub enum DegradeCause {
     /// function calls receives an address below its stack pointer and may
     /// change where it returns.
     ReturnsElsewhere,
+    /// The function writes another handler over the one of an exception record that it linked, so a
+    /// handler runs without an edge.
+    HandlerReplaced,
 }
 
 /// What the flow alone allows the dataflow to state.
@@ -284,8 +289,10 @@ pub struct DataflowMetrics {
     /// Phase 1, the positions and the sets.
     pub phases: PhaseCounts,
     pub stack: StackCheck,
-    /// Dataflow work charged, which is also the work done.
+    /// Dataflow work charged, which is also the work done, without `record_work`.
     pub work: u64,
+    /// Work of the search of what the code shows, which has a ceiling of its own.
+    pub record_work: u64,
     /// Re-decode work of the micro-operations.
     pub decode_work: u64,
     /// Bytes of the entry states and final stack pointers, and the most that
@@ -928,7 +935,10 @@ pub(crate) fn kept_at_returns(
         }
         (
             DataflowResult::Degraded {
-                cause: cause @ (DegradeCause::StackConflict | DegradeCause::ReturnsElsewhere),
+                cause:
+                    cause @ (DegradeCause::StackConflict
+                    | DegradeCause::ReturnsElsewhere
+                    | DegradeCause::HandlerReplaced),
                 ..
             },
             _,
@@ -1274,12 +1284,37 @@ fn analyse_under<'p, O: Observe, R>(
             summary.stack = StackDelta::LinksFrame;
             summary.stack_hypotheses = HypothesisSet::EMPTY;
         }
-        let fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
-        let stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
-        Ok((program, fixpoint, stack))
+        let mut fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
+        let mut stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
+        let mut record_work = 0;
+        let created = frame.and_then(|frame| frame.call_in(flow));
+        let created = created.and_then(|call| {
+            let site = flow.calls[call].site_rva;
+            program.sites.binary_search(&site).ok().map(|at| at as u32)
+        });
+        if stack.conflict().is_none() {
+            let mut apart = FlowMeter {
+                budget: &mut *meter.budget,
+                ceiling: records::record_ceiling(instructions),
+                spent: 0,
+                memory: meter.memory,
+            };
+            let found = records::search(&program, created, &fixpoint, &sets, &mut apart)?;
+            record_work = apart.spent;
+            stack.handlers_replaced = u32::from(found.handler);
+            if stack.conflict().is_none() && !found.frames.is_empty() {
+                for &block in &found.frames {
+                    program.blocks[block as usize].saves_ebp = None;
+                }
+                sets = Sets::default();
+                fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
+                stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
+            }
+        }
+        Ok((program, fixpoint, stack, record_work))
     })();
     let decode_work = meter.budget.redecode_work() - redecode_before;
-    let (mut program, fixpoint, stack) = match run {
+    let (mut program, fixpoint, stack, record_work) = match run {
         Ok(run) => run,
         Err(stop) => {
             meter.budget.release_temp(temp, FaultSite::DataflowTemp);
@@ -1294,12 +1329,13 @@ fn analyse_under<'p, O: Observe, R>(
     let solve::Fixpoint {
         entry: states,
         exit_esp,
+        notes,
         counts,
         phases,
         hypotheses,
         keys,
     } = fixpoint;
-    drop(exit_esp);
+    drop((exit_esp, notes));
     if let (Some(cause), false) = (cause, options.diagnostics) {
         drop((states, summaries, program, keys, sets));
         meter.budget.release_temp(temp, FaultSite::DataflowTemp);
@@ -1365,6 +1401,7 @@ fn analyse_under<'p, O: Observe, R>(
             phases,
             stack,
             work: meter.spent,
+            record_work,
             decode_work,
             state_bytes: state_bytes + phases.peak_bytes,
             temp_bytes: temp,
@@ -1514,7 +1551,7 @@ pub(crate) fn audit_program(
                 + solve::JOIN_WORK * audit_join_work(keys.len()) * u64::from(block.succs),
         )?;
         let mut seen = HypothesisSet::EMPTY;
-        let (exit, saved, _) = {
+        let (exit, saved) = {
             let mut pay = |units| meter.charge(units);
             let mut cx = Cx {
                 summaries: &program.summaries,
@@ -1523,7 +1560,13 @@ pub(crate) fn audit_program(
                 pay: &mut pay,
                 ranks: None,
             };
-            program.exit_seen(block, entry, &mut cx, &mut seen)?
+            program.exit_seen(
+                block,
+                entry,
+                &mut cx,
+                &mut seen,
+                &mut solve::Noted::default(),
+            )?
         };
         for succ in program.succs(block) {
             let incoming = if succ.exceptional {

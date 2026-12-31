@@ -22,7 +22,7 @@ enum Field {
 
 /// Code from the start of `.text`, with named places that an instruction may use before they are
 /// set.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Code {
     bytes: Vec<u8>,
     places: Vec<(&'static str, u32)>,

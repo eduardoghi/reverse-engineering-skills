@@ -111,7 +111,7 @@ pub struct CallSummary {
     /// writes by the stack after the call.
     pub moves_stack: bool,
     /// Its body shows that it gives back in EAX what it received there, so a constructor made no
-    /// object.
+    /// object. Only what denies an answer reads it.
     pub gives_eax: bool,
 }
 
@@ -135,10 +135,12 @@ impl CallSummary {
             self.caller_frame = true;
             self.clobbers.0 |= 1 << EBX | 1 << ESI | 1 << EDI;
             self.writes_nothing = false;
+            self.gives_eax = false;
         }
         if call.goes_to_the_next() {
             self.stack = StackDelta::Unknown;
             self.stack_hypotheses = HypothesisSet::EMPTY;
+            self.gives_eax = false;
         }
         self
     }

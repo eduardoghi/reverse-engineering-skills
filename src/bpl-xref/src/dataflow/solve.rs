@@ -41,11 +41,12 @@ use super::defs::FirstDwords;
 use super::domain::{
     Arena, EAX, EBP, ECX, EDX, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT, Value,
 };
-use super::effects::CallSummary;
+use super::effects::{CallSummary, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::shown;
 use super::state::{Keys, MAX_KEYS, State, search_work};
 use super::transfer::{
-    self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, apply, known_esp, load,
+    self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, Src, apply, known_esp, load,
 };
 use crate::cfg::{CfgBudget, WorkKind, sort_work};
 use crate::locate::Exhaustion;
@@ -125,33 +126,34 @@ impl Program {
 
     /// The state after the operations of `block` from `entry`, uniting into
     /// `seen` the hypotheses of the state at every point, the frame pointer
-    /// that its handlers receive, under its hypothesis, and whether the return
-    /// that ends it goes elsewhere ([`is_elsewhere`]) or one of its calls may
-    /// ([`may_change_the_return`]). The copy of the entry is paid to `cx` before
-    /// it runs.
+    /// that its handlers receive, under its hypothesis, and into `noted` what it
+    /// does with known addresses. The copy of the entry is paid to `cx` before it runs.
     pub(crate) fn exit_seen(
         &self,
         block: &Block,
         entry: &State,
         cx: &mut Cx<'_>,
         seen: &mut HypothesisSet,
-    ) -> Result<(State, Option<Value>, bool), Exhaustion> {
+        noted: &mut Noted,
+    ) -> Result<(State, Option<Value>), Exhaustion> {
         let mut state = transfer::start(entry, cx)?;
         *seen = seen.union(state.hypotheses());
         let mut saved = None;
-        let mut elsewhere = false;
+        *noted = Noted::default();
         for (at, (op, &site)) in self.ops(block).iter().zip(self.sites(block)).enumerate() {
             if block.saves_ebp == Some(at as u32) {
                 let handler = HypothesisSet::of(Hypothesis::EbpHandler);
                 saved = Some(state.reg(EBP).assuming(handler));
+                noted.ebp = Some(state.reg(EBP));
             }
             if matches!(op, Op::Ret { .. }) && block.return_pop.is_some() {
                 let address = load(&state, Mem::stack(0, 4), site, cx)?;
-                elsewhere |= is_elsewhere(address, cx.arena.sets());
+                noted.elsewhere |= is_elsewhere(address, cx.arena.sets());
             }
             if matches!(op, Op::Call { .. }) {
-                elsewhere |= may_change_the_return(&state);
+                noted.elsewhere |= may_change_the_return(&state);
             }
+            noted.note(&state, op, at, cx.summaries, cx.arena.sets());
             apply(&mut state, op, site, cx)?;
             *seen = seen.union(if touches_memory(op) {
                 state.hypotheses()
@@ -159,7 +161,119 @@ impl Program {
                 regs_hypotheses(&state)
             });
         }
-        Ok((state, saved, elsewhere))
+        Ok((state, saved))
+    }
+}
+
+/// What a block does with addresses of the frame that rest on no hypothesis, and which blocks the
+/// searches of [`super::records`] and [`super::shown`] have to read again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Noted {
+    /// The return that ends it goes elsewhere ([`is_elsewhere`]), or a routine that it calls may
+    /// change where that one returns ([`may_change_the_return`]).
+    pub elsewhere: bool,
+    /// It may leave an address in a variable or get one back from a callee.
+    pub source: bool,
+    /// It reads `fs:[0]`, but for the push that opens a record.
+    pub first: bool,
+    /// The operation, from 1, that last pushed what `fs:[0]` has, 0 for none.
+    chain: u32,
+    /// It writes at ESP while ESP is not known.
+    pub blind: bool,
+    /// The operation of the block, from 1, that first writes `fs:[0]` or calls a routine that works
+    /// in this frame, 0 for none.
+    pub links: u32,
+    /// The lowest offset that it writes at, but for the pushes.
+    pub low: i32,
+    /// The end of the highest position that it pushes in.
+    pub high: i32,
+    /// EBP where [`Block::saves_ebp`] says.
+    pub ebp: Option<Value>,
+}
+
+impl Default for Noted {
+    fn default() -> Self {
+        Self {
+            elsewhere: false,
+            source: false,
+            first: false,
+            chain: 0,
+            blind: false,
+            links: 0,
+            low: i32::MAX,
+            high: i32::MIN,
+            ebp: None,
+        }
+    }
+}
+
+impl Noted {
+    /// Notes `op`, the one at `index` of its block, which runs in `state`.
+    pub(super) fn note(
+        &mut self,
+        state: &State,
+        op: &Op,
+        index: usize,
+        summaries: &[CallSummary],
+        sets: &Sets,
+    ) {
+        let mut links = false;
+        shown::writes(op, |mem, _| {
+            let pushed = matches!(op, Op::Push { .. } | Op::PushAll { .. });
+            let base = state.regs.get(usize::from(mem.base)).copied();
+            let at = match base.map(Value::kind) {
+                Some(Kind::Entry { reg: ESP, delta }) if mem.index == NO_REG => Some(delta),
+                _ => None,
+            };
+            if mem.base == ESP && at.is_none() {
+                self.blind = true;
+            } else if let Some(at) = at {
+                let at = at.wrapping_add(mem.disp as i32);
+                if pushed {
+                    self.high = self.high.max(at.wrapping_add(mem.size.into()));
+                } else {
+                    self.low = self.low.min(at);
+                }
+            } else {
+                match transfer::place(state, mem, sets).0 {
+                    Place::Thread(Some(0)) => links = true,
+                    Place::Frame(at) => self.low = self.low.min(at),
+                    _ => {}
+                }
+            }
+        });
+        match *op {
+            Op::Call { summary } => {
+                let summary = summaries.get(summary as usize).unwrap_or(&UNKNOWN_CALL);
+                links |= summary.caller_frame;
+            }
+            Op::Move {
+                src: Src::Load(mem),
+                ..
+            } if mem.segment == Segment::Fs => {
+                self.first |= transfer::place(state, mem, sets).0 == Place::Thread(Some(0));
+            }
+            Op::Push {
+                src: Some(Src::Load(mem)),
+                ..
+            } if mem.segment == Segment::Fs => {
+                self.first |= self.chain != 0;
+                self.chain = index as u32 + 1;
+            }
+            _ => {}
+        }
+        if links && self.chain == index as u32 {
+            self.chain = 0;
+        }
+        self.source |= shown::is_source(state, op, summaries);
+        if links && self.links == 0 {
+            self.links = index as u32 + 1;
+        }
+    }
+
+    /// Whether it reads `fs:[0]` for something other than a record that it opens at once.
+    pub(crate) fn takes_first(&self) -> bool {
+        self.first || self.chain != 0
     }
 }
 
@@ -331,6 +445,8 @@ pub(crate) struct Fixpoint {
     /// value (`Value::BOT`) where a return of the block, or one of a routine that
     /// it calls, goes elsewhere ([`StackCheck::returns_elsewhere`]).
     pub exit_esp: Vec<Value>,
+    /// What each block does with known addresses.
+    pub notes: Vec<Noted>,
     /// Counts of phase 2.
     pub counts: Counts,
     pub phases: PhaseCounts,
@@ -406,6 +522,8 @@ pub(crate) fn xorshift(seed: &mut u64) -> u64 {
 pub(crate) struct Phase {
     pub entry: Vec<State>,
     pub exit_esp: Vec<Value>,
+    /// What each block does with known addresses.
+    pub notes: Vec<Noted>,
     pub counts: Counts,
     pub hypotheses: HypothesisSet,
     pub peak_bytes: u64,
@@ -436,6 +554,7 @@ pub(crate) fn iterate(
     let n = program.blocks.len();
     let mut entry = vec![State::UNREACHED; n];
     let mut exit_esp = vec![Value::BOT; n];
+    let mut notes = vec![Noted::default(); n];
     let mut visits = vec![0u32; n];
     let mut queued = vec![false; n];
     let mut queue = BinaryHeap::with_capacity(n);
@@ -472,7 +591,8 @@ pub(crate) fn iterate(
         counts.block_visits += 1;
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
-        let (exit, saved, elsewhere) = {
+        let mut noted = Noted::default();
+        let (exit, saved) = {
             let mut pay = |units| {
                 charge(&mut *meter, &mut counts.work, units)?;
                 counts.positions += units;
@@ -485,9 +605,14 @@ pub(crate) fn iterate(
                 pay: &mut pay,
                 ranks: ranks.as_ref(),
             };
-            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses)?
+            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut noted)?
         };
-        exit_esp[at] = if elsewhere { Value::BOT } else { exit.reg(ESP) };
+        notes[at] = noted;
+        exit_esp[at] = if noted.elsewhere {
+            Value::BOT
+        } else {
+            exit.reg(ESP)
+        };
         // The sets that the visit made count even if no successor changes.
         let now = held(heap, sets);
         peak = peak.max(now);
@@ -548,6 +673,7 @@ pub(crate) fn iterate(
     Ok(Phase {
         entry,
         exit_esp,
+        notes,
         counts,
         hypotheses,
         peak_bytes: peak,
@@ -722,6 +848,7 @@ pub(crate) fn solve_with(
     Ok(Fixpoint {
         entry: second.entry,
         exit_esp: second.exit_esp,
+        notes: second.notes,
         counts: second.counts,
         phases,
         hypotheses: second.hypotheses,
@@ -736,6 +863,8 @@ pub struct StackCheck {
     /// Blocks with a return that finds a known address other than the one that
     /// the function received, or with a call that gives an address below ESP.
     pub returns_elsewhere: u32,
+    /// Records of the function whose handler it replaces.
+    pub handlers_replaced: u32,
     /// Blocks with two normal predecessors whose final ESP are known and
     /// differ.
     pub conflicting_joins: u32,
@@ -749,6 +878,8 @@ impl StackCheck {
     pub fn conflict(&self) -> Option<DegradeCause> {
         if self.returns_elsewhere > 0 {
             Some(DegradeCause::ReturnsElsewhere)
+        } else if self.handlers_replaced > 0 {
+            Some(DegradeCause::HandlerReplaced)
         } else if self.unbalanced_returns > 0 || self.conflicting_joins > 0 {
             Some(DegradeCause::StackConflict)
         } else {
@@ -821,6 +952,7 @@ pub(crate) fn solver_bytes(blocks: u64) -> u64 {
         + size_of::<Reverse<(u64, u32)>>()
         + 2 * size_of::<u64>()
         + 3 * size_of::<bool>()
+        + size_of::<Noted>()
         + size_of::<u32>()
         + size_of::<(u32, u32)>()
         + size_of::<Option<Kind>>()

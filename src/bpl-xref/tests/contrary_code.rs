@@ -1,0 +1,362 @@
+#![forbid(unsafe_code)]
+//! Functions whose code shows the contrary of what the dataflow takes for granted, that a handler
+//! receives the EBP and has the code that the function put in the record of its frame, and that a
+//! callee does not change what it receives no address of.
+
+use bpl_xref::analysis::Analysis;
+use bpl_xref::cfg::CfgResource;
+use bpl_xref::dataflow::{DegradeCause, EBP, Gpr, Hypothesis};
+use bpl_xref::locate::Exhaustion;
+use bpl_xref::values::{Evidence, Location, Point, Value, ValueAnswer, ValueQuery};
+use bpl_xref::{Budget, PeView, Va};
+
+#[path = "support/constructor_images.rs"]
+mod constructor_images;
+#[path = "support/locate_images.rs"]
+mod locate_images;
+
+use constructor_images::{Code, opens_a_frame};
+use locate_images::{BASE, DATA_RVA, Pe, TEXT_RVA};
+
+/// A variable of the program.
+const VARIABLE: [u8; 4] = ((BASE as u32) + DATA_RVA + 0x40).to_le_bytes();
+
+/// What the file says that `reg` has before `place`, in the function at `start`. The other routines
+/// return at once, but for `changes`, which leaves another EBP, and for `other`, which reads what it
+/// receives.
+fn ask(code: &mut Code, place: &str, reg: Gpr) -> ValueAnswer {
+    // lea ebp, [esp]; ret
+    code.align().place("changes");
+    code.put(&[0x8d, 0x2c, 0x24, 0xc3]);
+    let names = [
+        ("@System@@HandleAnyException$qqrv", "any"),
+        ("@System@@HandleFinally$qqrv", "finally"),
+        ("@System@@TryFinallyExit$qqrv", "exit"),
+        ("@Unit1@Other$qqrv", "other"),
+        ("@Unit1@Idle$qqrv", "idle"),
+    ];
+    for (_, place) in names {
+        code.align().place(place);
+        if place == "other" {
+            // test eax, edx; test ecx, ecx
+            code.put(&[0x85, 0xd0, 0x85, 0xc9]);
+        }
+        code.put(&[0xc3]);
+    }
+    let mut pe = Pe::new();
+    pe.code(TEXT_RVA, &code.bytes());
+    pe.export("@Unit1@Start$qqrv", code.at("start"));
+    for (name, place) in names {
+        pe.export(name, code.at(place));
+    }
+    let data = pe.build();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let va = |place| Va(BASE + u64::from(code.at(place)));
+    let query = ValueQuery {
+        function: va("start"),
+        point: Point::Before(va(place)),
+        location: Location::Reg(reg),
+    };
+    analysis.values(&[query]).unwrap().answers.remove(0)
+}
+
+/// A function with EBP as its frame and a record 36 bytes below it, with the handler at
+/// `[ebp-32]` and the EBP that it keeps at `[ebp-28]`. `body` runs while it is linked.
+fn guarded(body: impl FnOnce(&mut Code)) -> Code {
+    let mut code = Code::default();
+    // push ebp; mov ebp, esp; sub esp, 24
+    code.place("start");
+    code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
+    opens_a_frame(&mut code, "handler");
+    body(&mut code);
+    // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; jmp next
+    code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+    code.short(0xeb, "next");
+    code.place("handler")
+        .jump("any")
+        .place("handled")
+        .put(&[0x90]);
+    // mov esp, ebp; pop ebp; ret
+    code.place("next").put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+    code
+}
+
+/// The answer about EBP, `None` for one that says nothing of it, as when another EBP replaces it.
+fn frame(answer: ValueAnswer) -> Option<ValueAnswer> {
+    match answer.evidence() {
+        Evidence::Proven { hypotheses, .. } => {
+            if matches!(answer.hint(), Some((Value::Top(_), ..))) {
+                return None;
+            }
+            assert!(hypotheses.contains(Hypothesis::EbpHandler), "{answer:?}");
+            let frame = Value::FrameAddr {
+                frame: 0,
+                entry: -4,
+            };
+            assert_eq!(answer.hint().map(|(value, ..)| value), Some(&frame));
+            Some(answer)
+        }
+        // A push of the same handler replaces it too.
+        Evidence::Degraded(DegradeCause::HandlerReplaced) => None,
+        Evidence::Degraded(_) => panic!("{answer:?}"),
+        _ => None,
+    }
+}
+
+type Body = (&'static str, fn(&mut Code));
+
+/// Ways to write over the EBP of the record.
+const OTHER_FRAME: [Body; 10] = [
+    // lea ecx, [esp+4]; mov [esp+8], ecx
+    ("by ESP", |code| {
+        code.put(&[0x8d, 0x4c, 0x24, 4, 0x89, 0x4c, 0x24, 8]);
+    }),
+    // mov ecx, esp; mov [ecx+8], ecx
+    ("by a copy of ESP", |code| {
+        code.put(&[0x8b, 0xcc, 0x89, 0x49, 8]);
+    }),
+    // mov [ebp-28], eax
+    ("by EBP", |code| {
+        code.put(&[0x89, 0x45, 0xe4]);
+    }),
+    // mov byte ptr [ebp-25], 0
+    ("one byte", |code| {
+        code.put(&[0xc6, 0x45, 0xe7, 0]);
+    }),
+    // sub dword ptr [esp+8], 40
+    ("in the memory", |code| {
+        code.put(&[0x83, 0x6c, 0x24, 8, 40]);
+    }),
+    // mov ecx, fs:[0]; mov [ecx+8], eax
+    ("by the record of fs:[0]", |code| {
+        code.put(&[0x64, 0x8b, 0x0d, 0, 0, 0, 0, 0x89, 0x41, 8]);
+    }),
+    // mov [variable], esp; mov ecx, [variable]; mov [ecx+8], eax
+    ("by an address from the memory", |code| {
+        code.put(&[0x89, 0x25]).put(&VARIABLE);
+        code.put(&[0x8b, 0x0d]).put(&VARIABLE);
+        code.put(&[0x89, 0x41, 8]);
+    }),
+    // pop eax; pop ecx; pop edx; push eax; push ecx; push eax
+    ("by push", |code| {
+        code.put(&[0x58, 0x59, 0x5a, 0x50, 0x51, 0x50]);
+    }),
+    // pop eax; pop ecx; pop dword ptr [variable]; push dword ptr [variable]; push ecx; push eax
+    ("by a push from the memory", |code| {
+        code.put(&[0x58, 0x59, 0x8f, 0x05]).put(&VARIABLE);
+        code.put(&[0xff, 0x35]).put(&VARIABLE).put(&[0x51, 0x50]);
+    }),
+    // xchg [esp+8], eax
+    ("by xchg", |code| {
+        code.put(&[0x87, 0x44, 0x24, 8]);
+    }),
+];
+
+/// Code that leaves the EBP of the record as it was.
+const SAME_FRAME: [Body; 7] = [
+    ("nothing", |_| {}),
+    // mov [esp+8], ebp
+    ("the same EBP", |code| {
+        code.put(&[0x89, 0x6c, 0x24, 8]);
+    }),
+    // mov [ebp-24], eax; mov [ebp-36], eax
+    ("the words around it", |code| {
+        code.put(&[0x89, 0x45, 0xe8, 0x89, 0x45, 0xdc]);
+    }),
+    // mov ebp, 5
+    ("another EBP in the register", |code| {
+        code.put(&[0xbd, 5, 0, 0, 0]);
+    }),
+    // mov ecx, [variable]; mov [ecx+8], eax
+    ("a pointer that nothing gave", |code| {
+        code.put(&[0x8b, 0x0d]).put(&VARIABLE);
+        code.put(&[0x89, 0x41, 8]);
+    }),
+    // mov [variable], ebp; mov ecx, [variable]; mov [ecx+8], eax
+    ("a pointer to another place", |code| {
+        code.put(&[0x89, 0x2d]).put(&VARIABLE);
+        code.put(&[0x8b, 0x0d]).put(&VARIABLE);
+        code.put(&[0x89, 0x41, 8]);
+    }),
+    // push eax; push eax; pop eax; pop eax
+    ("pushes below it", |code| {
+        code.put(&[0x50, 0x50, 0x58, 0x58]);
+    }),
+];
+
+/// A handler has no EBP once the function writes another one in its record.
+#[test]
+fn a_handler_does_not_get_an_ebp_that_the_code_replaces() {
+    for (name, body) in OTHER_FRAME {
+        let answer = ask(&mut guarded(body), "handled", EBP);
+        assert_eq!(frame(answer), None, "{name}");
+    }
+    for (name, body) in SAME_FRAME {
+        let answer = ask(&mut guarded(body), "handled", EBP);
+        assert!(frame(answer).is_some(), "{name}: {answer:?}");
+    }
+}
+
+/// The writes before the record is linked and after it is taken out are none of it.
+#[test]
+fn only_the_writes_while_a_record_is_linked_change_it() {
+    let mut code = Code::default();
+    // push ebp; mov ebp, esp; sub esp, 24; mov [ebp-28], eax; mov [ebp-32], eax
+    code.place("start");
+    code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
+    code.put(&[0x89, 0x45, 0xe4, 0x89, 0x45, 0xe0]);
+    opens_a_frame(&mut code, "handler");
+    // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; push eax; push eax; jmp next
+    code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0x50, 0x50]);
+    code.short(0xeb, "next");
+    code.place("handler")
+        .jump("any")
+        .place("handled")
+        .put(&[0x90]);
+    code.place("next").put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+    assert!(frame(ask(&mut code, "handled", EBP)).is_some());
+}
+
+/// A function that writes another handler in the record has none in its flow for it.
+#[test]
+fn a_handler_that_the_code_replaces_refuses_the_function() {
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced);
+    let cases: [Body; 4] = [
+        // mov [esp+4], eax
+        ("by ESP", |code| {
+            code.put(&[0x89, 0x44, 0x24, 4]);
+        }),
+        // mov byte ptr [ebp-29], 0
+        ("one byte", |code| {
+            code.put(&[0xc6, 0x45, 0xe3, 0]);
+        }),
+        // mov ecx, fs:[0]; mov [ecx+4], eax
+        ("by the record of fs:[0]", |code| {
+            code.put(&[0x64, 0x8b, 0x0d, 0, 0, 0, 0, 0x89, 0x41, 4]);
+        }),
+        // pop eax; pop ecx; push eax; push eax
+        ("by push", |code| {
+            code.put(&[0x58, 0x59, 0x50, 0x50]);
+        }),
+    ];
+    for (name, body) in cases {
+        for place in ["handled", "next"] {
+            let answer = ask(&mut guarded(body), place, EBP);
+            assert_eq!(answer.evidence(), replaced, "{name}");
+        }
+    }
+}
+
+/// Two records, and the write is over the EBP of the outer one, by EBP, or of the inner one, by the
+/// record that `fs:[0]` has.
+#[test]
+fn a_write_changes_the_record_that_it_reaches() {
+    let nested = |write: &'static [u8]| {
+        guarded(|code| {
+            opens_a_frame(code, "inner");
+            code.put(write);
+            code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+            code.short(0xeb, "between");
+            code.place("inner").jump("any").place("caught").put(&[0x90]);
+            code.place("between");
+        })
+    };
+    let kept = |write| {
+        ["handled", "caught"].map(|place| frame(ask(&mut nested(write), place, EBP)).is_some())
+    };
+    assert_eq!(kept(&[0x90]), [true, true]);
+    // mov [ebp-28], eax
+    assert_eq!(kept(&[0x89, 0x45, 0xe4]), [false, true]);
+    // mov ecx, fs:[0]; mov [ecx+8], eax
+    let first = &[0x64, 0x8b, 0x0d, 0, 0, 0, 0, 0x89, 0x41, 8];
+    assert_eq!(kept(first), [true, false]);
+}
+
+/// The last one of many records, one after the other. They are looked at in lots.
+#[test]
+fn every_record_is_looked_at() {
+    const COUNT: usize = 66;
+    let names: Vec<[&'static str; 3]> = (0..COUNT)
+        .map(|at| ["one", "body", "after"].map(|name| &*format!("{name} {at}").leak()))
+        .collect();
+    for changed in [0, 63, 64, COUNT - 1] {
+        let mut code = Code::default();
+        code.place("start");
+        code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
+        for (at, &[handler, body, after]) in names.iter().enumerate() {
+            opens_a_frame(&mut code, handler);
+            if at == changed {
+                // mov [esp+8], eax
+                code.put(&[0x89, 0x44, 0x24, 8]);
+            }
+            code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+            code.short(0xeb, after);
+            // The ceiling of the dataflow is by instruction, so some nop come before a jmp to itself.
+            code.place(handler).jump("any").place(body);
+            code.put(&[0x90; 24]).put(&[0xeb, 0xfe]).place(after);
+        }
+        code.put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+        for at in [changed, (changed + 1) % COUNT] {
+            let answer = ask(&mut code.clone(), names[at][1], EBP);
+            let text = format!("{changed} {at}: {answer:?}");
+            assert_eq!(frame(answer).is_none(), at == changed, "{text}");
+        }
+    }
+}
+
+/// The search goes over every variable that keeps an address of the frame at every operation, and has
+/// a ceiling of its own. The answer says that it ended there.
+#[test]
+fn a_function_that_gets_to_the_ceiling_of_the_search_is_incomplete() {
+    for (count, is_complete) in [(64, true), (1_200, false)] {
+        let mut code = Code::default();
+        code.place("start");
+        for at in 0..count {
+            // mov [variable + 4 * at], esp
+            let variable = u32::from_le_bytes(VARIABLE) + 4 * at;
+            code.put(&[0x89, 0x25]).put(&variable.to_le_bytes());
+        }
+        code.place("end").put(&[0xc3]);
+        let evidence = ask(&mut code, "end", EBP).evidence();
+        let expected = Exhaustion::Cfg(CfgResource::Dataflow);
+        let quota = evidence == Evidence::Incomplete(expected);
+        assert_eq!(quota, !is_complete, "{count} {evidence:?}");
+    }
+}
+
+/// `TryFinallyExit` runs the finally body with the EBP of its call.
+#[test]
+fn a_body_that_the_exit_runs_has_the_ebp_of_the_call() {
+    let leaving = |before: &'static [u8], changes: bool| {
+        let mut code = Code::default();
+        code.place("start");
+        code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
+        opens_a_frame(&mut code, "handler");
+        // cmp dword ptr [variable], 0; jne stays
+        code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
+        code.short(0x75, "stays").put(before);
+        if changes {
+            code.call("changes");
+        }
+        code.call("exit").short(0xeb, "next");
+        code.place("stays");
+        code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+        code.address(&[0x68], "next");
+        code.place("body").put(&[0x90, 0xc3]);
+        code.place("handler").jump("finally").short(0xeb, "body");
+        code.place("next").put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+        code
+    };
+    let kept = |before, changes| frame(ask(&mut leaving(before, changes), "body", EBP)).is_some();
+    assert!(kept(&[], false));
+    // push ebp; mov ebp, 5; pop ebp
+    assert!(kept(&[0x55, 0xbd, 5, 0, 0, 0, 0x5d], false));
+    // lea ebp, [esp]
+    assert!(!kept(&[0x8d, 0x2c, 0x24], false));
+    // add ebp, 4
+    assert!(!kept(&[0x83, 0xc5, 4], false));
+    // What the callee leaves in EBP is not known.
+    assert!(!kept(&[], true));
+}

@@ -3261,6 +3261,24 @@ that the function reaches `TryFinallyExit` with the EBP that the frame saved,
 since that routine runs the finally body with the EBP of its caller. A
 handler that serves more than one frame joins what each of them saved.
 
+`dataflow/records.rs` looks for the code that shows the contrary, over the
+fixed point. A write of the function over the EBP of a record that is linked,
+or `TryFinallyExit` with an EBP that is not known to be the one of the record, leaves
+the handlers without EBP, and the function is solved again. A write over the
+word of the handler makes the function `Degraded` with `HandlerReplaced`,
+since a handler then runs without an edge. A write is seen when its address is
+one of the frame with no hypothesis, or one that `dataflow/shown.rs` follows.
+Any other one keeps the hypothesis. The search and the pass share a
+ceiling of `1024 * instructions + 4096` units per flow, apart from the one of
+the dataflow (`CfgResource::Dataflow`). A flow that gets to it is `Incomplete`.
+
+`dataflow/shown.rs` follows the addresses of the frame that come back to the
+function, from the first record of `fs:[0]`, from a variable at a known address
+or from a callee whose body gives back the EAX that it received. The variable
+has the address only while the write of it is the last one on every path, with
+no call in between and no write through a pointer that is not known. What is
+added to the address counts when it is a number with no hypothesis.
+
 A value kept in a position across a call, or across a write through a pointer
 that is not a frame address, lists `PrivateFrame`, printed `private-locals`.
 So does a register that the body of a callee gives back from its own frame. It
