@@ -55,18 +55,33 @@ every file, and then exits with 2. Names can't leave DIR, and a repeated one get
 
 A file that is already in DIR is replaced only when the new one is complete. Until then, and after
 a failure or an interruption, it stays as it was. That takes the right to write in DIR, even for a
-file that can be written over. The other hard links of a replaced file keep the old content. A
-link, a junction, a pipe, a device or a folder under the name of a file is refused, while DIR
-itself can be a link. A read-only file and a running program are refused too. A refusal or a
-failure ends extract with 2 and names the file, and the files written before it stay.
+file that can be written over, and room for both. The other hard links of a replaced file keep the
+old content. Nothing is written through a link, a junction, a pipe, a socket, a device or a folder
+under the name of a file, while DIR itself can be a link. Also refused are a read-only file, a
+running program, the file being read, a file that changes while its replacement is written, a mount
+point, and on Linux and macOS a file in a sticky folder that a group or everyone can write, when it
+belongs neither to who extracts nor to the owner of the folder. A refusal or a failure ends
+extract with 2 and names the file, and the files written before it stay.
 
-On Linux and macOS, a replaced file keeps its owner, group, permissions, ACL and extended
-attributes, or isn't replaced. The setuid, setgid and sticky bits and the security attributes are
-left out. DIR is opened once, so swapping it or a folder above it sends no file elsewhere, and
-extract ends with 2 when DIR moved. On Windows, a replaced file keeps its ACL, hidden and system
-attributes, streams and creation time, but not its owner, and DIR and the folders above it can't
-be renamed while extract runs. After SIGKILL or a loss of power, a file whose name starts with
-.hsp-unpack- can be left in DIR.
+On Linux and macOS, a replaced file keeps its owner, group, permissions and extended attributes,
+on Linux with the POSIX ACL, or isn't replaced. An ACL of macOS is lost. The setuid, setgid and
+sticky bits are left out. The security.* attributes are the ones that the folder gives, and the
+trusted.* ones, which may not be visible without privilege, are then lost. What else the folder
+gives a new file stays. In a user namespace, an owner or group that isn't mapped can't be given to
+a file, and two of them look the same. DIR is opened once, so swapping it or a folder above it
+sends no file elsewhere, and extract ends with 2 when DIR moved.
+
+On Windows, a replaced file keeps its ACL, hidden and system attributes, streams and creation
+time, but NOT its owner, so the new file belongs to who extracts. Its new content is first written
+to a temporary file with the ACL that DIR gives, so whoever can read DIR can read a restricted
+file until it is in place. DIR and the folders above it can't be renamed while extract runs, and a
+folder for which Windows gives no final path, as on some RAM disks and network shares, is refused.
+
+After SIGKILL or a loss of power, a .hsp-unpack-*.part file can be left where a file was being
+replaced, and for a new file too where the system has no file without a name. On Windows the
+replacement isn't atomic, so one killed during it can leave the old content only in a
+.hsp-unpack-*.old file. Nothing is flushed to the disk, so a power failure can also lose what was
+just written.
 
 The archive doesn't say the encoding of its names, so with auto all of them are read in the one
 that they fit. If they fit both, a warning says so, and CP1252 is used only when each character

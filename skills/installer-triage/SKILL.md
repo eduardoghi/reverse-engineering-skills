@@ -339,8 +339,9 @@ start of a script. `extract` writes it as stored with `.scrambled` too, and the 
 In these cases `extract` still writes every file, then says in stderr that the extraction is incomplete and
 exits with 2. Don't call a program clean from such an extraction, since nothing proves what those files hold.
 `extract` doesn't write through a link, junction or special file that is already in the output folder, and
-it replaces a file there only when the new one is complete. It exits with 2 when it refuses one of these, so
-the files after it are missing. An empty output folder avoids this.
+it replaces a file there only when the new one is complete. It exits with 2 when it refuses one of these or
+another file that it can't replace without losing something of it, and the files after it are then missing.
+An empty output folder avoids this.
 The archive doesn't say whether its names are in CP932 or CP1252. When they fit both, `list` and `extract`
 warn that the names may be wrong, and `--name-encoding cp932` or `cp1252` gives the other reading.
 `extract` refuses an archive whose entries add up to more than the file. HSP 3.7 programs

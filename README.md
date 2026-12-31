@@ -543,15 +543,35 @@ references resolve through the AX tables. COM methods are identified by their in
 Loop back edges that depend on the active runtime loop and jumps through variables have no direct
 static target in the listing.
 
-`extract` writes each file beside its destination and gives it the name only when it is complete, so a
-failure or an interruption leaves what was there as it was. This needs write permission in the output
-folder, and room for the old and the new file at once. The new file keeps the permissions, owner,
-group, extended attributes and ACL of the one it replaces, and on Windows its ACL, hidden and system
-attributes, named streams and creation time. When one of these can't be kept, `extract` stops with
-status 2 and the old file stays. Other hard links to the old file keep its content. A link, a junction,
-a pipe, a socket, a device or a folder with the name of a file is refused too, as is the file being
-read. The output folder is opened once, so a link put in its place later isn't followed.
-`extract --help` tells what a killed extraction leaves behind.
+`extract` writes each file apart and gives it its name in the output folder only when it is complete, so a
+failure or an interruption leaves what was there as it was. This needs write permission in that folder, and
+room for the old and the new file at once. Other hard links to a replaced file keep the old content.
+
+A replaced file keeps its permissions, without setuid, setgid and sticky, and when one of the other things
+listed here can't be given to the new file, `extract` stops with status 2 and the old file stays. On Linux
+and macOS they are the owner, the group and the extended attributes, and on Linux the POSIX ACL too. The
+`security.*` attributes are the ones that the folder gives, and the `trusted.*` ones, which a program without
+privilege may not see, are then lost. What else the folder gives a new file, such as the compression of
+btrfs, stays. On Windows they are the ACL, the hidden and system attributes, the named streams and the
+creation time. The owner differs there. The version in Python keeps it or refuses the file. The version in
+Rust, in `src/hsp-unpack`, doesn't keep it, so the new file belongs to who extracts. That version also writes
+the new content of a restricted file to a temporary file with the ACL that the folder gives, so whoever can
+read the folder can read it until the file is in place.
+
+`extract` also refuses with status 2 a link, a junction, a pipe, a socket, a device or a folder with the
+name of a file, the file being read, a file that changes while its replacement is written, and a file that
+is a mount point, such as one bound into a container. On Linux and macOS it refuses too, in a sticky folder
+that a group or everyone can write, a file that belongs neither to who extracts nor to the owner of the
+folder, as `fs.protected_regular` of Linux does for a write in place. In a user namespace, a file with an
+owner or group that isn't mapped can be refused, and two that aren't mapped look the same, so one can take
+the place of the other.
+
+The output folder is opened once, so a link put in its place later isn't followed. On Linux and macOS,
+`extract` exits with 2 when the folder was moved or replaced meanwhile, and the files are in the one that
+was there when it started. On Windows it holds the folder and the ones above it, so they can't be renamed,
+and it refuses a volume that gives no final path for the folder, as some RAM disks and network shares do.
+`extract --help` tells what a killed extraction leaves behind. A folder that another process writes in
+while `extract` runs isn't completely safe to extract into.
 
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
