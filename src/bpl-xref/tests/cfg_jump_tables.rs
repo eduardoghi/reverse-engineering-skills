@@ -877,6 +877,49 @@ fn bound_chain_holds_at_most_max_bound_chain_instructions() {
         chain(limit - 2).reasons(),
         vec![UnresolvedReason::JumpTableNoBound]
     );
+    let told = Some(CfgResource::Edges);
+    assert_eq!(chain(limit - 2).unresolved[0].limit, told);
+    // `count` instructions from the entry, none of which bounds the jump that ends them.
+    let bare = |count: u32, last: &[u8]| {
+        let mut text = Text::new();
+        for at in 0..count {
+            text.at(0x1000 + at, &[0x90]);
+        }
+        text.at(0x1000 + count - last.len() as u32, last);
+        let jump = 0x1000 + count;
+        text.table_jump(jump, 0x85, jump + 7);
+        text.table(jump + 7, &[0x1080, 0x1081]);
+        text.at(0x1080, &[0xc3; 2]);
+        let flow = build(&image(&text, None), true);
+        (flow.unresolved[0].reason, flow.unresolved[0].limit)
+    };
+    let without = UnresolvedReason::JumpTableNoBound;
+    assert_eq!(bare(limit - 1, &[]), (without, None), "nothing above");
+    assert_eq!(bare(limit, &[]), (without, told));
+    // add eax, edx, which ends the search before the limit
+    assert_eq!(bare(limit + 8, &[0x01, 0xd0]), (without, None));
+}
+
+/// A mask bounds the jump only when the entry is in reach of the search above it.
+#[test]
+fn a_mask_too_far_from_the_entry_tells_the_limit() {
+    let masked = |nops: u32| {
+        let mut text = Text::new();
+        for at in 0..nops {
+            text.at(0x1000 + at, &[0x90]);
+        }
+        text.at(0x1000 + nops, &[0x83, 0xe0, 0x01]); // and eax, 1
+        let jump = 0x1003 + nops;
+        text.table_jump(jump, 0x85, jump + 7);
+        text.table(jump + 7, &[0x1080, 0x1081]);
+        text.at(0x1080, &[0xc3; 2]);
+        build(&image(&text, None), true)
+    };
+    let limit = bpl_xref::cfg::MAX_BOUND_CHAIN;
+    assert_eq!(masked(limit - 2).jump_tables.len(), 1);
+    let edge = masked(limit - 1).unresolved[0];
+    assert_eq!(edge.reason, UnresolvedReason::JumpTableAmbiguousBound);
+    assert_eq!(edge.limit, Some(CfgResource::Edges));
 }
 
 #[test]

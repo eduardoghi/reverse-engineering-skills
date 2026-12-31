@@ -417,6 +417,15 @@ impl UnresolvedReason {
     pub(crate) fn lacks_bound(self) -> bool {
         matches!(self, Self::JumpTableNoBound | Self::JumpTableAmbiguousBound)
     }
+
+    /// The limit that no budget changes that gives this reason.
+    pub(crate) fn limit(self) -> Option<CfgResource> {
+        match self {
+            Self::JumpTableTooLarge => Some(CfgResource::Edges),
+            Self::StructureUnsettled => Some(CfgResource::RecoveryRounds),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,6 +434,9 @@ pub struct UnresolvedEdge {
     pub target_rva: u32,
     pub target_known: bool,
     pub reason: UnresolvedReason,
+    /// The limit that no budget changes that kept the flow from following it,
+    /// when a higher one could.
+    pub limit: Option<CfgResource>,
 }
 
 impl UnresolvedEdge {

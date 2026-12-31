@@ -863,6 +863,8 @@ fn implausible_on_tables_are_rejected() {
         code.at(layout.cont, &[0xc3]);
         mutate(&mut code, &layout, &handlers);
         let flow = build(&code, true);
+        let limit = (name == "count above the limit").then_some(CfgResource::Edges);
+        assert_eq!(flow.unresolved[0].limit, limit, "{name}");
         assert_eq!(
             flow.reasons(),
             vec![UnresolvedReason::ExceptionTable],

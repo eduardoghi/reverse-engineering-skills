@@ -119,6 +119,8 @@ pub(super) struct FrameRecord {
     /// The frame is rejected for a data conflict of its `on` table or of its
     /// handler targets, a structural conflict.
     pub table_overlap: bool,
+    /// Its `on` table has more than `MAX_ON_ENTRIES`.
+    pub limit: Option<CfgResource>,
     pub handler: u32,
     pub body: u32,
     pub cont: u32,
@@ -145,6 +147,7 @@ impl FrameRecord {
             flags: FRAME_REGION_APPROX,
             cont_issue: false,
             table_overlap: false,
+            limit: None,
             handler: 0,
             body: 0,
             cont: 0,
@@ -857,7 +860,8 @@ impl<'a> Builder<'a, '_, '_> {
             [a, b, c, d, ..] => u32::from_le_bytes([a, b, c, d]),
             _ => return Ok(Err(UnresolvedReason::ExceptionTable)),
         };
-        if count == 0 || count > MAX_ON_ENTRIES {
+        record.limit = (count > MAX_ON_ENTRIES).then_some(CfgResource::Edges);
+        if count == 0 || record.limit.is_some() {
             return Ok(Err(UnresolvedReason::ExceptionTable));
         }
         self.budget
@@ -1432,13 +1436,15 @@ impl Builder<'_, '_, '_> {
     /// is rejected, whose finally continuation is missing, or that recovery
     /// left unsettled.
     pub(super) fn frame_issue(&self, site: u32) -> Option<(UnresolvedEdge, PartialReason)> {
-        let edge = |target: u32, reason| UnresolvedEdge {
+        let record = self.structures.frames.record(site);
+        let edge = |target: u32, reason: UnresolvedReason| UnresolvedEdge {
             site_rva: site,
             target_rva: target,
             target_known: target != 0,
             reason,
+            limit: record.and_then(|of| of.limit).or(reason.limit()),
         };
-        match self.structures.frames.record(site) {
+        match record {
             Some(record) => match record.reason {
                 Some(UnresolvedReason::ExceptionDepth) => Some((
                     edge(record.handler, UnresolvedReason::ExceptionDepth),

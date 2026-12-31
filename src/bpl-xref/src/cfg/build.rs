@@ -287,6 +287,8 @@ struct Builder<'a, 'b, 'c> {
     end_rva: u32,
     /// The end comes from `max_span`, not from the section end.
     span_limited: bool,
+    /// Where the section of the start ends.
+    section_end: u32,
     decoded: BTreeMap<u32, Decoded>,
     failed: BTreeMap<u32, Failure>,
     rejected: BTreeSet<u32>,
@@ -305,6 +307,8 @@ struct Builder<'a, 'b, 'c> {
     structure_finish: (u64, u64),
     /// Recovery did not settle every recognized structure.
     unsettled: bool,
+    /// The first limit that the search for the bound of a table came to.
+    table_limit: Option<CfgResource>,
     /// Recovery already applied the final resolution.
     resolved: bool,
     /// The final resolution fell back to the greedy one.
@@ -377,6 +381,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     budget.reset_flow_work();
     let mut builder = Builder::new(image, index, imports, options, start_rva.0, end_rva, budget);
     builder.span_limited = span_end <= section_end;
+    builder.section_end = section_end;
     builder.make_room = make_room;
     builder.extension = extension.filter(|_| options.extend);
     if let Err(stop) = builder.temp_reserve(FLOW_TREE_BYTES) {
@@ -425,6 +430,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             start_rva,
             end_rva,
             span_limited: false,
+            section_end: end_rva,
             decoded: BTreeMap::new(),
             failed: BTreeMap::new(),
             rejected: BTreeSet::new(),
@@ -439,6 +445,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             structures: StructureState::default(),
             structure_finish: (0, 0),
             unsettled: false,
+            table_limit: None,
             resolved: false,
             structural_roots: false,
             candidates: Candidates::default(),
@@ -968,8 +975,31 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         Ok(())
     }
 
-    /// Classifies a required successor that is not a block start.
-    fn missing_successor(&self, target: u32) -> (UnresolvedReason, PartialReason) {
+    /// Classifies a required successor that is not a block start, with the limit
+    /// that keeps the flow from it.
+    fn missing_successor(
+        &self,
+        target: u32,
+    ) -> (UnresolvedReason, PartialReason, Option<CfgResource>) {
+        let (reason, partial) = self.why_missing(target);
+        (reason, partial, self.span_limit(target, reason))
+    }
+
+    /// The span, when a longer one could follow `target`, which `reason` leaves
+    /// out. No span goes past the section or before the start.
+    fn span_limit(&self, target: u32, reason: UnresolvedReason) -> Option<CfgResource> {
+        let past = match reason {
+            UnresolvedReason::OutsideSpan => (self.end_rva..self.section_end).contains(&target),
+            UnresolvedReason::InvalidInstruction => {
+                self.end_rva < self.section_end
+                    && matches!(self.failed.get(&target), Some(Failure::Crosses))
+            }
+            _ => false,
+        };
+        past.then_some(CfgResource::Span)
+    }
+
+    fn why_missing(&self, target: u32) -> (UnresolvedReason, PartialReason) {
         if target < self.start_rva || target >= self.end_rva {
             let reason = if self.span_limited {
                 PartialReason::Resource(CfgResource::Span)
@@ -1249,6 +1279,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         target_rva: target,
                         target_known: true,
                         reason: UnresolvedReason::InsideInstruction,
+                        limit: None,
                     };
                     if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                         edge_failure = Some(resource_reason(stop));
@@ -1282,6 +1313,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                             target_rva: decoded.shown_target().unwrap_or(0),
                             target_known: decoded.shown_target().is_some(),
                             reason,
+                            limit: None,
                         };
                         if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                             edge_failure = Some(resource_reason(stop));
@@ -1328,6 +1360,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         target_rva: 0,
                         target_known: false,
                         reason,
+                        limit: None,
                     };
                     if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                         edge_failure = Some(resource_reason(stop));
@@ -1346,6 +1379,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                             target_rva: 0,
                             target_known: false,
                             reason,
+                            limit: self.table_limit(site, reason),
                         };
                         if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                             edge_failure = Some(resource_reason(stop));
@@ -1389,6 +1423,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                             target_rva: last.shown_target().unwrap_or(0),
                             target_known: last.shown_target().is_some(),
                             reason,
+                            limit: last
+                                .shown_target()
+                                .and_then(|target| self.span_limit(target, reason)),
                         };
                         if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                             edge_failure = Some(resource_reason(stop));
@@ -1443,12 +1480,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     }
                     continue;
                 }
-                let (reason, partial) = self.missing_successor(target);
+                let (reason, partial, limit) = self.missing_successor(target);
                 let edge = UnresolvedEdge {
                     site_rva: last_start,
                     target_rva: target,
                     target_known: true,
                     reason,
+                    limit,
                 };
                 if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                     edge_failure = Some(resource_reason(stop));
@@ -1465,12 +1503,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     table_edges += 1;
                     continue;
                 }
-                let (reason, partial) = self.missing_successor(target);
+                let (reason, partial, limit) = self.missing_successor(target);
                 let edge = UnresolvedEdge {
                     site_rva: last_start,
                     target_rva: target,
                     target_known: true,
                     reason,
+                    limit,
                 };
                 if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                     edge_failure = Some(resource_reason(stop));
@@ -1520,12 +1559,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         frame_edges += 1;
                         continue;
                     }
-                    let (reason, partial) = self.missing_successor(target);
+                    let (reason, partial, limit) = self.missing_successor(target);
                     let edge = UnresolvedEdge {
                         site_rva: last_start,
                         target_rva: target,
                         target_known: true,
                         reason,
+                        limit,
                     };
                     if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                         edge_failure = Some(resource_reason(stop));
@@ -2027,6 +2067,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 Some(self.stop.unwrap_or(PartialReason::UnresolvedTarget)),
             )),
         }
+    }
+
+    /// The limit that left the table of `site` without a bound, or that gives
+    /// `reason`.
+    fn table_limit(&self, site: u32, reason: UnresolvedReason) -> Option<CfgResource> {
+        let record = self.structures.tables.record(site);
+        record.and_then(|of| of.limit).or(reason.limit())
     }
 
     /// Positions of the table targets of `site` in `self.structures.tables.targets`.

@@ -114,6 +114,7 @@ fn tables(count: usize, first: u32) -> TableSet {
         set.records.push(TableRecord {
             site: 0x1800 + position,
             reason: None,
+            limit: None,
             table_rva: 0x1900 + 8 * position,
             index_rva: 0,
             bound: 2,
@@ -143,6 +144,7 @@ fn frames(count: usize) -> FrameSet {
             flags: 0,
             cont_issue: false,
             table_overlap: false,
+            limit: None,
             handler: START,
             body: START,
             cont: START,
@@ -1022,6 +1024,7 @@ fn a_quota_is_no_refusal_of_an_extended_flow() {
                 target_rva: 0,
                 target_known: false,
                 reason: UnresolvedReason::Indirect,
+                limit: None,
             });
             budget.limits.flow_work = flow_work;
             let mut builder = Builder::new(view, index, imports, options, START, END, budget);

@@ -271,6 +271,13 @@ impl Exhaustion {
     pub const fn spent(self) -> bool {
         matches!(self.kind(), crate::cfg::QuotaKind::Cumulative)
     }
+
+    /// Whether what is asked together shares the quota, so asking for less leaves more of it to
+    /// each. The others count again for each flow.
+    pub const fn is_shared(self) -> bool {
+        matches!(self, Self::BatchFlows)
+            || !matches!(self.kind(), crate::cfg::QuotaKind::PerOperation)
+    }
 }
 
 /// Whether an instruction starts at an address.
@@ -2696,6 +2703,7 @@ mod tests {
             target_rva: 0x1003,
             target_known: true,
             reason: UnresolvedReason::InsideInstruction,
+            limit: None,
         });
         assert_eq!(flow_reliability(&flow, strong), Ok(Reliability::Unreliable));
     }

@@ -659,7 +659,7 @@ fn charge_a_look(budget: &mut CfgBudget<'_>) -> Result<(), CfgError> {
 /// of the ones that have the prefix of `fs`, the decoding and the buffers are charged before they
 /// run, and so is each walk of a block when some write may link. Nothing for a flow without frame
 /// orphans, unless it does not know where a finally body goes on, whose code may link. A flow that
-/// a quota cut and that may return linked is refused with that quota.
+/// a quota or a fixed limit cut and that may return linked is refused with it.
 pub(crate) fn returns_linked<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,
@@ -696,7 +696,10 @@ pub(crate) fn returns_linked<'a>(
     }
     // the ways of a flow that lacks some cannot show that each one unlinks
     if lacks_a_continuation || flow.status != FlowStatus::Complete {
-        return Ok(true);
+        return match cut_by_reach(budget, flow)? {
+            Some(limit) if !lacks_a_continuation => Err(CfgError::Exhausted(limit)),
+            _ => Ok(true),
+        };
     }
     let edges = flow.edges.len() as u64;
     let unresolved = flow.unresolved.len() as u64;
@@ -731,26 +734,14 @@ pub(super) fn cut_by_quota(flow: &Flow) -> Option<CfgResource> {
     }
 }
 
-/// The limit that left out of `flow` a part that then looks like another function, as after a jump
-/// past the reach of a flow or a table with more entries than one may have. The status of the flow
-/// does not say it.
+/// The limit that kept `flow` from a part of its routine, as a jump past the reach of a flow and a
+/// table with more entries than one may have do. The status of the flow does not say it.
 pub(super) fn cut_by_reach(
     budget: &mut CfgBudget<'_>,
-    image: &PeView<'_>,
     flow: &Flow,
 ) -> Result<Option<CfgResource>, CfgError> {
     budget.charge_work(flow.unresolved.len() as u64, WorkKind::Query)?;
-    let start = image.va_to_rva(flow.key.start);
-    let end = start.map_or(0, |start| start.0.saturating_add(flow.key.options.max_span));
-    // No reach takes a flow out of the section of its start.
-    let section = start.and_then(|start| image.section_at(start));
-    let last = section.map_or(0, |one| one.rva.0.saturating_add(one.content_size()));
-    let past = |to: u32| (end..last).contains(&to);
-    Ok(flow.unresolved.iter().find_map(|edge| match edge.reason {
-        UnresolvedReason::JumpTableTooLarge => Some(CfgResource::Edges),
-        UnresolvedReason::OutsideSpan if edge.target().is_some_and(past) => Some(CfgResource::Span),
-        _ => None,
-    }))
+    Ok(flow.unresolved.iter().find_map(|edge| edge.limit))
 }
 
 /// Whether some write of `flow` may link, with nothing known of the ways into its block.

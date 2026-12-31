@@ -65,7 +65,7 @@ impl Default for CfgLimits {
 
 /// The quota that stopped an operation. Parent budget exhaustion is kept
 /// apart from the CFG's own quotas.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CfgResource {
     /// CFG work for the whole session (`CfgLimits::session_work`).
     SessionWork,

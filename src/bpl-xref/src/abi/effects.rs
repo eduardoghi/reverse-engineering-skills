@@ -1287,7 +1287,7 @@ impl EffectCache {
         if let Err(BodyRefusal::NotExact(_)) = body {
             match cut_by_quota(flow) {
                 Some(cut) => body = Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut))),
-                None => effect.part_out = cut_by_reach(budget, image, flow)?,
+                None => effect.part_out = cut_by_reach(budget, flow)?,
             }
         }
         // a body that calls a routine that returns with a frame linked proves nothing, as a

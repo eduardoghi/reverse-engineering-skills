@@ -5,7 +5,7 @@ use super::places::{ENTER, GIVE, KEEP, LEAVE, TAKE};
 use super::received::Passing;
 use super::typed::cast_to;
 use super::*;
-use crate::cfg::{FLOW_LIMIT, MAX_TABLE_ENTRIES};
+use crate::cfg::{FLOW_LIMIT, MAX_BOUND_CHAIN, MAX_ON_ENTRIES, MAX_TABLE_ENTRIES};
 use crate::class_images::BASE;
 use crate::dataflow::MOST_LEFT;
 
@@ -219,6 +219,64 @@ fn a_number_left_by_an_unknown_stack_pointer_leaves_nothing_supposed() {
     assert_ne!(seen.level, "conditional");
 }
 
+/// A routine with an exception frame whose handler never returns, before which it leaves
+/// a number. The handler goes by `stub`, and `rest` puts what is after that.
+fn protected(package: &mut Package, stub: &str, rest: &dyn Fn(&mut Package)) -> u32 {
+    let handle = package.method();
+    package.export(stub, handle);
+    let raise = package.method();
+    package.export("@System@@RaiseAgain$qqrv", raise);
+    package.align();
+    // push ebp; mov ebp, esp; mov dword [ebp+20h], 5; xor eax, eax; push ebp; push handler
+    let start = package.put(&[
+        0x55, 0x8b, 0xec, 0xc7, 0x45, 0x20, 5, 0, 0, 0, 0x33, 0xc0, 0x55, 0x68,
+    ]);
+    let handler = package.pointer(0);
+    // push fs:[eax]; mov fs:[eax], esp; nop
+    package.put(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0x90]);
+    // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; jmp over the handler
+    package.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0xe9]);
+    let over = package.dword(0);
+    let jump = |package: &mut Package, op: u8, to: u32| {
+        let at = package.put(&[op]);
+        package.put(&to.wrapping_sub(at + 5).to_le_bytes());
+        at
+    };
+    let at = jump(package, 0xe9, handle);
+    package.patch(handler, at);
+    rest(package);
+    jump(package, 0xe8, raise);
+    package.patch(over, package.here() - (over + 4));
+    package.leave_unrelocated(over);
+    // pop ebp; ret
+    package.put(&[0x5d, 0xc3]);
+    start
+}
+
+/// A table of an `on` with more entries than one may have leaves the frame of a routine unknown, so
+/// nothing shows that it returns without a frame linked, and the answer says why.
+#[test]
+fn an_answer_says_that_a_limit_hides_whether_a_callee_links_a_frame() {
+    let kept = |routine, _: &Passing| vec![ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
+    let on = |entries: u32| {
+        let table = move |package: &mut Package| {
+            let end = package.dword(entries) + 4 + 8 * entries;
+            for _ in 0..entries {
+                // any class, and the code after the table
+                package.pointer(BASE + 0x1000);
+                package.pointer(end);
+            }
+        };
+        let any = "@System@@HandleOnException$qqrv";
+        calling(&|package| protected(package, any, &table), &kept)
+    };
+    let (seen, text, cut) = on(MAX_ON_ENTRIES);
+    assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
+    let (seen, text, cut) = on(MAX_ON_ENTRIES + 1);
+    assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
+    assert!(text.contains("quota Edges"), "{text}");
+}
+
 /// A routine that calls nothing and leaves ESP where nobody can tell may leave it over the frame of
 /// its caller, where the caller writes next. That takes away only what a write by the stack may
 /// change.
@@ -321,10 +379,27 @@ fn table(package: &mut Package, entries: u32) -> u32 {
     start
 }
 
-/// Two routines of which the reach of a flow leaves a part out, with the limit of each.
-const CUT: [(Routine<'static>, &str); 2] = [
+/// Puts a bounded jump through a table to the same store, with `between` instructions after its test.
+fn chained(package: &mut Package, between: u32) -> u32 {
+    // cmp ecx, 1; ja over the jump; nop; jmp [ecx*4+table]
+    let start = package.put(&[0x83, 0xf9, 1, 0x77, between as u8 + 7]);
+    package.put(&vec![0x90; between as usize]);
+    package.put(&[0xff, 0x24, 0x8d]);
+    let at = package.dword(0);
+    let next = package.put(&stores([(KEPT, 5)]));
+    package.align();
+    package.patch(at, package.here());
+    package.pointer(next);
+    package.pointer(next);
+    start
+}
+
+/// Three routines of which a limit leaves a part out, with the name of each.
+const CUT: [(Routine<'static>, &str); 3] = [
     (&|package| far(package, FLOW_LIMIT), "Span"),
     (&|package| table(package, MAX_TABLE_ENTRIES + 1), "Edges"),
+    // The compare, the branch and the jump count too.
+    (&|package| chained(package, MAX_BOUND_CHAIN - 2), "Edges"),
 ];
 
 /// A jump past the reach of a flow and a table with more entries than one may have hide the rest of
@@ -333,9 +408,11 @@ const CUT: [(Routine<'static>, &str); 2] = [
 #[test]
 fn an_answer_says_that_the_reach_of_a_flow_cut_the_body_of_a_callee() {
     let kept = |routine, _: &Passing| vec![ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE];
-    let whole: [Routine<'_>; 2] = [&|package| far(package, FLOW_LIMIT - 0x100), &|package| {
-        table(package, MAX_TABLE_ENTRIES)
-    }];
+    let whole: [Routine<'_>; 3] = [
+        &|package| far(package, FLOW_LIMIT - 0x100),
+        &|package| table(package, MAX_TABLE_ENTRIES),
+        &|package| chained(package, MAX_BOUND_CHAIN - 3),
+    ];
     for routine in whole {
         let (seen, text, cut) = calling(routine, &kept);
         assert_eq!((seen.level, cut), ("candidate", 0), "{text}");

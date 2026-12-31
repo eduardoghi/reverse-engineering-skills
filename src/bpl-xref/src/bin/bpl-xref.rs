@@ -1448,7 +1448,17 @@ fn unanswered(report: &VcallReport) -> Option<String> {
     ];
     let cuts: Vec<_> = cuts.into_iter().flatten().collect();
     let all = cuts.join(" and ");
-    (!cuts.is_empty()).then(|| format!("{all}. Ask for fewer sites in each run"))
+    // A limit of one flow is the same however many sites are asked.
+    let shared = [&report.incomplete, &report.unread, &report.unentered]
+        .into_iter()
+        .flat_map(|cut| &cut.quotas)
+        .any(|(cause, _)| cause.is_shared());
+    let advice = if shared {
+        ". Ask for fewer sites in each run"
+    } else {
+        ""
+    };
+    (!cuts.is_empty()).then(|| format!("{all}{advice}"))
 }
 
 /// How many sites are in `cut`, which are `what`, by the `kind` of each cause.
@@ -1853,6 +1863,11 @@ mod tests {
         report.incomplete = Cut::default();
         let one = unanswered(&report).unwrap();
         assert!(one.starts_with("1 of 9 sites answered without"), "{one}");
+        let span = Exhaustion::Cfg(CfgResource::Span);
+        report.unread.quotas = vec![(span, 1)];
+        let fixed = unanswered(&report).unwrap();
+        assert!(fixed.contains("quota Span"), "{fixed}");
+        assert!(!fixed.contains("Ask for"), "{fixed}");
         report.unread = Cut::default();
         assert_eq!(unanswered(&report), None);
     }
