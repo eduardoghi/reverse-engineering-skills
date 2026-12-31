@@ -43,10 +43,13 @@ use crate::xref::ReferenceSource;
 use crate::{Budget, Error, PeView, Rva, Va};
 
 mod entries;
+#[cfg(test)]
+mod map_tests;
 mod received;
 #[cfg(test)]
 mod ways_tests;
 pub(crate) use entries::Entry;
+use entries::FlowMap;
 pub use received::{Param, Part, Passed, Received, ReceivedState};
 
 /// What a closed list of callers supposes.
@@ -198,6 +201,10 @@ pub(crate) struct CallerSession {
     entered: BTreeMap<Va, (u32, u32)>,
     inside: Vec<Inside>,
     places: FlowPlaces,
+    /// What the search of the ways to a call reads of the flows, of the functions
+    /// whose flow was in the cache when an answer of them was found.
+    maps: BTreeMap<Va, FlowMap>,
+    map: FlowMap,
     ways: Vec<WayIn>,
     /// The bytes of the branches into the stretch that is looked at, and what is
     /// known of each one.

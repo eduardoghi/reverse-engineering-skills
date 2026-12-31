@@ -498,6 +498,26 @@ fn an_answer_without_targets_asks_for_no_search() {
     assert_eq!(answer.missing, ["object-type"]);
 }
 
+/// Nor is anything of its flow kept for one, however long it is.
+#[test]
+fn an_answer_without_targets_keeps_nothing_of_its_flow() {
+    let search = |length: usize| {
+        let mut app = App::new();
+        let mut pieces = vec![Bytes(&[0x85, 0xc9, 0x74, 1, 0x40]); length];
+        pieces.extend([TABLE, BY_EDX, RET]);
+        let (_, site) = app.function(&pieces);
+        let file = app.package.build();
+        let work = |skipped: bool| {
+            let _rest = skipped.then(crate::vcall::entered::Skipped::new);
+            let mut budget = Budget::default();
+            ask_within(&[&file], &[site], &VcallOptions::default(), &mut budget);
+            budget.used().work
+        };
+        work(false) - work(true)
+    };
+    assert_eq!(search(2), search(60));
+}
+
 /// More calls than one search takes, each with an answer of its own.
 #[test]
 fn the_calls_of_a_large_function_have_an_answer_each() {
@@ -568,20 +588,23 @@ fn a_quota_ends_the_search_of_every_function_after_it() {
         let run = ask_within(&[&file], &[large, small], &options, &mut budget);
         let named = run.answers.into_iter().map(|answer| {
             let answer = answer.unwrap();
-            assert_eq!(answer.level, "conditional");
-            answer.assumed.contains(&"indexed-owners")
+            let named = answer.assumed.contains(&"indexed-owners");
+            (answer.level == "conditional").then_some(named)
         });
-        (named.collect::<Vec<_>>(), budget.used().work)
+        (named.collect::<Option<Vec<_>>>(), budget.used().work)
     };
     let (named, all) = within(crate::Limits::default().work);
-    assert_eq!(named, [false; 2]);
+    assert_eq!(named, Some(vec![false; 2]));
     let before = {
         let _rest = crate::vcall::entered::Skipped::new();
         within(crate::Limits::default().work).1
     };
+    // What the search needs of the flows is paid for before the rest of the answers.
+    let enough = |&work: &u64| within(work).0.is_some();
+    let before = (before..all).find(enough).unwrap();
     let mut stopped = 0;
     for work in before..all {
-        let (named, _) = within(work);
+        let named = within(work).0.unwrap();
         assert!(named[1] || !named[0], "{work}");
         stopped += u32::from(named[0]);
     }
@@ -619,4 +642,32 @@ fn a_call_to_the_next_instruction_that_does_not_come_back_is_a_way() {
     let answer = ask(true);
     assert_eq!(answer.level, "candidate", "{answer:?}");
     assert_eq!(answer.missing, ["base-definition"]);
+}
+
+/// The answers of many functions come before the search, and by then the cache let go of the flows of
+/// most of them. The search does not build those again.
+#[test]
+fn the_search_builds_no_flow_that_an_answer_had() {
+    let work = |functions: u32| {
+        let mut app = App::new();
+        // A long function, whose flow costs more than all the rest.
+        let load = Address(0xba, app.leaf.vmt);
+        let mut pieces = vec![load, BY_EDX];
+        pieces.extend((0..60).map(|_| Bytes(&[0x85, 0xc0])));
+        pieces.push(RET);
+        let sites: Vec<_> = (0..functions)
+            .map(|_| app.function(&pieces).0 + 5)
+            .collect();
+        let file = app.package.build();
+        let mut budget = Budget::default();
+        let run = ask_within(&[&file], &sites, &VcallOptions::default(), &mut budget);
+        for answer in run.answers {
+            assert_eq!(answer.unwrap().level, "conditional");
+        }
+        budget.used().work
+    };
+    // The cache holds the flows of the first two sizes, and not those of the others.
+    let [few, held, more, most] = [16, 32, 48, 80].map(work);
+    let (each, past) = ((held - few) / 16, (most - more) / 32);
+    assert!(past < each + each / 8, "{past} for {each}");
 }

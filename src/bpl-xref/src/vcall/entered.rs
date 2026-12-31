@@ -53,6 +53,16 @@ impl Drop for Skipped {
     }
 }
 
+/// Keeps what the search needs of the flow of `function`, which has an answer
+/// with targets, while the cache has it.
+pub(super) fn keep(analysis: &mut Analysis<'_, '_>, function: Va) -> Result<(), AnalysisError> {
+    #[cfg(test)]
+    if SKIPPED.get() {
+        return Ok(());
+    }
+    analysis.keep_map(function)
+}
+
 /// What the file shows for each site of the first trace of `solved`, `None` for
 /// the ones without targets. Each site was asked as many times as `ascending`
 /// has it.

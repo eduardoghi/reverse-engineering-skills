@@ -2882,6 +2882,10 @@ interface of the files, so such a call has candidates and no target.
   - a quota ended the search or came before it, or the search ran into a fixed limit of one flow.
     The answer keeps its level, `quota` names it and the exit status is 2.
 
+  What the search reads of the flow of the function is kept from the time of its answer, if it fits in
+  what the quota has left, and paid for then. The cache lets go of the flow before the end of a large
+  run, and building it again costs more.
+
   `--without indexed-owners` does not leave the search out, and an answer that would name it is a
   `candidate`.
 - An object that the caller keeps in a field of a record of its own stack, or in a variable there,

@@ -645,6 +645,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         let mut reader = FlowReader::new(objects, queries.len(), analysis.budget())?;
         analysis.traces(&queries, &mut reader)?;
         let flows = reader.flows;
+        let mut kept = None;
         for (one, asked) in asked.iter().zip(queries.as_chunks::<2>().0) {
             analysis.budget().work(1)?;
             let base = flows.register(&asked[0], analysis.budget())?;
@@ -655,6 +656,10 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             }
             if let Some(cause) = facts.stopped.filter(|cause| cause.spent()) {
                 stop.get_or_insert(cause);
+            }
+            if facts.may_have_targets() && kept != Some(one.function) {
+                super::entered::keep(analysis, one.function)?;
+                kept = Some(one.function);
             }
             let (text, facts) = (one.text, Ok(facts));
             self.trace.put(one.at, Traced { text, facts });
@@ -1672,6 +1677,17 @@ fn tables(alt: &Alt) -> Option<Tables> {
 }
 
 impl Facts {
+    /// Whether the answer names where the call goes, unless the lists take that
+    /// from it.
+    fn may_have_targets(&self) -> bool {
+        let known = match self.form {
+            Form::ClassTable => true,
+            Form::Object | Form::ClassReference => self.typing != Typing::Unknown,
+            _ => false,
+        };
+        known && self.stopped.is_none() && self.lacks == Lacks::default()
+    }
+
     fn unknown(offset: i32) -> Self {
         Self {
             offset,

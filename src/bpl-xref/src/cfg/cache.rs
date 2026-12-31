@@ -640,6 +640,12 @@ impl FlowCache {
         self.refusals.push_back(key);
     }
 
+    /// The flow of `start`, if the cache holds it, which stays in its place there.
+    pub(crate) fn held(&self, start: Va, options: FlowOptions) -> Option<&Flow> {
+        let mut flows = self.entries.iter();
+        flows.find(|flow| flow.key.start == start && flow.key.options == options)
+    }
+
     /// Whether the cache holds the flow of `key`.
     pub(crate) fn holds(&self, key: &FlowKey) -> bool {
         self.position(key).is_some()
