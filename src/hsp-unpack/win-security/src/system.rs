@@ -17,11 +17,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::{
     ATTRIBUTE_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
     GetKernelObjectSecurity, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    SCOPE_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+    SCOPE_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SetKernelObjectSecurity,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT,
-    GetFileInformationByHandle, MoveFileExW, ReplaceFileW,
+    FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    MoveFileExW, ReplaceFileW,
 };
 use windows_sys::core::BOOL;
 
@@ -36,13 +37,22 @@ const READABLE: u32 = OWNER_SECURITY_INFORMATION
     | SCOPE_SECURITY_INFORMATION;
 /// More than two lists of 64 KiB, the most that one can have, and two SIDs.
 const LARGEST: u32 = 1 << 18;
+/// The attributes of a file, in what `CreateFileW` takes together with its own flags.
+const ATTRIBUTES: u32 = 0x7FFF;
 
-/// Which file of the machine one is, by its volume and its index there. It is only sure while a
+/// Which file of the machine one is, by its volume and its number there. It is only sure while a
 /// handle to the file is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
-    volume: u32,
-    index: (u32, u32),
+    volume: u64,
+    file: Number,
+}
+
+/// ReFS has files whose number only fits the long kind, and FAT has only the short one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Number {
+    Long([u8; 16]),
+    Short(u32, u32),
 }
 
 /// The security of a file that was opened with `READ_CONTROL`, or `None` when its file system says
@@ -105,7 +115,7 @@ pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> 
         bInheritHandle: 0,
     };
     // A link that is there is a name that is taken, and not one to create the target of.
-    let flags = attributes | FILE_FLAG_OPEN_REPARSE_POINT;
+    let flags = attributes & ATTRIBUTES | FILE_FLAG_OPEN_REPARSE_POINT;
     // SAFETY: `path` ends in a zero. `given` has its own size, and its descriptor is null or points
     // to `descriptor`, which is aligned, stays there until the end of the function and, as
     // `for_new_file` makes it, has no offset or size that leads out of it.
@@ -127,14 +137,51 @@ pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> 
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+/// Gives the access list of `security` to a file that was opened with `WRITE_DAC`, as it is, with the
+/// marks of what came from the folder. The owner, the group and the labels stay.
+pub fn give_access(file: &File, security: &Security) -> io::Result<()> {
+    let descriptor = aligned(&security.for_access_alone());
+    // Microsoft asks for SetSecurityInfo here, but that one works out the entries of the folder again
+    // from what the folder has now, which can let in people that the list doesn't. This one keeps the
+    // list as it comes.
+    // SAFETY: the handle is open. `descriptor` is aligned, stays there during the call, which only
+    // reads it, and, as `for_access_alone` makes it, has no offset or size that leads out of it.
+    check(unsafe {
+        SetKernelObjectSecurity(
+            file.as_raw_handle(),
+            DACL_SECURITY_INFORMATION,
+            descriptor.as_ptr().cast_mut().cast(),
+        )
+    })
+}
+
 /// Which file is open. Two handles of one file give the same.
 pub fn identity(file: &File) -> io::Result<Identity> {
+    let mut found = FILE_ID_INFO::default();
+    let size = size_of::<FILE_ID_INFO>() as u32;
+    // SAFETY: the handle is open, and `found` is the structure that this class of the call fills, with
+    // its own size.
+    let done = check(unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut found).cast(),
+            size,
+        )
+    });
+    if done.is_ok() {
+        return Ok(Identity {
+            volume: found.VolumeSerialNumber,
+            file: Number::Long(found.FileId.Identifier),
+        });
+    }
+    // Not every file system has the long number, and every one answers this.
     let mut found = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open, and `found` is the structure that the call fills.
     check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) })?;
     Ok(Identity {
-        volume: found.dwVolumeSerialNumber,
-        index: (found.nFileIndexHigh, found.nFileIndexLow),
+        volume: found.dwVolumeSerialNumber.into(),
+        file: Number::Short(found.nFileIndexHigh, found.nFileIndexLow),
     })
 }
 
@@ -307,6 +354,47 @@ mod tests {
             Ok(file) => assert!(security_of(&file).has_owner_of(&asked)),
             Err(error) => assert!(is(&error, 1307), "{error}"),
         }
+    }
+
+    /// The call marks nothing by itself and takes nothing from the folder.
+    #[test]
+    fn an_access_list_is_given_as_another_file_has_it() {
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        let folder = Folder::new("exact");
+        let mut failures = Vec::new();
+        for (name, change) in [
+            ("inherited", &[][..]),
+            ("one more", &["/grant", "*S-1-1-0:(W)"]),
+            ("its own", &["/inheritance:d"]),
+        ] {
+            let path = folder.file(name);
+            if !change.is_empty() {
+                let done = Command::new("icacls").arg(&path).args(change).output();
+                let done = done.unwrap();
+                assert!(done.status.success(), "icacls failed: {done:?}");
+            }
+            let old = security_of(&open(&path));
+            let new = folder.0.join(format!("new {name}"));
+            let created = security_of(&create_new(&new, Some(&old), 0).unwrap());
+            let mut options = OpenOptions::new();
+            let options = options.access_mode(READ_CONTROL | WRITE_DAC);
+            let file = options.open(&new).unwrap();
+            let given = give_access(&file, &old);
+            let got = security_of(&file);
+            if given.is_err() || got != old {
+                failures.push(format!(
+                    "{name}: {given:?}\n  old {old:?}\n  created {created:?}\n  given {got:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        // A handle without the right to do it changes nothing.
+        let path = folder.file("refused");
+        let file = open(&path);
+        let before = security_of(&file);
+        let error = give_access(&file, &before).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
     }
 
     #[test]

@@ -903,8 +903,23 @@ fn what_a_kill_leaves_is_as_closed_as_the_file_that_was_there() {
     // The other account can't reach the folder where the tests are built.
     let drive = std::env::var("SystemDrive").unwrap();
     let id = std::process::id();
+    // It goes away also when the test fails halfway, and the program, which holds it, before it.
+    struct Folder(PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     let folder = PathBuf::from(format!(r"{drive}\hsp-unpack-tests-{id}-killed"));
     fs::create_dir(&folder).unwrap();
+    let _removed = Folder(folder.clone());
     let own = Command::new("whoami").output().unwrap().stdout;
     let own = String::from_utf8(own).unwrap().trim().to_owned();
     let (all, mine) = (format!("{own}:(OI)(CI)F"), format!("{own}:F"));
@@ -941,15 +956,15 @@ fn what_a_kill_leaves_is_as_closed_as_the_file_that_was_there() {
             &restricted,
             &["/inheritance:r", "/grant:r", &mine],
         );
-        let mut child = tool(&["extract"], &file).arg(&out).spawn().unwrap();
-        while child.try_wait().unwrap().is_none() {
+        let child = tool(&["extract"], &file).arg(&out).spawn().unwrap();
+        let mut child = Running(child);
+        while child.0.try_wait().unwrap().is_none() {
             if temporary().is_some_and(|path| size(&path) > 0) {
-                child.kill().unwrap();
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        child.wait().unwrap();
+        drop(child);
         temporary()
     });
     let left = left.unwrap();
@@ -969,5 +984,4 @@ fn what_a_kill_leaves_is_as_closed_as_the_file_that_was_there() {
     // Only its access list keeps it closed, since whoever ran the program reads it.
     assert!(size(&left) > 0 && fs::File::open(&left).is_ok());
     assert_eq!(fs::read(&restricted).unwrap(), b"old");
-    fs::remove_dir_all(&folder).unwrap();
 }

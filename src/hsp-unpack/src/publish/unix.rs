@@ -61,6 +61,9 @@ struct Kept {
     attributes: Vec<(CString, Vec<u8>)>,
 }
 
+/// Which file a temporary one is, which only Windows looks at again.
+pub struct Made;
+
 impl Folder {
     pub fn open(path: &Path, _: &Cell<u32>) -> io::Result<Self> {
         // Only the right to pass through the folder is needed, as when a file is opened by its path.
@@ -162,14 +165,14 @@ impl Folder {
 
     /// A new file gets the permissions that the umask leaves. One that replaces another is only of
     /// who extracts until it is complete.
-    pub fn create(&self, name: &str, old: Option<&Old>) -> io::Result<File> {
+    pub fn create(&self, name: &str, old: Option<&Old>) -> io::Result<(File, Made)> {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
         let mut mode = Mode::RUSR | Mode::WUSR;
         if old.is_none() {
             mode |= Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
         }
         let file = rustix::fs::openat(&self.dir, name, flags | OFlags::CLOEXEC, mode)?;
-        Ok(file.into())
+        Ok((file.into(), Made))
     }
 
     /// A file that has no name in the folder, where the system has them. It goes away with its
@@ -257,7 +260,7 @@ impl Folder {
 
     fn link_new(&self, temporary: &str, name: &str) -> io::Result<()> {
         match rustix::fs::linkat(&self.dir, temporary, &self.dir, name, AtFlags::empty()) {
-            Ok(()) => self.remove(temporary),
+            Ok(()) => self.remove(temporary, &Made),
             Err(Errno::EXIST) => Err(changed()),
             // Nor hard links. A file that appears from here on is replaced.
             Err(Errno::PERM | Errno::NOSYS | Errno::NOTSUP) => {
@@ -270,7 +273,7 @@ impl Folder {
         }
     }
 
-    pub fn remove(&self, name: &str) -> io::Result<()> {
+    pub fn remove(&self, name: &str, _: &Made) -> io::Result<()> {
         Ok(rustix::fs::unlinkat(&self.dir, name, AtFlags::empty())?)
     }
 }

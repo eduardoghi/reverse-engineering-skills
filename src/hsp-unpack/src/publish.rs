@@ -81,15 +81,21 @@ impl Folder {
         let created = create_free(&self.next, "part", |temporary| {
             self.system.create(temporary, old.as_ref())
         });
-        let (temporary, file) = created.map_err(&failed)?;
+        let (temporary, (file, made)) = created.map_err(&failed)?;
         let mut temporary = Temporary {
             folder: &self.system,
             name: temporary,
+            made,
             is_placed: false,
         };
         // Moved after `temporary`, so that it is closed before its name is removed.
         let file = file;
-        fill(&file)?;
+        let filled = fill(&file);
+        #[cfg(windows)]
+        if filled.is_err() {
+            system::empty(&file);
+        }
+        filled?;
         self.system
             .commit(file, &temporary.name, name, old, &self.next)
             .map_err(&failed)?;
@@ -107,6 +113,7 @@ impl Folder {
 struct Temporary<'a> {
     folder: &'a system::Folder,
     name: String,
+    made: system::Made,
     is_placed: bool,
 }
 
@@ -114,7 +121,7 @@ impl Drop for Temporary<'_> {
     fn drop(&mut self) {
         if !self.is_placed {
             // There is nothing more to do about a file that can't be removed.
-            let _ = self.folder.remove(&self.name);
+            let _ = self.folder.remove(&self.name, &self.made);
         }
     }
 }

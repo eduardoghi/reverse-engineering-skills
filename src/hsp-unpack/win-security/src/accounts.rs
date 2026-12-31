@@ -2,7 +2,7 @@
 //! administrator and changes the machine, so the tests only do it where they are told to.
 
 use std::hash::{BuildHasher, RandomState};
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
@@ -121,7 +121,10 @@ impl Drop for User {
         let code = unsafe { NetUserDel(ptr::null(), self.0.as_ptr()) };
         if code != 0 {
             let error = io::Error::from_raw_os_error(code as i32);
-            eprintln!("an account of the tests can't be removed: {error}");
+            // What a test prints is only shown when it fails, and this has to be seen.
+            let name = String::from_utf16_lossy(&self.0);
+            let name = name.trim_end_matches('\0');
+            let _ = writeln!(io::stderr(), "LEFT BEHIND, the account {name}: {error}");
         }
     }
 }

@@ -6,7 +6,8 @@
 //! The new content of a file that is replaced can be as private as the old one. So the temporary file
 //! is created with the owner and the access list of the old file, and what it got is read back before
 //! anything is written to it. An old file whose owner or access list a new one can't get is left as
-//! it was.
+//! it was. A file is created with every entry as its own, so once it is complete it gets the list as
+//! the old file has it, with the marks of what came from the folder.
 //!
 //! A file is replaced with `ReplaceFileW`, which keeps its access list, creation time and named
 //! streams, but not its owner. Windows doesn't promise that it is atomic, so it always gets a
@@ -22,7 +23,7 @@ use std::io;
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use win_security::{Identity, Security, create_new, identity, move_new, security};
+use win_security::{Identity, Security, create_new, give_access, identity, move_new, security};
 
 use super::{changed, create_free, not_kept};
 
@@ -34,6 +35,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const DELETE: u32 = 0x0001_0000;
 const READ_CONTROL: u32 = 0x0002_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
 const READ_ATTRIBUTES: u32 = 0x80;
 const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
@@ -63,6 +65,9 @@ pub struct Old {
     /// while the new one is written.
     held: File,
 }
+
+/// Which file a temporary one is.
+pub struct Made(Identity);
 
 /// Which file one is, and what changes when it is written to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,10 +149,12 @@ impl Folder {
 
     /// Creates a temporary file. One that is for the place of `old` is as closed as it is from the
     /// start.
-    pub fn create(&self, name: &str, old: Option<&Old>) -> io::Result<File> {
+    pub fn create(&self, name: &str, old: Option<&Old>) -> io::Result<(File, Made)> {
         let path = self.path.join(name);
         let Some(old) = old else {
-            return create_new(&path, None, 0);
+            let file = create_new(&path, None, 0)?;
+            let made = Made(identity(&file)?);
+            return Ok((file, made));
         };
         let attributes = old.found.attributes & KEPT_ATTRIBUTES;
         let created = create_new(&path, old.security.as_ref(), attributes);
@@ -157,13 +164,14 @@ impl Folder {
             _ => error,
         })?;
         // Windows doesn't say when it gives a file something else than what was asked for.
+        let made = Made(identity(&file)?);
         if let Err(error) = check_is_as_closed(&file, old) {
             drop(file);
             // It is empty, and there is nothing more to do about a file that can't be removed.
-            let _ = fs::remove_file(&path);
+            let _ = self.remove(name, &made);
             return Err(error);
         }
-        Ok(file)
+        Ok((file, made))
     }
 
     pub fn commit(
@@ -178,17 +186,25 @@ impl Folder {
             drop(file);
             return self.place_new(temporary, name);
         };
-        // While `file` is open nobody can take its name, so this is the same file.
-        let made = look(&self.path.join(temporary))?;
-        drop(file);
-        let is_unchanged = match look(&self.path.join(name)) {
-            Ok(now) => tell(&now)? == old.found && security(&now)? == old.security,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
-        };
-        if !is_unchanged {
-            return Err(changed());
+        let path = self.path.join(name);
+        // Until `file` is closed nobody else can open the new content. Someone who may no longer open
+        // the old file may still be let in by the access list that the new one was created with.
+        if let Err(error) = check_is_unchanged(&path, &old) {
+            empty(&file);
+            return Err(error);
         }
+        // While `file` is open nobody can take its name, so this is the same file.
+        let from = self.path.join(temporary);
+        let made = match &old.security {
+            None => look(&from)?,
+            Some(security) => {
+                let made = open_to_give(&from)?;
+                give(&made, security)?;
+                made
+            }
+        };
+        drop(file);
+        check_is_unchanged(&path, &old)?;
         self.replace(temporary, &made, name, old, next)
     }
 
@@ -226,17 +242,22 @@ impl Folder {
             self.path.join(&backup),
         );
         if let Err(error) = win_security::replace(&to, &from, &aside) {
-            return Err(put_back(&aside, &to, error));
+            return Err(put_back(&aside, &to, &old.held, error));
         }
         check_is_placed(&to, made, &aside)?;
-        if let Err(error) = check_is_kept(made, &old) {
-            return Err(undo(&from, &to, &aside, error));
+        if let Err(error) = keep(made, &old) {
+            return Err(undo(&from, (&to, made), (&aside, &old.held), error));
         }
         discard(&aside, old)
     }
 
-    pub fn remove(&self, name: &str) -> io::Result<()> {
-        fs::remove_file(self.path.join(name))
+    /// Removes a temporary file, unless its name is of another file by now.
+    pub fn remove(&self, name: &str, made: &Made) -> io::Result<()> {
+        let path = self.path.join(name);
+        if identity(&open_only(&path, READ_ATTRIBUTES)?)? != made.0 {
+            return Err(changed());
+        }
+        fs::remove_file(path)
     }
 }
 
@@ -301,31 +322,86 @@ fn discard(backup: &Path, old: Old) -> io::Result<()> {
 }
 
 /// `ReplaceFileW` can fail with the old file already under the backup name. It gets its own name
-/// back, unless another file took it, and then the error says where it is.
-fn put_back(backup: &Path, to: &Path, failed: io::Error) -> io::Error {
-    let is_absent =
-        fs::symlink_metadata(backup).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
-    if is_absent || move_new(backup, to).is_ok() {
+/// back, unless another file took it, and then the error says where it is. `old` is the old file,
+/// and nothing else is moved.
+fn put_back(backup: &Path, to: &Path, old: &File, failed: io::Error) -> io::Error {
+    let is_old = |path| is_file_at(path, old).unwrap_or(false);
+    if is_old(to) || is_old(backup) && move_new(backup, to).is_ok() {
         return failed;
     }
-    let message = format!("{failed}. The old file is now {}", name_of(backup));
-    io::Error::new(failed.kind(), message)
+    let place = if is_old(backup) {
+        format!("The old file is now {}", name_of(backup))
+    } else {
+        "Another program moved the old file, which isn't under its name".to_owned()
+    };
+    io::Error::new(failed.kind(), format!("{failed}. {place}"))
 }
 
 /// Takes back a replacement that `ReplaceFileW` made. The new file goes back to its temporary name,
-/// and the old one to its own.
-fn undo(temporary: &Path, to: &Path, backup: &Path, failed: io::Error) -> io::Error {
-    match move_new(to, temporary) {
-        Ok(()) => put_back(backup, to, failed),
+/// and the old one to its own. Each path comes with the file that has to be there to be moved.
+fn undo(
+    temporary: &Path,
+    (to, made): (&Path, &File),
+    (backup, old): (&Path, &File),
+    failed: io::Error,
+) -> io::Error {
+    let moved = match is_file_at(to, made) {
+        Ok(true) => move_new(to, temporary),
+        Ok(false) => Err(io::Error::other("another program put a file there")),
+        Err(error) => Err(error),
+    };
+    match moved {
+        Ok(()) => put_back(backup, to, old, failed),
         Err(error) => {
             let message = format!(
-                "{failed}. But the new one is in place and can't be moved back: {error}. The old \
-                 file is now {}",
+                "{failed}. But the replacement can't be taken back: {error}. What was there before \
+                 is now {}",
                 name_of(backup)
             );
             io::Error::new(failed.kind(), message)
         }
     }
+}
+
+/// Takes the content out of a temporary file that isn't going to be used, before it is closed. There
+/// is a moment between that and its removal, in which someone who lost access to the old file could
+/// open it.
+pub fn empty(file: &File) {
+    // It is removed anyway.
+    let _ = file.set_len(0);
+}
+
+/// Fails if the file at a path isn't the old one any more, or changed.
+fn check_is_unchanged(path: &Path, old: &Old) -> io::Result<()> {
+    let is_unchanged = match look(path) {
+        Ok(now) => tell(&now)? == old.found && security(&now)? == old.security,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if is_unchanged { Ok(()) } else { Err(changed()) }
+}
+
+fn open_to_give(path: &Path) -> io::Result<File> {
+    let rights = READ_CONTROL | READ_ATTRIBUTES | WRITE_DAC;
+    open_only(path, rights).map_err(|error| not_kept(ACCESS, error))
+}
+
+/// Gives a file an access list as another one has it, and reads it back.
+fn give(new: &File, old: &Security) -> io::Result<()> {
+    give_access(new, old).map_err(|error| not_kept(ACCESS, error))?;
+    check_security(new, Some(old), Security::eq)
+}
+
+/// Once the new file is in place, sees that it has what the old one has now. `ReplaceFileW` can write
+/// the access list with other marks of what came from the folder, so it is given again then.
+fn keep(new: &File, old: &Old) -> io::Result<()> {
+    let now = security(&old.held).map_err(|error| not_kept(ACCESS, error))?;
+    if let Some(now) = &now
+        && check_security(new, Some(now), Security::eq).is_err()
+    {
+        give(new, now)?;
+    }
+    check_is_kept(new, old)
 }
 
 /// Before anything is written, fails if the new file lets others in than the old one does.
@@ -360,6 +436,13 @@ fn check_security(
         (Some(new), Some(old)) if !new.has_owner_of(old) => "owner",
         _ => ACCESS,
     };
+    // The log of the tests has to tell what Windows did even when it is put right after that. This
+    // isn't captured.
+    #[cfg(test)]
+    {
+        use std::io::Write;
+        let _ = writeln!(io::stderr(), "WINDOWS GAVE {new:?}\n         FOR {old:?}");
+    }
     Err(not_kept(what, another()))
 }
 
@@ -391,7 +474,7 @@ fn check_is_placed(to: &Path, made: &File, backup: &Path) -> io::Result<()> {
 
 /// Whether the file at a path is one that is open.
 fn is_file_at(path: &Path, file: &File) -> io::Result<bool> {
-    Ok(identity(&look(path)?)? == identity(file)?)
+    Ok(identity(&open_only(path, READ_ATTRIBUTES)?)? == identity(file)?)
 }
 
 fn name_of(path: &Path) -> String {
@@ -418,11 +501,16 @@ fn in_the_way(kind: &str) -> io::Error {
     io::Error::other(format!("{kind} is there, which extract doesn't write over"))
 }
 
-/// Opens what is at a path, even if it is a link, only to ask about it. That gets in the way of
-/// nobody, and nobody can keep it from happening by having the file open.
+/// Opens what is at a path, even if it is a link, only to ask about it.
 fn look(path: &Path) -> io::Result<File> {
+    open_only(path, READ_CONTROL | READ_ATTRIBUTES)
+}
+
+/// Opens what is at a path, even if it is a link, without its content. That gets in the way of
+/// nobody, and nobody can keep it from happening by having the file open.
+fn open_only(path: &Path, rights: u32) -> io::Result<File> {
     OpenOptions::new()
-        .access_mode(READ_CONTROL | READ_ATTRIBUTES)
+        .access_mode(rights)
         .custom_flags(FLAG_OPEN_REPARSE_POINT | FLAG_BACKUP_SEMANTICS)
         .open(path)
 }
@@ -879,27 +967,50 @@ mod tests {
     #[test]
     fn a_backup_gets_its_name_back_or_is_named_in_the_error() {
         let scratch = Scratch::new("back");
-        let (backup, to) = (scratch.out.join("backup"), scratch.out.join("to"));
-        let failed = || io::Error::other("the call failed");
+        let to = scratch.old("to");
+        let backup = scratch.out.join("backup");
+        let old = look(&to).unwrap();
+        let put_back = || put_back(&backup, &to, &old, io::Error::other("it failed")).to_string();
 
         // The call left everything in place.
-        assert_eq!(
-            put_back(&backup, &to, failed()).to_string(),
-            "the call failed"
-        );
+        assert_eq!(put_back(), "it failed");
 
-        fs::write(&backup, "old").unwrap();
-        assert_eq!(
-            put_back(&backup, &to, failed()).to_string(),
-            "the call failed"
-        );
+        fs::rename(&to, &backup).unwrap();
+        assert_eq!(put_back(), "it failed");
         assert_eq!(names(&scratch.out), ["to"]);
-        assert_eq!(text_of(&to), "old");
 
-        fs::write(&backup, "older").unwrap();
-        let message = "the call failed. The old file is now backup";
-        assert_eq!(put_back(&backup, &to, failed()).to_string(), message);
-        assert_eq!((&*text_of(&backup), &*text_of(&to)), ("older", "old"));
+        fs::rename(&to, &backup).unwrap();
+        fs::write(&to, "someone").unwrap();
+        assert_eq!(put_back(), "it failed. The old file is now backup");
+        assert_eq!((&*text_of(&backup), &*text_of(&to)), ("old", "someone"));
+
+        // What someone put under the name of the backup isn't given the name of the old file.
+        fs::remove_file(&to).unwrap();
+        fs::rename(&backup, scratch.out.join("aside")).unwrap();
+        fs::write(&backup, "someone").unwrap();
+        let message = "it failed. Another program moved the old file, which isn't under its name";
+        assert_eq!(put_back(), message);
+        assert_eq!(names(&scratch.out), ["aside", "backup"]);
+    }
+
+    #[test]
+    fn a_temporary_name_that_another_file_took_is_left_alone() {
+        let scratch = Scratch::new("taken");
+        let folder = super::Folder::open(&scratch.out, &Cell::new(0)).unwrap();
+        let (file, made) = folder.create("temporary", None).unwrap();
+        drop(file);
+        let temporary = scratch.out.join("temporary");
+        fs::rename(&temporary, scratch.out.join("aside")).unwrap();
+        fs::write(&temporary, "someone").unwrap();
+        assert_eq!(
+            error(folder.remove("temporary", &made)),
+            changed().to_string()
+        );
+        assert_eq!(text_of(&temporary), "someone");
+        fs::remove_file(&temporary).unwrap();
+        fs::rename(scratch.out.join("aside"), &temporary).unwrap();
+        folder.remove("temporary", &made).unwrap();
+        assert!(!temporary.exists(), "the temporary file stayed");
     }
 
     #[test]
@@ -1009,6 +1120,8 @@ mod tests {
             ("owned by the user", &["/setowner", &own]),
             ("owned by administrators", &["/setowner", "*S-1-5-32-544"]),
         ];
+        // Every case is told, since the ones that fail together say why.
+        let mut failures = Vec::new();
         for (name, change) in cases {
             let old = scratch.old(name);
             if !change.is_empty() {
@@ -1021,22 +1134,38 @@ mod tests {
                 while_written = Some((found.len(), security_at(&found[0]), sddl(&found[0])));
                 file.write_all(b"new")
             });
-            done.unwrap_or_else(|error| panic!("{name}: {error}, for {before}"));
-            assert_eq!(text_of(&old), "new", "{name}");
-            assert_eq!(sddl(&old), before, "{name}, as .NET tells it");
-            assert_eq!(security_at(&old), held, "{name}");
             let (count, given, told) = while_written.unwrap();
-            assert_eq!(count, 1, "{name}");
-            assert!(
-                given.is_as_closed_as(&held),
-                "{name}: the temporary file has {given:?}, and the old one {held:?}"
-            );
-            assert!(
-                told.contains("D:P") && !told.contains("ID;"),
-                "{name}: {told}"
-            );
+            let (after, got) = (sddl(&old), security_at(&old));
+            let is_right = done.is_ok()
+                && text_of(&old) == "new"
+                && (&after, &got) == (&before, &held)
+                && count == 1
+                && given.is_as_closed_as(&held)
+                && told.contains("D:P")
+                && !told.contains("ID;");
+            if !is_right {
+                failures.push(format!(
+                    "{name}: {done:?}, with {count} temporary files\n  old {before}\n      {held:?}\n  \
+                     temporary {told}\n      {given:?}\n  new {after}\n      {got:?}"
+                ));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
         assert_eq!(names(&scratch.out).len(), cases.len());
+    }
+
+    /// Whatever `ReplaceFileW` does to the marks, a list that differs is given again.
+    #[test]
+    fn an_access_list_with_other_marks_is_given_again() {
+        let scratch = Scratch::new("marks");
+        scratch.old("old");
+        let Ready { old, made, .. } = Ready::new(&scratch);
+        // Every entry of this one is its own, and the ones of the old file are of the folder.
+        let held = security(&old.held).unwrap().unwrap();
+        let given = security(&made).unwrap().unwrap();
+        assert!(given != held && given.is_as_closed_as(&held), "{given:?}");
+        keep(&made, &old).unwrap();
+        assert_eq!(security(&made).unwrap().unwrap(), held);
     }
 
     /// The descriptor of a file with this access list, which is empty or isn't there. Whoever makes
@@ -1069,12 +1198,16 @@ mod tests {
         // Nobody can write to this one, and only its owner can look at its access list.
         let closed = scratch.out.join("closed");
         let empty = descriptor_with(&[2, 0, 8, 0, 0, 0, 0, 0]);
-        drop(create_new(&closed, Some(&empty), 0).unwrap());
-        let before = security_at(&closed);
+        let made = create_new(&closed, Some(&empty), 0).unwrap();
+        // Only this handle can tell, since opening a file by its path also asks to wait for it, which
+        // the empty list doesn't let its owner do.
+        let before = security(&made).unwrap().unwrap();
         assert!(format!("{before:?}").contains("access []"), "{before:?}");
+        drop(made);
         let done = scratch.publish("closed", "new");
         assert_eq!(done.unwrap_err().raw_os_error(), Some(5), "closed");
-        assert_eq!(security_at(&closed), before);
+        let opened = File::open(&closed).map(drop);
+        assert_eq!(opened.unwrap_err().raw_os_error(), Some(5), "closed");
         assert_eq!(names(&scratch.out), ["closed", "open"]);
     }
 
@@ -1108,6 +1241,7 @@ mod tests {
             &["/inheritance:d"],
             &["/setowner", "*S-1-5-18"],
         ];
+        let mut failures = Vec::new();
         for change in changes {
             let old = scratch.old("old");
             icacls(&old, &["/setowner", &own], &[]);
@@ -1115,11 +1249,14 @@ mod tests {
                 icacls(&old, change, &[]);
                 file.write_all(b"new")
             });
-            assert_eq!(error(done), changed().to_string(), "{change:?}");
-            assert_eq!(text_of(&old), "old", "{change:?}");
-            assert_eq!(names(&scratch.out), ["old"], "{change:?}");
+            let is_seen = matches!(&done, Err(error) if error.to_string() == changed().to_string());
+            let left = names(&scratch.out);
+            if !is_seen || text_of(&old) != "old" || left != ["old"] {
+                failures.push(format!("{change:?}: {done:?}, which leaves {left:?}"));
+            }
             fs::remove_file(&old).unwrap();
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// The rest of these begin right before `ReplaceFileW`, after the last look at the old file.
@@ -1134,10 +1271,10 @@ mod tests {
         fn new(scratch: &Scratch) -> Self {
             let folder = super::Folder::open(&scratch.out, &Cell::new(0)).unwrap();
             let old = folder.existing("old", &scratch.input).unwrap().unwrap();
-            let mut file = folder.create("temporary", Some(&old)).unwrap();
+            let (mut file, _) = folder.create("temporary", Some(&old)).unwrap();
             file.write_all(b"new").unwrap();
             let temporary = scratch.out.join("temporary");
-            let made = look(&temporary).unwrap();
+            let made = open_to_give(&temporary).unwrap();
             Self {
                 folder,
                 old,
@@ -1188,16 +1325,31 @@ mod tests {
     #[test]
     fn a_replacement_that_can_not_be_taken_back_says_where_the_old_file_is() {
         let scratch = Scratch::new("undo");
-        let [new, old, backup] = ["new", "old", "backup"].map(|name| scratch.old(name));
+        let [new, to, backup] = ["new", "to", "backup"].map(|name| scratch.old(name));
+        let [made, old] = [&to, &backup].map(|path| look(path).unwrap());
+        let undo = || {
+            let failed = io::Error::other("it differs");
+            undo(&new, (&to, &made), (&backup, &old), failed).to_string()
+        };
+        let check = |message: String| {
+            assert!(
+                message.starts_with("it differs. But the replacement can't be taken back: ")
+                    && message.ends_with("What was there before is now backup"),
+                "{message}"
+            );
+            assert_eq!(names(&scratch.out), ["backup", "new", "to"]);
+        };
         // The temporary name is taken again, so the new file can't go back to it.
-        let failed = io::Error::other("it differs");
-        let message = undo(&new, &old, &backup, failed).to_string();
-        assert!(
-            message.starts_with("it differs. But the new one is in place")
-                && message.ends_with("The old file is now backup"),
-            "{message}"
-        );
-        assert_eq!(names(&scratch.out), ["backup", "new", "old"]);
+        check(undo());
+
+        // A file that someone put in place of the new one isn't moved.
+        fs::remove_file(&new).unwrap();
+        fs::rename(&to, scratch.root.join("aside")).unwrap();
+        fs::write(&to, "someone").unwrap();
+        let message = undo();
+        assert_eq!(text_of(&to), "someone", "{message}");
+        fs::write(&new, "new").unwrap();
+        check(message);
     }
 
     #[test]
@@ -1363,6 +1515,78 @@ mod tests {
         done.unwrap();
         assert_eq!(tried, Some(Err(Some(32))));
         assert_eq!(try_to_read(&reader, &open), Ok(()));
+    }
+
+    /// The temporary file has the access list that the old one had when it was created. Once the old
+    /// one is more restricted, it may only be closed without its content.
+    #[test]
+    fn an_account_that_loses_access_meanwhile_does_not_read_the_new_content() {
+        if !accounts::are_allowed() {
+            return;
+        }
+        let scratch = Scratch::shared("revoked");
+        let reader = account("revoked");
+        let old = scratch.old("old");
+        let read = |path: &Path| {
+            let read = reader.run(|| fs::read(path)).unwrap();
+            read.map_or(0, |bytes| bytes.len())
+        };
+        assert_eq!(read(&old), 3, "the account can't read the old file");
+        let is_done = AtomicBool::new(false);
+        let (failures, seen) = std::thread::scope(|scope| {
+            let watch = scope.spawn(|| {
+                let mut seen = 0;
+                while !is_done.load(Ordering::Relaxed) {
+                    let found = temporary_files(&scratch.out);
+                    seen += found.iter().map(|path| read(path)).sum::<usize>();
+                }
+                seen
+            });
+            let mut failures = Vec::new();
+            for round in 0..40 {
+                // In the odd rounds the input ends early.
+                let is_cut = round % 2 == 1;
+                let _ = fs::remove_file(&old);
+                let _ = fs::write(&old, "old");
+                let done = scratch.publish_with("old", |mut file| {
+                    restrict(&old);
+                    file.write_all(b"new")?;
+                    if is_cut {
+                        Err(io::Error::other("cut"))
+                    } else {
+                        Ok(())
+                    }
+                });
+                let expected = if is_cut {
+                    "cut".to_owned()
+                } else {
+                    changed().to_string()
+                };
+                if !matches!(&done, Err(error) if error.to_string() == expected) {
+                    failures.push(format!("round {round}: {done:?}"));
+                }
+            }
+            is_done.store(true, Ordering::Relaxed);
+            (failures, watch.join().unwrap())
+        });
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert_eq!(seen, 0, "the account read the new content");
+        assert_eq!(text_of(&old), "old");
+    }
+
+    #[test]
+    fn a_temporary_file_that_is_not_used_is_emptied_before_it_is_closed() {
+        let scratch = Scratch::new("emptied");
+        let old = scratch.old("old");
+        let folder = super::Folder::open(&scratch.out, &Cell::new(0)).unwrap();
+        let found = folder.existing("old", &scratch.input).unwrap();
+        let (mut file, _) = folder.create("temporary", found.as_ref()).unwrap();
+        file.write_all(b"new").unwrap();
+        icacls(&old, &["/grant", "*S-1-1-0:(R)"], &[]);
+        let done = folder.commit(file, "temporary", "old", found, &Cell::new(100));
+        assert_eq!(error(done), changed().to_string());
+        assert_eq!(text_of(&scratch.out.join("temporary")), "");
+        assert_eq!(text_of(&old), "old");
     }
 
     #[test]

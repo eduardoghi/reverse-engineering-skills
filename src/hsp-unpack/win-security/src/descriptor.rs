@@ -2,12 +2,16 @@
 //!
 //! Windows gives and takes a descriptor in the self-relative format, whose bytes [MS-DTYP] fixes in
 //! 2.4.6 (`SECURITY_DESCRIPTOR`), 2.4.5 (`ACL`), 2.4.4.1 (`ACE_HEADER`) and 2.4.2.2 (`SID`). Every
-//! offset and size in it is checked here, so what `for_new_file` writes points only inside itself.
+//! offset and size in it is checked here, so what is written from it points only inside itself.
 
 use std::fmt;
 
 const DACL_PRESENT: u16 = 0x0004;
 const SACL_PRESENT: u16 = 0x0010;
+/// Asks Windows to keep `DACL_AUTO_INHERITED`, which it clears otherwise.
+const DACL_AUTO_INHERIT_REQ: u16 = 0x0100;
+/// The entries of the folder are marked and follow it.
+const DACL_AUTO_INHERITED: u16 = 0x0400;
 const DACL_PROTECTED: u16 = 0x1000;
 const SELF_RELATIVE: u16 = 0x8000;
 /// The entry came from the folder.
@@ -29,6 +33,8 @@ pub struct Security {
     access: Option<List>,
     /// Whether the access list takes nothing from the folder.
     is_protected: bool,
+    /// Whether Windows says that the list was made with marks for what comes from the folder.
+    is_auto_inherited: bool,
     /// The entries that aren't about access. Whether they are inherited isn't kept.
     labels: Option<List>,
 }
@@ -66,6 +72,7 @@ impl Security {
             group: sid(bytes, u32_at(bytes, 8)?)?,
             access: list(DACL_PRESENT, 16)?,
             is_protected: control & DACL_PROTECTED != 0,
+            is_auto_inherited: control & DACL_AUTO_INHERITED != 0,
             labels: labels
                 .map(|labels| labels.as_own())
                 .filter(|labels| !labels.entries.is_empty()),
@@ -92,26 +99,48 @@ impl Security {
         if self.labels.is_some() {
             control |= SACL_PRESENT;
         }
-        let list = |list: &Option<List>| list.as_ref().map_or_else(Vec::new, List::to_bytes);
         let access = self.access.as_ref().map(List::as_own);
-        let parts = [
-            self.owner.clone(),
-            self.group.clone(),
-            list(&self.labels),
-            list(&access),
-        ];
-        let mut bytes = vec![REVISION, 0];
-        bytes.extend(control.to_le_bytes());
-        let mut end = HEADER;
-        for part in &parts {
-            // What isn't there has no offset, which for the access list lets everyone in.
-            let start = if part.is_empty() { 0 } else { end };
-            bytes.extend((start as u32).to_le_bytes());
-            end += part.len();
-        }
-        bytes.extend(parts.concat());
-        bytes
+        write(
+            control,
+            [
+                &self.owner,
+                &self.group,
+                &to_bytes(&self.labels),
+                &to_bytes(&access),
+            ],
+        )
     }
+
+    /// The access list alone as it is, with what it says about the folder.
+    pub(crate) fn for_access_alone(&self) -> Vec<u8> {
+        let mut control = SELF_RELATIVE | DACL_PRESENT;
+        if self.is_protected {
+            control |= DACL_PROTECTED;
+        }
+        if self.is_auto_inherited {
+            control |= DACL_AUTO_INHERITED | DACL_AUTO_INHERIT_REQ;
+        }
+        write(control, [&[], &[], &[], &to_bytes(&self.access)])
+    }
+}
+
+/// A descriptor with an owner, a group, an audit list and an access list. One that is empty isn't
+/// there, which for the access list lets everyone in.
+fn write(control: u16, parts: [&[u8]; 4]) -> Vec<u8> {
+    let mut bytes = vec![REVISION, 0];
+    bytes.extend(control.to_le_bytes());
+    let mut end = HEADER;
+    for part in parts {
+        let start = if part.is_empty() { 0 } else { end };
+        bytes.extend((start as u32).to_le_bytes());
+        end += part.len();
+    }
+    bytes.extend(parts.concat());
+    bytes
+}
+
+fn to_bytes(list: &Option<List>) -> Vec<u8> {
+    list.as_ref().map_or_else(Vec::new, List::to_bytes)
 }
 
 impl List {
@@ -181,6 +210,9 @@ impl fmt::Debug for Security {
         }
         if self.is_protected {
             write!(to, ", protected")?;
+        }
+        if self.is_auto_inherited {
+            write!(to, ", auto-inherited")?;
         }
         match &self.labels {
             None => Ok(()),
@@ -308,6 +340,49 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn an_access_list_is_given_alone_and_as_it_is() {
+        for marks in [
+            0,
+            DACL_PROTECTED,
+            DACL_AUTO_INHERITED,
+            DACL_PROTECTED | DACL_AUTO_INHERITED,
+        ] {
+            let mut bytes = sample();
+            bytes[2..4].copy_from_slice(&(SELF_RELATIVE | LISTS | marks).to_le_bytes());
+            let old = parse(&bytes);
+            let written = old.for_access_alone();
+            let expected = Security {
+                owner: Vec::new(),
+                group: Vec::new(),
+                labels: None,
+                ..old
+            };
+            assert_eq!(parse(&written), expected);
+            // Windows drops the mark unless it is asked to keep it.
+            let control = u16_at(&written, 2).unwrap();
+            let is_asked = control & DACL_AUTO_INHERIT_REQ != 0;
+            assert_eq!(is_asked, marks & DACL_AUTO_INHERITED != 0);
+        }
+    }
+
+    #[test]
+    fn the_revision_of_a_list_stays_and_an_empty_audit_list_is_none() {
+        // The kinds of entry with an object need revision 4.
+        let mut access = list(&[entry(5, 0, 1, EVERYONE)]);
+        access[0] = 4;
+        let bytes = descriptor(LISTS, [SYSTEM, SYSTEM, &list(&[]), &access]);
+        let security = parse(&bytes);
+        assert_eq!(security.labels, None);
+        let new = security.for_new_file();
+        // Even an empty one takes a privilege to give.
+        assert_eq!(u16_at(&new, 2).unwrap() & SACL_PRESENT, 0);
+        for written in [new, security.for_access_alone()] {
+            let start = u32_at(&written, 16).unwrap();
+            assert_eq!(written[start], 4);
+        }
+    }
+
     /// The first lets everyone in and the second nobody, so one must never become the other.
     #[test]
     fn no_access_list_and_an_empty_one_are_told_apart() {
@@ -362,6 +437,10 @@ pub(crate) mod tests {
             access(&[deny, entry(0, 0, 1, EVERYONE)]),
             Security {
                 is_protected: true,
+                ..base.clone()
+            },
+            Security {
+                is_auto_inherited: true,
                 ..base.clone()
             },
         ] {
