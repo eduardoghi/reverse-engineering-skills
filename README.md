@@ -559,10 +559,11 @@ system, not content indexed and compressed attributes, the named streams and the
 content is written to a file that has the owner and the DACL of the old one from its creation and that nobody
 else can open until it is in place, so who can't read the old file can't read the new one. Windows only lets a
 file belong to who extracts or to a group that can own files, as an elevated administrator has, so a file of
-someone else is refused even when it can be written to, and so is one of `Administrators` without elevation. A file that Windows encrypts (EFS) is refused too, since the new content
-would be on the disk in clear. So is a file that isn't encrypted in a folder that is, since the new one would be
-born encrypted. The extended attributes of NTFS, the object identifier, the short name and attributes such as
-archive, temporary, offline and pinned aren't kept or can change, and none of this is told.
+someone else is refused even when it can be written to, and so is one of `Administrators` without elevation. A
+file that Windows encrypts (EFS) is refused too, since the new content would be on the disk in clear. So is a
+file that isn't encrypted in a folder that is, since the new one would be born encrypted. The extended
+attributes of NTFS, the object identifier, the short name and attributes such as archive, temporary, offline
+and pinned aren't kept or can change, and none of this is told.
 
 A file that can have audit entries is refused as well, since reading them takes a privilege that `extract`
 doesn't ask for. On NTFS, on ReFS and on a share of Windows, a program without it still sees that a file has
