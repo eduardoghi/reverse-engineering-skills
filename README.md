@@ -554,17 +554,33 @@ and macOS they are the owner, the group and the extended attributes, and on Linu
 without privilege may not see, are then lost. What else the folder gives a new file, such as the compression
 of btrfs, stays. The creation time and the file flags, such as the ones of `chattr`, aren't kept.
 
-On Windows they are the owner, the primary group, the ACL with what it takes from the folder, the integrity
-label, the resource attributes, the hidden, system, not content indexed and compressed attributes, the named
-streams and the creation time. The new content is written to a file that has the owner and the ACL of the old
-one from its creation and that nobody else can open until it is in place, so who can't read the old file can't
-read the new one. Windows only lets a file belong to who extracts or to a group that can own files, as an
-elevated administrator has, so a file of someone else is refused even when it can be written to, and so is one
-of `Administrators` without elevation. A file that Windows encrypts (EFS) is refused too, since the new content
+On Windows they are the owner, the primary group, the DACL with what it takes from the folder, the hidden,
+system, not content indexed and compressed attributes, the named streams and the creation time. The new
+content is written to a file that has the owner and the DACL of the old one from its creation and that nobody
+else can open until it is in place, so who can't read the old file can't read the new one. Windows only lets a
+file belong to who extracts or to a group that can own files, as an elevated administrator has, so a file of
+someone else is refused even when it can be written to, and so is one of `Administrators` without elevation. A file that Windows encrypts (EFS) is refused too, since the new content
 would be on the disk in clear. So is a file that isn't encrypted in a folder that is, since the new one would be
-born encrypted. The audit entries of the ACL are the ones that the folder gives. The process
-trust labels, the access filters, the extended attributes of NTFS, the object identifier, the short name and
-attributes such as archive, temporary, offline and pinned aren't kept or can change, and none of this is told.
+born encrypted. The extended attributes of NTFS, the object identifier, the short name and attributes such as
+archive, temporary, offline and pinned aren't kept or can change, and none of this is told.
+
+A file that can have audit entries is refused as well, since reading them takes a privilege that `extract`
+doesn't ask for. On NTFS, on ReFS and on a share of Windows, a program without it still sees that a file has
+the list that they are in, the SACL. When that list looks empty, it has entries that aren't shown, or on ReFS
+it can be one without any, and when it shows an integrity label, a resource attribute or a central policy,
+there may be others beside them. Both are refused, and the message tells which it is. So these can't be written
+over, not even by who wrote them:
+
+- a file in a folder whose audit entries are inherited, as a company can set on a share
+- a file in `AppData\LocalLow` or another folder that gives an integrity label
+- a file made by a process of low integrity, as some sandboxes are, since Windows gives it a label
+
+A Samba server, by its source code, doesn't show the list to who can't read it, so there the audit entries of a
+replaced file are lost without a message. Other servers weren't tried.
+
+Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
+could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and
+the audit entries of the old one are gone. A new file gets the audit entries of the folder.
 
 This is what the version in Python does. The one in Rust, in `src/hsp-unpack`, still writes in place and
 follows a link that is already in the output folder.
@@ -592,9 +608,11 @@ that writes there while `extract` runs can still get in the way:
   owner within one tick of the clock of the file system.
 - On Linux and macOS, it can swap the temporary file before it gets its name, and its own is then published,
   with status 0. On Windows it can't open the temporary file to write, rename or remove it.
-- On Windows, an owner or content that changes right before the replacement is told with status 2, with the
-  new file in place, and so is an old file that can't be read again then. An ACL that changes then is given to
-  the new one.
+- On Windows, an owner, a SACL or content that changes right before the replacement is told with status 2,
+  with the new file in place, and so is an old file that can't be read again then. A DACL that changes then is
+  given to the new one. On FAT, exFAT, some network folders and other places where Windows doesn't replace
+  a file that is open, the window is larger. The old file is looked at for the last time right before it is
+  closed, and a change between that and the replacement is lost without a message.
 
 An extraction that is killed, or a loss of power, can leave files in the folder, and so can a failure that
 names the file in its message:
@@ -603,8 +621,8 @@ names the file in its message:
   the owner and the ACL that the old file had when the writing began, so it can be open to someone who lost
   access after that.
 
-Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, FAT and network
-folders weren't tested.
+Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS and network
+folders weren't tested, and FAT and exFAT only were on Windows.
 
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't

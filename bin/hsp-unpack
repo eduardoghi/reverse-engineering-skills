@@ -2124,13 +2124,16 @@ SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SE_SELF_RELATIVE = 0x400, 0x1000, 0x8
 INHERITED_ACE = 0x10
 DACL_INFORMATION = 4
 # What READ_CONTROL lets a program read, which is the owner, the group, the DACL, the integrity label, the resource
-# attributes and the central policy. The audit entries take a privilege.
+# attributes and the central policy. The audit entries take a privilege, and without it NTFS, ReFS and a share of Windows
+# give the list without them, which is empty when it has nothing else, and none when the file has none, as [MS-FSA]
+# 2.1.5.14 says. Samba gives none either way.
 SECURITY_READABLE = 0x1 | 0x2 | DACL_INFORMATION | 0x10 | 0x20 | 0x40
 LARGEST_SECURITY, LARGEST_STREAM_LIST = 1 << 18, 1 << 24
 
-# labels are the entries of the SACL that can be read, as the ones of the file itself. access is None for a DACL that
-# lets everyone in. revisions only tells which kinds of entry the two lists can have, and Windows can write others.
-Security = namedtuple("Security", "owner group access protected inherited labels revisions")
+# labels are the entries of the SACL that can be read, as the ones of the file itself. auditable is whether there is a
+# SACL, which can have audit entries that aren't shown. access is None for a DACL that lets everyone in. revisions only
+# tells which kinds of entry the two lists can have, and Windows can write others.
+Security = namedtuple("Security", "owner group access protected inherited labels auditable revisions")
 # What tells one file from another, and whether it was written to or its attributes set.
 FileState = namedtuple("FileState", "device number size written attributes")
 
@@ -2173,7 +2176,7 @@ def parse_security(data):
         labels, label_revision = entries(sacl, control & SE_SACL_PRESENT)
         access, access_revision = entries(dacl, control & SE_DACL_PRESENT)
         return Security(sid(owner), sid(group), access, bool(control & SE_DACL_PROTECTED),
-                        bool(control & SE_DACL_AUTO_INHERITED), own_entries(labels or ()),
+                        bool(control & SE_DACL_AUTO_INHERITED), own_entries(labels or ()), labels is not None,
                         (access_revision, label_revision))
     except (IndexError, ValueError, struct.error):
         return None
@@ -2231,6 +2234,13 @@ def is_same_security(one, other):
     return one[:-1] == other[:-1]  # all but the revisions
 
 
+def is_same_access(one, other):
+    """is_same_security without whether there is a SACL, which the folder decides for a new file."""
+    if one is not None and other is not None:
+        other = other._replace(auditable=one.auditable)
+    return is_same_security(one, other)
+
+
 def attribute_not_kept(new, old):
     """What a new file with these attributes lacks of the old one, or None. The folder can give it more, but neither
     compression nor encryption."""
@@ -2247,6 +2257,16 @@ def attribute_not_kept(new, old):
 def given_another(path, what):
     """The new file was asked to have what the old one has, and Windows gave it something else."""
     return not_kept(path, what, OSError(0, "Windows gave it another"))
+
+
+def may_be_audited(path, security):
+    """The refusal of a file whose SACL can have audit entries. A list that looks empty has them, but for one without any
+    that ReFS can keep, and nothing tells of one with a label."""
+    if not security.labels:
+        return not_kept(path, "audit entries", OSError(0, "reading them takes a privilege"))
+    return HspError(f"{escape(path)}: the old one has an integrity label, a resource attribute or a central policy, and then "
+                    "Windows doesn't tell without a privilege whether it has audit entries too, which a new file can't "
+                    "keep, so the old one stays")
 
 
 def parse_streams(data):
@@ -2391,10 +2411,17 @@ class WindowsOutputFolder:
     def _attributes(self, descriptor, path):
         """The attributes of an open file and the tag of its reparse point."""
         found = (self.ctypes.c_uint32 * 2)()
-        if not self.api.GetFileInformationByHandleEx(self._handle(descriptor), FILE_ATTRIBUTE_TAG_INFO, found,
-                                                     self.ctypes.sizeof(found)):
-            raise self._error(path)
-        return found[0], found[1]
+        if self.api.GetFileInformationByHandleEx(self._handle(descriptor), FILE_ATTRIBUTE_TAG_INFO, found,
+                                                 self.ctypes.sizeof(found)):
+            return found[0], found[1]
+        code = self.ctypes.get_last_error()
+        if code == ERROR_INVALID_PARAMETER:
+            # FAT and exFAT, which have no reparse points, don't know the question. A file whose own attributes say that
+            # it is one is refused, since nothing tells of what kind.
+            info = self._basic_info(self.api.GetFileInformationByHandleEx, descriptor)
+            if info is not None and not info.attributes & ATTRIBUTE_REPARSE_POINT:
+                return info.attributes, 0
+        raise self._error(path, code)
 
     def _require_file(self, descriptor, shown):
         attributes, tag = self._attributes(descriptor, shown)
@@ -2561,6 +2588,8 @@ class WindowsOutputFolder:
                 security = self._security(held, shown)
             except OSError as error:
                 raise not_kept(shown, "access list", error) from error
+            if security and security.auditable:
+                raise may_be_audited(shown, security)
             with self._prepared(shown, security, before.attributes) as new:
                 write_all(new.descriptor, data)
                 self._copy_streams(path, new, held, before, shown)
@@ -2571,7 +2600,9 @@ class WindowsOutputFolder:
                 if not code:
                     self._check_last_moment(new.descriptor, held, security, before, shown)
                 elif code in (*NOT_SUPPORTED_ERRORS, ERROR_INVALID_PARAMETER):
-                    # As on FAT and on a network share, which don't replace a file that is open, not even here.
+                    # As on FAT and on a network share, which don't replace a file that is open, not even here. Once it is
+                    # closed nothing is known about it any more, so what changes from here on is lost and not told.
+                    self._require_unchanged(path, before, security, shown)
                     self._close(holding[0])
                     code = self._rename(new, FILE_RENAME_INFO, RENAME_REPLACE, path)
                 if code:
@@ -2601,7 +2632,7 @@ class WindowsOutputFolder:
         if security:
             try:
                 # A file that was created without a descriptor can have the list already, and no WRITE_DAC.
-                if not is_same_security(self._security(new, shown), security):
+                if not is_same_access(self._security(new, shown), security):
                     self._give_access(new, security, shown)
             except OSError as error:
                 if getattr(error, "winerror", None) == ERROR_ACCESS_DENIED and security.access is not None:
@@ -2627,7 +2658,7 @@ class WindowsOutputFolder:
             given = self._security(new, shown)
         except OSError as error:
             raise not_kept(shown, "access list", error) from error
-        if not is_same_security(given, security):
+        if not is_same_access(given, security):
             is_owner = given is not None and security is not None and given.owner != security.owner
             raise given_another(shown, "owner" if is_owner else "access list")
         lacking = attribute_not_kept(self._tell(new, shown)[0].attributes, attributes)
@@ -2712,11 +2743,12 @@ class WindowsOutputFolder:
             if not is_same_security(now, security):
                 try:
                     self._give_access(new, now, shown)
-                    is_kept = is_same_security(self._security(new, shown), now)
+                    # The audit entries that the old one got meanwhile can't be read, so they are lost.
+                    is_kept = not now.auditable and is_same_access(self._security(new, shown), now)
                 except OSError:
                     is_kept = False
                 if not is_kept:
-                    raise lost("owner or the access list")
+                    raise lost("owner, the access list or the audit entries")
         try:
             state = self._tell(held, shown)[0]
         except OSError as error:
@@ -2806,18 +2838,25 @@ The security.* ones are the ones that the folder gives, and trusted.* ones, whic
 visible without privilege, are then lost. What else the folder gives a new file stays. When one of
 these can't be kept, the old file stays. Other hard links to the old file keep its content.
 
-On Windows a replaced file keeps its owner, group, ACL, integrity label, hidden, system, not
-content indexed and compressed attributes, named streams and creation time, or isn't replaced. The
-new content is written to a file that has the owner and ACL of the old one from the start and that
-nobody else can open until it is in place. Windows only lets a file belong to who extracts or to a
-group that can own files, as an elevated administrator has, so a file of someone else is refused
-even when it can be written to, and so is a file of Administrators without elevation. The audit
-entries are the ones that the folder gives. The process trust labels, the access filters, the
+On Windows a replaced file keeps its owner, group, DACL, hidden, system, not content indexed and
+compressed attributes, named streams and creation time, or isn't replaced. The new content is
+written to a file that has the owner and DACL of the old one from the start and that nobody else can
+open until it is in place. Windows only lets a file belong to who extracts or to a group that can
+own files, as an elevated administrator has, so a file of someone else is refused even when it can
+be written to, and so is a file of Administrators without elevation. A file with a SACL is refused,
+since its audit entries can't be read without a privilege. That is also one with an integrity label,
+as in AppData\\LocalLow and each that a process of low integrity made, and one with the audit
+entries that the folder gives. The SACL is seen on NTFS, on ReFS and on a share of Windows, while a
+Samba server doesn't show it, so there the audit entries are lost and not told. Deleting such a
+file lets extract write it, but the new one only gets what the folder gives, which can open a
+restricted file to others, and the owner, DACL and named streams of the old one are gone. The
 extended attributes of NTFS, the object identifier, the short name and attributes such as archive,
-temporary, offline and pinned aren't kept or can change, and none of this is told. An owner or
-content of the old file that changes right as it is replaced is told with status 2, and so is an
-old file that can't be read again then. The new file is in place in both. In a folder that Windows
-encrypts, a file that isn't encrypted is refused, since the new one would be.
+temporary, offline and pinned aren't kept or can change, and none of this is told. An owner, a SACL or content of the old file that changes right as it is
+replaced is told with status 2, and so is an old file that can't be read again then. The new file is
+in place in both. FAT, exFAT, some network folders and others don't replace a file that is open, so
+there the old file is looked at for the last time right before it is closed, and a change between
+that and the replacement is lost and not told. In a folder that Windows encrypts, a file that isn't
+encrypted is refused, since the new one would be.
 
 Nothing is written through a link, a junction, a pipe, a socket, a device or a folder that has
 the name of a file. These aren't written over either: the file being read, a file that changes

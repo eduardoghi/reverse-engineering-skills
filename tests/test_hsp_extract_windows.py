@@ -356,9 +356,21 @@ if os.name == "nt":
             }
             self.check_each_is_the_same_after(variants)
 
-        def test_integrity_label_of_each_level_is_the_same_after(self):
-            self.check_each_is_the_same_after({f"{level} label": [self.icacls("/setintegritylevel", level[0].upper())]
-                                               for level in ("low", "medium", "high")})
+        def test_file_with_an_integrity_label_of_any_level_is_refused(self):
+            # Windows doesn't tell whether there are audit entries beside the label, which a new file wouldn't get.
+            for level in ("low", "medium", "high"):
+                with self.subTest(level):
+                    self.file.write_bytes(OLD)
+                    self.icacls("/setintegritylevel", level[0].upper())(self.file)
+                    before = metadata(self.file)
+                    self.assertIn("(ML;", before[0])
+                    result = self.finish(self.start())
+                    self.assert_refused(result)
+                    self.assertIn("whether it has audit entries too", result[2])
+                    self.assertEqual(self.file.read_bytes(), OLD)
+                    self.assertEqual(metadata(self.file), before)
+                    self.assert_no_leftover()
+                    self.file.unlink()
 
         def test_list_that_denies_changing_it_is_kept(self):
             def deny(path, rights="(WDAC)"):
