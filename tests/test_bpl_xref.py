@@ -395,6 +395,124 @@ def build(path, with_exports, with_relocs, slot_count=19, helper_parent=0, strin
             "helper": helper, "base": base, "edit": edit}
 
 
+# Sequences that a terminal acts on, in the bytes of a short string, where 0x9D and
+# 0x90 are C1 controls, and in the text of a UTF-8 or UTF-16 string or of a name of
+# a resource, which can have any character. A line break followed by the start of a
+# line of the output would fake one.
+TERMINAL = "\x1b[2J\x1b]0;t\x07\r\nobject\x08\x7f\x9d\x90"
+TERMINAL_WIDE = "\x1b[31m\x9b\x85\u061c\u202e\u2066\u2028\u2029\r\nend\x08\x7f\x07"
+# Bytes that are C1 controls in Latin-1. cp1252, which reads the short strings,
+# leaves some of them as controls and turns the others into punctuation.
+C1 = "\x9b\x85"
+ANSI = "\x81\x8d\x8f\x9b\x85"
+QUOTED_ANSI = "#129#141#143'\u203a\u2026'"
+# The same as safe() and as dfm_quote() write them.
+SAFE = r"\x1b[2J\x1b]0;t\x07\x0d\x0aobject\x08\x7f\x9d\x90"
+SAFE_WIDE = r"\x1b[31m\x9b\x85\x61c\x202e\x2066\x2028\x2029\x0d\x0aend\x08\x7f\x07"
+QUOTED = "#27'[2J'#27']0;t'#7#13#10'object'#8#127#157#144"
+QUOTED_WIDE = "#27'[31m'#155#133#1564#8238#8294#8232#8233#13#10'end'#8#127#7"
+# A method name of an ident and of a published method, so both are read alike.
+METHOD = "Do\x1b[2J\r\n    0x00000000 Fake\x08\x7f"
+SAFE_METHOD = r"Do\x1b[2J\x0d\x0a    0x00000000 Fake\x08\x7f"
+
+
+def latin_short(text):
+    """A short string with any byte, unlike short_string, which encodes in cp1252."""
+    raw = text.encode("latin-1")
+    return bytes([len(raw)]) + raw
+
+
+def sized(raw, count=None):
+    """The body of a value that starts with its 32-bit length."""
+    return struct.pack("<i", len(raw) if count is None else count) + raw
+
+
+def build_forms(path, forms):
+    """Write a package that holds only the given form resources."""
+    text = Section(TEXT_RVA)
+    text.put(b"\x55\x8b\xec\x5d\xc3")
+    data = Section(DATA_RVA)
+    data.u32(0)
+    rsrc = resources({RT_RCDATA: forms})
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".rsrc", RSRC_RVA, rsrc, 0x40000040)], {2: (RSRC_RVA, len(rsrc))}, dll=True)
+
+
+def build_hostile_forms(path):
+    """Write a package whose forms, resource names, published methods and imports
+    carry terminal sequences wherever `dfm` reads them, and return the address of
+    the method and the size of each form."""
+    short = latin_short
+
+    def prop(name, kind, body=b""):
+        return short(name) + bytes([kind]) + body
+
+    def component(cls, name, props=(), children=(), flags=None, position=b""):
+        prefix = b"" if flags is None else bytes([0xF0 | flags]) + position
+        return prefix + short(cls) + short(name) + b"".join(props) + b"\0" + b"".join(children) + b"\0"
+
+    text = Section(TEXT_RVA)
+    method = text.put(b"\x55\x8b\xec\x5d\xc3")
+    data = Section(DATA_RVA)
+    data.u32(0)
+    parent = "@Forms@TForm" + TERMINAL + C1 + "@"
+    hints = []
+    for name in (parent,):
+        data.align(2)
+        hints.append(data.va - IMAGE_BASE)
+        data.put(b"\0\0" + name.encode("latin-1") + b"\0")
+    dll = data.put(("vcl" + TERMINAL + C1 + ".bpl").encode("latin-1") + b"\0") - IMAGE_BASE
+    data.align()
+    lookup = data.va - IMAGE_BASE
+    data.u32(hints[0])
+    data.u32(0)
+    iat = data.va
+    data.u32(hints[0])
+    data.u32(0)
+    descriptor = data.va - IMAGE_BASE
+    data.put(struct.pack("<5I", lookup, 0, 0, dll, iat - IMAGE_BASE))
+    data.put(b"\0" * 20)
+    _base, base_cell = vmt(data, "TBase", iat, methods=[(METHOD, method)])
+    vmt(data, "TOwner", base_cell)
+
+    collection = b"\x01" + prop("Cap" + TERMINAL, 6, short(TERMINAL)) + prop("On" + TERMINAL, 7, short(METHOD)) + b"\0"
+    wide = TERMINAL_WIDE.encode("utf-16-le")
+    main = b"TPF0" + component("TOwner", TERMINAL, [
+        prop("P" + TERMINAL, 7, short(TERMINAL)),
+        prop("Short", 6, short(TERMINAL)),
+        prop("Ansi", 6, short(ANSI)),
+        # Numbers that have no plain form in every output.
+        prop("NaN", 17, struct.pack("<d", float("nan"))),
+        prop("Inf", 17, struct.pack("<d", float("-inf"))),
+        prop("Big", 19, struct.pack("<q", -(1 << 63))),
+        prop("Long", 12, sized(TERMINAL.encode("latin-1"))),
+        prop("Utf8", 20, sized(TERMINAL_WIDE.encode("utf-8"))),
+        prop("Wide", 18, sized(wide, len(wide) // 2)),
+        prop("Set", 11, short(TERMINAL) + b"\0"),
+        prop("List", 1, b"\x06" + short(TERMINAL) + b"\x07" + short(TERMINAL) + b"\0"),
+        prop("Items", 14, collection + b"\0"),
+        prop("Data", 10, sized(TERMINAL.encode("latin-1"))),
+        prop("OnShow", 7, short(METHOD)),
+        prop("OnClose", 7, short("Gone" + TERMINAL)),
+    ], [
+        # An inline frame owns the events of its components, here with no VMT.
+        component(TERMINAL, TERMINAL, [prop("OnClick", 7, short(TERMINAL))], flags=4),
+    ])
+    # A position among the siblings that is a text.
+    position = b"TPF0" + component("TOwner", "A", flags=2, position=b"\x06" + short(TERMINAL))
+    root = b"TPF0" + component(TERMINAL, "C")
+    forms = {"A" + TERMINAL_WIDE: main, "B" + TERMINAL_WIDE: position, "C" + TERMINAL_WIDE: root}
+    rsrc = resources({RT_RCDATA: forms})
+    reloc = relocations(data.relocs)
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".rsrc", RSRC_RVA, rsrc, 0x40000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)],
+             {1: (descriptor, 40), 2: (RSRC_RVA, len(rsrc)), 5: (RELOC_RVA, len(reloc))}, dll=True)
+    return method, [len(main), len(position), len(root)]
+
+
 WIDGET_GUID = bytes(range(0x30, 0x40))
 
 
@@ -1723,6 +1841,34 @@ class DfmTest(Fixtures):
         one = json.loads(self.ok("dfm", "--json", self.bpl, "fghost"))
         self.assertEqual([f["name"] for f in one], ["FGhost"])
 
+    def test_child_position_that_is_an_integer(self):
+        def component(cls, name, flags, kind, position, children=b""):
+            value = bytes([kind]) + struct.pack({2: "<b", 3: "<h", 4: "<i"}[kind], position)
+            return bytes([0xF0 | flags]) + value + short_string(cls) + short_string(name) + b"\0" + children + b"\0"
+
+        # Int8, Int16 and Int32, which are what TWriter writes there, after object, inherited and inline.
+        children = b"".join([
+            component("TA", "A", 2, 2, -1),
+            component("TB", "B", 2, 2, -128),
+            component("TC", "C", 3, 3, 128),
+            component("TD", "D", 3, 3, -32768),
+            component("TE", "E", 6, 4, 32768),
+            component("TG", "G", 6, 4, -2147483648),
+        ])
+        path = os.path.join(self.tmp.name, "positions.bpl")
+        build_forms(path, {"F": b"TPF0" + component("TF", "F", 2, 2, 0, children)})
+        expected = ["object F: TF [0]",
+                    "  object A: TA [-1]", "  end",
+                    "  object B: TB [-128]", "  end",
+                    "  inherited C: TC [128]", "  end",
+                    "  inherited D: TD [-32768]", "  end",
+                    "  inline E: TE [32768]", "  end",
+                    "  inline G: TG [-2147483648]", "  end",
+                    "end", ""]
+        for args in (("--all",), ("TF",)):
+            with self.subTest(args=args):
+                self.assertEqual(self.ok("dfm", path, *args).split("\n"), expected)
+
     def test_events_in_a_package(self):
         out = self.ok("dfm", "--events", self.bpl)
         self.assertIn("TFORDEREDIT  BtnSave.OnClick = BtnSaveClick\n"
@@ -1746,6 +1892,164 @@ class DfmTest(Fixtures):
     def test_form_without_a_class(self):
         out = self.ok("dfm", "--events", self.exe)
         self.assertIn("FGhost.OnClick = GhostClick\n    no method with that name and no VMT for TFGhost", out)
+
+
+class DfmHostileTest(unittest.TestCase):
+    """Nothing that a file carries reaches the terminal as it is."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.tmp.name, "hostile.bpl")
+        cls.method, cls.sizes = build_hostile_forms(cls.path)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def shown(self, *args):
+        """The output of `dfm`, which has only printable characters and line breaks."""
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        r = subprocess.run([sys.executable, BPL_XREF, "dfm", self.path, *args],
+                           capture_output=True, env=env, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        out = r.stdout.replace(os.linesep.encode(), b"\n").decode("utf-8")
+        self.assertEqual([c for c in out if c != "\n" and not c.isprintable()], [])
+        return out
+
+    def test_list(self):
+        self.assertEqual(self.shown().split("\n"), [
+            f"A{SAFE_WIDE}  {SAFE}: TOwner  {self.sizes[0]} bytes  4 events",
+            f"B{SAFE_WIDE}  {self.sizes[1]} bytes  unreadable: invalid child position at byte 5",
+            f"C{SAFE_WIDE}  C: {SAFE}  {self.sizes[2]} bytes  0 events",
+            ""])
+
+    def test_text(self):
+        lines = [
+            f"object {SAFE}: TOwner",
+            f"  P{SAFE} = {SAFE}",
+            f"  Short = {QUOTED}",
+            f"  Ansi = {QUOTED_ANSI}",
+            "  NaN = nan",
+            "  Inf = -inf",
+            "  Big = -9223372036854775808",
+            f"  Long = {QUOTED}",
+            f"  Utf8 = {QUOTED_WIDE}",
+            f"  Wide = {QUOTED_WIDE}",
+            f"  Set = [{SAFE}]",
+            "  List = (",
+            f"    {QUOTED}",
+            f"    {SAFE})",
+            "  Items = <",
+            "    item",
+            f"      Cap{SAFE} = {QUOTED}",
+            f"      On{SAFE} = {SAFE_METHOD}",
+            "    end>",
+            f"  Data = {{{len(TERMINAL)} bytes of binary data}}",
+            f"  OnShow = {SAFE_METHOD}",
+            f"  OnClose = Gone{SAFE}",
+            f"  inline {SAFE}: {SAFE}",
+            f"    OnClick = {SAFE}",
+            "  end",
+            "end"]
+        rest = [
+            f"B{SAFE_WIDE}: unreadable: invalid child position at byte 5",
+            f"object C: {SAFE}",
+            "end",
+            ""]
+        for args in (("--all",), ("--all", "--no-geometry")):
+            with self.subTest(args=args):
+                self.assertEqual(self.shown(*args).split("\n"), lines + rest)
+        # A form asked for by its class.
+        self.assertEqual(self.shown("towner").split("\n"), lines + [""])
+
+    def test_events(self):
+        published = f"    0x{self.method:08x} TBase.{SAFE_METHOD} (published)"
+        c1 = r"\x9b\x85"
+        imported = (f"    not in this file, TBase inherits from @Forms@TForm{SAFE}{c1}@ in vcl{SAFE}{c1}.bpl, "
+                    "look for the method in its exports")
+        self.assertEqual(self.shown("--events").split("\n"), [
+            f"A{SAFE_WIDE}  {SAFE}.Items[0].On{SAFE} = {SAFE_METHOD}",
+            published,
+            f"A{SAFE_WIDE}  {SAFE}.OnShow = {SAFE_METHOD}",
+            published,
+            f"A{SAFE_WIDE}  {SAFE}.OnClose = Gone{SAFE}",
+            imported,
+            f"A{SAFE_WIDE}  {SAFE}.OnClick = {SAFE}",
+            f"    no method with that name and no VMT for {SAFE} in this file (the linker kept the form "
+            "without its class, or the class is in a package)",
+            f"B{SAFE_WIDE}: unreadable: invalid child position at byte 5",
+            ""])
+
+    def test_json(self):
+        out = self.shown("--json")
+        self.assertTrue(out.isascii())
+        main, position, root = json.loads(out)
+        self.assertEqual((root["name"], root["class"]), ("C", TERMINAL))
+        self.assertEqual((main["props"]["NaN"], main["props"]["Inf"]), ("nan", "-inf"))
+        self.assertEqual(position, {"resource": "B" + TERMINAL_WIDE, "error": "invalid child position at byte 5"})
+        self.assertEqual((main["resource"], main["name"], main["class"]), ("A" + TERMINAL_WIDE, TERMINAL, "TOwner"))
+        self.assertEqual(main["props"]["P" + TERMINAL], TERMINAL)
+        self.assertEqual(main["props"]["Wide"], TERMINAL_WIDE)
+        self.assertEqual(main["children"][0]["class"], TERMINAL)
+
+    def test_a_child_position_of_another_type(self):
+        narrow, wide = TERMINAL.encode("latin-1"), TERMINAL_WIDE.encode("utf-16-le")
+        # Every other type of value that the reader takes. A string of type 6 is in the other package.
+        positions = {
+            "list": b"\x01\x06" + latin_short(TERMINAL) + b"\0",
+            "extended": b"\x05" + bytes(10),
+            "identifier": b"\x07" + latin_short(TERMINAL),
+            "false": b"\x08",
+            "true": b"\x09",
+            "binary": b"\x0a" + sized(narrow),
+            "set": b"\x0b" + latin_short(TERMINAL) + b"\0",
+            "long string": b"\x0c" + sized(narrow),
+            "nil": b"\x0d",
+            "collection": b"\x0e\x01" + latin_short(TERMINAL) + b"\x06" + latin_short(TERMINAL) + b"\0\0",
+            "single": b"\x0f" + struct.pack("<f", 2),
+            "currency": b"\x10" + struct.pack("<q", 20000),
+            "date": b"\x11" + struct.pack("<d", 2),
+            "utf-16": b"\x12" + sized(wide, len(wide) // 2),
+            "utf-8": b"\x14" + sized(TERMINAL_WIDE.encode("utf-8")),
+            "double": b"\x15" + struct.pack("<d", 2),
+        }
+        names = sorted(positions, key=str.upper)
+        forms = {name.upper(): b"TPF0\xf2" + positions[name] + short_string("TA") + short_string("A") + b"\0\0"
+                 for name in names}
+        path = os.path.join(self.tmp.name, "types.bpl")
+        build_forms(path, forms)
+        error = "invalid child position at byte 5"
+        listed = [f"{name.upper()}  {len(forms[name.upper()])} bytes  unreadable: {error}" for name in names]
+        printed = [f"{name.upper()}: unreadable: {error}" for name in names]
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        for args, expected in (((), listed), (("--all",), printed), (("--events",), printed)):
+            with self.subTest(args=args):
+                r = subprocess.run([sys.executable, BPL_XREF, "dfm", path, *args],
+                                   capture_output=True, env=env, timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (0, b""))
+                out = r.stdout.replace(os.linesep.encode(), b"\n").decode("utf-8")
+                self.assertEqual(out.split("\n"), expected + [""])
+
+    def test_an_export_name_with_terminal_sequences(self):
+        # The names of the exports are read by pefile, which keeps only plain ones.
+        text = Section(TEXT_RVA)
+        method = text.put(b"\x55\x8b\xec\x5d\xc3")
+        data = Section(DATA_RVA)
+        data.u32(0)
+        names = {"@U@TOwner@Run$qqrv": method, "@Z@TOwner@Run" + TERMINAL_WIDE + "$qqrv": method}
+        table = exports(data, "a" + TERMINAL_WIDE + ".bpl", names)
+        rsrc = resources({RT_RCDATA: {"F": b"TPF0" + dfm_object("TOwner", "F", [dfm_ident("OnRun", "Run")])}})
+        path = os.path.join(self.tmp.name, "exports.bpl")
+        write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                        (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                        (b".rsrc", RSRC_RVA, rsrc, 0x40000040)], {0: table, 2: (RSRC_RVA, len(rsrc))}, dll=True)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        r = subprocess.run([sys.executable, BPL_XREF, "dfm", path, "--events"],
+                           capture_output=True, env=env, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        lines = r.stdout.replace(os.linesep.encode(), b"\n").decode("utf-8").split("\n")
+        self.assertEqual(lines, ["F  F.OnRun = Run", f"    0x{method:08x} @U@TOwner@Run$qqrv", ""])
 
 
 class VmtTest(Fixtures):

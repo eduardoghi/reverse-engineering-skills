@@ -11,7 +11,7 @@ and are not among them.
 | `notices.py` | writes the `THIRD-PARTY-NOTICES` of a tool |
 | `changed.py` | picks the tools that a pull request can affect, for `.github/workflows/native-tools.yml` |
 | `launch.sh`, `launch.cmd` | what the launchers in `bin/` share |
-| `common/` | the Rust code that every tool includes |
+| `common/` | the Rust code that every tool includes, and `interrupt.rs`, which only a tool that hears interruptions includes |
 | `gen_printable.py` | writes the table of printable characters in `common/` |
 
 ## Building

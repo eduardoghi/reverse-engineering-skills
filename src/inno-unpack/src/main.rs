@@ -12,6 +12,8 @@ mod engine;
 mod error;
 mod extract;
 mod filter;
+#[path = "../../native/common/interrupt.rs"]
+mod interrupt;
 mod layout;
 mod output;
 mod pe;
@@ -85,11 +87,11 @@ Limits:
 A listing that an error cuts short ends in a line that starts with incomplete.
 
 Exit codes are 0 when everything came out, 1 when extract skipped a file, found one with a wrong hash or none that
---only matches, 2 for a wrong command line, an installer, a file or a script that can't be read, a file that can't be
-written or a disassembly that isn't complete or wasn't understood in full, 130 when interrupted and 141 when the reader
-of the output stops. With 0, a line in stderr says what isn't in the output, such as data that no entry uses, files that
-Setup takes from outside or bytes added after the end of the installer, that extract changed a name, or that the
-installer was cut short.
+--only matches, 2 for a wrong command line, an installer, a file or a script that can't be read, a file, an output or a
+message that can't be written or a disassembly that isn't complete or wasn't understood in full, 130 when interrupted
+and 141 when the reader of the output stops. With 0, a line in stderr says what isn't in the output, such as data that
+no entry uses, files that Setup takes from outside or bytes added after the end of the installer, that extract changed a
+name, or that the installer was cut short.
 ";
 
 #[derive(Clone, Copy)]
@@ -228,7 +230,10 @@ fn main() -> ExitCode {
         Ok(request) => request,
         Err(message) => return usage_error(TOOL, USAGE, &message),
     };
-    let mut out = Output::stdout();
+    let mut out = match Output::stdout() {
+        Ok(out) => out,
+        Err(error) => return output_failed(TOOL, &error, FAILURE),
+    };
     let (code, message) = match run(&request, &mut out) {
         Ok(code) => {
             return match out.flush() {

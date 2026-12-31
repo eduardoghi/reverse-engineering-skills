@@ -1,6 +1,6 @@
 //! Standard output, with a limit, since a small installer can describe an endless listing.
 
-use std::io::{self, BufWriter, StdoutLock, Write};
+use std::io::{self, BufWriter, Write};
 
 use crate::common;
 use crate::error::{Error, Result, fail};
@@ -9,7 +9,13 @@ const MAX_OUTPUT: u64 = 1 << 30;
 /// Characters of a text that are in memory at a time. One text can be as long as the metadata.
 const PIECE: usize = 1 << 12;
 
-pub struct Output<W: Write = BufWriter<StdoutLock<'static>>> {
+/// Only whole lines leave it, so that a message in stderr doesn't come out in the middle of one.
+#[cfg(unix)]
+type Stdout = io::LineWriter<std::fs::File>;
+#[cfg(not(unix))]
+type Stdout = io::Stdout;
+
+pub struct Output<W: Write = BufWriter<Stdout>> {
     writer: W,
     left: u64,
     /// Whether the line has something, so that what comes next is another column.
@@ -17,8 +23,11 @@ pub struct Output<W: Write = BufWriter<StdoutLock<'static>>> {
 }
 
 impl Output {
-    pub fn stdout() -> Self {
-        Output::new(BufWriter::with_capacity(1 << 16, io::stdout().lock()))
+    pub fn stdout() -> io::Result<Self> {
+        let stdout = common::stdout()?;
+        #[cfg(unix)]
+        let stdout = io::LineWriter::new(stdout);
+        Ok(Output::new(BufWriter::with_capacity(1 << 16, stdout)))
     }
 }
 
@@ -193,6 +202,20 @@ mod tests {
         out.end_line().unwrap();
         assert!(matches!(out.end_line(), Err(Error::Installer(_))));
         assert_eq!(out.writer, b"a=b\tc=d\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_whole_lines_leave_before_the_end() {
+        let path = std::env::temp_dir().join(format!("inno-unpack-lines-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        let mut out = Output::new(BufWriter::with_capacity(41, Stdout::new(file)));
+        for _ in 0..2 {
+            out.line("a line of the output").unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(text.ends_with("output\n"), "{text}");
     }
 
     #[test]

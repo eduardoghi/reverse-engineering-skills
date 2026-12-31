@@ -143,9 +143,10 @@ pub(crate) enum Op {
     /// writes that may not happen. `untracked` when the instruction reads a
     /// register outside the general registers or more memory than `load`,
     /// so a written value may be a frame address. `incomplete` when the
-    /// decoder could not list every access, which destroys every register
-    /// and every position. `load` is the memory it reads and `store` the
-    /// memory it writes, with a value it does not model.
+    /// decoder could not list every access, or the instruction gives the
+    /// control to other code, which destroys every register and position.
+    /// `load` is the memory it reads and `store` the memory it writes, with a
+    /// value it does not model.
     Generic {
         reads: u8,
         writes: u8,
@@ -532,6 +533,38 @@ fn bit_offset(instruction: &Instruction) -> u8 {
     }
 }
 
+/// Whether the instruction stores or gives a register the state of the
+/// processor that another one loaded, such as XMM registers, MXCSR or the
+/// address of an operand of the FPU, which the decoder does not list as a
+/// read. That state may hold a frame address, or a part of one. `fnstsw` and
+/// `fnstcw` are left out, as the known limit of the README tells.
+fn reads_unlisted_state(mnemonic: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(
+        mnemonic,
+        M::Fxsave
+            | M::Xsave
+            | M::Xsavec
+            | M::Xsaveopt
+            | M::Fnstenv
+            | M::Stmxcsr
+            | M::Vstmxcsr
+            | M::Rdpkru
+            | M::Slwpcb
+    )
+}
+
+/// Whether a processor may keep the destination, or a part of it, which the
+/// decoder lists as written. One without the feature of the instruction runs
+/// `rdsspd` as no operation, and `tzcnt` and `lzcnt` as `bsf` and `bsr`, which
+/// write nothing when the source is zero. The manual leaves the high half that
+/// `sldt` gives a 32-bit register undefined on the processors before the
+/// Pentium Pro.
+pub(crate) fn may_keep_destination(mnemonic: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(mnemonic, M::Rdsspd | M::Tzcnt | M::Lzcnt | M::Sldt)
+}
+
 fn generic(instruction: &Instruction) -> Op {
     let access = &instruction.access;
     let repeated = repeated(instruction);
@@ -578,7 +611,10 @@ fn generic(instruction: &Instruction) -> Op {
             memory.access,
         );
     }
-    if more_stores {
+    // `clzero` clears the aligned line of 64 bytes that holds its address. The
+    // line may start in the frame although the address is above it, in an
+    // object of the caller, so no address says where it lands.
+    if more_stores || instruction.mnemonic == Mnemonic::Clzero {
         store = Some(Mem::UNKNOWN);
     }
     let other_read = access.other().iter().any(|other| reads(other.access))
@@ -587,14 +623,25 @@ fn generic(instruction: &Instruction) -> Op {
                 && reads(operand.access)
         });
     let writes = access.write_gpr.0 as u8;
-    let full = access.write_gpr32.0 as u8;
+    // The manual leaves the whole result of a `bswap` of 16 bits undefined, and
+    // it may be the swap of the 32 bits.
+    let full = if instruction.mnemonic == Mnemonic::Bswap {
+        writes
+    } else {
+        access.write_gpr32.0 as u8
+    };
+    let kept = if may_keep_destination(instruction.mnemonic) {
+        writes
+    } else {
+        0
+    };
     Op::Generic {
         reads: access.read_gpr.0 as u8,
         writes: writes & full,
         partial: writes & !full,
-        conditional: access.conditional_write_gpr.0 as u8,
-        untracked: more_loads || other_read,
-        incomplete: !access.is_complete(),
+        conditional: access.conditional_write_gpr.0 as u8 | kept,
+        untracked: more_loads || other_read || reads_unlisted_state(instruction.mnemonic),
+        incomplete: !instruction.lists_its_changes(),
         load,
         store,
     }
@@ -981,12 +1028,19 @@ fn store(
                     _ => overwritten(old, new, hypotheses, sets),
                 }
             })?;
+            // The write reaches any other position when the address is not
+            // the one it seems.
+            if !hypotheses.is_empty() {
+                state.assume_all(keys, hypotheses, hypotheses, &mut cx.pay)?;
+            }
             // A local position holds the value only if the address is the
             // one it seems. An incoming argument is reached by a pointer of
-            // the caller.
+            // the caller. A value with hypotheses may be a frame address when
+            // they are false, so the escape staying off then depends on those
+            // of the address too.
             if !covered || offset >= 0 {
                 untracked(state);
-            } else if frame {
+            } else if frame || !new.hypotheses().is_empty() {
                 state.memory = state.memory.union(hypotheses);
             }
         }
@@ -1465,11 +1519,18 @@ fn shift(
 /// results are `Origin(site, CallResult, true)` and the other destroyed
 /// registers `TopF`. Otherwise, under H-ABI, the results are
 /// `Origin(site, CallResult, false)` and the other destroyed registers `Top`,
-/// and the positions above the arguments keep their values. The positions below
+/// and the positions above the arguments keep their values. A destroyed
+/// register may also hold its old value, since the callee may write it on
+/// some paths only, so EBX, ESI, EDI or EBP with a frame address, which the
+/// callee does not receive in them, becomes `TopF`. The positions below
 /// ESP (the frame of the callee and the return address) and the arguments it
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
 /// removes may reach the incoming ones, or ESP is an unknown frame address.
+///
+/// A callee that works in the frame of its caller
+/// (`CallSummary::caller_frame`) receives the frame address in EBP, against
+/// the convention, so it counts as one that receives it in an argument.
 pub(crate) fn call(
     state: &mut State,
     summary: &CallSummary,
@@ -1497,6 +1558,7 @@ pub(crate) fn call(
     // address the analysis does not see, the garbage below the entry or a
     // frame address that an earlier callee left.
     let mut given = state.escaped
+        || summary.caller_frame
         || match (offset, end) {
             (Some(at), Some(end)) => !covered(keys, ranks, at, end, &mut cx.pay)?,
             _ => esp.may_be_frame(),
@@ -1507,8 +1569,14 @@ pub(crate) fn call(
         StackDelta::CalleePops(bytes) if bytes > 0 => end,
         _ => end.map(|_| i32::MAX),
     };
-    // Where the arguments are depends on ESP.
-    let mut received = state.memory.union(esp.hypotheses());
+    // Where the arguments are depends on ESP, and which ones the callee reads
+    // on the count it removes. With a count of zero that is false, it reads
+    // dwords that no position covers.
+    let count = match summary.stack {
+        StackDelta::CalleePops(_) => summary.stack_hypotheses,
+        StackDelta::Unknown => HypothesisSet::EMPTY,
+    };
+    let mut received = state.memory.union(esp.hypotheses()).union(count);
     for reg in [EAX, ECX, EDX] {
         let value = state.reg(reg);
         given |= value.may_be_frame();
@@ -1551,7 +1619,10 @@ pub(crate) fn call(
                 },
                 abi,
             ),
-            _ => Value::any(given, abi),
+            _ => {
+                let old = before[usize::from(reg)];
+                Value::any(given || old.may_be_frame(), abi.union(old.hypotheses()))
+            }
         };
     }
     state.regs[usize::from(ESP)] = match summary.stack {

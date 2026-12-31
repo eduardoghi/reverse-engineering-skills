@@ -8,7 +8,8 @@ use std::mem::size_of;
 
 use crate::Va;
 use iced_x86::{
-    Code, CodeSize, ConditionCode, FlowControl, MemorySize, Mnemonic, OpAccess, Register,
+    Code, CodeSize, ConditionCode, CpuidFeature, FlowControl, MemorySize, Mnemonic, OpAccess,
+    Register,
 };
 
 pub const MAX_OPERANDS: usize = 5;
@@ -219,6 +220,16 @@ pub struct Instruction {
     pub fields: Fields,
 }
 
+/// Features of the PadLock instructions.
+const PADLOCK: [CpuidFeature; 6] = [
+    CpuidFeature::PADLOCK_ACE,
+    CpuidFeature::PADLOCK_PHE,
+    CpuidFeature::PADLOCK_PMM,
+    CpuidFeature::PADLOCK_RNG,
+    CpuidFeature::PADLOCK_GMI,
+    CpuidFeature::PADLOCK_UNDOC,
+];
+
 impl Instruction {
     pub fn operands(&self) -> &[Operand] {
         &self.operands[..usize::from(self.op_count.min(MAX_OPERANDS as u8))]
@@ -226,6 +237,31 @@ impl Instruction {
 
     pub fn is_short_branch(&self) -> bool {
         self.code.is_jcc_short() || self.code.is_jmp_short()
+    }
+
+    /// Whether an instruction that falls through may give the control to code
+    /// that goes on after it with registers and memory that its access does
+    /// not list. `bound` traps when the value is out of the limits in memory.
+    /// A privileged instruction and `vmfunc` are for the system or the
+    /// hypervisor to answer, and the leaves of `getsec` and `enclu` run other
+    /// code. The PadLock instructions may write registers that the decoder
+    /// does not list, as `xcryptcbc` does with `eax`. The flow and the values
+    /// share this list.
+    pub(crate) fn hands_over(&self) -> bool {
+        let code = self.code;
+        let features = code.cpuid_features();
+        code.is_privileged()
+            || features.iter().any(|feature| PADLOCK.contains(feature))
+            || matches!(
+                self.mnemonic,
+                Mnemonic::Bound | Mnemonic::Getsec | Mnemonic::Enclu | Mnemonic::Vmfunc
+            )
+    }
+
+    /// Whether the access lists every register and memory that the
+    /// instruction may change.
+    pub(crate) fn lists_its_changes(&self) -> bool {
+        self.access.is_complete() && !self.hands_over()
     }
 }
 

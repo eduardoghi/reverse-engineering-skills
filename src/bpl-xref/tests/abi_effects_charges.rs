@@ -1,16 +1,21 @@
 #![forbid(unsafe_code)]
 //! The effects of a call pay for every export name at its target that they
 //! walk, the names that say nothing included, and stop at the first one they
-//! cannot pay.
+//! cannot pay. The search for the VMT of a constructor pays for the imports
+//! that it reads.
 
-use bpl_xref::abi::{CallEffect, EffectCache, EffectStats, SelfKind};
+use bpl_xref::abi::{CallEffect, EffectCache, EffectStats, SelfKind, signature};
 use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions};
 use bpl_xref::code_index::CodeIndex;
+use bpl_xref::dataflow::StackDelta;
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImportTable, Limits, PeView, Va};
 
 #[path = "support/locate_images.rs"]
 mod locate_images;
 use locate_images::{BASE, Pe, TEXT_RVA};
+
+#[path = "support/class_images.rs"]
+mod class_images;
 
 const CALLEE: u32 = TEXT_RVA + 0x100;
 
@@ -69,6 +74,7 @@ fn prepare_under(name: &str, removed: u8, data: u32, limit: u64) -> Prepared {
         .prepare(
             &image,
             &index,
+            &exports,
             &imports,
             &mut FlowCache::new(),
             &mut CfgBudget::new(&mut parent, session),
@@ -149,4 +155,93 @@ fn a_refused_name_charge_stops_the_preparation() {
     }
     let keeps = |data| smallest(|limit| prepare_under(SETTLED, 8, data, limit).effect.is_some());
     assert_eq!(keeps(40) - keeps(0), 80);
+}
+
+/// The work of the parent for the effect of a call to the imported constructor `name`, with the
+/// VMT of its owner imported after `others` imports of its module, whose names have another
+/// length, and after `like` ones whose names have the same.
+fn constructor_work(name: &str, others: u32, like: u32) -> u64 {
+    const MODULE: &str = "lib.bpl";
+    let mut app = class_images::Package::new("app.bpl");
+    let slot = app.import(MODULE, name);
+    for at in 0..others {
+        app.import(MODULE, &format!("@Unit@F{at:03}$qqrv"));
+    }
+    for at in 0..like {
+        app.import(MODULE, &format!("@Unit@T{at:03}@"));
+    }
+    app.import(MODULE, "@Unit@TFoo@");
+    app.align();
+    // call dword [slot]; ret
+    let start = app.put(&[0xff, 0x15]);
+    app.pointer(slot);
+    app.put(&[0xc3]);
+    app.export("@App@Run$qqrv", start);
+    let bytes = app.build();
+    let mut budget = Budget::default();
+    let image = PeView::parse(&bytes, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let start = Va(u64::from(start));
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            start,
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    let mut parent = Budget::default();
+    let mut effects = EffectCache::new();
+    effects
+        .prepare(
+            &image,
+            &index,
+            &exports,
+            &imports,
+            &mut FlowCache::new(),
+            &mut CfgBudget::new(&mut parent, session),
+            &flow.calls,
+        )
+        .unwrap();
+    assert_eq!(effects.refused(), None);
+    let effect = effects.effect_of(flow, &flow.calls[0]).unwrap();
+    assert_ne!(effect.fields.stack.value, StackDelta::Unknown, "{name}");
+    parent.used().work
+}
+
+/// The search for the VMT of the owner of a constructor pays the bytes of the name of each module
+/// and one unit more, two searches among the imports for each module of its name, one unit per
+/// import and the bytes of each name that it compares. Every import of these images has a module
+/// entry of its own. The search is not made when the count does not depend on the owner.
+#[test]
+fn the_search_for_the_vmt_of_a_constructor_is_charged() {
+    let (two, one) = ("@Unit@TFoo@$bctr$qqrii", "@Unit@TFoo@$bctr$qqri");
+    let decoding = |name: &str| {
+        let mut alone = Budget::default();
+        signature(name.as_bytes(), &mut alone).unwrap();
+        alone.used().work
+    };
+    let plain = constructor_work(one, 0, 0);
+    assert_eq!(constructor_work(one, 40, 40), plain);
+    let (module, vmt) = ("lib.bpl".len() as u64, "@Unit@TFoo@".len() as u64);
+    for (others, like) in [(0, 0), (40, 0), (0, 40), (100, 30)] {
+        // with the constructor and the VMT
+        let imports = u64::from(others + like) + 2;
+        let search = u64::from(u64::BITS - imports.leading_zeros()) + 1;
+        let entries = imports * (module + 1 + 2 * search + 1);
+        let names = (u64::from(like) + 1) * vmt;
+        assert_eq!(
+            constructor_work(two, others, like) - decoding(two),
+            plain - decoding(one) + two.len() as u64 + entries + names,
+            "{others} {like}"
+        );
+    }
 }

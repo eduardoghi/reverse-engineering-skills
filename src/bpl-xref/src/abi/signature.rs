@@ -7,6 +7,11 @@
 //! the three are taken. Then the callee may remove one dword more and the place of the other
 //! stack parameters is not known.
 //!
+//! The constructor of a record has the name form of the one of a class and takes no flag, so its
+//! parameters start at EDX. The name does not tell them apart, so a constructor has only what
+//! both readings give, and `Signature::class_stack` keeps the stack of the one of a class for a
+//! caller that knows the owner is one.
+//!
 //! Stdcall and cdecl push everything. Where a hidden result goes among the pushed parameters was
 //! not measured, so their locations stay unknown. The stdcall callee removes them and a cdecl
 //! callee removes nothing.
@@ -69,6 +74,7 @@ pub fn signature(name: &[u8], budget: &mut Budget) -> Result<Signature, Stop> {
         components: decoded.components,
         params: Vec::new(),
         stack: StackKnowledge::Unknown,
+        class_stack: None,
         completeness,
         grammar: decoded.grammar,
     };
@@ -89,7 +95,7 @@ pub fn signature(name: &[u8], budget: &mut Budget) -> Result<Signature, Stop> {
     let (self_kind, readings): (SelfKind, &[u16]) = if decoded.helper {
         (SelfKind::None, &[0])
     } else if decoded.marker == Marker::Constructor {
-        (SelfKind::Ambiguous, &[2])
+        (SelfKind::Ambiguous, &[2, 1])
     } else if decoded.marker == Marker::Destructor {
         (SelfKind::Instance, &[2])
     } else if !member {
@@ -116,6 +122,7 @@ pub fn signature(name: &[u8], budget: &mut Budget) -> Result<Signature, Stop> {
         *class = class_of(param, name);
     }
     let classes = &classes[..count];
+    let mut first = None;
     let mut merged: Option<([Loc; MAX_PARAMS], StackKnowledge)> = None;
     for &lead in readings {
         let reading = match signature.conv {
@@ -129,6 +136,7 @@ pub fn signature(name: &[u8], budget: &mut Budget) -> Result<Signature, Stop> {
             }
             _ => ([Loc::Unknown; MAX_PARAMS], StackKnowledge::Unknown),
         };
+        first.get_or_insert(reading.1);
         merged = Some(match merged {
             None => reading,
             Some((mut locs, stack)) => {
@@ -146,8 +154,23 @@ pub fn signature(name: &[u8], budget: &mut Budget) -> Result<Signature, Stop> {
             param.loc = loc;
         }
         signature.stack = stack;
+        if decoded.marker == Marker::Constructor {
+            signature.class_stack = first.filter(|&class| class != stack);
+        }
     }
     Ok(signature)
+}
+
+/// The name of the VMT of the class of a constructor, `@Unit@TClass@` for
+/// `@Unit@TClass@$bctr$qqr...`. Work is one unit per byte.
+pub(super) fn constructed_class<'n>(
+    name: &'n [u8],
+    budget: &mut Budget,
+) -> crate::Result<Option<&'n [u8]>> {
+    const MARKER: &[u8] = b"@$bctr$";
+    budget.work(name.len() as u64)?;
+    let found = name.windows(MARKER.len()).position(|part| part == MARKER);
+    Ok(found.map(|at| &name[..=at]))
 }
 
 /// The reading of Self that the stack the body of the routine removes settles, for a member whose

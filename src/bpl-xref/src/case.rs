@@ -34,6 +34,13 @@
 //!   see a jump into the chain either, so the bound is never more than read
 //!   from the bytes, and no label is derived.
 //!
+//! An exact flow does not follow the code after an interrupt, a trap or a far
+//! jump, the handler of an exception frame that it does not recognize, nor
+//! another function that it jumps to, and that code may come back to the table
+//! jump with a value past the bound. The map then says so in one more line
+//! `evidence:` ([`CaseMap::unfollowed`]). A map without it may still have other
+//! ways in.
+//!
 //! A refused table (`NoBound`, `AmbiguousBound`, `Truncated`,
 //! `TargetInvalid` and the other reasons of the recognizer) prints its reason
 //! and no target, `NoBound` with the line of the Python reference. A weak
@@ -60,8 +67,8 @@ use std::io::{self, Write};
 use crate::analysis::{Analysis, AnalysisError, Flows};
 use crate::cfg::{
     CfgBudget, CfgError, CfgResource, Flow, FlowFailure, FlowStatus, JumpTable, OverlapResolution,
-    PartialReason, RedecodeKind, RunBound, UnresolvedReason, Visit, WorkKind, run_bound, run_table,
-    table_form,
+    PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedReason, Visit, WorkKind,
+    run_bound, run_table, table_form,
 };
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
 use crate::locate::{Coverage, Exhaustion, Place, Symbol};
@@ -162,6 +169,9 @@ pub struct CaseMap {
     pub label_offset: Option<i32>,
     pub slots: Vec<Slot>,
     pub evidence: CaseEvidence,
+    /// What the exact flow of the evidence does not follow. `None` for the
+    /// other kinds of evidence, which already prove nothing alone.
+    pub unfollowed: Option<Unfollowed>,
 }
 
 /// The answer for one site.
@@ -302,11 +312,31 @@ pub fn case_maps(
                     Err(error) => return Err(error),
                 },
             };
+            // Asked once for all the sites of the flow. A weak flow has a line
+            // of its own.
+            let unfollowed = match flow {
+                Some(flow) if group.iter().any(|site| !matches!(site.1, Hold::Weak(_))) => {
+                    match cfg.charge_work(flow.exhaustive_work(), WorkKind::Query) {
+                        Ok(()) => flow.unfollowed(),
+                        Err(error) => match CfgError::from(error) {
+                            CfgError::Exhausted(resource) => {
+                                halt(&mut stop, sites[order[group[0].2]], resource);
+                                None
+                            }
+                            error => return Err(error),
+                        },
+                    }
+                }
+                _ => None,
+            };
             for &(_, hold, position) in group {
                 let (site, claim) = (sites[order[position]], &claims.claims[order[position]]);
                 let outcome = match (stop, flow) {
                     (None, Some(flow)) => {
                         match with_flow(flows.image, flow, cfg, site, start, hold, claim) {
+                            Ok(CaseOutcome::Map(map)) if !matches!(hold, Hold::Weak(_)) => {
+                                Some(CaseOutcome::Map(CaseMap { unfollowed, ..map }))
+                            }
                             Ok(outcome) => Some(outcome),
                             Err(CfgError::Exhausted(resource)) => {
                                 halt(&mut stop, site, resource);
@@ -677,6 +707,7 @@ fn flow_map(
         label_offset,
         slots,
         evidence,
+        unfollowed: None,
     })
 }
 
@@ -1029,6 +1060,7 @@ fn unanchored(
         label_offset: None,
         slots,
         evidence,
+        unfollowed: None,
     }))
 }
 
@@ -1229,6 +1261,17 @@ impl std::fmt::Display for CaseError {
 
 impl std::error::Error for CaseError {}
 
+fn unfollowed_text(unfollowed: Unfollowed) -> String {
+    match unfollowed {
+        Unfollowed::Trap => "the code after an interrupt or a trap".to_owned(),
+        Unfollowed::Frame => {
+            "the handler of an exception frame that it does not recognize".to_owned()
+        }
+        Unfollowed::Reference(reason) => format!("the code after a jump ({reason:?})"),
+        Unfollowed::OtherFunction => "the other function that it jumps to".to_owned(),
+    }
+}
+
 fn section_name(name: &[u8; 8]) -> String {
     let end = name
         .iter()
@@ -1378,6 +1421,18 @@ fn write_map<W: Write>(
                 None => writeln!(out)?,
             }
         }
+    }
+    if let (
+        Some(unfollowed),
+        CaseEvidence::Flow { start } | CaseEvidence::NotExclusive { start, .. },
+    ) = (map.unfollowed, map.evidence)
+    {
+        writeln!(
+            out,
+            "    evidence: the flow of 0x{:08x} does not follow {}, which may reach the jump with other values",
+            start.0,
+            unfollowed_text(unfollowed)
+        )?;
     }
     match &map.arithmetic {
         Arithmetic::Mask { mask } => {

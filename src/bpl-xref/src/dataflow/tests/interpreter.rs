@@ -119,7 +119,7 @@ fn checked(update: impl FnOnce(&mut Checked)) {
     });
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -364,6 +364,7 @@ fn summary(random: &mut Random) -> CallSummary {
         } else {
             HypothesisSet::of(Hypothesis::RtlMeasured)
         },
+        caller_frame: random.coin(4),
     }
 }
 
@@ -424,7 +425,7 @@ pub(super) fn build(
     Sample { program, code }
 }
 
-fn random_sample(random: &mut Random) -> Sample {
+pub(super) fn random_sample(random: &mut Random) -> Sample {
     let (blocks, succs, summaries) = random_blocks(random);
     build(&blocks, &succs, summaries)
 }
@@ -1032,14 +1033,22 @@ impl Machine {
         let stack = self.frame[usize::from(ESP)];
         // A callee that removes an unknown amount takes the pushed arguments
         // up to the entry stack pointer, or all incoming arguments above it.
+        // One whose count is false takes more than the count says, and reads
+        // them as its own.
+        let extra = if breaks(summary.stack_hypotheses) && random.coin(2) {
+            4 * (1 + random.below(3) as u32)
+        } else {
+            0
+        };
         let pops = match summary.stack {
-            StackDelta::CalleePops(bytes) => u32::from(bytes),
+            StackDelta::CalleePops(bytes) => u32::from(bytes) + extra,
             StackDelta::Unknown if self.below(esp) => self.entry_esp().wrapping_sub(esp),
             StackDelta::Unknown => 4 * random.below(u64::from(ARGS / 4) + 1) as u32,
         }
         .min(ARGS + STACK);
         // What the callee receives.
         let mut given = self.escaped()
+            || summary.caller_frame
             || [EAX, ECX, EDX]
                 .iter()
                 .any(|&reg| self.frame[usize::from(reg)]);
@@ -1049,7 +1058,7 @@ impl Machine {
         // A callee that removes no bytes, or an unknown amount, has no
         // bound by the convention on what it reads above ESP. Under it, it
         // reads what the function wrote there and the incoming arguments.
-        if !matches!(summary.stack, StackDelta::CalleePops(bytes) if bytes > 0) {
+        if summary.stack == StackDelta::Unknown || pops == 0 {
             let start = esp.wrapping_add(pops);
             let end = self.entry_esp().wrapping_add(ARGS);
             let span = end.wrapping_sub(start);
@@ -1086,6 +1095,22 @@ impl Machine {
         let value = random.imm32();
         let mark = leak(random);
         self.write(own, 4, value, mark, false);
+        // A callee that works in the frame of its caller writes by EBP, or
+        // where an address kept before leads it.
+        if summary.caller_frame {
+            for _ in 0..2 {
+                let value = random.imm32();
+                let mark = random.coin(2);
+                let (base, frame) = if random.coin(2) {
+                    let ebp = usize::from(EBP);
+                    (self.regs[ebp].wrapping_sub(16), self.frame[ebp])
+                } else {
+                    (esp.wrapping_add(pops), true)
+                };
+                let at = base.wrapping_add(4 * random.below(8) as u32);
+                self.write(at, 4, value, mark, frame);
+            }
+        }
         // Out of the convention, the frame of the caller above the
         // arguments, and the incoming arguments of the caller.
         if abi && random.coin(2) {
@@ -1118,25 +1143,29 @@ impl Machine {
                 .fold(None, |set: Option<HypothesisSet>, (_, preservation)| {
                     Some(set.unwrap_or_default().union(preservation.hypotheses()))
                 });
+            // A callee may write a register that it destroys on some paths only.
             let write = match kept {
                 Some(set) if destroyed & (1 << reg) == 0 => breaks(set) && random.coin(2),
-                _ => true,
+                _ => (summary.result.0 as u8) & (1 << reg) != 0 || !random.coin(4),
             };
             if write {
-                let value = random.imm32();
+                // A register that the callee should have kept may come back
+                // a few bytes away from its value.
+                let near = destroyed & (1 << reg) == 0 && kept.is_some() && random.coin(2);
+                let value = if near {
+                    let delta = (4 * random.below(9) as u32).wrapping_sub(16);
+                    self.regs[usize::from(reg)].wrapping_add(delta)
+                } else {
+                    self.frame[usize::from(reg)] = leak(random);
+                    random.imm32()
+                };
                 self.regs[usize::from(reg)] = value;
-                self.frame[usize::from(reg)] = leak(random);
                 self.produced
                     .insert((self.site, OriginKind::CallResult, value));
             }
         }
         match summary.stack {
             StackDelta::CalleePops(bytes) => {
-                let extra = if breaks(summary.stack_hypotheses) && random.coin(2) {
-                    4 * (1 + random.below(3) as u32)
-                } else {
-                    0
-                };
                 self.regs[usize::from(ESP)] = esp.wrapping_add(u32::from(bytes) + extra);
             }
             StackDelta::Unknown => {
@@ -1577,6 +1606,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         stack: StackDelta::CalleePops(0),
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
+        caller_frame: false,
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
     let mut sets = Sets::default();

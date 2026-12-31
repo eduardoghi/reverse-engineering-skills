@@ -20,7 +20,7 @@ mod signature;
 
 #[cfg(test)]
 pub(crate) use body::read_work;
-pub use body::{BodyFacts, BodyRefusal, SAVED, read_body};
+pub use body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body};
 pub(crate) use body::{BodyReader, with_proof};
 pub use demangle::{Grammar, MAX_DEPTH, MAX_PARAMS, TRUNCATION_FLOOR};
 pub use effects::{
@@ -256,6 +256,7 @@ pub struct Signature {
     components: u32,
     params: Vec<Param>,
     stack: StackKnowledge,
+    class_stack: Option<StackKnowledge>,
     completeness: SigCompleteness,
     grammar: Grammar,
 }
@@ -275,7 +276,8 @@ impl Signature {
     }
 
     /// Constructor or destructor in the register convention, whose flag goes in DL right after
-    /// Self.
+    /// Self. The constructor of a record has the same name form and takes no flag, so for a
+    /// constructor this holds only when its owner is a class.
     pub fn hidden_flag_dl(&self) -> bool {
         self.hidden_flag_dl
     }
@@ -307,6 +309,12 @@ impl Signature {
         self.stack
     }
 
+    /// The stack of a constructor whose owner is a class, when `stack` is weaker because the
+    /// owner may be a record.
+    pub fn class_stack(&self) -> Option<StackKnowledge> {
+        self.class_stack
+    }
+
     pub fn completeness(&self) -> SigCompleteness {
         self.completeness
     }
@@ -328,7 +336,8 @@ impl Signature {
         }
     }
 
-    /// The object comes back in EAX. Only a constructor in the register convention says so.
+    /// The object comes back in EAX. Only a constructor in the register convention says so, and
+    /// it holds when its owner is a class.
     pub fn returns_object_in_eax(&self) -> bool {
         self.marker == Marker::Constructor
             && self.conv == Some(CallConv::Register)

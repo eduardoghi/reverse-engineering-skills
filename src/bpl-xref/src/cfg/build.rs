@@ -58,8 +58,9 @@ struct Decoded {
     len: u8,
     flow: FlowControl,
     condition: ConditionCode,
-    /// Direct branch target, call target for calls, or table displacement
-    /// of a `jmp [index*4+disp32]`.
+    /// Direct branch target, call target for calls, table displacement of a
+    /// `jmp [index*4+disp32]`, or the address that any other instruction
+    /// holds.
     target: Option<u32>,
     /// Why a branch target is not followed, or why a call is unresolved.
     issue: Option<UnresolvedReason>,
@@ -112,6 +113,26 @@ impl Decoded {
         } else {
             None
         }
+    }
+
+    /// Address that the instruction holds and that is no edge of the flow,
+    /// which is the target of a jump or call that leaves for another function
+    /// or goes through a far pointer, the one of an `xbegin`, or a constant,
+    /// which a `ret` or an indirect call may go to. When it is an instruction
+    /// of this flow, the flow may be entered there.
+    fn other_entry(&self) -> Option<u32> {
+        if self.table_index == Register::None && self.followed_branch().is_none() {
+            self.target
+        } else {
+            None
+        }
+    }
+
+    /// Target that an unresolved reference shows. The one of a far pointer
+    /// depends on its segment too.
+    fn shown_target(&self) -> Option<u32> {
+        self.target
+            .filter(|_| self.issue != Some(UnresolvedReason::FarBranch))
     }
 
     /// Intraprocedural successors inside the span.
@@ -539,7 +560,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
                 None => (None, None, CallClass::None),
             },
-            _ => (None, None, CallClass::None),
+            _ => (self.held_address(instruction), None, CallClass::None),
         };
         let mut decoded = Decoded {
             len: instruction.len,
@@ -555,6 +576,31 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             decoded.mark = self.mark(instruction, &decoded);
         }
         decoded
+    }
+
+    /// Address that an instruction which is no jump or call holds, its 32-bit
+    /// immediate or else the displacement of an operand without registers. It
+    /// is a constant that may become a code pointer, as in `push imm32`,
+    /// `mov [m], imm32` and `lea reg, [disp32]`.
+    fn held_address(&self, instruction: &Instruction) -> Option<u32> {
+        // The immediate, when there is one, is the last operand.
+        let held = instruction
+            .operands()
+            .iter()
+            .rev()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Immediate { value, size: 4, .. } => Some(value),
+                OperandKind::NearBranch { target, .. } => Some(target),
+                OperandKind::Memory(memory)
+                    if memory.base == Register::None && memory.index == Register::None =>
+                {
+                    Some(memory.displacement)
+                }
+                _ => None,
+            })?;
+        self.image
+            .va_to_rva(Va(u64::from(held)))
+            .map(|address| address.0)
     }
 
     /// Role of an instruction in exception handling. A `push ebp` that
@@ -824,6 +870,31 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         Ok(())
     }
 
+    /// Whether a kept instruction holds the byte at `address` past its first
+    /// one.
+    fn inside_kept(&self, address: u32) -> bool {
+        self.decoded
+            .range(..address)
+            .next_back()
+            .is_some_and(|(&start, decoded)| address < decoded.end(start))
+    }
+
+    /// The address that an instruction holds and that is no edge of the flow
+    /// ([`Decoded::other_entry`]), when it is inside a kept instruction. The
+    /// code that starts there is not in the flow. `end` is where the last
+    /// kept instruction ends.
+    fn held_inside(&mut self, decoded: &Decoded, end: u32) -> Result<Option<u32>, CfgStop> {
+        let Some(held) = decoded
+            .other_entry()
+            .filter(|held| (self.start_rva..end).contains(held))
+        else {
+            return Ok(None);
+        };
+        self.budget
+            .charge_work(search_work(self.decoded.len()), WorkKind::Construction)?;
+        Ok(self.inside_kept(held).then_some(held))
+    }
+
     /// Classifies a required successor that is not a block start.
     fn missing_successor(&self, target: u32) -> (UnresolvedReason, PartialReason) {
         if target < self.start_rva || target >= self.end_rva {
@@ -841,12 +912,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             };
             return (UnresolvedReason::InvalidInstruction, reason);
         }
-        let inside = self
-            .decoded
-            .range(..target)
-            .next_back()
-            .is_some_and(|(&start, decoded)| target < decoded.end(start));
-        if inside {
+        if self.inside_kept(target) {
             return (
                 UnresolvedReason::InsideInstruction,
                 PartialReason::StructuralConflict,
@@ -1075,6 +1141,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let mut calls: Vec<CallRef> = Vec::new();
         let mut unresolved: Vec<UnresolvedEdge> = Vec::new();
         let mut edge_failure = None;
+        let kept_end = self
+            .decoded
+            .last_key_value()
+            .map_or(0, |(&start, decoded)| decoded.end(start));
         'blocks: for block in blocks.iter_mut() {
             let start = block.start_rva;
             let end = start.saturating_add(u32::from(block.len));
@@ -1088,7 +1158,29 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     .map(|(&key, &value)| (key, value))
             {
                 cursor = site.checked_add(1);
-                last = Some((site, decoded));
+                let inside = match self.held_inside(&decoded, kept_end) {
+                    Ok(inside) => inside,
+                    Err(stop) => {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                };
+                last = Some((site, decoded, inside.is_some()));
+                // This reference stands for the one that says why the site is
+                // not followed.
+                if let Some(target) = inside {
+                    let edge = UnresolvedEdge {
+                        site_rva: site,
+                        target_rva: target,
+                        target_known: true,
+                        reason: UnresolvedReason::InsideInstruction,
+                    };
+                    if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                    mark_partial(&mut status, PartialReason::StructuralConflict);
+                }
                 if let Some(kind) = decoded.call_kind() {
                     if let Err(stop) = self.budget.charge_work(CALL_WORK, WorkKind::Construction) {
                         edge_failure = Some(resource_reason(stop));
@@ -1096,8 +1188,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     }
                     let call = CallRef {
                         site_rva: site,
-                        target_rva: decoded.target.unwrap_or(0),
-                        target_known: decoded.target.is_some(),
+                        target_rva: decoded.shown_target().unwrap_or(0),
+                        target_known: decoded.shown_target().is_some(),
+                        runs_finally: decoded.mark == Mark::TryFinallyExit,
                         kind,
                     };
                     if let Err(stop) =
@@ -1106,11 +1199,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         edge_failure = Some(resource_reason(stop));
                         break 'blocks;
                     }
-                    if let CallKind::Unresolved(reason) = kind {
+                    if let CallKind::Unresolved(reason) = kind
+                        && inside.is_none()
+                    {
                         let edge = UnresolvedEdge {
                             site_rva: site,
-                            target_rva: decoded.target.unwrap_or(0),
-                            target_known: decoded.target.is_some(),
+                            target_rva: decoded.shown_target().unwrap_or(0),
+                            target_known: decoded.shown_target().is_some(),
                             reason,
                         };
                         if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
@@ -1174,7 +1269,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     }
                 }
             }
-            let Some((last_start, last)) = last else {
+            let Some((last_start, last, inside)) = last else {
                 continue;
             };
             let mut specs = [(0u32, 0u8, 0u8); 2];
@@ -1198,11 +1293,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     } else {
                         0
                     };
-                    if let Some(reason) = last.issue {
+                    if inside {
+                        // Its reference is already there.
+                    } else if let Some(reason) = last.issue {
                         let edge = UnresolvedEdge {
                             site_rva: last_start,
-                            target_rva: last.target.unwrap_or(0),
-                            target_known: last.target.is_some(),
+                            target_rva: last.shown_target().unwrap_or(0),
+                            target_known: last.shown_target().is_some(),
                             reason,
                         };
                         if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
@@ -2344,8 +2441,9 @@ fn branch_target(
                     None => (None, Some(UnresolvedReason::OutsideCode)),
                 };
             }
-            OperandKind::FarBranch { .. } => {
-                return (None, Some(UnresolvedReason::FarBranch));
+            OperandKind::FarBranch { offset, .. } => {
+                let mapped = image.va_to_rva(Va(u64::from(offset)));
+                return (mapped.map(|rva| rva.0), Some(UnresolvedReason::FarBranch));
             }
             _ => {}
         }
@@ -2401,8 +2499,12 @@ fn call_target(
                     None => (None, CallKind::Unresolved(UnresolvedReason::OutsideCode)),
                 };
             }
-            OperandKind::FarBranch { .. } => {
-                return (None, CallKind::Unresolved(UnresolvedReason::FarBranch));
+            OperandKind::FarBranch { offset, .. } => {
+                let mapped = image.va_to_rva(Va(u64::from(offset)));
+                return (
+                    mapped.map(|rva| rva.0),
+                    CallKind::Unresolved(UnresolvedReason::FarBranch),
+                );
             }
             _ => {}
         }

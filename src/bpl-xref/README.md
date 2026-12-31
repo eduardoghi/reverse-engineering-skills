@@ -493,14 +493,17 @@ packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` r
 `%...%` templates). A method pointer is two stack dwords even when written `ynp`, as the
 `ret N` of those routines shows, and one pointer only by reference (`r`). Other pointers
 around `y` were not measured and make the name malformed. The name never codes the return
-type, so the signature has no result location, and the constructor is the only routine
-said to return its object in EAX.
+type, so the signature has no result location, and the constructor of a class is the only
+routine said to return its object in EAX.
 
 Register parameters take EAX, EDX and ECX after Self and the constructor or destructor flag in
 DL. A location that depends on what the name does not say is `Loc::Unknown`. That covers named
 types without a measured size, every parameter after one of them, the stack parameters when a
 hidden result may be on the stack, all stdcall and cdecl parameters, and the parameters of
-compiler helpers such as `@System@@LStrAsg`. The dwords the callee removes are `Exact`, a
+compiler helpers such as `@System@@LStrAsg`. The constructor of a record has the same name form
+as the one of a class and takes no flag, so the name of a constructor gives only the locations
+and the count that both readings share, and `Signature::class_stack` the count when the owner is
+known to be a class. The dwords the callee removes are `Exact`, a
 `Range` when a hidden result may add one, or `Unknown`. A member whose first parameter is a
 metaclass is `SelfKind::Ambiguous` and keeps only the locations both readings share. Names of
 253 bytes or more may have been cut or altered by the linker and are `Truncated`, without
@@ -520,23 +523,80 @@ convention. Without a source the effect is the one of `ConservativeEffects`, whi
 EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
 and may not return.
 
-- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact
-  depends on another routine. Its normal `ret N` give the bytes removed when they agree and
-  the body has no tail and no other exit, such as a far return. The `ret` of a finally body
-  goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
-  other exit. A callee-saved register it writes while it cannot give the entry value back
-  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. A read and a
-  reload prove no restore. The dataflow of the body, every call of it under
-  `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds the
-  entry value, restored from the stack or from another register, with no hypothesis
-  (`BodyProven`) or only with the convention for its calls (`BodyProvenUnderAbi`). Any other
-  hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack
-  unknown a save that crosses a call is not proven. A body that writes none of the four and
-  has no exception handler keeps them without the dataflow, under the convention when it
-  makes calls. This dataflow has the ceilings of a flow of its own, apart from those of
-  the analysis of the function, so a function whose body needs it may pay both. A quota
-  that stops it refuses the whole body, the bytes removed included, and the callers take
-  the default effect with that quota as its cause.
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends
+  on another routine. Its normal `ret N` give the bytes removed when they agree and the body has
+  no tail and no other exit, such as a far return. The `ret` of a finally body goes to the
+  pushed continuation and is left out. That count rests on where those `ret` find ESP
+  (`abi::ReturnStack`), which the dataflow of the body shows. It carries nothing when ESP is
+  back where the call left it, `AbiBodyUnderAbi` when that needs the convention for the calls of
+  the body, as in a frame that ends with `mov esp, ebp`, and `AbiAssumed` when the body makes
+  calls and changes ESP only by amounts that its instructions tell, so only its calls may have
+  moved it. That holds if the routines called and the body itself follow the convention, also
+  when a loop or two paths that meet left ESP unknown before a call. A body without calls gives
+  no count when the dataflow does not show where its `ret` find ESP, even if each instruction
+  tells its amount, as in a loop that reserves a large frame page by page. One that moves ESP by
+  a value, such as `sub esp, eax` with no frame to restore it, gives no count, and its name
+  gives none either, since it may reserve a block of the stack for its caller, as `StackAlloc`
+  of the `Grids` unit does. One that leaves ESP at another known place contradicts the table and
+  the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  other exit. A callee-saved register it writes while it cannot give the entry value back (no
+  load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
+  on some paths only, so its old value stays possible after the call. A read and a reload prove
+  no restore. The dataflow of the body, every call of it under `ConservativeEffects`, proves a
+  register kept when every normal `ret` it reaches holds the entry value, restored from the
+  stack or from another register, with no hypothesis (`BodyProven`) or only with the convention
+  for its calls (`BodyProvenUnderAbi`). Any other hypothesis, such as `NoAlias`, proves nothing,
+  and since those calls leave the stack unknown a save that crosses a call is not proven. A body
+  that writes none of the four, nor ESP but by its calls and returns, and has no exception
+  handler keeps them without the dataflow, under the convention when it makes calls. This
+  dataflow has the ceilings of a flow of its own, apart from those of the analysis of the
+  function, so a function whose body needs it may pay both. A body with an instruction that
+  gives the control to other code (Local dataflow) proves no register kept. A quota that stops
+  it refuses the whole body, the bytes removed included, and the callers take the default effect
+  with that quota as its cause.
+- A body that uses the EBP it receives works in the frame of its caller
+  (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
+  A use is the received value in an address, a copy, a store or a result that depends on it, on
+  some path from the entry. A write that may not happen, such as `cmovcc ebp, eax`, leaves the
+  received value there. A `push ebp`, a `pushad`, an `enter` of up to one level, a write that
+  does not depend on it, such as `xor ebp, ebp`, and a use of BP alone are none. An `enter` of
+  more levels reads the frame of the caller. After `push ebp; mov ebp, esp` or `enter` the
+  received value is in the frame of the body, and a read of `[ebp]` is a use while EBP still is
+  that frame, though not the one that a `pop ebp` or a `leave` does.
+- These bodies are taken to keep the frame of their caller under the convention, which the
+  answers list as `AbiAssumed`. One that is not read, and one that only leaves the EBP it
+  received to a routine that it calls or jumps to, as the `StartExe` of the Delphi runtime does.
+  One that copies the received EBP through the stack, by `push ebp; pop eax`, by a `push ebp`
+  that is an argument, or by a read of the saved one that is not `[ebp]`, such as `[esp+4]` or
+  one through a copy of the frame pointer. One that saves EBP under other registers before
+  `mov ebp, esp`. One that sets EBP, restores it by `pop ebp` and only then uses it. One that
+  sets the frame by `lea ebp, [esp]`, or sets it again by `lea ebp, [ebp]` or by an operation on
+  EBP such as `and ebp, -4`, before it reads `[ebp]`. No real routine that does so was found.
+  One that receives the address of a local of its caller in ESI, EDI or EBX, and so may write
+  that local. One that has no frame and calls or jumps to a routine that reads `[ebp]`, as one
+  that only loads EAX before the jump. The body of a routine that ends by a jump gives no count,
+  so there the caller loses the positions of its stack unless a name or the table gives one.
+- A routine may write the words above its own return address, which are its arguments and the
+  stack of its caller. The caller takes them as kept under the convention (`AbiAssumed`), also
+  when the body shows the write.
+- The constructor of a record has the name form of the one of a class and takes no flag in DL,
+  so with two parameters or more it removes 4 bytes less than the name of the other says. When
+  the two readings of a name differ, its count is used only if the image shows that the owner is
+  a class, by an import of its VMT (`@Unit@TClass@`) from the same module or, for a routine of
+  the image, by its export, since only a class has a VMT. So the constructor of a class has no
+  count when nothing of the image names that VMT, as when only the constructor of an ancestor is
+  called. The constructor of a helper of a record takes no flag either and its owner has a VMT,
+  so its count is wrong in an image that imports that VMT.
+- A routine that reserves its outgoing arguments by an amount from a table, and leaves them to
+  the routine that it calls, moves ESP by a value too. The `SetFloatProp` of the `TypInfo`
+  unit does, and brings ESP back, but the body does not show it. So its count is unknown,
+  though its name tells the right one, and what its callers keep on the stack is lost.
+- A call to `TryFinallyExit`, known by its name or its bytes (`CallRef::runs_finally`), runs
+  the innermost finally body of the function that makes it. It works in the frame of its
+  caller and destroys EBX, ESI and EDI, whatever the sources say. EBP is kept under the
+  convention. Which of the three a finally body really writes is not looked at, so a function
+  loses the value of one that all its finally bodies keep, which few functions read after the
+  call.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
@@ -548,10 +608,11 @@ and may not return.
   marks are a heuristic checked against public sources and one runtime package, not a general
   identification of the Delphi version. Without them the call keeps the conservative effect of
   the table (`OtherVersion`).
-- Precedence per field. The body proves the stack, then the table, then an exact count of
-  the name. Two proofs that disagree, or returns of the body that disagree, leave it unknown
+- Precedence per field. A body that proves the stack with no hypothesis comes first, then the
+  table, then the count of any other body, then an exact count of the name. Two sources that
+  disagree, or returns of the body that disagree, leave it unknown
   and count the conflict, and a name the body or the table contradicts is overruled. A count
-  from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
+  from the table carries `RtlMeasured`, from the name `AbiAssumed`.
   `Returns` is never given, and the result is always EAX, since no source shows a routine
   without one. A register destroyed by the body or by the table stays destroyed. Otherwise
   the table gives `Measured`, first among the sources, unless the body disagrees with it on
@@ -1108,6 +1169,17 @@ left undecoded (including the fallthrough of a call). When the block quota
 leaves out the instruction that covers a target, the target cannot be checked
 against the flow and is `Deferred`, and the flow is partial with `Blocks`.
 
+An instruction may also hold an address that is no successor, which is the
+target of a call or of a jump that leaves for another function, the offset of a
+far pointer, or a 32-bit constant, as in `push imm32`, `mov [m], imm32` and
+`lea reg, [disp32]`. When that address is inside an instruction of the flow,
+past its first byte, the code that starts there is not in the flow, as with a
+jump to it. The site then has an `InsideInstruction` reference, which replaces
+its `FarBranch` or `TargetFunction`, and the flow is partial with
+`StructuralConflict`. A number that only happens to have the value of such an
+address does the same, with or without a relocation. An address where an
+instruction of the flow starts, or that none covers, does not change the status.
+
 Only strong metadata (exports with function names, published methods and VMT
 slots) marks a transfer as an exit to another function. The check runs before
 the span limit, so a jump to a strong start before or after the entry is the
@@ -1162,10 +1234,34 @@ index other than `esp`. Its bound must dominate it on a linear chain of at most
 `MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
 No instruction of the chain after the comparison may be the target of a kept
 branch, of a structure, or the entry, nor of a direct jump or call that leaves
-for another function. Only what the flow itself holds is checked. An address
-that a `ret` takes from the stack, a jump or a call of another function into the
-middle of the chain, and another function that starts there are ways in that do
-not refuse the bound. The accepted bounds are these:
+for another function or goes through a far pointer. Its address may not be a
+32-bit constant of a kept instruction either, as in `push imm32`,
+`mov [m], imm32` and `lea reg, [disp32]`, since a `ret` or an indirect call may
+go there. Only what the flow itself holds is checked, so other ways in do not
+refuse the bound. The map of `case` has a line of evidence about these:
+
+- the code after an interrupt, a trap, a transaction start (`xbegin`) or a far
+  jump, the handler of a frame that the flow does not recognize, and another
+  function that the flow jumps to;
+- an address inside an instruction of the chain, which leaves the flow in
+  `StructuralConflict`.
+
+Nothing in the map tells about these, unless the flow also has one of the above:
+
+- an address that the program calculates or reads from data;
+- code that a call of the flow reaches, near or far, and any other function that
+  `case` did not compare as an owner of the jump, when it jumps, calls or falls
+  into the middle of the chain or starts there;
+- code whose address the flow holds and does not explore, as with a `push` of it
+  followed by `ret`, `retf` or `iretd`;
+- the handler of a frame that is linked without a write through `fs`, that is
+  linked inside a recognized frame, where the write looks like its unlinking, or
+  that a called routine opens and the flow does not unlink;
+- the code after a call to a routine that is taken as one that does not return,
+  and does;
+- the code after a fault that the handler of another function resumes.
+
+The accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
@@ -1188,8 +1284,13 @@ farther from the jump keeps out of reach, as in
 after the table. With relocations they are read only when they are relocated too,
 as the entries of another table that follows. The flow then takes the code that
 they reach for code of the function. It may give a wrong owner, and drop a true
-site inside the bytes that it decodes there. A `div`, `idiv` or `bound` between
-the comparison and the jump may trap on more values, and it is not read either.
+site inside the bytes that it decodes there. A `div` or `idiv` between the
+comparison and the jump may trap on more values, and it is not read either.
+
+An instruction between the bound and the jump that gives the control to other code
+refuses the table, since that code may go on there with another selector. These are
+the privileged ones (`hlt`, `in`, `out` and the like), `bound`, `getsec`, `enclu`,
+`vmfunc` and the ones of VIA PadLock.
 
 A mask caps the selector, but a test before it may leave some of its values
 out, and the table then has fewer than `2^k` entries. So the chain goes on
@@ -1237,7 +1338,9 @@ public Delphi packages loses a right table to them:
 - 256 entries that only the width of the register bounds, as in
   `cmp cl, 255; ja; movzx eax, cl` and `cmp ecx, 1000; ja; movzx eax, cl`;
 - a chain that a direct jump or call of the flow enters where another function
-  starts.
+  starts;
+- a chain with an instruction whose address the flow holds as a constant and
+  does not go to.
 
 Signed or reversed conditions, other masks, a mask that some value may not
 reach and any other write to the selector make the site
@@ -1275,12 +1378,17 @@ entries and default target) and its `DataRange`s, but not the value-to-target
 map, which is read again from the image when a consumer needs it. A rejected
 site keeps its reason as an unresolved reference and makes the flow partial
 with `UnresolvedTarget`, or `StructuralConflict` for `JumpTableOverlap`.
-`FlowMetrics` counts kept table sites (also with the option off), confirmed
-tables and recovery rounds.
+The code that only a rejected table reaches is not in the flow. It may be what
+kept another table from being accepted, so rejecting one table may let another
+one in, in a flow that is partial. `FlowMetrics` counts kept table sites (also
+with the option off), confirmed tables and recovery rounds.
 
 Rounds charge exploration as usual and charge in advance the resolution arrays,
 the recognizer scan, every re-decoded chain instruction, every table entry, the
-state comparison and every temporary vector. The finish reserve grows with the
+state comparison and every temporary vector. The other addresses that the kept
+instructions hold are in a list apart from the targets of the transfers. Its sort
+is charged in its worst case, and so is a search in it for each step of a chain.
+A flow that holds none pays for neither. The finish reserve grows with the
 tables of the state. The first round without a table site keeps the resolution
 without structures.
 
@@ -1753,13 +1861,28 @@ answers depend on the set of addresses and the budget, not on their order.
   there that it does not explore) or a start that was not examined (the
   search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
   path left open) gives its table under `evidence: flow is partial`.
+- An exact flow does not follow the code after an interrupt (`int`, `into`), a
+  trap (`int3`, `ud2`) or a transaction start, nor the handler of an exception
+  frame that it does not recognize, nor where a far `jmp` goes, nor another
+  function that a `jmp` or a `jcc` goes to. The program may go on there and come
+  back to the table jump with a value past the bound. The map then carries the
+  line `evidence: the flow of 0x... does not follow ...`, with the first of
+  these that the flow has (`Flow::unfollowed`). The flow stays exact for its
+  owner, its fingerprint and the other commands, and a jump to another function
+  does not prevent it from being exhaustive (`Flow::exhaustive`) either. A Delphi
+  constructor that unlinks the frame of `ClassCreate` gives the line too. A far
+  `call` returns, so it adds none. A map without the line may still have other
+  ways in, which [Jump tables](#jump-tables) lists.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every
   refused table leaves its targets unfollowed, so the flow that holds it is
-  weak at least by that open path, and the line names it. A selector changed after its bound
-  (`FillChar` and `Move` in the RTL) is refused, where the Python reference
-  prints a map that the jump does not follow.
+  weak at least by that open path, and the line names it. The code behind the
+  refused table may hold a way into another jump, whose map then leaves out the
+  values that come that way. That map has the line `evidence: flow is partial`,
+  or `evidence: unanchored` when no flow reaches the jump any more. A selector
+  changed after its bound (`FillChar` and `Move` in the RTL) is refused, where
+  the Python reference prints a map that the jump does not follow.
 - Two owners of the same strength print `owners disagree (0x... or 0x...)`,
   since the claim does not resolve a conflict and the bytes before the jump
   cannot see the entry of either flow.
@@ -1879,19 +2002,47 @@ to four of those atoms, known bits, any value that is not a frame address
 head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
 its origin through arithmetic on the value or through use as a base or an
-index. The flags carry no such mark (the known limits below).
+index. The flags carry no such mark (the known limit below).
+
+An instruction that gives the control to other code and goes on after it makes
+every register and position `TopF` and the escape on, since the decoder does
+not list what that code changes (`Instruction::hands_over`). These are the
+privileged ones, `bound`, `getsec`, `enclu`, `vmfunc` and the ones of VIA
+PadLock. The ones that the decoder gives as calls (`syscall`, `sysenter`,
+`vmcall`, `vmmcall`, `vmgexit`, `tdcall`, `vmlaunch`, `vmresume` and `vmrun`,
+the last three privileged) count as a call of an unknown target instead, so
+what they leave lists `AbiAssumed`.
+
+What an instruction does also follows the manual where the decoder says less
+or one processor does more. `fxsave`, `xsave`, `xsavec`, `xsaveopt`,
+`fnstenv`, `stmxcsr`, `vstmxcsr`, `rdpkru` and `slwpcb` give state that
+another instruction loaded, which may be a frame address or a part of one.
+`rdsspd`, `tzcnt` and `lzcnt` may keep their destination, since a processor
+without them runs the same bytes as no operation, `bsf` and `bsr`. So may
+`sldt`, whose high half is undefined in a 32-bit register on the processors
+before the Pentium Pro. A `bswap` of 16 bits, whose result is undefined, makes
+the whole register unknown. `bndmov` to memory counts as no operation, as on
+the current processors, which have no MPX. On one where MPX is on it writes 8
+bytes that the engine does not see.
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
 first fixed point without them and then solved with them, when there are
 any. A store through a frame address replaces the position it covers or
-makes the positions it may reach unknown. A `bts`, `btr` or `btc` on the stack
+makes the positions it may reach unknown. When the address rests on a
+hypothesis, such as an EBP that a call keeps under `AbiBodyUnderAbi`, every
+other position takes that hypothesis, since the write lands elsewhere if it
+is false. The pushes and the return address of a call count too, through
+ESP. A `bts`, `btr` or `btc` on the stack
 with its bit offset in a register may reach any of them, since the offset is
-signed and moves the access above or below the address. A `push` of a segment
+signed and moves the access above or below the address. So may `clzero`
+through any pointer, since it clears the aligned line of 64 bytes that holds
+its address and not the 64 bytes from it on. A `push` of a segment
 register into 32 bits gives any value, since the processor may leave the high
 half of the slot as it was. A frame address stored where no position follows
 it, given to a callee or left in arguments that the positions do not cover
-makes the frame escape. A callee receives the
+makes the frame escape. So does a call to a routine that works in the frame of
+its caller, after which every position is unknown. A callee receives the
 arguments it removes, and one that removes none or an unknown amount, whose
 arguments the convention does not bound, receives every position above ESP.
 The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the
@@ -1899,38 +2050,39 @@ hypothesis that `n` is the real count, which the body, a row of the table or
 a decorated name gives (`stack_hypotheses` when not proven). A wrong `n`
 from an incomplete signature leaves a frame address the callee reads above
 it untracked, so the escape stays off and a later store through a pointer
-from memory keeps a position it could change, under the hypotheses of the
-count that the stack pointer after the call carries but not those of the
-positions.
+from memory keeps a position it could change. That position lists
+`AbiAssumed` and the hypotheses of the count, which the pointer carries. The
+results, the destroyed registers and the memory after every call list both,
+also with `n` zero, since a callee that removes more reads bytes that no
+position covers.
 After an escape a store through an unknown pointer may reach any position,
 a load from memory and the result of a call may give a frame address, and a
 load through such a value keeps only its site. Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
-the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
+the incoming arguments under `NoAlias`. Positions left below ESP become unknown. Which ones those are
+rests on the hypotheses of ESP, and the value of a position that stays does
+not list them. If the real ESP is above it, only the system writes there on
+its own, for an exception or an asynchronous call, since the next `push` or
+`call` makes every position list the hypotheses of ESP. An exception handler
 starts with every register and position `TopF` and the escape on. The finally
 body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
-Three known limits let the engine state a wrong value without a hypothesis
-that says so. All must be closed before a command relies on its values.
-
-- A write at a known position through an address that rests on a hypothesis,
-  such as an EBP that a call keeps under `AbiBodyUnderAbi`, lists that
-  hypothesis only in the positions that it overlaps. When the hypothesis is
-  false the write lands elsewhere, and a position it changed, read through an
-  address that does not rest on it (`[esp]` after a write to `[ebp-4]`),
-  keeps the old value and does not list the hypothesis.
-- A register that takes the bits of a frame address only through the flags or
-  through branches on them is not a frame address for the engine. With ECX a
-  frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated 32
-  times copy it to EAX, and the engine calls EAX no frame address. While the
-  frame has not escaped, a write through that register keeps the locals that
-  it changes, and a load through it is called no frame address even where the
-  local holds one.
-- `clzero` clears the aligned line of 64 bytes that holds its address. The
-  engine takes it for a write of the 64 bytes from the address on, so a
-  position of the line below the address keeps its old value.
+One kind of copy lets the engine state a wrong value without a hypothesis
+that says so, and a command that shows its values repeats it. The engine
+follows a frame address through registers, memory and arithmetic. It does not
+follow one copied in parts through a state smaller than the address, such as
+the flags, the way that a branch went, or the status and control words of the
+x87. A register that takes the bits of one only from such a state is no frame
+address for it. With ECX a frame address and EAX zero, `add ecx, ecx` and
+`adc eax, eax` repeated 32 times copy it to EAX, and `setc`, `lahf`, `pushfd`
+or a `jc` around an `or eax, 1` can do the same. `fldenv` and `fnstsw ax`
+copy up to 16 bits at a time. Only code that copies an address in parts does
+this. Then, while the frame has not escaped, a write through that
+register keeps the locals that it changes, a load through it is called no
+frame address even where the local holds one, and storing the register or
+giving it to a callee does not make the frame escape.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
@@ -1940,7 +2092,9 @@ callee leaves the stack arguments it does not remove as they were.
 unknown keeps its hypotheses and takes those of the
 operands that made it so, so every transfer is monotone with the hypotheses
 compared as sets. A call that may not return adds none; it marks the points
-reached only if it returns, whose reach depends on `Returns`. The result is
+reached only if it returns, whose reach depends on `Returns`. A handler is
+reached only after the instruction that opens its frame, so a call before it
+marks the handler too. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans or traps, and whose final

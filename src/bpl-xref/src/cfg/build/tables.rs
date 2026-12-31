@@ -12,9 +12,25 @@ use iced_x86::{Code, ConditionCode, FlowControl, Mnemonic};
 
 use super::rounds::{MAX_INSTRUCTION_BYTES, Resolution, StructureState};
 use super::*;
+use crate::code_index::sort_bound;
+use crate::strings::budgeted_sort;
 use crate::symbols::{Relocations, TableState as RelocationState};
 use crate::x86::{CodeSize, Instruction, MemorySize, OperandKind, Register};
 use crate::{AddressRegion, Budget, ImageId, PeView, Rva};
+
+/// The ways into the kept instructions, each list sorted.
+#[derive(Default)]
+struct Incoming {
+    /// What a kept instruction, a structure or the entry reaches by a
+    /// transfer, with the targets of the jumps and calls that leave for
+    /// another function.
+    transfers: Vec<u32>,
+    /// The other addresses that the kept instructions hold, as many times as
+    /// they do. Every repetition pays its share of the sort, so a flow that
+    /// holds tens of thousands of them may lose its table to the quota.
+    held: Vec<u32>,
+    bytes: u64,
+}
 
 /// Address and index of a `jmp [index*4+disp32]` without a base register.
 #[derive(Clone, Copy, Debug)]
@@ -394,8 +410,7 @@ impl Builder<'_, '_, '_> {
         let relocations = match self.budget.take_relocations(self.image) {
             Ok(relocations) => relocations,
             Err(stop) => {
-                drop(incoming.0);
-                self.temp_release(incoming.1);
+                self.drop_incoming(incoming);
                 return Err(stop);
             }
         };
@@ -406,7 +421,7 @@ impl Builder<'_, '_, '_> {
             let outcome = self.read_site(
                 resolution,
                 index,
-                &incoming.0,
+                &incoming,
                 &relocations,
                 decoder,
                 &mut set.targets,
@@ -434,8 +449,7 @@ impl Builder<'_, '_, '_> {
             }
         }
         self.budget.return_relocations(relocations);
-        drop(incoming.0);
-        self.temp_release(incoming.1);
+        self.drop_incoming(incoming);
         set.bytes = set.data_bytes();
         if let Err(stop) =
             result.and_then(|()| self.check_conflicts(resolution, &current.tables, &mut set))
@@ -446,49 +460,78 @@ impl Builder<'_, '_, '_> {
         Ok(set)
     }
 
-    /// Instructions that some kept instruction, structure or the entry
-    /// reaches by a transfer, sorted. A bound chain must not contain them.
-    /// They include the targets of the jumps and calls that leave for another
-    /// function, when they lie between the instructions of the flow.
+    /// The ways into the kept instructions that a bound chain must not contain.
+    /// The held addresses are the other ones that the kept instructions hold
+    /// ([`Decoded::other_entry`]), when they lie between the instructions of
+    /// the flow. Their sort is charged before it, in its worst case.
     fn incoming(
         &mut self,
         resolution: &Resolution,
         current: &StructureState,
-    ) -> Result<(Vec<u32>, u64), CfgStop> {
-        let mut targets = Vec::new();
-        let mut bytes = 0u64;
-        let mut push = |builder: &mut Self, target: u32| {
-            push_accounted(&mut targets, target, builder.budget, &mut bytes)
-        };
-        let mut result = push(self, self.start_rva);
+    ) -> Result<Incoming, CfgStop> {
+        let mut incoming = Incoming::default();
+        let filled = self.fill_incoming(resolution, current, &mut incoming);
+        self.temp_bytes = self.temp_bytes.saturating_add(incoming.bytes);
+        if let Err(stop) = filled {
+            self.drop_incoming(incoming);
+            return Err(stop);
+        }
+        incoming.transfers.sort_unstable();
+        incoming.transfers.dedup();
+        Ok(incoming)
+    }
+
+    fn fill_incoming(
+        &mut self,
+        resolution: &Resolution,
+        current: &StructureState,
+        incoming: &mut Incoming,
+    ) -> Result<(), CfgStop> {
+        let Incoming {
+            transfers,
+            held,
+            bytes,
+        } = incoming;
+        push_accounted(transfers, self.start_rva, self.budget, bytes)?;
         let within = self.start_rva..=resolution.keys.last().copied().unwrap_or(0);
         for index in 0..resolution.keys.len() {
-            if result.is_err() {
-                break;
-            }
             if !resolution.kept[index] {
                 continue;
             }
             let record = &resolution.records[index];
             let left_for = || record.left_for().filter(|target| within.contains(target));
             if let Some(target) = record.followed_branch().or_else(left_for) {
-                result = push(self, target);
+                push_accounted(transfers, target, self.budget, bytes)?;
+            } else if let Some(address) = record.other_entry().filter(|it| within.contains(it)) {
+                push_accounted(held, address, self.budget, bytes)?;
             }
         }
         for target in current.targets() {
-            if result.is_ok() {
-                result = push(self, target);
-            }
+            push_accounted(transfers, target, self.budget, bytes)?;
         }
-        if let Err(stop) = result {
-            drop(targets);
-            self.budget.release_temp(bytes, FaultSite::JumpTables);
-            return Err(stop);
+        let units = sort_bound(held.len()).map_err(CfgStop::Budget)?;
+        self.budget.charge_reserved_work(units)?;
+        budgeted_sort(held, self.budget.parent_mut(), |_, _| 0, u32::cmp).map_err(CfgStop::Budget)
+    }
+
+    fn drop_incoming(&mut self, incoming: Incoming) {
+        let bytes = incoming.bytes;
+        drop(incoming);
+        self.temp_release(bytes);
+    }
+
+    /// Whether some way of `incoming` leads to the instruction at `rva`. The
+    /// search of the held addresses is charged before it.
+    fn entered(&mut self, incoming: &Incoming, rva: u32) -> Result<bool, CfgStop> {
+        if incoming.transfers.binary_search(&rva).is_ok() {
+            return Ok(true);
         }
-        self.temp_bytes = self.temp_bytes.saturating_add(bytes);
-        targets.sort_unstable();
-        targets.dedup();
-        Ok((targets, bytes))
+        if incoming.held.is_empty() {
+            return Ok(false);
+        }
+        self.budget
+            .charge_reserved_work(search_work(incoming.held.len()))?;
+        Ok(incoming.held.binary_search(&rva).is_ok())
     }
 
     fn redecode(
@@ -518,7 +561,7 @@ impl Builder<'_, '_, '_> {
         &mut self,
         resolution: &Resolution,
         index: usize,
-        incoming: &[u32],
+        incoming: &Incoming,
         relocations: &RelocationIndex,
         decoder: &mut Decoder<'_>,
         out: &mut Vec<u32>,
@@ -646,7 +689,7 @@ impl Builder<'_, '_, '_> {
         resolution: &Resolution,
         site_index: usize,
         form: TableForm,
-        incoming: &[u32],
+        incoming: &Incoming,
         decoder: &mut Decoder<'_>,
     ) -> Result<Result<Bound, UnresolvedReason>, CfgStop> {
         let mut needed = form.index;
@@ -671,7 +714,7 @@ impl Builder<'_, '_, '_> {
             // the chain shows bound evidence for the selector.
             let remaining = MAX_BOUND_CHAIN - step;
             let before_branch = matches!(phase, Phase::BeforeBranch);
-            if incoming.binary_search(&current_rva).is_ok() {
+            if self.entered(incoming, current_rva)? {
                 return self.stopped(
                     before_branch,
                     resolution,
@@ -702,7 +745,7 @@ impl Builder<'_, '_, '_> {
                         };
                         continue;
                     }
-                    if instruction.flow != FlowControl::Next {
+                    if instruction.flow != FlowControl::Next || instruction.hands_over() {
                         return self
                             .stopped(true, resolution, previous, needed, remaining, decoder);
                     }
@@ -805,6 +848,7 @@ impl Builder<'_, '_, '_> {
                         }));
                     }
                     if instruction.flow != FlowControl::Next
+                        || instruction.hands_over()
                         || instruction.access.modified_flags() != 0
                         || writes_selector(&instruction, needed, narrow)
                     {
@@ -1435,7 +1479,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                     };
                     continue;
                 }
-                if instruction.flow != FlowControl::Next {
+                if instruction.flow != FlowControl::Next || instruction.hands_over() {
                     return Err(stopped(true, needed));
                 }
                 if !writes_selector(instruction, needed, narrow) {
@@ -1520,6 +1564,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                     };
                 }
                 if instruction.flow != FlowControl::Next
+                    || instruction.hands_over()
                     || instruction.access.modified_flags() != 0
                     || writes_selector(instruction, needed, narrow)
                 {
