@@ -125,6 +125,8 @@ pub struct CallSummary {
 pub enum GivesBack {
     #[default]
     Unknown,
+    /// Something that the body, which was read, does not show.
+    Unshown,
     /// What it received there.
     Received,
     Number(u32),

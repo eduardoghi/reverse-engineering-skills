@@ -29,10 +29,14 @@ pub(super) struct Kind {
     pub(super) cleans: bool,
     /// Methods that `TSquare` has besides the two, or fewer.
     pub(super) more: i32,
-    /// The code of the constructor of `TOther`, which without it does not say what it gives back.
+    /// What the constructor of `TOther` does between the two halves that the compiler gives it.
+    pub(super) inner: &'static [Code<'static>],
+    /// All the code of that constructor.
     pub(super) create: Option<&'static [u8]>,
     /// That constructor is `mov eax, vmt; ret` with the class of this order.
     pub(super) gives: Option<usize>,
+    /// The cast of `as`, when it is another one than the one of [`as_cast`].
+    pub(super) cast: Option<fn(&mut Package) -> u32>,
     /// How far past 8 the field of `TShape` is.
     pub(super) far: u32,
 }
@@ -63,6 +67,8 @@ pub(super) struct Cells {
     pub(super) finally: u32,
     /// The method itself.
     pub(super) start: u32,
+    /// A routine that only returns.
+    pub(super) returns: u32,
 }
 
 fn layout(
@@ -73,13 +79,17 @@ fn layout(
     let mut package = Package::new("app.bpl");
     let first = package.method();
     let draws = [(); 3].map(|()| package.method());
-    // mov eax, [eax]; ret
-    let mut create = kind.create.unwrap_or(&[0x8b, 0x00, 0xc3]).to_vec();
-    if let Some(at) = kind.gives {
-        create = [&[0xb8][..], &cells.vmts[at].to_le_bytes(), &[0xc3]].concat();
-    }
-    let create = package.put(&create);
-    let cast = package.method();
+    let create = match (kind.create, kind.gives) {
+        (Some(code), _) => package.put(code),
+        (None, Some(at)) => put(&mut package, &[Address(0xb8, cells.vmts[at]), RET]).0,
+        (None, None) => {
+            let code = framed(&mut package, kind.inner);
+            let start = put(&mut package, &[&code[..], &[RET]].concat()).0;
+            apart(&mut package);
+            start
+        }
+    };
+    let cast = kind.cast.unwrap_or(as_cast)(&mut package);
     let [clear, finally] = [(); 2].map(|()| if kind.cleans { package.method() } else { 0 });
     let (start, site) = put(&mut package, &code(cells));
     let described = Method {
@@ -94,9 +104,10 @@ fn layout(
         false => 0,
     };
     let fields = package.fields(&[(8 + kind.far, "Other", cells.other)]);
-    // `TOther` allocates its objects by a routine of its own.
+    // `TOther` allocates its objects by a routine of its own, which calls the one of `TObject`.
+    let allocate = put(&mut package, &[Call(first), RET]).0;
     let mut class = |name: &[u8], parent, methods: &[u32], fields, method_table| {
-        let own = if name == b"TOther" { draws[2] } else { first };
+        let own = if name == b"TOther" { allocate } else { first };
         package.class(Class {
             name,
             parent,
@@ -150,6 +161,7 @@ fn layout(
         clear,
         finally,
         start,
+        returns: first,
     };
     (made, cells)
 }
@@ -202,7 +214,7 @@ fn the_class_of_the_object_gives_the_targets() {
         "; assumes declared-types, known-addresses\n",
         "    object: TShape or a class below it\n      edx is loaded from [eax] at 0x",
         &format!("      eax is the eax that the function received, by the name {NAME}\n"),
-        "    targets at offset 0x4: 2 addresses, 2 classes; more may exist (exported)\n",
+        "    targets at offset 0x4: 2 addresses, 2 classes; more may exist (exported; not given rtl.bpl)\n",
     ] {
         assert!(text.contains(line), "{line} in {text}");
     }
@@ -412,33 +424,59 @@ fn the_slot_of_an_exact_class_needs_a_relocation() {
     }
 }
 
-/// A constructor whose body shows that it gives back a class, the one that it received or another,
-/// made no object. One that keeps the object that it received gives it back.
+/// A constructor that was read makes an object when it is one of the compiler and no return shows
+/// something else. Any other one may only give back the object that it received to keep.
 #[test]
-fn a_constructor_that_gives_back_the_class_gives_no_type() {
+fn a_constructor_that_was_read_has_to_give_back_its_object() {
     const RECEIVED: &str = ", a constructor that gives back what it received in eax\n";
+    const UNSHOWN: &str =
+        ", a constructor whose body does not show that it gives back its object\n";
     const MADE: &str = ", a constructor\n";
     /// The level and what is said, for a new object and for one that is kept.
     type Expected = [(&'static str, &'static str); 2];
-    let cases: [(&[u8], Expected); 5] = [
-        (&[0xc3], [("candidate", RECEIVED), ("conditional", MADE)]),
-        // mov eax, 5; ret, where an object may be
-        (&[0xb8, 5, 0, 0, 0, 0xc3], [("conditional", MADE); 2]),
-        // test edx, edx; je over mov eax, 5; ret
+    const YES: Expected = [("conditional", MADE); 2];
+    const NO: Expected = [("candidate", UNSHOWN); 2];
+    let whole = |create| Kind {
+        create: Some(create),
+        ..Kind::default()
+    };
+    let inside = |inner| Kind {
+        inner,
+        ..Kind::default()
+    };
+    let cases: [(Kind, Expected); 13] = [
         (
-            &[0x85, 0xd2, 0x74, 5, 0xb8, 5, 0, 0, 0, 0xc3],
-            [("conditional", MADE); 2],
+            whole(&[0xc3]),
+            [("candidate", RECEIVED), ("conditional", MADE)],
         ),
+        // mov eax, 5; ret, where an object may be
+        (whole(&[0xb8, 5, 0, 0, 0, 0xc3]), NO),
+        // test edx, edx; je over mov eax, 5; ret
+        (whole(&[0x85, 0xd2, 0x74, 5, 0xb8, 5, 0, 0, 0, 0xc3]), NO),
         // mov eax, [eax]; ret
-        (&[0x8b, 0x00, 0xc3], [("conditional", MADE); 2]),
+        (whole(&[0x8b, 0x00, 0xc3]), NO),
         // mov eax, edx; ret
-        (&[0x8b, 0xc2, 0xc3], [("conditional", MADE); 2]),
+        (whole(&[0x8b, 0xc2, 0xc3]), NO),
+        // The object is in ESI.
+        (inside(&[]), YES),
+        (inside(&[UNKNOWN_CALL]), YES),
+        // push esi; the call, which may change it there; pop esi
+        (inside(&[Bytes(&[0x56]), UNKNOWN_CALL, Bytes(&[0x5e])]), YES),
+        // mov dword [esi+8], 1
+        (inside(&[Bytes(&[0xc7, 0x46, 8, 1, 0, 0, 0])]), YES),
+        // mov esi, 5
+        (inside(&[Bytes(&[0xbe, 5, 0, 0, 0])]), NO),
+        // the call; mov esi, eax
+        (inside(&[UNKNOWN_CALL, Bytes(&[0x8b, 0xf0])]), NO),
+        // What the dataflow does not follow to the return is not told from the object, which is
+        // mov esi, [esi+8], and test ecx, ecx; je over mov esi, 5
+        (inside(&[Bytes(&[0x8b, 0x76, 8])]), YES),
+        (
+            inside(&[Bytes(&[0x85, 0xc9, 0x74, 5, 0xbe, 5, 0, 0, 0])]),
+            YES,
+        ),
     ];
-    for &(create, expected) in &cases {
-        let kind = Kind {
-            create: Some(create),
-            ..Kind::default()
-        };
+    for &(kind, expected) in &cases {
         // mov dl, 1; mov eax, [cell]
         let new = shapes(kind, |cells| {
             let class = Address(EAX_CELL, cells.other);
@@ -483,10 +521,7 @@ fn a_constructor_that_gives_back_the_class_gives_no_type() {
         }
     }
     // the class that the object that the method received has in its field, so not an exact one
-    let kind = Kind {
-        create: Some(cases[0].0),
-        ..Kind::default()
-    };
+    let kind = cases[0].0;
     // mov eax, [eax]; mov dl, 1
     let own = Bytes(&[0x8b, 0x00, 0xb2, 1]);
     let made = shapes(kind, |cells| {
@@ -499,17 +534,123 @@ fn a_constructor_that_gives_back_the_class_gives_no_type() {
         ("candidate", 1),
         "{text}"
     );
-    // mov eax, [edx]; mov dl, 1; the constructor of mov eax, 5, so nothing says why there is no type
+}
+
+/// What a cast gives does not depend on whether a call inside it was asked about before.
+#[test]
+fn a_cast_that_was_asked_about_is_read_as_one() {
+    // push ebx; mov ebx, eax; the call [ebx+4]; mov eax, ebx; pop ebx; ret
+    const INSIDE: u32 = 3;
     let kind = Kind {
-        create: Some(cases[1].0),
+        cast: Some(|package| {
+            package.put(&[0x53, 0x8b, 0xd8, 0xff, 0x53, 4, 0x8b, 0xc3, 0x5b, 0xc3])
+        }),
         ..Kind::default()
     };
-    let load = Bytes(&[0x8b, 0x02, 0xb2, 1]);
+    let cast = std::cell::Cell::new(0);
     let made = shapes(kind, |cells| {
-        vec![load, Call(cells.create), TABLE, BY_EDX, RET]
+        cast.set(cells.cast);
+        // mov edx, [cell]
+        let class = [Bytes(&[0x8b]), Address(0x15, cells.shape)];
+        [&class[..], &[Call(cells.cast), TABLE, BY_EDX, RET]].concat()
     });
-    let text = made.text(false);
-    assert!(!text.contains(" gives back "), "{text}");
+    let file = made.package.build();
+    let alone = written(&file, &[made.site], false);
+    assert!(alone.contains("object-type"), "{alone}");
+    let after = written(&file, &[cast.get() + INSIDE, made.site], false);
+    assert!(after.ends_with(&alone), "{alone}{after}");
+}
+
+/// The cast of `as` that was read has to have a way to the error, and to give back the object that it
+/// received on every other one.
+#[test]
+fn a_cast_that_was_read_has_to_ask_about_its_object() {
+    /// Adds a cast that is `first`, a call, `asks`, a jump to another routine when it `jumps`, and
+    /// `last`.
+    fn cast(package: &mut Package, asks: &[u8], jumps: bool, last: &[u8]) -> u32 {
+        let other = package.method();
+        // push ebx; mov ebx, eax
+        let first = [Bytes(&[0x53, 0x8b, 0xd8]), Call(other), Bytes(asks)];
+        let jump = [Jump(other)];
+        let jump = if jumps { &jump[..] } else { &[] };
+        put(package, &[&first[..], jump, &[Bytes(last)]].concat()).0
+    }
+    // test al, al; jne over the jump
+    const ASKS: [u8; 4] = [0x84, 0xc0, 0x75, 5];
+    type Adds = fn(&mut Package) -> u32;
+    let cases: [(&str, Adds, &str); 9] = [
+        ("one that asks a routine", as_cast, "conditional"),
+        (
+            "one that looks at the classes itself",
+            |package| {
+                let error = package.method();
+                // test eax, eax; je to the ret; mov ecx, eax; mov ecx, [ecx]; cmp ecx, edx; je to
+                // the ret; mov ecx, [ecx-24h]; test ecx, ecx; jne to the load; mov al, 0Ah
+                let looks = [
+                    0x85, 0xc0, 0x74, 0x16, 0x89, 0xc1, 0x8b, 0x09, 0x39, 0xd1, 0x74, 0x0e, 0x8b,
+                    0x49, 0xdc, 0x85, 0xc9, 0x75, 0xf3, 0xb0, 0x0a,
+                ];
+                put(package, &[Bytes(&looks), Jump(error), RET]).0
+            },
+            "conditional",
+        ),
+        (
+            "that does something else first",
+            // mov ecx, [ebx+8]
+            |package| {
+                cast(
+                    package,
+                    &ASKS,
+                    true,
+                    &[0x8b, 0x4b, 8, 0x8b, 0xc3, 0x5b, 0xc3],
+                )
+            },
+            "conditional",
+        ),
+        ("that only returns", |package| package.method(), "candidate"),
+        (
+            "that does nothing of the answer",
+            |package| cast(package, &[], false, &[0x8b, 0xc3, 0x5b, 0xc3]),
+            "candidate",
+        ),
+        (
+            "that asks nothing",
+            // test eax, eax; je over the nop; nop; ret
+            |package| package.put(&[0x85, 0xc0, 0x74, 1, 0x90, 0xc3]),
+            "candidate",
+        ),
+        (
+            "that gives a field",
+            // mov eax, [ebx+8]
+            |package| cast(package, &ASKS, true, &[0x8b, 0x43, 8, 0x5b, 0xc3]),
+            "candidate",
+        ),
+        (
+            "that gives what the other routine gave",
+            |package| cast(package, &ASKS, true, &[0x5b, 0xc3]),
+            "candidate",
+        ),
+        (
+            "that gives it on one way",
+            // test ecx, ecx; je over mov ebx, 5
+            |package| {
+                let last = [
+                    0x85, 0xc9, 0x74, 5, 0xbb, 5, 0, 0, 0, 0x8b, 0xc3, 0x5b, 0xc3,
+                ];
+                cast(package, &ASKS, true, &last)
+            },
+            "candidate",
+        ),
+    ];
+    for (name, cast, level) in cases {
+        let kind = Kind {
+            cast: Some(cast),
+            ..Kind::default()
+        };
+        let made = shapes(kind, |cells| cast_to(cells.square, cells.cast).to_vec());
+        let seen = made.answer(&VcallOptions::default());
+        assert_eq!(seen.level, level, "{name}");
+    }
 }
 
 /// The relocations are those of the image with the class, which each quota may
@@ -632,7 +773,7 @@ fn a_type_that_may_be_wrong_gives_candidates_of_its_class() {
         "; assumes declared-types, known-addresses; missing instance-method\n",
         "    object: maybe TShape or a class below it\n",
         "    candidates of that class at offset 0x4: 2 addresses, 2 classes, and the call may \
-         reach any of them or none; more may exist (exported)\n",
+         reach any of them or none; more may exist (exported; not given rtl.bpl)\n",
     ] {
         assert!(text.contains(line), "{line} in {text}");
     }
@@ -927,7 +1068,7 @@ fn a_table_of_two_alternatives_is_listed_once() {
     });
     mid.export("@Mid@TMid@", class.vmt);
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     app.package.export("@App@TTop@", app.leaf.vmt);
     let parent = app.package.import("mid.bpl", "@Mid@TMid@");
@@ -995,7 +1136,7 @@ fn only_a_class_of_two_alternatives_is_left_out() {
         ]
     });
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     let sides = ["TLeft", "TRight"].map(|name| {
         let class = app.package.class(Class {
@@ -1058,7 +1199,7 @@ impl App {
 #[test]
 fn a_type_inside_a_constructor_assumes_its_frame_too() {
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     let code = cast_to(app.leaf.cell, cast);
     let (start, site) = constructor(&mut app, &code[..5]);
@@ -1101,7 +1242,7 @@ fn a_class_below_in_another_module_supposes_that_it_is_the_one_loaded() {
         package.build()
     };
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     app.package.export("@App@TObject@", app.base.vmt);
     let far = app.package.import("far.bpl", "@Far@TFar@");
@@ -1130,7 +1271,7 @@ fn a_class_below_in_another_module_supposes_that_it_is_the_one_loaded() {
 #[test]
 fn a_class_by_two_ways_is_listed_once() {
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     let far = app.package.import("far.bpl", "@Far@TFar@");
     app.package.class(Class {
@@ -1159,7 +1300,7 @@ fn the_rows_of_two_classes_are_put_in_order_together() {
     let _rest = crate::vcall::entered::Skipped::new();
     const CLASSES: usize = 1024;
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     let tops = [(); 2].map(|()| {
         let mut class = |parent| {
@@ -1239,7 +1380,7 @@ fn a_class_that_was_not_given_lists_those_below_it() {
         name: b"TObject",
         ..Class::default()
     });
-    let as_class = app.package.method();
+    let as_class = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", as_class);
     // mov edx, [far]; call as; mov edx, [eax]
     let (_, cast) = app.function(&[
@@ -1315,7 +1456,7 @@ fn a_class_without_a_table_may_have_its_method_listed() {
         name: b"TObject",
         ..Class::default()
     });
-    let as_class = app.package.method();
+    let as_class = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", as_class);
     // mov edx, [far]; call as; mov edx, [eax]
     let (_, site) = app.function(&[

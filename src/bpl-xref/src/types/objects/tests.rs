@@ -6,7 +6,7 @@ use crate::Limits;
 use crate::cfg::{CfgResource, UnresolvedReason, search_work, sort_work};
 use crate::class_images::{BASE, Class as ClassParts, Method, Package, Vmt};
 use crate::dataflow::{Arguments, Unfollowed};
-use crate::dataflow::{Definitions, DegradeCause, Hypothesis, HypothesisSet};
+use crate::dataflow::{Definitions, DegradeCause, GivesBack, Hypothesis, HypothesisSet};
 use crate::images::ImageSet;
 use crate::locate::Exhaustion;
 use crate::program::Supposition;
@@ -1947,6 +1947,35 @@ fn a_plain_allocator_is_not_supposed() {
         assert_eq!(created(named), "=TBelow +declared-types");
         let supposed = "=TBelow +declared-types +plain-new-instance";
         assert_eq!(created(other), supposed);
+    });
+}
+
+/// A constructor that keeps what it receives gives back nil for nil, and one that shows something else
+/// does not.
+#[test]
+fn a_constructor_gives_nil_back_only_when_it_gives_what_it_received() {
+    let mut app = Package::new("app.bpl");
+    classes(&mut app);
+    let create = app.method();
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    with_reader(&[app.build()], |mut reader| {
+        for (gives_eax, expected) in [
+            (GivesBack::Unknown, "nil +declared-types"),
+            (GivesBack::Received, "nil +declared-types"),
+            (GivesBack::Number(5), "NoValue"),
+            (GivesBack::Unshown, "NoValue"),
+        ] {
+            let object = Origin::Call {
+                target: Target::Local(create - BASE),
+                arguments: Some(Arguments {
+                    eax: from(&[1]),
+                    edx: flagged(&[0]),
+                    gives_eax,
+                }),
+            };
+            let seen = reader.last(&[(1, constant(0)), (2, object)]);
+            assert_eq!(seen, expected, "{gives_eax:?}");
+        }
     });
 }
 

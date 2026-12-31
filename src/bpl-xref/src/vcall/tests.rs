@@ -209,6 +209,23 @@ fn put(package: &mut Package, pieces: &[Code<'_>]) -> (u32, u32) {
     (start, site)
 }
 
+/// Adds the cast of `as`, which asks a routine whether the object is one of the class and calls
+/// another one for the error.
+fn as_cast(package: &mut Package) -> u32 {
+    let other = package.method();
+    let code = [
+        // push ebx; mov ebx, eax
+        Bytes(&[0x53, 0x8b, 0xd8]),
+        Call(other),
+        // test al, al; jne over the error
+        Bytes(&[0x84, 0xc0, 0x75, 5]),
+        Call(other),
+        // mov eax, ebx; pop ebx; ret
+        Bytes(&[0x8b, 0xc3, 0x5b, 0xc3]),
+    ];
+    put(package, &code).0
+}
+
 impl App {
     fn new() -> Self {
         let mut package = Package::new("app.bpl");

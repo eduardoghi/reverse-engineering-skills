@@ -30,7 +30,7 @@ pub(crate) use body::{BodyReader, with_proof};
 pub(crate) use constructor::{ConstructorFrame, constructor_frame};
 pub(crate) use demangle::head;
 pub use demangle::{Grammar, MAX_DEPTH, MAX_PARAMS, TRUNCATION_FLOOR};
-pub(crate) use effects::Owed;
+pub(crate) use effects::{AS_CLASS, Owed};
 pub use effects::{
     BodyInfo, CallEffect, Conflicts, EffectCache, EffectEvidence, EffectStats, Fields, NameInfo,
     Sourced, TableInfo, Target, VOLATILE, combine, target_of,

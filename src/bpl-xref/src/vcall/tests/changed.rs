@@ -417,104 +417,51 @@ fn an_object_that_a_routine_puts_in_a_field_denies_its_class() {
     });
 }
 
+/// The body of the constructor was read, and it is not one that the compiler makes, so it has to give
+/// back the object that it received when it is called to keep it. Whatever else it gives back, an
+/// object of the very class too, nothing says of the calls that make one.
 #[test]
-fn a_constructor_that_gives_back_an_object_of_another_class_makes_none() {
+fn a_constructor_that_gives_back_something_else_makes_none() {
+    type At = fn(&Cells) -> u32;
     let last = || vec![TABLE, BY_EDX];
     let new = |cells: &Cells| vec![NEW, Address(EAX_CELL, cells.square)];
     let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_untyped(name, &made_by(parts));
-    let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[1], &made_by(parts));
     // mov eax, address
-    let given = |address| with_return(&[Address(0xb8, address)]);
-    denied("of another class", &|cells| {
-        [new(cells), given(cells.other), last()]
-    });
-    denied("of the class above", &|cells| {
-        [new(cells), given(cells.shape), last()]
-    });
-    kept("of its class", &|cells| {
-        [new(cells), given(cells.square), last()]
-    });
-    kept("of a class that nothing says", &|cells| {
-        [new(cells), given(cells.start), last()]
-    });
-    // mov ecx, table; mov [address], ecx; what comes between; mov eax, address
-    let writes = |cells: &Cells, table: usize, at: u32, between: &[Code<'static>]| {
-        let put = [
-            Address(0xb9, cells.vmts[table]),
-            Bytes(&[0x89]),
-            Address(0x0d, at),
-        ];
-        [&put[..], between, &given(at)].concat()
-    };
-    denied("whose table it writes", &|cells| {
-        [new(cells), writes(cells, 2, cells.square, &[]), last()]
-    });
-    kept("whose own table it writes", &|cells| {
-        [new(cells), writes(cells, 1, cells.other, &[]), last()]
-    });
-    // push ecx; pop ecx
-    denied("with a write in its frame after that", &|cells| {
-        let own = [Bytes(&[0x51, 0x59])];
-        [new(cells), writes(cells, 2, cells.square, &own), last()]
-    });
-    // mov [edx], ecx
-    kept("with a write after that which may be there", &|cells| {
-        let other = [Bytes(&[0x89, 0x0a])];
-        [new(cells), writes(cells, 2, cells.square, &other), last()]
-    });
-    let keeps = |table: usize| {
-        made_by(&move |cells| {
-            // The object that the method received is one of `TShape`.
-            let at = [cells.shape, cells.square, cells.other][table];
-            [vec![KEEP], given(at), last()]
-        })
-    };
-    assert_untyped("with an object to use", &keeps(2));
-    assert_kept("one that it can be", &[0, 1], &keeps(1));
-}
-
-/// What the constructor received is the class when it is called to create.
-#[test]
-fn a_constructor_that_gives_back_no_object_on_any_way_makes_none() {
-    let last = || vec![TABLE, BY_EDX];
+    let object = |at: At| move |cells: &Cells| vec![Address(0xb8, at(cells))];
     // test ecx, ecx; je past the ret; what comes on the other way
     let or_received = |other: Part| {
         let first = [Bytes(&[0x85, 0xc9, 0x74, 1]), RET];
         [&first[..], &with_return(&other)].concat()
     };
-    let new = |cells: &Cells| vec![NEW, Address(EAX_CELL, cells.square)];
-    let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_untyped(name, &made_by(parts));
-    let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[1], &made_by(parts));
-    denied("a class", &|cells| {
-        let class = vec![Address(0xb8, cells.vmts[1])];
-        [new(cells), or_received(class), last()]
-    });
-    denied("a class by cmov", &|cells| {
+    let places: [(&str, At); 5] = [
+        ("an object of another class", |cells| cells.other),
+        ("one of the class above", |cells| cells.shape),
+        ("one of its class", |cells| cells.square),
+        ("a class", |cells| cells.vmts[1]),
+        ("what nothing tells", |cells| cells.start),
+    ];
+    for (name, at) in places {
+        let give = object(at);
+        denied(name, &|cells| {
+            [new(cells), with_return(&give(cells)), last()]
+        });
+        denied(name, &|cells| {
+            [new(cells), or_received(give(cells)), last()]
+        });
+        denied(name, &|cells| {
+            [vec![KEEP], with_return(&give(cells)), last()]
+        });
+        denied(name, &|cells| {
+            [vec![KEEP], or_received(give(cells)), last()]
+        });
         // mov ecx, address; cmove eax, ecx
-        let code = [Address(0xb9, cells.vmts[1]), Bytes(&[0x0f, 0x44, 0xc1])];
-        [new(cells), with_return(&code), last()]
-    });
-    denied("an object of another class", &|cells| {
-        let object = vec![Address(0xb8, cells.other)];
-        [new(cells), or_received(object), last()]
-    });
-    denied("an object whose table it writes", &|cells| {
-        // mov ecx, table; mov [address], ecx; mov eax, address
-        let at = cells.square;
-        let put = [Address(0xb9, cells.vmts[2]), Bytes(&[0x89])];
-        let put = [&put[..], &[Address(0x0d, at), Address(0xb8, at)]].concat();
-        [new(cells), or_received(put), last()]
-    });
-    kept("an object of its class", &|cells| {
-        let object = vec![Address(0xb8, cells.square)];
-        [new(cells), or_received(object), last()]
-    });
-    // The object that the method received comes back on one of the ways.
-    let keeps = made_by(&|cells| {
-        let object = vec![Address(0xb8, cells.other)];
-        [vec![KEEP], or_received(object), last()]
-    });
-    assert_kept("with an object to use", &[0, 1], &keeps);
+        denied(name, &|cells| {
+            let code = [Address(0xb9, at(cells)), Bytes(&[0x0f, 0x44, 0xc1])];
+            [new(cells), with_return(&code), last()]
+        });
+    }
+    let kept = made_by(&|_| [vec![KEEP], vec![RET], last()]);
+    assert_kept("what it received", &[0, 1], &kept);
 }
 
 /// `mov dword [eax+disp], value`.

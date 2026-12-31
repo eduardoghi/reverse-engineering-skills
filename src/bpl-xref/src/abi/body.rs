@@ -883,6 +883,7 @@ impl<'f> BodyReader<'f> {
         Asks {
             leaves: self.leaves(),
             switches: self.facts.pops_frame && self.to_frame,
+            ..Asks::default()
         }
     }
 
@@ -1250,6 +1251,7 @@ impl BodyFacts {
         Asks {
             leaves: self.leaves,
             switches: self.pops_frame,
+            ..Asks::default()
         }
     }
 

@@ -123,7 +123,7 @@ impl ObjectReader<'_, '_, '_> {
 
     pub(super) fn call(
         &mut self,
-        (image, trace): (usize, &Trace),
+        trace: &Trace,
         role: Role,
         arguments: &Arguments,
         step: &mut Step,
@@ -155,41 +155,16 @@ impl ObjectReader<'_, '_, '_> {
             Role::Constructor(_) => flag(trace, &arguments.edx, budget)?,
             _ => None,
         };
-        let gives = match role {
-            Role::Constructor(_) => arguments.gives_eax,
-            _ => GivesBack::Unknown,
-        };
-        // Whether the number that it gives back is a class, and otherwise the table of the object of
-        // the module there.
-        let (is_class, table) = match gives {
-            GivesBack::Number(number) | GivesBack::NumberOrReceived(number) => {
-                let va = Va(u64::from(number));
-                let class = self.classes().find(ImageVa { image, va }, budget)?;
-                (class.is_some(), self.dword_at(image, number, budget)?)
-            }
-            GivesBack::Object(table) | GivesBack::ObjectOrReceived(table) => (false, Some(table)),
-            GivesBack::Received | GivesBack::Unknown => (false, None),
+        // What was not read is supposed to give back the object. A body that was read has to do it, and
+        // the only object that it may have received is the one of a call that keeps it.
+        let keeps = matches!(role, Role::AsClass(_)) || flag == Some(Flag::Keep);
+        let gives_it = match arguments.gives_eax {
+            GivesBack::Unknown => true,
+            GivesBack::Received => keeps,
+            _ => false,
         };
         for alt in found.alts() {
-            // On every way a class comes back, or an object of another one.
-            let is_other = match *alt {
-                _ if is_class => true,
-                Alt::Meta { class, exact } | Alt::Instance { class, exact } => {
-                    let object = Alt::Instance { class, exact };
-                    self.is_another(image, table, &[object], budget)?
-                }
-                _ => false,
-            };
-            let is_received = matches!(alt, Alt::Meta { .. });
-            let makes_none = match gives {
-                GivesBack::Unknown => false,
-                GivesBack::Received => is_received,
-                GivesBack::Number(_) | GivesBack::Object(_) => is_other,
-                GivesBack::NumberOrReceived(_) | GivesBack::ObjectOrReceived(_) => {
-                    is_other && is_received
-                }
-            };
-            if makes_none {
+            if !gives_it {
                 made.stop(Unknown::NoResult);
                 continue;
             }
@@ -210,8 +185,7 @@ impl ObjectReader<'_, '_, '_> {
                 _ => made.stop(Unknown::NotAnObject),
             }
         }
-        let only_a_class = is_class && matches!(gives, GivesBack::Number(_));
-        if found.nil() && flag == Some(Flag::Keep) && !only_a_class {
+        if found.nil() && flag == Some(Flag::Keep) && gives_it {
             made.proven(Type::NIL, ProgramSet::EMPTY);
         }
         let mut basis = crate::types::Basis::on(program);

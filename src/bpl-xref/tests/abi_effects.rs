@@ -3210,7 +3210,7 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
 /// The returns have in EAX what the body received there, or a number, only when each of them shows it.
 #[test]
 fn a_body_tells_what_it_gives_back_in_eax() {
-    use GivesBack::{Number, NumberOrReceived, Object, ObjectOrReceived, Received, Unknown};
+    use GivesBack::{Number, NumberOrReceived, Object, ObjectOrReceived, Received, Unshown};
     let number = [0xb8, 5, 0, 0, 0]; // mov eax, 5
     // push ebp; mov ebp, esp; the code; pop ebp; ret
     let framed = |code: &[u8]| [&[0x55, 0x8b, 0xec][..], code, &[0x5d, 0xc3]].concat();
@@ -3243,10 +3243,10 @@ fn a_body_tells_what_it_gives_back_in_eax() {
         ("by cmov", &[0x8b, 0xc8, 0x0f, 0x44, 0xc1], Received),
         // push eax; mov al, 1; pop eax
         ("kept in the stack", &[0x50, 0xb0, 1, 0x58], Received),
-        ("a part", &[0xb0, 1], Unknown),              // mov al, 1
-        ("a load", &[0x8b, 0x00], Unknown),           // mov eax, [eax]
-        ("another register", &[0x8b, 0xc2], Unknown), // mov eax, edx
-        ("a sum", &[0x83, 0xc0, 4], Unknown),         // add eax, 4
+        ("a part", &[0xb0, 1], Unshown),              // mov al, 1
+        ("a load", &[0x8b, 0x00], Unshown),           // mov eax, [eax]
+        ("another register", &[0x8b, 0xc2], Unshown), // mov eax, edx
+        ("a sum", &[0x83, 0xc0, 4], Unshown),         // add eax, 4
         ("another number", &[0x83, 0xc8, 0xff], Number(u32::MAX)), // or eax, -1
     ];
     for (name, code, gives) in cases {
@@ -3257,10 +3257,10 @@ fn a_body_tells_what_it_gives_back_in_eax() {
         }
     }
     let around = |before: &[u8], after: &[u8]| with_call(before, after).summary().gives_eax;
-    assert_eq!(around(&[], &[0xc3]), Unknown);
+    assert_eq!(around(&[], &[0xc3]), Unshown);
     assert_eq!(around(&[], &[&number[..], &[0xc3]].concat()), Number(5));
     // push eax; the call, which may have it as an argument; pop eax; ret
-    assert_eq!(around(&[0x50], &[0x58, 0xc3]), Unknown);
+    assert_eq!(around(&[0x50], &[0x58, 0xc3]), Unshown);
     // What the call leaves in EBX is supposed by the convention.
     // push ebx; mov ebx, eax; the call; mov eax, ebx; pop ebx; ret
     let kept = around(&[0x53, 0x8b, 0xd8], &[0x8b, 0xc3, 0x5b, 0xc3]);
@@ -3344,13 +3344,13 @@ fn a_body_tells_what_it_gives_back_in_eax() {
         (
             "one of two numbers",
             &[&[0x85, 0xd2, 0x75, 6], &number, &ret, &[0xb8, 6, 0, 0, 0]],
-            Unknown,
+            Unshown,
         ),
         // the same with add eax, 4 in the place of the last one
         (
             "a number or a sum",
             &[&[0x85, 0xd2, 0x75, 6], &number, &ret, &[0x83, 0xc0, 4]],
-            Unknown,
+            Unshown,
         ),
         // two jumps, a number, what was received and the number again
         (

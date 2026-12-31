@@ -257,7 +257,7 @@ fn shapes() -> (Made, [Vec<(u64, u64)>; 3]) {
 /// `IShape` with one class, `TLeaf` and the cast of `as`.
 fn with_leaf() -> (Made, Vmt, u32) {
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     let (object, leaf) = (app.base, app.leaf);
     app.package.export("@App@TLeaf@", leaf.vmt);
@@ -766,7 +766,7 @@ fn the_types_are_read_once_for_every_call() {
 /// such a start. The file has `types` interfaces more.
 fn five(modifiers: &str, types: u16) -> (Vec<u8>, [u32; 5]) {
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     let (object, leaf) = (app.base, app.leaf);
     let mut made = Made {
@@ -818,7 +818,7 @@ fn an_interface_takes_nothing_from_a_class_of_the_same_function() {
 
 fn two_parameters(modifiers: &str) -> (Vec<u8>, [u32; 2]) {
     let mut app = App::new();
-    let cast = app.package.method();
+    let cast = as_cast(&mut app.package);
     app.package.export("@System@@AsClass$qqrv", cast);
     let (object, leaf) = (app.base, app.leaf);
     let mut made = Made {
@@ -1519,7 +1519,7 @@ fn the_costs_of_the_interfaces() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [19_035, 66_546]
+        [19_121, 66_546]
     );
 }
 
@@ -1542,7 +1542,7 @@ fn the_costs_of_the_objects_of_constructors() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [85_608, 59_794]
+        [85_609, 59_794]
     );
 }
 

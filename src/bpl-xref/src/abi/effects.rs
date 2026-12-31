@@ -99,7 +99,7 @@ use crate::dataflow::frame::cleanup::Managed;
 use crate::dataflow::{
     self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
     DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, GivesBack, Hypothesis, HypothesisSet, Left,
-    MayLeave, MayWrite, Preservation, Solution, StackDelta, Writes,
+    MayLeave, MayWrite, Preservation, Solution, StackDelta, Writes, given_at_returns,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
@@ -757,6 +757,46 @@ struct Leaves {
     may: MayLeave,
 }
 
+/// A routine to read.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    rva: u32,
+    /// The routine that only jumps to the code at `rva`, which is then its own.
+    from: Option<u32>,
+    /// Whether it is the cast of `as`.
+    is_cast: bool,
+}
+
+/// Start of the name of the cast of `as`, whose signature changed from one compiler to another.
+pub(crate) const AS_CLASS: &[u8] = b"@System@@AsClass$";
+
+/// What the constructor or the cast of `as` that `flow` is gives back. The cast has to choose between
+/// two ways and to have a call or a jump to other code, since the error is raised there.
+fn given_back(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    flow: &Flow,
+    is_cast: bool,
+) -> Result<Result<GivesBack, Exhaustion>, CfgError> {
+    let frame = match is_cast {
+        true => {
+            let mut edges = flow.unresolved.iter();
+            let raises = !flow.calls.is_empty() || edges.any(|edge| edge.is_jump_out());
+            if !raises || flow.blocks.len() < 3 {
+                return Ok(Ok(GivesBack::Unshown));
+            }
+            None
+        }
+        false => match super::constructor_frame(budget, image, index, imports, flow)? {
+            None => return Ok(Ok(GivesBack::Unshown)),
+            frame => frame,
+        },
+    };
+    given_at_returns(budget, image, flow, frame)
+}
+
 /// A routine that is only a jump.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Jump {
@@ -778,6 +818,8 @@ struct Read {
     links_frame: bool,
     /// Whether no quota cut the flow, so that `links_frame` is known.
     is_whole: bool,
+    /// What the returns have in EAX, when it was asked of a flow whose facts do not tell it.
+    result: Option<GivesBack>,
 }
 
 /// Where `flow` goes, when it is only a direct jump to other code.
@@ -1311,6 +1353,7 @@ impl EffectCache {
         });
         let mut info = NameInfo::None;
         let mut row = None;
+        let mut is_cast = false;
         let mut named: Option<Option<Managed>> = None;
         for export in functions[first..]
             .iter()
@@ -1326,6 +1369,7 @@ impl EffectCache {
             if let Some(found) = rtl_table::row(export.name) {
                 row = Some(found);
             }
+            is_cast |= export.name.starts_with(AS_CLASS);
             let class =
                 |class: &[u8], budget: &mut Budget| Ok(exports.by_name(class, budget)?.is_some());
             let next = match self.name_info(export.name, class, budget) {
@@ -1363,15 +1407,20 @@ impl EffectCache {
             };
         }
         // what a routine that only jumps leaves is in the flow of where it goes
-        let kept = self.bodies.get(&rva);
+        let kept = self.bodies.get(&rva).filter(|_| !is_cast);
         if let Some(&(facts, may)) = kept.filter(|(facts, _)| !facts.only_jumps()) {
             self.stats.bodies_reused += 1;
             effect.may = may;
             effect.body = BodyInfo::Facts(facts);
-            return Ok(self.finish(effect, Some(facts), index, va, budget));
+            return Ok(self.finish(effect, Some(facts), None, index, va, budget));
         }
         self.stats.flows += 1;
-        let read = match self.read_routine(image, index, imports, flows, budget, rva, None)? {
+        let asked = Asked {
+            rva,
+            from: None,
+            is_cast,
+        };
+        let read = match self.read_routine(image, index, imports, flows, budget, asked)? {
             Ok(read) => read,
             Err(exhaustion) => return Ok(Err(exhaustion)),
         };
@@ -1386,11 +1435,11 @@ impl EffectCache {
             BodyInfo::Facts(facts) => Some(facts),
             _ => None,
         };
-        Ok(self.finish(effect, facts, index, va, budget))
+        Ok(self.finish(effect, facts, read.result, index, va, budget))
     }
 
-    /// Reads the routine at `rva`, or the code there of the routine at `from`, which only jumps to
-    /// it. `Err` is a cumulative quota, which stops the preparation. Any other refuses the body.
+    /// Reads the routine that is `asked`. `Err` is a cumulative quota, which stops the preparation.
+    /// Any other refuses the body.
     #[allow(clippy::too_many_arguments)]
     fn read_routine<'a>(
         &mut self,
@@ -1399,15 +1448,16 @@ impl EffectCache {
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
-        rva: u32,
-        from: Option<u32>,
+        asked: Asked,
     ) -> Result<Result<Read, Exhaustion>, CfgError> {
+        let Asked { rva, from, is_cast } = asked;
         let mut read = Read {
             body: BodyInfo::InvalidStart,
             left: Left::NOTHING,
             may: MayLeave::NOTHING,
             links_frame: false,
             is_whole: false,
+            result: None,
         };
         let refused = |exhaustion: Exhaustion, read: Read| match exhaustion.spent() {
             true => Err(exhaustion),
@@ -1423,7 +1473,7 @@ impl EffectCache {
         if from.is_none()
             && let Some(to) = elsewhere(image, &flow)
         {
-            return self.read_elsewhere(image, index, imports, flows, budget, rva, to);
+            return self.read_elsewhere(image, index, imports, flows, budget, asked, to);
         }
         let flow = match flow {
             Ok(flow) => flow,
@@ -1461,6 +1511,16 @@ impl EffectCache {
         let (mut body, may) =
             self.read_body_of(image, index, imports, budget, flow, links, left)?;
         read.may = may;
+        if is_cast || matches!(body, Err(BodyRefusal::NotExact(DegradeCause::FrameOrphans))) {
+            let found = match given_back(budget, image, index, imports, flow, is_cast) {
+                Err(CfgError::Exhausted(resource)) => Err(Exhaustion::Cfg(resource)),
+                found => found?,
+            };
+            match found {
+                Ok(gives) => read.result = Some(gives),
+                Err(exhaustion) => return Ok(refused(exhaustion, read)),
+            }
+        }
         if let Some(to) = only_jump(flow) {
             let jump = Jump {
                 to,
@@ -1506,9 +1566,10 @@ impl EffectCache {
         imports: &ImportTable<'a>,
         flows: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
-        rva: u32,
+        asked: Asked,
         to: u32,
     ) -> Result<Result<Read, Exhaustion>, CfgError> {
+        let Asked { rva, is_cast, .. } = asked;
         let search = crate::values::search_work(self.reads.len());
         if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
             return Ok(Err(Exhaustion::Cfg(stop.resource())));
@@ -1516,11 +1577,15 @@ impl EffectCache {
         let read = match self.reads.get(&to) {
             Some(&read) => read,
             None => {
-                let read =
-                    match self.read_routine(image, index, imports, flows, budget, to, Some(rva))? {
-                        Ok(read) => read,
-                        Err(exhaustion) => return Ok(Err(exhaustion)),
-                    };
+                let there = Asked {
+                    rva: to,
+                    from: Some(rva),
+                    is_cast,
+                };
+                let read = match self.read_routine(image, index, imports, flows, budget, there)? {
+                    Ok(read) => read,
+                    Err(exhaustion) => return Ok(Err(exhaustion)),
+                };
                 if let Err(exhaustion) = self.pay_entry::<(u32, Read)>(budget) {
                     return Ok(Err(exhaustion));
                 }
@@ -1544,6 +1609,7 @@ impl EffectCache {
                     may: MayLeave::NOTHING,
                     links_frame: false,
                     is_whole: false,
+                    result: None,
                 }));
             }
             Err(exhaustion) => return Ok(Err(exhaustion)),
@@ -2064,6 +2130,7 @@ impl EffectCache {
         &mut self,
         mut effect: CallEffect,
         facts: Option<BodyFacts>,
+        result: Option<GivesBack>,
         index: &CodeIndex<'_>,
         va: Va,
         budget: &mut CfgBudget<'_>,
@@ -2076,6 +2143,11 @@ impl EffectCache {
         if fields.left.is_empty() {
             fields.left = effect.left;
         }
+        fields.gives_eax = match (result, fields.gives_eax) {
+            (Some(result), _) => result,
+            (None, GivesBack::Unknown) => GivesBack::Unshown,
+            (None, gives) => gives,
+        };
         // it may go back to another place of the caller
         effect.links_frame |= facts.is_some_and(|facts| facts.stack == ReturnStack::Elsewhere);
         if let (Some(row), Some(facts)) = (table, facts.as_ref()) {

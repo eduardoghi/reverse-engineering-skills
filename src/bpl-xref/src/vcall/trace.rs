@@ -1201,22 +1201,29 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             found.find(|&&(source, _)| source == site)
         });
         Ok(match found {
-            None => match origins.gives_eax.filter(|&(call, _)| call == site) {
-                Some((_, GivesBack::Received)) => {
-                    ", a constructor that gives back what it received in eax".to_owned()
-                }
-                Some((_, GivesBack::Number(number) | GivesBack::NumberOrReceived(number))) => {
-                    let va = Va(u64::from(number));
-                    match self
-                        .classes
-                        .find(ImageVa { image: 0, va }, analysis.budget())?
-                    {
-                        Some(_) => ", a constructor that gives back a class".to_owned(),
-                        None => String::new(),
+            None => {
+                match origins.gives_eax.filter(|&(call, _)| call == site) {
+                    Some((_, GivesBack::Received)) => {
+                        ", a constructor that gives back what it received in eax".to_owned()
                     }
+                    Some((_, given)) if given != GivesBack::Unknown => {
+                        let is_class = match given {
+                            GivesBack::Number(number) | GivesBack::NumberOrReceived(number) => {
+                                let va = Va(u64::from(number));
+                                let cell = ImageVa { image: 0, va };
+                                self.classes.find(cell, analysis.budget())?.is_some()
+                            }
+                            _ => false,
+                        };
+                        match is_class {
+                        true => ", a constructor that gives back a class",
+                        false => ", a constructor whose body does not show that it gives back its object",
+                    }
+                    .to_owned()
+                    }
+                    _ => String::new(),
                 }
-                _ => String::new(),
-            },
+            }
             Some((site, Source::Received)) => {
                 let said = origins.said;
                 let text = said.declaration.map(|one| {

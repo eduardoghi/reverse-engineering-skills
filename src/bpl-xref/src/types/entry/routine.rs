@@ -1,13 +1,10 @@
 //! What a routine declares besides `Self`, and the classes that cells name.
 
 use super::*;
-use crate::abi::{Loc, SigCompleteness};
+use crate::abi::{AS_CLASS, Loc, SigCompleteness};
 use crate::classes::ClassLink;
 use crate::symbols::ImportSlot;
 use crate::types::objects::Role;
-
-/// The cast of `as`, whose signature changed from one compiler to another.
-const AS_CLASS: &[u8] = b"@System@@AsClass$";
 
 const DECLARED: ProgramSet = ProgramSet::of(Supposition::Declared);
 

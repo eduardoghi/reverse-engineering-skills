@@ -19,9 +19,8 @@ const TAKES_IT: Code<'static> = Bytes(&[0x59, 0xc3]);
 
 /// Calls `to` with a leaf in EAX and `given` before the call.
 fn passes(made: &mut Passing, given: Code<'static>, to: u32) {
-    let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
-    let pieces = [load, of, cast, given, Call(to), TAKES_IT];
-    made.app.function(&pieces);
+    let pieces = [given, Call(to), TAKES_IT];
+    made.leaf_method(&pieces);
 }
 
 /// `no-alias` says that the write through EDX does not reach the argument, and a caller shows that
@@ -78,11 +77,9 @@ fn of_two(given: Code<'static>, body: [Code<'static>; 2]) -> [&'static str; 2] {
         keeps, before, TABLE, BY_EDX, between, second, TABLE, BY_EDX, LEAVE,
     ];
     let (start, _) = made.unnamed(&pieces);
-    let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
     // pop ecx; pop ecx; ret
     let takes = Bytes(&[0x59, 0x59, 0xc3]);
-    made.app
-        .function(&[load, of, cast, given, Call(start), takes]);
+    made.leaf_method(&[given, Call(start), takes]);
     let first = start + (9 + size(&before) + size(&TABLE)) as u32;
     let other = first + (size(&BY_EDX) + size(&between) + 3 + size(&TABLE)) as u32;
     let file = made.app.package.build();
@@ -152,11 +149,10 @@ fn a_pointer_that_comes_in_the_stack_takes_the_type_away() {
             0x55, 0x8b, 0xec, 0x89, 0x45, 8, 0x8b, 0x55, 12, 0xc7, 2, 5, 0, 0, 0, 0x8b, 0x45, 8,
         ]);
         let (start, site) = made.unnamed(&[writes, TABLE, BY_EDX, LEAVE]);
-        let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
         // pop ecx; pop ecx; ret
         let takes = Bytes(&[0x59, 0x59, 0xc3]);
-        let pieces = [load, of, cast, Bytes(given), Call(start), takes];
-        made.app.function(&pieces);
+        let pieces = [Bytes(given), Call(start), takes];
+        made.leaf_method(&pieces);
         made.answer(site).level
     };
     // lea ecx, [esp-8]; push ecx; push 0
@@ -181,12 +177,12 @@ fn a_caller_that_a_quota_hides_leaves_no_type() {
     let of = |writes: u32, given: Code<'static>| {
         let mut made = Passing::new();
         let (last, site) = made.unnamed(&[TABLE, BY_EDX, RET]);
-        let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
         let enter = Bytes(&[0x55, 0x8b, 0xec]);
         // mov [ebp+8], eax; mov edx, [ebp+12]; mov dword ptr [edx], 5; mov eax, [ebp+8]
         let keeps = Bytes(&[
             0x89, 0x45, 8, 0x8b, 0x55, 12, 0xc7, 2, 5, 0, 0, 0, 0x8b, 0x45, 8,
         ]);
+        let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
         let (start, _) = made.unnamed(&[enter, load, of, cast, keeps, Call(last), LEAVE]);
         // mov [variable], esp
         let variables = (0..writes).flat_map(|at| {
@@ -224,12 +220,11 @@ fn a_write_by_an_index_in_the_own_frame_leaves_the_type() {
     // mov esp, ebp; pop ebp; ret
     let leave = Bytes(&[0x8b, 0xe5, 0x5d, 0xc3]);
     let (start, site) = made.unnamed(&[writes, TABLE, BY_EDX, leave]);
-    let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
     // lea ecx, [esp]; push ecx; push 0, and pop ecx; pop ecx; ret
     let given = Bytes(&[0x8d, 0x0c, 0x24, 0x51, 0x6a, 0]);
     let takes = Bytes(&[0x59, 0x59, 0xc3]);
-    let pieces = [load, of, cast, given, Call(start), takes];
-    made.app.function(&pieces);
+    let pieces = [given, Call(start), takes];
+    made.leaf_method(&pieces);
     assert_eq!(made.answer(site).level, "conditional");
 }
 

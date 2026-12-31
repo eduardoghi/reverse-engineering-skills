@@ -1054,10 +1054,11 @@ fn an_answer_does_not_depend_on_what_other_functions_write() {
     ];
     let mut sites = Vec::new();
     for (at, (level, body)) in [&bodies[..], &bodies].concat().iter().enumerate() {
-        let [load, of, cast, last @ ..] = cast_to(cells.shape, cells.cast);
-        let code = [&[load, of, cast], &body[..], &last].concat();
+        let code = [&body[..], &[TABLE, BY_EDX, RET]].concat();
         let (start, site) = put(&mut made.package, &code);
-        made.package.export(&format!("@App@F{at}$qqrv"), start);
+        // The name gives the class of the object.
+        made.package
+            .export(&format!("@App@TShape@F{at}$qqrv"), start);
         sites.push((site, *level));
     }
     assert_alone_and_beside(&made.package, &sites);
@@ -1929,7 +1930,7 @@ fn a_quota_in_the_search_of_two_loads_is_told() {
 fn a_table_that_one_of_two_classes_can_have_denies_nothing() {
     let answer = |write: bool| {
         let mut app = App::new();
-        let cast = app.package.method();
+        let cast = as_cast(&mut app.package);
         app.package.export("@System@@AsClass$qqrv", cast);
         let (leaf, base) = (app.leaf, app.base);
         let [load, of, call, ..] = cast_to(base.cell, cast);
@@ -1976,7 +1977,7 @@ fn a_table_of_a_class_with_a_parent_elsewhere_denies_nothing() {
         });
         far.export("@Far@TFar@", class.vmt);
         let mut app = App::new();
-        let cast = app.package.method();
+        let cast = as_cast(&mut app.package);
         app.package.export("@System@@AsClass$qqrv", cast);
         let parent = match parents {
             0 => 0,
@@ -2066,7 +2067,7 @@ fn a_call_after_the_write_does_not_bring_the_answer_back() {
         [&[first][..], &call, &last].concat()
     };
     assert_perhaps_denied("this one, which writes", |cells| made(cells, cells.start));
-    assert_denied("one that only returns", |cells| made(cells, cells.cast));
+    assert_denied("one that only returns", |cells| made(cells, cells.returns));
 }
 
 /// The bytes of a number say which tables it can leave in an object, wherever it is written.

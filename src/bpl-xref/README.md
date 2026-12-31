@@ -799,9 +799,9 @@ at the function:
 | a load at the offset of a published field | `nil` or an object of the class of the field, supposing `published-field` |
 | a constructor called with a class reference in EAX and 1 to 0x7F in DL | an object of that class, exact when the reference is |
 | the same with 0 in DL | what EAX had |
-| a constructor whose body shows that it made no object of the class (see Call effects) | none, and the answer names it |
+| a constructor whose body was read and may give back something else (see Call effects) | none, and the answer names it |
 | in a class constructor, its call of `@ClassCreate` | an object of the class of the constructor or of one below it, supposing `plain-new-instance` |
-| the cast of `as` | an object of the class in EDX, or `nil` |
+| the cast of `as`, unless its body was read and may give back something else or raises no error | an object of the class in EDX, or `nil` |
 | a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
 
 Any other definition has no type, and the answer has the reason. Nothing is taken from the result of
@@ -1206,19 +1206,20 @@ and may not return.
 - The body also shows when every `ret` that it reaches has in EAX what the routine received there
   (`CallSummary::gives_eax`), or one number, whatever hypotheses it rests on. What was received and
   comes back from the stack after a call is not told, since the routine called may write over it as
-  its argument. A constructor that
-  receives a class reference and gives it back made no object, so it gives no type, and a step of
-  the answer says why. The caller has to pass what is known to be a class reference, since a
-  constructor may also receive an object. The same holds for one that gives back the address of a
-  VMT of its image. One that gives back another number may have an object there that was made
-  before. That denies the class when the last number that the block of the return puts in the first
-  dword of the object is the table of a class that the object cannot have (`GivesBack::Object`),
-  or when no number is known to be put there and the file has such a table in it. One that gives
-  back what it received on some paths and such a number on all the others makes no object either.
-  Otherwise the answer does not change, as when the paths give two numbers, and neither does the
-  one of a constructor that gives back a class by a load of a variable, by its parts, by a word that
-  crosses a call or by a jump to other code. The constructors of the compiler create the object by a
-  call and their flow is not exact, so this takes nothing from them.
+  its argument, but for the object of a constructor with the frame of the compiler. Anything else
+  that a body which was read has there is `GivesBack::Unshown`, and `GivesBack::Unknown` is left to
+  the routines that were not read. The object that a call makes is of the class of the reference
+  only when the constructor was not read, or when it has the frame that the compiler gives (Local
+  dataflow) and no `ret` shows something else than what its call of `@ClassCreate` gave. What the
+  dataflow does not follow to a `ret` counts as that object there, since the compiler keeps it in a
+  register across calls or in the frame, so a constructor of that form that gives back another
+  object which it loads is not told apart, nor is one that puts another table in its own. With 0 in
+  DL, one that gives back what it received keeps the object. Every other constructor that was read
+  gives no type, and a step of the answer says why. The body of one in another module is not read,
+  also when that module was given.
+- The body of the cast of `as` is read up to its jumps to other code, since many raise the error by
+  one. It has to give back what it received, to have a branch, and to have a call or such a jump,
+  because one without them raises no error for any object. What it compares is not read.
 - The constructor of a record has the name form of the one of a class and takes no flag in DL,
   so with two parameters or more it removes 4 bytes less than the name of the other says. When
   the two readings of a name differ, its count is used only if the image shows that the owner is

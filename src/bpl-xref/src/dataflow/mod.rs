@@ -991,6 +991,70 @@ pub(crate) struct Asks {
     pub leaves: bool,
     /// [`KeptAtReturns::switches`].
     pub switches: bool,
+    /// Whether a value that the dataflow does not follow counts as `Received` in
+    /// [`KeptAtReturns::gives_eax`]. In a constructor with its frame the object is one, since the ways
+    /// with a new one and with a received one meet right after the call that makes it.
+    pub constructs: bool,
+}
+
+/// What every return of `flow` has in EAX, as [`GivesBack`] says. The flow is one that is not exact
+/// only for its jumps to other code, which are not returns, or for the frame of the constructor that
+/// it is. The constructor gives `Unknown` unless a return shows something else than its object, and
+/// then `Unshown`. The work is the one of [`kept_at_returns`].
+pub(crate) fn given_at_returns(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    frame: Option<ConstructorFrame>,
+) -> Result<Result<GivesBack, Exhaustion>, CfgError> {
+    let judge = |flow: &Flow| match frame {
+        Some(_) => evidence_with(flow, frame),
+        None => evidence_before_jumps(flow),
+    };
+    match judge(flow) {
+        FlowEvidence::Exact => {}
+        FlowEvidence::Degraded(_) => return Ok(Ok(GivesBack::Unshown)),
+        FlowEvidence::Incomplete(exhaustion) => return Ok(Err(exhaustion)),
+    }
+    let asks = Asks {
+        constructs: frame.is_some(),
+        ..Asks::default()
+    };
+    let (result, found) = analyse_under(
+        judge,
+        budget,
+        image,
+        flow,
+        frame,
+        &ConservativeEffects,
+        DataflowOptions::default(),
+        &mut Unobserved,
+        |budget, program, solution, _| {
+            returns_kept(
+                budget,
+                program,
+                &solution.states,
+                &solution.keys,
+                &solution.sets,
+                &solution.summaries,
+                asks,
+                &mut Writes::default(),
+            )
+        },
+    )?;
+    let gives = match (result, found) {
+        (DataflowResult::Incomplete(exhaustion), _) => return Ok(Err(exhaustion)),
+        (_, None) => GivesBack::Unknown,
+        (_, Some(found)) => match found {
+            Ok(found) => found.gives_eax,
+            Err(exhaustion) => return Ok(Err(exhaustion)),
+        },
+    };
+    Ok(Ok(match (frame, gives) {
+        (Some(_), GivesBack::Received) => GivesBack::Unknown,
+        (None, gives) if gives != GivesBack::Unknown => gives,
+        _ => GivesBack::Unshown,
+    }))
 }
 
 /// [`KeptAtReturns`] of `flow`, `None` when a return or a join of its paths
@@ -1164,7 +1228,10 @@ fn returns_kept(
         // call, which rests on both, may be something else.
         let is_told = |value: Value| !left::SHARED.is_subset(value.hypotheses());
         let gives = |value: Value| match value.kind() {
-            Kind::Entry { reg: EAX, delta: 0 } if is_told(value) => GivesBack::Received,
+            Kind::Entry { reg: EAX, delta: 0 } if asks.constructs || is_told(value) => {
+                GivesBack::Received
+            }
+            Kind::Top | Kind::TopF if asks.constructs => GivesBack::Received,
             Kind::Const(at) => match put {
                 Some((place, table)) if place == at => GivesBack::Object(table),
                 _ => GivesBack::Number(at),

@@ -8,6 +8,7 @@ use super::*;
 pub(super) struct Passing {
     pub(super) app: App,
     pub(super) cast: u32,
+    leaf_is_named: bool,
 }
 
 /// `mov edx, [eax]; call [edx+4]; ret`.
@@ -22,9 +23,13 @@ pub(super) const CLOSED: [&str; 1] = ["indexed-owners"];
 impl Passing {
     pub(super) fn new() -> Self {
         let mut app = App::new();
-        let cast = app.package.method();
+        let cast = as_cast(&mut app.package);
         app.package.export("@System@@AsClass$qqrv", cast);
-        Self { app, cast }
+        Self {
+            app,
+            cast,
+            leaf_is_named: false,
+        }
     }
 
     /// A function that nothing names.
@@ -36,6 +41,19 @@ impl Passing {
     pub(super) fn passes(&mut self, class: Vmt, to: u32) -> u32 {
         let [load, of, cast, ..] = cast_to(class.cell, self.cast);
         self.app.function(&[load, of, cast, Call(to), RET]).0
+    }
+
+    /// A method of the leaf, which receives an object of it. A call of a routine with other calls in it
+    /// would leave the stack pointer to a hypothesis.
+    pub(super) fn leaf_method(&mut self, pieces: &[Code<'_>]) -> u32 {
+        let (start, _) = self.unnamed(pieces);
+        let package = &mut self.app.package;
+        if !self.leaf_is_named {
+            package.export("@App@TLeaf@", self.app.leaf.vmt);
+        }
+        self.leaf_is_named = true;
+        package.export(&format!("@App@TLeaf@M{start:x}$qqrv"), start);
+        start
     }
 
     pub(super) fn answer(&self, site: u32) -> Seen {
@@ -537,8 +555,7 @@ fn each_register_says_whether_a_caller_may_be_missing() {
 #[test]
 fn a_missing_caller_is_told_when_the_callers_are_not_named() {
     let mut made = Passing::new();
-    // mov eax, [eax]; ret
-    let create = made.app.package.put(&[0x8b, 0x00, 0xc3]);
+    let create = made.app.package.method();
     made.app.package.export("@App@TOther@$bctr$qqrv", create);
     for (times, skipped) in [(3, false), (4, false), (4, true)] {
         // The constructor keeps the object. Each call is xor edx, edx; call create
@@ -1010,7 +1027,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [83_816, 204_881]);
+    assert_eq!(spent, [89_674, 205_685]);
 }
 
 /// The words that count the branches are paid for by the most that they take.
