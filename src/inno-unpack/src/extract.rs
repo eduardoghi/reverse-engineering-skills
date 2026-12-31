@@ -1,7 +1,7 @@
 //! The command `extract`. Chunks are decompressed at the same time on several threads, but files are published in the
 //! order of the installer, one at a time. An interruption therefore leaves the same files that a single thread would have
-//! left up to there. So does a failure to write, except on a full disk, because the files that are being prepared fill it
-//! too. A chunk that can't be read doesn't stop the others.
+//! left up to there. So does a failure to write or to get memory, because what failed with several threads is done again
+//! by one. A chunk that can't be read doesn't stop the others.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -355,6 +355,8 @@ struct Publisher<'a> {
     staging: &'a Path,
     root: &'a Path,
     folders: HashSet<PathBuf>,
+    /// How many jobs, from the first one, need nothing else.
+    published: usize,
     written: HashSet<Arc<Path>>,
     numbered: HashSet<Arc<Path>>,
     changed: HashSet<Arc<Path>>,
@@ -378,6 +380,7 @@ impl<'a> Publisher<'a> {
             staging,
             root: staging.parent().unwrap_or(staging),
             folders: HashSet::new(),
+            published: 0,
             written: HashSet::new(),
             numbered: HashSet::new(),
             changed: HashSet::new(),
@@ -393,6 +396,12 @@ impl<'a> Publisher<'a> {
     }
 
     fn publish(&mut self, job: &'a Job, outcome: &Outcome) -> Result<()> {
+        self.add(job, outcome)?;
+        self.published = job.order + 1;
+        Ok(())
+    }
+
+    fn add(&mut self, job: &'a Job, outcome: &Outcome) -> Result<()> {
         let matches = match outcome {
             Outcome::Complete { matches } => *matches,
             Outcome::Locked => {
@@ -437,6 +446,8 @@ impl<'a> Publisher<'a> {
     fn place<'t>(&mut self, staged: &Path, targets: &[&'t Target]) -> Result<Vec<&'t Target>> {
         let mut placed = Vec::new();
         let mut moved = false;
+        // Counted at the end, since a failure on a later name has the whole job done again.
+        let mut refused = 0;
         // Each name gets a file of its own, so that changing one of them later doesn't change the others.
         let copy = self.staging.join("copy");
         let mut left = targets.len();
@@ -455,7 +466,7 @@ impl<'a> Publisher<'a> {
                     moved = left == 0;
                 }
                 Err(error) if is_about_the_name(&error) => {
-                    self.unwritable += 1;
+                    refused += 1;
                     self.refusal.get_or_insert_with(|| {
                         let text = error.to_string();
                         let end = text.find(" (os error").unwrap_or(text.len());
@@ -468,6 +479,7 @@ impl<'a> Publisher<'a> {
         if !moved {
             fs::remove_file(staged).map_err(at(staged))?;
         }
+        self.unwritable += refused;
         Ok(placed)
     }
 
@@ -642,7 +654,7 @@ struct Pool<'a> {
     gate: Gate,
 }
 
-impl Pool<'_> {
+impl<'a> Pool<'a> {
     fn check(&self, order: usize) -> Result<()> {
         // An earlier error is the one that gets reported.
         if order > self.stop.load(Ordering::Relaxed) {
@@ -651,16 +663,53 @@ impl Pool<'_> {
         stop_when_interrupted()
     }
 
+    /// Extracts on several threads and publishes on this one.
+    fn share(&self, threads: usize, jobs: &'a [Job], publisher: &mut Publisher<'a>) -> Result<()> {
+        thread::scope(|scope| {
+            let (sender, results) = mpsc::channel();
+            for _ in 0..threads {
+                let sender = sender.clone();
+                // With fewer threads than asked for, the ones that started do all the work.
+                let _ = thread::Builder::new().spawn_scoped(scope, move || self.work(&sender));
+            }
+            drop(sender);
+            let done = publish(jobs, &results, publisher);
+            // After an error, what the threads still do is useless.
+            self.stop.store(0, Ordering::Relaxed);
+            done
+        })
+    }
+
+    /// Extracts and publishes on this thread the files that weren't published yet, one at a time.
+    fn alone(&self, publisher: &mut Publisher<'a>) -> Result<()> {
+        let chunks: &'a [Chunk<'a>] = self.chunks;
+        for chunk in chunks {
+            let mut reader = Reader::new(self, chunk);
+            for job in chunk.jobs {
+                if job.order >= publisher.published {
+                    let outcome = reader.extract(job)?;
+                    stop_when_interrupted()?;
+                    publisher.publish(job, &outcome)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes away what the threads left, and goes on without them. They may be why it failed, since the files that they
+    /// prepare fill the disk, and they take descriptors and memory.
+    fn again_alone(&self, publisher: &mut Publisher<'a>) -> Result<()> {
+        stop_when_interrupted()?;
+        fs::remove_dir_all(self.staging).map_err(at(self.staging))?;
+        fs::create_dir(self.staging).map_err(at(self.staging))?;
+        self.stop.store(usize::MAX, Ordering::Relaxed);
+        self.alone(publisher)
+    }
+
     /// Takes chunks until there are none left, and sends what became of each file.
     fn work(&self, results: &mpsc::Sender<(usize, Result<Outcome>)>) {
         while let Some(chunk) = self.chunks.get(self.next.fetch_add(1, Ordering::Relaxed)) {
-            let mut reader = Reader {
-                pool: self,
-                chunk,
-                decoder: None,
-                position: 0,
-                damage: None,
-            };
+            let mut reader = Reader::new(self, chunk);
             for job in chunk.jobs {
                 let result = reader.extract(job);
                 let failed = result.is_err();
@@ -686,7 +735,17 @@ struct Reader<'a> {
     damage: Option<Arc<str>>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(pool: &'a Pool<'a>, chunk: &'a Chunk<'a>) -> Self {
+        Reader {
+            pool,
+            chunk,
+            decoder: None,
+            position: 0,
+            damage: None,
+        }
+    }
+
     fn read(&mut self, block: &mut [u8], job: &Job) -> Result<()> {
         self.pool.check(job.order)?;
         if self.decoder.is_none() {
@@ -826,6 +885,7 @@ pub fn extract(
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
     let plan = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &plan.jobs)?;
+    let threads = threads.min(chunks.len());
     // Until the staging folder is gone, a signal doesn't end the program by itself.
     let held = Hold::new(&INTERRUPTED);
     let staging = staging_folder(&root.path).map_err(at(&root.path))?;
@@ -838,19 +898,15 @@ pub fn extract(
         gate: Gate::new(),
     };
     let mut publisher = Publisher::new(&staging);
-    let done = thread::scope(|scope| {
-        let (sender, results) = mpsc::channel();
-        for _ in 0..threads.min(chunks.len()) {
-            let (sender, pool) = (sender.clone(), &pool);
-            // With fewer threads than asked for, the ones that started do all the work.
-            let _ = thread::Builder::new().spawn_scoped(scope, move || pool.work(&sender));
+    let done = if threads > 0 {
+        match pool.share(threads, &plan.jobs, &mut publisher) {
+            // Only what fails again, with one thread, is a failure.
+            Err(Error::Other(_)) => pool.again_alone(&mut publisher),
+            done => done,
         }
-        drop(sender);
-        let done = publish(&plan.jobs, &results, &mut publisher);
-        // After an error, what the threads still do is useless.
-        pool.stop.store(0, Ordering::Relaxed);
-        done
-    });
+    } else {
+        pool.alone(&mut publisher)
+    };
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
     // What is left to say can wait for a reader, so a signal ends that too.
     let end = release(&held, done.and(cleaned));
@@ -955,6 +1011,30 @@ mod tests {
         assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&staging).unwrap();
+    }
+
+    /// A job that fails is done again, so the names that it was refused until then must not be counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_that_fails_counts_no_refused_name() {
+        let name = format!("inno-unpack-refused-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        let staging = staging_folder(&root).unwrap();
+        // The system takes neither the first name nor the second, and only the first is about the name.
+        let targets = [&"a".repeat(300), "loop/x/b", "c"].map(|path| Target {
+            path: Path::new(path).into(),
+            unchecked: false,
+            numbered: false,
+            changed: false,
+        });
+        let staged = staging.join("0");
+        fs::write(&staged, "new").unwrap();
+        let mut publisher = Publisher::new(&staging);
+        assert!(publisher.place(&staged, &targets.each_ref()).is_err());
+        assert_eq!(publisher.unwritable, 0);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

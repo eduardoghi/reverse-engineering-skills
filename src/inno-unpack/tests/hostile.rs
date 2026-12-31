@@ -1460,6 +1460,28 @@ fn a_file_past_the_size_limit_is_an_error_that_leaves_no_temporary_folder() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn threads_that_cannot_start_leave_the_work_to_the_program() {
+    let limit = ["prlimit", "--nproc=1"];
+    let data = many(8, 8);
+    let (code, message, left) = extract_under("processes", &limit, &data, "4");
+    assert_eq!(code, Some(1), "{message}");
+    assert_eq!(left.len(), 8);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptors_that_threads_run_out_of_are_enough_for_one() {
+    // The output, the installer and one file at a time.
+    let limit = ulimit("-n 6");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(64, 1 << 16);
+    let (code, message, left) = extract_under("descriptors", &limit, &data, "64");
+    assert_eq!(code, Some(1), "{message}");
+    assert_eq!(left.len(), 64);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn memory_that_the_system_refuses_is_not_damage_in_the_installer() {
     const SIZE: usize = 1 << 25;
     // Stored pieces of 64 KiB in LZMA2, after the property for a dictionary of 32 MiB.
