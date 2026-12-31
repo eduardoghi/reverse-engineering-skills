@@ -86,7 +86,7 @@ impl Security {
     #[cfg(test)]
     pub(crate) fn is_as_closed_as(&self, other: &Self) -> bool {
         let entries = |one: &Self| one.access.as_ref().map(List::as_own);
-        (&self.owner, &self.group, &self.labels) == (&other.owner, &other.group, &other.labels)
+        (&self.owner, &self.group) == (&other.owner, &other.group)
             && entries(self) == entries(other)
     }
 
@@ -140,20 +140,9 @@ impl Security {
     pub(crate) fn for_new_file(&self) -> Vec<u8> {
         // Without DACL_PROTECTED the entries that the folder gives would be added, and Windows could
         // leave out the ones marked as inherited.
-        let mut control = SELF_RELATIVE | DACL_PRESENT | DACL_PROTECTED;
-        if self.labels.is_some() {
-            control |= SACL_PRESENT;
-        }
+        let control = SELF_RELATIVE | DACL_PRESENT | DACL_PROTECTED;
         let access = self.access.as_ref().map(List::as_own);
-        write(
-            control,
-            [
-                &self.owner,
-                &self.group,
-                &to_bytes(&self.labels),
-                &to_bytes(&access),
-            ],
-        )
+        write(control, &self.owner, &self.group, &to_bytes(&access))
     }
 
     /// The access list alone as it is, with what it says about the folder.
@@ -165,13 +154,15 @@ impl Security {
         if self.is_auto_inherited {
             control |= DACL_AUTO_INHERITED | DACL_AUTO_INHERIT_REQ;
         }
-        write(control, [&[], &[], &[], &to_bytes(&self.access)])
+        write(control, &[], &[], &to_bytes(&self.access))
     }
 }
 
-/// A descriptor with an owner, a group, an audit list and an access list. One that is empty isn't
+/// A descriptor with an owner, a group and an access list, and without a list for labels and audit
+/// entries, with which the new file wouldn't get the ones of the folder. A part that is empty isn't
 /// there, which for the access list lets everyone in.
-fn write(control: u16, parts: [&[u8]; 4]) -> Vec<u8> {
+fn write(control: u16, owner: &[u8], group: &[u8], access: &[u8]) -> Vec<u8> {
+    let parts = [owner, group, &[], access];
     let mut bytes = vec![REVISION, 0];
     bytes.extend(control.to_le_bytes());
     let mut end = HEADER;
@@ -382,7 +373,7 @@ pub(crate) mod tests {
         let new = parse(&old.for_new_file());
         assert!(new.is_as_closed_as(&old), "{new:?} for {old:?}");
         assert!(new.is_protected);
-        assert_ne!(new, old);
+        assert!(old.has_labels() && !new.can_be_audited());
         assert_eq!(
             format!("{:?}", new.access.unwrap()),
             "[(1 0 2 S-1-1-0)(0 0 1 S-1-1-0)]"
@@ -435,10 +426,7 @@ pub(crate) mod tests {
         let bytes = descriptor(LISTS, [SYSTEM, SYSTEM, &list(&[]), &access]);
         let security = parse(&bytes);
         assert_eq!(security.labels, None);
-        let new = security.for_new_file();
-        // Even an empty one takes a privilege to give.
-        assert_eq!(u16_at(&new, 2).unwrap() & SACL_PRESENT, 0);
-        for written in [new, security.for_access_alone()] {
+        for written in [security.for_new_file(), security.for_access_alone()] {
             let start = u32_at(&written, 16).unwrap();
             assert_eq!(written[start], 4);
         }
@@ -502,10 +490,6 @@ pub(crate) mod tests {
             access(&[deny.clone(), entry(0, INHERITED, 1, SYSTEM)]),
             access(&[deny.clone(), entry(0, INHERITED | 8, 1, EVERYONE)]),
             Security {
-                labels: None,
-                ..base.clone()
-            },
-            Security {
                 owner: EVERYONE.to_vec(),
                 ..base.clone()
             },
@@ -517,9 +501,13 @@ pub(crate) mod tests {
             assert!(!other.is_as_closed_as(&base), "{other:?} for {base:?}");
             assert_ne!(other, base);
         }
-        // These let the same people in, but not as the folder says.
+        // These let the same people in, but not as the folder says or with another label.
         for other in [
             access(&[deny, entry(0, 0, 1, EVERYONE)]),
+            Security {
+                labels: None,
+                ..base.clone()
+            },
             Security {
                 is_protected: true,
                 ..base.clone()

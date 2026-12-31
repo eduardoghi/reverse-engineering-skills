@@ -394,7 +394,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::descriptor::tests::{EVERYONE, SYSTEM, descriptor, entry, list, low_label};
+    use crate::descriptor::tests::{EVERYONE, SYSTEM, descriptor, entry, list};
 
     /// A folder that lets everyone read each file made in it, and which is removed at the end.
     struct Folder(PathBuf);
@@ -456,7 +456,6 @@ mod tests {
         assert!(plain.contains("S-1-1-0"), "the folder gives {plain}");
         let system = list(&[entry(0, 0, 0x1F_01FF, SYSTEM)]);
         let empty = list(&[]);
-        let label = list(&[low_label(0)]);
         // More than fits in the first buffer. Each one is of another SID, since Windows gives equal
         // entries once.
         let other = |number: u8| {
@@ -464,14 +463,13 @@ mod tests {
             entry(0, 0, 0x12_0089, &sid)
         };
         let long = list(&(0..100).map(other).collect::<Vec<_>>());
-        for (name, labels, access) in [
-            ("one", &[][..], &system[..]),
-            ("empty", &[], &empty),
-            ("none", &[], &[]),
-            ("label", &label, &system),
-            ("long", &[], &long),
+        for (name, access) in [
+            ("one", &system[..]),
+            ("empty", &empty),
+            ("none", &[]),
+            ("long", &long),
         ] {
-            let bytes = descriptor(LISTS | PROTECTED, [&[], &[], labels, access]);
+            let bytes = descriptor(LISTS | PROTECTED, [&[], &[], &[], access]);
             check_is_given(&folder, name, &bytes);
         }
     }
