@@ -2861,8 +2861,9 @@ answers depend on the set of addresses and the budget, not on their order.
   by no edge of the flow, which is a name, the loader, a relocated address or a
   near direct branch that is certain (`Analysis::ways_into`). Who goes to one of
   the 64 bytes before a part of that code counts when the bytes from there on
-  run into it. [Callers](#callers) says which branches are certain and how far they
-  are looked for. When there is one, what the line
+  run into it, and so does any code of the image that runs and gets there from farther
+  back. [Callers](#callers) says which branches are certain, how far they are looked for
+  and what the second search follows. When there is one, what the line
   assumes is false. A map bounded by every path is then refused, and the refusal
   says who goes in. A map bounded by a comparison or a mask stays, with that as
   a line of `evidence:` in place of this one. The jumps of the other starts of

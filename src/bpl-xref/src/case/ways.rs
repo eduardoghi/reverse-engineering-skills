@@ -248,6 +248,7 @@ fn ways_of(
     let mut found = Vec::new();
     let mut stopped = None;
     let mut unknown = false;
+    let mut others: Vec<FlowPlaces> = Vec::new();
     let one = [owner];
     let count = map.starts.len().max(1);
     let start = |at: usize| map.starts.get(at).map_or(one[0], |of| of.start);
@@ -338,6 +339,20 @@ fn ways_of(
             }
             found.truncate(kept);
         }
+        if stopped.is_none() {
+            if count > 1 && others.is_empty() {
+                stopped = places_of_starts(analysis, read, map, &mut others)?;
+            }
+            if stopped.is_none() {
+                let own = match count > 1 {
+                    true => &others,
+                    false => std::slice::from_ref(&read.places),
+                };
+                let part = &stretch[first..];
+                let asked = analysis.shown_in_session(own, part, &mut found, before)?;
+                stopped = asked.err();
+            }
+        }
         // One that is certain, and of no start of the map, needs nothing else.
         if !found.iter().any(|way| way.confirmed) {
             let left = || found[before..].iter().find_map(|way| way.cut);
@@ -368,6 +383,27 @@ fn ways_of(
         refused,
     };
     Ok((Some(ways), None))
+}
+
+/// Reads into `all` the places of the flow of each start of `map`, since who comes from any of
+/// them brings a value that the map has. Gives the quota that stopped it.
+fn places_of_starts(
+    analysis: &mut Analysis<'_, '_>,
+    read: &mut Read,
+    map: &CaseMap,
+    all: &mut Vec<FlowPlaces>,
+) -> Result<Option<Exhaustion>, AnalysisError> {
+    if let Err(error) = analysis.budget().allocate(all, map.starts.len()) {
+        return quota(error.into()).map(Some);
+    }
+    for of in &map.starts {
+        if let Err(error) = place_of_start(analysis, read, map, of.start, &mut Vec::new()) {
+            return quota(error).map(Some);
+        }
+        all.push(std::mem::take(&mut read.places));
+        read.of = None;
+    }
+    Ok(None)
 }
 
 /// Whether another start of the map may have `way` as its own, by an edge of its

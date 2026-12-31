@@ -448,8 +448,8 @@ fn what_led_to_nothing_for_one_function_is_looked_at_for_another() {
 }
 
 /// Two jumps through a table, and a routine that goes to both, which only an arm of the second one
-/// calls, past a call that may not return, so the first one only supposes that it does not run
-/// when its flow is not exact. Another function calls the first one, far from where it starts.
+/// calls, past a call that may not return, so only the second search finds it when its flow is not
+/// exact. Another function calls the first one, far from where it starts.
 #[test]
 fn the_order_of_the_sites_of_a_case_changes_no_answer() {
     let program = |called: &str, open: &str, more: &str| {
@@ -480,7 +480,7 @@ fn the_order_of_the_sites_of_a_case_changes_no_answer() {
     // `test edi, edi; je +2; jmp edx`.
     let open = "db 85 ff 74 02 ff e2;";
     for (called, open, more, claims) in [
-        ("R", open, "", [true, false]),
+        ("R", open, "", [false, false]),
         ("R", "", "", [false, false]),
         ("T", "", "", [true, true]),
         ("T", "", calls, [false, true]),

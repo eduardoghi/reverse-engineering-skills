@@ -343,9 +343,10 @@ fn a_map_of_a_partial_flow_that_a_limit_may_let_others_into_says_it() {
         )
     };
     let few = "cmp ecx, 1";
-    let (one, four, open) = (
+    let (one, falls, open) = (
         "case on eax (0..1)",
-        "case on eax (0..3)",
+        // `N` falls into the jump, and what it brings is not read.
+        "is not the one of the program, since a function starts at 0x",
         "ended before the image was searched for other ways into 0x",
     );
     let owners = "owners disagree";
@@ -355,7 +356,7 @@ fn a_map_of_a_partial_flow_that_a_limit_may_let_others_into_says_it() {
         (few, 32, "jmp S", 2, open, search),
         (few, 32, "jmp P", 2, open, search),
         (few, 32, "short S", 2, open, search),
-        (few, 20, "cmp eax, 3; ja D; jmp S", 2, four, None),
+        (few, 20, "cmp eax, 3; ja D; jmp S", 2, falls, None),
         (few, 32, "cmp eax, 3; ja D; jmp S", 2, open, search),
         (few, 32, "cmp eax, 3; jz S; ret", 2, open, search),
         (
@@ -363,7 +364,7 @@ fn a_map_of_a_partial_flow_that_a_limit_may_let_others_into_says_it() {
             0,
             "cmp eax, 3; ja D; jmp S",
             4096,
-            four,
+            falls,
             None,
         ),
         (

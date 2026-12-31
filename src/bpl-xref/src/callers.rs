@@ -1549,6 +1549,25 @@ impl Analysis<'_, '_> {
         }
     }
 
+    /// [`Analysis::add_shown`] with what the callers keep in the session. The quota that stopped it
+    /// is given apart from any other failure.
+    pub(crate) fn shown_in_session(
+        &mut self,
+        own: &[FlowPlaces],
+        parts: &[Range<Va>],
+        ways: &mut Vec<WayIn>,
+        first: usize,
+    ) -> Result<Result<(), Exhaustion>, AnalysisError> {
+        let mut session = std::mem::take(&mut self.callers);
+        let asked = self.add_shown(&mut session, own, parts, ways, first);
+        self.callers = session;
+        match asked {
+            Ok(()) => Ok(Ok(())),
+            Err(Stop::Quota(cause)) => Ok(Err(cause)),
+            Err(Stop::Failed(error)) => Err(error),
+        }
+    }
+
     /// Whether the bytes of some near branch outside `stretch` go into it. A quota that
     /// stopped it is given apart from any other failure.
     pub(crate) fn is_branched_into(

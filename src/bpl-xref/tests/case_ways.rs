@@ -932,3 +932,50 @@ fn a_limit_of_one_flow_stops_only_the_search_that_needs_it() {
         assert!(matches!(ways[1], Ways::Supposed { .. }), "{:?}", ways[1]);
     }
 }
+
+/// The part with the jump has 200 bytes before it that no flow has, and another function goes to the
+/// first of them, or has a `ret` before that jump.
+#[test]
+fn who_runs_into_a_part_from_far_before_it_is_a_way_in() {
+    for runs in [true, false] {
+        let (table, part, exit) = (G + 0x140, G + 0x100, G + 0x120);
+        let far = part - 200;
+        let mut pe = Pe::new();
+        pe.export("@Unit@Switch$qqrv", G);
+        pe.code(G, &[0x8b, 0x44, 0x24, 4, 0x83, 0xf8, 3]);
+        pe.code(G + 7, &near(&[0x0f, 0x87], G + 7, exit));
+        pe.code(G + 13, &near(&[0xe9], G + 13, part));
+        pe.code(far, &[0x90; 200]);
+        pe.code(part, &[0xff, 0x24, 0x85]).pointer(part + 3, table);
+        pe.code(exit, &[0xc3]);
+        for entry in 0..4 {
+            pe.pointer(table + 4 * entry, exit);
+        }
+        let other = G + 0x200;
+        pe.export("@Unit@Other$qqrv", other);
+        pe.code(other, &[if runs { 0x90 } else { 0xc3 }]);
+        pe.code(other + 1, &near(&[0xe9], other + 1, far));
+        let data = pe.build();
+        let answer = asked_at(&data, part, ProgramSet::ALL, None).unwrap();
+        let shown = match &answer.outcome {
+            CaseOutcome::Map(map) => &map.ways,
+            CaseOutcome::Entered { ways, .. } => ways,
+            other => panic!("{other:?}"),
+        };
+        let shown = matches!(shown, Ways::Shown(way) if way.kind == WayKind::Jumped);
+        assert_eq!(shown, runs, "{}", answer.text);
+        assert_eq!(assumes(&answer).is_none(), runs, "{}", answer.text);
+        // A quota that ends in that search is told too.
+        for step in 0..=300 {
+            let work = answer.work * step / 300;
+            let Some(less) = asked_at(&data, part, ProgramSet::ALL, Some(work)) else {
+                continue;
+            };
+            let CaseOutcome::Map(map) = &less.outcome else {
+                continue;
+            };
+            let is_told = matches!(map.ways, Ways::NotSearched { .. } | Ways::Unproven);
+            assert!(is_told || less.text == answer.text, "{work}: {}", less.text);
+        }
+    }
+}
