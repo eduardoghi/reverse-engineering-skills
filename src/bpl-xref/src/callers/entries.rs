@@ -270,8 +270,7 @@ impl Analysis<'_, '_> {
             ways.clear();
             let bytes = std::slice::from_ref(&part.bytes);
             let searched = self.ways_into(session, &map.places, bytes, ways);
-            // Those of the calls by bytes that are not certain to be one.
-            let mut doubted = 0;
+            let mut spent = None;
             for &way in &*ways {
                 let leads = search_work(blocks.len()) + 2 * search_work(sites.len());
                 let searches = 1 + u64::from(way.doubt == Some(Doubt::Inside));
@@ -297,9 +296,13 @@ impl Analysis<'_, '_> {
                     // lead to, and was looked for there.
                     calls &= !calls_from(&blocks, base, sites, from).unwrap_or(0);
                 }
-                unexamined |= calls;
-                if way.kind == WayKind::Called {
-                    doubted |= calls;
+                match way.cut {
+                    Some(cause) if cause.spent() => spent = spent.or(Some(cause)),
+                    Some(cause) => {
+                        self.budget().work(entries.len() as u64)?;
+                        unread(entries, calls, cause);
+                    }
+                    None => unexamined |= calls,
                 }
             }
             let searched = match searched {
@@ -310,9 +313,12 @@ impl Analysis<'_, '_> {
                 searched => searched?,
             };
             match searched.cut {
-                Some(cause) if cause.spent() => return Err(Stop::Quota(cause)),
-                Some(cause) => unread(entries, doubted, cause),
+                Some(cause) if cause.spent() => spent = spent.or(Some(cause)),
+                Some(cause) => unread(entries, part.first, cause),
                 None => {}
+            }
+            if let Some(cause) = spent {
+                return Err(Stop::Quota(cause));
             }
             if searched.unguarded != 0 {
                 unexamined |= part.first;
@@ -525,6 +531,7 @@ mod tests {
             from: None,
             confirmed: true,
             doubt: None,
+            cut: None,
         };
         let [first, second] = [CfgResource::Blocks, CfgResource::Edges].map(Exhaustion::Cfg);
         let before = [

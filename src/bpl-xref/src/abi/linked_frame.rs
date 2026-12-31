@@ -37,10 +37,11 @@
 
 use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, CfgStop, Edge, FLOW_LIMIT,
-    Flow, FlowStatus, PartialReason, RedecodeKind, UnresolvedReason, Visit, WorkKind, finally_body,
-    goes_on, is_finally_stub, is_trap, opening_handler, search_work, starts_a_function, table_form,
+    Flow, FlowStatus, PartialReason, RedecodeKind, UnresolvedEdge, UnresolvedReason, Visit,
+    WorkKind, finally_body, goes_on, is_finally_stub, is_trap, opening_handler, search_work,
+    starts_a_function, table_form,
 };
-use crate::claim::budget_cause;
+use crate::claim::{budget_cause, left_by_a_limit, opens};
 use crate::code_index::CodeIndex;
 use crate::locate::Exhaustion;
 use crate::symbols::ImportTable;
@@ -691,15 +692,12 @@ pub(crate) fn returns_linked<'a>(
     if !lacks_a_continuation && !may_link_somewhere(budget, image, flow)? {
         return Ok(false);
     }
-    if let Some(resource) = cut_by_quota(flow) {
+    if let Some(resource) = cut_by_quota(budget, flow)? {
         return Err(CfgError::Exhausted(resource));
     }
     // the ways of a flow that lacks some cannot show that each one unlinks
     if lacks_a_continuation || flow.status != FlowStatus::Complete {
-        return match cut_by_reach(budget, flow)? {
-            Some(limit) if !lacks_a_continuation => Err(CfgError::Exhausted(limit)),
-            _ => Ok(true),
-        };
+        return Ok(true);
     }
     let edges = flow.edges.len() as u64;
     let unresolved = flow.unresolved.len() as u64;
@@ -723,25 +721,46 @@ fn lacks_a_continuation(budget: &mut CfgBudget<'_>, flow: &Flow) -> Result<bool,
         .any(|edge| edge.reason == UnresolvedReason::FinallyContinuation))
 }
 
-/// The quota that cut `flow`, for a flow that lacks what it did not pay for.
-pub(super) fn cut_by_quota(flow: &Flow) -> Option<CfgResource> {
-    match flow.status {
-        FlowStatus::Partial(PartialReason::Resource(resource)) => Some(resource),
-        status => match budget_cause(status, flow.overlap_resolution) {
-            Some(Exhaustion::Cfg(resource)) => Some(resource),
-            _ => None,
-        },
-    }
-}
-
-/// The limit that kept `flow` from a part of its routine, as a jump past the reach of a flow and a
-/// table with more entries than one may have do. The status of the flow does not say it.
-pub(super) fn cut_by_reach(
+/// The quota or the limit that cut `flow`, for a flow that lacks what it did not pay for. A
+/// limit that ended only one reference, as a table above the entries, counts when it left all the
+/// paths that are open. The references of a partial flow are charged first.
+pub(super) fn cut_by_quota(
     budget: &mut CfgBudget<'_>,
     flow: &Flow,
 ) -> Result<Option<CfgResource>, CfgError> {
-    budget.charge_work(flow.unresolved.len() as u64, WorkKind::Query)?;
-    Ok(flow.unresolved.iter().find_map(|edge| edge.limit))
+    if let FlowStatus::Partial(PartialReason::Resource(resource)) = flow.status {
+        return Ok(Some(resource));
+    }
+    if let Some(Exhaustion::Cfg(resource)) = budget_cause(flow.status, flow.overlap_resolution) {
+        return Ok(Some(resource));
+    }
+    if flow.status == FlowStatus::Complete {
+        return Ok(None);
+    }
+    budget.charge_work(2 * flow.unresolved.len() as u64, WorkKind::Query)?;
+    let besides = |edge: &UnresolvedEdge| opens(edge.reason) && !left_by_a_limit(edge);
+    Ok(match flow.unresolved.iter().any(besides) {
+        true => None,
+        false => flow.first_limit(),
+    })
+}
+
+/// [`cut_by_quota`] for what `flow` leaves before its jumps to other code, which its other limits
+/// keep from being read and those jumps do not.
+pub(super) fn cut_before_jumps(
+    budget: &mut CfgBudget<'_>,
+    flow: &Flow,
+) -> Result<Option<CfgResource>, CfgError> {
+    if let Some(cut) = cut_by_quota(budget, flow)? {
+        return Ok(Some(cut));
+    }
+    budget.charge_work(2 * flow.unresolved.len() as u64, WorkKind::Query)?;
+    let besides =
+        |edge: &UnresolvedEdge| opens(edge.reason) && !left_by_a_limit(edge) && !edge.is_jump_out();
+    Ok(match flow.unresolved.iter().any(besides) {
+        true => None,
+        false => flow.first_limit(),
+    })
 }
 
 /// Whether some write of `flow` may link, with nothing known of the ways into its block.

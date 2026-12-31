@@ -97,6 +97,20 @@ pub enum CfgResource {
     /// derive from the size of the flow (`crate::dataflow`), or the places that
     /// the summary of a callee holds (`crate::dataflow::MOST_LEFT`).
     Dataflow,
+    /// How far the search for the bound of one jump table goes, in the
+    /// instructions of its chain (`MAX_BOUND_CHAIN`) and in what the paths into
+    /// its jump may take.
+    BoundSearch,
+    /// Entries of one jump table (`MAX_TABLE_ENTRIES`).
+    TableEntries,
+    /// Rounds that restore the instructions of a flow that an overlap rejected
+    /// (`MAX_REPAIR_ROUNDS`).
+    OverlapRepairs,
+    /// Instructions of one basic block (`MAX_BLOCK_INSTRUCTIONS`). A longer one is
+    /// split.
+    BlockInstructions,
+    /// Entries of the `on` table of one exception frame (`MAX_ON_ENTRIES`).
+    OnEntries,
 }
 
 /// How a quota behaves once it refused a charge, by how its budget counts
@@ -110,8 +124,8 @@ pub enum QuotaKind {
     Cumulative,
     /// The count starts again with each flow or analysis. The work, the
     /// instructions, blocks, edges, span, bytes, recovery rounds and frame
-    /// depth of one flow, the ceilings of its dataflow, and the flows of one
-    /// batch of the locator.
+    /// depth of one flow, the ceilings of its dataflow and of its tables, and
+    /// the flows of one batch of the locator.
     PerOperation,
     /// Live memory, which comes back when a construction ends or a flow
     /// leaves the cache. The temporary, retained and total live bytes.
@@ -134,7 +148,12 @@ impl CfgResource {
             | Self::SingleFlow
             | Self::RecoveryRounds
             | Self::ExceptionDepth
-            | Self::Dataflow => QuotaKind::PerOperation,
+            | Self::Dataflow
+            | Self::BoundSearch
+            | Self::TableEntries
+            | Self::OverlapRepairs
+            | Self::BlockInstructions
+            | Self::OnEntries => QuotaKind::PerOperation,
         }
     }
 }
@@ -315,6 +334,7 @@ pub enum FaultSite {
     CacheAdminRefused,
     CacheEvict,
     CacheScratch,
+    CacheRefusal,
     CacheDropped,
     LeaseDropped,
     TransferTempToRetained,
@@ -350,6 +370,7 @@ impl FaultSite {
             Self::CacheAdminRefused => "cache-admin-refused",
             Self::CacheEvict => "cache-evict",
             Self::CacheScratch => "cache-scratch",
+            Self::CacheRefusal => "cache-refusal",
             Self::CacheDropped => "cache-dropped",
             Self::LeaseDropped => "lease-dropped",
             Self::TransferTempToRetained => "transfer-temp-to-retained",

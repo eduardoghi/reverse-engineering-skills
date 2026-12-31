@@ -16,10 +16,10 @@ pub use budget::{
     AccountingFault, AccountingMonitor, BuildKind, CfgBudget, CfgError, CfgLimits, CfgResource,
     CfgStats, CfgStop, FaultPool, FaultSite, FlowLease, QuotaKind, WorkKind,
 };
-pub(crate) use build::routine_at;
 pub(crate) use build::{
     RelocationIndex, RunBound, build_flow_accounted, run_bound, run_table, table_form,
 };
+pub(crate) use build::{closes_a_frame, never_returns, routine_at};
 pub(crate) use build::{
     finally_body, goes_on, is_finally_stub, is_trap, opening_handler, starts_a_function,
 };
@@ -28,6 +28,7 @@ pub use redecode::{BlockWalk, InstructionAt, RangeWalk, RedecodeKind, Visit};
 
 use std::cmp::{Ordering, Reverse};
 
+use crate::claim::fixed_limit;
 use crate::{ImageId, Rva, Va};
 
 pub const FLOW_LIMIT: u32 = 0x40000;
@@ -421,7 +422,7 @@ impl UnresolvedReason {
     /// The limit that no budget changes that gives this reason.
     pub(crate) fn limit(self) -> Option<CfgResource> {
         match self {
-            Self::JumpTableTooLarge => Some(CfgResource::Edges),
+            Self::JumpTableTooLarge => Some(CfgResource::TableEntries),
             Self::StructureUnsettled => Some(CfgResource::RecoveryRounds),
             _ => None,
         }
@@ -434,8 +435,8 @@ pub struct UnresolvedEdge {
     pub target_rva: u32,
     pub target_known: bool,
     pub reason: UnresolvedReason,
-    /// The limit that no budget changes that kept the flow from following it,
-    /// when a higher one could.
+    /// The limit that no budget changes that ended the reference there. A higher
+    /// one could follow it.
     pub limit: Option<CfgResource>,
 }
 
@@ -594,7 +595,7 @@ impl PartialOrd for DataRange {
 
 /// What the paths into the jump of a table prove of its selector, which takes
 /// the values from `low` on. The first entry of the table is the one of `low`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RegionBound {
     pub site_rva: u32,
     pub low: i32,
@@ -602,6 +603,16 @@ pub struct RegionBound {
     /// jump, 0 for none.
     pub exits: [u32; 2],
     pub more_exits: bool,
+    /// Where code that goes in from outside of the region may bring the jump
+    /// another value, as ranges in order that do not meet.
+    pub stretch: Vec<(u32, u32)>,
+}
+
+impl RegionBound {
+    /// The bytes that it holds apart from itself.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.stretch.capacity() as u64 * size_of::<(u32, u32)>() as u64
+    }
 }
 
 /// How the extension of a flow ended.
@@ -623,8 +634,20 @@ pub(crate) enum Ended {
 #[derive(Debug, Default)]
 pub(crate) struct Extension {
     pub ended: Ended,
+    /// The first limit that no budget changes that left one of its tables
+    /// without a bound, or that ended its rounds.
+    pub limit: Option<CfgResource>,
     /// By site, for the tables that no chain bounds.
     pub bounds: Vec<RegionBound>,
+    /// The jumps that only a limit of their region left without a bound, by site,
+    /// when it is refused without a flow. Its bytes are retained.
+    pub limits: Vec<(u32, CfgResource)>,
+}
+
+impl Extension {
+    pub fn limit_bytes(limits: &Vec<(u32, CfgResource)>) -> u64 {
+        (limits.capacity() * size_of::<(u32, CfgResource)>()) as u64
+    }
 }
 
 /// Descriptor of a confirmed jump table. The value-to-target map is not
@@ -670,6 +693,10 @@ pub enum OverlapResolution {
 pub struct Flow {
     pub key: FlowKey,
     pub status: FlowStatus,
+    /// The first limit of a single flow that no budget changes that ended this one, as
+    /// the one of its blocks. `status` has only the first reason of any kind. The limit
+    /// that ended one reference is in [`UnresolvedEdge::limit`].
+    pub limit: Option<CfgResource>,
     pub blocks: Vec<BasicBlock>,
     pub edges: Vec<Edge>,
     pub calls: Vec<CallRef>,
@@ -813,10 +840,19 @@ impl Flow {
         (self.unresolved.len() as u64).saturating_mul(search_work(self.calls.len()))
     }
 
+    /// The first limit that no budget changes that left something out, [`Flow::limit`]
+    /// or the one of a reference. A flow with one is never exact. Reads each reference
+    /// once.
+    pub fn first_limit(&self) -> Option<CfgResource> {
+        let of_references = || self.unresolved.iter().find_map(|edge| edge.limit);
+        self.limit.or_else(of_references)
+    }
+
     pub(crate) fn empty(key: FlowKey, status: FlowStatus) -> Self {
         Self {
             key,
             status,
+            limit: fixed_limit(status),
             blocks: Vec::new(),
             edges: Vec::new(),
             calls: Vec::new(),
@@ -835,7 +871,10 @@ impl Flow {
 
 #[cfg(test)]
 mod tests {
-    use super::{FINISH_WORK_PER_OVERLAPPING_INSTRUCTION, fallback_work, search_work};
+    use super::{
+        CfgResource, FINISH_WORK_PER_OVERLAPPING_INSTRUCTION, UnresolvedReason, fallback_work,
+        search_work,
+    };
     use std::cell::Cell;
 
     /// Most comparator and predicate calls of `binary_search_by_key` and
@@ -877,6 +916,24 @@ mod tests {
         assert_eq!(size_of::<crate::x86::Register>(), 1);
         assert_eq!(size_of::<super::JumpTable>(), 32);
         assert_eq!(super::build::table_record_size(), 40);
+    }
+
+    #[test]
+    fn only_a_reason_that_a_limit_gives_names_it() {
+        for (reason, limit) in [
+            (
+                UnresolvedReason::JumpTableTooLarge,
+                Some(CfgResource::TableEntries),
+            ),
+            (
+                UnresolvedReason::StructureUnsettled,
+                Some(CfgResource::RecoveryRounds),
+            ),
+            (UnresolvedReason::JumpTableNoBound, None),
+            (UnresolvedReason::JumpTableUnrelocated, None),
+        ] {
+            assert_eq!(reason.limit(), limit, "{reason:?}");
+        }
     }
 
     #[test]

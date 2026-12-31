@@ -745,7 +745,12 @@ pub(crate) fn quota(cause: Exhaustion) -> &'static str {
             | CfgResource::Span
             | CfgResource::SingleFlow
             | CfgResource::RecoveryRounds
-            | CfgResource::ExceptionDepth,
+            | CfgResource::ExceptionDepth
+            | CfgResource::BoundSearch
+            | CfgResource::TableEntries
+            | CfgResource::OverlapRepairs
+            | CfgResource::BlockInstructions
+            | CfgResource::OnEntries,
         ) => "flow limit",
         Exhaustion::BatchFlows => "batch limit",
     }
@@ -1018,7 +1023,6 @@ mod tests {
                     start,
                     strength,
                     weakness: Weakness::Greedy,
-                    limit: None,
                     examined: 1,
                     stop: Stop::Span,
                 },
@@ -1060,7 +1064,6 @@ mod tests {
             start,
             strength: Strength::Weak,
             weakness,
-            limit: None,
             examined: 1,
             stop: Stop::Span,
         };

@@ -67,6 +67,7 @@ use std::io::{self, Write};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::Entry;
 use crate::cfg::{CfgLimits, search_work};
+use crate::claim::is_fixed;
 use crate::classes::{ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::{Hypothesis, HypothesisSet};
 use crate::images::ImageSet;
@@ -316,15 +317,16 @@ pub struct VcallReport {
     pub distinct: u64,
     /// Functions whose flow was asked, one asked twice counted twice.
     pub functions: u64,
-    /// The sites without an answer.
+    /// The sites that a quota left without an answer.
     pub incomplete: Cut,
     /// Those with one that what was left unread could have narrowed.
     pub unread: Cut,
     /// Those with one whose function may be entered past its start, since the
     /// search for that did not end.
     pub unentered: Cut,
-    /// Those that the flow that a limit of its own cut does not settle. Fewer
-    /// sites would not give them more.
+    /// Those that depend on a flow that a limit of its own cut short. It is the one of
+    /// the site, or the one of code that may be a caller or enter the function past its
+    /// start. Fewer sites would not give them more.
     pub limited: Cut,
     /// The tables of every image, or none when a quota ended before them.
     pub tables: FileTables,
@@ -840,7 +842,7 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
         &self,
         analysis: &mut Analysis<'a, '_>,
         [slot, again]: [&'l mut Option<ObjectReader<'w, 's, 'a>>; 2],
-        traced: &Trace,
+        traced: &mut Trace,
         ascending: &[usize],
         stop: &mut Option<Exhaustion>,
     ) -> Result<Option<Owned<'l, 'a>>, AnalysisError>
@@ -1009,7 +1011,7 @@ fn solve<T>(
         solved.gained = world.gain(
             &mut analysis,
             [owned, owned_again],
-            &solved.traced,
+            &mut solved.traced,
             sites,
             &mut stop,
         )?;
@@ -1040,16 +1042,20 @@ fn solve<T>(
     };
     for (at, &(site, _)) in solved.traced.sites.iter().enumerate() {
         let place = solved.place(at);
-        if let Some(cause) = place.stopped() {
+        let fixed = |cause: &Exhaustion| is_fixed(*cause);
+        if let Some(cause) = place.stopped().filter(|cause| !fixed(cause)) {
             report.incomplete.add(site, cause);
         }
-        if let Some(cause) = place.unread {
+        if let Some(cause) = place.unread.filter(|cause| !fixed(cause)) {
             report.unread.add(site, cause);
         }
-        if let Some(cause) = entered::unread(place.entry) {
+        let entry = entered::unread(place.entry);
+        if let Some(cause) = entry.filter(|cause| !fixed(cause)) {
             report.unentered.add(site, cause);
         }
-        if let Some(cause) = place.limit() {
+        let causes = [place.stopped(), place.unread, entry];
+        let limit = || causes.into_iter().flatten().find(fixed);
+        if let Some(cause) = place.limit().or_else(limit) {
             report.limited.add(site, cause);
         }
     }

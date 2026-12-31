@@ -82,7 +82,7 @@ use super::body::{
 };
 use super::constructor::ConstructorFrame;
 use super::handlers::gives_frame_pointer;
-use super::linked_frame::{Walk, cut_by_quota, cut_by_reach, may_link, returns_linked};
+use super::linked_frame::{Walk, cut_before_jumps, cut_by_quota, may_link, returns_linked};
 use super::managed::managed;
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::signature::constructed_class;
@@ -698,11 +698,7 @@ fn read_what_it_leaves<'a>(
     let body = read_body(budget, image, flow)?;
     // the part that is not read may do anything to the caller
     if let Err(BodyRefusal::NotExact(_)) = body {
-        let cut = match cut_by_quota(flow) {
-            Some(cut) => Some(cut),
-            None => cut_by_reach(budget, flow)?,
-        };
-        if let Some(cut) = cut {
+        if let Some(cut) = cut_before_jumps(budget, flow)? {
             return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut))));
         }
         // nothing is asked of a function that calls one that returns with a frame linked
@@ -1327,7 +1323,7 @@ impl EffectCache {
             read: None,
             flow: Some(effect.links_frame),
         };
-        if cut_by_quota(flow).is_none()
+        if cut_by_quota(budget, flow)?.is_none()
             && let Err(exhaustion) = self.keep_link(rva, told, budget)
         {
             return Ok(Err(exhaustion));
@@ -1618,7 +1614,7 @@ impl EffectCache {
         self.stats.flow_work += budget.session_work() - work;
         let flow = flow?;
         let linked = self.search_link(budget, image, flow)?;
-        if let Some(resource) = cut_by_quota(flow).filter(|_| !linked) {
+        if !linked && let Some(resource) = cut_by_quota(budget, flow)? {
             return Ok(Err(Exhaustion::Cfg(resource)));
         }
         let told = Link {

@@ -6,7 +6,7 @@
 //! reading of each start apart, by the same rules of exactness and exclusion.
 
 use super::{
-    AddressClaim, ClaimQuery, Evidence, Says, SiteAxis, SiteLevel, cut_cause, decide, exact,
+    AddressClaim, ClaimQuery, Evidence, Says, SiteAxis, SiteLevel, budget_cause, decide, exact,
     excludes,
 };
 use crate::Va;
@@ -41,6 +41,9 @@ pub struct Holder {
     /// The quota or the fixed limit of a flow that weakened this one, which could be
     /// exact and say something else without it.
     pub weakened: Option<Exhaustion>,
+    /// Something in the code keeps the flow from being exact as well, whatever the
+    /// fixed limit in `weakened` is.
+    pub besides: bool,
 }
 
 /// The readings of the starts that a claim of the address examines, the
@@ -143,7 +146,9 @@ impl ClaimQuery for HolderQuery {
             *slot = Some(Holder {
                 start: candidate.start.va,
                 reading,
-                weakened: cut_cause(via.status, via.overlap_resolution),
+                weakened: budget_cause(via.status, via.overlap_resolution)
+                    .or(candidate.cut.map(Exhaustion::Cfg)),
+                besides: candidate.besides,
             });
         }
         AddressClaim {
@@ -152,6 +157,8 @@ impl ClaimQuery for HolderQuery {
             refusal: claim.refusal,
             weakened: claim.weakened,
             extendable: claim.extendable,
+            limit: claim.limit,
+            cut: claim.cut,
         }
     }
 }

@@ -4,10 +4,14 @@
 //! an extended flow, on the shapes that compilers write and on programs made
 //! to break the proof.
 
+use bpl_xref::analysis::Analysis;
+use bpl_xref::case::{CaseOutcome, run_case};
 use bpl_xref::cfg::{
-    BasicBlock, CfgBudget, CfgLimits, DataKind, EDGE_TABLE_CASE, ExtensionStats, Flow, FlowCache,
-    FlowOptions, FlowStatus, JumpTable, PartialReason, RegionBound, Unfollowed,
+    BasicBlock, CfgBudget, CfgLimits, CfgResource, DataKind, EDGE_TABLE_CASE, ExtensionStats, Flow,
+    FlowCache, FlowOptions, FlowStatus, JumpTable, PartialReason, RegionBound, Unfollowed,
+    UnresolvedReason,
 };
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 #[path = "support/exception_images.rs"]
@@ -34,6 +38,10 @@ struct Out {
     data: Vec<(u32, u32)>,
     /// Where the blocks start in the flow that a refused extension followed.
     followed: Vec<u32>,
+    /// The limit that the extension came to.
+    limit: Option<CfgResource>,
+    /// The jumps of the tables refused for their bound.
+    without: Vec<u32>,
     stats: ExtensionStats,
 }
 
@@ -139,9 +147,23 @@ fn flows_with(
                 .map(|range| (range.start_rva, range.len))
                 .collect(),
             followed,
+            limit: None,
+            without: flow
+                .unresolved
+                .iter()
+                .filter(|edge| {
+                    matches!(
+                        edge.reason,
+                        UnresolvedReason::JumpTableNoBound
+                            | UnresolvedReason::JumpTableAmbiguousBound
+                    )
+                })
+                .map(|edge| edge.site_rva)
+                .collect(),
             stats: ExtensionStats::default(),
         };
         out.stats = cache.stats.extensions;
+        out.limit = cache.extension_limit();
         // A region needs every way into its jump. Of what a flow does not
         // follow, only another function that it jumps to is taken not to come
         // back into it.
@@ -323,13 +345,55 @@ fn shifted(prologue: &dyn Fn(&mut Text), extra: &[u8]) -> Out {
     flow(&image(&text, None))
 }
 
+/// Refused for what the code does, and not by a limit.
 fn refused(out: &Out) {
+    assert_eq!(out.limit, None);
     assert!(out.tables.is_empty(), "{out:?}");
     assert!(!out.exhaustive);
     assert_eq!(
         out.status,
         FlowStatus::Partial(PartialReason::UnresolvedTarget)
     );
+}
+
+/// The image with a function at 0x1ff0 that calls the one at 0x1000.
+fn called(data: &[u8]) -> Vec<u8> {
+    let mut data = data.to_vec();
+    let call = [0x55, 0x8b, 0xec, 0xe8, 0x08, 0xf0, 0xff, 0xff, 0x5d, 0xc3];
+    data[HEADERS + 0xff0..][..call.len()].copy_from_slice(&call);
+    data
+}
+
+/// The flow at 0x1000 of an image that only `limit` leaves without its tables.
+/// The next request knows it too, and `case` names it for each of the jumps.
+fn limited(data: &[u8], limit: CfgResource) {
+    let data = called(data);
+    let outs = flows_with(&data, &[0x1000; 2], None, FlowOptions::EXTENDED);
+    for out in &outs {
+        assert_eq!((out.stats.accepted, out.limit), (0, Some(limit)));
+    }
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let sites: Vec<(String, Va)> = outs[0]
+        .without
+        .iter()
+        .map(|&site| Va(u64::from(BASE + site)))
+        .map(|site| (format!("{:x}", site.0), site))
+        .collect();
+    assert!(!sites.is_empty());
+    let mut text = Vec::new();
+    let report = run_case(&mut text, &mut analysis, &sites).unwrap();
+    let cause = Exhaustion::Cfg(limit);
+    for outcome in report.outcomes() {
+        assert_eq!(outcome, &CaseOutcome::NotAnalyzed(cause));
+    }
+    assert_eq!(report.not_analyzed, sites.len() as u64);
+    assert_eq!(report.stopped_at, Some((sites[0].1, cause)));
+    let line =
+        |(argument, _): &(String, Va)| format!("{argument}: not analyzed (limit {limit:?})\n");
+    let lines: String = sites.iter().map(line).collect();
+    assert_eq!(String::from_utf8(text).unwrap(), lines);
 }
 
 #[test]
@@ -598,11 +662,11 @@ fn a_region_that_does_not_fit_is_refused_and_not_cut() {
         text.at(0x1070, &[0xc3]);
         let cases = bodies(&mut text, 0x10a0, 6);
         text.table(0x1080, &cases);
-        flow(&image(&text, None))
+        image(&text, None)
     };
     // A region has at most 32 instructions, and four are not a `nop`.
-    assert_eq!(shape(28).only(), (0, 6, 1));
-    refused(&shape(29));
+    assert_eq!(flow(&shape(28)).only(), (0, 6, 1));
+    limited(&shape(29), CfgResource::BoundSearch);
 }
 
 #[test]
@@ -624,11 +688,11 @@ fn a_look_that_runs_out_of_states_gives_nothing() {
         text.table_jump(pc, 0x8d, 0x1080);
         let cases = bodies(&mut text, 0x10a0, 2);
         text.table(0x1080, &cases);
-        flow(&image(&text, None))
+        image(&text, None)
     };
     // A look keeps at most 128 states, and each test splits the ones of edx.
-    assert_eq!(shape(6).only(), (0, 2, 0));
-    refused(&shape(7));
+    assert_eq!(flow(&shape(6)).only(), (0, 2, 0));
+    limited(&shape(7), CfgResource::BoundSearch);
 }
 
 #[test]
@@ -659,14 +723,14 @@ fn a_search_that_runs_out_of_steps_gives_nothing() {
         let mut cases = [split + 9; 6];
         cases[5] = 0x1070;
         text.table(0x1080, &cases);
-        flow(&image(&text, None))
+        image(&text, None)
     };
     // The constants go around the loop first, in every region that ends at a
     // `nop`, and then the free value asks for one more instruction. All the
     // regions of a site have 1,024 steps, which are fewer units here than the
     // site may do.
-    assert_eq!(shape(16).only(), (1, 6, 1));
-    refused(&shape(17));
+    assert_eq!(flow(&shape(16)).only(), (1, 6, 1));
+    limited(&shape(17), CfgResource::BoundSearch);
 }
 
 #[test]
@@ -723,15 +787,193 @@ fn a_search_with_too_many_holes_in_its_values_ends_there() {
             .map(|value| if value < turns { l } else { x })
             .collect();
         text.table(0x1100, &cases);
-        flow(&image(&text, None))
+        image(&text, None)
     };
     // The jump to J brings 2 to 272, and does not go on after L. The other way
     // is followed first, with 12, 14, 16, 18, 20 and 22, and twelve more at
     // each turn. Here it ends with 266, the last of 128 runs, and the jump
     // fills the holes.
-    assert_eq!(shape(256).only(), (2, 271, 1));
+    assert_eq!(flow(&shape(256)).only(), (2, 271, 1));
     // With one case more it brings 268 too.
-    refused(&shape(257));
+    limited(&shape(257), CfgResource::BoundSearch);
+}
+
+#[test]
+fn a_path_with_one_test_more_than_it_remembers_ends_the_search() {
+    // `cmp eax, 5 / ja X`, tests of a field one bit narrower each and
+    // `jmp J / J: jmp [eax*4+T]`
+    let shape = |tests: u32| {
+        let mut text = Text::new();
+        text.at(0x1000, &[0x83, 0xf8, 0x05]);
+        text.short(0x1003, 0x77, 0x1080);
+        let mut pc = 0x1005;
+        for field in 1..tests {
+            // and eax, 0x7fffffff.. / cmp eax, 0x100000 / ja X
+            text.at(pc, &[0x25]);
+            text.dword(pc + 1, u32::MAX >> field);
+            text.at(pc + 5, &[0x3d, 0x00, 0x00, 0x10, 0x00]);
+            text.short(pc + 10, 0x77, 0x1080);
+            pc += 12;
+        }
+        text.short(pc, 0xeb, pc + 2);
+        text.table_jump(pc + 2, 0x85, 0x10a0);
+        text.at(0x1080, &[0xc3]);
+        let cases = bodies(&mut text, 0x10c0, 6);
+        text.table(0x10a0, &cases);
+        image(&text, None)
+    };
+    let out = flow(&shape(8));
+    assert_eq!((out.limit, out.only()), (None, (0, 6, 1)));
+    limited(&shape(9), CfgResource::BoundSearch);
+}
+
+#[test]
+fn a_table_with_more_entries_than_one_may_have_names_that_limit() {
+    // `cmp eax, n / ja X` and the jump right after it or behind a `jmp`
+    let shape = |last: u32, apart: bool| {
+        let mut text = Text::new();
+        text.at(0x1000, &[0x3d]);
+        text.dword(0x1001, last);
+        text.short(0x1005, 0x77, 0x1030);
+        text.short(0x1007, 0xeb, 0x1009);
+        text.table_jump(if apart { 0x1009 } else { 0x1007 }, 0x85, 0x1040);
+        text.at(0x1030, &[0xc3]);
+        image(&text, None)
+    };
+    // With 4,096 entries the table does not fit the file.
+    for (entries, limit) in [(4_096, None), (4_097, Some(CfgResource::TableEntries))] {
+        assert_eq!(flow(&shape(entries - 1, true)).limit, limit);
+    }
+    limited(&shape(4_096, true), CfgResource::TableEntries);
+    // No table has entries for these values.
+    refused(&flow(&shape(0x7fff_ffff, true)));
+    // The flow says it of the chain by itself, and has nothing to extend.
+    let out = flow(&shape(4_096, false));
+    assert_eq!((out.limit, out.tried()), (None, 0));
+}
+
+#[test]
+fn a_search_that_runs_out_of_work_says_so() {
+    // The search of one jump, and the ones of all the jumps of a flow.
+    for sites in [1, 60] {
+        limited(&behind_a_table(100, sites, 12), CfgResource::BoundSearch);
+    }
+}
+
+#[test]
+fn a_table_that_alternates_more_ways_than_the_states_names_that_limit() {
+    limited(&behind_a_table(256, 1, 0), CfgResource::BoundSearch);
+}
+
+#[test]
+fn a_jump_with_more_ways_in_than_a_region_has_names_that_limit() {
+    let shape = |ways: u32| {
+        let mut text = Text::new();
+        // `cmp ecx, 1 / ja X / test edx, edx / as many jz J / X: ret / J: jmp [ecx*4+T]`
+        let (x, jump) = (0x1007 + 6 * ways, 0x1100);
+        text.at(0x1000, &[0x83, 0xf9, 0x01, 0x0f, 0x87]);
+        text.dword(0x1005, x + 4 - 0x1009);
+        text.at(0x1009, &[0x85, 0xd2]);
+        for way in 0..ways {
+            let pc = 0x100b + 6 * way;
+            text.at(pc, &[0x0f, 0x84]);
+            text.dword(pc + 2, jump - pc - 6);
+        }
+        text.at(x + 4, &[0xc3]);
+        text.table_jump(jump, 0x8d, 0x1140);
+        let cases = bodies(&mut text, 0x1180, 2);
+        text.table(0x1140, &cases);
+        image(&text, None)
+    };
+    refused(&flow(&shape(4)));
+    limited(&shape(33), CfgResource::BoundSearch);
+}
+
+#[test]
+fn a_mask_with_the_entry_past_the_chain_names_that_limit() {
+    let shape = |nops: usize| {
+        let mut text = Text::new();
+        text.at(0x1000, &vec![0x90; nops]);
+        let pc = 0x1000 + nops as u32;
+        // and eax, 1 / jmp [eax*4+T]
+        text.at(pc, &[0x83, 0xe0, 0x01]);
+        text.table_jump(pc + 3, 0x85, 0x1040);
+        let cases = bodies(&mut text, 0x1080, 2);
+        text.table(0x1040, &cases);
+        image(&text, None)
+    };
+    // The mask and the jump are two of the 32.
+    assert_eq!(flow(&shape(30)).only(), (0, 2, 0));
+    limited(&shape(31), CfgResource::BoundSearch);
+}
+
+/// The search over every path ends at a load of the selector for what it is.
+/// The chain goes on over an index table, and only its own limit ends it.
+#[test]
+fn a_chain_with_an_index_table_past_its_limit_names_it() {
+    let shape = |nops: usize| {
+        let mut text = Text::new();
+        // cmp eax, 1 / ja X / nops / movzx eax, byte [eax+I] / jmp [eax*4+T]
+        text.at(0x1000, &[0x83, 0xf8, 0x01]);
+        text.short(0x1003, 0x77, 0x1050);
+        text.at(0x1005, &vec![0x90; nops]);
+        let pc = 0x1005 + nops as u32;
+        text.at(pc, &[0x0f, 0xb6, 0x80]);
+        text.dword(pc + 3, BASE + 0x1060);
+        text.table_jump(pc + 7, 0x85, 0x1040);
+        text.at(0x1050, &[0xc3]);
+        text.at(0x1060, &[0x01, 0x00]);
+        let cases = bodies(&mut text, 0x1080, 2);
+        text.table(0x1040, &cases);
+        image(&text, None)
+    };
+    // The comparison, its branch, the load and the jump are four of the 32.
+    assert_eq!(flow(&shape(28)).only(), (0, 2, 0));
+    limited(&shape(29), CfgResource::BoundSearch);
+}
+
+/// The same above a mask, where only the chain goes on over an instruction that
+/// gives the control to other code.
+#[test]
+fn a_mask_with_the_entry_past_the_chain_alone_names_its_limit() {
+    let shape = |nops: usize| {
+        let mut text = Text::new();
+        text.at(0x1000, &vec![0x90; nops]);
+        let pc = 0x1000 + nops as u32;
+        // hlt / and eax, 1 / jmp [eax*4+T]
+        text.at(pc, &[0xf4, 0x83, 0xe0, 0x01]);
+        text.table_jump(pc + 4, 0x85, 0x1040);
+        let cases = bodies(&mut text, 0x1080, 2);
+        text.table(0x1040, &cases);
+        image(&text, None)
+    };
+    assert_eq!(flow(&shape(29)).only(), (0, 2, 0));
+    limited(&shape(30), CfgResource::BoundSearch);
+}
+
+/// The table behind another one is only in the extended flow.
+#[test]
+fn a_table_above_the_entries_behind_another_one_names_that_limit() {
+    let shape = |last: u32| {
+        let mut text = Text::new();
+        // `cmp ecx, 1 / ja X / jmp N / N: jmp [ecx*4+T]`
+        text.at(0x1000, &[0x83, 0xf9, 0x01]);
+        text.short(0x1003, 0x77, 0x1030);
+        text.short(0x1005, 0xeb, 0x1007);
+        text.table_jump(0x1007, 0x8d, 0x1040);
+        text.at(0x1030, &[0xc3]);
+        text.table(0x1040, &[0x1030, 0x1050]);
+        // cmp edx, last / ja X / jmp [edx*4+T]
+        text.at(0x1050, &[0x81, 0xfa]);
+        text.dword(0x1052, last);
+        text.short(0x1056, 0x77, 0x1030);
+        text.table_jump(0x1058, 0x95, 0x1080);
+        text.table(0x1080, &[0x1030, 0x1030]);
+        image(&text, None)
+    };
+    let out = flow(&shape(1));
+    assert_eq!((out.limit, out.tables.len(), out.regional()), (None, 2, 1));
+    limited(&shape(4_096), CfgResource::TableEntries);
 }
 
 #[test]
@@ -1382,19 +1624,19 @@ fn a_chain_of_tables_longer_than_the_rounds_refuses() {
             let next = if stage + 1 < stages { at + 0x20 } else { out };
             text.table(0x1800 + 8 * stage, &[next, out]);
         }
-        flow(&image(&text, None))
+        image(&text, None)
     };
     // The first phase takes two rounds of the sixteen, and the last one
     // finds the same tables again.
     for stages in 1..=13 {
-        let out = chain(stages);
+        let out = flow(&chain(stages));
         assert_eq!(out.tables.len(), stages as usize);
         assert!(out.exhaustive);
     }
     for stages in [14, 15, 20] {
-        let out = chain(stages);
-        refused(&out);
-        assert_eq!(out.stats.refused, 1);
+        let data = chain(stages);
+        assert_eq!(flow(&data).stats.refused, 1);
+        limited(&data, CfgResource::RecoveryRounds);
     }
 }
 
@@ -3104,7 +3346,7 @@ fn a_state_with_many_facts_pays_for_each_one() {
         assert_eq!(site.map(|table| table.bound), Some(3));
     }
     let work = [direct.stats.work, through.stats.work];
-    assert_eq!(work, [123_411, 71_357]);
+    assert_eq!(work, [123_562, 71_532]);
 }
 
 #[test]
@@ -3116,5 +3358,5 @@ fn the_work_of_an_extension_is_the_sum_of_what_its_parts_charge() {
         after_the_table(16, 3, 12).work,
         flow(&two_phases(0)).stats.work,
     ];
-    assert_eq!(sums, [7_588, 114_806, 8_066]);
+    assert_eq!(sums, [7_650, 114_952, 8_124]);
 }

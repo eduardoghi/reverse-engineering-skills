@@ -6,20 +6,36 @@
 //! map says which starts give its values and what they leave open.
 
 use bpl_xref::analysis::Analysis;
+use bpl_xref::callers::WayKind;
 use bpl_xref::case::{
-    CaseEvidence, CaseMap, CaseOutcome, CaseReport, FromBytes, StartValues, case_maps_with,
-    run_case, run_case_with,
+    CaseEvidence, CaseMap, CaseOptions, CaseOutcome, CaseReport, FromBytes, StartValues, Ways,
+    case_maps_with, run_case, run_case_with,
 };
 use bpl_xref::cfg::{
-    CfgBudget, CfgLimits, ExtensionStats, FlowCache, FlowOptions, FlowStatus, PartialReason,
-    Unfollowed, UnresolvedReason,
+    CfgBudget, CfgLimits, CfgResource, ExtensionStats, FlowCache, FlowOptions, FlowStatus,
+    PartialReason, Unfollowed, UnresolvedReason,
 };
 use bpl_xref::claim::{Gap, JumpSite, OwnerClaim, Unsettled};
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Va};
 
 #[path = "support/locate_images.rs"]
 mod locate_images;
+#[path = "support/ways_answers.rs"]
+mod ways_answers;
+#[path = "support/ways_text.rs"]
+mod ways_text;
 use locate_images::*;
+use ways_answers::as_searched;
+use ways_text::without_ways;
+
+/// With the second pass or without it.
+fn passes(again: bool) -> CaseOptions {
+    CaseOptions {
+        again,
+        ..CaseOptions::default()
+    }
+}
 
 fn va(rva: u32) -> Va {
     Va(BASE + u64::from(rva))
@@ -145,7 +161,8 @@ fn report(data: &[u8], sites: &[Va], again: bool, under: Under<'_>) -> Result<Ca
         }
         None => Analysis::new(&view, &mut budget),
     };
-    let report = case_maps_with(&mut analysis, sites, again).map_err(|error| error.to_string())?;
+    let report =
+        case_maps_with(&mut analysis, sites, passes(again)).map_err(|error| error.to_string())?;
     let mut missing: Vec<Va> = sites
         .iter()
         .zip(report.outcomes())
@@ -181,7 +198,7 @@ fn extended(data: &[u8], sites: &[Va]) -> (Vec<CaseOutcome>, ExtensionStats) {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    let report = case_maps_with(&mut analysis, sites, true).unwrap();
+    let report = case_maps_with(&mut analysis, sites, passes(true)).unwrap();
     let (_, cache) = analysis.session_stats().unwrap();
     (answers(&report), cache.extensions)
 }
@@ -196,7 +213,7 @@ fn printed(data: &[u8], sites: &[Va]) -> String {
         .collect();
     let mut out = Vec::new();
     run_case(&mut out, &mut analysis, &named).unwrap();
-    String::from_utf8(out).unwrap()
+    without_ways(&String::from_utf8(out).unwrap())
 }
 
 fn refused_bound(outcome: &CaseOutcome) -> bool {
@@ -237,8 +254,9 @@ fn a_refused_site_is_asked_again_and_gets_the_map_of_its_region() {
     let found = map(&second[0]);
     assert_eq!(found.evidence, CaseEvidence::Flow { start: va(0x1100) });
     assert_eq!((found.table, found.bound), (va(0x1120), FILL_ENTRIES));
-    // The claim and the answer ask the flow, and the cache keeps it.
-    assert_eq!((extensions.asked, extensions.accepted), (2, 1));
+    // The claim, the answer and the search for other ways in ask the flow, and
+    // the cache keeps it.
+    assert_eq!((extensions.asked, extensions.accepted), (3, 1));
 }
 
 #[test]
@@ -963,6 +981,132 @@ fn a_map_in_the_place_of_one_from_the_bytes_names_the_flow_that_gave_none() {
     assert_eq!(full(&data, &[site], true), first);
 }
 
+const SEARCH: Exhaustion = Exhaustion::Cfg(CfgResource::BoundSearch);
+
+/// An exported function at `start` whose table needs a region of one instruction
+/// more than the search follows. Its second case goes to `to`. Returns the jump.
+fn past_the_search(pe: &mut Pe, start: u32, to: u32) -> u32 {
+    pe.export("S", start);
+    // cmp ecx, 1 / ja X / jmp to the next / 29 nops / jmp [ecx*4+T]
+    pe.code(start, &[0x83, 0xf9, 0x01]);
+    short(pe, start + 3, 0x77, start + 0x70);
+    short(pe, start + 5, 0xeb, start + 7);
+    pe.code(start + 7, &[0x90; 29]);
+    table_jump(pe, start + 0x24, 0x8d, start + 0x60);
+    table(pe, start + 0x60, &[start + 0x70, start + 0x78]);
+    pe.code(start + 0x70, &[0xc3]);
+    near(pe, start + 0x78, to);
+    start + 0x24
+}
+
+/// A map read from the bytes stays when a limit refuses the extension of a flow
+/// that could reach its jump. It says so and counts.
+#[test]
+fn a_map_read_from_the_bytes_names_the_limit_that_kept_a_flow_from_answering() {
+    for beside in [false, true] {
+        let mut pe = Pe::new();
+        past_the_search(&mut pe, 0x1100, CHAIN);
+        pe.code(CHAIN, &[0x83, 0xf8, 0x03]);
+        short(&mut pe, CHAIN + 3, 0x77, CHAIN - 0x43);
+        returns(&mut pe, &[CHAIN - 0x43]);
+        eight_cases(&mut pe, CHAIN + 5);
+        if beside {
+            only_called(&mut pe, 0x1300);
+            pe.code(0x1300, &[0x55, 0x8b, 0xec]);
+            near(&mut pe, 0x1303, CHAIN + 5);
+        }
+        let (data, site) = (pe.build(), va(CHAIN + 5));
+        let first = full(&data, &[site], false).remove(0);
+        let report = report(&data, &[site], true, Under::default()).unwrap();
+        let kept = answers(&report).remove(0);
+        assert_eq!(map(&kept).slots, map(&first).slots);
+        let (counts, says) = if beside {
+            let FromBytes::NoMap { start, refusal, .. } = why(&first) else {
+                panic!("{first:?}");
+            };
+            let limit = Some(SEARCH);
+            let given = FromBytes::NoMap {
+                start,
+                refusal,
+                limit,
+            };
+            assert_eq!((start, why(&kept)), (va(0x1300), given));
+            assert_eq!(report.cut_short_at, Some((site, SEARCH)));
+            ((1, 0), "right before the jump) (limit BoundSearch)\n")
+        } else {
+            let FromBytes::Uncovered { nearest } = why(&first) else {
+                panic!("{first:?}");
+            };
+            let cause = SEARCH;
+            assert_eq!(why(&kept), FromBytes::Cut { cause, nearest });
+            assert_eq!(report.unchecked_cause, Some(SEARCH));
+            (
+                (0, 1),
+                "since the limit BoundSearch ended before the flow of a function could answer",
+            )
+        };
+        assert_eq!((report.cut_short, report.unchecked), counts);
+        assert_eq!(report.not_analyzed, 0);
+        let text = printed(&data, &[site]);
+        assert!(text.contains(says), "{text}");
+    }
+}
+
+/// A limit takes the place of a refusal that a bound could change, in the flow
+/// that it cut and near it, and of no other answer. It stops no other jump.
+#[test]
+fn a_limit_changes_only_the_answers_that_a_bound_could() {
+    let mut pe = Pe::new();
+    let cut = va(past_the_search(&mut pe, 0x1100, 0x1200));
+    // At 0x1200 a guarded jump through a table that no relocation names.
+    pe.code(0x1200, &[0x83, 0xf8, 0x02]);
+    short(&mut pe, 0x1203, 0x77, 0x1220);
+    pe.code(0x1205, &[0xff, 0x24, 0x85, 0x00, 0x00, 0x00, 0x70]);
+    pe.code(0x1220, &[0xc3]);
+    pe.export("Q", 0x1200);
+    // Two exported functions with a table of their own, one of them bounded.
+    pe.export("N", 0x1300).code(0x1300, &[0x55, 0x8b, 0xec]);
+    table_jump(&mut pe, 0x1303, 0x85, 0x1340);
+    pe.export("B", 0x1400);
+    let bounded = va(chain(&mut pe, 0x1400));
+    let data = pe.build();
+    let sites = [cut, va(0x1205), va(0x1303), bounded];
+    let given = full(&data, &sites, true);
+    assert_eq!(given[0], CaseOutcome::NotAnalyzed(SEARCH));
+    let first = full(&data, &sites, false);
+    assert!(refused_bound(&first[0]) && refused_bound(&first[2]));
+    let CaseOutcome::Refused { reason, .. } = given[1] else {
+        panic!("{:?} {:?}", given[1], first[1]);
+    };
+    assert_eq!(reason, UnresolvedReason::JumpTableUnrelocated);
+    assert_eq!(given[1], first[1]);
+    assert_eq!(given[2], CaseOutcome::NotAnalyzed(SEARCH));
+    assert_eq!(given[3], first[3]);
+    assert_eq!(map(&given[3]).bound, 3);
+}
+
+/// A table with too many entries is followed nowhere, so a jump near its flow may
+/// be behind it.
+#[test]
+fn a_table_above_the_entries_leaves_the_jumps_near_it_open() {
+    let answer = |last: u16| {
+        let mut pe = Pe::new();
+        // cmp ecx, last / ja X / jmp [ecx*4+T]
+        pe.export("S", 0x1100);
+        pe.code(0x1100, &[0x81, 0xf9])
+            .code(0x1102, &u32::from(last).to_le_bytes());
+        short(&mut pe, 0x1106, 0x77, 0x1170);
+        table_jump(&mut pe, 0x1108, 0x8d, 0x1160);
+        table(&mut pe, 0x1160, &[0x1170, 0x1170]);
+        returns(&mut pe, &[0x1170]);
+        table_jump(&mut pe, CHAIN, 0x85, CHAIN + 0x40);
+        full(&pe.build(), &[va(CHAIN)], true).remove(0)
+    };
+    assert_eq!(answer(1), CaseOutcome::NoBound);
+    let cause = Exhaustion::Cfg(CfgResource::TableEntries);
+    assert_eq!(answer(4_096), CaseOutcome::NotAnalyzed(cause));
+}
+
 /// The same with two flows that hold the jump. The first examination of it
 /// looks at the four nearest starts, `S` among them, and the second one finds
 /// the two that are only a prologue. The map of `S` names the one at the lowest
@@ -1076,7 +1220,7 @@ fn a_map_that_two_passes_could_not_answer_is_counted_once() {
                 parent: None,
             };
             let report = report(&data, &[site], true, under).unwrap();
-            let outcome = report.outcomes().next().unwrap();
+            let outcome = &as_searched(report.outcomes().next().unwrap(), &whole[0]);
             let kept = matches!(outcome, CaseOutcome::Map(_)) && outcome != &whole[0];
             assert_eq!(report.unchecked, u64::from(kept), "{value} {report:?}");
             if kept {
@@ -1257,6 +1401,7 @@ fn check(
 ) -> (usize, usize) {
     let (mut maps, mut lost) = (0, 0);
     for ((first, second), whole) in alone.iter().zip(both).zip(whole) {
+        let (first, second) = (&as_searched(first, whole), &as_searched(second, whole));
         // A map read from the bytes says when a quota kept another one from
         // its place.
         let kept = without_the_quota(second);
@@ -1305,7 +1450,8 @@ fn no_quota_of_the_session_turns_a_first_answer_into_another() {
                 .find(|&value| answers(&run(true, value)) == whole)
                 .expect(name);
             let (mut maps, mut lost) = (0, 0);
-            for value in (0..=enough).step_by((enough / 160).max(1) as usize) {
+            let step = (enough / 160).max(1) as usize;
+            for value in (0..enough).step_by(step).chain([enough]) {
                 let [alone, both] = [false, true].map(|again| run(again, value));
                 let [first, second] = [&alone, &both].map(answers);
                 let context = format!("{name} = {value}");
@@ -1359,12 +1505,12 @@ fn blocks(
             let spare = analysis.budget().remaining_work() - work;
             analysis.budget().work(spare)?;
         }
-        run_case_with(&mut out, &mut analysis, &named, again)?;
+        run_case_with(&mut out, &mut analysis, &named, passes(again))?;
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     let error = run().err().map(|error| error.to_string());
     let mut blocks: Vec<String> = Vec::new();
-    for line in String::from_utf8(out).unwrap().lines() {
+    for line in without_ways(&String::from_utf8(out).unwrap()).lines() {
         match blocks.last_mut() {
             Some(last) if line.starts_with("    ") => {
                 last.push('\n');
@@ -1386,7 +1532,7 @@ fn spent(data: &[u8], sites: &[Va], again: bool) -> (u64, u64) {
     let before = analysis.budget().used().work;
     let named: Vec<(String, Va)> = sites.iter().map(|&site| (String::new(), site)).collect();
     let mut out = Vec::new();
-    run_case_with(&mut out, &mut analysis, &named, again).unwrap();
+    run_case_with(&mut out, &mut analysis, &named, passes(again)).unwrap();
     drop(analysis);
     (budget.used().work - before, budget.used().memory_bytes)
 }
@@ -1398,7 +1544,7 @@ fn text_work(data: &[u8], sites: &[Va], again: bool) -> u64 {
     let mut analysis = Analysis::new(&view, &mut budget);
     analysis.prepare_locator().unwrap();
     let before = analysis.budget().used().work;
-    case_maps_with(&mut analysis, sites, again).unwrap();
+    case_maps_with(&mut analysis, sites, passes(again)).unwrap();
     let answers = analysis.budget().used().work - before;
     spent(data, sites, again).0 - answers
 }
@@ -1617,8 +1763,9 @@ fn the_order_of_the_passes_holds_inside_one_call_and_not_across_calls() {
         let mut limits = CfgLimits::for_budget(&budget, u64::from(view.image_size()));
         limits.session_work = value;
         let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
-        [refused, exact]
-            .map(|site| answers(&case_maps_with(&mut analysis, &[site], again).unwrap()).remove(0))
+        [refused, exact].map(|site| {
+            answers(&case_maps_with(&mut analysis, &[site], passes(again)).unwrap()).remove(0)
+        })
     };
     let mut lost = 0;
     for value in (0..60_000).step_by(101) {
@@ -1878,10 +2025,12 @@ enum Third {
     /// An exported function whose first instruction has the bytes of the jump
     /// inside it, and whose flow is not exact.
     Astride,
-    /// A function that brings any value by a case of a table of its own. The
-    /// jump has no bound there, so its extension is refused. When only a call
-    /// tells about it, four other functions lie before the jump.
+    /// A function that brings any value by a `jmp` in a case of a table of its
+    /// own. The jump has no bound there, so its extension is refused. When only
+    /// a call tells about it, four other functions lie before the jump.
     Refused(Told),
+    /// [`Third::Refused`] with the shared jump itself as the case.
+    Tabled(Told),
 }
 
 /// A jump at 0x1407 with six entries. `Zero`, exported at 0x1100, enters it
@@ -1918,13 +2067,18 @@ fn shared_field(third: Third) -> (Vec<u8>, Va) {
             pe.export("Other", 0x1406).code(0x1406, &[0xb8]);
             pe.code(0x140e, &[0xc3, 0xff, 0xe0]);
         }
-        Third::Refused(told) => {
+        Third::Refused(told) | Third::Tabled(told) => {
             tell(&mut pe, told, "Case", 0x1300);
             if told == Told::Call {
                 four_starts(&mut pe, 0x1390);
             }
             returns(&mut pe, &[0x1350]);
-            fill(&mut pe, 0x1300, &[0x1350, jump]);
+            let case = match third {
+                Third::Tabled(_) => jump,
+                _ => 0x1360,
+            };
+            near(&mut pe, 0x1360, jump);
+            fill(&mut pe, 0x1300, &[0x1350, case]);
         }
     }
     table_jump(&mut pe, jump, 0x85, 0x1440);
@@ -2153,7 +2307,7 @@ fn a_refused_extension_that_holds_the_jump_is_a_doubt_and_no_values() {
         let view = PeView::parse(&data, &mut budget).unwrap();
         let mut analysis = Analysis::new(&view, &mut budget);
         for _ in 0..2 {
-            let report = case_maps_with(&mut analysis, &[site], true).unwrap();
+            let report = case_maps_with(&mut analysis, &[site], passes(true)).unwrap();
             assert_eq!(answers(&report), second);
         }
         // No quota takes the doubt away.
@@ -2164,6 +2318,7 @@ fn a_refused_extension_that_holds_the_jump_is_a_doubt_and_no_values() {
                 parent: None,
             };
             let answer = &answers(&report(&data, &[site], true, under).unwrap())[0];
+            let answer = &as_searched(answer, &second[0]);
             assert!(
                 answer == &second[0]
                     || matches!(answer, CaseOutcome::NotAnalyzed(_))
@@ -2200,6 +2355,19 @@ fn a_refused_extension_that_holds_the_jump_is_a_doubt_and_no_values() {
             usize::from(told == Told::Call),
             "{text}"
         );
+        // The table of that start has the address of the shared jump, which shows
+        // that other values get there.
+        let (data, site) = shared_field(Third::Tabled(told));
+        let entered = full(&data, &[site], true).remove(0);
+        let CaseOutcome::Entered {
+            ways: Ways::Shown(way),
+            ..
+        } = entered
+        else {
+            panic!("{told:?} {entered:?}");
+        };
+        let expected = (site, WayKind::Pointed, Some(va(0x1324)), true);
+        assert_eq!((way.at, way.kind, way.from, way.confirmed), expected);
     }
 }
 
@@ -2250,7 +2418,7 @@ fn what_a_refused_extension_holds_is_read_only_when_it_is_paid() {
     );
     // The sum has the reading of the 513 jumps for the 64 addresses, so it
     // changes when that is not paid.
-    assert_eq!(spent, 176_543);
+    assert_eq!(spent, 176_738);
     // The end of the refused flow keeps aside more than that reading costs, so
     // the least quota that lets the extension end pays for it too. A smaller one
     // is named.
@@ -2286,9 +2454,10 @@ fn a_quota_between_the_starts_of_a_jump_gives_no_map_of_some_of_them() {
             session: Some(&set),
             parent: None,
         };
-        answers(&report(&data, &[site], true, under).unwrap()).remove(0)
+        let answer = answers(&report(&data, &[site], true, under).unwrap()).remove(0);
+        as_searched(&answer, &whole[0])
     };
-    // The readings are the last work of the session.
+    // Only the search for other ways in comes after the readings.
     let needed = (0..400_000u64)
         .step_by(500)
         .find(|&value| answer(value) == whole[0])

@@ -485,7 +485,8 @@ fn answer(
             if report.not_analyzed > 0 {
                 let _ = writeln!(notices, "{} not analyzed", report.not_analyzed);
             }
-            let parts = report.not_analyzed + report.unchecked + report.cut_short;
+            let parts =
+                report.not_analyzed + report.unchecked + report.cut_short + report.unsearched;
             missing(notices, parts > 0);
         }
         Command::Fingerprint => {

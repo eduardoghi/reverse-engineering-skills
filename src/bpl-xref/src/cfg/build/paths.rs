@@ -380,6 +380,8 @@ pub enum When {
     /// they are of another register than the one that the branches tested.
     Above,
     Unknown,
+    /// The state has no room for one more test ([`MAX_FACTS`]).
+    Full,
 }
 
 impl State {
@@ -603,7 +605,7 @@ impl State {
                 if value.key.bits != 0 {
                     let key = value.key;
                     if !state.facts.set(value.register, Fact { key, arc }) {
-                        return When::Unknown;
+                        return When::Full;
                     }
                     let Some((_, left)) = state.narrowed() else {
                         return When::Unknown;
@@ -693,6 +695,24 @@ pub enum Step {
     /// As [`When::Above`].
     Above,
     Unknown,
+    /// A ceiling ended the step.
+    Ended(Ceiling),
+}
+
+/// What a search may have too many of, or too much. A higher ceiling could give
+/// the bound that this one refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ceiling {
+    /// [`Limits::nodes`], or as many ways into one node.
+    Nodes,
+    Steps,
+    States,
+    Runs,
+    Entries,
+    /// [`MAX_FACTS`].
+    Facts,
+    /// What the host pays ([`Host::pay`]).
+    Work,
 }
 
 /// Work that the search pays before doing it.
@@ -710,6 +730,9 @@ pub enum Work {
 /// The flow and the machine, given by the caller.
 pub trait Host {
     type Stop;
+    /// The search ended without a bound at `ceiling`. The host calls it itself for
+    /// what it refuses to pay or to list.
+    fn ended(&mut self, ceiling: Ceiling);
     /// Who enters `node`, asked once, when it joins the region. `None` when
     /// the region may not do more.
     fn entry(&mut self, node: u32) -> Result<Option<Entry>, Self::Stop>;
@@ -718,7 +741,7 @@ pub trait Host {
     fn predecessors(&mut self, node: u32, most: usize) -> Result<Option<Vec<u32>>, Self::Stop>;
     /// Runs one step already paid. The edges on which no path of `region`
     /// goes on may be left out, and more than `room` edges are
-    /// [`Step::Unknown`].
+    /// [`Ceiling::States`].
     fn step(
         &mut self,
         node: u32,
@@ -730,7 +753,8 @@ pub trait Host {
     fn pay(&mut self, work: Work) -> Result<bool, Self::Stop>;
 }
 
-/// Ceilings of the search for one site. Reaching one refuses the bound.
+/// Ceilings of the search for one site. Reaching one refuses the bound, and the
+/// host is told which ([`Host::ended`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub nodes: usize,
@@ -750,6 +774,9 @@ pub struct Bound {
     pub values: Arc,
     /// Sorted.
     pub nodes: Vec<u32>,
+    /// Those of the nodes where any value of the register gives these ones,
+    /// sorted.
+    pub cut: Vec<u32>,
     /// Steps of every look at every region of the site.
     pub steps: usize,
     /// Most states kept for one region.
@@ -760,7 +787,10 @@ enum Look {
     Enough,
     /// The predecessors of the cut node are needed.
     More,
-    Refuse,
+    /// They are needed because a path gives more values than a table may have.
+    TooMany,
+    /// By the ceiling, when there is one.
+    Refuse(Option<Ceiling>),
 }
 
 /// What a search may still use.
@@ -776,6 +806,24 @@ pub fn bound<H: Host>(
     selector: u8,
     width: Width,
     limits: Limits,
+) -> Result<Option<Bound>, H::Stop> {
+    let mut too_many = false;
+    let bound = search(host, site, selector, width, limits, &mut too_many)?;
+    if bound.is_none() && too_many {
+        host.ended(Ceiling::Entries);
+    }
+    Ok(bound)
+}
+
+/// [`bound`]. `too_many` is set when some path gives more values than a table
+/// may have.
+fn search<H: Host>(
+    host: &mut H,
+    site: u32,
+    selector: u8,
+    width: Width,
+    limits: Limits,
+    too_many: &mut bool,
 ) -> Result<Option<Bound>, H::Stop> {
     let Some(entry) = host.entry(site)? else {
         return Ok(None);
@@ -804,7 +852,16 @@ pub fn bound<H: Host>(
             match region.look(host, start, &mut left, &mut seen, &mut found)? {
                 Look::Enough => {}
                 Look::More => open.push(start),
-                Look::Refuse => return Ok(None),
+                Look::TooMany => {
+                    *too_many = true;
+                    open.push(start);
+                }
+                Look::Refuse(ceiling) => {
+                    if let Some(ceiling) = ceiling {
+                        host.ended(ceiling);
+                    }
+                    return Ok(None);
+                }
             }
         }
         most = most.max(limits.states - left.states);
@@ -812,9 +869,14 @@ pub fn bound<H: Host>(
             let Some(values) = found.one_arc(width) else {
                 return Ok(None);
             };
-            return Ok((values.len <= limits.entries).then(|| Bound {
+            if values.len > limits.entries {
+                *too_many = true;
+                return Ok(None);
+            }
+            return Ok(Some(Bound {
                 values,
                 nodes: nodes.iter().map(|&(node, _)| node).collect(),
+                cut,
                 steps: limits.steps - left.steps,
                 states: most,
             }));
@@ -835,6 +897,7 @@ pub fn bound<H: Host>(
                     continue;
                 };
                 if nodes.len() == limits.nodes {
+                    host.ended(Ceiling::Nodes);
                     return Ok(None);
                 }
                 let Some(entry) = host.entry(from)? else {
@@ -902,7 +965,7 @@ impl Region<'_> {
         found: &mut Runs,
     ) -> Result<Look, H::Stop> {
         if left.states == 0 {
-            return Ok(Look::Refuse);
+            return Ok(Look::Refuse(Some(Ceiling::States)));
         }
         left.states -= 1;
         seen.clear();
@@ -918,21 +981,25 @@ impl Region<'_> {
             let node = seen[at].node;
             if node == self.site {
                 if !host.pay(Work::Arrival(seen[at].state.facts()))? {
-                    return Ok(Look::Refuse);
+                    return Ok(Look::Refuse(None));
                 }
                 match self.arrive(&seen[at].state, found) {
                     Look::Enough => {}
                     other => return Ok(other),
                 }
             }
-            if left.steps == 0 || !host.pay(Work::Step)? {
-                return Ok(Look::Refuse);
+            if left.steps == 0 {
+                return Ok(Look::Refuse(Some(Ceiling::Steps)));
+            }
+            if !host.pay(Work::Step)? {
+                return Ok(Look::Refuse(None));
             }
             left.steps -= 1;
             let next = match host.step(node, &seen[at].state, self, left.states)? {
                 Step::Next(next) => next,
                 Step::Above => return Ok(Look::More),
-                Step::Unknown => return Ok(Look::Refuse),
+                Step::Unknown => return Ok(Look::Refuse(None)),
+                Step::Ended(ceiling) => return Ok(Look::Refuse(Some(ceiling))),
             };
             for (to, state) in next {
                 if !self.goes_on(to) {
@@ -941,7 +1008,7 @@ impl Region<'_> {
                 let position = self.nodes.partition_point(|&(node, _)| node < to);
                 let (last, count) = known[position];
                 if !host.pay(Work::Compare(count))? {
-                    return Ok(Look::Refuse);
+                    return Ok(Look::Refuse(None));
                 }
                 let mut other = last;
                 while let Some(at) = other
@@ -953,7 +1020,7 @@ impl Region<'_> {
                     continue;
                 }
                 if left.states == 0 {
-                    return Ok(Look::Refuse);
+                    return Ok(Look::Refuse(Some(Ceiling::States)));
                 }
                 left.states -= 1;
                 known[position] = (Some(seen.len()), count + 1);
@@ -972,22 +1039,32 @@ impl Region<'_> {
     /// path left at the site.
     fn arrive(&self, state: &State, found: &mut Runs) -> Look {
         let Content::Full(value) = state.registers[usize::from(self.selector)] else {
-            return Look::Refuse;
+            return Look::Refuse(None);
         };
         if state.tested_another(value) {
             return Look::More;
         }
         let Some(runs) = state.values(value) else {
-            return Look::Refuse;
+            return Look::Refuse(None);
         };
-        if runs.count() > self.limits.entries || self.reaches_top(value, &runs) {
+        if self.reaches_top(value, &runs) {
             return Look::More;
+        }
+        let count = runs.count();
+        if count > self.limits.entries {
+            // The addresses of four bytes of more entries than this do not fit
+            // in a word, so no table has them.
+            return if count <= self.width.size() / 4 {
+                Look::TooMany
+            } else {
+                Look::More
+            };
         }
         for (first, last) in runs.0 {
             found.add(first, last);
         }
         if found.0.len() > self.limits.runs {
-            return Look::Refuse;
+            return Look::Refuse(Some(Ceiling::Runs));
         }
         Look::Enough
     }

@@ -14,7 +14,7 @@ use iced_x86::{ConditionCode, FlowControl, Mnemonic};
 
 use super::budget::{FaultSite, LoanError, parent_resource};
 use super::*;
-use crate::claim::budget_cause;
+use crate::claim::{budget_cause, fixed_limit};
 use crate::code_index::{CodeIndex, StartEvidence};
 use crate::symbols::{ImportSlot, ImportTable};
 use crate::x86::{
@@ -39,7 +39,7 @@ mod work_tests;
 
 use address_map::AddressMap;
 use exceptions::{FramePoints, PointRole};
-pub(crate) use exceptions::{finally_body, is_finally_stub, opening_handler};
+pub(crate) use exceptions::{closes_a_frame, finally_body, is_finally_stub, opening_handler};
 use rounds::{Candidates, StructureState};
 use rtl::Mark;
 pub(crate) use rtl::routine_at;
@@ -287,7 +287,7 @@ struct Builder<'a, 'b, 'c> {
     end_rva: u32,
     /// The end comes from `max_span`, not from the section end.
     span_limited: bool,
-    /// Where the section of the start ends.
+    /// The end of the section, which no larger span gets past.
     section_end: u32,
     decoded: BTreeMap<u32, Decoded>,
     failed: BTreeMap<u32, Failure>,
@@ -307,12 +307,12 @@ struct Builder<'a, 'b, 'c> {
     structure_finish: (u64, u64),
     /// Recovery did not settle every recognized structure.
     unsettled: bool,
-    /// The first limit that the search for the bound of a table came to.
-    table_limit: Option<CfgResource>,
     /// Recovery already applied the final resolution.
     resolved: bool,
     /// The final resolution fell back to the greedy one.
     greedy: bool,
+    /// The repair rounds ended before the final resolution did.
+    unrepaired: bool,
     /// Exploration started from a structure target, so the explored set may
     /// hold candidates that only an abandoned structure reaches.
     structural_roots: bool,
@@ -321,6 +321,8 @@ struct Builder<'a, 'b, 'c> {
     /// Work that the regions of the flow may still do. Only the second phase
     /// of an extended flow has regions.
     region_work: Option<u64>,
+    /// The first limit that the search for the bound of a table came to.
+    table_limit: Option<CfgResource>,
     /// Why the second phase did not settle, which leaves the flow empty.
     withdrawn: Option<PartialReason>,
     /// Where an extended flow says how it ended and what its regions proved.
@@ -330,6 +332,8 @@ struct Builder<'a, 'b, 'c> {
     /// Push candidates examined for finally continuations.
     #[cfg(test)]
     continuation_probes: u64,
+    /// What `finish` puts in [`Flow::limit`].
+    limit: Option<CfgResource>,
     /// Asked to make room when the final transfer is refused.
     make_room: Option<MakeRoom<'b>>,
     budget: &'b mut CfgBudget<'c>,
@@ -442,20 +446,22 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             finish_temp: 0,
             overlap_seen: false,
             greedy: false,
+            unrepaired: false,
             structures: StructureState::default(),
             structure_finish: (0, 0),
             unsettled: false,
-            table_limit: None,
             resolved: false,
             structural_roots: false,
             candidates: Candidates::default(),
             region_work: None,
+            table_limit: None,
             withdrawn: None,
             extension: None,
             #[cfg(test)]
             reverse_pending: false,
             #[cfg(test)]
             continuation_probes: 0,
+            limit: None,
             make_room: None,
             budget,
         }
@@ -887,7 +893,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             budget: self.budget,
             temp_bytes: &mut self.temp_bytes,
         };
-        overlap::resolve(&input, &mut excluded, &mut reach, &mut host)?;
+        let resolved = overlap::resolve(&input, &mut excluded, &mut reach, &mut host)?;
+        self.unrepaired = resolved == overlap::Resolved::Unrepaired;
         let rejected = excluded.iter().filter(|&&value| value).count() as u64;
         self.temp_reserve(rejected.saturating_mul(REJECTED_BYTES))?;
         for index in 0..count {
@@ -1045,15 +1052,39 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             note_finish_loss(reason);
         }
         let mut flow = Flow::empty(key, FlowStatus::Partial(reason));
+        flow.limit = self.limit.or(flow.limit);
         flow.metrics = self.metrics;
         flow.overlap_resolution = self.overlap_resolution();
         self.decoded = BTreeMap::new();
         self.failed = BTreeMap::new();
         self.rejected = BTreeSet::new();
         self.structures = StructureState::default();
+        if let Some(extension) = self.extension.as_mut()
+            && !extension.limits.is_empty()
+        {
+            let bytes = Extension::limit_bytes(&extension.limits);
+            match self.budget.transfer_temp_to_retained(bytes) {
+                Ok(()) => self.temp_bytes -= bytes,
+                // Without them the refusal would blame the code.
+                Err(stop) => {
+                    extension.limits = Vec::new();
+                    flow.status = FlowStatus::Partial(resource_reason(stop));
+                }
+            }
+        }
         self.temp_release(self.temp_bytes);
         self.budget.end_finish();
         flow
+    }
+
+    /// Keeps the first reason in `status`, and the first limit that no budget changes
+    /// in [`Flow::limit`], also behind another reason.
+    fn mark_partial(&mut self, status: &mut FlowStatus, reason: PartialReason) {
+        let reason = FlowStatus::Partial(reason);
+        self.limit = self.limit.or(fixed_limit(reason));
+        if *status == FlowStatus::Complete {
+            *status = reason;
+        }
     }
 
     fn finish(mut self, key: FlowKey) -> Flow {
@@ -1074,10 +1105,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             Some(reason) => FlowStatus::Partial(reason),
             None => FlowStatus::Complete,
         };
+        self.limit = fixed_limit(status);
         let resolved = self.resolve_final();
         self.budget.release_work_reserve();
         match resolved {
-            Ok(Some(reason)) => mark_partial(&mut status, reason),
+            Ok(Some(reason)) => self.mark_partial(&mut status, reason),
             Ok(None) => {}
             Err(stop) => return self.empty_result(key, resource_reason(stop)),
         }
@@ -1088,8 +1120,14 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 kept.extend(self.decoded.keys());
             }
         });
+        // The rounds that were left could have kept more instructions, whatever
+        // else the flow lacks.
+        if self.unrepaired {
+            let limit = CfgResource::OverlapRepairs;
+            self.mark_partial(&mut status, PartialReason::Resource(limit));
+        }
         if self.unsettled {
-            mark_partial(
+            self.mark_partial(
                 &mut status,
                 PartialReason::Resource(CfgResource::RecoveryRounds),
             );
@@ -1233,7 +1271,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             note_finish_loss(reason);
         }
         if truncated_blocks {
-            mark_partial(
+            self.mark_partial(
                 &mut status,
                 block_failure.unwrap_or(PartialReason::Resource(CfgResource::Blocks)),
             );
@@ -1285,7 +1323,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         edge_failure = Some(resource_reason(stop));
                         break 'blocks;
                     }
-                    mark_partial(&mut status, PartialReason::StructuralConflict);
+                    self.mark_partial(&mut status, PartialReason::StructuralConflict);
                 }
                 if let Some(kind) = decoded.call_kind() {
                     if let Err(stop) = self.budget.charge_work(CALL_WORK, WorkKind::Construction) {
@@ -1349,7 +1387,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                                 edge_failure = Some(resource_reason(stop));
                                 break 'blocks;
                             }
-                            mark_partial(&mut status, partial);
+                            self.mark_partial(&mut status, partial);
                         }
                     }
                     Mark::NoReturn | Mark::FrameLink | Mark::FinallyReturn | Mark::None => {}
@@ -1386,7 +1424,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                             break 'blocks;
                         }
                         if let Some(partial) = partial {
-                            mark_partial(&mut status, partial);
+                            self.mark_partial(&mut status, partial);
                         }
                     }
                 }
@@ -1418,14 +1456,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     if last.inside {
                         // Its reference is already there.
                     } else if let Some(reason) = last.issue {
+                        let target = last.shown_target();
                         let edge = UnresolvedEdge {
                             site_rva: last_start,
-                            target_rva: last.shown_target().unwrap_or(0),
-                            target_known: last.shown_target().is_some(),
+                            target_rva: target.unwrap_or(0),
+                            target_known: target.is_some(),
                             reason,
-                            limit: last
-                                .shown_target()
-                                .and_then(|target| self.span_limit(target, reason)),
+                            limit: target.and_then(|target| self.span_limit(target, reason)),
                         };
                         if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
                             edge_failure = Some(resource_reason(stop));
@@ -1435,7 +1472,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                             reason,
                             UnresolvedReason::TargetFunction | UnresolvedReason::FarBranch
                         ) {
-                            mark_partial(&mut status, PartialReason::UnresolvedTarget);
+                            self.mark_partial(&mut status, PartialReason::UnresolvedTarget);
                         }
                     } else if let Some(target) = last.target {
                         add_spec(target, kind, condition);
@@ -1492,7 +1529,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     edge_failure = Some(resource_reason(stop));
                     break 'blocks;
                 }
-                mark_partial(&mut status, partial);
+                self.mark_partial(&mut status, partial);
             }
             let local_edges = &local_edges[..local_edge_count];
             let table_targets = self.table_targets(last_start, &last);
@@ -1515,7 +1552,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     edge_failure = Some(resource_reason(stop));
                     break 'blocks;
                 }
-                mark_partial(&mut status, partial);
+                self.mark_partial(&mut status, partial);
             }
             if last.mark == Mark::NoReturn {
                 block.flags |= BLOCK_NORETURN_CALL;
@@ -1571,7 +1608,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         edge_failure = Some(resource_reason(stop));
                         break 'blocks;
                     }
-                    mark_partial(&mut status, partial);
+                    self.mark_partial(&mut status, partial);
                 }
             }
             let all_edges = local_edges
@@ -1704,7 +1741,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             status = FlowStatus::Partial(PartialReason::StructuralConflict);
         }
         if normalized.deferred {
-            mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
+            self.mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
         }
 
         let descriptors = self.table_descriptors(&blocks, &block_index).and_then(
@@ -1736,6 +1773,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let mut flow = Flow {
             key,
             status,
+            limit: self.limit,
             blocks,
             edges: out_edges,
             calls,
@@ -1838,6 +1876,15 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             clear_to_empty(flow, reason);
         } else if !flow.exhaustive() {
             self.end_extension(Ended::Refused);
+        }
+    }
+
+    /// Keeps the first limit that no budget changes that the search for the bound
+    /// of a table comes to, for its record, and that the extension does.
+    fn come_to(&mut self, limit: CfgResource) {
+        self.table_limit.get_or_insert(limit);
+        if let Some(extension) = self.extension.as_mut() {
+            extension.limit.get_or_insert(limit);
         }
     }
 
@@ -2274,12 +2321,6 @@ thread_local! {
         const { std::cell::Cell::new((None, CfgResource::FlowWork, 0)) };
 }
 
-fn mark_partial(status: &mut FlowStatus, reason: PartialReason) {
-    if *status == FlowStatus::Complete {
-        *status = FlowStatus::Partial(reason);
-    }
-}
-
 fn resource_reason(stop: CfgStop) -> PartialReason {
     PartialReason::Resource(stop.resource())
 }
@@ -2437,7 +2478,9 @@ fn retained_with(flow: &Flow, bounds: &mut Vec<RegionBound>) -> u64 {
     if flow.blocks.is_empty() {
         *bounds = Vec::new();
     }
-    flow_retained_bytes(flow) + bounds.capacity() as u64 * size_of::<RegionBound>() as u64
+    flow_retained_bytes(flow)
+        + bounds.capacity() as u64 * size_of::<RegionBound>() as u64
+        + bounds.iter().map(RegionBound::held_bytes).sum::<u64>()
 }
 
 fn block_index_find(block_index: &[u32], target: u32) -> Option<usize> {
@@ -2639,6 +2682,18 @@ pub(crate) fn goes_on(flow: FlowControl) -> bool {
             | FlowControl::Next
             | FlowControl::XbeginXabortXend
     )
+}
+
+/// Whether `call` goes to a routine of the RTL that does not return, after which a flow does not
+/// go on.
+pub(crate) fn never_returns(
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    call: &Instruction,
+) -> bool {
+    let (target, kind) = call_target(image, imports, call);
+    rtl::call_mark(image, index, imports, kind, target) == Mark::NoReturn
 }
 
 fn branch_target(

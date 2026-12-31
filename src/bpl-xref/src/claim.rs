@@ -105,13 +105,15 @@
 //! larger budget it could be exact and say something else, so
 //! [`AddressClaim::weakened`] keeps the first such quota. The structural
 //! limits of a flow (instructions, blocks, edges, span, recovery rounds,
-//! exception depth) do not depend on the budget and do not count
-//! ([`budget_cause`]).
+//! overlap repairs, exception depth) and of its tables do not depend on the budget
+//! and do not count ([`budget_cause`]). The one that ended the search for the jump at
+//! the address, cut short a flow or refused its extension is in
+//! [`AddressClaim::limit`].
 
 use crate::Va;
 use crate::cfg::{
     CfgResource, DataKind, Flow, FlowFailure, FlowStatus, OverlapResolution, PartialReason,
-    UnresolvedReason,
+    UnresolvedEdge, UnresolvedReason,
 };
 use crate::code_index::{FunctionStart, StartEvidence};
 use crate::locate::{self, Coverage, Exhaustion, MAX_CANDIDATES, Place, Strength, Via};
@@ -139,6 +141,11 @@ pub fn opens(reason: UnresolvedReason) -> bool {
     )
 }
 
+/// Whether a limit that no budget changes left the path of `edge` open.
+pub(crate) fn left_by_a_limit(edge: &UnresolvedEdge) -> bool {
+    edge.limit.is_some() || edge.reason == UnresolvedReason::Deferred
+}
+
 /// The quota of the budget that weakened a flow with this status and
 /// overlap resolution, `None` when the flow is exact or its weakness does
 /// not depend on the budget. The greedy fallback runs when the exact
@@ -158,14 +165,24 @@ pub fn budget_cause(status: FlowStatus, resolution: OverlapResolution) -> Option
     }
 }
 
-/// [`budget_cause`], or the fixed limit of a single flow that stopped this one, as the
-/// one of its blocks. No budget changes that one, but the flow was not read whole
-/// either.
-pub(crate) fn cut_cause(status: FlowStatus, resolution: OverlapResolution) -> Option<Exhaustion> {
+/// The limit of a single flow that no budget changes that ended one with `status`.
+/// The status names the span also for what is before the start or in another
+/// section, where a longer one would not go, so the references say whether it
+/// ended the flow ([`crate::cfg::UnresolvedEdge::limit`]).
+pub(crate) fn fixed_limit(status: FlowStatus) -> Option<CfgResource> {
     match status {
-        FlowStatus::Partial(PartialReason::Resource(resource)) => Some(Exhaustion::Cfg(resource)),
-        _ => budget_cause(status, resolution),
+        FlowStatus::Partial(PartialReason::Resource(resource))
+            if !is_budget(resource) && resource != CfgResource::Span =>
+        {
+            Some(resource)
+        }
+        _ => None,
     }
+}
+
+/// Whether `cause` is a limit of a flow or of its tables that no budget changes.
+pub fn is_fixed(cause: Exhaustion) -> bool {
+    matches!(cause, Exhaustion::Cfg(resource) if !is_budget(resource))
 }
 
 /// Whether `resource` is a quota of the budget ([`crate::cfg::CfgLimits`] or
@@ -187,7 +204,12 @@ fn is_budget(resource: CfgResource) -> bool {
         | CfgResource::Edges
         | CfgResource::Span
         | CfgResource::RecoveryRounds
-        | CfgResource::ExceptionDepth => false,
+        | CfgResource::ExceptionDepth
+        | CfgResource::BoundSearch
+        | CfgResource::TableEntries
+        | CfgResource::OverlapRepairs
+        | CfgResource::BlockInstructions
+        | CfgResource::OnEntries => false,
     }
 }
 
@@ -383,19 +405,17 @@ pub enum OwnerClaim {
         reached: u8,
     },
     /// Only weak flows hold the address. `start` is the strongest, nearest
-    /// one, `limit` the first limit that left out a part of its flow,
-    /// `examined` the candidates and `stop` why the search ended.
+    /// one, `examined` the candidates and `stop` why the search ended.
     Probable {
         start: Va,
         strength: Strength,
         weakness: Weakness,
-        limit: Option<Exhaustion>,
         examined: u8,
         stop: Stop,
     },
     /// No examined candidate holds the address. `nearest` is the nearest
     /// candidate start, not checked to reach it, and `limit` the first limit
-    /// that left out a part of the flow of a candidate, which could hold it.
+    /// that cut the flow of a candidate, which could hold it past the cut.
     NotRecovered {
         nearest: Option<Va>,
         limit: Option<Exhaustion>,
@@ -826,6 +846,16 @@ pub struct AddressClaim<S = SiteClaim> {
     /// session, the candidates of the second examination count even when it
     /// gives no owner.
     pub extendable: bool,
+    /// The limit that no budget changes ([`is_fixed`]) that ended the search for
+    /// the bound of the jump at the address, or the first one that cut short the
+    /// flow of an examined candidate or refused its extension. Under a higher
+    /// one that flow could hold the address, even when this one does not. A flow
+    /// that holds a jump that it finds no bound for keeps that whatever else it
+    /// would follow, so there only the limit of that jump counts.
+    pub limit: Option<Exhaustion>,
+    /// The first limit of [`Flow::first_limit`] that is all that keeps the flow of an
+    /// examined candidate from being exact.
+    pub cut: Option<Exhaustion>,
 }
 
 impl<S: SiteAxis> AddressClaim<S> {
@@ -855,6 +885,8 @@ impl<S: SiteAxis> AddressClaim<S> {
             refusal: Some(cause),
             weakened: None,
             extendable: false,
+            limit: None,
+            cut: None,
         }
     }
 
@@ -865,6 +897,8 @@ impl<S: SiteAxis> AddressClaim<S> {
             refusal: None,
             weakened: None,
             extendable: false,
+            limit: None,
+            cut: None,
         }
     }
 }
@@ -884,10 +918,11 @@ pub(crate) trait Reclaimable: Copy {
     /// owner alone counts as such, since it keeps no site.
     fn uncovered(&self) -> bool;
 
-    /// The claim once that examination gives it no owner and read a flow that
-    /// refused a table for its bound. One that keeps no such mark stays as it
-    /// is.
-    fn extendable(self) -> Self {
+    /// The claim once that examination gives it no owner. `extendable` when it
+    /// read a flow that refused a table for its bound, `limit` is the first one that
+    /// cut a flow short and `cut` is [`AddressClaim::cut`]. One that keeps none stays
+    /// as it is.
+    fn read(self, _extendable: bool, _limit: Option<Exhaustion>, _cut: Option<Exhaustion>) -> Self {
         self
     }
 }
@@ -927,9 +962,11 @@ impl<S: SiteAxis> Reclaimable for AddressClaim<S> {
         matches!(self.owner, OwnerClaim::NotRecovered { .. }) && self.site.uncovered()
     }
 
-    fn extendable(self) -> Self {
+    fn read(self, extendable: bool, limit: Option<Exhaustion>, cut: Option<Exhaustion>) -> Self {
         Self {
-            extendable: true,
+            extendable: self.extendable || extendable,
+            limit: self.limit.or(limit),
+            cut: self.cut.or(cut),
             ..self
         }
     }
@@ -1111,12 +1148,19 @@ pub(crate) struct Candidate {
     pub reliable: bool,
     /// Reason of the first reference of its flow that leaves a path open.
     pub open: Option<UnresolvedReason>,
-    /// The first limit that kept its flow from following a reference.
-    pub cut: Option<CfgResource>,
     /// Its flow refused a table for its bound.
     pub extendable: bool,
     /// The refused extension of its flow holds the jump at the address.
     pub contested: bool,
+    /// The limit that cut its flow short or refused its extension, when a higher
+    /// one could change what it says of the address.
+    pub limit: Option<CfgResource>,
+    /// The limit ended the search for the bound of the jump at the address.
+    pub of_the_jump: bool,
+    /// [`Flow::first_limit`], also behind another reason.
+    pub cut: Option<CfgResource>,
+    /// Something in the code leaves a path of its flow open whatever the limits are.
+    pub besides: bool,
     pub says: Says,
     /// The operand field of the instruction that holds the address inside
     /// it (`Coverage::Inside`) when that field starts at the address.
@@ -1145,12 +1189,6 @@ pub(crate) struct Evidence<'c> {
 /// exact.
 fn weakness(candidate: &Candidate) -> Option<Weakness> {
     weakness_of(&candidate.via, candidate.open, candidate.reliable)
-}
-
-/// The limit that left out a part of the flow of `candidate`, as a whole or at one reference.
-fn limit(candidate: &Candidate) -> Option<Exhaustion> {
-    let whole = weakness(candidate).and_then(|weakness| weakness.limit());
-    whole.or(candidate.cut.map(Exhaustion::Cfg))
 }
 
 /// Why the flow behind `via`, with `open` the reason of its first reference
@@ -1295,6 +1333,25 @@ impl Evidence<'_> {
         self.candidates.iter().any(|candidate| candidate.extendable)
     }
 
+    /// The limit of the jump at the address, or the first one that cut a candidate
+    /// short.
+    fn limit(&self) -> Option<Exhaustion> {
+        let of_the_jump = |candidate: &&Candidate| candidate.of_the_jump;
+        let jump = self.candidates.iter().find(of_the_jump);
+        let mut candidates = jump.into_iter().chain(self.candidates);
+        candidates
+            .find_map(|candidate| candidate.limit)
+            .map(Exhaustion::Cfg)
+    }
+
+    /// [`AddressClaim::cut`].
+    fn cut_flow(&self) -> Option<Exhaustion> {
+        let mut candidates = self.candidates.iter();
+        candidates
+            .find_map(|candidate| candidate.cut.filter(|_| !candidate.besides))
+            .map(Exhaustion::Cfg)
+    }
+
     /// The first start whose extended flow was refused and holds the jump.
     fn contested(&self) -> Option<Va> {
         let mut candidates = self.candidates.iter();
@@ -1429,14 +1486,13 @@ impl Evidence<'_> {
                 start: first.start.va,
                 strength: strength(first),
                 weakness: weakness(first).expect("only weak flows hold the address"),
-                limit: limit(first),
                 examined: self.examined(),
                 stop: self.stop(),
             };
         }
         OwnerClaim::NotRecovered {
             nearest: self.candidates.first().map(|candidate| candidate.start.va),
-            limit: (self.candidates.iter()).find_map(limit),
+            limit: (self.candidates.iter()).find_map(|candidate| weakness(candidate)?.limit()),
             examined: self.examined(),
             stop: self.stop(),
         }
@@ -1840,6 +1896,8 @@ pub(crate) fn decide(evidence: &Evidence<'_>, target: Option<Va>) -> AddressClai
         refusal: evidence.refusal(),
         weakened: evidence.weakened(),
         extendable: evidence.extendable(),
+        limit: evidence.limit(),
+        cut: evidence.cut_flow(),
     }
 }
 
@@ -1851,6 +1909,8 @@ pub(crate) fn decide_jump(evidence: &Evidence<'_>) -> AddressClaim<JumpClaim> {
         refusal,
         weakened,
         extendable,
+        limit,
+        cut,
     } = decide(evidence, None);
     let mut exact_starts = [None; MAX_CANDIDATES];
     let mut weak = None;
@@ -1882,6 +1942,8 @@ pub(crate) fn decide_jump(evidence: &Evidence<'_>) -> AddressClaim<JumpClaim> {
         refusal,
         weakened,
         extendable,
+        limit,
+        cut,
     }
 }
 
@@ -1897,6 +1959,8 @@ pub(crate) fn decide_operand(evidence: &Evidence<'_>, target: Va) -> AddressClai
         refusal: evidence.refusal(),
         weakened: evidence.weakened(),
         extendable: evidence.extendable(),
+        limit: evidence.limit(),
+        cut: evidence.cut_flow(),
     }
 }
 

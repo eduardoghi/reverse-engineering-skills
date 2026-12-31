@@ -21,7 +21,8 @@ arguments, and captured process observations. Keep reports from local corpora ou
 - A case may give the exit status and the stderr of the candidate (`candidate_status` and
   `candidate_stderr`) where its answer lacks something. The candidate then ends with 2 and says
   what is missing, and the reference ends with 0 and says nothing. The rest of the output is
-  compared as in any other case.
+  compared as in any other case. A jump that a limit leaves without a map is `not analyzed
+  (limit NAME)` for the candidate, where the reference says that it found no bound. No case has one.
 - JSON contracts compare typed values. Key order and whitespace are presentation details.
   Array order, duplicate keys, scalar types, and the presence of fields affect the comparison.
 - The candidate prints version 2 fingerprints. Its text cases compare with the reference run
@@ -58,12 +59,15 @@ arguments, and captured process observations. Keep reports from local corpora ou
   - `reached, not proven exclusive`, as for `str`.
   - `work summary`. The candidate ends stderr with the enumeration, owner and site counts of
     its analysis session.
-- The `case` cases have one caveat of the same kind.
+- The `case` cases have two caveats of the same kind.
   - `unverified start`. An exported name without a signature does not say whether it names a
     function or data, so the image does not state that a function starts there. The candidate
     checks the bytes before such a reading of the arithmetic and, when they agree, adds
     `(read from the bytes, since the function start or flow is unverified)` to it. The
     reference takes every export as a start.
+  - `assumed of the program`. The candidate says of each map of a flow what it assumes so
+    that no code outside of the flow brings the jump another value. The reference states the
+    map without a condition.
 - The `vcall` cases compare the candidate with the reference with Capstone in one form of both,
   and each case lists the level of evidence of every answer of the candidate, so an answer that
   gains or loses strength fails. The rest of the comparison covers the call, the offset, `kind`,

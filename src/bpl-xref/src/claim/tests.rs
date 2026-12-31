@@ -49,9 +49,12 @@ fn candidate(via: Via, reliable: bool, open: Option<UnresolvedReason>, says: Say
         via,
         reliable,
         open,
-        cut: None,
         extendable: false,
         contested: false,
+        limit: None,
+        of_the_jump: false,
+        cut: None,
+        besides: false,
         says,
         operand: None,
     }
@@ -305,7 +308,6 @@ fn greedy_partial_open_and_unreliable_flows_never_reach_confirm_or_drop() {
                 start: Va(0x40_1000),
                 strength: Strength::of(weak.start.evidence),
                 weakness,
-                limit: weakness.limit(),
                 examined: 1,
                 stop: Stop::Span,
             }

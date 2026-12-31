@@ -32,6 +32,37 @@ fn branch(opcode: &[u8], site: u32, target: u32) -> Vec<u8> {
     bytes
 }
 
+/// `call edx; jmp <target>` at `at`. The call may not give the control back, so only the exact
+/// flow of a function shows that the jump runs.
+fn past_a_call(at: u32, target: u32) -> Vec<u8> {
+    [&[0xff, 0xd2][..], &branch(&[0xe9], at + 2, target)].concat()
+}
+
+/// One more caller of F for the bytes at `at`, `CALLER` bytes from there and as [`enters`] writes
+/// one. Four starts before it leave the flows before them no neighbours of it.
+fn caller(pe: &mut Pe, at: u32) -> Vec<u8> {
+    let start = at + CALLER;
+    let mut code = [[0xc3].as_slice(), &[0xcc; 15]].concat().repeat(4);
+    code.extend([0xb8, 5, 0, 0, 0]);
+    code.extend(branch(&[0xe8], start + 5, F));
+    code.push(0xc3);
+    for start in (at..=start).step_by(16) {
+        pe.export(&format!("@Unit@At{start:x}$qqrv"), start);
+    }
+    code
+}
+
+const CALLER: u32 = 0x40;
+/// A caller after the other functions, so a flow that goes on to its call may be exact.
+const LATE: u32 = 0x2400;
+const LATE_CALL: u32 = LATE + 5;
+
+fn with_late_caller(mut pe: Pe) -> Pe {
+    let code = caller(&mut pe, LATE - CALLER);
+    pe.code(LATE - CALLER, &code);
+    pe
+}
+
 fn put(pe: &mut Pe, at: u32, parts: &[&[u8]]) -> u32 {
     let mut rva = at;
     for part in parts {
@@ -252,11 +283,16 @@ fn an_export_without_a_name_leaves_the_list_open() {
     let mut pe = image();
     pe.export("@Unit@F$qqrv", F);
     let mut data = pe.build();
+    // `@Unit@At1100` comes before F.
+    unname_the_last(&mut data);
+    open(&data, OpenCause::Exported);
+}
+
+/// Leaves the last name of the exports out of their table.
+fn unname_the_last(data: &mut [u8]) {
     let header = HEADERS + TEXT_RAW + (EXPORT_RVA - DATA_RVA) as usize;
     let named = u32::from_le_bytes(data[header + 24..][..4].try_into().unwrap());
-    // F is the last by name too, `@Unit@At1100` comes before it.
-    put32(&mut data, header + 24, named - 1);
-    open(&data, OpenCause::Exported);
+    put32(data, header + 24, named - 1);
 }
 
 #[test]
@@ -904,12 +940,14 @@ fn a_quota_never_turns_bytes_into_a_call_to_the_middle_of_a_caller() {
     assert!(seen.iter().all(|&count| count > 50), "{seen:?}");
 }
 
-/// The two tables of a function take each other away until the rounds end, and past
-/// one of them it jumps to the middle of G. That fixed limit is told as a quota is.
-#[test]
-fn a_fixed_limit_of_a_flow_that_may_enter_a_caller_is_told() {
-    let mut pe = image();
-    let at = 0x1800;
+/// A function at `at` whose two tables take each other away until the rounds end. Past
+/// one of them it runs `code`, which no flow under that fixed limit has.
+fn rounds(pe: &mut Pe, at: u32, code: impl FnOnce(u32) -> Vec<u8>) {
+    unnamed_rounds(pe, at, code);
+    pe.export(&format!("@Unit@Rounds{at:x}$qqrv"), at);
+}
+
+fn unnamed_rounds(pe: &mut Pe, at: u32, code: impl FnOnce(u32) -> Vec<u8>) {
     let table = |pe: &mut Pe, site: u32, table: u32, entries: &[u32]| {
         pe.code(site, &[0xff, 0x24, 0x85]).pointer(site + 3, table);
         for (slot, &entry) in (table..).step_by(4).zip(entries) {
@@ -917,22 +955,694 @@ fn a_fixed_limit_of_a_flow_that_may_enter_a_caller_is_told() {
         }
     };
     let (end, first, second) = (at + 0x300, at + 0x80, at + 0x200);
+    let code = code(end);
     // `and eax, 3; jmp [eax*4 + second]`.
     pe.code(at, &[0x83, 0xe0, 3]);
-    table(&mut pe, at + 3, second, &[first, first]);
+    table(pe, at + 3, second, &[first, first]);
     // `cmp eax, 1; ja -0dh; jmp [eax*4 + second + 8]`, whose table is the end of
     // the other one.
     pe.code(first, &[0x83, 0xf8, 1, 0x77, 0xf3]);
-    table(&mut pe, first + 5, second + 8, &[end, end + 5]);
+    table(pe, first + 5, second + 8, &[end, end + code.len() as u32]);
     pe.code(at + 0x78, &[0xc3]);
-    put(&mut pe, end, &[&branch(&[0xe9], end, G + 5), &[0xc3]]);
-    pe.export("@Unit@Rounds$qqrv", at);
-    let (state, _) = asked(&pe.build(), F);
-    let limit = Exhaustion::Cfg(CfgResource::RecoveryRounds);
-    assert_eq!(state, CallerState::Refused(limit));
+    put(pe, end, &[&code, &[0xc3]]);
+}
+
+const LIMIT: CallerState = limited(CfgResource::RecoveryRounds);
+
+const fn limited(by: CfgResource) -> CallerState {
+    CallerState::Refused(Exhaustion::Cfg(by))
+}
+
+/// A function that a fixed limit cuts short jumps to the middle of G. That limit is
+/// told as a quota is, when only the whole flow would show that the jump runs.
+#[test]
+fn a_fixed_limit_of_a_flow_that_may_enter_a_caller_is_told() {
+    let mut pe = image();
+    rounds(&mut pe, 0x1800, |at| past_a_call(at, G + 5));
+    assert_eq!(asked(&pe.build(), F).0, LIMIT);
+    let mut pe = image();
+    rounds(&mut pe, 0x1800, |at| branch(&[0xe9], at, G + 5));
+    assert_eq!(open(&pe.build(), OpenCause::InsideJumped), [CALLED]);
+}
+
+/// What a limit left open is worth something only when nothing else opens the list, in
+/// the same caller or in one after it, and when it leads to the branch.
+#[test]
+fn a_limit_of_the_code_before_a_function_hides_no_other_reason() {
+    // The flow right before the function ends at a limit, so it may run into it.
+    let function = 0x1b10;
+    let image = || {
+        let mut pe = image();
+        rounds(&mut pe, 0x1800, |_| Vec::new());
+        pe.code(function, &[0x89, 0xc1, 0xc3]);
+        enters(&mut pe, H, &branch(&[0xe8], H + 5, function));
+        pe
+    };
+    let found = |pe: &Pe| asked(&pe.build(), function).0;
+    assert_eq!(found(&image()), LIMIT);
+    let mut pe = image();
+    enters(&mut pe, K, &branch(&[0xe8], K + 5, H + 5));
+    assert_eq!(found(&pe), CallerState::Open(OpenCause::InsideCalled));
+    // No flow has this call.
+    let mut pe = image();
+    pe.code(0x1700, &branch(&[0xe8], 0x1700, function));
+    assert_eq!(found(&pe), CallerState::Open(OpenCause::SiteUnverified));
+}
+
+#[test]
+fn a_limit_adds_nothing_to_a_call_that_its_flow_leaves_open() {
+    // `test eax, eax; je over; jmp eax` before what reaches the limit. Without it the call is as
+    // open as its bytes are.
+    let blocks = limited(CfgResource::Blocks);
+    for (opcode, before, state) in [
+        (0xe8, &[][..], CallerState::Open(OpenCause::InsideCalled)),
+        (0xe9, &[], CallerState::Open(OpenCause::InsideJumped)),
+        // `call edx`
+        (0xe9, &[0xff, 0xd2], blocks),
+    ] {
+        let mut code = vec![0x85, 0xc0, 0x74, 2, 0xff, 0xe0];
+        code.extend(BLOCK.repeat(33_000));
+        code.extend(before);
+        let site = LARGE + code.len() as u32;
+        code.extend(branch(&[opcode], site, G + 5));
+        code.push(0xc3);
+        assert_eq!(asked(&large(&mut image(), &code), F).0, state);
+    }
+}
+
+#[test]
+fn a_way_that_is_certain_needs_nothing_from_a_limit() {
+    let cut = |target: u32| {
+        let mut pe = image();
+        rounds(&mut pe, 0x1800, |at| past_a_call(at, target));
+        pe
+    };
+    assert_eq!(asked(&cut(G + 5).build(), F).0, LIMIT);
+    // `mov eax, 5; test edx, edx; je +5; call F; ret`, whose `je` is the way to H + 14.
+    let mut pe = cut(H + 14);
+    let call = branch(&[0xe8], H + 9, F);
+    put(
+        &mut pe,
+        H,
+        &[&[0xb8, 5, 0, 0, 0, 0x85, 0xd2, 0x74, 5], &call, &[0xc3]],
+    );
+    pe.export("@Unit@Around$qqrv", H);
+    let edges = [CALLED, (H, H + 9, EdgeKind::Call)];
+    closed(&pe, &edges);
+
+    // To the same address, to another one, and into another caller.
+    for at in [G + 5, G + 3] {
+        let mut pe = cut(G + 5);
+        point(&mut pe, at);
+        assert_eq!(open(&pe.build(), OpenCause::InsidePointed), [CALLED]);
+    }
+    let mut pe = cut(G + 5);
+    enters(&mut pe, H, &branch(&[0xe8], H + 5, F));
+    point(&mut pe, H + 5);
+    let edges = [CALLED, (H, H + 5, EdgeKind::Call)];
+    assert_eq!(open(&pe.build(), OpenCause::InsidePointed), edges);
+}
+
+/// Where a function that does not fit in the first section starts.
+const LARGE: u32 = 0x10000;
+
+/// The image of `pe` with `code` at [`LARGE`], exported. It is so large that the limit
+/// of a flow comes before the quota of the session.
+fn large(pe: &mut Pe, code: &[u8]) -> Vec<u8> {
+    pe.export("@Unit@Large$qqrv", LARGE);
+    with_section(pe.build(), LARGE, code, 0x80_0000, CODE)
+}
+
+/// `je +0`, a block of two bytes.
+const BLOCK: [u8; 2] = [0x74, 0];
+
+/// Each fixed limit of one flow that cuts short a function before or past its way into
+/// the middle of a caller, which comes past a call.
+#[test]
+fn each_limit_of_a_flow_that_may_enter_a_caller_is_told() {
+    for (opcode, count, state) in [
+        (0xe8, 33_000, limited(CfgResource::Blocks)),
+        (0xe8, 30_000, CallerState::Open(OpenCause::InsideCalled)),
+        (0xe9, 33_000, limited(CfgResource::Blocks)),
+        (0xe9, 30_000, CallerState::Open(OpenCause::InsideJumped)),
+    ] {
+        let mut pe = image();
+        let late = LARGE + 0x1_1000;
+        let mut code = BLOCK.repeat(count);
+        // `call edx`
+        code.extend([0xff, 0xd2]);
+        let site = LARGE + code.len() as u32;
+        code.extend(branch(&[opcode], site, late + CALLER + 5));
+        code.push(0xc3);
+        code.resize((late - LARGE) as usize, 0xcc);
+        code.extend(caller(&mut pe, late));
+        assert_eq!(asked(&large(&mut pe, &code), F).0, state);
+    }
+
+    // `jmp far`, the jump to G, and more bytes than a flow spans before the one back.
+    let long = [0x81, 0xbc, 0x24, 0, 1, 0, 0, 0, 0, 0, 0];
+    let mut code = branch(&[0xe9], LARGE, LARGE + 12);
+    code.extend(past_a_call(LARGE + 5, G + 5));
+    code.extend(long.repeat(23_900));
+    let site = LARGE + code.len() as u32;
+    code.extend(branch(&[0xe9], site, LARGE + 5));
+    let state = asked(&large(&mut image(), &code), F).0;
+    assert_eq!(state, limited(CfgResource::Span));
+
+    // `cmp ecx, 3999; ja next; jmp [table + ecx*4]`, 17 times for one table.
+    let (tables, entries) = (17, 4000);
+    let mut pe = image();
+    let targets = LARGE + 19 * tables + 7;
+    let table = (targets + entries).next_multiple_of(4);
+    let mut code = Vec::new();
+    for _ in 0..tables {
+        code.extend([0x81, 0xf9, 0x9f, 0x0f, 0, 0, 0x0f, 0x87, 7, 0, 0, 0]);
+        code.extend([0xff, 0x24, 0x8d]);
+        pe.relocations.push(LARGE + code.len() as u32);
+        code.extend((BASE as u32 + table).to_le_bytes());
+    }
+    code.extend(past_a_call(LARGE + 19 * tables, G + 5));
+    code.resize((table - LARGE) as usize, 0xc3);
+    for entry in 0..entries {
+        pe.relocations.push(table + 4 * entry);
+        code.extend((BASE as u32 + targets + entry).to_le_bytes());
+    }
+    let state = asked(&large(&mut pe, &code), F).0;
+    assert_eq!(state, limited(CfgResource::Edges));
+}
+
+/// A jump past the span of a flow is under that limit only when it stays in the section.
+/// Past the end of the section no limit lets the flow go on, so the jump to the middle of G
+/// after a call counts as in an exact flow, unless a `jmp ecx` leaves another path open, when it
+/// is only what the closed list supposes. Before any call it runs all the same.
+#[test]
+fn a_jump_to_another_section_is_under_no_limit() {
+    let (span, end) = (0x4_0000, 0x5_0000);
+    let jumped = CallerState::Open(OpenCause::InsideJumped);
+    let span_ends = limited(CfgResource::Span);
+    for (to, past, open) in [
+        (LARGE + span, span_ends, span_ends),
+        (LARGE + end, jumped, CallerState::Closed),
+        (LARGE + end + 0x10, jumped, CallerState::Closed),
+    ] {
+        let jump = LARGE + 8;
+        // `je +2; jmp ecx`.
+        let opens = [&[0x74, 2, 0xff, 0xe1][..], &past_a_call(jump + 4, G + 5)].concat();
+        for (jump, state) in [
+            (branch(&[0xe9], jump, G + 5), jumped),
+            (past_a_call(jump, G + 5), past),
+            (opens, open),
+        ] {
+            // `test edx, edx; je <to>; <jump>`.
+            let mut code = [&[0x85, 0xd2][..], &branch(&[0x0f, 0x84], LARGE + 2, to)].concat();
+            code.extend(jump);
+            code.resize(end as usize, 0x90);
+            let mut pe = image();
+            pe.export("@Unit@Large$qqrv", LARGE);
+            let data = with_section(pe.build(), LARGE, &code, end, CODE);
+            let data = with_section(data, LARGE + end, &[0xc3; 0x1000], 0x1000, CODE);
+            assert_eq!(asked(&data, F).0, state, "{to:x}");
+        }
+    }
+    // The last instruction of the section goes nowhere, so the flow leaves more than a jump out.
+    let last = LARGE + 0xfff;
+    let mut code = [&[0x85, 0xd2][..], &branch(&[0x0f, 0x84], LARGE + 2, last)].concat();
+    code.extend(past_a_call(LARGE + 8, G + 5));
+    code.resize(0x1000, 0x90);
+    let mut pe = image();
+    pe.export("@Unit@Large$qqrv", LARGE);
+    let data = with_section(pe.build(), LARGE, &code, 0x1000, CODE);
+    assert_eq!(asked(&data, F).0, CallerState::Closed);
+}
+
+/// A function before the caller jumps past its span, which may lead to that call. The limit
+/// is all that leaves it open.
+#[test]
+fn a_neighbour_that_the_span_cuts_is_told_as_a_limit() {
+    for (to, state) in [
+        (LARGE + 0x4_0000, limited(CfgResource::Span)),
+        (LARGE + 0x20, CallerState::Closed),
+    ] {
+        let mut code = branch(&[0xe9], LARGE, to);
+        code.resize(0x10, 0xcc);
+        code.extend([0xb8, 5, 0, 0, 0]);
+        code.extend(branch(&[0xe8], LARGE + 0x15, F));
+        code.push(0xc3);
+        code.resize(0x20, 0xcc);
+        code.resize(0x5_0000, 0xc3);
+        let mut pe = image();
+        pe.export("@Unit@Next$qqrv", LARGE + 0x10);
+        assert_eq!(asked(&large(&mut pe, &code), F).0, state, "{to:x}");
+    }
+}
+
+/// `count` exception frames, each one in the one before, at `at`. The handler of the
+/// last one jumps to the middle of the late caller past a call.
+fn handles(count: usize) -> Pe {
+    let mut pe = with_late_caller(image());
+    let (handle, done, at) = (0x1700, 0x1710, 0x1800);
+    pe.code(handle, &[0xc3]).code(done, &[0xc3]);
+    pe.export("@System@@HandleAnyException$qqrv", handle);
+    pe.export("@System@@DoneExcept$qqrv", done);
+    // xor eax, eax
+    let mut code = vec![0x31, 0xc0];
+    let mut handlers = Vec::new();
+    for _ in 0..count {
+        // push ebp; push handler; push dword fs:[eax]; mov fs:[eax], esp
+        code.extend([0x55, 0x68]);
+        handlers.push(code.len());
+        code.extend([0, 0, 0, 0, 0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
+    }
+    code.push(0x90);
+    let here = |code: &Vec<u8>| at + code.len() as u32;
+    for (depth, &field) in handlers.iter().enumerate().rev() {
+        // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; jmp next
+        code.extend([0x31, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+        let site = here(&code);
+        let last = depth + 1 == count;
+        code.extend(branch(&[0xe9], site, site + if last { 22 } else { 15 }));
+        let handler = BASE as u32 + here(&code);
+        code[field..field + 4].copy_from_slice(&handler.to_le_bytes());
+        pe.relocations.push(at + field as u32);
+        let site = here(&code);
+        code.extend(branch(&[0xe9], site, handle));
+        if last {
+            // mov eax, 5
+            code.extend([0xb8, 5, 0, 0, 0]);
+            code.extend(past_a_call(site + 10, LATE_CALL));
+        } else {
+            code.extend(branch(&[0xe8], site + 5, done));
+        }
+    }
+    code.push(0xc3);
+    pe.code(at, &code).export("@Unit@Handles$qqrv", at);
+    pe
+}
+
+#[test]
+fn the_depth_of_the_frames_of_a_flow_that_may_enter_a_caller_is_told() {
+    let whole = asked(&handles(32).build(), F).0;
+    assert_eq!(whole, CallerState::Open(OpenCause::InsideJumped));
+    let cut = asked(&handles(33).build(), F).0;
+    assert_eq!(cut, limited(CfgResource::ExceptionDepth));
+}
+
+/// An exception frame whose `on` table has `count` clauses. Their handler jumps to the
+/// middle of the late caller past a call.
+fn handles_on(count: u32) -> Pe {
+    let mut pe = with_late_caller(image());
+    let (handle, at) = (0x1700, 0x1800);
+    pe.code(handle, &[0xc3]);
+    pe.export("@System@@HandleOnException$qqrv", handle);
+    // xor eax, eax; push ebp; push handler; push dword fs:[eax]; mov fs:[eax], esp; nop
+    let stub = at + 0x20;
+    put(
+        &mut pe,
+        at,
+        &[
+            &[0x31, 0xc0, 0x55, 0x68, 0, 0, 0, 0],
+            &[0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0x90],
+            // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; ret
+            &[0x31, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0xc3],
+        ],
+    );
+    pe.pointer(at + 4, stub);
+    let table = stub + 5;
+    put(
+        &mut pe,
+        stub,
+        &[&branch(&[0xe9], stub, handle), &count.to_le_bytes()],
+    );
+    let handler = table + 4 + 8 * count;
+    for entry in (table + 4..handler).step_by(8) {
+        pe.pointer(entry, 0x4020).pointer(entry + 4, handler);
+    }
+    // mov eax, 5
+    let jump = past_a_call(handler + 5, LATE_CALL);
+    put(&mut pe, handler, &[&[0xb8, 5, 0, 0, 0], &jump]);
+    pe.export("@Unit@Handles$qqrv", at);
+    pe
+}
+
+#[test]
+fn the_clauses_of_a_frame_that_may_enter_a_caller_are_told() {
+    let whole = asked(&handles_on(64).build(), F).0;
+    assert_eq!(whole, CallerState::Open(OpenCause::InsideJumped));
+    let cut = asked(&handles_on(65).build(), F).0;
+    assert_eq!(cut, limited(CfgResource::OnEntries));
+}
+
+/// Instructions that overlap, each of whose bands is settled by one round of repairs, and
+/// a jump to the middle of a caller. Another round may give back an instruction that leads
+/// there past a call. The overlaps leave the flow open, so that call may not return.
+#[test]
+fn the_repairs_of_a_flow_that_may_enter_a_caller_are_told() {
+    let jumped = CallerState::Open(OpenCause::InsideJumped);
+    let repairs = limited(CfgResource::OverlapRepairs);
+    let past: fn(u32, u32) -> Vec<u8> = past_a_call;
+    for (last, jump, state) in [
+        (16, past, CallerState::Closed),
+        (17, past, repairs),
+        (17, |at, to| branch(&[0xe9], at, to), jumped),
+    ] {
+        let bands = |band: u32| LARGE + 0x200 + 4 * (last - band);
+        let (mut pe, late) = (image(), LARGE + 0x400);
+        let mut code = Vec::new();
+        for band in (0..=last).rev() {
+            for inside in [1, 2] {
+                let at = LARGE + code.len() as u32;
+                code.extend(branch(&[0x0f, 0x84], at, bands(band) + inside));
+            }
+        }
+        code.extend(jump(LARGE + code.len() as u32, late + CALLER + 5));
+        code.resize(0x200, 0xcc);
+        for band in (0..=last).rev() {
+            // `mov al, 0c2h` over `ret imm16` over `jmp` to the band before this one.
+            let next = if band == last { 4 * last + 4 } else { 0xf8 };
+            let first = if band == 0 { 0xcc } else { 0xb0 };
+            code.extend([first, 0xc2, 0xeb, next as u8]);
+        }
+        code.resize(0x400, 0xcc);
+        code.extend(caller(&mut pe, late));
+        assert_eq!(asked(&large(&mut pe, &code), F).0, state, "{last}");
+    }
+}
+
+/// `mov eax, 5; jmp first; first: jmp second; second: call F; ret` in G, where a
+/// function that a limit cuts short jumps to one of the two and H calls the other one. Neither
+/// is aligned as a start would be.
+#[test]
+fn a_certain_way_wins_at_any_address() {
+    let (first, second) = (G + 9, G + 13);
+    for (certain, left) in [(first, second), (second, first)] {
+        let mut pe = image();
+        let call = branch(&[0xe8], second, F);
+        pe.code(G, &[0xb8, 5, 0, 0, 0, 0xeb, 2, 0xcc, 0xcc]);
+        put(&mut pe, first, &[&[0xeb, 2, 0xcc, 0xcc], &call, &[0xc3]]);
+        enters(&mut pe, H, &branch(&[0xe8], H + 5, certain));
+        let mut code = BLOCK.repeat(33_000);
+        code.extend(branch(&[0xe9], LARGE + 66_000, left));
+        code.push(0xc3);
+        let edges = open(&large(&mut pe, &code), OpenCause::InsideCalled);
+        assert_eq!(edges, [(G, second, EdgeKind::Call)]);
+    }
+}
+
+/// Another function has the address of the table of G, which leads to the call, and a
+/// limit cuts short the one that jumps to the same place.
+#[test]
+fn who_else_has_the_table_of_a_caller_wins_over_a_limit() {
+    let mut pe = image();
+    // `cmp ecx, 1; ja end; jmp [table + ecx*4]; nop; nop; jmp +1; int3; call F; ret`
+    let (table, call) = (G + 0x30, G + 17);
+    pe.code(G, &[0x83, 0xf9, 1, 0x77, 0x15, 0xff, 0x24, 0x8d])
+        .pointer(G + 8, table);
+    put(
+        &mut pe,
+        G + 12,
+        &[
+            &[0x90, 0x90, 0xeb, 1, 0xcc],
+            &branch(&[0xe8], call, F),
+            &[0xc3; 5],
+        ],
+    );
+    pe.pointer(table, G + 12).pointer(table + 4, G + 26);
+    rounds(&mut pe, 0x1800, |at| past_a_call(at, call));
+    let edge = (G, call, EdgeKind::Call);
+    assert_eq!(asked(&pe.build(), F), (LIMIT, vec![edge]));
+    // `mov eax, table`.
+    pe.code(K, &[0xb8])
+        .pointer(K + 1, table)
+        .code(K + 5, &[0xc3]);
+    pe.export("@Unit@Has$qqrv", K);
+    assert_eq!(open(&pe.build(), OpenCause::InsidePointed), [edge]);
+}
+
+/// A dword has the address of `nop` right before the prologue of code that runs into a
+/// part of G. The four starts before the `nop` are other ones than the four before the
+/// part, and one of them is a function that a limit cuts short, which may have it.
+#[test]
+fn a_limit_before_the_padding_of_a_part_is_told() {
+    for (whole, state) in [(true, CallerState::Closed), (false, LIMIT)] {
+        let mut pe = image();
+        let part = 0x1c34;
+        pe.code(
+            G,
+            &[&[0x85, 0xc9][..], &branch(&[0x0f, 0x84], G + 2, part)].concat(),
+        );
+        put(&mut pe, G + 8, &[&branch(&[0xe8], G + 8, F), &[0xc3]]);
+        if whole {
+            pe.code(0x1800, &[0xc3]).export("@Unit@Short$qqrv", 0x1800);
+        } else {
+            rounds(&mut pe, 0x1800, |_| vec![0x90]);
+        }
+        for start in [0x1c00, 0x1c10, 0x1c20] {
+            pe.code(start, &[0xc3])
+                .export(&format!("@Unit@S{start:x}$qqrv"), start);
+        }
+        // nop; nop; nop; nop; push ebp; mov ebp, esp; pop ebp, and then `inc ebx; jmp`.
+        pe.code(part - 8, &[0x90, 0x90, 0x90, 0x90, 0x55, 0x8b, 0xec, 0x5d]);
+        put(&mut pe, part, &[&[0x43], &branch(&[0xe9], part + 1, G + 8)]);
+        point(&mut pe, part - 8);
+        assert_eq!(asked(&pe.build(), F).0, state, "{whole}");
+    }
+}
+
+/// A function that a limit cuts short may have the call to F of the one after it. The list
+/// is open all the same when something else goes into that one for certain, or when that
+/// function, or the one before another caller, has a `jmp eax`.
+#[test]
+fn a_limit_of_who_may_have_the_call_is_told_when_nothing_opens_the_list() {
+    let unsettled = CallerState::Open(OpenCause::NeighbourUnsettled);
+    // `test edx, edx; je +2; jmp eax`.
+    let register: &[u8] = &[0x85, 0xd2, 0x74, 2, 0xff, 0xe0];
+    for (jumps, first, near, state) in [
+        (false, &[][..], false, limited(CfgResource::Blocks)),
+        (true, &[], false, CallerState::Open(OpenCause::InsideJumped)),
+        (false, register, false, unsettled),
+        (false, &[], true, unsettled),
+    ] {
+        let mut code = [first, &BLOCK.repeat(33_000)].concat();
+        code.push(0xc3);
+        code.resize(code.len().next_multiple_of(16), 0xcc);
+        let at = LARGE + code.len() as u32;
+        code.extend([0xb8, 5, 0, 0, 0]);
+        code.extend(branch(&[0xe8], at + 5, F));
+        code.push(0xc3);
+        code.resize(code.len().next_multiple_of(16), 0xcc);
+        let after = LARGE + code.len() as u32;
+        code.extend([0xb8, 5, 0, 0, 0]);
+        code.extend(branch(&[0xe9], after + 5, at + 5));
+        let mut pe = image();
+        pe.export("@Unit@Next$qqrv", at);
+        if jumps {
+            pe.export("@Unit@Jumps$qqrv", after);
+        }
+        if near {
+            enters(&mut pe, 0x10c0, &[0xff, 0xe0]);
+            fence(&mut pe);
+        }
+        assert_eq!(asked(&large(&mut pe, &code), F).0, state, "{jumps} {near}");
+    }
+}
+
+/// More rounds may settle the `jmp eax` as well, as when they give its block to another
+/// table, so that jump is no reason of its own.
+#[test]
+fn a_flow_whose_rounds_end_is_told_whatever_else_it_leaves_open() {
+    let mut pe = image();
+    unnamed_rounds(&mut pe, 0x1802, |_| vec![0x90]);
+    // `cmp eax, 3; ja +6bh` for the `and` before its first table, with `jmp eax` there.
+    pe.code(0x1800, &[0x83, 0xf8, 3, 0x77, 0x6b]);
+    pe.code(0x1870, &[0xff, 0xe0]);
+    pe.export("@Unit@Rounds$qqrv", 0x1800);
+    enters(&mut pe, 0x1c00, &branch(&[0xe8], 0x1c05, F));
+    assert_eq!(asked(&pe.build(), F).0, LIMIT);
+}
+
+/// `test ecx, ecx; je part; call F; ret`, whose part comes right after a `ret` that only
+/// a function that a limit cuts short has. Who jumps to the part for certain needs
+/// nothing from that limit.
+#[test]
+fn a_limit_of_who_may_fall_into_a_part_is_told() {
+    let blocks = limited(CfgResource::Blocks);
+    let jumped = CallerState::Open(OpenCause::InsideJumped);
+    let (call, whole) = (LARGE + 8, LARGE + 0x20);
+    for (count, jumps, state) in [
+        (1_000, false, CallerState::Closed),
+        (33_000, false, blocks),
+        (33_000, true, jumped),
+    ] {
+        let part = whole + 2 * count + 1;
+        let mut code = vec![0x85, 0xc9];
+        code.extend(branch(&[0x0f, 0x84], LARGE + 2, part));
+        code.extend(branch(&[0xe8], call, F));
+        code.push(0xc3);
+        code.resize(0x10, 0xcc);
+        code.extend(branch(&[0xe9], LARGE + 0x10, part));
+        code.resize(0x20, 0xcc);
+        code.extend(BLOCK.repeat(count as usize));
+        code.extend([0xc3, 0x43]);
+        code.extend(branch(&[0xe9], part + 1, call));
+        let mut pe = image();
+        pe.export("@Unit@Long$qqrv", whole);
+        if jumps {
+            pe.export("@Unit@Jumps$qqrv", LARGE + 0x10);
+        }
+        let (found, edges) = asked(&large(&mut pe, &code), F);
+        assert_eq!(found, state, "{count} {jumps}");
+        assert!(edges.contains(&(LARGE, call, EdgeKind::Call)));
+    }
+}
+
+/// `nop` right before F, which runs into it. Who goes there by an exact flow is a
+/// caller that the list does not have.
+#[test]
+fn who_goes_to_the_bytes_before_the_function_leaves_the_list_open() {
+    let image = || {
+        let mut pe = image();
+        fence(&mut pe);
+        pe.code(F - 2, &[0xc3, 0x90]);
+        pe
+    };
+    closed(&image(), &[CALLED]);
+    for opcode in [&[0xe8][..], &[0xe9], &[0x0f, 0x84]] {
+        for at in [H, 0x1800] {
+            let mut pe = image();
+            enters(&mut pe, at, &branch(opcode, at + 5, F - 1));
+            let edges = open(&pe.build(), OpenCause::EnteredBefore);
+            assert_eq!(edges, [CALLED], "{at:x} {opcode:x?}");
+            // It does not get to F from the `ret`.
+            let mut pe = image();
+            enters(&mut pe, at, &branch(opcode, at + 5, F - 2));
+            closed(&pe, &[CALLED]);
+        }
+        // No flow has the branch, and the address may be the one of data.
+        let mut pe = image();
+        pe.code(0x1800, &branch(opcode, 0x1800, F - 1));
+        closed(&pe, &[CALLED]);
+    }
+    let mut pe = image();
+    point(&mut pe, F - 1);
+    closed(&pe, &[CALLED]);
+    let mut pe = image();
+    rounds(&mut pe, 0x1800, |at| past_a_call(at, F - 1));
+    assert_eq!(asked(&pe.build(), F).0, LIMIT);
+}
+
+/// The address of the `nop` right before F in a dword may be the one of data. It is code
+/// when an exact flow calls by that dword.
+#[test]
+fn who_calls_by_a_dword_the_bytes_before_the_function_leaves_the_list_open() {
+    let image = |opcode: u8, named: bool| {
+        let mut pe = image();
+        fence(&mut pe);
+        pe.code(F - 2, &[0xc3, 0x90]);
+        point(&mut pe, F - 1);
+        put(&mut pe, 0x1800, &[&[0xff, opcode], &BY_POINTER[2..]]);
+        pe.relocations.push(0x1802);
+        if named {
+            pe.export("@Unit@By$qqrv", 0x1800);
+        }
+        pe
+    };
+    let edges = open(&image(0x15, true).build(), OpenCause::EnteredBefore);
+    assert_eq!(edges, [CALLED]);
+    // No flow has the instruction, and `push [dword]` only reads the address.
+    closed(&image(0x15, false), &[CALLED]);
+    closed(&image(0x35, true), &[CALLED]);
+}
+
+/// The name of an export right before F may say that it is of data, and one with only an
+/// ordinal says nothing.
+#[test]
+fn an_export_of_the_bytes_before_the_function_leaves_the_list_open_without_a_name() {
+    let mut pe = image();
+    fence(&mut pe);
+    pe.code(F - 2, &[0xc3, 0x90]);
+    pe.export("@Unit@Z@", F - 1);
+    let mut data = pe.build();
+    assert_eq!(asked(&data, F), (CallerState::Closed, vec![CALLED]));
+    unname_the_last(&mut data);
+    assert_eq!(open(&data, OpenCause::EnteredBefore), [CALLED]);
+}
+
+/// Only a call tells of the routine that jumps to the middle of G, and none of the
+/// starts that are asked about its address is it.
+#[test]
+fn a_routine_that_is_called_enters_a_caller() {
+    let image = |call: Option<u32>| {
+        let mut pe = image();
+        let at = 0x1800;
+        put(&mut pe, at, &[&branch(&[0xe9], at, G + 5)]);
+        if let Some(site) = call {
+            pe.code(site, &branch(&[0xe8], site, at));
+        }
+        pe
+    };
+    closed(&image(None), &[CALLED]);
+    // No flow has the call. The routine is a start by it, whose flow lacks only what is out of it.
+    let mut pe = image(Some(0x1900));
+    assert_eq!(open(&pe.build(), OpenCause::InsideJumped), [CALLED]);
+    // `je +2; jmp ecx` leaves another path of it open.
+    let jump = branch(&[0xe9], 0x1804, G + 5);
+    put(&mut pe, 0x1800, &[&[0x74, 2, 0xff, 0xe1], &jump]);
+    closed(&pe, &[CALLED]);
+    let mut pe = image(None);
+    enters(&mut pe, H, &branch(&[0xe8], H + 5, 0x1800));
+    assert_eq!(open(&pe.build(), OpenCause::InsideJumped), [CALLED]);
+    // A limit cuts the routine short before its jump.
+    let mut pe = self::image();
+    fence(&mut pe);
+    for start in [0x1a00, 0x1a10, 0x1a20, 0x1a30] {
+        pe.code(start, &[0xc3])
+            .export(&format!("@Unit@S{start:x}$qqrv"), start);
+    }
+    unnamed_rounds(&mut pe, 0x1800, |at| past_a_call(at, G + 5));
+    closed(&pe, &[CALLED]);
+    enters(&mut pe, H, &branch(&[0xe8], H + 5, 0x1800));
+    assert_eq!(asked(&pe.build(), F).0, LIMIT);
 }
 
 /// Code that jumps to the call of G brings another value there.
+/// The work of one question about F, whose state is `state`.
+#[track_caller]
+fn work_of(pe: &Pe, state: CallerState) -> u64 {
+    let data = pe.build();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    // What every question of the image needs is not counted.
+    answer(&mut analysis, H);
+    let before = analysis.budget().used().work;
+    assert_eq!(answer(&mut analysis, F).0, state);
+    analysis.budget().used().work - before
+}
+
+/// The work of `count`, 2 * `count` and 3 * `count` grows by the same steps, or nearly.
+#[track_caller]
+fn grows_in_line(count: u32, work: impl Fn(u32) -> u64) {
+    let [one, two, three] = [1, 2, 3].map(|times| work(times * count));
+    let (first, second) = (two - one, three - two);
+    assert!(second < first + first / 4, "{one}, {two}, {three}");
+}
+
+#[test]
+fn the_calls_of_one_block_are_looked_at_in_one_pass() {
+    // Every call goes to the second one, in the middle of the block that calls F.
+    grows_in_line(250, |count| {
+        let mut pe = image();
+        let mut at = 0x1800;
+        for _ in 0..count {
+            pe.code(at, &branch(&[0xe8], at, 0x1805));
+            at += 5;
+        }
+        put(&mut pe, at, &[&branch(&[0xe8], at, F), &[0xc3]]);
+        pe.export("@Unit@Many$qqrv", 0x1800);
+        work_of(&pe, CallerState::Open(OpenCause::InsideCalled))
+    });
+}
+
 #[test]
 fn a_jump_into_the_middle_of_a_caller_leaves_the_list_open() {
     let to = |at: u32, opcode: &[u8], target: u32| {
@@ -954,12 +1664,16 @@ fn a_jump_into_the_middle_of_a_caller_leaves_the_list_open() {
                 [CALLED],
                 "{at:x} {opcode:x?}"
             );
-            // `call edx` before the jump, which may not come back.
+            // `call edx` before the jump, and then `je +2; jmp ecx` before both.
+            let past = |at| [&[0xff, 0xd2], &branch(opcode, at + 2, G + 5)[..]].concat();
+            enters(&mut pe, at, &past(at + 5));
+            let edges = open(&pe.build(), OpenCause::InsideJumped);
+            assert_eq!(edges, [CALLED], "{at:x} {opcode:x?}");
             if at > G {
                 enters(
                     &mut pe,
                     at,
-                    &[&[0xff, 0xd2], &branch(opcode, at + 7, G + 5)[..]].concat(),
+                    &[&[0x74, 2, 0xff, 0xe1][..], &past(at + 9)].concat(),
                 );
                 closed(&pe, &[CALLED]);
             }
@@ -988,9 +1702,9 @@ fn a_jump_into_the_middle_of_a_caller_leaves_the_list_open() {
     fence(&mut pe);
     pe.code(0x1800, &branch(&[0xe9], 0x1800, G + 5));
     closed(&pe, &[CALLED]);
-    // Only a call says that this one starts there.
+    // Only a call says that this one starts there, and it is certain.
     enters(&mut pe, 0x1700, &branch(&[0xe8], 0x1705, 0x1800));
-    closed(&pe, &[CALLED]);
+    assert_eq!(open(&pe.build(), OpenCause::InsideJumped), [CALLED]);
     // `mov esi, imm32; add al, al` has it from its second byte on.
     let mut pe = image();
     fence(&mut pe);
@@ -1348,12 +2062,16 @@ fn a_closed_list_does_not_show_what_it_supposes() {
         same(&pe.build());
     }
 
-    // `indexed-owners`. A function from afar jumps to code that falls into F.
+    // `indexed-owners`. A function from afar jumps to code that falls into F, from
+    // farther than is looked at.
     let mut pe = image();
-    put(&mut pe, H, &[&other, &branch(&[0xe9], H + 5, 0x11f8)]);
+    put(&mut pe, H, &[&other, &branch(&[0xe9], H + 5, F - 72)]);
     pe.export("@Unit@H$qqrv", H);
-    fence(&mut pe);
-    pe.code(0x11f8, &[0x90; 8]);
+    for at in [0x1180, 0x1188, 0x1190, 0x1198] {
+        pe.code(at, &[0xc3])
+            .export(&format!("@Unit@B{at:x}$qqrv"), at);
+    }
+    pe.code(F - 72, &[0x90; 72]);
     same(&pe.build());
     // Code after F, which goes back to its start, jumps past it. No flow has
     // that code until it has a name.
@@ -1514,13 +2232,39 @@ fn the_costs_of_the_callers() {
         found.push(costs(&data, Some(limits), &[None, f, f]));
     }
     let expected: [&[[u64; 3]]; 5] = [
-        &[[24719, 48, 0], [4888, 46047, 768], [2, 0, 0], [9, 64, 0]],
+        &[[24719, 48, 0], [9669, 46613, 776], [2, 0, 0], [9, 64, 0]],
         &[[32980, 48, 0]],
-        &[[24752, 144, 0], [3910, 49981, 800]],
-        &[[24672, 48, 0], [134, 32043, 49], [2, 0, 0]],
-        &[[24672, 48, 0], [130, 31979, 45], [71, 0, 25]],
+        &[[24752, 144, 0], [7684, 50724, 800]],
+        &[[24672, 48, 0], [134, 32075, 49], [2, 0, 0]],
+        &[[24672, 48, 0], [130, 32011, 45], [71, 0, 25]],
     ];
     assert_eq!(found, expected);
+}
+
+/// What the dwords with one address cost grows with their number.
+#[test]
+fn each_dword_with_an_address_is_paid_for_once() {
+    let work = |count: u32| {
+        let mut pe = image();
+        let first = 0x1a00;
+        for slot in 0..count {
+            pe.pointer(first + 4 * slot, G + 5);
+        }
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        // It reads the tables that the search needs, and has no caller.
+        answer(&mut analysis, 0x1000);
+        let before = analysis.budget().used().work;
+        assert_eq!(
+            answer(&mut analysis, F).0,
+            CallerState::Open(OpenCause::InsidePointed)
+        );
+        analysis.budget().used().work - before
+    };
+    let [few, some, many] = [32, 64, 128].map(work);
+    assert!(many - some <= 3 * (some - few), "{few} {some} {many}");
 }
 
 /// `mov ecx, F - 1; inc ecx; call ecx`, whose address no relocation shows.

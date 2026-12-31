@@ -446,7 +446,7 @@ fn agree(forms: &[&Form]) -> u64 {
                     compared += 1;
                 }
                 When::Above => assert!(!cpu.raised, "{:?} {condition:?}", names()),
-                When::Unknown => {}
+                When::Unknown | When::Full => {}
             }
         }
     }

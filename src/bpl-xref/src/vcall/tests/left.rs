@@ -47,7 +47,7 @@ fn answer(mut made: Passing, start: u32, site: u32) -> (Seen, String, u64) {
     let sites = [Va(site.into())];
     let report = run_vcall(&mut out, &[&view], &sites, &options, &mut budget).unwrap();
     let text = String::from_utf8(out).unwrap();
-    let cut = report.unread.sites + report.incomplete.sites;
+    let cut = report.unread.sites + report.incomplete.sites + report.limited.sites;
     (made.answer(site), text, cut)
 }
 
@@ -310,7 +310,7 @@ fn an_answer_says_that_a_limit_hides_whether_a_callee_links_a_frame() {
     assert_eq!((seen.level, cut), ("candidate", 0), "{text}");
     let (seen, text, cut) = on(MAX_ON_ENTRIES + 1);
     assert_eq!((seen.level, cut), ("incomplete", 1), "{text}");
-    assert!(text.contains("quota Edges"), "{text}");
+    assert!(text.contains("quota OnEntries"), "{text}");
 }
 
 /// A jump to other code ends a routine as a return does, whether or not something shows that a
@@ -576,9 +576,15 @@ fn chained(package: &mut Package, between: u32) -> u32 {
 /// Three routines of which a limit leaves a part out, with the name of each.
 const CUT: [(Routine<'static>, &str); 3] = [
     (&|package| far(package, FLOW_LIMIT), "Span"),
-    (&|package| table(package, MAX_TABLE_ENTRIES + 1), "Edges"),
+    (
+        &|package| table(package, MAX_TABLE_ENTRIES + 1),
+        "TableEntries",
+    ),
     // The compare, the branch and the jump count too.
-    (&|package| chained(package, MAX_BOUND_CHAIN - 2), "Edges"),
+    (
+        &|package| chained(package, MAX_BOUND_CHAIN - 2),
+        "BoundSearch",
+    ),
 ];
 
 /// A jump past the reach of a flow and a table with more entries than one may have hide the rest of

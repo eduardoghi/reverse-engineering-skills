@@ -1033,8 +1033,8 @@ fn a_long_way_to_a_site_does_not_pay_for_the_calls_of_another_one() {
     let mut made = Passing::new();
     let (long, long_site) = made.unnamed(&BODY);
     let mut above = long;
-    for _ in 0..1_200 {
-        above = made.unnamed(&[Call(above), RET]).0;
+    for _ in 0..60 {
+        above = made.unnamed(&[Bytes(&[0x90; 40]), Call(above), RET]).0;
     }
     made.passes(made.app.leaf, above);
     let mut by_register = |aim: u32| {
@@ -2391,10 +2391,10 @@ fn a_caller_that_is_too_long_to_be_read_leaves_the_answer_cut() {
         let cause = Exhaustion::Cfg(CfgResource::Instructions);
         if is_cut {
             assert_eq!(seen.level, "candidate");
-            assert_eq!(run.report.unread.quotas, [(cause, 1)]);
+            assert_eq!(run.report.limited.quotas, [(cause, 1)]);
         } else {
             assert_eq!((seen.level, seen.missing.len()), ("conditional", 0));
-            assert_eq!(run.report.unread.sites, 0);
+            assert_eq!(run.report.unread.sites + run.report.limited.sites, 0);
         }
     }
 }

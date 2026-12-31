@@ -111,6 +111,8 @@ pub(super) struct FrameRecord {
     pub link_end: u32,
     /// Why the frame has no edges.
     pub reason: Option<UnresolvedReason>,
+    /// The limit behind `reason`, which does not name it.
+    pub limit: Option<CfgResource>,
     pub kind: Option<FrameKind>,
     /// `FRAME_*` flags of the descriptor.
     pub flags: u8,
@@ -119,8 +121,6 @@ pub(super) struct FrameRecord {
     /// The frame is rejected for a data conflict of its `on` table or of its
     /// handler targets, a structural conflict.
     pub table_overlap: bool,
-    /// Its `on` table has more than `MAX_ON_ENTRIES`.
-    pub limit: Option<CfgResource>,
     pub handler: u32,
     pub body: u32,
     pub cont: u32,
@@ -143,11 +143,11 @@ impl FrameRecord {
             link: site + form.link_offset,
             link_end: site + form.len,
             reason: None,
+            limit: None,
             kind: None,
             flags: FRAME_REGION_APPROX,
             cont_issue: false,
             table_overlap: false,
-            limit: None,
             handler: 0,
             body: 0,
             cont: 0,
@@ -345,6 +345,16 @@ fn closing_move(bytes: &[u8]) -> bool {
 
 /// `pop dword fs:[0]; add esp, 8`.
 const CLOSING_POP: [u8; 10] = [0x64, 0x8f, 0x05, 0, 0, 0, 0, 0x83, 0xc4, 0x08];
+
+/// Whether the bytes right before `at` close an exception frame.
+pub(crate) fn closes_a_frame(image: &PeView<'_>, at: u32) -> bool {
+    let bytes = |len: u32| {
+        let first = at.checked_sub(len)?;
+        image.tail(Rva(first)).ok()
+    };
+    bytes(3).is_some_and(closing_move)
+        || bytes(CLOSING_POP.len() as u32).is_some_and(|bytes| bytes.starts_with(&CLOSING_POP))
+}
 
 /// Whether `bytes` start with the closing write of a frame, `mov fs:[r1], r2`
 /// or `pop dword fs:[0]`.
@@ -860,8 +870,15 @@ impl<'a> Builder<'a, '_, '_> {
             [a, b, c, d, ..] => u32::from_le_bytes([a, b, c, d]),
             _ => return Ok(Err(UnresolvedReason::ExceptionTable)),
         };
-        record.limit = (count > MAX_ON_ENTRIES).then_some(CfgResource::Edges);
-        if count == 0 || record.limit.is_some() {
+        let region = self.image.region(Rva(table));
+        let fits = |count: u32| {
+            let size = 4 + 8 * u64::from(count);
+            matches!(region, Some(AddressRegion::File { available, .. }) if u64::from(available) >= size)
+        };
+        if count > MAX_ON_ENTRIES && fits(count) {
+            record.limit = Some(CfgResource::OnEntries);
+        }
+        if count == 0 || count > MAX_ON_ENTRIES {
             return Ok(Err(UnresolvedReason::ExceptionTable));
         }
         self.budget
@@ -1436,15 +1453,14 @@ impl Builder<'_, '_, '_> {
     /// is rejected, whose finally continuation is missing, or that recovery
     /// left unsettled.
     pub(super) fn frame_issue(&self, site: u32) -> Option<(UnresolvedEdge, PartialReason)> {
-        let record = self.structures.frames.record(site);
-        let edge = |target: u32, reason: UnresolvedReason| UnresolvedEdge {
+        let edge = |target: u32, reason| UnresolvedEdge {
             site_rva: site,
             target_rva: target,
             target_known: target != 0,
             reason,
-            limit: record.and_then(|of| of.limit).or(reason.limit()),
+            limit: reason.limit(),
         };
-        match record {
+        match self.structures.frames.record(site) {
             Some(record) => match record.reason {
                 Some(UnresolvedReason::ExceptionDepth) => Some((
                     edge(record.handler, UnresolvedReason::ExceptionDepth),
@@ -1455,7 +1471,10 @@ impl Builder<'_, '_, '_> {
                     PartialReason::StructuralConflict,
                 )),
                 Some(reason) => Some((
-                    edge(record.handler, reason),
+                    UnresolvedEdge {
+                        limit: record.limit,
+                        ..edge(record.handler, reason)
+                    },
                     PartialReason::UnresolvedTarget,
                 )),
                 None if record.cont_issue => Some((

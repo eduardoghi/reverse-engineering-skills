@@ -55,6 +55,14 @@
 //! so a smaller budget only turns answers into that line, or the arithmetic of
 //! a map into unknown.
 //!
+//! A limit that no budget changes ([`crate::claim::is_fixed`]) is told too. A
+//! site that nothing gives a map, after the limit ended the search for a bound
+//! or the flow of a start near the site, is `not analyzed` with its name. A map
+//! and a refusal that no bound would change stay, and [`CaseReport::cut_short`]
+//! or [`CaseReport::unchecked`] counts the ones that the limit leaves in doubt. A
+//! limit that ended the search for another jump of the flow counts for a map of it,
+//! and not for a jump that the flow holds without a bound.
+//!
 //! The arithmetic on the selector right before the comparison is listed as
 //! the Python reference lists it. In a flow it is read from the block of the
 //! comparison, so it dominates the comparison, and it is unknown when the
@@ -112,15 +120,20 @@
 use std::io::{self, Write};
 
 use crate::analysis::{Analysis, AnalysisError, Flows, unowned_claims};
+use crate::callers::{WayIn, WayKind};
 use crate::cfg::{
-    CfgBudget, CfgError, CfgResource, DECODE_WORK, Flow, FlowFailure, FlowStatus, JumpTable,
-    OverlapResolution, PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedEdge,
-    UnresolvedReason, Visit, WorkKind, run_bound, run_table, search_work, table_form,
+    BasicBlock, CfgBudget, CfgError, CfgResource, DECODE_WORK, Edge, Flow, FlowFailure, FlowStatus,
+    JumpTable, MAX_BLOCK_INSTRUCTIONS, OverlapResolution, PartialReason, RedecodeKind, RunBound,
+    Unfollowed, UnresolvedEdge, UnresolvedReason, Visit, WorkKind, run_bound, run_table,
+    search_work, table_form,
 };
-use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
+use crate::claim::{
+    AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause, is_fixed,
+};
 use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
 use crate::locate::{Coverage, Exhaustion, Place};
+use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
 use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound, safe_bytes};
@@ -130,6 +143,9 @@ use crate::x86::{
 use crate::{Budget, Counters, Error, PeView, Rva, Va};
 
 mod second;
+mod ways;
+
+pub use ways::{SUPPOSED, Ways};
 
 /// Bytes before the jump where the unanchored runs start, as the Python
 /// reference reads them.
@@ -167,7 +183,13 @@ pub enum CaseEvidence {
     /// jump too, maybe without the bound.
     NotExclusive { start: Va, gap: Gap },
     /// A table of the weak flow of `start`, which proves nothing alone.
-    PartialFlow { start: Va, weakness: Weakness },
+    PartialFlow {
+        start: Va,
+        weakness: Weakness,
+        /// The first limit that no budget changes ([`is_fixed`]) that ended a part
+        /// of the flow. What it left out may reach the jump by another way.
+        limit: Option<Exhaustion>,
+    },
     /// Read from the bytes before the jump, for no flow gives the map. `why`
     /// is the reason.
     Unanchored { why: FromBytes },
@@ -184,8 +206,8 @@ pub enum FromBytes {
     /// No owner was found for the jump. `nearest` is the nearest candidate
     /// start, not checked to reach it.
     Uncovered { nearest: Option<Va> },
-    /// The quota `cause` kept the flow of a function from answering, so that
-    /// nothing says that none covers the jump.
+    /// The quota or the limit `cause` kept the flow of a function from
+    /// answering, so that nothing says that none covers the jump.
     Cut {
         cause: Exhaustion,
         nearest: Option<Va>,
@@ -214,7 +236,7 @@ fn without_map(answer: &CaseOutcome) -> Option<FromBytes> {
         } => Some(FromBytes::NoMap {
             start,
             refusal: Some(reason),
-            limit: weakness.and_then(|weakness| weakness.limit()),
+            limit: weakness.and_then(limit_behind).or(limit_of(reason)),
         }),
         CaseOutcome::NotHeld { start } | CaseOutcome::Inside { start, .. } => {
             Some(FromBytes::NoMap {
@@ -230,6 +252,7 @@ fn without_map(answer: &CaseOutcome) -> Option<FromBytes> {
         CaseOutcome::Map(_)
         | CaseOutcome::NoJump
         | CaseOutcome::NotThroughTable { .. }
+        | CaseOutcome::Entered { .. }
         | CaseOutcome::NoBound
         | CaseOutcome::NotRecovered { .. }
         | CaseOutcome::NotAnalyzed(_)
@@ -262,6 +285,9 @@ pub enum UnknownArithmetic {
     /// A quota of the parent ended before the reading of a flow was checked
     /// against its start.
     NotChecked(Exhaustion),
+    /// A limit split the block of the comparison among the steps, which go on in
+    /// the block before it.
+    Cut(Exhaustion),
 }
 
 /// The selector arithmetic before the bound.
@@ -336,6 +362,11 @@ pub struct CaseMap {
     /// Every start whose exact flow reaches the jump, in ascending order, when
     /// there is more than one and the bound of some comes from a region.
     pub starts: Vec<StartValues>,
+    /// Who else may bring the jump a value that the map does not have.
+    pub ways: Ways,
+    /// Where such a value would come in. Nothing for a map of several `starts`,
+    /// which each have another place.
+    place: ways::Place,
 }
 
 /// Where the paths of the values that do not reach the table go.
@@ -348,6 +379,8 @@ pub struct CaseRegion {
 
 /// The answer for one site.
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Almost every answer is a map, so a box would only add an allocation to each.
+#[allow(clippy::large_enum_variant)]
 pub enum CaseOutcome {
     Map(CaseMap),
     /// No jump decodes at the address.
@@ -362,6 +395,13 @@ pub enum CaseOutcome {
         reason: UnresolvedReason,
         start: Va,
         weakness: Option<Weakness>,
+    },
+    /// Every path of the flow of `start` gives the values of a table, and the
+    /// bound does not stand in the program. `ways` is why, one that the image
+    /// shows or what is not accepted.
+    Entered {
+        start: Va,
+        ways: Ways,
     },
     /// No owner was found for the jump, and the bytes before it hold no bound
     /// evidence.
@@ -395,7 +435,9 @@ pub enum CaseOutcome {
     },
     /// A quota stopped the work for the address, refused a candidate or
     /// weakened the flow of one ([`AddressClaim::weakened`]), so a larger
-    /// budget could give another answer.
+    /// budget could give another answer. Or a limit that no budget changes
+    /// ([`is_fixed`]) ended the search for the bound of a table or the flow of a
+    /// start near the address.
     NotAnalyzed(Exhaustion),
     /// The address is in no executable code with file bytes.
     NotCode(Place),
@@ -413,8 +455,60 @@ impl CaseOutcome {
                 | Self::NotHeld { .. }
                 | Self::OwnersDisagree { .. }
                 | Self::NotRecovered { .. }
-        )
+        ) || self.at_a_limit()
     }
+
+    /// Whether only a limit of the search for a bound kept the site from a map.
+    /// Another flow may still answer, as after a refusal.
+    fn at_a_limit(&self) -> bool {
+        matches!(self, Self::NotAnalyzed(cause) if is_fixed(*cause))
+    }
+
+    /// Whether the answer rests on no flow giving a map there, so that a flow that
+    /// a limit cut short leaves it open. A map that already says what kept a flow
+    /// from answering stays.
+    fn cut_by_a_limit(&self) -> bool {
+        match self {
+            Self::Map(map) => matches!(
+                map.evidence,
+                CaseEvidence::Unanchored {
+                    why: FromBytes::Uncovered { .. } | FromBytes::NoMap { limit: None, .. }
+                }
+            ),
+            _ => self.lacks_a_map() && !self.at_a_limit() && !self.stands_at_a_limit(),
+        }
+    }
+
+    /// Whether the refusal of the table stays when a limit cut short a flow that
+    /// could reach the site. No bound would change it, or its line has the limit
+    /// of its own flow.
+    fn stands_at_a_limit(&self) -> bool {
+        match *self {
+            Self::Refused {
+                reason, weakness, ..
+            } => !reason.lacks_bound() || weakness.and_then(limit_behind).is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// The limit that refuses a table with `reason`.
+fn limit_of(reason: UnresolvedReason) -> Option<Exhaustion> {
+    reason.limit().map(Exhaustion::Cfg)
+}
+
+/// The limit that ended a weak flow. The ones of its references, the span among
+/// them, only left out other ways into a jump that it holds, which give no bound
+/// to one without it.
+fn limit_behind(weakness: Weakness) -> Option<Exhaustion> {
+    let span = Exhaustion::Cfg(CfgResource::Span);
+    weakness.limit().filter(|&limit| limit != span)
+}
+
+/// The first limit that no budget changes that ended `flow` or a reference of it. The
+/// caller pays for the references.
+fn limit_in(flow: &Flow) -> Option<Exhaustion> {
+    flow.first_limit().map(Exhaustion::Cfg)
 }
 
 /// Answers for the sites of one query. A site asked more than once has one
@@ -425,7 +519,7 @@ pub struct CaseReport {
     answers: Vec<Option<CaseOutcome>>,
     /// The place in `answers` of each site asked.
     places: Vec<usize>,
-    /// Distinct sites, and those that a quota stopped.
+    /// Distinct sites, and those that a quota or a limit stopped.
     pub distinct: u64,
     pub not_analyzed: u64,
     /// Where a quota stopped the work and which. The claims stop first, in
@@ -439,11 +533,34 @@ pub struct CaseReport {
     /// answered again, and the quota of the first.
     pub unchecked: u64,
     pub unchecked_cause: Option<Exhaustion>,
-    /// Distinct sites whose table was refused in a flow that a limit cut
-    /// short, so the refusal is not proven, with the first of them. A site
-    /// keeps counting when a map read from the bytes answers it.
+    /// Distinct sites whose map or refusal comes from a flow that a limit cut
+    /// short, so it is not proven, or whose table a limit refused, with the
+    /// first of them. A site keeps counting when a map read from the bytes
+    /// answers it.
     pub cut_short: u64,
     pub cut_short_at: Option<(Va, Exhaustion)>,
+    /// Distinct sites with a map whose ways in were not searched for in the
+    /// image, and the quota or the limit that stopped it.
+    pub unsearched: u64,
+    pub unsearched_cause: Option<Exhaustion>,
+}
+
+/// What a query of maps does and accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaseOptions {
+    /// Whether the second pass answers again the sites without a map of a flow.
+    pub again: bool,
+    /// What the maps may suppose of the program, of [`SUPPOSED`].
+    pub accepted: ProgramSet,
+}
+
+impl Default for CaseOptions {
+    fn default() -> Self {
+        Self {
+            again: true,
+            accepted: ProgramSet::ALL,
+        }
+    }
 }
 
 impl CaseReport {
@@ -553,12 +670,28 @@ fn answer_sites(
                 }
                 _ => None,
             };
+            // So is the limit of a weak one.
+            let limit = match flow {
+                Some(flow) if group.iter().any(|site| matches!(site.1, Hold::Weak(_))) => {
+                    match cfg.charge_work(flow.unresolved.len() as u64, WorkKind::Query) {
+                        Ok(()) => limit_in(flow),
+                        Err(error) => match CfgError::from(error) {
+                            CfgError::Exhausted(resource) => {
+                                halt(&mut stop, sites[order[group[0].2]], resource);
+                                None
+                            }
+                            error => return Err(error),
+                        },
+                    }
+                }
+                _ => None,
+            };
             for entry in group {
                 let (_, hold, position) = *entry;
                 let (site, claim) = (sites[order[position]], &claims[order[position]]);
                 let outcome = match (stop, flow) {
                     (None, Some(flow)) => {
-                        match with_flow(flows, flow, cfg, site, start, hold, claim) {
+                        match with_flow(flows, flow, cfg, site, hold, claim, limit) {
                             Ok((outcome, since)) => {
                                 if let Some(since) = since {
                                     entry.0 = since;
@@ -603,8 +736,8 @@ type Text<'t, 'a, 'b> = dyn FnMut(&mut Analysis<'a, 'b>, usize, &CaseOutcome, &m
 /// Maps that have less than they could, and the quota of the first.
 type Unchecked = Option<(u64, Exhaustion)>;
 
-/// What a quota that keeps a site from being answered again does to its
-/// answer. A map states something, so it stays and is counted, and one that no
+/// What a quota or a limit that keeps a site from being answered again does to
+/// its answer. A map states something, so it stays and is counted, and one that no
 /// owner was found for names the quota instead. An answer that found no map in
 /// the flows gives way, since the flow of another start or an extended one could
 /// give it. The others are facts of the bytes at the site or of an exact flow
@@ -612,10 +745,22 @@ type Unchecked = Option<(u64, Exhaustion)>;
 fn cut(outcome: &mut Option<CaseOutcome>, cause: Exhaustion, unchecked: &mut Unchecked) {
     match outcome {
         Some(CaseOutcome::Map(map)) => {
-            if let CaseEvidence::Unanchored { why } = &mut map.evidence
-                && let FromBytes::Uncovered { nearest } = *why
-            {
-                *why = FromBytes::Cut { cause, nearest };
+            if let CaseEvidence::Unanchored { why } = &mut map.evidence {
+                match why {
+                    FromBytes::Uncovered { nearest } => {
+                        *why = FromBytes::Cut {
+                            cause,
+                            nearest: *nearest,
+                        };
+                    }
+                    // Its line has the limit, and the count of the ones that a
+                    // limit cut short has the site.
+                    FromBytes::NoMap { limit, .. } if is_fixed(cause) => {
+                        limit.get_or_insert(cause);
+                        return;
+                    }
+                    _ => {}
+                }
             }
             unchecked.get_or_insert((0, cause)).0 += 1;
         }
@@ -703,7 +848,7 @@ fn answer_again<'a, 'b>(
     for position in positions() {
         // The bytes may give a map to a site that a quota stopped, which an
         // answer without one would not replace.
-        if matches!(distinct[position], Some(CaseOutcome::NotAnalyzed(_)))
+        if matches!(distinct[position], Some(CaseOutcome::NotAnalyzed(cause)) if !is_fixed(cause))
             && !matches!(again[position], Some(CaseOutcome::Map(_)))
         {
             again[position] = None;
@@ -732,7 +877,10 @@ fn answer_again<'a, 'b>(
             continue;
         }
         if let Some(CaseOutcome::NotAnalyzed(cause)) = again[position] {
-            cut(&mut distinct[position], cause, unchecked);
+            let first = distinct[position].as_ref();
+            if !(is_fixed(cause) && first.is_some_and(CaseOutcome::stands_at_a_limit)) {
+                cut(&mut distinct[position], cause, unchecked);
+            }
             again[position] = None;
             continue;
         }
@@ -842,13 +990,13 @@ pub fn case_maps(
     Ok(answers(analysis, sites, &mut |_, _, _, _| Ok(()))?.0)
 }
 
-/// [`case_maps`], with its second pass or without it.
+/// [`case_maps`] with `options`.
 pub fn case_maps_with(
     analysis: &mut Analysis<'_, '_>,
     sites: &[Va],
-    again: bool,
+    options: CaseOptions,
 ) -> Result<CaseReport, AnalysisError> {
-    Ok(answers_of(analysis, sites, again, &mut |_, _, _, _| Ok(()))?.0)
+    Ok(answers_of(analysis, sites, options, &mut |_, _, _, _| Ok(()))?.0)
 }
 
 /// [`case_maps`] with what writes each answer. The text of the first answers
@@ -863,16 +1011,17 @@ pub(crate) fn answers<'a, 'b>(
     sites: &[Va],
     text: &mut Text<'_, 'a, 'b>,
 ) -> Result<(CaseReport, Option<Counters>), AnalysisError> {
-    answers_of(analysis, sites, true, text)
+    answers_of(analysis, sites, CaseOptions::default(), text)
 }
 
-/// [`answers`], with the second pass or without it.
+/// [`answers`] with `options`.
 fn answers_of<'a, 'b>(
     analysis: &mut Analysis<'a, 'b>,
     sites: &[Va],
-    again: bool,
+    options: CaseOptions,
     text: &mut Text<'_, 'a, 'b>,
 ) -> Result<(CaseReport, Option<Counters>), AnalysisError> {
+    let CaseOptions { again, accepted } = options;
     let mut claims = analysis.first_claims(sites)?;
     let budget = analysis.budget();
     let mut order: Vec<usize> = Vec::new();
@@ -992,6 +1141,25 @@ fn answers_of<'a, 'b>(
             )?;
         }
     }
+    // A limit that no budget changes that cut short a flow near the site. A
+    // higher one could show that the flow reaches it.
+    for (outcome, &at) in distinct.iter_mut().zip(&order) {
+        if !outcome.as_ref().is_some_and(CaseOutcome::cut_by_a_limit) {
+            continue;
+        }
+        let claim = &claims.claims[at];
+        let alone = matches!(claim.owner, OwnerClaim::NotRecovered { examined: 0, .. });
+        let limit = match claim.limit {
+            None if alone => match analysis.past_every_span(sites[at]) {
+                Ok(past) => past.then_some(Exhaustion::Cfg(CfgResource::Span)),
+                Err(error) => Some(parent_exhaustion(&error).ok_or(error)?),
+            },
+            limit => limit,
+        };
+        if let Some(cause) = limit {
+            cut(outcome, cause, &mut unchecked);
+        }
+    }
     // Without room for that text there is no second examination nor second
     // pass, and the part that still prints may not deny that code covers an
     // address that none looked at again, nor a map that the pass could give.
@@ -1005,6 +1173,10 @@ fn answers_of<'a, 'b>(
             }
         }
     }
+    // The lines that it adds or takes cost nothing to write.
+    let unsearched = ways::search(analysis, &mut distinct, accepted, |at| {
+        claims.claims[order[at]].cut
+    })?;
     let mut not_analyzed = 0;
     let mut cut_short = 0;
     let mut cut_short_at = None;
@@ -1015,16 +1187,20 @@ fn answers_of<'a, 'b>(
                 stopped_at.get_or_insert((sites[at], *cause));
                 None
             }
-            Some(CaseOutcome::Refused { weakness, .. }) => {
-                weakness.and_then(|weakness| weakness.limit())
+            Some(CaseOutcome::Refused {
+                reason, weakness, ..
+            }) => weakness.and_then(limit_behind).or(limit_of(*reason)),
+            Some(CaseOutcome::Map(map)) => match map.evidence {
+                CaseEvidence::Unanchored {
+                    why: FromBytes::NoMap { limit, .. },
+                } => limit,
+                CaseEvidence::PartialFlow { limit, .. } => limit,
+                _ => None,
             }
-            Some(CaseOutcome::Map(CaseMap {
-                evidence:
-                    CaseEvidence::Unanchored {
-                        why: FromBytes::NoMap { limit, .. },
-                    },
-                ..
-            })) => *limit,
+            .or(match map.arithmetic {
+                Arithmetic::Unknown(UnknownArithmetic::Cut(limit)) => Some(limit),
+                _ => None,
+            }),
             _ => None,
         };
         if let Some(cause) = limit {
@@ -1042,6 +1218,8 @@ fn answers_of<'a, 'b>(
         unchecked_cause: unchecked.map(|(_, cause)| cause),
         cut_short,
         cut_short_at,
+        unsearched: unsearched.map_or(0, |(count, _)| count),
+        unsearched_cause: unsearched.map(|(_, cause)| cause),
     };
     Ok((report, paid))
 }
@@ -1093,6 +1271,7 @@ enum Hold {
 }
 
 /// What a site needs to be answered.
+#[allow(clippy::large_enum_variant)]
 enum Prepared {
     Done(CaseOutcome),
     /// The flow of `start` answers.
@@ -1208,6 +1387,7 @@ fn prepare(
                 Unanchored::Map(map) => CaseOutcome::Map(*map),
                 Unanchored::NoBound => CaseOutcome::NoBound,
                 Unanchored::Unsettled => CaseOutcome::NotRecovered { nearest },
+                Unanchored::AtALimit(limit) => CaseOutcome::NotAnalyzed(Exhaustion::Cfg(limit)),
             }));
         }
         OwnerClaim::NotCode(_) | OwnerClaim::NotAnalyzed { .. } => unreachable!(),
@@ -1215,16 +1395,16 @@ fn prepare(
     Ok(Prepared::Flow { start, hold })
 }
 
-/// The answer of a site from the flow of `start` that its claim names, and
-/// where the reading of its arithmetic begins, for a map that has one.
+/// The answer of a site from the flow that its claim names, and where the reading of
+/// its arithmetic begins, for a map that has one. `limit` is the one in a weak flow.
 fn with_flow(
     flows: &Flows<'_, '_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     site: Va,
-    start: Va,
     hold: Hold,
     claim: &AddressClaim,
+    limit: Option<Exhaustion>,
 ) -> Result<(CaseOutcome, Option<Va>), CfgError> {
     // The claim saw no flow that the budget weakened. Built again under a
     // spent quota this one may be, and then nothing is analyzed.
@@ -1238,21 +1418,20 @@ fn with_flow(
             "the flow of an exact claim is not exact when built again",
         ));
     }
-    from_flow(flows, flow, cfg, site, start, hold, claim)
+    from_flow(flows, flow, cfg, site, hold, claim, limit)
 }
 
-/// The answer that the flow of `start` gives for the jump at `site`, as
-/// [`with_flow`] returns it.
+/// The answer that `flow` gives for the jump at `site`, as [`with_flow`] returns it.
 fn from_flow(
     flows: &Flows<'_, '_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     site: Va,
-    start: Va,
     hold: Hold,
     claim: &AddressClaim,
+    limit: Option<Exhaustion>,
 ) -> Result<(CaseOutcome, Option<Va>), CfgError> {
-    let image = flows.image;
+    let (image, start) = (flows.image, flow.key.start);
     let base = image.image_base().0;
     let rva = (site.0 - base) as u32;
     if let Ok(at) = flow
@@ -1262,7 +1441,11 @@ fn from_flow(
         let evidence = match hold {
             Hold::Exact => CaseEvidence::Flow { start },
             Hold::NotExclusive(gap) => CaseEvidence::NotExclusive { start, gap },
-            Hold::Weak(weakness) => CaseEvidence::PartialFlow { start, weakness },
+            Hold::Weak(weakness) => CaseEvidence::PartialFlow {
+                start,
+                weakness,
+                limit,
+            },
         };
         return flow_map(image, flow, cfg, site, flow.jump_tables[at], evidence)
             .map(|(map, since)| (CaseOutcome::Map(map), since));
@@ -1385,6 +1568,8 @@ fn flow_map(
         unfollowed: None,
         region: None,
         starts: Vec::new(),
+        ways: Ways::Unproven,
+        place: ways::Place::default(),
     };
     Ok((map, since))
 }
@@ -1597,12 +1782,27 @@ fn flow_arithmetic(
     }
     // Every instruction from the block start to the comparison is a step, so
     // the steps may go on in a block that falls into this one.
-    if loaded.is_none() && falls_into_with_step(image, flow, cfg, chain, &name)? {
-        return Ok(Reading {
-            arithmetic: Arithmetic::Unknown(UnknownArithmetic::BranchTarget),
-            label_offset: None,
-            since: chain,
-        });
+    if loaded.is_none()
+        && let Some(before) = falls_into(image, flow, cfg, chain)?
+    {
+        let split = is_split(image, flow, cfg, chain)?;
+        if step_on(&before, &name).is_some() {
+            let limit = Exhaustion::Cfg(CfgResource::BlockInstructions);
+            return Ok(Reading {
+                arithmetic: Arithmetic::Unknown(if split {
+                    UnknownArithmetic::Cut(limit)
+                } else {
+                    UnknownArithmetic::BranchTarget
+                }),
+                label_offset: None,
+                since: chain,
+            });
+        }
+        // Only that one runs before the steps.
+        if split {
+            loaded = Some(loads(&before, selector));
+            since = Some(before.address);
+        }
     }
     let label_offset = match loaded {
         Some(true) if !steps.is_empty() => steps
@@ -1786,28 +1986,26 @@ fn resynchronizes<'i>(
     Ok(window.contains(&Meets::Reaches) && !window.contains(&Meets::Passes))
 }
 
-/// Whether the block of `flow` that ends where the block of `chain` starts
-/// falls through into it with a step on the selector as its last instruction.
-fn falls_into_with_step(
+/// The block of `flow` that ends where the block of `chain` starts, and that one.
+fn meeting(image: &PeView<'_>, flow: &Flow, chain: Va) -> Option<(BasicBlock, BasicBlock)> {
+    let rva = (chain.0 - image.image_base().0) as u32;
+    let block = *flow.block_at(Rva(rva))?;
+    let previous = *flow.block_at(Rva(block.start_rva.checked_sub(1)?))?;
+    (previous.start_rva + u32::from(previous.len) == block.start_rva).then_some((previous, block))
+}
+
+/// The instruction that falls through into the block of `chain`, from the block
+/// of `flow` that ends where it starts.
+fn falls_into(
     image: &PeView<'_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     chain: Va,
-    selector: &str,
-) -> Result<bool, CfgError> {
-    let base = image.image_base().0;
-    let Some(block) = flow.block_at(Rva((chain.0 - base) as u32)) else {
-        return Ok(false);
+) -> Result<Option<Instruction>, CfgError> {
+    let Some((previous, _)) = meeting(image, flow, chain) else {
+        return Ok(None);
     };
-    let start = block.start_rva;
-    let Some(previous) = start.checked_sub(1).and_then(|rva| flow.block_at(Rva(rva))) else {
-        return Ok(false);
-    };
-    if previous.start_rva + u32::from(previous.len) != start {
-        return Ok(false);
-    }
     let mut last: Option<Instruction> = None;
-    let previous = *previous;
     cfg.visit_block(
         image,
         flow,
@@ -1818,16 +2016,33 @@ fn falls_into_with_step(
             Visit::Continue
         },
     )?;
-    Ok(last.is_some_and(|instruction| {
-        instruction.flow == crate::x86::FlowControl::Next
-            && step_on(&instruction, selector).is_some()
-    }))
+    Ok(last.filter(|instruction| instruction.flow == crate::x86::FlowControl::Next))
+}
+
+/// Whether the block of `chain` starts there only because the one before it has as
+/// many instructions as a block may have.
+fn is_split(
+    image: &PeView<'_>,
+    flow: &Flow,
+    cfg: &mut CfgBudget<'_>,
+    chain: Va,
+) -> Result<bool, CfgError> {
+    let full =
+        |of: &(BasicBlock, BasicBlock)| u32::from(of.0.instruction_count) >= MAX_BLOCK_INSTRUCTIONS;
+    let Some((_, block)) = meeting(image, flow, chain).filter(full) else {
+        return Ok(false);
+    };
+    cfg.charge_work(flow.edges.len() as u64, WorkKind::Query)?;
+    let into = |edge: &&Edge| edge.target_rva == block.start_rva;
+    Ok(flow.edges.iter().filter(into).count() == 1)
 }
 
 /// One straight run that ends with the jump, and what it reads.
 struct Run {
     instructions: Vec<Instruction>,
     bound: Result<RunBound, UnresolvedReason>,
+    /// The limit that kept a bound from it.
+    limit: Option<CfgResource>,
 }
 
 /// What the bytes before a jump without an owner give.
@@ -1837,6 +2052,8 @@ enum Unanchored {
     NoBound,
     /// The runs disagree, or refuse the bound or the table they find.
     Unsettled,
+    /// None finds a bound, one of them for this limit.
+    AtALimit(CfgResource),
 }
 
 /// The map read from the bytes before `site`, for which no owner was found.
@@ -1868,6 +2085,9 @@ fn unanchored(
         .iter()
         .find_map(|run| Some((run, *run.bound.as_ref().ok()?)))
     else {
+        if let Some(limit) = runs.iter().find_map(|run| run.limit) {
+            return Ok(Unanchored::AtALimit(limit));
+        }
         let none = runs
             .iter()
             .all(|run| run.bound == Err(UnresolvedReason::JumpTableNoBound));
@@ -1965,6 +2185,8 @@ fn unanchored(
         unfollowed: None,
         region: None,
         starts: Vec::new(),
+        ways: Ways::Unproven,
+        place: ways::Place::default(),
     })))
 }
 
@@ -2018,7 +2240,8 @@ fn decode_runs(
             // The walk back from the jump reads each instruction once.
             let steps = (instructions.len() as u64).saturating_mul(RUN_STEP_WORK);
             cfg.charge_work(steps, WorkKind::Query)?;
-            let bound = run_bound(&instructions);
+            let mut limit = None;
+            let bound = run_bound(&instructions, &mut limit);
             if runs.len() == runs.capacity() {
                 let next = (runs.capacity() * 2).max(8);
                 cfg.parent_mut()
@@ -2028,6 +2251,7 @@ fn decode_runs(
             runs.push(Run {
                 instructions,
                 bound,
+                limit,
             });
         }
     }
@@ -2135,12 +2359,18 @@ pub fn gap_text(gap: Gap) -> String {
     }
 }
 
-/// Name of the quota that stopped the work.
+/// Name of the quota or the limit that stopped the work.
 pub fn exhaustion_text(cause: Exhaustion) -> String {
     match cause {
         Exhaustion::Cfg(resource) => format!("{resource:?}"),
         Exhaustion::BatchFlows => "BatchFlows".to_owned(),
     }
+}
+
+/// [`exhaustion_text`] after what it is, a limit when no budget changes it.
+pub fn exhaustion_kind_text(cause: Exhaustion) -> String {
+    let kind = if is_fixed(cause) { "limit" } else { "budget" };
+    format!("{kind} {}", exhaustion_text(cause))
 }
 
 /// Prints the answer for each site, `(argument, address)`, in order, as the
@@ -2151,15 +2381,15 @@ pub fn run_case<W: Write>(
     analysis: &mut Analysis<'_, '_>,
     sites: &[(String, Va)],
 ) -> Result<CaseReport, CaseError> {
-    run_case_with(out, analysis, sites, true)
+    run_case_with(out, analysis, sites, CaseOptions::default())
 }
 
-/// [`run_case`], with its second pass or without it.
+/// [`run_case`] with `options`.
 pub fn run_case_with<W: Write>(
     out: &mut W,
     analysis: &mut Analysis<'_, '_>,
     sites: &[(String, Va)],
-    again: bool,
+    options: CaseOptions,
 ) -> Result<CaseReport, CaseError> {
     let mut vas = Vec::new();
     analysis.budget().allocate(&mut vas, sites.len())?;
@@ -2167,7 +2397,7 @@ pub fn run_case_with<W: Write>(
     let (report, paid) = answers_of(
         analysis,
         &vas,
-        again,
+        options,
         &mut |analysis, at, outcome, budget| {
             write_outcome(&mut io::sink(), analysis, budget, &sites[at].0, outcome).map_err(
                 |error| {
@@ -2271,6 +2501,24 @@ fn write_outcome<W: Write>(
             writeln!(out, "{argument}: not a jump through a table: {jump}")?;
         }
         CaseOutcome::NoBound => writeln!(out, "{argument}: {NO_BOUND}")?,
+        CaseOutcome::Entered { start, ways } => {
+            write!(
+                out,
+                "{argument}: jump table refused: the bound of the paths of the flow of {} ",
+                site(*start)
+            )?;
+            match ways {
+                Ways::Shown(way) => writeln!(
+                    out,
+                    "is not the one of the program, since {}, between the tests and the jump",
+                    way_text(way)
+                )?,
+                Ways::Supposed { refused, .. } => {
+                    writeln!(out, "assumes {} in the program", names_of(*refused))?
+                }
+                Ways::Unproven | Ways::NotSearched { .. } => writeln!(out, "is not proven")?,
+            }
+        }
         CaseOutcome::Refused {
             reason,
             start,
@@ -2342,6 +2590,10 @@ fn write_outcome<W: Write>(
             )?,
             None => writeln!(out, "{argument}: no owner was found for this address")?,
         },
+        CaseOutcome::NotAnalyzed(cause) if is_fixed(*cause) => {
+            let limit = exhaustion_kind_text(*cause);
+            writeln!(out, "{argument}: not analyzed ({limit})")?;
+        }
         CaseOutcome::NotAnalyzed(_) => {
             writeln!(out, "{argument}: not analyzed (work budget)")?;
         }
@@ -2411,6 +2663,10 @@ fn unknown_text(cause: UnknownArithmetic) -> String {
             exhaustion_text(quota)
         ),
         UnknownArithmetic::BranchTarget => "other paths reach the cmp".to_owned(),
+        UnknownArithmetic::Cut(limit) => format!(
+            "the {} split the block of the cmp",
+            exhaustion_kind_text(limit)
+        ),
     }
 }
 
@@ -2468,12 +2724,22 @@ fn write_map<W: Write>(
     writeln!(out)?;
     match map.evidence {
         CaseEvidence::Flow { .. } => {}
-        CaseEvidence::PartialFlow { start, weakness } => writeln!(
-            out,
-            "    evidence: flow is partial ({}), from the flow of 0x{:08x}",
-            weakness_text(weakness),
-            start.0
-        )?,
+        CaseEvidence::PartialFlow {
+            start,
+            weakness,
+            limit,
+        } => {
+            write!(
+                out,
+                "    evidence: flow is partial ({}",
+                weakness_text(weakness)
+            )?;
+            // The weakness may already be that limit.
+            if let Some(limit) = limit.filter(|&limit| weakness.limit() != Some(limit)) {
+                write!(out, ", {}", exhaustion_kind_text(limit))?;
+            }
+            writeln!(out, "), from the flow of 0x{:08x}", start.0)?;
+        }
         CaseEvidence::NotExclusive { start, gap } => writeln!(
             out,
             "    evidence: reached from 0x{:08x}, not proven exclusive ({})",
@@ -2493,15 +2759,22 @@ fn write_map<W: Write>(
                 FromBytes::Cut { cause, nearest } => {
                     write!(
                         out,
-                        "the budget {} ended before the flow of a function could answer",
-                        exhaustion_text(cause)
+                        "the {} ended before the flow of a function could answer",
+                        exhaustion_kind_text(cause)
                     )?;
                     nearest
                 }
-                FromBytes::NoMap { start, refusal, .. } => {
+                FromBytes::NoMap {
+                    start,
+                    refusal,
+                    limit,
+                } => {
                     write!(out, "the flow of 0x{:08x} gives no map there", start.0)?;
                     if let Some(reason) = refusal {
                         write!(out, " ({})", refusal_text(reason))?;
+                    }
+                    if let Some(cause) = limit {
+                        write!(out, " ({})", exhaustion_kind_text(cause))?;
                     }
                     None
                 }
@@ -2573,6 +2846,7 @@ fn write_map<W: Write>(
             unfollowed_text(unfollowed)
         )?;
     }
+    write_ways(out, map, owner)?;
     if map.region.is_some() {
         write!(
             out,
@@ -2668,6 +2942,87 @@ fn write_map<W: Write>(
         writeln!(out, "    other values -> {}", exits.join(" or "))?;
     }
     Ok(())
+}
+
+fn names_of(program: ProgramSet) -> String {
+    let names: Vec<_> = program.iter().map(Supposition::as_str).collect();
+    names.join(", ")
+}
+
+/// What the image shows, as the start of a sentence about where it goes in.
+fn way_text(way: &WayIn) -> String {
+    let at = way.at.0;
+    let from = way.from.map_or(0, |from| from.0);
+    let mut text = match way.kind {
+        WayKind::Named => format!("the image names 0x{at:08x}"),
+        WayKind::Loader => format!("the loader calls 0x{at:08x}"),
+        WayKind::Pointed => format!("0x{from:08x} holds the address 0x{at:08x}"),
+        WayKind::Called => format!("the call at 0x{from:08x} goes to 0x{at:08x}"),
+        WayKind::Jumped => format!("the jump at 0x{from:08x} goes to 0x{at:08x}"),
+    };
+    if way.into != way.at {
+        text.push_str(&format!(", which runs into 0x{:08x}", way.into.0));
+    }
+    text
+}
+
+/// Writes what the values of `map` suppose of the program, or what is against
+/// it. `owner` is the start whose flow gives the map, `None` for several.
+fn write_ways<W: Write>(out: &mut W, map: &CaseMap, owner: Option<Va>) -> io::Result<()> {
+    // The last byte of each range, as the values of a map have the last one.
+    let ranges = |stretch: &[std::ops::Range<Va>]| {
+        let ranges: Vec<String> = stretch
+            .iter()
+            .map(|range| format!("0x{:08x}..0x{:08x}", range.start.0, range.end.0 - 1))
+            .collect();
+        ranges.join(" or ")
+    };
+    match &map.ways {
+        Ways::Unproven => Ok(()),
+        Ways::Supposed {
+            stretch,
+            program,
+            refused,
+        } if refused.is_empty() => {
+            write!(out, "    no other value comes by the paths of the flow of ")?;
+            match owner {
+                Some(start) => write!(out, "0x{:08x}", start.0)?,
+                None => write!(out, "each start")?,
+            }
+            writeln!(
+                out,
+                "; for the program this assumes {} (nothing else goes into {})",
+                names_of(*program),
+                ranges(stretch)
+            )
+        }
+        Ways::Supposed {
+            stretch, refused, ..
+        } => writeln!(
+            out,
+            "    evidence: without {} code may go into {}, between the test and the jump, with other values",
+            names_of(*refused),
+            ranges(stretch)
+        ),
+        Ways::Shown(way) => writeln!(
+            out,
+            "    evidence: {}, between the test and the jump, which may reach the jump with other values",
+            way_text(way)
+        ),
+        Ways::NotSearched { stretch, cause } => {
+            write!(
+                out,
+                "    evidence: the {} ended before the image was searched for other ways into ",
+                exhaustion_kind_text(*cause)
+            )?;
+            if stretch.is_empty() {
+                write!(out, "the code between the test and the jump")?;
+            } else {
+                write!(out, "{}", ranges(stretch))?;
+            }
+            writeln!(out, ", which may reach the jump with other values")
+        }
+    }
 }
 
 /// The runs of consecutive values of `slots`, signed and in order.
@@ -3068,6 +3423,8 @@ mod tests {
                 slots: Vec::new(),
                 evidence: CaseEvidence::Unanchored { why },
                 starts: Vec::new(),
+                ways: Ways::Unproven,
+                place: ways::Place::default(),
                 region: None,
                 unfollowed: None,
             });
@@ -3349,6 +3706,8 @@ mod tests {
             unfollowed: None,
             region: None,
             starts: Vec::new(),
+            ways: Ways::Unproven,
+            place: ways::Place::default(),
         });
         let cause = Exhaustion::Cfg(CfgResource::SessionWork);
         let mut unchecked = None;

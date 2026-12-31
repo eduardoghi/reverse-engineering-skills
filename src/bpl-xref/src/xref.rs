@@ -111,6 +111,12 @@ impl ReferenceIndex {
         Ok(refs)
     }
 
+    /// Whether the dword at `at` is relocated and has the address `target`.
+    pub(crate) fn has(&self, target: Va, at: Va, budget: &mut Budget) -> Result<bool> {
+        budget.work(search_work(self.entries.len()))?;
+        Ok(self.entries.binary_search(&(target, at)).is_ok())
+    }
+
     /// Whether a relocated dword has the address `target`.
     pub(crate) fn is_relocated(&self, target: Va, budget: &mut Budget) -> Result<bool> {
         budget.work(search_work(self.entries.len()))?;

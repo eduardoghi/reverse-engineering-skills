@@ -137,8 +137,7 @@ pub(super) struct Resolution {
     pub records: Vec<Decoded>,
     pub kept: Vec<bool>,
     pub excluded: Vec<bool>,
-    /// Every candidate is known to be kept.
-    whole: bool,
+    resolved: overlap::Resolved,
     bytes: u64,
 }
 
@@ -415,7 +414,7 @@ impl Builder<'_, '_, '_> {
     ) -> Result<Option<(StructureState, Resolution, Ended)>, CfgStop> {
         let mut state = self.intersect(settled, settled)?;
         let mut grown = None;
-        let mut left = Ok(Extended::Refused);
+        let mut left = Ok(Extended::Grew);
         for round in rounds + 1..=MAX_RECOVERY_ROUNDS {
             self.metrics.recovery_rounds = round;
             left = self.extension_round(settled, first, &mut state, &mut grown, decoder, kind);
@@ -425,6 +424,10 @@ impl Builder<'_, '_, '_> {
         }
         let ended = match left {
             Ok(Extended::Settled) => Ended::Accepted,
+            Ok(Extended::Grew) => {
+                self.come_to(CfgResource::RecoveryRounds);
+                Ended::Refused
+            }
             _ => Ended::Refused,
         };
         if let Some(resolution) = grown {
@@ -461,7 +464,12 @@ impl Builder<'_, '_, '_> {
             return Err(stop);
         }
         if next == *state && !next.reject_unconfirmed() {
+            let limits = match grown {
+                Some(_) => Ok(()),
+                None => self.keep_limits(settled, &next),
+            };
             self.drop_state(next);
+            limits?;
             // Without a kept set of its own, the regions bounded nothing.
             let holds = match grown {
                 Some(grown) => self.keeps_all(first, grown)?,
@@ -478,8 +486,12 @@ impl Builder<'_, '_, '_> {
         let news =
             grown.is_some() || next.tables.active().count() != settled.tables.active().count();
         if !news || !next.keeps_tables(settled) || !next.grows(state) {
+            let limits = match grown {
+                Some(_) => Ok(()),
+                None => self.keep_limits(settled, &next),
+            };
             self.drop_state(next);
-            return Ok(Extended::Refused);
+            return limits.map(|()| Extended::Refused);
         }
         self.drop_state(std::mem::replace(state, next));
         if let Some(old) = grown.take() {
@@ -496,6 +508,38 @@ impl Builder<'_, '_, '_> {
         self.release_structure(structure);
         *grown = Some(resolved?);
         Ok(Extended::Grew)
+    }
+
+    /// Keeps the limits of the regions of `next`, the first round, that no chain
+    /// of `settled` came to. A refused extension without a flow has no other place
+    /// for them.
+    fn keep_limits(
+        &mut self,
+        settled: &StructureState,
+        next: &StructureState,
+    ) -> Result<(), CfgStop> {
+        let Some(extension) = self.extension.as_mut().filter(|of| of.limit.is_some()) else {
+            return Ok(());
+        };
+        let (first, records) = (&settled.tables, &next.tables.records);
+        let search = search_work(first.records.len());
+        self.budget
+            .charge_reserved_work((records.len() as u64).saturating_mul(1 + search))?;
+        for record in records {
+            let by_chain = |of: &TableRecord| of.limit.is_some();
+            if let Some(limit) = record.limit
+                && !first.record(record.site).is_some_and(by_chain)
+            {
+                let limit = (record.site, limit);
+                push_accounted(
+                    &mut extension.limits,
+                    limit,
+                    self.budget,
+                    &mut self.temp_bytes,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Pays the comparisons of a round, `next == state`,
@@ -1054,7 +1098,7 @@ impl Builder<'_, '_, '_> {
         let mut resolution = Resolution {
             kept: vec![false; count],
             excluded: vec![false; count],
-            whole: false,
+            resolved: overlap::Resolved::Settled,
             keys,
             records,
             bytes,
@@ -1083,7 +1127,7 @@ impl Builder<'_, '_, '_> {
             budget: self.budget,
             temp_bytes: &mut self.temp_bytes,
         };
-        resolution.whole = overlap::resolve(
+        resolution.resolved = overlap::resolve(
             &input,
             &mut resolution.excluded,
             &mut resolution.kept,
@@ -1104,7 +1148,8 @@ impl Builder<'_, '_, '_> {
     pub(super) fn apply_kept(&mut self, resolution: &Resolution) -> Result<(), CfgStop> {
         // The candidates are the decoded instructions, in the same order.
         debug_assert_eq!(self.decoded.len(), resolution.keys.len());
-        if resolution.whole {
+        self.unrepaired = resolution.resolved == overlap::Resolved::Unrepaired;
+        if resolution.resolved == overlap::Resolved::Whole {
             self.metrics.overlap_conflicts = 0;
             return Ok(());
         }

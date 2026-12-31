@@ -3,6 +3,12 @@
 
 use std::path::Path;
 
+use bpl_xref::analysis::Analysis;
+use bpl_xref::case::case_maps;
+use bpl_xref::cfg::{CfgLimits, CfgResource};
+use bpl_xref::locate::Exhaustion;
+use bpl_xref::{Budget, Limits, PeView, Va};
+
 use super::class_images::{BASE, Class, Package, SECTIONS, put32};
 use super::probe_image::{
     DAMAGED_FORM, FORM, OUTSIDE, Probe, RESOURCES, case_of_two, probe, with_forms, with_resources,
@@ -10,10 +16,10 @@ use super::probe_image::{
 use super::{CLOSED_PIPE, Sink, run, text};
 
 /// A file in the temporary folder, removed at the end of the test.
-struct File(std::path::PathBuf);
+pub(super) struct File(std::path::PathBuf);
 
 impl File {
-    fn new(name: &str, data: &[u8]) -> Self {
+    pub(super) fn new(name: &str, data: &[u8]) -> Self {
         let name = format!("bpl-cli-status-{}-{name}.exe", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, data).unwrap();
@@ -37,7 +43,7 @@ impl Drop for File {
 
 /// The status, stdout and stderr of a run. A status 2 without a reason on
 /// stderr is an error in every test.
-fn told(file: &Path, args: &[&str]) -> (i32, String, String) {
+pub(super) fn told(file: &Path, args: &[&str]) -> (i32, String, String) {
     let ran = run(file, args, Sink::Read, Sink::Read);
     let status = ran.status.unwrap();
     let (stdout, stderr) = (text(&ran.stdout), text(&ran.stderr));
@@ -848,11 +854,208 @@ fn a_map_of_the_bytes_does_not_hide_a_flow_that_a_limit_cuts_short() {
         assert!(stdout.contains(says), "{name} {stdout}");
         assert!(
             stderr.starts_with(
-                "bpl-xref: case: 1 of 1 sites whose flow a limit cut short before their table (limit "
+                "bpl-xref: case: 1 of 1 sites whose flow or table a limit cut short (limit "
             ),
             "{name} {stderr}"
         );
     }
+}
+
+/// The limits of the search for the bound of a table. `code` is a function, or
+/// bytes that no function has when `owned` is false, and `X` is a `ret` after it.
+/// The jump goes through a table of the first `cases` returns after that.
+fn at_a_table_limit(owned: bool, code: &[&[u8]], to_x: &[usize], cases: u32) -> (Vec<u8>, u32) {
+    let mut package = Package::new("Limit.bpl");
+    package.put(&[0xc3, 0xcc, 0xcc, 0xcc]);
+    let start = package.here();
+    let mut bytes = code.concat();
+    let x = bytes.len() + 7;
+    for &at in to_x {
+        bytes[at] = u8::try_from(x - at - 1).unwrap();
+    }
+    package.put(&bytes);
+    let jump = package.put(&[0xff, 0x24, 0x85]);
+    let table = package.dword(0);
+    let ret = package.put(&[0xc3]);
+    package.align();
+    package.patch(table, package.here());
+    package.relocate(table);
+    for _ in 0..cases {
+        package.pointer(ret);
+    }
+    if owned {
+        package.export("Limit", start);
+    }
+    (package.build(), jump)
+}
+
+#[test]
+fn a_table_that_a_limit_leaves_without_a_map_ends_with_2() {
+    const GUARD: [u8; 5] = [0x83, 0xf8, 0x01, 0x77, 0x00];
+    // cmp eax, 0x1000 / ja X
+    const LARGE: [u8; 7] = [0x3d, 0x00, 0x10, 0x00, 0x00, 0x77, 0x00];
+    const NEXT: [u8; 2] = [0xeb, 0x00];
+    let few = [0x90; 28];
+    let many = [0x90; 29];
+    let search = "not analyzed (limit BoundSearch)";
+    let stopped = "bpl-xref: case: 1 of 1 sites not analyzed (limit BoundSearch, stopped at site ";
+    let entries = "not analyzed (limit TableEntries)";
+    let none = "no owner was found for this address";
+    let cut = "bpl-xref: case: 1 of 1 sites whose flow or table a limit cut short (limit TableEntries, first at site ";
+    let of_entries =
+        "bpl-xref: case: 1 of 1 sites not analyzed (limit TableEntries, stopped at site ";
+    // Whether a function has the code, the code, where it goes to X, what the
+    // answer says and the reason of a status 2.
+    type Row<'r> = (bool, &'r [&'r [u8]], &'r [usize], &'r str, &'r str);
+    let rows: [Row<'_>; 7] = [
+        (true, &[&GUARD, &NEXT, &few], &[4], "case on eax (0..1)", ""),
+        (true, &[&GUARD, &NEXT, &many], &[4], search, stopped),
+        (true, &[&LARGE], &[6], "the bound exceeds 4096 entries", cut),
+        (true, &[&LARGE, &NEXT], &[6], entries, of_entries),
+        (false, &[&LARGE], &[6], entries, of_entries),
+        (false, &[&[0x90; 30]], &[], "no cmp and ja", ""),
+        (false, &[&[0x90; 33]], &[], search, stopped),
+    ];
+    for (row, (owned, code, to_x, says, reason)) in rows.into_iter().enumerate() {
+        let (data, jump) = at_a_table_limit(owned, code, to_x, 2);
+        let file = File::new(&format!("table-limit-{row}"), &data);
+        let (status, stdout, stderr) = told(&file, &["case", "{file}", &format!("{jump:x}")]);
+        assert!(stdout.contains(says), "{row} {stdout}{stderr}");
+        assert!(!stdout.contains(none), "{row} {stdout}");
+        if reason.is_empty() {
+            assert_eq!((status, &*stderr), (0, ""), "{row} {stdout}");
+        } else {
+            assert_eq!(status, 2, "{row} {stdout}{stderr}");
+            assert_eq!(stderr, format!("{reason}0x{jump:08x})\n"), "{row} {stdout}");
+        }
+    }
+}
+
+/// The span of a flow, for a jump through a table that no flow holds because the
+/// one of its function ends before it, or because every start is too far.
+#[test]
+fn a_jump_past_the_span_of_every_flow_ends_with_2() {
+    // A jump with no bound before it, and one with a map read from the bytes.
+    let plain = &[][..];
+    let bounded = &[0x83, 0xf8, 0x01, 0x77, 0x07][..];
+    // A function that only goes `to` bytes after its start, and `len` bytes.
+    let jump = |to: i32, len: usize| {
+        let mut code = vec![0xe9];
+        code.extend_from_slice(&(to - 5).to_le_bytes());
+        code.resize(len, 0xcc);
+        code
+    };
+    for (name, code, limit) in [
+        ("inside", jump(0x3_ff00, 0x3_ff00), None),
+        ("before the start", jump(-4, 0x100), None),
+        ("outside", jump(0x4_0100, 0x100), Some("Span")),
+        ("too far", vec![0xcc; 0x4_0100], Some("Span")),
+    ] {
+        for (guard, map) in [(plain, false), (bounded, true)] {
+            let mut package = Package::new("Long.bpl");
+            package.put(&[0xc3, 0xcc, 0xcc, 0xcc]);
+            let start = package.put(&code);
+            package.put(guard);
+            let site = package.put(&[0xff, 0x24, 0x85]);
+            let table = package.dword(0);
+            let ret = package.put(&[0xc3]);
+            package.align();
+            package.patch(table, package.here());
+            package.relocate(table);
+            package.pointer(ret);
+            package.pointer(ret);
+            package.export("Long", start);
+            package.put(&vec![0xcc; 0x4_0100]);
+            let file = File::new(&format!("flow-{name}-{map}"), &package.build());
+            let (status, stdout, stderr) = told(&file, &["case", "{file}", &format!("{site:x}")]);
+            let whole = format!("{name} {map} {stdout}{stderr}");
+            assert_eq!(status, if limit.is_some() { 2 } else { 0 }, "{whole}");
+            assert_eq!(stdout.contains("case on eax (0..1)"), map, "{whole}");
+            let Some(limit) = limit else {
+                assert!(!stdout.contains("limit"), "{whole}");
+                continue;
+            };
+            let says = if map {
+                format!("since the limit {limit} ended before the flow of a function could answer")
+            } else {
+                format!("not analyzed (limit {limit})")
+            };
+            assert!(stdout.contains(&says), "{whole}");
+            assert!(stderr.contains(&format!("limit {limit}")), "{whole}");
+        }
+    }
+}
+
+/// The instructions of a flow, with quotas that let it get to that limit.
+#[test]
+fn a_jump_past_the_instructions_of_its_flow_names_that_limit() {
+    let limit = Some(Exhaustion::Cfg(CfgResource::Instructions));
+    for (nops, limit) in [(0x10, None), (0x1_0000, limit)] {
+        let mut package = Package::new("Long.bpl");
+        let start = package.put(&vec![0x90; nops]);
+        package.put(&[0xc3]);
+        let site = package.put(&[0xff, 0x24, 0x85]);
+        package.dword(0);
+        package.export("Long", start);
+        let data = package.build();
+        let mut budget = Budget::new(Limits {
+            memory_bytes: 1 << 30,
+            work: 1 << 32,
+            ..Limits::default()
+        });
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut limits = CfgLimits::for_budget(&budget, 1 << 30);
+        limits.flow_work = limits.session_work;
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let site = Va(u64::from(site));
+        let report = case_maps(&mut analysis, &[site]).unwrap();
+        assert_eq!(report.stopped_at, limit.map(|limit| (site, limit)));
+    }
+}
+
+/// A map from a flow that a limit cut short is there, and the ways into its
+/// jump may not be all.
+#[test]
+fn a_map_of_a_flow_with_a_table_past_the_limit_ends_with_2() {
+    let mut package = Package::new("Partial.bpl");
+    package.put(&[0xc3, 0xcc, 0xcc, 0xcc]);
+    // cmp edx, last / ja over the jump / jmp [edx*4+T], and the other jump
+    let shape = |package: &mut Package, last: u32| {
+        let start = package.put(&[0x81, 0xfa]);
+        package.dword(last);
+        package.put(&[0x77, 0x07, 0xff, 0x24, 0x95]);
+        let first = package.dword(0);
+        package.put(&[0x83, 0xf8, 0x01, 0x77, 0x07]);
+        let jump = package.put(&[0xff, 0x24, 0x85]);
+        let second = package.dword(0);
+        let ret = package.put(&[0xc3]);
+        package.align();
+        for table in [first, second] {
+            package.patch(table, package.here());
+            package.relocate(table);
+        }
+        package.pointer(ret);
+        package.pointer(ret);
+        (start, jump)
+    };
+    let (whole, first) = shape(&mut package, 1);
+    let (cut, second) = shape(&mut package, 0x1000);
+    package.export("Whole", whole);
+    package.export("Cut", cut);
+    let file = File::new("partial-limit", &package.build());
+    let ask = |jump: u32| told(&file, &["case", "{file}", &format!("{jump:x}")]);
+    let (status, stdout, stderr) = ask(first);
+    assert_eq!((status, &*stderr), (0, ""), "{stdout}");
+    let (status, stdout, stderr) = ask(second);
+    assert!(
+        stdout.contains("path left open at JumpTableTooLarge"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("case on eax (0..1)"), "{stdout}");
+    let reason = "bpl-xref: case: 1 of 1 sites whose flow or table a limit cut short (limit \
+                  TableEntries, first at site ";
+    assert_eq!(status, 2);
+    assert_eq!(stderr, format!("{reason}0x{second:08x})\n"));
 }
 
 /// The rounds that settle the tables of a flow are a limit, not a quota of the
@@ -892,7 +1095,7 @@ fn a_flow_that_a_limit_cuts_short_leaves_no_digest_and_no_refusal_of_a_table() {
     assert_eq!(status, 2, "{stdout}{stderr}");
     assert!(
         stderr.starts_with(
-            "bpl-xref: case: 1 of 1 sites whose flow a limit cut short before their table (limit "
+            "bpl-xref: case: 1 of 1 sites whose flow or table a limit cut short (limit "
         ),
         "{stderr}"
     );

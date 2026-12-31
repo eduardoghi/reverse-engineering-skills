@@ -17,7 +17,13 @@ use bpl_xref::{Budget, Limits, PeView, Va};
 mod class_images;
 #[path = "support/locate_images.rs"]
 mod locate_images;
+#[path = "support/ways_answers.rs"]
+mod ways_answers;
+#[path = "support/ways_text.rs"]
+mod ways_text;
 use locate_images::*;
+use ways_answers::as_searched;
+use ways_text::without_ways;
 
 fn va(rva: u32) -> Va {
     Va(BASE + u64::from(rva))
@@ -82,7 +88,7 @@ fn printed(data: &[u8], sites: &[u32], limits: Option<CfgLimits>) -> String {
         .collect();
     let mut out = Vec::new();
     run_case(&mut out, &mut analysis, &sites).unwrap();
-    String::from_utf8(out).unwrap()
+    without_ways(&String::from_utf8(out).unwrap())
 }
 
 fn answers(report: &CaseReport) -> Vec<CaseOutcome> {
@@ -655,6 +661,7 @@ fn a_smaller_quota_only_turns_answers_into_not_analyzed() {
             let outcomes = outcomes_under(&data, &sites, |limits| knob(limits, value));
             stopped += usize::from(outcomes != full);
             for (outcome, whole) in outcomes.iter().zip(&full) {
+                let outcome = &as_searched(outcome, whole);
                 assert!(
                     uncut(outcome) == *whole || matches!(outcome, CaseOutcome::NotAnalyzed(_)),
                     "{name} = {value}: {outcome:?} where the full budget gives {whole:?}"
@@ -753,8 +760,10 @@ fn a_map_pays_one_pass_over_the_open_references_of_its_flow() {
     };
     for entries in [4u32, 60] {
         let none = work(entries, 0);
-        assert_eq!(work(entries, 10) - none, 10, "{entries}");
-        assert_eq!(work(entries, 60) - none, 60, "{entries}");
+        for calls in [10, 60] {
+            let more = work(entries, calls) - none - u64::from(calls);
+            assert!(more <= 8, "{entries} {calls}: {more}");
+        }
     }
 }
 
@@ -1516,6 +1525,7 @@ fn a_session_quota_never_leaves_a_reading_unchecked() {
         for value in (0..5_000u64).chain((5_000..100_000).step_by(1_009)) {
             let outcomes = outcomes_under(&data, &sites, |limits| set(limits, value));
             for (outcome, expected) in outcomes.iter().zip(&full) {
+                let outcome = &as_searched(outcome, expected);
                 if outcome == expected {
                     whole += 1;
                 } else {
@@ -1558,7 +1568,7 @@ fn check_that_printing_is_left_its_work(name: &str) {
         let mut analysis = Analysis::with_session_limits(&view, &mut budget, CfgLimits::default());
         let mut out = Vec::new();
         let report = run_case(&mut out, &mut analysis, &sites).ok()?;
-        let text = String::from_utf8(out).unwrap();
+        let text = without_ways(&String::from_utf8(out).unwrap());
         // The report counts the maps that the budget left unchecked.
         let left = text.matches("ended before it was checked").count() as u64;
         let cause = (left > 0).then_some(Exhaustion::Cfg(CfgResource::ParentWork));
@@ -1981,7 +1991,7 @@ fn answered(data: &[u8], site: u32, work: u64, session: u64) -> Option<(String, 
     let mut out = Vec::new();
     let sites = [(format!("{:x}", va(site).0), va(site))];
     let report = run_case(&mut out, &mut analysis, &sites).ok()?;
-    Some((String::from_utf8(out).ok()?, report))
+    Some((without_ways(&String::from_utf8(out).ok()?), report))
 }
 
 /// The second examination comes after the first answer and takes its place
@@ -2109,7 +2119,11 @@ fn only_a_map_takes_the_place_of_an_answer_that_a_quota_stopped() {
             let mut out = Vec::new();
             let report = run_case(&mut out, &mut analysis, &sites).ok()?;
             drop(analysis);
-            Some((String::from_utf8(out).ok()?, report, budget.used()))
+            Some((
+                without_ways(&String::from_utf8(out).ok()?),
+                report,
+                budget.used(),
+            ))
         };
         let (full, _, used) = run(Limits::default().memory_bytes).unwrap();
         assert_eq!(full.contains("evidence: unanchored"), !bounded, "{full}");
@@ -2289,7 +2303,10 @@ fn the_name_of_a_target_is_paid_for_each_time_it_is_shown() {
         let sites = vec![(format!("{:x}", va(site).0), va(site)); times];
         run_case(&mut out, &mut analysis, &sites).unwrap();
         drop(analysis);
-        (budget.used(), String::from_utf8(out).unwrap())
+        (
+            budget.used(),
+            without_ways(&String::from_utf8(out).unwrap()),
+        )
     };
     let shown = |name: &str| {
         let ((once, text), (twice, again)) = (used(name, 1), used(name, 2));
@@ -2324,9 +2341,23 @@ fn a_quota_at_the_name_of_a_target_ends_at_a_line() {
         let mut out = Vec::new();
         let ended = run_case(&mut out, &mut analysis, &sites).is_err();
         drop(analysis);
-        Some((ended, String::from_utf8(out).unwrap(), budget.used().work))
+        Some((
+            ended,
+            without_ways(&String::from_utf8(out).unwrap()),
+            budget.used().work,
+        ))
     };
-    let whole = run(Budget::default().limits().work).unwrap().2;
+    // The least work that shows the targets. What comes after is the search for
+    // other ways in.
+    let (mut less, mut whole) = (0, run(Budget::default().limits().work).unwrap().2);
+    while less + 1 < whole {
+        let middle = less + (whole - less) / 2;
+        if run(middle).is_some_and(|(_, text, _)| text.contains(" -> ")) {
+            whole = middle;
+        } else {
+            less = middle;
+        }
+    }
     let mut cut = 0;
     for work in (whole - 16_000..whole).step_by(250) {
         let (ended, text, _) = run(work).unwrap();

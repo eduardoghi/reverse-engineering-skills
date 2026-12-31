@@ -26,6 +26,8 @@ pub(in crate::vcall) struct Gained {
 #[derive(Clone, Copy)]
 enum Waiting {
     Unowned,
+    /// Unowned as well, and this fixed limit cut a flow that could have the call.
+    Limited(Exhaustion),
     Cut(Exhaustion),
     Owner(AddressClaim),
 }
@@ -41,7 +43,7 @@ const NO_OWNER: OwnerClaim = OwnerClaim::NotRecovered {
 impl Reclaimable for Waiting {
     fn owner(&self) -> OwnerClaim {
         match *self {
-            Waiting::Unowned => NO_OWNER,
+            Waiting::Unowned | Waiting::Limited(_) => NO_OWNER,
             Waiting::Cut(cause) => NO_OWNER.cut(cause),
             Waiting::Owner(claim) => claim.owner,
         }
@@ -52,7 +54,14 @@ impl Reclaimable for Waiting {
     }
 
     fn uncovered(&self) -> bool {
-        matches!(self, Waiting::Unowned)
+        matches!(self, Waiting::Unowned | Waiting::Limited(_))
+    }
+
+    fn read(self, _: bool, _: Option<Exhaustion>, cut: Option<Exhaustion>) -> Self {
+        match (self, cut) {
+            (Waiting::Unowned, Some(cause)) => Waiting::Limited(cause),
+            _ => self,
+        }
     }
 }
 
@@ -63,6 +72,11 @@ pub(in crate::vcall) fn find(sites: &[usize], at: usize) -> Option<usize> {
     sites.binary_search(&at).ok()
 }
 
+/// The positions in `first` of the calls without an owner.
+fn unowned(first: &Trace) -> impl Iterator<Item = usize> {
+    (0..first.sites.len()).filter(|&at| first.is_unowned(at))
+}
+
 /// Whether `options` accept what the second examination supposes.
 pub(in crate::vcall) fn is_accepted(options: &VcallOptions) -> bool {
     CALLED.is_subset(options.accepted)
@@ -70,12 +84,13 @@ pub(in crate::vcall) fn is_accepted(options: &VcallOptions) -> bool {
 
 /// Makes the second examination of the calls of `first` without an owner,
 /// and traces those that it gives an owner. `None` when none of them changes.
+/// `first` takes the limit of those that stay without one.
 /// With `stop`, a quota that ended before this, none is examined.
 pub(in crate::vcall) fn ask<'t, 'w: 't, 's, 'a>(
     analysis: &mut Analysis<'a, '_>,
     classes: &'w ClassWorld<'s, 'a>,
     objects: impl FnOnce(&mut Budget) -> Result<&'t mut ObjectReader<'w, 's, 'a>, Error>,
-    first: &Trace,
+    first: &mut Trace,
     options: &VcallOptions,
     mut stop: Option<Exhaustion>,
 ) -> Result<Option<Gained>, AnalysisError> {
@@ -85,8 +100,7 @@ pub(in crate::vcall) fn ask<'t, 'w: 't, 's, 'a>(
         let paid = analysis.budget().work(first.sites.len() as u64);
         unless_spent(&mut stop, paid)?;
     }
-    let unowned = || (0..first.sites.len()).filter(|&at| first.is_unowned(at));
-    let count = unowned().count();
+    let count = unowned(first).count();
     if count == 0 {
         return Ok(None);
     }
@@ -100,7 +114,7 @@ pub(in crate::vcall) fn ask<'t, 'w: 't, 's, 'a>(
     claims.attribution.sites.unverified = count as u64;
     room(analysis, &mut own, &mut keys, count, &mut stop)?;
     room(analysis, &mut own, &mut claims.claims, count, &mut stop)?;
-    keys.extend(unowned().map(|at| first.sites[at].0));
+    keys.extend(unowned(first).map(|at| first.sites[at].0));
     claims.claims.resize(count, Waiting::Unowned);
     let keep = |_: &mut Budget, _: &[(Va, u32)], _: Waiting| Ok(());
     if let Err(error) = analysis.reclaim(&keys, &mut claims, Waiting::Owner, stop, keep) {
@@ -108,7 +122,16 @@ pub(in crate::vcall) fn ask<'t, 'w: 't, 's, 'a>(
         stop.get_or_insert(cause);
         claims.claims.fill(Waiting::Cut(cause));
     }
-    let changed = |claim: &&Waiting| !matches!(claim, Waiting::Unowned);
+    let mut asked = claims.claims.iter();
+    for at in 0..first.sites.len() {
+        if first.is_unowned(at)
+            && let Some(&Waiting::Limited(cause)) = asked.next()
+            && let facts @ Err(None) = &mut first.sites[at].1.facts
+        {
+            *facts = Err(Some(cause));
+        }
+    }
+    let changed = |claim: &&Waiting| !claim.uncovered();
     let count = claims.claims.iter().filter(changed).count();
     if count == 0 {
         return Ok(None);
@@ -124,9 +147,9 @@ pub(in crate::vcall) fn ask<'t, 'w: 't, 's, 'a>(
         text: (0, 0),
         facts: Err(None),
     };
-    for ((at, &site), claim) in unowned().zip(&keys).zip(&claims.claims) {
+    for ((at, &site), claim) in unowned(first).zip(&keys).zip(&claims.claims) {
         let owner = match *claim {
-            Waiting::Unowned => continue,
+            Waiting::Unowned | Waiting::Limited(_) => continue,
             Waiting::Cut(cause) => AddressClaim::not_analyzed(cause),
             Waiting::Owner(claim) => claim,
         };

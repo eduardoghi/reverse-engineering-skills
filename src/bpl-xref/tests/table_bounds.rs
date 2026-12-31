@@ -9,13 +9,17 @@
 //! and `calls` then drops true sites there.
 
 use bpl_xref::analysis::Analysis;
-use bpl_xref::case::{CaseEvidence, CaseMap, CaseOutcome, case_maps, case_maps_with, run_case};
+use bpl_xref::case::{
+    CaseEvidence, CaseMap, CaseOptions, CaseOutcome, case_maps, case_maps_with, run_case,
+};
 use bpl_xref::cfg::{
-    CfgBudget, CfgLimits, FlowCache, FlowOptions, MAX_BOUND_CHAIN, Unfollowed, UnresolvedReason,
+    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, MAX_BOUND_CHAIN, Unfollowed,
+    UnresolvedReason,
 };
 use bpl_xref::claim::Weakness;
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::fingerprint::{Cause, Fingerprint, Fingerprinter};
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::{
     Budget, CallsOptions, ClassIndex, ExportTable, ImportTable, PeView, Va, calls_command,
 };
@@ -24,7 +28,18 @@ use bpl_xref::{
 mod held_addresses;
 #[path = "support/locate_images.rs"]
 mod locate_images;
+#[path = "support/ways_text.rs"]
+mod ways_text;
 use locate_images::*;
+use ways_text::without_ways;
+
+/// With the second pass or without it.
+fn passes(again: bool) -> CaseOptions {
+    CaseOptions {
+        again,
+        ..CaseOptions::default()
+    }
+}
 
 const START: u32 = 0x1180;
 const END: u32 = 0x11d0;
@@ -109,7 +124,7 @@ fn asked(data: &[u8], site: u32, again: bool) -> CaseOutcome {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    let report = case_maps_with(&mut analysis, &[va(site)], again).unwrap();
+    let report = case_maps_with(&mut analysis, &[va(site)], passes(again)).unwrap();
     report.outcomes().next().unwrap().clone()
 }
 
@@ -126,7 +141,8 @@ fn values(data: &[u8], site: u32) -> Option<u32> {
             assert_eq!(reason, UnresolvedReason::JumpTableAmbiguousBound);
             None
         }
-        CaseOutcome::NotRecovered { .. } => None,
+        CaseOutcome::NotRecovered { .. }
+        | CaseOutcome::NotAnalyzed(Exhaustion::Cfg(CfgResource::BoundSearch)) => None,
         other => panic!("{other:?}"),
     }
 }
@@ -1309,7 +1325,7 @@ fn a_map_says_what_its_flow_does_not_follow() {
         let mut analysis = Analysis::new(&view, &mut budget);
         let mut out = Vec::new();
         run_case(&mut out, &mut analysis, &[("site".to_owned(), va(site))]).unwrap();
-        let printed = String::from_utf8(out).unwrap();
+        let printed = without_ways(&String::from_utf8(out).unwrap());
         let lines: Vec<&str> = printed
             .lines()
             .filter(|line| line.contains("evidence"))
@@ -1380,7 +1396,14 @@ fn a_map_of_a_weak_flow_keeps_only_the_line_of_its_weakness() {
         edge: Some(UnresolvedReason::InsideInstruction),
     };
     let start = va(START);
-    assert_eq!(map.evidence, CaseEvidence::PartialFlow { start, weakness });
+    assert_eq!(
+        map.evidence,
+        CaseEvidence::PartialFlow {
+            start,
+            weakness,
+            limit: None
+        }
+    );
     assert_eq!(map.unfollowed, None);
 }
 
@@ -1400,14 +1423,15 @@ fn looking_for_what_a_flow_does_not_follow_pays_a_search_of_the_calls_for_each_r
         work(&analysis) - 2 * claims
     };
     // The bits of the number of calls and one more, for each call. The map
-    // itself reads every reference of its flow once.
+    // itself reads every reference of its flow once, and the search of the
+    // other ways into its jump once more.
     for (calls, search) in [(1, 2), (4, 4), (16, 6)] {
         let ret = [0xc3];
         let searches = paid(calls, &ret) - paid(0, &ret);
-        assert_eq!(searches, calls as u64 * (search + 1), "{calls}");
-        // A weak flow is not asked.
+        assert_eq!(searches, calls as u64 * (search + 2), "{calls}");
+        // A weak flow is not asked. Its limit is looked for in the references.
         let inside = far(0xea, START + 1);
         let read = paid(calls, &inside) - paid(0, &inside);
-        assert_eq!(read, calls as u64, "{calls}");
+        assert_eq!(read, calls as u64 * 2, "{calls}");
     }
 }

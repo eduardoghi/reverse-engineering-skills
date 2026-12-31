@@ -21,11 +21,16 @@ use std::sync::Mutex;
 mod locate_images;
 use locate_images::*;
 
+#[path = "support/assembly.rs"]
+mod assembly;
 #[path = "support/class_images.rs"]
 mod class_images;
 
 #[path = "support/probe_image.rs"]
 mod probe_image;
+
+#[path = "cli_output/limits.rs"]
+mod limits;
 
 #[path = "cli_output/status.rs"]
 mod status;

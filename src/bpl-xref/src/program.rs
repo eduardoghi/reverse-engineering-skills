@@ -106,7 +106,9 @@ listed! {
         /// one that `push` and `ret` go to, or one that code outside the image
         /// finds by itself would enter it unseen. So would code that jumps by a
         /// table of the function that it reads from an address out of the table,
-        /// as `jmp [table - 4 + eax*4]`, code that begins inside an instruction,
+        /// as `jmp [table - 4 + eax*4]`, code that goes to a branch into the function
+        /// by a table that it reads from an address in another row of relocated
+        /// dwords, code that begins inside an instruction,
         /// one of the function too, more than 64 bytes before a part of the
         /// function and runs from there into the part, and code that no flow
         /// examines and that takes the `jmp` or the `ret` that guards the part
@@ -132,10 +134,11 @@ listed! {
         /// start is in the index of the starts and near enough before the
         /// address, so code that the index does not have is never examined. One
         /// that only a call or a jump gives ([`Supposition::CalledStart`]) is not
-        /// examined for an address that another flow holds. Of an examined flow that
-        /// is not exact, only a jump that it gets to counts as known, when it leaves
-        /// nothing but paths open, the image itself tells of its start and some path
-        /// gets to the jump past no call. Any other jump of such a flow, and its running
+        /// examined for an address that another flow holds. A branch that no
+        /// exact flow has counts as known only when something that runs gets to
+        /// it, which is looked for from the branch back. Past a call only an
+        /// exact flow shows that, or one that lacks only where its jumps go out
+        /// of it. Any other branch of a flow that is not exact, and its running
         /// into what comes after it, is code that this says does not enter.
         ///
         /// An answer of `vcall` names it when code that no exact flow shows may be
@@ -201,6 +204,11 @@ impl ProgramSet {
 
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// Those that `other` does not have.
+    pub const fn without(self, other: ProgramSet) -> Self {
+        ProgramSet(self.0 & !other.0)
     }
 
     pub fn iter(self) -> impl Iterator<Item = Supposition> {

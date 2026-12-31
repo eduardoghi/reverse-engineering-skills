@@ -65,7 +65,7 @@ use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, CfgStop, DataKind,
     ExceptionFrame, FRAME_CONT_UNREACHED, FRAME_SHORT_BACK, FaultSite, Flow, FlowCache, FlowKey,
     FlowOptions, FlowStatus, InstructionAt, OverlapResolution, PartialReason, RedecodeKind,
-    UnresolvedReason, WorkKind, search_work, sort_work,
+    UnresolvedEdge, UnresolvedReason, WorkKind, search_work, sort_work,
 };
 use crate::claim::{
     self, AddressClaim, BranchSite, Candidate, ClaimQuery, Encoded, Evidence, OperandClaim,
@@ -374,10 +374,25 @@ pub(crate) enum Again<S> {
     /// ([`AddressClaim::adds_an_owner`]).
     Owner(AddressClaim<S>),
     /// It adds none, and had nothing left to look at or nothing to find.
-    /// `extendable` when some flow that it read refused a table for its bound.
-    Nothing { extendable: bool },
+    /// `extendable` when some flow that it read refused a table for its bound,
+    /// `limit` is the first one that no budget changes that cut one short and `cut` is
+    /// [`AddressClaim::cut`].
+    Nothing {
+        extendable: bool,
+        limit: Option<Exhaustion>,
+        cut: Option<Exhaustion>,
+    },
     /// A quota kept it from being made whole, so an owner may be hidden.
     Cut(Exhaustion),
+}
+
+/// What the second examination of an address says besides its owner.
+enum Told {
+    Cut(Exhaustion),
+    /// It gives no owner. Whether some flow that it read refused a table for its
+    /// bound, the first limit that cut one short ([`Seen::limit`]) and
+    /// [`AddressClaim::cut`].
+    Nothing(bool, Option<Exhaustion>, Option<Exhaustion>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -407,17 +422,37 @@ struct Seen {
     /// Reason of the first reference of the flow that leaves a path open,
     /// for the claims.
     open: Option<UnresolvedReason>,
-    /// The first limit that kept the flow from following a reference.
-    cut: Option<CfgResource>,
     /// The flow refused a table for its bound, and no quota weakened it, so
     /// its extension may bound the table.
     extendable: bool,
     /// The refused extension of the flow holds the jump at the address.
     contested: bool,
+    /// The refused extension bounded the jump at the address.
+    bounded: bool,
+    /// The limit that ended the search for the bound of the jump at the address.
+    of_the_jump: Option<CfgResource>,
+    /// It, or the first limit that no budget changes that cut the flow short or
+    /// refused its extension, when what is past that one could change what the
+    /// flow says of the address ([`Seen::may_change`]).
+    limit: Option<CfgResource>,
+    /// [`Flow::first_limit`].
+    cut: Option<CfgResource>,
+    /// Something in the code leaves a path of the flow open whatever the limits are.
+    besides: bool,
     fact: Fact,
     /// The operand field that starts at the address inside the instruction
     /// that holds it, for the claims of operand sites.
     operand: Option<Encoded>,
+}
+
+impl Seen {
+    /// Whether what the flow does not follow could change what it says of the
+    /// address. More ways into a jump only take a bound from it, so one that the
+    /// flow holds without a bound stays without it.
+    fn may_change(&self) -> bool {
+        let held = matches!(self.fact, Fact::Covered(Coverage::Start { .. }));
+        self.bounded || !(self.contested || held)
+    }
 }
 
 fn unseen() -> Seen {
@@ -430,9 +465,13 @@ fn unseen() -> Seen {
         via: None,
         reliability: Reliability::Unreliable,
         open: None,
-        cut: None,
         extendable: false,
         contested: false,
+        bounded: false,
+        of_the_jump: None,
+        limit: None,
+        cut: None,
+        besides: false,
         fact: Fact::Pending,
         operand: None,
     }
@@ -1124,8 +1163,11 @@ impl<'a> Locator<'a> {
         }
         let mut members: Vec<Member> = Vec::with_capacity(queries.len() * MAX_CANDIDATES);
         let mut offsets: Vec<u32> = Vec::with_capacity(queries.len());
-        let nothing = |extendable| Again::Nothing { extendable };
-        answers.extend(queries.iter().map(|_| nothing(false)));
+        answers.extend(queries.iter().map(|_| Again::Nothing {
+            extendable: false,
+            limit: None,
+            cut: None,
+        }));
         let again = self.second_examination(
             cache,
             budget,
@@ -1133,7 +1175,16 @@ impl<'a> Locator<'a> {
             &mut members,
             &mut offsets,
             reserved,
-            &mut |at, cut| answers[at] = cut.map_or(nothing(true), Again::Cut),
+            &mut |at, told| {
+                answers[at] = match told {
+                    Told::Cut(cause) => Again::Cut(cause),
+                    Told::Nothing(extendable, limit, cut) => Again::Nothing {
+                        extendable,
+                        limit,
+                        cut,
+                    },
+                };
+            },
         )?;
         members.clear();
         for (number, item) in firsts.iter_mut().enumerate() {
@@ -1259,6 +1310,19 @@ impl<'a> Locator<'a> {
     /// candidate of the first one holds it.
     pub(crate) fn has_left_out(&self, va: Va) -> bool {
         self.second_candidates(va).1 > 0
+    }
+
+    /// Whether the starts before `va` in its section are all out of the span.
+    pub(crate) fn past_every_span(&self, va: Va) -> bool {
+        let Place::Code { section, .. } = self.place(va) else {
+            return false;
+        };
+        let section = self.image.sections().get(section);
+        let first = section.and_then(|section| self.image.rva_to_va(section.rva));
+        self.index.previous_start(va).is_some_and(|start| {
+            first.is_some_and(|first| start.va >= first)
+                && va.0 - start.va.0 >= u64::from(FlowOptions::LOCATE.max_span)
+        })
     }
 
     /// Whether only a call or a jump gives one of those starts.
@@ -1575,7 +1639,7 @@ impl<'a> Locator<'a> {
         members: &mut Vec<Member>,
         offsets: &mut Vec<u32>,
         distinct_bytes: &mut u64,
-        told: &mut dyn FnMut(usize, Option<Exhaustion>),
+        told: &mut dyn FnMut(usize, Told),
     ) -> std::result::Result<Vec<Planned>, CfgError> {
         let unowned = || {
             planned
@@ -1591,7 +1655,7 @@ impl<'a> Locator<'a> {
         }
         if budget.parent_mut().work(search).is_err() {
             let cause = Exhaustion::Cfg(CfgResource::ParentWork);
-            unowned().for_each(|(at, _)| told(at, Some(cause)));
+            unowned().for_each(|(at, _)| told(at, Told::Cut(cause)));
             return Ok(Vec::new());
         }
         // The observations, and the positions that count against the ceiling.
@@ -1600,7 +1664,7 @@ impl<'a> Locator<'a> {
             .saturating_add((MAX_BATCH_FLOWS * size_of::<u32>()) as u64);
         if let Err(stop) = budget.reserve_temp(bytes) {
             let cause = Exhaustion::Cfg(stop.resource());
-            unowned().for_each(|(at, _)| told(at, Some(cause)));
+            unowned().for_each(|(at, _)| told(at, Told::Cut(cause)));
             return Ok(Vec::new());
         }
         *distinct_bytes = distinct_bytes.saturating_add(bytes);
@@ -1628,7 +1692,7 @@ impl<'a> Locator<'a> {
                 continue;
             }
             if let Err(stop) = budget.charge_work(PLAN_WORK, WorkKind::Query) {
-                told(at, Some(Exhaustion::Cfg(stop.resource())));
+                told(at, Told::Cut(Exhaustion::Cfg(stop.resource())));
                 continue;
             }
             let positions = &positions[..usize::from(found)];
@@ -1637,7 +1701,7 @@ impl<'a> Locator<'a> {
                 .filter(|position| counted.binary_search(position).is_err())
                 .count();
             if counted.len() + new > MAX_BATCH_FLOWS {
-                told(at, Some(Exhaustion::BatchFlows));
+                told(at, Told::Cut(Exhaustion::BatchFlows));
                 continue;
             }
             for &position in positions {
@@ -1658,11 +1722,18 @@ impl<'a> Locator<'a> {
             Err(error) => return Err(error),
         };
         for item in &again {
-            let cut = item.quota_cut(stopped);
-            if (cut.is_some() || item.seen().iter().any(|seen| seen.extendable))
-                && let Ok(at) = planned.binary_search_by_key(&item.va, |other| other.va)
-            {
-                told(at, cut);
+            let seen = || item.seen().iter();
+            let says = match item.quota_cut(stopped) {
+                Some(cause) => Told::Cut(cause),
+                None => {
+                    let limit = seen().find_map(|seen| seen.limit).map(Exhaustion::Cfg);
+                    let cut = seen().find_map(|seen| seen.cut.filter(|_| !seen.besides));
+                    let extendable = seen().any(|seen| seen.extendable);
+                    Told::Nothing(extendable, limit, cut.map(Exhaustion::Cfg))
+                }
+            };
+            if let Ok(at) = planned.binary_search_by_key(&item.va, |other| other.va) {
+                told(at, says);
             }
         }
         again.retain(Planned::answers_for_itself);
@@ -1713,6 +1784,15 @@ impl<'a> Locator<'a> {
                     .take_while(|member| member.position == position)
                     .count();
             self.observe_flow(cache, budget, planned, &members[group..end], offsets)?;
+            if let Some(limit) = cache.extension_limit() {
+                for member in &members[group..end] {
+                    let item = &mut planned[member.planned as usize];
+                    let seen = &mut item.seen[usize::from(member.slot)];
+                    if seen.may_change() {
+                        seen.limit.get_or_insert(limit);
+                    }
+                }
+            }
             group = end;
         }
         Ok(())
@@ -1733,16 +1813,21 @@ impl<'a> Locator<'a> {
         let mut read = Ok(());
         // Every table jump of a flow is in one of the two lists.
         let contest = &mut |refused: &Flow, budget: &mut CfgBudget<'_>| {
-            let tables = refused.jump_tables.iter().map(|table| table.site_rva);
-            let others = refused.unresolved.iter().map(|edge| edge.site_rva);
+            let tables = refused.jump_tables.iter();
+            let tables = tables.map(|table| (table.site_rva, true, None));
+            let others = refused.unresolved.iter();
+            let others = others.map(|edge| (edge.site_rva, false, edge.limit));
             let count = (refused.jump_tables.len() + refused.unresolved.len()) as u64;
             let work = count.saturating_mul(search_work(members.len()));
             read = budget.charge_work(work, WorkKind::Query);
-            for site in tables.chain(others).filter(|_| read.is_ok()) {
+            for (site, bounded, limit) in tables.chain(others).filter(|_| read.is_ok()) {
                 let rva = |member: &Member| (planned[member.planned as usize].va.0 - base) as u32;
                 if let Ok(at) = members.binary_search_by_key(&site, rva) {
                     let item = &mut planned[members[at].planned as usize];
-                    item.seen[usize::from(members[at].slot)].contested = true;
+                    let seen = &mut item.seen[usize::from(members[at].slot)];
+                    seen.contested = true;
+                    seen.bounded |= bounded;
+                    seen.of_the_jump = seen.of_the_jump.or(limit);
                 }
             }
         };
@@ -1760,9 +1845,38 @@ impl<'a> Locator<'a> {
         let work = (flow.unresolved.len() as u64)
             .saturating_add(flow.exhaustive_work())
             .saturating_add((members.len() as u64).saturating_mul(member_work(flow)));
-        let charged = read
-            .and_then(|()| budget.charge_work(work, WorkKind::Query))
-            .map_err(|stop| stop.resource());
+        let charged = read.and_then(|()| budget.charge_work(work, WorkKind::Query));
+        // The paths into a jump may give the bound that its chain did not reach,
+        // which only the extension reads.
+        let ended = |edge: &UnresolvedEdge| {
+            let counts =
+                |&limit: &CfgResource| self.profile.extend || limit != CfgResource::BoundSearch;
+            edge.limit.filter(counts)
+        };
+        let past = match charged {
+            Ok(()) => flow.unresolved.iter().find_map(ended),
+            Err(_) => None,
+        };
+        // The jumps of the references are looked for only when one has a limit.
+        let searched = charged.and_then(|()| {
+            if past.is_none() {
+                return Ok(());
+            }
+            let search = search_work(members.len());
+            let work = (flow.unresolved.len() as u64).saturating_mul(search);
+            budget.charge_work(work, WorkKind::Query)?;
+            for edge in &flow.unresolved {
+                let Some(limit) = ended(edge) else { continue };
+                let rva = |member: &Member| (planned[member.planned as usize].va.0 - base) as u32;
+                if let Ok(at) = members.binary_search_by_key(&edge.site_rva, rva) {
+                    let item = &mut planned[members[at].planned as usize];
+                    let seen = &mut item.seen[usize::from(members[at].slot)];
+                    seen.of_the_jump.get_or_insert(limit);
+                }
+            }
+            Ok(())
+        });
+        let charged = searched.map_err(|stop| stop.resource());
         let via = Via {
             flow: flow.key,
             evidence: start.evidence,
@@ -1772,17 +1886,21 @@ impl<'a> Locator<'a> {
         };
         // Read with the references that the reliability already paid for.
         let mut open = None;
-        let mut cut = None;
-        let mut lacks_bound = false;
+        let (mut lacks_bound, mut besides) = (false, false);
+        let mut cut = flow.limit;
         if charged.is_ok() {
             for edge in &flow.unresolved {
                 if claim::opens(edge.reason) {
                     open.get_or_insert(edge.reason);
+                    besides |= !claim::left_by_a_limit(edge);
                 }
                 cut = cut.or(edge.limit);
                 lacks_bound |= edge.reason.lacks_bound();
             }
         }
+        // More rounds may settle any of its paths.
+        let rounds = [CfgResource::RecoveryRounds, CfgResource::OverlapRepairs];
+        besides &= !flow.limit.is_some_and(|limit| rounds.contains(&limit));
         let extendable =
             lacks_bound && claim::budget_cause(flow.status, flow.overlap_resolution).is_none();
         let record = |planned: &mut [Planned], member: &Member, reliability, fact, operand| {
@@ -1790,9 +1908,12 @@ impl<'a> Locator<'a> {
             seen.via = Some(via);
             seen.reliability = reliability;
             seen.open = open;
-            seen.cut = cut;
             seen.extendable = extendable;
+            seen.cut = cut;
+            seen.besides = besides;
             seen.fact = fact;
+            let past = past.filter(|_| seen.may_change());
+            seen.limit = seen.of_the_jump.or(flow.limit).or(past);
             seen.operand = operand;
         };
         let reliability = match charged.and_then(|()| flow_reliability(flow, start.evidence)) {
@@ -2083,7 +2204,12 @@ fn shared_quota(resource: CfgResource) -> bool {
         | CfgResource::SingleFlow
         | CfgResource::RecoveryRounds
         | CfgResource::ExceptionDepth
-        | CfgResource::Dataflow => false,
+        | CfgResource::Dataflow
+        | CfgResource::BoundSearch
+        | CfgResource::TableEntries
+        | CfgResource::OverlapRepairs
+        | CfgResource::BlockInstructions
+        | CfgResource::OnEntries => false,
     }
 }
 
@@ -2261,9 +2387,12 @@ fn with_evidence<T>(
         via: filler,
         reliable: false,
         open: None,
-        cut: None,
         extendable: false,
         contested: false,
+        limit: None,
+        of_the_jump: false,
+        cut: None,
+        besides: false,
         says: Says::NotCovered,
         operand: None,
     }; 2 * MAX_CANDIDATES];
@@ -2282,9 +2411,12 @@ fn with_evidence<T>(
             via,
             reliable: seen.reliability == Reliability::Reliable,
             open: seen.open,
-            cut: seen.cut,
             extendable: seen.extendable,
             contested: seen.contested,
+            limit: seen.limit,
+            of_the_jump: seen.of_the_jump.is_some(),
+            cut: seen.cut,
+            besides: seen.besides,
             says,
             operand: seen.operand,
         };
@@ -2401,11 +2533,15 @@ mod tests {
             via: None,
             reliability: Reliability::Unreliable,
             open: None,
-            cut: None,
             fact: Fact::Pending,
             operand: None,
             extendable: false,
             contested: false,
+            bounded: false,
+            of_the_jump: None,
+            limit: None,
+            cut: None,
+            besides: false,
         };
         let mut item = Planned {
             va: Va(0x40_1010),
@@ -2429,11 +2565,15 @@ mod tests {
                 via: Some(via),
                 reliability,
                 open: None,
-                cut: None,
                 fact,
                 operand: None,
                 extendable: false,
                 contested: false,
+                bounded: false,
+                of_the_jump: None,
+                limit: None,
+                cut: None,
+                besides: false,
             };
         }
         item
@@ -2481,8 +2621,8 @@ mod tests {
         assert!(size_of::<AddressClaim<OperandClaim>>() <= size_of::<DecodedAt>());
         // The stub of a frame fits in the planning entry, and the operand
         // field adds one word per candidate.
-        assert_eq!(size_of::<Seen>(), 104);
-        assert_eq!(size_of::<Planned>(), 456);
+        assert_eq!(size_of::<Seen>(), 112);
+        assert_eq!(size_of::<Planned>(), 488);
     }
 
     #[test]
