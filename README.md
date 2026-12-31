@@ -561,7 +561,8 @@ one from its creation and that nobody else can open until it is in place, so who
 read the new one. Windows only lets a file belong to who extracts or to a group that can own files, as an
 elevated administrator has, so a file of someone else is refused even when it can be written to, and so is one
 of `Administrators` without elevation. A file that Windows encrypts (EFS) is refused too, since the new content
-would be on the disk in clear. The audit entries of the ACL are the ones that the folder gives. The process
+would be on the disk in clear. So is a file that isn't encrypted in a folder that is, since the new one would be
+born encrypted. The audit entries of the ACL are the ones that the folder gives. The process
 trust labels, the access filters, the extended attributes of NTFS, the object identifier, the short name and
 attributes such as archive, temporary, offline and pinned aren't kept or can change, and none of this is told.
 
@@ -592,7 +593,8 @@ that writes there while `extract` runs can still get in the way:
 - On Linux and macOS, it can swap the temporary file before it gets its name, and its own is then published,
   with status 0. On Windows it can't open the temporary file to write, rename or remove it.
 - On Windows, an owner or content that changes right before the replacement is told with status 2, with the
-  new file in place, and an ACL that changes then is given to the new one.
+  new file in place, and so is an old file that can't be read again then. An ACL that changes then is given to
+  the new one.
 
 An extraction that is killed, or a loss of power, can leave files in the folder, and so can a failure that
 names the file in its message:
