@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 import unittest.mock
 import zlib
@@ -530,6 +531,25 @@ class Limits(ToolCase):
             code = self.tool.main()
         return code, out.getvalue()
 
+    def test_memory_does_not_grow_with_the_file(self):
+        # Every way of reading the header has the rest of the file after it, which is 64 times what is let in memory.
+        for layout in ("solid", "solid-deflate", "lzma", "deflate", "stored"):
+            for stub in (None, bytes(512)):
+                path = os.path.join(self.folder.name, "large.exe")
+                with open(path, "wb") as output:
+                    output.write(installer(header(ACTIONS), layout, stub))
+                    output.truncate(256 << 20)
+                with self.subTest(layout=layout, told=stub is None), contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()), \
+                        unittest.mock.patch.object(sys, "argv", ["nsis-script", path]):
+                    tracemalloc.start()
+                    try:
+                        self.assertEqual(self.tool.main(), 2 if stub else 0)
+                        most = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                    self.assertLess(most, 4 << 20)
+
     def test_output_never_passes_its_limit(self):
         self.tool.MAX_OUTPUT = 3000
         for length in (10, 200, 900, 2900, 5000):
@@ -777,6 +797,16 @@ class Failures(ToolCase):
             code, out, err = self.run_tool(installer(bytes(block), "lzma"))
             self.assertEqual((code, out.split("\n")[0]), (status, "DeleteFile\t" + text))
             self.assertIn(said, err)
+
+    def test_compressed_data_that_gives_too_little_is_refused(self):
+        # Empty blocks of deflate before the header, up to what is read of the data for a header of this size.
+        block = header(ACTIONS)
+        last = stored_deflate(block, len(block))
+        most = ((1 << 16) + 2 * len(block) - len(last)) // 5
+        for empty, status in ((most, 0), (most + 1, 2)):
+            packed = b"\0\0\0\xff\xff" * empty + last
+            body = struct.pack("<I", 1 << 31 | len(packed)) + packed
+            self.assertEqual(self.run_tool(framed(body, len(block), code("deflate")))[0], status)
 
     def test_a_text_that_goes_on_past_the_table_is_refused(self):
         block = header([(DELETE, "a.txt"), (RET,)])
