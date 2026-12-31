@@ -1176,7 +1176,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 Some((_, GivesBack::Received)) => {
                     ", a constructor that gives back what it received in eax".to_owned()
                 }
-                Some((_, GivesBack::Number(number))) => {
+                Some((_, GivesBack::Number(number) | GivesBack::NumberOrReceived(number))) => {
                     let va = Va(u64::from(number));
                     match self
                         .classes

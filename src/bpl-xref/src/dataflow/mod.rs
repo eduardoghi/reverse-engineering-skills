@@ -1084,13 +1084,28 @@ fn returns_kept(
             ranks: None,
         };
         let mut state = transfer::start(entry, &mut cx)?;
+        let mut put = None;
         for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
+            if left::touches(op) {
+                put = put_by(&state, op, put, sets);
+            }
             transfer::apply(&mut state, op, *site, &mut cx)?;
         }
-        let gives = match state.reg(EAX).kind() {
+        let gives = |value: Value| match value.kind() {
             Kind::Entry { reg: EAX, delta: 0 } => GivesBack::Received,
-            Kind::Const(number) => GivesBack::Number(number),
+            Kind::Const(at) => match put {
+                Some((place, table)) if place == at => GivesBack::Object(table),
+                _ => GivesBack::Number(at),
+            },
             _ => GivesBack::Unknown,
+        };
+        let eax = state.reg(EAX);
+        let gives = match eax.kind() {
+            Kind::Set(set) => {
+                let atoms = sets.atoms(set).iter().map(|&atom| gives(atom));
+                atoms.reduce(GivesBack::join).unwrap_or_default()
+            }
+            _ => gives(eax),
         };
         out.gives_eax = match out.reached {
             0 => gives,
@@ -1133,6 +1148,28 @@ fn returns_kept(
         out.left = left::left(budget, program, states, keys, sets, summaries)?;
     }
     Ok(out)
+}
+
+/// The last number that a block put in a dword at a fixed address, with the address first, after
+/// `op`, which may write in memory. `before` is the one before it.
+fn put_by(state: &State, op: &Op, before: Option<(u32, u32)>, sets: &Sets) -> Option<(u32, u32)> {
+    let fixed = |value: Value| match value.kind() {
+        Kind::Const(number) if value.hypotheses().is_empty() => Some(number),
+        _ => None,
+    };
+    if let Op::Store { mem, src } = *op
+        && mem.size == 4
+        && let Some((Kind::Const(at), HypothesisSet::EMPTY)) = transfer::address(state, mem, sets)
+    {
+        let number = match src {
+            Src::Imm(number) => Some(number),
+            Src::Reg(view) if view.part == Part::Full => fixed(state.reg(view.reg)),
+            _ => None,
+        };
+        return number.map(|number| (at, number));
+    }
+    let is_own = |mem| transfer::is_own(state, mem, sets);
+    before.filter(|_| transfer::stored(op).is_some_and(is_own))
 }
 
 /// Whether `op` gives `to` the value of `from`, or a constant distance of it, for ESP and EBP.

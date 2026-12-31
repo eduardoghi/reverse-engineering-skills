@@ -798,7 +798,7 @@ at the function:
 | a load at the offset of a published field | `nil` or an object of the class of the field, supposing `published-field` |
 | a constructor called with a class reference in EAX and 1 to 0x7F in DL | an object of that class, exact when the reference is |
 | the same with 0 in DL | what EAX had |
-| a constructor whose body shows that it made no object (see Call effects) | none, and the answer names it |
+| a constructor whose body shows that it made no object of the class (see Call effects) | none, and the answer names it |
 | in a class constructor, its call of `@ClassCreate` | an object of the class of the constructor or of one below it, supposing `plain-new-instance` |
 | the cast of `as` | an object of the class in EDX, or `nil` |
 | a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
@@ -1097,10 +1097,14 @@ and may not return.
   the answer says why. The caller has to pass what is known to be a class reference, since a
   constructor may also receive an object. The same holds for one that gives back the address of a
   VMT of its image. One that gives back another number may have an object there that was made
-  before, so its answer does not change, and neither does the one of a constructor that gives back
-  a class by a load of a variable, by its parts, by a word that crosses a call or by a jump to
-  other code. The constructors of the compiler create the object by a call and their flow is not
-  exact, so this takes nothing from them.
+  before. That denies the class when the last number that the block of the return puts in the first
+  dword of the object is the table of a class that the object cannot have (`GivesBack::Object`),
+  or when no number is known to be put there and the file has such a table in it. One that gives
+  back what it received on some paths and such a number on all the others makes no object either.
+  Otherwise the answer does not change, as when the paths give two numbers, and neither does the
+  one of a constructor that gives back a class by a load of a variable, by its parts, by a word that
+  crosses a call or by a jump to other code. The constructors of the compiler create the object by a
+  call and their flow is not exact, so this takes nothing from them.
 - The constructor of a record has the name form of the one of a class and takes no flag in DL,
   so with two parameters or more it removes 4 bytes less than the name of the other says. When
   the two readings of a name differ, its count is used only if the image shows that the owner is

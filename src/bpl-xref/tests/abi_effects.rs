@@ -2743,7 +2743,7 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
 /// The returns have in EAX what the body received there, or a number, only when each of them shows it.
 #[test]
 fn a_body_tells_what_it_gives_back_in_eax() {
-    use GivesBack::{Number, Received, Unknown};
+    use GivesBack::{Number, NumberOrReceived, Object, ObjectOrReceived, Received, Unknown};
     let number = [0xb8, 5, 0, 0, 0]; // mov eax, 5
     // push ebp; mov ebp, esp; the code; pop ebp; ret
     let framed = |code: &[u8]| [&[0x55, 0x8b, 0xec][..], code, &[0x5d, 0xc3]].concat();
@@ -2760,7 +2760,7 @@ fn a_body_tells_what_it_gives_back_in_eax() {
         ),
         ("a number by the stack", &[0x6a, 5, 0x58], Number(5)),
         ("an address", &[0x8d, 0x05, 5, 0, 0, 0], Number(5)),
-        ("on one path", &branch, Unknown),
+        ("on one path", &branch, NumberOrReceived(5)),
         ("the same on both paths", &both, Number(5)),
         // mov ecx, eax; xor eax, eax; mov eax, ecx
         (
@@ -2798,6 +2798,113 @@ fn a_body_tells_what_it_gives_back_in_eax() {
     // push ebx; mov ebx, eax; the call; mov eax, ebx; pop ebx; ret
     let kept = around(&[0x53, 0x8b, 0xd8], &[0x8b, 0xc3, 0x5b, 0xc3]);
     assert_eq!(kept, Received);
+    // What a body puts in the dword whose address it gives back.
+    const AT: u32 = 0x0050_0000;
+    let put = [0xc7, 0x05, 0, 0, 0x50, 0, 5, 0, 0, 0]; // mov dword [AT], 5
+    let six = [0xc7, 0x05, 0, 0, 0x50, 0, 6, 0, 0, 0]; // mov dword [AT], 6
+    let give = [0xb8, 0, 0, 0x50, 0]; // mov eax, AT
+    let ret = [0xc3];
+    let cases: [(&str, &[&[u8]], GivesBack); 17] = [
+        ("a number", &[&put, &give], Object(5)),
+        ("the last one", &[&six, &put, &give], Object(5)),
+        // mov ecx, 5; mov [AT], ecx
+        (
+            "by ecx",
+            &[&[0xb9, 5, 0, 0, 0, 0x89, 0x0d, 0, 0, 0x50, 0], &give],
+            Object(5),
+        ),
+        // push ecx; pop ecx
+        (
+            "then one in the frame",
+            &[&put, &[0x51, 0x59], &give],
+            Object(5),
+        ),
+        // mov [edx], ecx
+        (
+            "then one anywhere",
+            &[&put, &[0x89, 0x0a], &give],
+            Number(AT),
+        ),
+        // mov [AT], ecx
+        (
+            "then an unknown one",
+            &[&put, &[0x89, 0x0d, 0, 0, 0x50, 0], &give],
+            Number(AT),
+        ),
+        // mov word [AT], 5
+        (
+            "half of it",
+            &[&[0x66, 0xc7, 0x05, 0, 0, 0x50, 0, 5, 0], &give],
+            Number(AT),
+        ),
+        // mov dword [AT+4], 5
+        (
+            "the next dword",
+            &[&[0xc7, 0x05, 4, 0, 0x50, 0, 5, 0, 0, 0], &give],
+            Number(AT),
+        ),
+        // test edx, edx; je past it
+        (
+            "on one path",
+            &[&[0x85, 0xd2, 0x74, 10], &put, &give],
+            Number(AT),
+        ),
+        ("nothing", &[&give], Number(AT)),
+        // test edx, edx; jne past the ret
+        (
+            "an object or what was received",
+            &[&[0x85, 0xd2, 0x75, 1], &ret, &put, &give],
+            ObjectOrReceived(5),
+        ),
+        // test edx, edx; je past the ret
+        (
+            "the same in the other order",
+            &[&[0x85, 0xd2, 0x74, 16], &put, &give, &ret],
+            ObjectOrReceived(5),
+        ),
+        (
+            "a number or what was received",
+            &[&[0x85, 0xd2, 0x75, 1], &ret, &number],
+            NumberOrReceived(5),
+        ),
+        // mov ecx, 5; cmove eax, ecx
+        (
+            "the same by cmov",
+            &[&[0xb9, 5, 0, 0, 0, 0x0f, 0x44, 0xc1]],
+            NumberOrReceived(5),
+        ),
+        // test edx, edx; jne to mov eax, 6; mov eax, 5; ret
+        (
+            "one of two numbers",
+            &[&[0x85, 0xd2, 0x75, 6], &number, &ret, &[0xb8, 6, 0, 0, 0]],
+            Unknown,
+        ),
+        // the same with add eax, 4 in the place of the last one
+        (
+            "a number or a sum",
+            &[&[0x85, 0xd2, 0x75, 6], &number, &ret, &[0x83, 0xc0, 4]],
+            Unknown,
+        ),
+        // two jumps, a number, what was received and the number again
+        (
+            "a number, what was received and the number",
+            &[
+                &[0x85, 0xd2, 0x75, 6],
+                &number,
+                &ret,
+                &[0x85, 0xc9, 0x75, 1],
+                &ret,
+                &number,
+            ],
+            NumberOrReceived(5),
+        ),
+    ];
+    for (name, code, gives) in cases {
+        let body = [&code.concat()[..], &ret].concat();
+        let found = one(&mut Pe::new(), CALLEE, &body).summary().gives_eax;
+        assert_eq!(found, gives, "{name}");
+    }
+    assert_eq!(around(&put, &[&give[..], &ret].concat()), Number(AT));
 }
 
 /// What a body leaves for certain is told by what it received, and what may change it hides it.

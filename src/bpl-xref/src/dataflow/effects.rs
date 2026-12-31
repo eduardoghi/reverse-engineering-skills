@@ -123,12 +123,39 @@ pub enum GivesBack {
     /// What it received there.
     Received,
     Number(u32),
+    /// The address of a dword of the module where the block of the return put this number last.
+    Object(u32),
+    /// One of the two, by the path.
+    NumberOrReceived(u32),
+    ObjectOrReceived(u32),
 }
 
 impl GivesBack {
-    /// What both of two ways show.
+    /// What both of two ways show. Two that differ in more than what was received show nothing.
     pub(crate) fn join(self, other: Self) -> Self {
-        if self == other { self } else { Self::Unknown }
+        use GivesBack as G;
+        match (self, other) {
+            (one, other) if one == other => one,
+            (G::Received, G::Number(at) | G::NumberOrReceived(at))
+            | (G::Number(at) | G::NumberOrReceived(at), G::Received) => G::NumberOrReceived(at),
+            (G::Received, G::Object(table) | G::ObjectOrReceived(table))
+            | (G::Object(table) | G::ObjectOrReceived(table), G::Received) => {
+                G::ObjectOrReceived(table)
+            }
+            (G::Number(one), G::NumberOrReceived(other))
+            | (G::NumberOrReceived(one), G::Number(other))
+                if one == other =>
+            {
+                G::NumberOrReceived(one)
+            }
+            (G::Object(one), G::ObjectOrReceived(other))
+            | (G::ObjectOrReceived(one), G::Object(other))
+                if one == other =>
+            {
+                G::ObjectOrReceived(one)
+            }
+            _ => G::Unknown,
+        }
     }
 }
 
