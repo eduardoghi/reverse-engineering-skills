@@ -75,6 +75,11 @@ pub enum WrittenValue {
     /// This number in so many bytes, after the last write and wherever that is. It may have changed
     /// any part of the dword.
     Later { number: u32, size: u8 },
+    /// Something of the function writes in a way that is not followed, and may have written there.
+    Lost,
+    /// This number is written, on some way, over the first dword of what a place of the frame has,
+    /// which may be the object.
+    Elsewhere(u32),
 }
 
 /// Where a function has an address that can be the one of a table, for a value that is not known.
@@ -338,12 +343,12 @@ pub(super) fn base_of(mem: &Mem) -> Option<Gpr> {
     (plain && u32::from(mem.base) < PLACES).then_some(mem.base)
 }
 
-/// The index of the address of a write that can be its base as well, and what is written. Only the
+/// The index of the address of a write that has a base as well, and what is written. Only the
 /// values tell which of the two registers has the object.
 fn write_by_index(op: &Op) -> Option<(Gpr, Option<Src>)> {
     let (mem, src) = write_of(op)?;
-    let is_either = mem.scale == 1 && mem.index != NO_REG && base_of(&mem).is_some();
-    is_either.then_some((mem.index, src))
+    let has_both = mem.index != NO_REG && base_of(&mem).is_some();
+    has_both.then_some((mem.index, src))
 }
 
 /// Where `op` writes in memory and what, when it certainly leaves that there. Not for `push`, which
@@ -468,6 +473,8 @@ pub(super) struct Room {
     /// The object of each write of a table, and the place that each one was loaded from, in order.
     aims: Vec<DefSite>,
     places: Vec<Spot>,
+    /// What the indexes of [`Closing::indexes`] have, in order.
+    indexes: Vec<DefSite>,
     /// Each block with one that goes on to it, and whether that is by an exception. None until a
     /// search needs them.
     before: Vec<(u32, u32, bool)>,
@@ -590,12 +597,17 @@ impl Read<'_> {
         }
         for op in 0..self.program.ops.len() {
             if let Some(touch) = self.touch_of(op, closing, meter)? {
+                self.note_lost(&touch, closing, meter)?;
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut closing.touches, touch)?;
             }
         }
-        for at in 0..closing.touches.len() {
-            if let Some(Place { base, .. }) = closing.touches[at].place
+        for at in 0..closing.touches.len() + closing.indexes.len() {
+            let base = match closing.touches.get(at) {
+                Some(touch) => touch.place.map(|place| place.base),
+                None => Some(closing.indexes[at - closing.touches.len()]),
+            };
+            if let Some(base) = base
                 && let Some(op) = self.op_of(base, meter)?
                 && matches!(
                     self.program.ops[op],
@@ -706,23 +718,33 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
-        let Some(Touch {
-            place: Some(place),
-            sure: true,
-            ..
-        }) = self.touch_of(op, closing, meter)?
-        else {
+        let Some(Touch { place, sure, .. }) = self.touch_of(op, closing, meter)? else {
             return Ok(false);
+        };
+        let Some(place) = place.filter(|_| sure) else {
+            let index = self.lost_index(op, place.is_some(), closing, meter)?;
+            return match index {
+                Some(index) => self.may_be_object(index, closing, meter),
+                None => Ok(false),
+            };
         };
         if place.is_apart(0) {
             return Ok(false);
         }
-        if closing.has(self.id_of(place.base, meter)?) || is_put(place.base, closing, meter)? {
+        self.may_be_object(place.base, closing, meter)
+    }
+
+    /// Whether what `site` gives can be an object of the list.
+    fn may_be_object(
+        &self,
+        site: DefSite,
+        closing: &Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<bool, Stop> {
+        if closing.has(self.id_of(site, meter)?) || is_put(site, closing, meter)? {
             return Ok(true);
         }
-        let made = self
-            .op_of(place.base, meter)?
-            .map(|op| &self.program.ops[op]);
+        let made = self.op_of(site, meter)?.map(|op| &self.program.ops[op]);
         Ok(matches!(
             made,
             Some(Op::Move {
@@ -730,6 +752,98 @@ impl Read<'_> {
                 ..
             })
         ))
+    }
+
+    /// What gives the index of the write of `op`, when what the base adds to it is not known.
+    fn lost_index(
+        &self,
+        op: usize,
+        is_known: bool,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<DefSite>, Stop> {
+        if is_known || write_by_index(&self.program.ops[op]).is_none() {
+            return Ok(None);
+        }
+        let [index, _] = self.look_by(op, true, closing, meter)?;
+        Ok(match index.from {
+            Definitions::One(site) => Some(site),
+            _ => None,
+        })
+    }
+
+    /// Notes the number that `touch` puts in the first dword of what a place of the frame has.
+    fn note_table(
+        &self,
+        touch: &Touch,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        let Some(Place {
+            base,
+            disp: 0,
+            size: 4,
+            ..
+        }) = touch.place
+        else {
+            return Ok(());
+        };
+        let ops = &self.program.ops;
+        let number = match (write_of(&ops[touch.op as usize]), touch.puts) {
+            (Some((_, Some(Src::Imm(number)))), _) => Some(number),
+            (_, Some(site)) => match self.op_of(site, meter)?.map(|op| &ops[op]) {
+                Some(&Op::Move {
+                    src: Src::Imm(number),
+                    ..
+                }) => Some(number),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(number) = number
+            && let Some(op) = self.op_of(base, meter)?
+            && of_frame(&ops[op]).is_some()
+            && closing.tables.last() != Some(&number)
+        {
+            meter
+                .budget
+                .parent_mut()
+                .push(&mut closing.tables, number)?;
+        }
+        Ok(())
+    }
+
+    /// Notes a write that can be of the table of an object with nothing that tells it. That is a
+    /// `push` where ESP is what the function put there in a way that is not followed, one with the
+    /// object in the index and something not known in the base, and one of the table of a class in
+    /// what a place of the frame has.
+    fn note_lost(
+        &self,
+        touch: &Touch,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        let op = touch.op as usize;
+        if let Some(index) = self.lost_index(op, touch.place.is_some(), closing, meter)? {
+            let budget = meter.budget.parent_mut();
+            budget.push(&mut closing.indexes, index)?;
+        }
+        self.note_table(touch, closing, meter)?;
+        let what = &self.program.ops[op];
+        let is_push = self.moves_stack() && matches!(what, Op::Push { .. } | Op::PushAll { .. });
+        if is_push {
+            closing.is_lost |= match touch.place {
+                None => true,
+                Some(place) => match (place.base, self.op_of(place.base, meter)?) {
+                    (DefSite::Operation(_, ESP), Some(op)) => {
+                        !matches!(self.program.ops[op], Op::Call { .. } | Op::Pop { .. })
+                    }
+                    (DefSite::Operation(_, EBP), Some(_)) => true,
+                    _ => false,
+                },
+            };
+        }
+        Ok(())
     }
 
     /// What `op` writes, if it writes in memory.
@@ -1076,7 +1190,7 @@ impl Read<'_> {
             touches: std::mem::take(&mut closing.touches),
             room,
         };
-        ways.aim(meter)?;
+        ways.aim(&closing.indexes, meter)?;
         for at in from..count {
             meter.charge(1)?;
             let (site, origin) = closing.origins[at];
@@ -1105,6 +1219,15 @@ impl Read<'_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
         if !ways.find(op, base, meter)? {
+            let is_lost = closing.is_lost || ways.is_by_index(base, meter)?;
+            let lost = is_lost.then_some(WrittenValue::Lost);
+            let tables = closing.tables.iter().copied().map(WrittenValue::Elsewhere);
+            for value in lost.into_iter().chain(tables) {
+                let at = Va(self.base);
+                let written = Written { to, at, value };
+                let budget = meter.budget.parent_mut();
+                budget.push(&mut closing.written, written)?;
+            }
             return Ok(());
         }
         let first = closing.written.len();
@@ -1303,7 +1426,7 @@ impl Read<'_> {
     }
 
     /// The registers that `op` reads, with ESP when a write by it can be in an object. The second
-    /// ones have the index of a write in the place of its base, when it can be the base.
+    /// ones have the index of a write in the place of its base.
     pub(super) fn regs_of(&self, op: &Op) -> [Option<[Gpr; 2]>; 2] {
         let first = match *op {
             _ if !self.moves_stack() => reads_of(op),
@@ -1345,7 +1468,8 @@ impl Read<'_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Place, Stop> {
         let mut first = None;
-        while place.sure && self.moves_stack() {
+        // A `pop` of EBP and a `leave` move ESP and give EBP another value.
+        while place.sure && self.moves_stack() && matches!(place.base, DefSite::Operation(_, ESP)) {
             let Some(op) = self.op_of(place.base, meter)? else {
                 break;
             };
@@ -1499,7 +1623,7 @@ struct Object {
 }
 
 impl Ways<'_, '_> {
-    fn aim(&mut self, meter: &mut FlowMeter<'_, '_>) -> Result<(), Stop> {
+    fn aim(&mut self, indexes: &[DefSite], meter: &mut FlowMeter<'_, '_>) -> Result<(), Stop> {
         let budget = meter.budget.parent_mut();
         self.room.aims.clear();
         self.room.places.clear();
@@ -1523,7 +1647,33 @@ impl Ways<'_, '_> {
         budget.sort(self.room.places.len())?;
         sort_held(&mut self.room.places);
         self.room.places.dedup();
+        self.room.indexes.clear();
+        budget.allocate(&mut self.room.indexes, indexes.len())?;
+        for &index in indexes {
+            let index = self.root(index, meter)?;
+            self.room.indexes.push(index);
+        }
+        meter.budget.parent_mut().sort(indexes.len())?;
+        sort_held(&mut self.room.indexes);
+        self.room.indexes.dedup();
         Ok(())
+    }
+
+    /// Whether `base` is in the index of a write whose base is not known.
+    fn is_by_index(&self, base: &Reaching, meter: &mut FlowMeter<'_, '_>) -> Result<bool, Stop> {
+        let Definitions::One(base) = base.from else {
+            return Ok(false);
+        };
+        if self.room.indexes.is_empty() {
+            return Ok(false);
+        }
+        let base = self.root(base, meter)?;
+        meter.charge(search_work(self.room.indexes.len()))?;
+        let found = self.room.indexes.binary_search_by(|index| {
+            spend(1);
+            index.cmp(&base)
+        });
+        Ok(found.is_ok())
     }
 
     /// Whether some write can be the last one of the table of `object`, wherever it is.

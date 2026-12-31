@@ -284,6 +284,12 @@ pub(crate) struct Closing {
     steps: Vec<(u32, writes::Place)>,
     /// What gives the objects that the function puts in fields that the list reads, in order.
     puts: Vec<DefSite>,
+    /// What gives the indexes of the writes that add something not known to them.
+    indexes: Vec<DefSite>,
+    /// Whether some write is not followed and can be in any object.
+    is_lost: bool,
+    /// The numbers written over what the places of the frame have.
+    tables: Vec<u32>,
     counts: Counts,
     room: Room,
     /// The last writes of what the list reads.
@@ -328,6 +334,9 @@ impl Closing {
         self.touches.clear();
         self.steps.clear();
         self.puts.clear();
+        self.indexes.clear();
+        self.is_lost = false;
+        self.tables.clear();
         self.written.clear();
         self.sources.clear();
         self.counts.forget();

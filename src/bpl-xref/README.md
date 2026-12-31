@@ -899,16 +899,23 @@ the function received, and of any other while no address of the frame may have l
 `push` is a write in the object when ESP got an address there from another register, EBP too when
 that has more than the frame.
 
+Some writes are not followed to the object, and compilers make none of them there. The class of an
+object without a last write that is known is denied when the function has one of them, wherever it
+is. They are a `push` at a place that is not known, in a function that puts in ESP what another
+register has, a write with the object in the index of its address and something not known in the
+base, and one that puts the table of a class that the object cannot have in the first dword of what
+a place of the frame has.
+
 The object of the write is that of the read when one definition gives both, straight or through a
 place of the frame, with a number added once or not, or when both were loaded from one place that
 nothing changed between. A store in a dword of the file and the load of the same dword right after
 it have one value. An index is a part of the displacement when the code alone gives its value, and
 so is the base when the object is in an index without a scale. A `rep stosd` writes one dword when
-the code alone puts 1 in ECX. A write with any other index or count, a write in a field and what a
-routine that the function calls writes are not seen. An object that the function puts in a published
-field denies the class of the field only when the function also wrote its table, since what created
-the object may have changed that. The load has to follow the store in one block, with nothing between
-them that may write in the field.
+the code alone puts 1 in ECX. A write in the object with any other index or count, a write in a
+field and what a routine that the function calls writes are not seen. An object that the function
+puts in a published field denies the class of the field only when the function also wrote its table,
+since what created the object may have changed that. The load has to follow the store in one block,
+with nothing between them that may write in the field.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a

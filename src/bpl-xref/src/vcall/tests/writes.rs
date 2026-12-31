@@ -453,16 +453,15 @@ fn another_object_in_a_place_of_the_frame_keeps_the_answer() {
     let level = |other: &'static [u8]| {
         let made = method(|cells| {
             // push ebp; mov ebp, esp; push ebx; push esi; push ecx; mov ebx, eax; a new object;
-            // mov esi, eax; call; mov [ebp-12], ebx; mov eax, [ebp-12]; mov dword [eax], address;
+            // mov esi, eax; call; mov [ebp-12], ebx; mov eax, [ebp-12]; mov dword [eax], 0;
             // `other`; mov eax, [ebp-12]
             let first = Bytes(&[0x55, 0x8b, 0xec, 0x53, 0x56, 0x51, 0x8b, 0xd8]);
             let new = [Address(EAX_CELL, cells.square), Call(cells.create)];
             let keep = [Bytes(&[0x8b, 0xf0]), Call(cells.start)];
-            let [put, address] = put_table(cells.vmts[2]);
             let load = Bytes(&[0x89, 0x5d, 0xf4, 0x8b, 0x45, 0xf4]);
             let read = [Bytes(other), Bytes(&[0x8b, 0x45, 0xf4]), TABLE, BY_EDX];
             let last = [Bytes(&[0x59, 0x5e, 0x5b, 0x5d]), RET];
-            let put = [load, put, address];
+            let put = [load, Bytes(&[0xc7, 0x00, 0, 0, 0, 0])];
             [&[first, NEW][..], &new, &keep, &put, &read, &last].concat()
         });
         made.answer(&VcallOptions::default()).level
@@ -781,13 +780,9 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
             after(start, address(code, cells.vmts[0]))
         });
     }
-    let kept: [(&str, &'static [u8]); 11] = [
+    let kept: [(&str, &'static [u8]); 9] = [
         // [eax*2+0]
         ("a scale with no base", &[0xc7, 0x04, 0x45, 0, 0, 0, 0]),
-        // [ecx+eax]
-        ("a base that is not known", &[0xc7, 0x04, 0x01]),
-        // xor ecx, ecx; [ecx+eax*2]
-        ("a scale", &[0x31, 0xc9, 0xc7, 0x04, 0x41]),
         // mov ecx, 4; [ecx+eax]
         (
             "a base past the table",
@@ -926,6 +921,111 @@ fn an_answer_does_not_depend_on_the_other_sites_of_the_run() {
     assert_alone_and_beside(&made.app.package, &sites);
 }
 
+/// The same for what is noted of the writes of one function.
+#[test]
+fn an_answer_does_not_depend_on_what_other_functions_write() {
+    let known = std::cell::Cell::new(Cells::default());
+    let mut made = method(|cells| {
+        known.set(*cells);
+        vec![TABLE, BY_EDX, RET]
+    });
+    let cells = known.get();
+    let [shape, _, other] = cells.vmts;
+    let (returns, _) = put(&mut made.package, &[RET]);
+    // mov [ecx], edx
+    let (writes, _) = put(&mut made.package, &[Bytes(&[0x89, 0x11]), RET]);
+    let after = |code: &[Code<'static>]| [&put_table(other)[..], code].concat();
+    // push ebx; mov ebx, eax; mov dword [ebx], address; the routine; mov eax, ebx; pop ebx
+    let past = |routine| {
+        let write = [Bytes(&[0x53, 0x8b, 0xd8, 0xc7]), Address(3, other)];
+        [&write[..], &[Call(routine), Bytes(&[0x8b, 0xc3, 0x5b])]].concat()
+    };
+    // mov dword [ebx], address; mov [eax+8], ebx; mov eax, [eax+8]
+    let field = |table| vec![PUT, Address(3, table), Bytes(&[0x89, 0x58, 8]), FIELD];
+    // mov ecx, esp; `to`; push address; mov esp, ecx
+    let push = |to| {
+        let first = [Bytes(&[0x8b, 0xcc]), Bytes(to), Address(0x68, other)];
+        [&first[..], &[Bytes(&[0x8b, 0xe1])]].concat()
+    };
+    // push ebp; mov ebp, esp; sub esp, 8; mov [ebp-4], eax; mov eax, [ebp-4];
+    // mov dword [eax], address; a call that can write; mov eax, [ebp-4]; leave
+    let by_frame = |table| {
+        let start = Bytes(&[
+            0x55, 0x8b, 0xec, 0x83, 0xec, 8, 0x89, 0x45, 0xfc, 0x8b, 0x45, 0xfc, 0xc7,
+        ]);
+        let end = Bytes(&[0x8b, 0x45, 0xfc, 0xc9]);
+        vec![start, Address(0, table), Call(cells.start), end]
+    };
+    let bodies = [
+        // mov dword [ecx], 1, or its own table
+        ("candidate", after(&[Bytes(&[0xc7, 0x01, 1, 0, 0, 0])])),
+        ("conditional", after(&[PUT, Address(1, shape)])),
+        ("candidate", past(returns)),
+        ("conditional", past(writes)),
+        ("candidate", field(shape)),
+        ("conditional", field(other)),
+        // lea esp, [eax+4], or [eax+8]
+        ("candidate", push(&[0x8d, 0x60, 4])),
+        ("conditional", push(&[0x8d, 0x60, 8])),
+        // lea esp, [eax]; add sp, 4
+        ("candidate", push(&[0x8d, 0x20, 0x66, 0x83, 0xc4, 4])),
+        // mov dword [edx+eax], address, or [eax+edx]
+        ("candidate", vec![Bytes(&[0xc7, 4]), Address(2, other)]),
+        ("conditional", vec![Bytes(&[0xc7, 4]), Address(0x10, other)]),
+        ("candidate", by_frame(other)),
+        ("conditional", by_frame(shape)),
+    ];
+    let mut sites = Vec::new();
+    for (at, (level, body)) in [&bodies[..], &bodies].concat().iter().enumerate() {
+        let [load, of, cast, last @ ..] = cast_to(cells.shape, cells.cast);
+        let code = [&[load, of, cast], &body[..], &last].concat();
+        let (start, site) = put(&mut made.package, &code);
+        made.package.export(&format!("@App@F{at}$qqrv"), start);
+        sites.push((site, *level));
+    }
+    assert_alone_and_beside(&made.package, &sites);
+}
+
+/// The same for the calls through a register of the functions that were read for a list.
+#[test]
+fn an_answer_does_not_depend_on_the_lists_of_other_functions() {
+    let mut made = Passing::new();
+    let mut sites = Vec::new();
+    for _ in 0..2 {
+        // Whether another function is between, what is called by a register, and in which way.
+        for (deep, aim, by_place, level) in [
+            (false, None, false, "conditional"),
+            (false, Some(0), false, "candidate"),
+            (false, Some(0), true, "candidate"),
+            (false, Some(2), true, "conditional"),
+            (true, None, false, "conditional"),
+            (true, Some(0), false, "candidate"),
+            (true, Some(1), true, "candidate"),
+            (true, Some(2), false, "conditional"),
+        ] {
+            let (start, site) = made.unnamed(&BODY);
+            let (between, _) = match deep {
+                true => made.unnamed(&[Call(start), Bytes(&[0x90]), RET]),
+                false => (start, 0),
+            };
+            let (other, _) = made.unnamed(&[RET]);
+            let number = aim.map_or(0, |at: usize| [start, between, other][at]);
+            let number = number.wrapping_sub(1).to_le_bytes();
+            let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
+            // mov ecx, number; inc ecx; and call ecx, or push ecx; pop edx; call edx
+            let by = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41])];
+            let call = Bytes(match by_place {
+                true => &[0x51, 0x5a, 0xff, 0xd2],
+                false => &[0xff, 0xd1],
+            });
+            made.app
+                .function(&[&[load, of, cast, Call(between)], &by[..], &[call, RET]].concat());
+            sites.push((site, level));
+        }
+    }
+    assert_alone_and_beside(&made.app.package, &sites);
+}
+
 /// A call through a register is counted for the lists on the way to one site, and one asked together
 /// with it does not pay for that nor get anything from it, however long its own way is.
 #[test]
@@ -1015,6 +1115,104 @@ fn many_writes_by_an_index_are_read_together() {
     }
 }
 
+/// These writes are not followed, and correct code has none of them, so any one denies the class.
+#[test]
+fn a_write_that_is_not_followed_denies_the_class() {
+    let pushes: [(&str, &'static [u8], &'static [u8]); 5] = [
+        // lea esp, [eax]; add sp, 4
+        ("part of ESP", &[0x8d, 0x20, 0x66, 0x83, 0xc4, 4], &[]),
+        // test edx, edx; je past; lea esp, [eax+4]; jmp past the other; lea esp, [eax+4]
+        (
+            "ESP from two ways",
+            &[0x85, 0xd2, 0x74, 5, 0x8d, 0x60, 4, 0xeb, 3, 0x8d, 0x60, 4],
+            &[],
+        ),
+        // xor edx, edx; lea esp, [eax+edx+4]
+        ("ESP with an index", &[0x31, 0xd2, 0x8d, 0x64, 0x10, 4], &[]),
+        // mov edx, ebp; lea esp, [eax+8]; enter 0, 0; and mov ebp, edx after it
+        (
+            "enter",
+            &[0x8b, 0xd5, 0x8d, 0x60, 8, 0xc8, 0, 0, 0],
+            &[0x8b, 0xea],
+        ),
+        // mov edx, ebp; push eax; pop ebp; lea esp, [ebp+4]; and mov ebp, edx after it
+        (
+            "EBP from a pop",
+            &[0x8b, 0xd5, 0x50, 0x5d, 0x8d, 0x65, 4],
+            &[0x8b, 0xea],
+        ),
+    ];
+    for (name, before, after) in pushes {
+        assert_denied(name, |cells| {
+            // mov ecx, esp; `before`; push address; `after`; mov esp, ecx
+            let push = Address(0x68, cells.vmts[2]);
+            let back = Bytes(&[0x8b, 0xe1]);
+            let first = [Bytes(&[0x8b, 0xcc]), Bytes(before), push, Bytes(after)];
+            [&first[..], &[back, TABLE, BY_EDX, RET]].concat()
+        });
+    }
+    // push ebx; mov ebx, eax; call edx; push address; pop ecx; mov eax, ebx; pop ebx
+    let seen = method(|cells| {
+        let first = Bytes(&[0x53, 0x8b, 0xd8, 0xff, 0xd2]);
+        let last = Bytes(&[0x59, 0x8b, 0xc3, 0x5b]);
+        let push = Address(0x68, cells.vmts[2]);
+        vec![first, push, last, TABLE, BY_EDX, RET]
+    })
+    .answer(&VcallOptions::default());
+    assert_eq!((seen.level, seen.form), ("conditional", "object"));
+    let by_index = |cells: &Cells, first: &'static [u8], last: u8| {
+        let write = [Bytes(first), Address(last, cells.vmts[2])];
+        [&write[..], &[TABLE, BY_EDX, RET]].concat()
+    };
+    assert_denied("the object in an index with a scale", |cells| {
+        // mov ecx, eax; neg ecx; mov dword [ecx+eax*2], address
+        by_index(cells, &[0x8b, 0xc8, 0xf7, 0xd9, 0xc7, 0x04], 0x41)
+    });
+    assert_denied("the object in an index", |cells| {
+        // mov dword [edx+eax], address
+        by_index(cells, &[0xc7, 0x04], 0x02)
+    });
+    // mov dword [eax+edx], address, as for an item of an array that is in the object
+    assert_kept(
+        "the object in the base",
+        &["declared-types"],
+        &[0, 1],
+        |cells| by_index(cells, &[0xc7, 0x04], 0x10),
+    );
+    // push ebp; mov ebp, esp; sub esp, 8; mov [ebp-4], eax; mov eax, [ebp-4];
+    // mov dword [eax], address; a call that can write; mov eax, [ebp-4]; the call by the table
+    let by_frame = |cells: &Cells, table: u32| {
+        let start = &[
+            0x55, 0x8b, 0xec, 0x83, 0xec, 8, 0x89, 0x45, 0xfc, 0x8b, 0x45, 0xfc, 0xc7,
+        ];
+        let read = Bytes(&[0x8b, 0x45, 0xfc]);
+        let first = [Bytes(start), Address(0, table), Call(cells.start), read];
+        [&first[..], &[TABLE, BY_EDX, Bytes(&[0xc9]), RET]].concat()
+    };
+    assert_denied("a table by a place of the frame, and a call", |cells| {
+        by_frame(cells, cells.vmts[2])
+    });
+    assert_denied("the same from a register", |cells| {
+        // mov edx, address; push ebp; mov ebp, esp; push eax; mov eax, [ebp-4]; mov [eax], edx;
+        // a call that can write; mov eax, [ebp-4]; the call by the table; leave
+        let start = &[0x55, 0x8b, 0xec, 0x50, 0x8b, 0x45, 0xfc, 0x89, 0x10];
+        let read = Bytes(&[0x8b, 0x45, 0xfc]);
+        let first = [
+            Address(0xba, cells.vmts[2]),
+            Bytes(start),
+            Call(cells.start),
+            read,
+        ];
+        [&first[..], &[TABLE, BY_EDX, Bytes(&[0xc9]), RET]].concat()
+    });
+    let kept = |name, table: fn(&Cells) -> u32| {
+        let seen = method(|cells| by_frame(cells, table(cells))).answer(&VcallOptions::default());
+        assert_eq!((seen.level, seen.form), ("conditional", "object"), "{name}");
+    };
+    kept("its own table", |cells| cells.vmts[0]);
+    kept("an address of no class", |cells| cells.start);
+}
+
 /// Where a step of ESP leaves it is followed once, so many of them do not end a quota.
 #[test]
 fn many_steps_of_esp_are_followed_once() {
@@ -1028,6 +1226,15 @@ fn many_steps_of_esp_are_followed_once() {
             &[0x8d, 0x61, 0xfc, 0x5d],
         ),
     ];
+    assert_denied("two places from one step", |cells| {
+        // mov ecx, esp; lea esp, [eax+8]; sub esp, 4; mov dword [esp+4], 0;
+        // mov dword [esp-4], address; mov esp, ecx
+        let first = Bytes(&[
+            0x8b, 0xcc, 0x8d, 0x60, 8, 0x83, 0xec, 4, 0xc7, 0x44, 0x24, 4, 0, 0, 0, 0, 0xc7, 0x44,
+        ]);
+        let write = [first, Bytes(&[0x24]), Address(0xfc, cells.vmts[2])];
+        [&write[..], &[Bytes(&[0x8b, 0xe1]), TABLE, BY_EDX, RET]].concat()
+    });
     // sub esp, 4; mov dword [esp], 0
     let step = Bytes(&[0x83, 0xec, 4, 0xc7, 0x04, 0x24, 0, 0, 0, 0]);
     for (start, end) in ways {
@@ -1235,15 +1442,11 @@ fn a_push_in_the_object_denies_its_class() {
         let last = [back, TABLE, BY_EDX, Bytes(&[0x5b]), RET];
         [&first[..], &[write, push(cells, 2)], &last].concat()
     });
-    let kept: [(&str, &'static [u8]); 6] = [
+    let kept: [(&str, &'static [u8]); 4] = [
         // lea esp, [eax]; pop esp
         ("where a pop puts ESP", &[0x8d, 0x20, 0x5c]),
-        // lea esp, [eax]; add sp, 4
-        ("part of ESP", &[0x8d, 0x20, 0x66, 0x83, 0xc4, 4]),
         ("the next field", &[0x8d, 0x60, 8]),
         ("before the object", &[0x8b, 0xe0]),
-        // test edx, edx; je past the last instruction; lea esp, [eax+4]
-        ("on one of two ways", &[0x85, 0xd2, 0x74, 10, 0x8d, 0x60, 4]),
         // lea esp, [eax+4]; mov esp, ecx
         ("after ESP is put back", &[0x8d, 0x60, 4, 0x8b, 0xe1]),
     ];
@@ -1925,21 +2128,29 @@ fn a_caller_that_calls_by_its_frame_takes_the_type_away() {
 /// there before another call is the same value anyway.
 #[test]
 fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
-    let answer = |calls: &dyn Fn(u32) -> Vec<Code<'static>>| {
+    let answer_after = |before: &'static [u8], calls: &dyn Fn(u32) -> Vec<Code<'static>>| {
         let mut made = Passing::new();
         let (start, site) = made.unnamed(&BODY);
         let leaf = made.app.leaf;
         let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
         let number = (start - 1).to_le_bytes();
-        // push ebp; mov ebp, esp; push eax; push eax; the first call; mov ecx, number; inc ecx
+        // push ebp; mov ebp, esp; push eax; push eax; the first call; `before`;
+        // mov ecx, number; inc ecx
         let first = [Bytes(&[0x55, 0x8b, 0xec, 0x50, 0x50]), load, of, cast];
-        let by = [Call(start), Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41])];
+        let by = [
+            Call(start),
+            Bytes(before),
+            Bytes(&[0xb9]),
+            Bytes(&number),
+            Bytes(&[0x41]),
+        ];
         let last = [Bytes(&[0x8b, 0xe5, 0x5d]), RET];
         made.app
             .function(&[&first[..], &by, &calls(leaf.cell), &last].concat());
         let seen = made.answer(site);
         (seen.level, seen.missing)
     };
+    let answer = |calls: &dyn Fn(u32) -> Vec<Code<'static>>| answer_after(&[], calls);
     let open: [(&str, &'static [u8]); 8] = [
         (
             "mov [ebp-4], ecx; call [ebp-4]",
@@ -1985,7 +2196,26 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
         [&put[..], &[Address(0x15, cell)]].concat()
     };
     assert_eq!(answer(&by_cell), every);
-    let closed: [(&str, &'static [u8]); 8] = [
+    // call eax, before ecx has the address; push ecx; pop edx; call edx
+    let second = |_| vec![Bytes(&[0x51, 0x5a, 0xff, 0xd2])];
+    assert_eq!(answer_after(&[0xff, 0xd0], &second), every);
+    let closed: [(&str, &'static [u8]); 12] = [
+        (
+            "mov [ebp-4], ecx; mov [eax], dx; call [ebp-4]",
+            &[0x89, 0x4d, 0xfc, 0x66, 0x89, 0x10, 0xff, 0x55, 0xfc],
+        ),
+        (
+            "mov [ebx-4], ecx; mov [esi], eax; call [esi-4]",
+            &[0x89, 0x4b, 0xfc, 0x89, 0x06, 0xff, 0x56, 0xfc],
+        ),
+        (
+            "mov [ebx-2], ecx; mov [ebx], eax; call [ebx-2]",
+            &[0x89, 0x4b, 0xfe, 0x89, 0x03, 0xff, 0x53, 0xfe],
+        ),
+        (
+            "mov [ebx], ecx; mov [ebx-2], eax; call [ebx]",
+            &[0x89, 0x0b, 0x89, 0x43, 0xfe, 0xff, 0x13],
+        ),
         (
             "mov [ebp-4], ecx; call [ebp-8]",
             &[0x89, 0x4d, 0xfc, 0xff, 0x55, 0xf8],
@@ -2036,6 +2266,13 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
         [&put[..], &[Address(0x15, cell)]].concat()
     };
     assert_eq!(answer(&by_cell), ("conditional", vec![]));
+    // mov [cell], ecx; another call; je to the next one; nop; call [cell]
+    let by_blocks = |cell| {
+        let put = [Bytes(&[0x89]), Address(0x0d, cell)];
+        let between = Bytes(&[0xff, 0xd0, 0x74, 0, 0x90, 0xff]);
+        [&put[..], &[between, Address(0x15, cell)]].concat()
+    };
+    assert_eq!(answer(&by_blocks), ("conditional", vec![]));
 }
 
 /// The class can come from a caller of the caller, which was read then. A call of that one through a

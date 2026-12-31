@@ -69,8 +69,22 @@ impl ObjectReader<'_, '_, '_> {
         }
         let mut unknown = None;
         let mut bytes = Bytes::default();
+        let mut is_last = false;
         for one in written {
             budget.work(1)?;
+            if let WrittenValue::Elsewhere(at) = one.value {
+                let va = Va(u64::from(at));
+                if self
+                    .classes()
+                    .find(ImageVa { image, va }, budget)?
+                    .is_some()
+                    && !self.is_table(image, at, alts, budget)?
+                {
+                    return Ok(true);
+                }
+                continue;
+            }
+            is_last = true;
             let found = match &one.value {
                 &WrittenValue::Address(at) => {
                     bytes.take(at);
@@ -91,12 +105,16 @@ impl ObjectReader<'_, '_, '_> {
                     }
                 }
                 WrittenValue::Unknown => None,
+                WrittenValue::Lost | WrittenValue::Elsewhere(_) => return Ok(true),
             };
             match found {
                 Some(true) => return Ok(false),
                 Some(false) => {}
                 None => unknown = unknown.max(Some(one.at)),
             }
+        }
+        if !is_last {
+            return Ok(false);
         }
         if bytes.is_later {
             return Ok(unknown.is_none() && !self.can_be_made(&bytes, alts, budget)?);
