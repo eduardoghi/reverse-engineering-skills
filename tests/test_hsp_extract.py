@@ -329,7 +329,7 @@ class WindowsRules(unittest.TestCase):
                 old = hsp.parse_security(self.sample(LISTS | marks))
                 written = hsp.descriptor_of_access(old)
                 self.assertEqual(hsp.parse_security(written),
-                                 old._replace(owner=b"", group=b"", labels=(), revisions=(2, 0)))
+                                 old._replace(owner=b"", group=b"", labels=(), auditable=False, revisions=(2, 0)))
                 # Windows drops the mark unless it is asked to keep it.
                 self.assertEqual(struct.unpack_from("<H", written, 2)[0] & 0x100 != 0, marks & 0x400 != 0)
 
@@ -351,7 +351,7 @@ class WindowsRules(unittest.TestCase):
             ("owner", EVERYONE_SID), ("group", SYSTEM_SID), ("access", (allow, deny)), ("access", (deny,)),
             ("access", (deny, ace(0, INHERITED, 3, EVERYONE_SID))), ("access", (deny, ace(0, INHERITED, 1, SYSTEM_SID))),
             ("access", (deny, ace(0, 0, 1, EVERYONE_SID))), ("access", None), ("protected", True), ("inherited", True),
-            ("labels", ()),
+            ("labels", ()), ("auditable", False),
         ):
             with self.subTest(field=field, value=value):
                 self.assertFalse(hsp.is_same_security(base, base._replace(**{field: value})))
@@ -359,6 +359,22 @@ class WindowsRules(unittest.TestCase):
         self.assertTrue(hsp.is_same_security(None, None))
         self.assertFalse(hsp.is_same_security(base, None))
         self.assertFalse(hsp.is_same_security(None, base))
+
+    def test_list_for_audit_entries_is_seen_also_when_it_looks_empty(self):
+        """What Windows gives for each kind of file to who can't read the audit entries."""
+        def security(control, labels=b""):
+            return hsp.parse_security(descriptor(control, SYSTEM_SID, SYSTEM_SID, labels, windows_acl(*self.ENTRIES)))
+
+        none, null = security(0x4), security(LISTS)  # the second as in a file that had its entries removed
+        hidden, labeled = security(LISTS, windows_acl()), security(LISTS, windows_acl(self.LABEL))
+        self.assertEqual([one.auditable for one in (none, null, hidden, labeled)], [False, False, True, True])
+        self.assertTrue(hsp.is_same_security(none, null))
+        self.assertFalse(hsp.is_same_security(none, hidden))
+        # The folder can have the new file audited when the old one isn't.
+        self.assertTrue(hsp.is_same_access(none, hidden) and hsp.is_same_access(hidden, none))
+        self.assertFalse(hsp.is_same_access(labeled, hidden) or hsp.is_same_access(hidden, labeled))
+        self.assertTrue(hsp.is_same_access(None, None))
+        self.assertFalse(hsp.is_same_access(none, None) or hsp.is_same_access(None, none))
 
     def test_descriptor_that_is_not_whole_is_refused(self):
         whole = self.sample()
@@ -414,7 +430,7 @@ class WindowsRules(unittest.TestCase):
 
     def test_change_right_before_the_rename_is_given_to_the_new_file_or_told(self):
         before = hsp.FileState(1, 2, 3, 4, 0x20)
-        old = hsp.parse_security(self.sample())
+        old = hsp.parse_security(descriptor(0x4, SYSTEM_SID, EVERYONE_SID, access=windows_acl(*self.ENTRIES)))
         changed = old._replace(access=(self.ENTRIES[0],))
 
         def check(now=old, gets=None, state=before, fails=()):
@@ -444,9 +460,14 @@ class WindowsRules(unittest.TestCase):
 
         self.assertEqual(check(), [])
         self.assertEqual(check(changed), [changed])
+        # The folder gave the new file audit entries, which the old one doesn't have.
+        self.assertEqual(check(changed, gets=changed._replace(auditable=True)), [changed])
+        security = "the owner, the access list or the audit entries of"
         for what, options in (
-            ("the owner or the access list of", {"now": changed, "fails": ("give",)}),
-            ("the owner or the access list of", {"now": changed._replace(owner=EVERYONE_SID), "gets": old}),
+            (security, {"now": changed, "fails": ("give",)}),
+            (security, {"now": changed._replace(owner=EVERYONE_SID), "gets": old}),
+            # Even when the new file has some too, since they can't be compared.
+            (security, {"now": old._replace(auditable=True), "gets": old._replace(auditable=True)}),
             ("the content of", {"state": before._replace(size=9)}),
             ("the content of", {"state": before._replace(written=9)}),
             ("the old one couldn't be read again", {"fails": ("held",)}),
@@ -1039,6 +1060,8 @@ if HAS_UNNAMED_FILES:
 
 if os.name == "nt":
     ZONE = b"[ZoneTransfer]\r\nZoneId=3\r\n"
+    # An audit entry of a file itself, for who writes to it, and one that a folder gives to each file made in it.
+    OWN_AUDIT, FOLDER_AUDIT = "S:(AU;SAFA;WD;;;BU)", "S:(AU;OICISAFA;FA;;;WD)"
     CREATED = (1_000_000_000 + 11_644_473_600) * 10_000_000  # a FILETIME of 2001
 
     class WindowsFiles:
@@ -1071,6 +1094,25 @@ if os.name == "nt":
                 if when:
                     folder._give_creation_time(file, when, str(path))
                 return folder._tell(file, str(path))[1]
+
+        def dotnet(self, script):
+            """What a script of Windows PowerShell prints. It only uses .NET, since the modules, as the one of Get-Acl,
+            aren't found when PowerShell 7 started the tests."""
+            done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                   f"$ErrorActionPreference = 'Stop'; {script}"], capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.decode().strip()
+
+        def audit(self, path, entries):
+            """Give a file or a folder these audit entries, which takes an administrator."""
+            kind = "Directory" if os.path.isdir(path) else "File"
+            self.dotnet(f"$new = New-Object Security.AccessControl.{kind}Security; "
+                        f"$new.SetSecurityDescriptorSddlForm('{entries}', 'Audit'); "
+                        f"[IO.{kind}]::SetAccessControl('{path}', $new)")
+
+        def audited(self, path):
+            """The audit entries of a file, which the tool never sees."""
+            return self.dotnet(f"[IO.File]::GetAccessControl('{path}', 'Audit').GetSecurityDescriptorSddlForm('Audit')")
 
         def write_stream(self, name, data, path=None):
             with open(f"{path or self.file}:{name}", "wb") as output:
@@ -1157,6 +1199,45 @@ if os.name == "nt":
             else:
                 self.assertEqual(self.file.read_bytes(), NEW)
             self.assert_no_leftover()
+
+        def test_file_that_can_be_audited_is_refused_and_keeps_its_audit_entries(self):
+            def low():
+                self.command("icacls", str(self.file), "/setintegritylevel", "Low")
+
+            for name, from_folder, changes in (
+                ("its own", False, [lambda: self.audit(self.file, OWN_AUDIT)]),
+                ("of the folder", True, []),
+                ("a label too", True, [low]),
+                ("its own and a label", False, [lambda: self.audit(self.file, OWN_AUDIT), low]),
+            ):
+                with self.subTest(name):
+                    shutil.rmtree(self.out)
+                    self.out.mkdir()
+                    if from_folder:
+                        self.audit(self.out, FOLDER_AUDIT)
+                    self.file.write_bytes(OLD)
+                    for change in changes:
+                        change()
+                    before = self.audited(self.file)
+                    self.assertIn("(AU;", before)
+                    result = self.extract()
+                    self.assert_refused(result)
+                    self.assertIn("audit entries", result[2])
+                    self.assertEqual(self.file.read_bytes(), OLD)
+                    self.assertEqual(self.audited(self.file), before)
+                    self.assert_no_leftover()
+
+        def test_file_without_audit_entries_is_replaced_in_a_folder_that_gives_them(self):
+            plain = self.base / "plain"
+            plain.write_bytes(OLD)
+            self.audit(self.out, FOLDER_AUDIT)
+            os.rename(plain, self.file)
+            self.assertEqual(self.audited(self.file), "")
+            code, _, err = self.extract([("b.bin", NEW), ("new.bin", NEW)])
+            self.assertEqual(code, 0, err)
+            for path in (self.file, self.out / "new.bin"):
+                self.assertEqual(path.read_bytes(), NEW)
+                self.assertIn("(AU;ID", self.audited(path))
 
         def test_acl_is_the_same_whether_it_comes_from_the_folder_or_not(self):
             # A file that was only created has the entries of the folder without the mark that icacls leaves.
@@ -1328,6 +1409,7 @@ if os.name == "nt":
                 ("one more entry", run("icacls", "/grant", "*S-1-1-0:(R)"), OLD),
                 ("entries of its own", run("icacls", "/inheritance:d"), OLD),
                 ("owner", run("icacls", "/setowner", "*S-1-5-18"), OLD),
+                ("audit entries", lambda: self.audit(self.file, OWN_AUDIT), OLD),
                 ("another file", another, b"someone else's"),
                 ("removed", lambda: os.rename(self.file, self.base / "gone"), None),
             ):
@@ -1392,14 +1474,18 @@ if os.name == "nt":
             self.assertEqual(self.dacl(self.file), told)
             self.assertEqual(self.file.read_bytes(), NEW)
 
-        def test_integrity_label_is_kept(self):
+        def test_file_with_an_integrity_label_is_refused(self):
+            # Windows doesn't tell whether there are audit entries beside the label.
             self.file.write_bytes(OLD)
             self.command("icacls", str(self.file), "/setintegritylevel", "Low")
             before = self.security(self.file)
             self.assertEqual([entry[8:] for entry in before.labels], [LOW_SID])
-            code, _, err = self.inside()
-            self.assertEqual(code, 0, err)
-            self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+            result = self.inside()
+            self.assert_refused(result)
+            self.assertIn("audit entries", result[2])
+            self.assertEqual(self.file.read_bytes(), OLD)
+            self.assertEqual(self.security(self.file), before)
+            self.assert_no_leftover()
 
         def test_temporary_file_is_open_to_nobody_else(self):
             tried = []
@@ -1462,7 +1548,9 @@ if os.name == "nt":
             def give_away():
                 self.command("icacls", str(self.file), "/setowner", "*S-1-5-18")
 
-            for what, change in (("content", append), ("owner or the access list", give_away)):
+            security = "owner, the access list or the audit entries"
+            for what, change in (("content", append), (security, give_away),
+                                 (security, lambda: self.audit(self.file, OWN_AUDIT))):
                 with self.subTest(what):
                     self.fresh()
                     with self.at_the_rename(change):

@@ -2124,13 +2124,15 @@ SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SE_SELF_RELATIVE = 0x400, 0x1000, 0x8
 INHERITED_ACE = 0x10
 DACL_INFORMATION = 4
 # What READ_CONTROL lets a program read, which is the owner, the group, the DACL, the integrity label, the resource
-# attributes and the central policy. The audit entries take a privilege.
+# attributes and the central policy. The audit entries take a privilege, and without it Windows gives the list without
+# them, which is empty when it has nothing else, and none when the file has none, as [MS-FSA] 2.1.5.14 says.
 SECURITY_READABLE = 0x1 | 0x2 | DACL_INFORMATION | 0x10 | 0x20 | 0x40
 LARGEST_SECURITY, LARGEST_STREAM_LIST = 1 << 18, 1 << 24
 
-# labels are the entries of the SACL that can be read, as the ones of the file itself. access is None for a DACL that
-# lets everyone in. revisions only tells which kinds of entry the two lists can have, and Windows can write others.
-Security = namedtuple("Security", "owner group access protected inherited labels revisions")
+# labels are the entries of the SACL that can be read, as the ones of the file itself. auditable is whether there is a
+# SACL, which can have audit entries that aren't shown. access is None for a DACL that lets everyone in. revisions only
+# tells which kinds of entry the two lists can have, and Windows can write others.
+Security = namedtuple("Security", "owner group access protected inherited labels auditable revisions")
 # What tells one file from another, and whether it was written to or its attributes set.
 FileState = namedtuple("FileState", "device number size written attributes")
 
@@ -2173,7 +2175,7 @@ def parse_security(data):
         labels, label_revision = entries(sacl, control & SE_SACL_PRESENT)
         access, access_revision = entries(dacl, control & SE_DACL_PRESENT)
         return Security(sid(owner), sid(group), access, bool(control & SE_DACL_PROTECTED),
-                        bool(control & SE_DACL_AUTO_INHERITED), own_entries(labels or ()),
+                        bool(control & SE_DACL_AUTO_INHERITED), own_entries(labels or ()), labels is not None,
                         (access_revision, label_revision))
     except (IndexError, ValueError, struct.error):
         return None
@@ -2221,6 +2223,13 @@ def is_same_security(one, other):
     if one is None or other is None:
         return one is other
     return one[:-1] == other[:-1]  # all but the revisions
+
+
+def is_same_access(one, other):
+    """is_same_security without whether there is a SACL, which the folder decides for a new file."""
+    if one is not None and other is not None:
+        other = other._replace(auditable=one.auditable)
+    return is_same_security(one, other)
 
 
 def attribute_not_kept(new, old):
@@ -2547,6 +2556,9 @@ class WindowsOutputFolder:
                 security = self._security(held, shown)
             except OSError as error:
                 raise not_kept(shown, "access list", error) from error
+            if security and security.auditable:
+                raise not_kept(shown, "audit entries", OSError(0, "their list, which labels and resource attributes are "
+                                                                  "also in, takes a privilege to read"))
             with self._temporary(shown, security, before.attributes & KEPT_ATTRIBUTES) as new:
                 self._prepare(new.descriptor, security, before.attributes, shown)
                 write_all(new.descriptor, data)
@@ -2590,7 +2602,7 @@ class WindowsOutputFolder:
             given = self._security(new, shown)
         except OSError as error:
             raise not_kept(shown, "access list", error) from error
-        if not is_same_security(given, security):
+        if not is_same_access(given, security):
             is_owner = given is not None and security is not None and given.owner != security.owner
             raise given_another(shown, "owner" if is_owner else "access list")
         lacking = attribute_not_kept(self._tell(new, shown)[0].attributes, attributes)
@@ -2675,11 +2687,12 @@ class WindowsOutputFolder:
             if not is_same_security(now, security):
                 try:
                     self._give_access(new, now, shown)
-                    is_kept = is_same_security(self._security(new, shown), now)
+                    # The audit entries that the old one got meanwhile can't be read, so they are lost.
+                    is_kept = not now.auditable and is_same_access(self._security(new, shown), now)
                 except OSError:
                     is_kept = False
                 if not is_kept:
-                    raise lost("owner or the access list")
+                    raise lost("owner, the access list or the audit entries")
         try:
             state = self._tell(held, shown)[0]
         except OSError as error:
@@ -2769,18 +2782,20 @@ The security.* ones are the ones that the folder gives, and trusted.* ones, whic
 visible without privilege, are then lost. What else the folder gives a new file stays. When one of
 these can't be kept, the old file stays. Other hard links to the old file keep its content.
 
-On Windows a replaced file keeps its owner, group, ACL, integrity label, hidden, system, not
-content indexed and compressed attributes, named streams and creation time, or isn't replaced. The
-new content is written to a file that has the owner and ACL of the old one from the start and that
-nobody else can open until it is in place. Windows only lets a file belong to who extracts or to a
-group that can own files, as an elevated administrator has, so a file of someone else is refused
-even when it can be written to, and so is a file of Administrators without elevation. The audit
-entries are the ones that the folder gives. The process trust labels, the access filters, the
-extended attributes of NTFS, the object identifier, the short name and attributes such as archive,
-temporary, offline and pinned aren't kept or can change, and none of this is told. An owner or
-content of the old file that changes right as it is replaced is told with status 2, and so is an
-old file that can't be read again then. The new file is in place in both. In a folder that Windows
-encrypts, a file that isn't encrypted is refused, since the new one would be.
+On Windows a replaced file keeps its owner, group, DACL, hidden, system, not content indexed and
+compressed attributes, named streams and creation time, or isn't replaced. The new content is
+written to a file that has the owner and DACL of the old one from the start and that nobody else can
+open until it is in place. Windows only lets a file belong to who extracts or to a group that can
+own files, as an elevated administrator has, so a file of someone else is refused even when it can
+be written to, and so is a file of Administrators without elevation. A file with a SACL is refused,
+since its audit entries can't be read without a privilege. That is also one that only has an
+integrity label or the audit entries of the folder. Delete it first to write over it, and the new
+one gets what the folder gives. The extended attributes of NTFS, the object identifier, the short
+name and attributes such as archive, temporary, offline and pinned aren't kept or can change, and
+none of this is told. An owner, a SACL or content of the old file that changes right as it is
+replaced is told with status 2, and so is an old file that can't be read again then. The new file is
+in place in both. In a folder that Windows encrypts, a file that isn't encrypted is refused, since
+the new one would be.
 
 Nothing is written through a link, a junction, a pipe, a socket, a device or a folder that has
 the name of a file. These aren't written over either: the file being read, a file that changes
