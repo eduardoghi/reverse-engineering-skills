@@ -12,8 +12,8 @@ use bpl_xref::cfg::{BuildKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOp
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
     self, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause, EAX, EBP,
-    EBX, ECX, EDI, EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, MOST_LEFT, Preservation,
-    Received, StackDelta, VisitOrder,
+    EBX, ECX, EDI, EDX, ESI, ESP, GivesBack, Hypothesis, HypothesisSet, Kind, MOST_LEFT,
+    Preservation, Received, StackDelta, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::x86::GprMask;
@@ -2740,29 +2740,47 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
     assert_eq!(costs, [292, 578]);
 }
 
-/// The returns have in EAX what the body received there only when each of them shows it.
+/// The returns have in EAX what the body received there, or a number, only when each of them shows it.
 #[test]
-fn a_body_tells_that_it_gives_back_what_it_received_in_eax() {
+fn a_body_tells_what_it_gives_back_in_eax() {
+    use GivesBack::{Number, Received, Unknown};
     let number = [0xb8, 5, 0, 0, 0]; // mov eax, 5
     // push ebp; mov ebp, esp; the code; pop ebp; ret
     let framed = |code: &[u8]| [&[0x55, 0x8b, 0xec][..], code, &[0x5d, 0xc3]].concat();
     // test edx, edx; je over the number
     let branch = [&[0x85, 0xd2, 0x74, 5][..], &number].concat();
-    let cases: [(&str, &[u8], bool); 12] = [
-        ("nothing", &[], true),
-        ("a number", &number, false),
-        ("a number by ecx", &[0xb9, 5, 0, 0, 0, 0x8b, 0xc1], false),
-        ("a number by the stack", &[0x6a, 5, 0x58], false),
-        ("an address", &[0x8d, 0x05, 5, 0, 0, 0], false),
-        ("on one path", &branch, false),
+    let both = [&number[..], &branch].concat();
+    let cases: [(&str, &[u8], GivesBack); 18] = [
+        ("nothing", &[], Received),
+        ("a number", &number, Number(5)),
+        (
+            "a number by ecx",
+            &[0xb9, 5, 0, 0, 0, 0x8b, 0xc1],
+            Number(5),
+        ),
+        ("a number by the stack", &[0x6a, 5, 0x58], Number(5)),
+        ("an address", &[0x8d, 0x05, 5, 0, 0, 0], Number(5)),
+        ("on one path", &branch, Unknown),
+        ("the same on both paths", &both, Number(5)),
         // mov ecx, eax; xor eax, eax; mov eax, ecx
-        ("kept in ecx", &[0x8b, 0xc8, 0x33, 0xc0, 0x8b, 0xc1], true),
+        (
+            "kept in ecx",
+            &[0x8b, 0xc8, 0x33, 0xc0, 0x8b, 0xc1],
+            Received,
+        ),
+        // mov ecx, eax; xor eax, eax; and lea eax, [ecx]; add eax, ecx; or eax, eax
+        ("by lea", &[0x8b, 0xc8, 0x33, 0xc0, 0x8d, 0x01], Received),
+        ("by or", &[0x0b, 0xc0], Received),
+        ("by add", &[0x8b, 0xc8, 0x33, 0xc0, 0x03, 0xc1], Received),
+        // mov ecx, eax; cmove eax, ecx
+        ("by cmov", &[0x8b, 0xc8, 0x0f, 0x44, 0xc1], Received),
         // push eax; mov al, 1; pop eax
-        ("kept in the stack", &[0x50, 0xb0, 1, 0x58], true),
-        ("a part", &[0xb0, 1], false),              // mov al, 1
-        ("a load", &[0x8b, 0x00], false),           // mov eax, [eax]
-        ("another register", &[0x8b, 0xc2], false), // mov eax, edx
-        ("a sum", &[0x83, 0xc0, 4], false),         // add eax, 4
+        ("kept in the stack", &[0x50, 0xb0, 1, 0x58], Received),
+        ("a part", &[0xb0, 1], Unknown),              // mov al, 1
+        ("a load", &[0x8b, 0x00], Unknown),           // mov eax, [eax]
+        ("another register", &[0x8b, 0xc2], Unknown), // mov eax, edx
+        ("a sum", &[0x83, 0xc0, 4], Unknown),         // add eax, 4
+        ("another number", &[0x83, 0xc8, 0xff], Number(u32::MAX)), // or eax, -1
     ];
     for (name, code, gives) in cases {
         let plain = [code, &[0xc3]].concat();
@@ -2771,23 +2789,15 @@ fn a_body_tells_that_it_gives_back_what_it_received_in_eax() {
             assert_eq!(found, gives, "{name}, {body:02x?}");
         }
     }
-    let after = |code: &[u8]| {
-        with_call(&[], &[code, &[0xc3]].concat())
-            .summary()
-            .gives_eax
-    };
-    assert!(!after(&[]));
-    assert!(!after(&number));
-    // push eax; the call, which may have changed the word by the convention only; pop eax; ret
-    assert!(!with_call(&[0x50], &[0x58, 0xc3]).summary().gives_eax);
-    // push ebp; mov ebp, esp; push eax; and mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
-    let (open, close) = (
-        [0x55, 0x8b, 0xec, 0x50],
-        [0x8b, 0x45, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3],
-    );
-    let alone = one(&mut Pe::new(), CALLEE, &[&open[..], &close].concat());
-    assert!(alone.summary().gives_eax);
-    assert!(!with_call(&open, &close).summary().gives_eax);
+    let around = |before: &[u8], after: &[u8]| with_call(before, after).summary().gives_eax;
+    assert_eq!(around(&[], &[0xc3]), Unknown);
+    assert_eq!(around(&[], &[&number[..], &[0xc3]].concat()), Number(5));
+    // push eax; the call, which may have it as an argument; pop eax; ret
+    assert_eq!(around(&[0x50], &[0x58, 0xc3]), Unknown);
+    // What the call leaves in EBX is supposed by the convention.
+    // push ebx; mov ebx, eax; the call; mov eax, ebx; pop ebx; ret
+    let kept = around(&[0x53, 0x8b, 0xd8], &[0x8b, 0xc3, 0x5b, 0xc3]);
+    assert_eq!(kept, Received);
 }
 
 /// What a body leaves for certain is told by what it received, and what may change it hides it.

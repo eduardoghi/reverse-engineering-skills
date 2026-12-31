@@ -288,7 +288,7 @@ fn walked(top: &[&[u8]], callee: bool) -> Value {
         left: crate::dataflow::Left::NOTHING,
         writes_nothing: false,
         moves_stack: false,
-        gives_eax: false,
+        gives_eax: crate::dataflow::GivesBack::Unknown,
     };
     let sample = build(
         &[

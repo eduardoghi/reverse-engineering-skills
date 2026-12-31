@@ -30,7 +30,9 @@ use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
 use crate::dataflow::solve::{Meter, Program, STEP_WORK};
 use crate::dataflow::state::{State, spend};
 use crate::dataflow::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Segment, Src};
-use crate::dataflow::{FaultSite, FlowMeter, SET_ATOMS, Solution, StackDelta, Stop, Value};
+use crate::dataflow::{
+    FaultSite, FlowMeter, GivesBack, SET_ATOMS, Solution, StackDelta, Stop, Value,
+};
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
 use crate::semantics::notes::Note;
@@ -63,8 +65,8 @@ impl Reaching {
 pub struct Arguments {
     pub eax: Reaching,
     pub edx: Reaching,
-    /// The callee gives back what is in EAX, by its body.
-    pub gives_eax: bool,
+    /// What the callee gives back in EAX, by its body.
+    pub gives_eax: GivesBack,
 }
 
 /// What a definition put in its register.
@@ -571,7 +573,7 @@ impl Read<'_> {
                 if reg != EAX {
                     return unfollowed(Unfollowed::Clobbered);
                 }
-                let gives_eax = call.is_some_and(|call| call.gives_eax);
+                let gives_eax = call.map_or(GivesBack::Unknown, |call| call.gives_eax);
                 let links = call.is_some_and(|call| call.stack == StackDelta::LinksFrame);
                 if links && self.solution.makes_self {
                     return Ok(Origin::Created);

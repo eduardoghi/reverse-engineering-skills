@@ -101,7 +101,7 @@ fn call(target: u32, eax: Reaching, edx: Reaching) -> Origin {
         arguments: Some(Arguments {
             eax,
             edx,
-            gives_eax: false,
+            gives_eax: crate::dataflow::GivesBack::Unknown,
         }),
     }
 }
@@ -2357,7 +2357,7 @@ fn a_name_is_read_once(jumps: bool) {
                 let arguments = Some(Arguments {
                     eax: from(&[1]),
                     edx: flagged(&[1]),
-                    gives_eax: false,
+                    gives_eax: crate::dataflow::GivesBack::Unknown,
                 });
                 (at, Origin::Call { target, arguments })
             });

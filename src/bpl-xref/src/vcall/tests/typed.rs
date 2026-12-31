@@ -31,6 +31,8 @@ pub(super) struct Kind {
     pub(super) more: i32,
     /// The code of the constructor of `TOther`, which without it does not say what it gives back.
     pub(super) create: Option<&'static [u8]>,
+    /// That constructor is `mov eax, vmt; ret` with the class of this order.
+    pub(super) gives: Option<usize>,
 }
 
 /// The name of the method whose code the tests write.
@@ -70,7 +72,11 @@ fn layout(
     let first = package.method();
     let draws = [(); 3].map(|()| package.method());
     // mov eax, [eax]; ret
-    let create = package.put(kind.create.unwrap_or(&[0x8b, 0x00, 0xc3]));
+    let mut create = kind.create.unwrap_or(&[0x8b, 0x00, 0xc3]).to_vec();
+    if let Some(at) = kind.gives {
+        create = [&[0xb8][..], &cells.vmts[at].to_le_bytes(), &[0xc3]].concat();
+    }
+    let create = package.put(&create);
     let cast = package.method();
     let [clear, finally] = [(); 2].map(|()| if kind.cleans { package.method() } else { 0 });
     let (start, site) = put(&mut package, &code(cells));
@@ -404,8 +410,8 @@ fn the_slot_of_an_exact_class_needs_a_relocation() {
     }
 }
 
-/// A constructor whose body shows that it gives back a number, or the class that it received, made
-/// no object. One that keeps the object that it received gives it back.
+/// A constructor whose body shows that it gives back a class, the one that it received or another,
+/// made no object. One that keeps the object that it received gives it back.
 #[test]
 fn a_constructor_that_gives_back_the_class_gives_no_type() {
     const RECEIVED: &str = ", a constructor that gives back what it received in eax\n";
@@ -453,6 +459,44 @@ fn a_constructor_that_gives_back_the_class_gives_no_type() {
             assert_eq!(text.matches(said).count(), 1, "{said} in {text}");
         }
     }
+    // mov dl, 1; mov eax, [cell], or xor edx, edx with the object that the method received
+    const CLASS: &str = ", a constructor that gives back a class\n";
+    for gives in 0..3 {
+        let kind = Kind {
+            gives: Some(gives),
+            ..Kind::default()
+        };
+        for new in [true, false] {
+            let made = shapes(kind, |cells| {
+                let given = match new {
+                    true => vec![Bytes(&[0xb2, 1]), Address(EAX_CELL, cells.other)],
+                    false => vec![Bytes(&[0x33, 0xd2])],
+                };
+                [&given[..], &[Call(cells.create), TABLE, BY_EDX, RET]].concat()
+            });
+            let text = made.text(false);
+            let level = made.answer(&VcallOptions::default()).level;
+            assert_eq!(level, "candidate", "{text}");
+            assert_eq!(text.matches(CLASS).count(), 1, "{text}");
+        }
+    }
+    // the class that the object that the method received has in its field, so not an exact one
+    let kind = Kind {
+        create: Some(cases[0].0),
+        ..Kind::default()
+    };
+    // mov eax, [eax]; mov dl, 1
+    let own = Bytes(&[0x8b, 0x00, 0xb2, 1]);
+    let made = shapes(kind, |cells| {
+        vec![own, Call(cells.create), TABLE, BY_EDX, RET]
+    });
+    let text = made.text(false);
+    let level = made.answer(&VcallOptions::default()).level;
+    assert_eq!(
+        (level, text.matches(RECEIVED).count()),
+        ("candidate", 1),
+        "{text}"
+    );
     // mov eax, [edx]; mov dl, 1; the constructor of mov eax, 5, so nothing says why there is no type
     let kind = Kind {
         create: Some(cases[1].0),

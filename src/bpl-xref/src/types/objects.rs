@@ -614,7 +614,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             Origin::Call { ref arguments, .. } => match arguments {
                 Some(arguments) => {
                     let role = self.nodes[at].role;
-                    self.call(trace, role, arguments, &mut step, budget)?;
+                    self.call((image, trace), role, arguments, &mut step, budget)?;
                 }
                 None => step.stop(Unknown::NoResult),
             },

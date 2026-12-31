@@ -96,8 +96,8 @@ use crate::code_index::CodeIndex;
 use crate::dataflow::frame::cleanup::Managed;
 use crate::dataflow::{
     self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
-    DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Left, Preservation,
-    Solution, StackDelta,
+    DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, GivesBack, Hypothesis, HypothesisSet, Left,
+    Preservation, Solution, StackDelta,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
@@ -163,8 +163,8 @@ pub struct Fields {
     /// The body does not show where it leaves ESP and no call of it explains that, and no source
     /// tells the count.
     pub moves_stack: bool,
-    /// The body gives back in EAX what it received there.
-    pub gives_eax: bool,
+    /// What the body shows that it gives back in EAX (`body::BodyFacts::gives_eax`).
+    pub gives_eax: GivesBack,
 }
 
 /// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
@@ -186,7 +186,7 @@ impl Fields {
         left: Left::NOTHING,
         writes_nothing: false,
         moves_stack: false,
-        gives_eax: false,
+        gives_eax: GivesBack::Unknown,
     };
 
     /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
@@ -265,7 +265,7 @@ impl Fields {
             },
             writes_nothing: self.writes_nothing && other.writes_nothing,
             moves_stack: self.moves_stack || other.moves_stack,
-            gives_eax: self.gives_eax && other.gives_eax,
+            gives_eax: self.gives_eax.join(other.gives_eax),
         }
     }
 
@@ -287,7 +287,7 @@ impl Fields {
             && (other.left.is_empty() || self.left == other.left)
             && (self.writes_nothing || !other.writes_nothing)
             && (other.moves_stack || !self.moves_stack)
-            && (self.gives_eax || !other.gives_eax)
+            && (other.gives_eax == GivesBack::Unknown || self.gives_eax == other.gives_eax)
     }
 }
 
@@ -533,7 +533,7 @@ pub fn combine(
         ),
         (None, None, _) => unknown,
     };
-    fields.gives_eax = body.is_some_and(|facts| facts.gives_eax);
+    fields.gives_eax = body.map_or(GivesBack::Unknown, |facts| facts.gives_eax);
     fields.moves_stack =
         stack == Some(ReturnStack::Moved) && fields.stack.value == StackDelta::Unknown;
     // a count the name does not admit, a range or an exact one, is a conflict with the name

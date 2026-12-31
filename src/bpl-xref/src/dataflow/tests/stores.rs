@@ -27,7 +27,7 @@ fn callee(evidence: Preservation, stack: HypothesisSet) -> CallSummary {
         left: crate::dataflow::Left::NOTHING,
         writes_nothing: false,
         moves_stack: false,
-        gives_eax: false,
+        gives_eax: crate::dataflow::GivesBack::Unknown,
     }
 }
 

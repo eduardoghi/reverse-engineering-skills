@@ -110,9 +110,26 @@ pub struct CallSummary {
     /// does not show where its returns find it. Then nothing is supposed of where the caller
     /// writes by the stack after the call.
     pub moves_stack: bool,
-    /// Its body shows that it gives back in EAX what it received there, so a constructor made no
+    /// What its body shows that it gives back in EAX. A constructor that gives back a class made no
     /// object.
-    pub gives_eax: bool,
+    pub gives_eax: GivesBack,
+}
+
+/// What a body shows that every return has in EAX.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GivesBack {
+    #[default]
+    Unknown,
+    /// What it received there.
+    Received,
+    Number(u32),
+}
+
+impl GivesBack {
+    /// What both of two ways show.
+    pub(crate) fn join(self, other: Self) -> Self {
+        if self == other { self } else { Self::Unknown }
+    }
 }
 
 impl CallSummary {
@@ -183,7 +200,7 @@ impl ConservativeEffects {
         left: Left::NOTHING,
         writes_nothing: false,
         moves_stack: false,
-        gives_eax: false,
+        gives_eax: GivesBack::Unknown,
     };
 }
 
@@ -209,5 +226,5 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     left: Left::NOTHING,
     writes_nothing: false,
     moves_stack: false,
-    gives_eax: false,
+    gives_eax: GivesBack::Unknown,
 };

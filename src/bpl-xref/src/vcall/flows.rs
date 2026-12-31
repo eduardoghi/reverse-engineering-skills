@@ -10,7 +10,7 @@ use super::trace::span;
 use crate::abi::Target;
 use crate::callers::Param;
 use crate::cfg::search_work;
-use crate::dataflow::{DefSite, Definitions, EAX, HypothesisSet, Origin, Reaching};
+use crate::dataflow::{DefSite, Definitions, EAX, GivesBack, HypothesisSet, Origin, Reaching};
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
@@ -118,8 +118,8 @@ pub(super) struct Left {
     pub load: Option<(Reaching, i32)>,
     /// With what says so. Only a register that has a type has them.
     pub typed: Option<(Type, Sources)>,
-    /// Without a type, the constructor that gave back what it received in EAX.
-    pub gives_eax: Option<DefSite>,
+    /// Without a type, the constructor that shows what it gave back in EAX.
+    pub gives_eax: Option<(DefSite, GivesBack)>,
 }
 
 #[derive(Default)]
@@ -260,7 +260,7 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                             None => Some(site),
                         };
                         let gives_eax = match from.filter(|_| typed.is_none()) {
-                            Some(from) => objects.gives_eax(trace, from, budget)?.then_some(from),
+                            Some(from) => Some((from, objects.gives_eax(trace, from, budget)?)),
                             None => None,
                         };
                         budget.push(

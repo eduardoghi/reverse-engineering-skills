@@ -144,7 +144,7 @@ fn a_call_defines_every_register_that_it_does_not_keep() {
         left: crate::dataflow::Left::NOTHING,
         writes_nothing: false,
         moves_stack: false,
-        gives_eax: false,
+        gives_eax: crate::dataflow::GivesBack::Unknown,
     };
     let none = (None, HypothesisSet::EMPTY);
     let kept = |reg, preservation: Preservation| (Some(reg), preservation.hypotheses());

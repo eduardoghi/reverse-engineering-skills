@@ -4,7 +4,7 @@ use super::kept::Routine;
 use super::{Alt, Basis, JOIN_WORK, Known, ObjectReader, Step, Target, Unknown, place};
 use crate::classes::ClassId;
 use crate::dataflow::Part;
-use crate::dataflow::{Arguments, EAX, Origin, Reaching};
+use crate::dataflow::{Arguments, EAX, GivesBack, Origin, Reaching};
 use crate::images::{CellTarget, ImageVa};
 use crate::program::{ProgramSet, Supposition};
 use crate::symbols::ImportTarget;
@@ -123,7 +123,7 @@ impl ObjectReader<'_, '_, '_> {
 
     pub(super) fn call(
         &mut self,
-        trace: &Trace,
+        (image, trace): (usize, &Trace),
         role: Role,
         arguments: &Arguments,
         step: &mut Step,
@@ -155,14 +155,26 @@ impl ObjectReader<'_, '_, '_> {
             Role::Constructor(_) => flag(trace, &arguments.edx, budget)?,
             _ => None,
         };
+        let gives_a_class = match (role, arguments.gives_eax) {
+            (Role::Constructor(_), GivesBack::Number(number)) => {
+                let va = Va(u64::from(number));
+                self.classes()
+                    .find(ImageVa { image, va }, budget)?
+                    .is_some()
+            }
+            _ => false,
+        };
         for alt in found.alts() {
             match (role, *alt, flag) {
+                // The class comes back, and no object of it.
+                (Role::Constructor(_), _, _) if gives_a_class => made.stop(Unknown::NoResult),
                 (Role::AsClass(_), Alt::Meta { class, .. }, _) => {
                     let exact = false;
                     made.proven(Type::of(Alt::Instance { class, exact }), ProgramSet::EMPTY);
                 }
-                // The class comes back, and no object of it.
-                (Role::Constructor(_), Alt::Meta { exact: true, .. }, _) if arguments.gives_eax => {
+                (Role::Constructor(_), Alt::Meta { .. }, _)
+                    if arguments.gives_eax == GivesBack::Received =>
+                {
                     made.stop(Unknown::NoResult);
                 }
                 (Role::Constructor(_), Alt::Meta { class, exact }, Some(Flag::Create)) => {
@@ -177,7 +189,7 @@ impl ObjectReader<'_, '_, '_> {
                 _ => made.stop(Unknown::NotAnObject),
             }
         }
-        if found.nil() && flag == Some(Flag::Keep) {
+        if found.nil() && flag == Some(Flag::Keep) && !gives_a_class {
             made.proven(Type::NIL, ProgramSet::EMPTY);
         }
         let mut basis = crate::types::Basis::on(program);

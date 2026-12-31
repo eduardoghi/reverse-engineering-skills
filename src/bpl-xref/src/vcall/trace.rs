@@ -22,7 +22,9 @@ use crate::case::{degrade_text, weakness_text};
 use crate::cfg::search_work;
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt};
 use crate::classes::{ClassId, ClassWorld};
-use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet, Reaching};
+use crate::dataflow::{
+    DEFINITIONS, DefSite, Definitions, EAX, GivesBack, Gpr, HypothesisSet, Reaching,
+};
 use crate::images::ImageVa;
 use crate::locate::{Coverage, Exhaustion};
 use crate::program::{ProgramSet, Supposition};
@@ -1161,10 +1163,22 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             found.find(|&&(source, _)| source == site)
         });
         Ok(match found {
-            None if origins.gives_eax == Some(site) => {
-                ", a constructor that gives back what it received in eax".to_owned()
-            }
-            None => String::new(),
+            None => match origins.gives_eax.filter(|&(call, _)| call == site) {
+                Some((_, GivesBack::Received)) => {
+                    ", a constructor that gives back what it received in eax".to_owned()
+                }
+                Some((_, GivesBack::Number(number))) => {
+                    let va = Va(u64::from(number));
+                    match self
+                        .classes
+                        .find(ImageVa { image: 0, va }, analysis.budget())?
+                    {
+                        Some(_) => ", a constructor that gives back a class".to_owned(),
+                        None => String::new(),
+                    }
+                }
+                _ => String::new(),
+            },
             Some((site, Source::Received)) => {
                 let said = origins.said;
                 let text = said.declaration.map(|one| {
@@ -1561,7 +1575,7 @@ struct Way<'f> {
     /// The type of what it left, with what says so.
     typed: Option<&'f (Type, Sources)>,
     /// [`Left::gives_eax`].
-    gives_eax: Option<DefSite>,
+    gives_eax: Option<(DefSite, GivesBack)>,
 }
 
 /// What gives the type of what a definition left.
@@ -1569,7 +1583,7 @@ struct Origins<'f> {
     /// `None` without a type.
     sources: Option<&'f Sources>,
     /// [`Left::gives_eax`].
-    gives_eax: Option<DefSite>,
+    gives_eax: Option<(DefSite, GivesBack)>,
     said: &'f Said<'f>,
     others: Others,
 }

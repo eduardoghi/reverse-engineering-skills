@@ -1,7 +1,7 @@
 //! What gives the class of a value, on the way back from its definition.
 
 use super::{NOTHING, Node, Objects, Role, Through, UNDECLARED, Variable, needed, typing};
-use crate::dataflow::{DefSite, Definitions, Gpr, HypothesisSet, Origin, Unfollowed};
+use crate::dataflow::{DefSite, Definitions, GivesBack, Gpr, HypothesisSet, Origin, Unfollowed};
 use crate::images::ImageVa;
 use crate::types::{Basis, MAX_ALTS, Missing, Type, TypeAnswer, TypeEvidence, Unknown};
 
@@ -164,15 +164,19 @@ impl Objects<'_> {
         self.nodes[at].created
     }
 
-    /// Whether `site`, a definition of `trace`, is the call of a constructor whose body gives back
-    /// what it received in EAX.
-    pub fn gives_eax(&self, trace: &Trace, site: DefSite, budget: &mut Budget) -> Result<bool> {
+    /// What the body of the constructor that `site`, a definition of `trace`, calls gives back in EAX.
+    pub fn gives_eax(
+        &self,
+        trace: &Trace,
+        site: DefSite,
+        budget: &mut Budget,
+    ) -> Result<GivesBack> {
         let place = trace.position(site, budget)?;
         Ok(match (&trace.origins()[place].1, self.nodes[place].role) {
             (Origin::Call { arguments, .. }, Role::Constructor(_)) => {
-                arguments.as_ref().is_some_and(|given| given.gives_eax)
+                (arguments.as_ref()).map_or(GivesBack::Unknown, |given| given.gives_eax)
             }
-            _ => false,
+            _ => GivesBack::Unknown,
         })
     }
 

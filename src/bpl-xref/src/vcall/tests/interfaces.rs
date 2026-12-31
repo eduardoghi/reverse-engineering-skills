@@ -1513,7 +1513,7 @@ fn the_costs_of_the_interfaces() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [18_869, 60_826]
+        [18_869, 60_890]
     );
 }
 
@@ -1535,7 +1535,7 @@ fn the_costs_of_the_objects_of_constructors() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [85_128, 56_882]
+        [85_128, 57_106]
     );
 }
 

@@ -76,8 +76,8 @@ use crate::cfg::{
     CfgResource, EDGE_EXC_HANDLER, FaultSite, Flow, RedecodeKind, Visit, WorkKind, search_work,
 };
 use crate::dataflow::{
-    Asks, FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, Left, evidence_before_jumps,
-    flow_evidence, kept_at_returns,
+    Asks, FlowEvidence, GivesBack, Hypothesis, HypothesisSet, KeptAtReturns, Left,
+    evidence_before_jumps, flow_evidence, kept_at_returns,
 };
 use crate::locate::Exhaustion;
 use crate::semantics::ops::may_keep_destination;
@@ -191,13 +191,16 @@ pub struct BodyFacts {
     pub leaves: bool,
     /// The values that every reached normal return leaves for certain by what the body received.
     pub left: Left,
-    /// The body moves a register or a word of the stack into EAX, so whether its returns have there
-    /// what it received needs the dataflow.
+    /// The body writes all of EAX with something that is not a load of the module, so what its
+    /// returns have there needs the dataflow.
     pub sets_result: bool,
+    /// Some block that returns ends with a load of the module or what a call gave in EAX, or with a
+    /// part of it written after the whole, so the returns do not show one thing there.
+    pub loses_result: bool,
     /// Some instruction of it writes a part of EAX.
     pub writes_result: bool,
-    /// Every reached normal return has in EAX what the body received there.
-    pub gives_eax: bool,
+    /// What every reached normal return has in EAX.
+    pub gives_eax: GivesBack,
     /// No instruction writes in memory but by a push below the return address, and nothing else
     /// runs before the body returns.
     pub writes_nothing: bool,
@@ -337,7 +340,9 @@ pub(crate) fn with_proof(
         Plan::Direct { kept, under_abi } => {
             facts.kept = kept;
             facts.kept_under_abi = under_abi;
-            facts.gives_eax = !calls && !facts.writes_result;
+            if !calls && !facts.writes_result {
+                facts.gives_eax = GivesBack::Received;
+            }
             facts.stack = if calls {
                 ReturnStack::Assumed
             } else {
@@ -605,6 +610,8 @@ pub(crate) struct BodyReader<'f> {
     block: usize,
     seen: u32,
     last: Option<(FlowControl, Mnemonic, u16)>,
+    /// What the block left in EAX is not told by its instructions.
+    lost: bool,
     /// The body sets ESP from EBP.
     to_frame: bool,
     /// The body gives EBP a value that is neither its frame nor a word of its stack.
@@ -670,6 +677,7 @@ impl<'f> BodyReader<'f> {
             block: 0,
             seen: 0,
             last: None,
+            lost: false,
             to_frame: false,
             ebp_as_data: false,
             popped: false,
@@ -700,6 +708,7 @@ impl<'f> BodyReader<'f> {
             self.block = at;
             self.seen = 0;
             self.last = None;
+            self.lost = false;
             self.popped = self.entry == Some(at);
             self.raised = 0;
         }
@@ -723,7 +732,15 @@ impl<'f> BodyReader<'f> {
         }
         self.numbers |= gives_a_number(instruction);
         self.facts.writes_result |= instruction.access.write_gpr.contains(Register::EAX);
-        self.facts.sets_result |= sets_result(instruction);
+        let sets = sets_result(instruction);
+        self.facts.sets_result |= sets;
+        let calls = matches!(
+            instruction.flow,
+            FlowControl::Call | FlowControl::IndirectCall
+        );
+        if calls || instruction.access.write_gpr.contains(Register::EAX) {
+            self.lost = !sets;
+        }
         // ESP only gets above the entry when some block raises it more than it lowers it.
         let pushes = matches!(
             instruction.mnemonic,
@@ -774,6 +791,7 @@ impl<'f> BodyReader<'f> {
         let finally = block.flags & BLOCK_FINALLY_RETURN != 0;
         if control == FlowControl::Return && mnemonic == Mnemonic::Ret && !finally {
             facts.returns += 1;
+            facts.loses_result |= self.lost;
             match self.pops {
                 None => self.pops = Some(immediate),
                 Some(other) if other != immediate => facts.pops_conflict = true,
@@ -1207,20 +1225,22 @@ impl BodyFacts {
     /// Whether what the returns have in EAX needs the dataflow. Nothing says it of a body that ends
     /// in other code.
     fn needs_result(&self) -> bool {
-        self.sets_result && self.tails == 0
+        self.sets_result && !self.loses_result && self.tails == 0
     }
 }
 
-/// Whether `instruction` moves another register or a word of the stack into EAX.
+/// Whether `instruction` writes all of EAX with something that is not a load of the module.
 fn sets_result(instruction: &Instruction) -> bool {
     use Mnemonic as M;
     if !instruction.access.write_gpr32.contains(Register::EAX) {
         return false;
     }
     match (instruction.mnemonic, instruction.operands()) {
-        (M::Mov, [_, from]) => matches!(from.kind, OperandKind::Register(_)),
-        (M::Pop | M::Popad | M::Xchg, _) => true,
-        _ => false,
+        (M::Mov | M::Movzx | M::Movsx, [_, from]) => {
+            !matches!(from.kind, OperandKind::Memory(memory)
+            if !matches!(memory.base, Register::EBP | Register::ESP))
+        }
+        _ => true,
     }
 }
 

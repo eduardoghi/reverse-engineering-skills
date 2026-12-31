@@ -94,7 +94,7 @@ pub use domain::{
     Sets, VALUE_HEIGHT, Value,
 };
 pub use effects::{
-    CallEffects, CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta,
+    CallEffects, CallFlow, CallSummary, ConservativeEffects, GivesBack, Preservation, StackDelta,
 };
 pub use hypotheses::{Hypothesis, HypothesisSet};
 pub use left::{Left, MOST_LEFT, Received, Write, Wrote};
@@ -869,10 +869,11 @@ pub struct KeptAtReturns {
     /// A return finds a known address that is not the one of the caller, and
     /// the other fields say nothing.
     pub elsewhere: bool,
-    /// Every reached return has in EAX what the function received there, with no hypothesis.
-    pub gives_eax: bool,
-    /// Some instruction gives ESP a value that is no address of the stack of the call, when it was
-    /// asked.
+    /// What every reached return has in EAX, when it is what the function received there, under any
+    /// hypothesis, or one number.
+    pub gives_eax: GivesBack,
+    /// Some instruction takes ESP from an EBP that is not shown to be an address of the stack of the
+    /// call, when it was asked.
     pub switches: bool,
 }
 
@@ -1062,7 +1063,7 @@ fn returns_kept(
         left: Left::NOTHING,
         stack: Some(HypothesisSet::EMPTY),
         elsewhere: false,
-        gives_eax: true,
+        gives_eax: GivesBack::Unknown,
         switches: false,
     };
     let mut replaced = Replaced::default();
@@ -1086,9 +1087,16 @@ fn returns_kept(
         for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
             transfer::apply(&mut state, op, *site, &mut cx)?;
         }
+        let gives = match state.reg(EAX).kind() {
+            Kind::Entry { reg: EAX, delta: 0 } => GivesBack::Received,
+            Kind::Const(number) => GivesBack::Number(number),
+            _ => GivesBack::Unknown,
+        };
+        out.gives_eax = match out.reached {
+            0 => gives,
+            _ => out.gives_eax.join(gives),
+        };
         out.reached += 1;
-        let received = Value::new(Kind::Entry { reg: EAX, delta: 0 }, HypothesisSet::EMPTY);
-        out.gives_eax &= state.reg(EAX) == received;
         // the return itself removes its address and `pop` bytes
         let esp = state.reg(ESP);
         let left = Kind::Entry {

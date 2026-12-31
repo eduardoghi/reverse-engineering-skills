@@ -418,7 +418,7 @@ fn a_proof_that_reaches_no_return_proves_nothing() {
             elsewhere: false,
             replaced: 0,
             left: crate::dataflow::Left::NOTHING,
-            gives_eax: false,
+            gives_eax: crate::dataflow::GivesBack::Unknown,
             switches: false,
         };
         let facts = crate::abi::with_proof(flow, facts, Some(found));

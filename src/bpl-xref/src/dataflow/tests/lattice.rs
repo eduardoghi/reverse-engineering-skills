@@ -339,7 +339,7 @@ pub(super) fn summaries() -> Vec<CallSummary> {
             left: crate::dataflow::Left::NOTHING,
             writes_nothing: false,
             moves_stack: false,
-            gives_eax: false,
+            gives_eax: crate::dataflow::GivesBack::Unknown,
         },
         CallSummary {
             stack: StackDelta::CalleePops(0),
@@ -575,7 +575,7 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         left: crate::dataflow::Left::NOTHING,
         writes_nothing: false,
         moves_stack: false,
-        gives_eax: false,
+        gives_eax: crate::dataflow::GivesBack::Unknown,
     };
     for (stack, caller_pops) in [
         (StackDelta::CalleePops(0), true),
