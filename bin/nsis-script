@@ -69,6 +69,8 @@ MAX_HEADER = 1 << 26
 # How much of the file is in memory at a time while the first header is looked for. Compressed data longer than twice the header
 # plus INPUT_ROOM only wastes time.
 CHUNK, INPUT_ROOM = 1 << 20, 1 << 16
+# How many characters of a text are apart from each other at a time while it is decoded or escaped.
+TEXT_PIECE = 1 << 12
 ENTRY_SIZE = 28
 PAGES_BLOCK, SECTIONS_BLOCK, ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK, COLORS_BLOCK = 0, 1, 2, 3, 4, 5
 # The colors of a control, where the installer keeps the brush that it makes for them (Ui.c).
@@ -239,9 +241,17 @@ class Text(str):
         return value
 
 
-def escape(text):
-    """Keep strings from the file from reaching the terminal as control sequences."""
-    return "".join(char if char == "\\" or char.isprintable() else f"\\u{ord(char):04x}" for char in text)
+def escaped(text):
+    """The pieces of a text as it is printed, which keeps strings from the file from reaching the terminal as control
+    sequences."""
+    for start in range(0, len(text), TEXT_PIECE):
+        piece = text[start:start + TEXT_PIECE]
+        yield piece if piece.isprintable() else "".join(
+            char if char.isprintable() else f"\\u{ord(char):04x}" for char in piece)
+
+
+def escaped_length(text):
+    return len(text) if text.isprintable() else sum(map(len, escaped(text)))
 
 
 def lzma_stream(data, limit):
@@ -544,9 +554,12 @@ class Script:
         pos = offset * 2
         if pos >= len(self.table):
             return ""
-        out = []
+        out, pieces = [], []
         high = False
         while pos + 2 <= len(self.table) and (not nested or budget[0] > 0):
+            if len(out) >= TEXT_PIECE and not high:
+                pieces.append("".join(out))
+                out.clear()
             unit = struct.unpack_from("<H", self.table, pos)[0]
             pos += 2
             if unit == 0:
@@ -590,7 +603,7 @@ class Script:
             self.charge(len(out[-1]))
             if nested:
                 budget[0] -= len(out[-1])
-        return "".join(out)
+        return "".join([*pieces, *out])
 
     def charge(self, characters):
         """Count text lookups, decodes and characters against MAX_WORK."""
@@ -778,13 +791,22 @@ def main():
     left = MAX_OUTPUT - STOP_ROOM
     stopped = None
 
-    def emit(line):
-        """Print a line while it fits in the output, or return False."""
+    def emit(line, texts=(), notes=""):
+        """Print a line, with texts of the file after it, while it fits in the output, or return False."""
         nonlocal left
-        if len(line) + 1 > left:
+        length = len(line) + len(notes) + 1
+        for text in texts:
+            length += 1 + escaped_length(text)
+            if length > left:
+                break
+        if length > left:
             return False
-        left -= len(line) + 1
-        print(line)
+        left -= length
+        sys.stdout.write(line)
+        for text in texts:
+            sys.stdout.write("\t")
+            sys.stdout.writelines(escaped(text))
+        print(notes)
         return True
 
     pushed = []
@@ -807,18 +829,18 @@ def main():
         counts[name.split(" ")[0]] += 1
         if stopped is not None:
             continue
-        # The length is known before anything is escaped, and escaping at most grows it sixfold.
+        # The length without the escapes is known before anything is escaped.
         if sum(len(text) + 1 for text in texts) + len(name) > left:
             stopped = (index, f"the actions reached the {MAX_OUTPUT} characters this tool prints")
             continue
-        lines = ["\t".join([name] + [escape(text) for text in Script.fields(texts, *keep)])]
+        notes = []
         for number, text in enumerate(texts, 1):
             known = getattr(text, "known", 0)
             if known > RUNTIME_STRLEN:
-                lines.append(f"  (parameter {number} has at least {known} characters, and the installer uses no more "
+                notes.append(f"\n  (parameter {number} has at least {known} characters, and the installer uses no more "
                              f"than its first {RUNTIME_STRLEN}, or {LARGE_RUNTIME_STRLEN} with the large-strings build "
                              "of NSIS)")
-        if not emit("\n".join(lines)):
+        if not emit(name, Script.fields(texts, *keep), "".join(notes)):
             stopped = (index, f"the actions reached the {MAX_OUTPUT} characters this tool prints")
     if stopped is not None:
         print(f"[output stopped before instruction {max(stopped[0], 0)} of {script.entries_count}, since {stopped[1]}, "
@@ -842,7 +864,7 @@ def main():
         emit("[Strings]")
         try:
             for offset, text in script.strings():
-                if len(text) + 12 > left or not emit(f"{offset}\t{escape(text)}"):
+                if len(text) + 12 > left or not emit(str(offset), [text]):
                     print(f"[the strings stop at {offset}, past the characters this tool prints]")
                     complete = False
                     break

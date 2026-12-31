@@ -559,6 +559,22 @@ class Limits(ToolCase):
                         tracemalloc.stop()
                     self.assertLess(most, 4 << 20)
 
+    def test_memory_does_not_grow_with_the_uses_of_a_long_text(self):
+        # Characters that take 4 bytes each, and 60 or so as an object of their own, or that print as 6.
+        for text in ("\U0001F600" * (1 << 16), "\U0001F600" + "\x05" * (1 << 16)):
+            path = os.path.join(self.folder.name, "setup.exe")
+            with open(path, "wb") as output:
+                output.write(installer(header([(31, text)] + [(31, 1)] * 9 + [(44, 1, "f"), (RET,)]), "solid"))
+            with self.subTest(text=text[:2]), open(os.devnull, "w", encoding="utf-8") as out, \
+                    contextlib.redirect_stdout(out), unittest.mock.patch.object(sys, "argv", ["nsis-script", path]):
+                tracemalloc.start()
+                try:
+                    self.assertEqual(self.tool.main(), 0)
+                    most = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(most, 4 << 20)
+
     def test_output_never_passes_its_limit(self):
         self.tool.MAX_OUTPUT = 3000
         for length in (10, 200, 900, 2900, 5000):
