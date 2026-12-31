@@ -42,9 +42,14 @@ impl Account {
     pub fn create(name: &str) -> io::Result<Self> {
         let mut user = wide(name);
         // A new state has random keys. The start has a letter of each kind, a digit and a sign, as
-        // the rules for passwords ask.
-        let random = [(); 3].map(|()| format!("{:016x}", RandomState::new().hash_one(0)));
-        let mut password = wide(&format!("Aa1!{}", random.concat()));
+        // the rules for passwords ask. They also refuse one with a part of the name, such as the
+        // number in `hspt-c64-killed`, when it has three characters or more, so no three are together.
+        let random = [(); 3].map(|()| RandomState::new().hash_one(0).to_ne_bytes());
+        let pairs = random
+            .as_flattened()
+            .iter()
+            .map(|byte| format!("-{byte:02x}"));
+        let mut password = wide(&format!("A!a1{}", pairs.collect::<String>()));
         let account = USER_INFO_1 {
             usri1_name: user.as_mut_ptr(),
             usri1_password: password.as_mut_ptr(),
