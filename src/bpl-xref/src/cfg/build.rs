@@ -2468,7 +2468,9 @@ fn retained_with(flow: &Flow, bounds: &mut Vec<RegionBound>) -> u64 {
     if flow.blocks.is_empty() {
         *bounds = Vec::new();
     }
-    flow_retained_bytes(flow) + bounds.capacity() as u64 * size_of::<RegionBound>() as u64
+    flow_retained_bytes(flow)
+        + bounds.capacity() as u64 * size_of::<RegionBound>() as u64
+        + bounds.iter().map(RegionBound::held_bytes).sum::<u64>()
 }
 
 fn block_index_find(block_index: &[u32], target: u32) -> Option<usize> {

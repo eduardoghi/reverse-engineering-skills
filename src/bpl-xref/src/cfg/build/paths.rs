@@ -774,6 +774,9 @@ pub struct Bound {
     pub values: Arc,
     /// Sorted.
     pub nodes: Vec<u32>,
+    /// Those of the nodes where any value of the register gives these ones,
+    /// sorted.
+    pub cut: Vec<u32>,
     /// Steps of every look at every region of the site.
     pub steps: usize,
     /// Most states kept for one region.
@@ -873,6 +876,7 @@ fn search<H: Host>(
             return Ok(Some(Bound {
                 values,
                 nodes: nodes.iter().map(|&(node, _)| node).collect(),
+                cut,
                 steps: limits.steps - left.steps,
                 states: most,
             }));

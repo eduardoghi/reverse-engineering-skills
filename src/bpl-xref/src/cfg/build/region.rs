@@ -429,16 +429,52 @@ impl Machine<'_, '_, '_, '_, '_> {
             return Ok(None);
         };
         debug_assert!(bound.steps <= LIMITS.steps && bound.states <= LIMITS.states);
-        let exits = self.exits(&bound.nodes, site)?;
-        Ok(exits.map(|exits| {
-            let region = RegionBound {
-                site_rva: self.rva(site),
-                low: bound.values.low as u32 as i32,
-                exits: exits.lowest,
-                more_exits: exits.more,
-            };
-            (bound.values.len, region)
-        }))
+        let units = bound.nodes.len() as u64 * (search_work(bound.cut.len()) + 1);
+        if !self.charge(units)? {
+            return Ok(None);
+        }
+        let Some(exits) = self.exits(&bound.nodes, site)? else {
+            return Ok(None);
+        };
+        let region = RegionBound {
+            site_rva: self.rva(site),
+            low: bound.values.low as u32 as i32,
+            exits: exits.lowest,
+            more_exits: exits.more,
+            stretch: self.stretch(&bound.nodes, &bound.cut)?,
+        };
+        Ok(Some((bound.values.len, region)))
+    }
+
+    /// The bytes of `nodes` where who goes in may bring another value. At a node
+    /// of the `cut` any value gives the ones of the bound, and past its first
+    /// byte the bytes are another instruction. A jump by a table is in it whole,
+    /// since its bound says which values its own table has. The memory stays
+    /// charged with the one of the builder.
+    fn stretch(&mut self, nodes: &[u32], cut: &[u32]) -> Result<Vec<(u32, u32)>, CfgStop> {
+        let mut ranges = [(0, 0); LIMITS.nodes];
+        let mut kept = 0;
+        for &node in nodes {
+            let rva = self.rva(node);
+            let record = &self.round.resolution.records[node as usize];
+            let end = record.end(rva);
+            let any = cut.binary_search(&node).is_ok() && record.table().is_none();
+            let from = rva + u32::from(any);
+            if from == end {
+                continue;
+            }
+            if kept > 0 && ranges[kept - 1].1 >= from {
+                ranges[kept - 1].1 = end;
+                continue;
+            }
+            ranges[kept] = (from, end);
+            kept += 1;
+        }
+        let bytes = kept * size_of::<(u32, u32)>();
+        self.builder.temp_reserve(bytes as u64)?;
+        let mut stretch = Vec::with_capacity(kept);
+        stretch.extend_from_slice(&ranges[..kept]);
+        Ok(stretch)
     }
 
     /// Takes `units` from what the search may do. False, with nothing taken,

@@ -240,7 +240,10 @@ def corpus(root):
     # name a function or data, so the candidate checks each reading.
     add("case two shapes and partial failure", "case", tables, f"{t['jmp_plain']:x}", f"{t['jmp_two']:x}", "0",
         evidence=(f"    0, 2 -> 0x{t['one']:08x}", f"    0, 3 -> 0x{t['second']:08x}", "byte table"),
-        candidate=tuple(f"    selector after {step} {FROM_THE_BYTES}" for step in ("dec eax", "and eax, 0x7f")))
+        candidate=(*(f"    selector after {step} {FROM_THE_BYTES}" for step in ("dec eax", "and eax, 0x7f")),
+                   *(f"    no other value comes by the paths of the flow of 0x{t[start]:08x}; for the program this assumes "
+                     f"known-addresses (nothing else goes into 0x{t[jump] - before:08x}..0x{t[jump] + 6:08x})"
+                     for start, jump, before in (("plain", "jmp_plain", 4), ("two_level", "jmp_two", 10)))))
     add("fingerprint export and hex", "fingerprint", tables, "PlainCase", f"{t['two_level']:x}")
     add("fingerprint depth", "fingerprint", "--depth=1", audit, f"{a['calls_three']:x}")
     add("fingerprint relocated", "fingerprint", moved, f"{m['calls_three']:x}", "--depth", "1")
@@ -258,6 +261,9 @@ def corpus(root):
 FROM_THE_BYTES = "(read from the bytes, since the function start or flow is unverified)"
 CASE_CAVEATS = (
     ("unverified start", re.compile(rf"^(    selector after .+) {re.escape(FROM_THE_BYTES)}$", re.M), r"\1"),
+    ("assumed of the program",
+     re.compile(r"^    no other value comes by the paths of the flow of 0x[0-9a-f]{8}; for the program this assumes "
+                r"[a-z-]+(?:, [a-z-]+)* \(nothing else goes into .+\)(?:\n|\Z)", re.M), ""),
 )
 
 

@@ -438,9 +438,12 @@ impl TableSet {
             .retain(|record| record.reason.is_some() || record.confirmed);
     }
 
-    /// Records, targets and bounds, one unit each to read or to compare.
+    /// Records, targets, bounds and the ranges of these, one unit each to read or to
+    /// compare.
     pub(super) fn items(&self) -> u64 {
+        let stretches = self.bounds.iter().map(|bound| bound.stretch.len());
         (self.records.len() + self.targets.len() + self.bounds.len()) as u64
+            + stretches.sum::<usize>() as u64
     }
 
     /// Temporary bytes charged for the set.
@@ -452,6 +455,7 @@ impl TableSet {
         self.records.capacity() as u64 * size_of::<TableRecord>() as u64
             + self.targets.capacity() as u64 * 4
             + self.bounds.capacity() as u64 * size_of::<RegionBound>() as u64
+            + self.bounds.iter().map(RegionBound::held_bytes).sum::<u64>()
     }
 }
 
@@ -525,6 +529,11 @@ impl Builder<'_, '_, '_> {
                 Ok(Ok(record)) => record,
                 Ok(Err(reason)) => {
                     set.targets.truncate(first);
+                    if let Some(bound) = set.bounds.pop_if(|bound| bound.site_rva == site) {
+                        let bytes = bound.held_bytes();
+                        drop(bound);
+                        self.temp_release(bytes);
+                    }
                     TableRecord {
                         limit: self.table_limit.filter(|_| reason.lacks_bound()),
                         ..TableRecord::rejected(site, reason)
@@ -580,7 +589,7 @@ impl Builder<'_, '_, '_> {
     /// The bound and the table bytes of one site. Distinct targets, and what a
     /// region proved when no chain gives the bound, are appended to `set`. The
     /// outer error is a quota stop, the inner one the reason the site is not a
-    /// table, after which the caller truncates the targets.
+    /// table, after which the caller takes them out.
     fn read_site(
         &mut self,
         round: Round<'_>,
@@ -596,16 +605,25 @@ impl Builder<'_, '_, '_> {
         let Some(form) = resolution.records[index].table() else {
             return Ok(Err(UnresolvedReason::JumpTableNoBound));
         };
-        let mut region = None;
+        let mut low = 0;
         let bound = match self.bound_chain(resolution, index, form, scan, decoder)? {
             Ok(bound) => bound,
             Err(reason) => {
-                if let Some(transfers) = &scan.transfers {
-                    region = self.region_bound(round, transfers, index, form, decoder)?;
-                }
-                let Some((count, _)) = region else {
+                let region = match &scan.transfers {
+                    Some(transfers) => self.region_bound(round, transfers, index, form, decoder)?,
+                    None => None,
+                };
+                let Some((count, bound)) = region else {
                     return Ok(Err(reason));
                 };
+                low = bound.low as u32;
+                let bytes = bound.held_bytes();
+                if let Err(stop) =
+                    push_accounted(&mut set.bounds, bound, self.budget, &mut self.temp_bytes)
+                {
+                    self.temp_release(bytes);
+                    return Err(stop);
+                }
                 Bound {
                     count,
                     default_rva: 0,
@@ -662,7 +680,6 @@ impl Builder<'_, '_, '_> {
         };
         self.budget
             .charge_reserved_work(u64::from(entries).saturating_mul(TABLE_ENTRY_WORK))?;
-        let low = region.map_or(0, |(_, bound)| bound.low as u32);
         let first_entry = form.disp.wrapping_add(low.wrapping_mul(4));
         let Some(table_rva) = self.data_rva(first_entry) else {
             return Ok(Err(UnresolvedReason::JumpTableUnbacked));
@@ -705,9 +722,6 @@ impl Builder<'_, '_, '_> {
             }
         }
         out.truncate(write);
-        if let Some((_, bound)) = region {
-            push_accounted(&mut set.bounds, bound, self.budget, &mut self.temp_bytes)?;
-        }
         let index_rva = match bound.index {
             Some((index_va, _)) => self.data_rva(index_va).unwrap_or(0),
             None => 0,

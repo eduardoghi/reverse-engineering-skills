@@ -498,7 +498,10 @@ fn a_set_and_a_flow_hold_the_bytes_of_what_a_region_proved() {
         let held = retained_with(&flow, &mut extension.bounds);
         assert_eq!(flow.live_bytes, held);
         let bounds = extension.bounds.capacity() * size_of::<RegionBound>();
-        assert_eq!(held, retained_with(&flow, &mut Vec::new()) + bounds as u64);
+        let ranges = extension.bounds[0].held_bytes();
+        assert!(ranges > 0);
+        let own = retained_with(&flow, &mut Vec::new());
+        assert_eq!(held, own + bounds as u64 + ranges);
     });
 }
 

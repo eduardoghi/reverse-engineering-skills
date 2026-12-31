@@ -1629,7 +1629,8 @@ refuse the bound. The map of `case` has a line of evidence about these:
 - an address inside an instruction of the chain, which leaves the flow in
   `StructuralConflict`.
 
-Nothing in the map tells about these, unless the flow also has one of the above:
+The line of the map with `for the program this assumes` is about these. Nothing
+else in the map tells about them, unless the flow also has one of the above:
 
 - what enters the chain past the start of the function by a way that the flow does
   not show, which every flow supposes that nothing does ([Local
@@ -1643,7 +1644,8 @@ Nothing in the map tells about these, unless the flow also has one of the above:
   dataflow](#local-dataflow) lists these frames);
 - the code after a call to a routine that is taken as one that does not return,
   and does;
-- the code after a fault that the handler of another function resumes.
+- the code that the handler of another function goes on with after a fault, at the
+  same instruction or at another one, with other values in the registers.
 
 The accepted bounds are these:
 
@@ -2488,6 +2490,45 @@ answers depend on the set of addresses and the budget, not on their order.
   constructor that unlinks the frame of `ClassCreate` gives the line too. A far
   `call` returns, so it adds none. A map without the line may still have other
   ways in, which [Jump tables](#jump-tables) lists.
+- A map of an exact flow has the line `no other value comes by the paths of the
+  flow of 0x...; for the program this assumes ... (nothing else goes into
+  0x...)`. The first part is proven. The names are the ones that [vcall](#vcall)
+  has too, and [Callers](#callers) says what each one supposes. The addresses
+  are the first and the last byte of the code between the tests and the jump,
+  where who goes in may bring another value. It starts past the first byte of
+  the comparison or of the mask, since any value may get there, or at a jump by
+  another table that bounds the value. `known-addresses` is in every such map.
+  `indexed-owners` is there when the image shows something that may go into that
+  code and is not certain to. It may be the bytes of a branch in no exact flow,
+  in the middle of another instruction, of the function itself or of another
+  exact flow, or in a table of the function. Those in the middle of an
+  instruction of that code itself do not count, since who runs them went into it
+  before and was looked for there. It may also be
+  something other than its jump with the address of a table of the function that
+  leads there, or who goes to bytes before that code that may be data or may not
+  run into it. It is also there when a part of that code, apart from the start
+  of the function, comes right after something else than a `jmp` or a `ret` of
+  an exact flow or the handler of an exception frame of the function, as code
+  that no flow has. Up to 64 bytes of padding in between are looked through. A
+  map under `evidence: flow is partial` or `evidence: unanchored` has no such
+  line, since not even its first part is proven.
+- Before that line is written, the image is searched for who goes into that code
+  by no edge of the flow, which is a name, the loader, a relocated address or a
+  near direct branch that is certain (`Analysis::ways_into`). Who goes to one of
+  the 64 bytes before a part of that code counts when the bytes from there on
+  run into it, as [Callers](#callers) says. When there is one, what the line
+  assumes is false. A map bounded by every path is then refused, and the refusal
+  says who goes in. A map bounded by a comparison or a mask stays, with that as
+  a line of `evidence:` in place of this one. The jumps of the other starts of
+  the map are no such way, since the map has their values.
+- `--without NAME` leaves one of the two names out, or both with `all`. A map that
+  needs it is refused or has a line of `evidence:`, as when the image shows who goes
+  in.
+- The search is the last work of the command, so it takes nothing from any answer. When
+  the budget ends before it, or when a fixed limit cuts short a flow that the search
+  reads, the map says so in a line of `evidence:`, one line on stderr counts these
+  maps, and the exit status is 2. A way in that is certain and was
+  found before the budget ended still counts.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every
@@ -2689,9 +2730,9 @@ The line speaks of the flow of one function, and not of the program. What is
 proven is that an execution that enters at the start cited and goes only by the
 paths of that flow brings no other value. That a value goes to the target listed
 for it depends on no path. That the program brings no other value is not proven,
-and is not said by the absence of an `evidence:` line. The ways into the jump that
-nothing in a map tells about, which [Jump tables](#jump-tables) lists, are not in
-that flow, and may bring a value that the map leaves out. Here the chain is the
+and the line `for the program this assumes` names what that supposes. The ways into
+the jump that a map only supposes not to exist, which [Jump tables](#jump-tables)
+lists, are not in that flow, and may bring a value that the map leaves out. Here the chain is the
 instructions between the tests and the jump. Only the code after a call that is
 taken as one that does not return is no such way here, since a flow with that call
 gives no map.

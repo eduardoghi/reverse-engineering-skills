@@ -14,7 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bpl_xref::analysis::{Analysis, AnalysisError};
-use bpl_xref::case::{CaseError, exhaustion_kind_text, exhaustion_text, parse_site, run_case};
+use bpl_xref::case::{
+    CaseError, CaseOptions, SUPPOSED, exhaustion_kind_text, exhaustion_text, parse_site,
+    run_case_with,
+};
+use bpl_xref::program::ProgramSet;
 use bpl_xref::vcall::{Assumptions, Cut, VcallError, VcallOptions, VcallReport, run_vcall};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CommandError, DfmCommandError, DfmOptions, DfmReport,
@@ -596,7 +600,7 @@ options:
 ";
 
 const CASE_HELP: &str = "\
-usage: bpl-xref case [-h] file addr [addr ...]
+usage: bpl-xref case [-h] [--without NAME] file addr [addr ...]
 
 For each `jmp dword [reg*4 + table]`, read the `cmp reg, n` and `ja` before it
 and print which values reach each target, grouped. A two-level case, which
@@ -604,12 +608,22 @@ loads the table index from a byte table first (`mov al, byte [eax + bytes]`),
 is read through both tables. Arithmetic on the selector right before the cmp
 is shown, since the values are those after it.
 
+A map that the flow of a function gives has every value that its paths bring to
+the jump. That the program brings no other one is assumed under the names of the
+line `for the program this assumes`, which `vcall` has too. `known-addresses` is
+that code gets between the tests and the jump only by a near direct branch or a
+relocated address. `indexed-owners` is that no code outside of the examined
+functions runs into it. What the image shows is searched for first.
+
 positional arguments:
-  file        PE image to read
-  addr        hex address of the jmp instruction
+  file            PE image to read
+  addr            hex address of the jmp instruction
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help      show this help message and exit
+  --without NAME  do not assume NAME, one of known-addresses, indexed-owners or
+                  all. A map bounded by every path is then refused, and another
+                  one has a line of evidence
 ";
 
 const VCALL_USAGE: &str =
@@ -665,7 +679,7 @@ more runs, with fewer sites in each. A large file may need it with 100 sites or
 less.
 ";
 
-const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";
+const CASE_USAGE: &str = "usage: bpl-xref case [-h] [--without NAME] file addr [addr ...]";
 
 /// The arguments of a command whose only option is help, `None` when help is
 /// asked. The first `--` ends the options.
@@ -1200,10 +1214,44 @@ fn vcall(args: Vec<OsString>) -> ExitCode {
     }
 }
 
-fn case(mut args: Vec<OsString>) -> ExitCode {
+fn case(args: Vec<OsString>) -> ExitCode {
     let mut positional = Vec::new();
     let mut literal = false;
-    for arg in args.drain(..) {
+    let mut options = CaseOptions::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_str().unwrap_or_default();
+        if !literal && (text == "--without" || text.starts_with("--without=")) {
+            let attached = text.strip_prefix("--without=").map(OsString::from);
+            let Some(value) = attached.or_else(|| args.next()) else {
+                return finish(
+                    2,
+                    format_args!(
+                        "{CASE_USAGE}\nbpl-xref: error: argument --without: expected one argument"
+                    ),
+                );
+            };
+            let named = SUPPOSED
+                .iter()
+                .find(|one| value.to_str() == Some(one.as_str()));
+            let refused = match named {
+                Some(one) => ProgramSet::of(one),
+                None if value.to_str() == Some("all") => SUPPOSED,
+                None => {
+                    let names: Vec<_> = SUPPOSED.iter().map(|one| one.as_str()).collect();
+                    return finish(
+                        2,
+                        format_args!(
+                            "{CASE_USAGE}\nbpl-xref: error: argument --without: no assumption '{}' (choose from {}, all)",
+                            shown(&value),
+                            names.join(", ")
+                        ),
+                    );
+                }
+            };
+            options.accepted = options.accepted.without(refused);
+            continue;
+        }
         if !literal && arg == OsStr::new("--") {
             literal = true;
             continue;
@@ -1259,7 +1307,7 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
         };
         sites.push((text.to_owned(), bpl_xref::Va(va)));
     }
-    end(run_case_command(&path, &sites), &path)
+    end(run_case_command(&path, &sites, options), &path)
 }
 
 /// A depth as Python's `int` reads it, without a sign or with `+`. A
@@ -1314,13 +1362,17 @@ fn fingerprint_warnings(answer: &mut Answer, report: &fingerprint::Report) -> Re
     Ok(())
 }
 
-fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Answer, Failure> {
+fn run_case_command(
+    path: &Path,
+    sites: &[(String, bpl_xref::Va)],
+    options: CaseOptions,
+) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let mut analysis = Analysis::new(&image, &mut budget);
-    let report =
-        write_output(|out| run_case(out, &mut analysis, sites)).map_err(Failure::Output)??;
+    let report = write_output(|out| run_case_with(out, &mut analysis, sites, options))
+        .map_err(Failure::Output)??;
     let mut answer = Answer::about([(path, &image)])?;
     answer.tables(&analysis.tables_read())?;
     if let Some((site, cause)) = report.cut_short_at {
@@ -1347,6 +1399,14 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Ans
             report.unchecked,
             report.distinct,
             exhaustion_kind_text(cause)
+        ))?;
+    }
+    if let Some(cause) = report.unsearched_cause {
+        answer.missing(format_args!(
+            "bpl-xref: case: {} of {} sites whose other ways in were not searched for (budget {})",
+            report.unsearched,
+            report.distinct,
+            exhaustion_text(cause)
         ))?;
     }
     Ok(answer)

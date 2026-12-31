@@ -153,6 +153,11 @@ impl ProgramSet {
         self.0 == 0
     }
 
+    /// Those that `other` does not have.
+    pub const fn without(self, other: ProgramSet) -> Self {
+        ProgramSet(self.0 & !other.0)
+    }
+
     pub fn iter(self) -> impl Iterator<Item = Supposition> {
         Supposition::ALL
             .into_iter()

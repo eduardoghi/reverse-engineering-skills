@@ -59,12 +59,15 @@ arguments, and captured process observations. Keep reports from local corpora ou
   - `reached, not proven exclusive`, as for `str`.
   - `work summary`. The candidate ends stderr with the enumeration, owner and site counts of
     its analysis session.
-- The `case` cases have one caveat of the same kind.
+- The `case` cases have two caveats of the same kind.
   - `unverified start`. An exported name without a signature does not say whether it names a
     function or data, so the image does not state that a function starts there. The candidate
     checks the bytes before such a reading of the arithmetic and, when they agree, adds
     `(read from the bytes, since the function start or flow is unverified)` to it. The
     reference takes every export as a start.
+  - `assumed of the program`. The candidate says of each map of a flow what it assumes so
+    that no code outside of the flow brings the jump another value. The reference states the
+    map without a condition.
 - The `vcall` cases compare the candidate with the reference with Capstone in one form of both,
   and each case lists the level of evidence of every answer of the candidate, so an answer that
   gains or loses strength fails. The rest of the comparison covers the call, the offset, `kind`,

@@ -1,12 +1,13 @@
 //! What the second pass charges for its sites, lists and sorts, and what it does
 //! with the sites when the parent cannot pay for them.
 
-use super::super::{case_maps, case_maps_with};
+use super::super::{CaseOptions, case_maps, case_maps_with};
 use super::*;
 use crate::Limits;
 use crate::cfg::{CfgLimits, CfgResource, UnresolvedReason};
 use crate::claim::{Exclusion, Link, SiteAxis, SiteProof, Stop, Weakness};
 use crate::locate::{Place, Strength};
+use crate::program::ProgramSet;
 use crate::x86::{Decoder, Register};
 
 #[allow(clippy::duplicate_mod)]
@@ -14,6 +15,14 @@ use crate::x86::{Decoder, Register};
 mod locate_images;
 
 use locate_images::{BASE, Pe};
+
+/// With the second pass or without it.
+fn passes(again: bool) -> CaseOptions {
+    CaseOptions {
+        again,
+        ..CaseOptions::default()
+    }
+}
 
 /// `push ebp; mov ebp, esp; mov eax, [ebp+8]; cmp eax, last; jg X; test eax,
 /// eax; jl X`, 15 bytes, with a return at X. Only a region sees both tests.
@@ -57,21 +66,26 @@ fn the_second_pass_pays_for_the_memory_of_every_list_it_makes() {
     let sites = [shared, own, own];
 
     // What a call pays with the second pass, or without it and with the claims
-    // that the pass makes.
-    let paid = |again: bool| {
+    // that the pass makes and the search for other ways into the jumps of the
+    // maps that it gives.
+    let paid = |again: bool, maps: &mut [Option<CaseOutcome>]| {
         let mut budget = Budget::default();
         let view = PeView::parse(&data, &mut budget).unwrap();
         let mut analysis = Analysis::new(&view, &mut budget);
-        let report = case_maps_with(&mut analysis, &sites, again).unwrap();
+        let report = case_maps_with(&mut analysis, &sites, passes(again)).unwrap();
         if again {
             let sizes = report.outcomes().map(|outcome| match outcome {
                 CaseOutcome::Map(map) => (map.slots.len(), map.starts.len()),
                 _ => panic!("no map in {outcome:?}"),
             });
             assert_eq!(sizes.collect::<Vec<_>>(), [(6, 2), (3, 0), (3, 0)]);
+            for (map, outcome) in maps.iter_mut().zip(report.outcomes()) {
+                *map = Some(outcome.clone());
+            }
         } else {
             let distinct = [JumpSite(shared), JumpSite(own)];
             analysis.jump_claims(&distinct).unwrap();
+            super::super::ways::search(&mut analysis, maps, ProgramSet::ALL).unwrap();
         }
         analysis.budget().used().memory_bytes
     };
@@ -96,6 +110,9 @@ fn the_second_pass_pays_for_the_memory_of_every_list_it_makes() {
     let slots = (1 + 6 + 3) + (1 + 6);
     // Two for each reading, and room for three of each one in the union.
     let exits = 3 * 2 + 2 * 3;
+    // The parts of the code between the tests and the jump, two for each start of
+    // the shared jump and one for the other.
+    let parts = 5;
     // The decoder checks the readings of the new maps.
     let lists = Decoder::factory_bytes()
         + 2 * (asked + own_lists)
@@ -103,8 +120,11 @@ fn the_second_pass_pays_for_the_memory_of_every_list_it_makes() {
         + readings * size_of::<Reading>()
         + slots * size_of::<Slot>()
         + exits * size_of::<Va>()
+        + parts * size_of::<(u32, u32)>()
         + 2 * size_of::<StartValues>();
-    assert_eq!(paid(true) - paid(false), lists as u64);
+    let mut maps = [None, None];
+    let whole = paid(true, &mut maps);
+    assert_eq!(whole - paid(false, &mut maps), lists as u64);
 }
 
 /// A map without entries.
@@ -127,6 +147,8 @@ fn empty_map(evidence: CaseEvidence) -> CaseMap {
         unfollowed: None,
         region: None,
         starts: Vec::new(),
+        ways: super::super::Ways::Unproven,
+        place: crate::case::ways::Place::default(),
     }
 }
 

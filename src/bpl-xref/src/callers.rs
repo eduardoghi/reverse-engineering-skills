@@ -234,7 +234,7 @@ impl Inside {
 
 /// How something enters a function past its start.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum WayKind {
+pub enum WayKind {
     /// The image exports the address or publishes a method there.
     Named,
     /// The entry point or a TLS callback.
@@ -250,7 +250,7 @@ pub(crate) enum WayKind {
 
 /// Why what may be a way into a function may be none.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Doubt {
+pub enum Doubt {
     /// The bytes of the branch are in another instruction of an exact flow, which may
     /// be of the function itself, or in a table of the function. Code that decodes
     /// them as a branch has to come from somewhere else first. So when they are in the
@@ -263,7 +263,7 @@ pub(crate) enum Doubt {
 
 /// What the file shows entering a function at `at`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WayIn {
+pub struct WayIn {
     pub at: Va,
     /// Where it gets to the part that was looked at. It is `at`, or past it when
     /// `at` is before the part and the code there runs into it.
@@ -516,6 +516,11 @@ impl FlowPlaces {
         Self::index_of(spans, rva).is_some()
     }
 
+    /// Whether an instruction of the flow has the byte at `rva`.
+    pub(crate) fn has(&self, rva: u32) -> bool {
+        Self::holds(&self.spans, rva)
+    }
+
     fn index_of(spans: &[(u32, u32)], rva: u32) -> Option<usize> {
         let next = spans.partition_point(|&(start, _)| start <= rva);
         next.checked_sub(1).filter(|&at| rva < spans[at].1)
@@ -643,7 +648,7 @@ impl FlowPlaces {
     }
 
     /// Whether a jump of the flow whose opcode is at `from` goes to `target`.
-    fn goes(&self, from: u32, target: u32) -> bool {
+    pub(crate) fn goes(&self, from: u32, target: u32) -> bool {
         JUMP_SIZES
             .into_iter()
             .any(|size| self.jumps(from + size, target))
@@ -1276,6 +1281,59 @@ impl Analysis<'_, '_> {
             Va(from.0 + u64::from(from == start))..Va(base + u64::from(to))
         }));
         Ok(self.ways_into(session, places, &stretch, ways)?.cut)
+    }
+
+    /// Whether the flow that `places` was read from has an instruction that starts at
+    /// `at`. The quota that stopped it is given apart from any other failure.
+    pub(crate) fn starts_at(
+        &mut self,
+        places: &FlowPlaces,
+        at: Va,
+    ) -> Result<Result<bool, Exhaustion>, AnalysisError> {
+        match self.find_start(places, at) {
+            Ok(starts) => Ok(Ok(starts)),
+            Err(Stop::Quota(cause)) => Ok(Err(cause)),
+            Err(Stop::Failed(error)) => Err(error),
+        }
+    }
+
+    fn find_start(&mut self, places: &FlowPlaces, at: Va) -> Result<bool, Stop> {
+        let base = self.image().image_base().0;
+        let rva = (at.0 - base) as u32;
+        let searches = search_work(places.spans.len()) + search_work(places.starts.len());
+        self.budget().work(searches)?;
+        if !places.has(rva) {
+            return Ok(false);
+        }
+        let next = places.starts.partition_point(|&start| start <= rva);
+        let Some(mut here) = next.checked_sub(1).map(|block| places.starts[block]) else {
+            return Ok(false);
+        };
+        while here < rva {
+            let Some(instruction) = self.read_one(Va(base + u64::from(here)))? else {
+                return Ok(false);
+            };
+            here += u32::from(instruction.len);
+        }
+        Ok(here == rva)
+    }
+
+    /// [`Analysis::ways_into`] with what the callers keep in the session. The
+    /// quota that stopped it is given apart from any other failure.
+    pub(crate) fn ways_in_session(
+        &mut self,
+        places: &FlowPlaces,
+        stretch: &[Range<Va>],
+        found: &mut Vec<WayIn>,
+    ) -> Result<Result<Searched, Exhaustion>, AnalysisError> {
+        let mut session = std::mem::take(&mut self.callers);
+        let searched = self.ways_into(&mut session, places, stretch, found);
+        self.callers = session;
+        match searched {
+            Ok(searched) => Ok(Ok(searched)),
+            Err(Stop::Quota(cause)) => Ok(Err(cause)),
+            Err(Stop::Failed(error)) => Err(error),
+        }
     }
 
     /// Adds to `found` what the file shows entering `stretch` by no edge of the

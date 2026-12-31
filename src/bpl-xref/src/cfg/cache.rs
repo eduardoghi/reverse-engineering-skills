@@ -973,6 +973,7 @@ mod tests {
             low: 0,
             exits: [0; 2],
             more_exits: false,
+            stretch: Vec::new(),
         };
         cache.store_scratch(Flow::empty(key, FlowStatus::Complete), vec![bound]);
         cache.release_scratch(&mut budget);

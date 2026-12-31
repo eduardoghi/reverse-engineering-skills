@@ -578,7 +578,7 @@ impl PartialOrd for DataRange {
 
 /// What the paths into the jump of a table prove of its selector, which takes
 /// the values from `low` on. The first entry of the table is the one of `low`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RegionBound {
     pub site_rva: u32,
     pub low: i32,
@@ -586,6 +586,16 @@ pub struct RegionBound {
     /// jump, 0 for none.
     pub exits: [u32; 2],
     pub more_exits: bool,
+    /// Where code that goes in from outside of the region may bring the jump
+    /// another value, as ranges in order that do not meet.
+    pub stretch: Vec<(u32, u32)>,
+}
+
+impl RegionBound {
+    /// The bytes that it holds apart from itself.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.stretch.capacity() as u64 * size_of::<(u32, u32)>() as u64
+    }
 }
 
 /// How the extension of a flow ended.

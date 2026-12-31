@@ -120,6 +120,7 @@
 use std::io::{self, Write};
 
 use crate::analysis::{Analysis, AnalysisError, Flows, unowned_claims};
+use crate::callers::{WayIn, WayKind};
 use crate::cfg::{
     BasicBlock, CfgBudget, CfgError, CfgResource, DECODE_WORK, Edge, Flow, FlowFailure, FlowStatus,
     JumpTable, MAX_BLOCK_INSTRUCTIONS, OverlapResolution, PartialReason, RedecodeKind, RunBound,
@@ -133,6 +134,7 @@ use crate::claim::{
 use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
 use crate::locate::{Coverage, Exhaustion, Place};
+use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
 use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound, safe_bytes};
@@ -142,6 +144,9 @@ use crate::x86::{
 use crate::{Budget, Counters, Error, PeView, Rva, Va};
 
 mod second;
+mod ways;
+
+pub use ways::{SUPPOSED, Ways};
 
 /// Bytes before the jump where the unanchored runs start, as the Python
 /// reference reads them.
@@ -248,6 +253,7 @@ fn without_map(answer: &CaseOutcome) -> Option<FromBytes> {
         CaseOutcome::Map(_)
         | CaseOutcome::NoJump
         | CaseOutcome::NotThroughTable { .. }
+        | CaseOutcome::Entered { .. }
         | CaseOutcome::NoBound
         | CaseOutcome::NotRecovered { .. }
         | CaseOutcome::NotAnalyzed(_)
@@ -357,6 +363,11 @@ pub struct CaseMap {
     /// Every start whose exact flow reaches the jump, in ascending order, when
     /// there is more than one and the bound of some comes from a region.
     pub starts: Vec<StartValues>,
+    /// Who else may bring the jump a value that the map does not have.
+    pub ways: Ways,
+    /// Where such a value would come in. Nothing for a map of several `starts`,
+    /// which each have another place.
+    place: ways::Place,
 }
 
 /// Where the paths of the values that do not reach the table go.
@@ -369,6 +380,8 @@ pub struct CaseRegion {
 
 /// The answer for one site.
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Almost every answer is a map, so a box would only add an allocation to each.
+#[allow(clippy::large_enum_variant)]
 pub enum CaseOutcome {
     Map(CaseMap),
     /// No jump decodes at the address.
@@ -383,6 +396,13 @@ pub enum CaseOutcome {
         reason: UnresolvedReason,
         start: Va,
         weakness: Option<Weakness>,
+    },
+    /// Every path of the flow of `start` gives the values of a table, and the
+    /// bound does not stand in the program. `ways` is why, one that the image
+    /// shows or what is not accepted.
+    Entered {
+        start: Va,
+        ways: Ways,
     },
     /// No owner was found for the jump, and the bytes before it hold no bound
     /// evidence.
@@ -522,6 +542,28 @@ pub struct CaseReport {
     /// answers it.
     pub cut_short: u64,
     pub cut_short_at: Option<(Va, Exhaustion)>,
+    /// Distinct sites with a map whose ways in were not searched for in the
+    /// image, and the quota that stopped it.
+    pub unsearched: u64,
+    pub unsearched_cause: Option<Exhaustion>,
+}
+
+/// What a query of maps does and accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaseOptions {
+    /// Whether the second pass answers again the sites without a map of a flow.
+    pub again: bool,
+    /// What the maps may suppose of the program, of [`SUPPOSED`].
+    pub accepted: ProgramSet,
+}
+
+impl Default for CaseOptions {
+    fn default() -> Self {
+        Self {
+            again: true,
+            accepted: ProgramSet::ALL,
+        }
+    }
 }
 
 impl CaseReport {
@@ -935,13 +977,13 @@ pub fn case_maps(
     Ok(answers(analysis, sites, &mut |_, _, _, _| Ok(()))?.0)
 }
 
-/// [`case_maps`], with its second pass or without it.
+/// [`case_maps`] with `options`.
 pub fn case_maps_with(
     analysis: &mut Analysis<'_, '_>,
     sites: &[Va],
-    again: bool,
+    options: CaseOptions,
 ) -> Result<CaseReport, AnalysisError> {
-    Ok(answers_of(analysis, sites, again, &mut |_, _, _, _| Ok(()))?.0)
+    Ok(answers_of(analysis, sites, options, &mut |_, _, _, _| Ok(()))?.0)
 }
 
 /// [`case_maps`] with what writes each answer. The text of the first answers
@@ -956,16 +998,17 @@ pub(crate) fn answers<'a, 'b>(
     sites: &[Va],
     text: &mut Text<'_, 'a, 'b>,
 ) -> Result<(CaseReport, Option<Counters>), AnalysisError> {
-    answers_of(analysis, sites, true, text)
+    answers_of(analysis, sites, CaseOptions::default(), text)
 }
 
-/// [`answers`], with the second pass or without it.
+/// [`answers`] with `options`.
 fn answers_of<'a, 'b>(
     analysis: &mut Analysis<'a, 'b>,
     sites: &[Va],
-    again: bool,
+    options: CaseOptions,
     text: &mut Text<'_, 'a, 'b>,
 ) -> Result<(CaseReport, Option<Counters>), AnalysisError> {
+    let CaseOptions { again, accepted } = options;
     let mut claims = analysis.first_claims(sites)?;
     let budget = analysis.budget();
     let mut order: Vec<usize> = Vec::new();
@@ -1117,6 +1160,8 @@ fn answers_of<'a, 'b>(
             }
         }
     }
+    // The lines that it adds or takes cost nothing to write.
+    let unsearched = ways::search(analysis, &mut distinct, accepted)?;
     let mut not_analyzed = 0;
     let mut cut_short = 0;
     let mut cut_short_at = None;
@@ -1158,6 +1203,8 @@ fn answers_of<'a, 'b>(
         unchecked_cause: unchecked.map(|(_, cause)| cause),
         cut_short,
         cut_short_at,
+        unsearched: unsearched.map_or(0, |(count, _)| count),
+        unsearched_cause: unsearched.map(|(_, cause)| cause),
     };
     Ok((report, paid))
 }
@@ -1209,6 +1256,7 @@ enum Hold {
 }
 
 /// What a site needs to be answered.
+#[allow(clippy::large_enum_variant)]
 enum Prepared {
     Done(CaseOutcome),
     /// The flow of `start` answers.
@@ -1506,6 +1554,8 @@ fn flow_map(
         unfollowed: None,
         region: None,
         starts: Vec::new(),
+        ways: Ways::Unproven,
+        place: ways::Place::default(),
     };
     Ok((map, since))
 }
@@ -2121,6 +2171,8 @@ fn unanchored(
         unfollowed: None,
         region: None,
         starts: Vec::new(),
+        ways: Ways::Unproven,
+        place: ways::Place::default(),
     })))
 }
 
@@ -2314,15 +2366,15 @@ pub fn run_case<W: Write>(
     analysis: &mut Analysis<'_, '_>,
     sites: &[(String, Va)],
 ) -> Result<CaseReport, CaseError> {
-    run_case_with(out, analysis, sites, true)
+    run_case_with(out, analysis, sites, CaseOptions::default())
 }
 
-/// [`run_case`], with its second pass or without it.
+/// [`run_case`] with `options`.
 pub fn run_case_with<W: Write>(
     out: &mut W,
     analysis: &mut Analysis<'_, '_>,
     sites: &[(String, Va)],
-    again: bool,
+    options: CaseOptions,
 ) -> Result<CaseReport, CaseError> {
     let mut vas = Vec::new();
     analysis.budget().allocate(&mut vas, sites.len())?;
@@ -2330,7 +2382,7 @@ pub fn run_case_with<W: Write>(
     let (report, paid) = answers_of(
         analysis,
         &vas,
-        again,
+        options,
         &mut |analysis, at, outcome, budget| {
             write_outcome(&mut io::sink(), analysis, budget, &sites[at].0, outcome).map_err(
                 |error| {
@@ -2434,6 +2486,24 @@ fn write_outcome<W: Write>(
             writeln!(out, "{argument}: not a jump through a table: {jump}")?;
         }
         CaseOutcome::NoBound => writeln!(out, "{argument}: {NO_BOUND}")?,
+        CaseOutcome::Entered { start, ways } => {
+            write!(
+                out,
+                "{argument}: jump table refused: the bound of the paths of the flow of {} ",
+                site(*start)
+            )?;
+            match ways {
+                Ways::Shown(way) => writeln!(
+                    out,
+                    "is not the one of the program, since {}, between the tests and the jump",
+                    way_text(way)
+                )?,
+                Ways::Supposed { refused, .. } => {
+                    writeln!(out, "assumes {} in the program", names_of(*refused))?
+                }
+                Ways::Unproven | Ways::NotSearched { .. } => writeln!(out, "is not proven")?,
+            }
+        }
         CaseOutcome::Refused {
             reason,
             start,
@@ -2761,6 +2831,7 @@ fn write_map<W: Write>(
             unfollowed_text(unfollowed)
         )?;
     }
+    write_ways(out, map, owner)?;
     if map.region.is_some() {
         write!(
             out,
@@ -2856,6 +2927,87 @@ fn write_map<W: Write>(
         writeln!(out, "    other values -> {}", exits.join(" or "))?;
     }
     Ok(())
+}
+
+fn names_of(program: ProgramSet) -> String {
+    let names: Vec<_> = program.iter().map(Supposition::as_str).collect();
+    names.join(", ")
+}
+
+/// What the image shows, as the start of a sentence about where it goes in.
+fn way_text(way: &WayIn) -> String {
+    let at = way.at.0;
+    let from = way.from.map_or(0, |from| from.0);
+    let mut text = match way.kind {
+        WayKind::Named => format!("the image names 0x{at:08x}"),
+        WayKind::Loader => format!("the loader calls 0x{at:08x}"),
+        WayKind::Pointed => format!("0x{from:08x} holds the address 0x{at:08x}"),
+        WayKind::Called => format!("the call at 0x{from:08x} goes to 0x{at:08x}"),
+        WayKind::Jumped => format!("the jump at 0x{from:08x} goes to 0x{at:08x}"),
+    };
+    if way.into != way.at {
+        text.push_str(&format!(", which runs into 0x{:08x}", way.into.0));
+    }
+    text
+}
+
+/// Writes what the values of `map` suppose of the program, or what is against
+/// it. `owner` is the start whose flow gives the map, `None` for several.
+fn write_ways<W: Write>(out: &mut W, map: &CaseMap, owner: Option<Va>) -> io::Result<()> {
+    // The last byte of each range, as the values of a map have the last one.
+    let ranges = |stretch: &[std::ops::Range<Va>]| {
+        let ranges: Vec<String> = stretch
+            .iter()
+            .map(|range| format!("0x{:08x}..0x{:08x}", range.start.0, range.end.0 - 1))
+            .collect();
+        ranges.join(" or ")
+    };
+    match &map.ways {
+        Ways::Unproven => Ok(()),
+        Ways::Supposed {
+            stretch,
+            program,
+            refused,
+        } if refused.is_empty() => {
+            write!(out, "    no other value comes by the paths of the flow of ")?;
+            match owner {
+                Some(start) => write!(out, "0x{:08x}", start.0)?,
+                None => write!(out, "each start")?,
+            }
+            writeln!(
+                out,
+                "; for the program this assumes {} (nothing else goes into {})",
+                names_of(*program),
+                ranges(stretch)
+            )
+        }
+        Ways::Supposed {
+            stretch, refused, ..
+        } => writeln!(
+            out,
+            "    evidence: without {} code may go into {}, between the test and the jump, with other values",
+            names_of(*refused),
+            ranges(stretch)
+        ),
+        Ways::Shown(way) => writeln!(
+            out,
+            "    evidence: {}, between the test and the jump, which may reach the jump with other values",
+            way_text(way)
+        ),
+        Ways::NotSearched { stretch, cause } => {
+            write!(
+                out,
+                "    evidence: the budget {} ended before the image was searched for other ways into ",
+                exhaustion_text(*cause)
+            )?;
+            if stretch.is_empty() {
+                write!(out, "the code between the test and the jump")?;
+            } else {
+                write!(out, "{}", ranges(stretch))?;
+            }
+            writeln!(out, ", which may reach the jump with other values")
+        }
+    }
 }
 
 /// The runs of consecutive values of `slots`, signed and in order.
@@ -3256,6 +3408,8 @@ mod tests {
                 slots: Vec::new(),
                 evidence: CaseEvidence::Unanchored { why },
                 starts: Vec::new(),
+                ways: Ways::Unproven,
+                place: ways::Place::default(),
                 region: None,
                 unfollowed: None,
             });
@@ -3537,6 +3691,8 @@ mod tests {
             unfollowed: None,
             region: None,
             starts: Vec::new(),
+            ways: Ways::Unproven,
+            place: ways::Place::default(),
         });
         let cause = Exhaustion::Cfg(CfgResource::SessionWork);
         let mut unchecked = None;

@@ -2,6 +2,7 @@
 //! ([`crate::cfg::FlowOptions::EXTENDED`]) the sites without a map and then the
 //! ones whose map was read from the bytes.
 
+use super::ways::Place;
 use super::{
     Arithmetic, CaseEvidence, CaseMap, CaseOutcome, CaseRegion, FromBytes, Hold, Sites, Slot,
     StartValues, Unchecked, competitor, cut, flow_map, parent_error, read_slots,
@@ -389,10 +390,15 @@ fn read_flows(
             let evidence = CaseEvidence::Flow { start };
             let (map, since) = match bounds.binary_search_by_key(&rva, |bound| bound.site_rva) {
                 Ok(of) => {
-                    let map = region_map(flows.image, cfg, site, tables[at], bounds[of], evidence)?;
+                    let map =
+                        region_map(flows.image, cfg, site, tables[at], &bounds[of], evidence)?;
                     (map, None)
                 }
-                Err(_) => flow_map(flows.image, flow, cfg, site, tables[at], evidence)?,
+                Err(_) => {
+                    let of = flow_map(flows.image, flow, cfg, site, tables[at], evidence)?;
+                    let place = Place::extended(Vec::new());
+                    (CaseMap { place, ..of.0 }, of.1)
+                }
             };
             readings.push(Reading {
                 jump,
@@ -412,7 +418,7 @@ fn region_map(
     cfg: &mut CfgBudget<'_>,
     site: Va,
     table: JumpTable,
-    bound: RegionBound,
+    bound: &RegionBound,
     evidence: CaseEvidence,
 ) -> Result<CaseMap, CfgError> {
     let va = |rva: u32| Va(image.image_base().0 + u64::from(rva));
@@ -429,6 +435,11 @@ fn region_map(
         .map_err(|error| parent_error(&error))?;
     let exits = bound.exits.iter().filter(|&&exit| exit != 0);
     region.exits.extend(exits.map(|&exit| va(exit)));
+    let mut parts = Vec::new();
+    cfg.parent_mut()
+        .allocate(&mut parts, bound.stretch.len())
+        .map_err(|error| parent_error(&error))?;
+    parts.extend_from_slice(&bound.stretch);
     Ok(CaseMap {
         site,
         selector: table.selector,
@@ -447,6 +458,8 @@ fn region_map(
         unfollowed: None,
         region: Some(region),
         starts: Vec::new(),
+        ways: super::Ways::Unproven,
+        place: Place::extended(parts),
     })
 }
 

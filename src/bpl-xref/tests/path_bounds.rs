@@ -3346,7 +3346,7 @@ fn a_state_with_many_facts_pays_for_each_one() {
         assert_eq!(site.map(|table| table.bound), Some(3));
     }
     let work = [direct.stats.work, through.stats.work];
-    assert_eq!(work, [123_411, 71_357]);
+    assert_eq!(work, [123_562, 71_532]);
 }
 
 #[test]
@@ -3358,5 +3358,5 @@ fn the_work_of_an_extension_is_the_sum_of_what_its_parts_charge() {
         after_the_table(16, 3, 12).work,
         flow(&two_phases(0)).stats.work,
     ];
-    assert_eq!(sums, [7_588, 114_806, 8_066]);
+    assert_eq!(sums, [7_650, 114_952, 8_124]);
 }
