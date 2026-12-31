@@ -23,6 +23,8 @@ fn callee(evidence: Preservation, stack: HypothesisSet) -> CallSummary {
         stack_hypotheses: stack,
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
+        left: crate::dataflow::Left::NOTHING,
+        moves_stack: false,
     }
 }
 

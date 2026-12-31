@@ -8,13 +8,13 @@ use crate::dataflow::LOST_AS_LOADS;
 use crate::dataflow::frame::{PARTS, PRETENDED_LOCAL_CEILING};
 
 /// `push ebp; mov ebp, esp; add esp, -20h` and `mov esp, ebp; pop ebp; ret`.
-const ENTER: Code<'static> = Bytes(&[0x55, 0x8b, 0xec, 0x83, 0xc4, 0xe0]);
-const LEAVE: Code<'static> = Bytes(&[0x8b, 0xe5, 0x5d, 0xc3]);
+pub(super) const ENTER: Code<'static> = Bytes(&[0x55, 0x8b, 0xec, 0x83, 0xc4, 0xe0]);
+pub(super) const LEAVE: Code<'static> = Bytes(&[0x8b, 0xe5, 0x5d, 0xc3]);
 /// `mov [ebp-8], eax` and `mov eax, [ebp-8]`.
-const KEEP: Code<'static> = Bytes(&[0x89, 0x45, 0xf8]);
-const TAKE: Code<'static> = Bytes(&[0x8b, 0x45, 0xf8]);
+pub(super) const KEEP: Code<'static> = Bytes(&[0x89, 0x45, 0xf8]);
+pub(super) const TAKE: Code<'static> = Bytes(&[0x8b, 0x45, 0xf8]);
 /// `lea edx, [ebp-4]`, before a call that nothing is known of.
-const GIVE: Code<'static> = Bytes(&[0x8d, 0x55, 0xfc]);
+pub(super) const GIVE: Code<'static> = Bytes(&[0x8d, 0x55, 0xfc]);
 /// `mov eax, [eax+8]`.
 const FIELD: Code<'static> = Bytes(&[0x8b, 0x40, 8]);
 /// `mov dword [ebp-8], 0; test ecx, ecx; je` over [`KEEP`].
@@ -443,7 +443,7 @@ fn the_costs_of_the_places_in_the_answers() {
     let file = made.app.package.build();
     let received = [&[][..], &["indexed-owners"]].map(|names| costs(&file, site, names));
     assert_eq!([place, both], [[8670, 27561], [9822, 31230]]);
-    assert_eq!(received, [[14672, 66110], [2560, 16245]]);
+    assert_eq!(received, [[14674, 70110], [2560, 16245]]);
 }
 
 /// A list ends at a place that the dataflow lost, and does not go on to who gave the EBP of the

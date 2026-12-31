@@ -471,6 +471,9 @@ pub(super) enum Needs {
     /// The interface that the function says to receive, which the files do not
     /// give for this reason.
     Interface(&'static str),
+    /// Nothing gives it one, since the callee of the call at the address left another value in the
+    /// place of the frame that it came from.
+    Left(Va),
     /// This, which has a pass of its own.
     Later(Open),
     /// A quota left it unread.
@@ -521,6 +524,7 @@ impl TraceReader for NeedReader<'_, '_, '_, '_> {
                 }
             }
             let divided = objects.divided(trace, at, budget)?;
+            let changed = objects.changed(trace, at, budget)?;
             self.found
                 .push(match (objects.get(at).evidence(), divided) {
                     (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, _) => Needs::Nothing,
@@ -534,7 +538,7 @@ impl TraceReader for NeedReader<'_, '_, '_, '_> {
                         Needs::Interface(SEVERAL)
                     }
                     (_, Some(cell)) => Needs::Divided(cell),
-                    (_, None) => Needs::Callers(params),
+                    (_, None) => changed.map_or(Needs::Callers(params), Needs::Left),
                 });
         }
         Ok(())

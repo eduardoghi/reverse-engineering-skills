@@ -7,13 +7,14 @@ use super::super::frame::events::{
     self, Event, EventKind, Events, Mover, Noting, Received, Solved, Source, Spot, Way, Written,
 };
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
+use super::super::left;
 use super::super::solve::{self, Fixpoint, Meter, Program, Unmetered, VisitOrder};
 use super::super::state::{MAX_KEYS, SPENT, State, search_work};
 use super::super::transfer::RANK_SPAN;
 use super::super::{Unobserved, analyse_with, work_ceiling};
 use super::engine::{self, exception_images as exc};
 use super::interpreter::{Sample, build, notes_of};
-use crate::cfg::CfgResource;
+use crate::cfg::{CfgBudget, CfgLimits, CfgResource};
 use crate::locate::Exhaustion;
 
 const CALL: &[u8] = &[0xe8, 0, 0, 0, 0];
@@ -45,6 +46,76 @@ fn read(sample: &Sample, meter: &mut dyn Meter) -> Result<Events, Exhaustion> {
     let fixpoint = solve_sample(&sample.program, &mut sets);
     let solved = solved(&sample.program, &fixpoint, &sets);
     events::read(&sample.program, solved, &notes_of(sample), &[], &[], meter)
+}
+
+/// How many values the program leaves for certain, where the blocks without successors return, with
+/// the work of the search.
+fn left_by(blocks: &[&[&[u8]]], succs: &[Vec<(u32, bool)>]) -> (usize, u64) {
+    let mut sample = sample(blocks, succs, vec![]);
+    for (block, succs) in sample.program.blocks.iter_mut().zip(succs) {
+        block.return_pop = succs.is_empty().then_some(0);
+    }
+    let mut sets = Sets::default();
+    let fixpoint = solve_sample(&sample.program, &mut sets);
+    let mut parent = crate::Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let (states, keys) = (&fixpoint.entry, &fixpoint.keys);
+    let left = left::left(&mut budget, &sample.program, states, keys, &sets, &[]);
+    let count = left.expect("within the quotas").writes().len();
+    drop(budget);
+    (count, parent.used().work)
+}
+
+/// A body is read only when some place may have a number at every return, and each search is paid
+/// for by the places and the writes.
+#[test]
+fn the_costs_of_what_a_body_leaves() {
+    // mov ecx, 5; mov [eax+8], ecx; mov [eax+12], ecx
+    const NUMBER: &[u8] = &[0xb9, 5, 0, 0, 0];
+    const ONE: &[u8] = &[0x89, 0x48, 8];
+    const OTHER: &[u8] = &[0x89, 0x48, 12];
+    const RET: &[u8] = &[0xc3];
+    let work = |code: &[&[u8]]| left_by(&[code], &[vec![]]);
+    let costs = [
+        work(&[ONE, OTHER, RET]),
+        work(&[NUMBER, CALL, ONE, OTHER, RET]),
+        work(&[NUMBER, ONE, RET]),
+        work(&[NUMBER, ONE, OTHER, RET]),
+    ];
+    assert_eq!(costs, [(0, 13), (0, 15), (1, 42), (2, 60)]);
+}
+
+/// A handler may start before any write of the block that it guards, so what that block leaves is
+/// not certain when the handler returns too.
+#[test]
+fn a_handler_that_returns_has_no_write_of_its_block() {
+    // mov dword [eax+8], 5
+    const FIVE: &[u8] = &[0xc7, 0x40, 8, 5, 0, 0, 0];
+    const RET: &[u8] = &[0xc3];
+    for (exceptional, count) in [(false, 1), (true, 0)] {
+        let succs = [vec![(1, false), (2, exceptional)], vec![], vec![]];
+        assert_eq!(left_by(&[&[FIVE], &[RET], &[RET]], &succs).0, count);
+    }
+}
+
+/// The record of the last exception frame is the one of the entry only when nothing in the body
+/// may have put another one there.
+#[test]
+fn a_record_that_the_body_may_have_changed_is_not_the_one_of_its_entry() {
+    // mov ecx, fs:[0]; mov dword [ecx+8], 5
+    const LOAD: &[u8] = &[0x64, 0x8b, 0x0d, 0, 0, 0, 0];
+    const FIVE: &[u8] = &[0xc7, 0x41, 8, 5, 0, 0, 0];
+    for (first, count) in [
+        // mov fs:[4], eax; mov fs:[2], eax; mov fs:[edx], eax
+        (&[0x64, 0x89, 0x05, 4, 0, 0, 0][..], 1),
+        (&[0x64, 0x89, 0x05, 2, 0, 0, 0], 0),
+        (&[0x64, 0x89, 0x02], 0),
+    ] {
+        assert_eq!(
+            left_by(&[&[first, LOAD, FIVE, &[0xc3]]], &[vec![]]).0,
+            count
+        );
+    }
 }
 
 /// The events of one block after `push ebp`, `mov ebp, esp` and `sub esp, 32`, by operation of
@@ -406,6 +477,7 @@ fn a_call_tells_what_its_summary_does() {
         esp: Some(-36),
         pops: Some(12),
         caller_frame: true,
+        cut: false,
     };
     assert_eq!(calls, [call]);
 }
@@ -435,6 +507,7 @@ fn a_constructor_opens_a_record_with_its_call() {
                 esp,
                 pops: None,
                 caller_frame: false,
+                cut: false,
             },
             EventKind::Write {
                 spot,
@@ -670,6 +743,7 @@ fn an_address_leaves_in_memory_in_other_state_and_in_a_call() {
         esp: Some(-36),
         pops: None,
         caller_frame: false,
+        cut: false,
     };
     assert_eq!(events[3][2].kind, call);
     // EBP is no longer known, and the address still is.

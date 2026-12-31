@@ -1,7 +1,7 @@
 //! What gives the class of a value, on the way back from its definition.
 
 use super::{NOTHING, Node, Objects, Role, Through, UNDECLARED, Variable, needed, typing};
-use crate::dataflow::{DefSite, Definitions, Gpr, Origin};
+use crate::dataflow::{DefSite, Definitions, Gpr, Origin, Unfollowed};
 use crate::images::ImageVa;
 use crate::types::{Basis, MAX_ALTS, Missing, Type, TypeAnswer, TypeEvidence, Unknown};
 
@@ -237,6 +237,30 @@ impl Objects<'_> {
             )?;
         }
         Ok(through)
+    }
+
+    /// The call whose callee left another value in a place of the frame that the value of `asked`
+    /// comes from.
+    pub fn changed(&self, trace: &Trace, asked: usize, budget: &mut Budget) -> Result<Option<Va>> {
+        let why = TypeEvidence::Unknown(Unknown::ChangedPlace);
+        let (true, Ok(value)) = (self.get(asked).evidence() == why, &trace.asked()[asked]) else {
+            return Ok(None);
+        };
+        let mut reached = Vec::new();
+        self.reach(&mut reached, value.read.sites(), budget)?;
+        let mut at = 0;
+        while let Some(&site) = reached.get(at) {
+            at += 1;
+            let place = trace.position(site, budget)?;
+            let origin = &trace.origins()[place].1;
+            if let &Origin::Unfollowed(Unfollowed::Left(call)) = origin {
+                return Ok(Some(call));
+            }
+            let read = needed(origin, self.nodes[place].role);
+            let read = read.map_or(&[][..], |read| read.sites());
+            self.reach(&mut reached, read, budget)?;
+        }
+        Ok(None)
     }
 
     /// Adds to `reached` those of `sites` that it does not have.

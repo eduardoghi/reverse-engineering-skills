@@ -35,7 +35,7 @@ use super::domain::{
 use super::hypotheses::HypothesisSet;
 use super::solve::{Block, JOIN_WORK, STEP_WORK, charge_budget};
 use super::state::State;
-use super::transfer::{self, BinOp, Cx, Mem, Op, Place, Src, View};
+use super::transfer::{self, Also, BinOp, Cx, Mem, Op, Place, Src, View};
 use super::{CallSummary, CfgBudget, Exhaustion, FaultSite, Program};
 use crate::cfg::search_work;
 
@@ -431,7 +431,12 @@ fn inputs(state: &State, op: &Op, brought: &[u8; 8], sets: &Sets) -> u8 {
 fn reads_flag(op: &Op) -> bool {
     matches!(
         op,
-        Op::CondMove { .. } | Op::SetCond { .. } | Op::Generic { flags: true, .. }
+        Op::CondMove { .. }
+            | Op::SetCond { .. }
+            | Op::Generic {
+                also: Also::ReadsFlag,
+                ..
+            }
     )
 }
 
@@ -493,7 +498,7 @@ fn saves(state: &State, op: &Op, sets: &Sets) -> u8 {
             store: Some(mem),
             reads,
             untracked: false,
-            flags: false,
+            also: Also::Nothing | Also::Fills,
             load,
             ..
         } if load.is_none_or(|load| load == mem) => (0..8)

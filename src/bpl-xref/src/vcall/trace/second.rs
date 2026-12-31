@@ -353,6 +353,15 @@ impl Second {
                     self.sites[one.at].1 = Outcome::Told((start, end));
                     continue;
                 }
+                Needs::Left(call) => {
+                    let text = format!(
+                        "the call at 0x{:08x} left another value in the frame, where the object was",
+                        call.0
+                    );
+                    let text = tracer.trace.push_text(&text, analysis.budget())?;
+                    self.sites[one.at].1 = Outcome::Told(text);
+                    continue;
+                }
                 Needs::Later(open) => Said::Later(open),
                 Needs::Stopped(cause) => Said::Stopped(cause),
             };

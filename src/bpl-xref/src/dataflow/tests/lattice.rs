@@ -336,6 +336,8 @@ pub(super) fn summaries() -> Vec<CallSummary> {
             stack_hypotheses: HypothesisSet::of(Hypothesis::RtlMeasured),
             caller_frame: false,
             proof: HypothesisSet::EMPTY,
+            left: crate::dataflow::Left::NOTHING,
+            moves_stack: false,
         },
         CallSummary {
             stack: StackDelta::CalleePops(0),
@@ -568,6 +570,8 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
+        left: crate::dataflow::Left::NOTHING,
+        moves_stack: false,
     };
     for (stack, caller_pops) in [
         (StackDelta::CalleePops(0), true),

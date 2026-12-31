@@ -48,6 +48,7 @@ use super::super::domain::{
 };
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
+use super::super::left::{LEFT_PLACES, Left, Received, Write};
 use super::super::points::{self, Position, Read};
 use super::super::solve::{
     self, Block, Fixpoint, Program, Succ, Unmetered, VisitOrder, state_height, xorshift,
@@ -392,6 +393,8 @@ fn summary(random: &mut Random) -> CallSummary {
             Preservation::BodyProven => HypothesisSet::of(Hypothesis::PrivateFrame),
             _ => HypothesisSet::EMPTY,
         },
+        left: Left::NOTHING,
+        moves_stack: false,
     }
 }
 
@@ -1294,6 +1297,7 @@ impl Machine {
         } else {
             0
         };
+        let left = self.left(summary, random);
         let pops = match summary.stack {
             StackDelta::CalleePops(bytes) => u32::from(bytes) + extra,
             _ if self.below(esp) => self.entry_esp().wrapping_sub(esp),
@@ -1394,6 +1398,9 @@ impl Machine {
             let value = random.imm32();
             self.write(at, 4, value, false, true);
         }
+        for (at, value, frame) in left {
+            self.write(at, 4, value, false, frame);
+        }
         self.in_callee = false;
         if summary.flow != CallFlow::Returns {
             if random.coin(8) {
@@ -1441,6 +1448,36 @@ impl Machine {
             }
         }
         true
+    }
+
+    /// Where the callee leaves the values of `summary`, and whether that is by an address of the
+    /// frame.
+    fn left(&mut self, summary: &CallSummary, random: &mut Random) -> Vec<(u32, u32, bool)> {
+        let esp = usize::from(ESP);
+        let entry = self.regs[esp].wrapping_sub(4);
+        self.in_callee = true;
+        let (base, frame) = match summary.left.base() {
+            Received::Register(ESP) => (entry, self.frame[esp]),
+            Received::Register(reg) => {
+                let reg = usize::from(reg);
+                (self.regs[reg], self.frame[reg])
+            }
+            Received::Argument(at) => self.read(entry.wrapping_add(at as u32), 4, random),
+            Received::Record => (0, false),
+        };
+        self.in_callee = false;
+        let writes = summary.left.writes().iter();
+        let leave = |write: &Write, random: &mut Random| {
+            let at = base.wrapping_add(write.disp as u32);
+            let value = write.value.unwrap_or_else(|| random.imm32());
+            (at, value, frame)
+        };
+        let mut out: Vec<_> = writes.map(|write| leave(write, random)).collect();
+        if summary.left.is_cut() && !out.is_empty() {
+            let disp = 4 * random.below(12) as i32 - 24;
+            out.insert(0, leave(&Write { disp, value: None }, random));
+        }
+        out
     }
 
     /// Whether every register and position belongs to its abstract value,
@@ -1875,6 +1912,8 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
+        left: Left::NOTHING,
+        moves_stack: false,
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
     let mut sets = Sets::default();
@@ -1904,6 +1943,52 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         HypothesisSet::of(Hypothesis::RtlMeasured)
     );
     assert!(state.reg(7).hypotheses().is_empty());
+}
+
+/// What the callee leaves in the frame is in the positions that it falls in, on top of anything
+/// else that it writes. An address that is not exact is out of the convention.
+#[test]
+fn what_a_callee_leaves_belongs_to_the_fixed_point() {
+    let mut random = Random(0x1f83_d9ab_fb41_bd6b);
+    let mut exact = 0;
+    for program in 0..3_000 {
+        let (mut blocks, succs, mut summaries) = random_blocks(&mut random);
+        blocks[0].splice(0..0, [vec![0x55], vec![0x89, 0xe5]]);
+        for summary in &mut summaries {
+            summary.left = left(&mut random);
+        }
+        let sample = build(&blocks, &succs, summaries);
+        let broken = HypothesisSet::of(Hypothesis::AbiAssumed);
+        if let Err(error) = check_paths(&sample, 12, broken, &mut random) {
+            panic!("program {program}: {error}\n{:?}", sample.code);
+        }
+        exact += LEFT_PLACES.take();
+    }
+    assert!(exact > 1_000, "{exact}");
+}
+
+/// Numbers at places told by one register or argument.
+fn left(random: &mut Random) -> Left {
+    let base = match random.below(3) {
+        0 => Received::Register(random.below(8) as u8),
+        1 => Received::Register(ESP),
+        _ => Received::Argument(4 + 4 * random.below(2) as i32),
+    };
+    let first = if base == Received::Register(ESP) {
+        4
+    } else {
+        -16
+    };
+    let first = first + if random.coin(4) { 2 } else { 0 };
+    let mut writes: Vec<Write> = Vec::new();
+    for _ in 0..random.below(5) {
+        let disp = first + 4 * random.below(6) as i32;
+        let value = (!random.coin(4)).then(|| random.imm32());
+        if writes.iter().all(|other| other.disp != disp) {
+            writes.push(Write { disp, value });
+        }
+    }
+    Left::of(base, &writes, random.coin(6))
 }
 
 /// In programs that open a frame, the public answers of the positions of the

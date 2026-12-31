@@ -26,11 +26,12 @@
 //!
 //! A quota that refuses the effect of one of the calls of a function, before
 //! its target or while reading its body, makes every answer of the function
-//! `Incomplete`, since with more budget that call could have another effect
-//! and the value another proof. So a `Proven` answer never changes with the
-//! budget. The answers of a function are formed before the proof of the
-//! registers that its body keeps, which serves only later callers, so that
-//! proof never takes the work that they need.
+//! `Incomplete`, since with more budget that call could have another effect and
+//! the value another proof. When the callee leaves more values than its summary
+//! holds, only the answers that nothing else tells are. So a `Proven` answer
+//! never changes with the budget. The answers of a function are formed before
+//! the proof of the registers that its body keeps, which serves only later
+//! callers, so that proof never takes the work that they need.
 //!
 //! A stack position is read during the replay of its point, a position of
 //! the frame only where EBP is `Entry(ESP, c)` there, and its answer then
@@ -61,8 +62,8 @@ use crate::Va;
 use crate::abi::{BodyReader, ConstructorFrame, EffectCache, Owed, constructor_frame};
 use crate::analysis::FlowTables;
 use crate::cfg::{
-    CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowFailure, FlowKey, FlowOptions,
-    FlowStatus, FrameKind, WorkKind, search_work as searched,
+    CallRef, CfgBudget, CfgError, CfgResource, CfgStop, Flow, FlowCache, FlowFailure, FlowKey,
+    FlowOptions, FlowStatus, FrameKind, WorkKind, search_work as searched,
 };
 use crate::dataflow::frame::LocalStats;
 pub(crate) use crate::dataflow::points::Buffers;
@@ -699,8 +700,11 @@ pub(crate) fn analyse(
             };
             let formed = form(budget, placed, solution)?;
             let reader = observer.reader.as_ref();
-            if formed.is_ok() && reader.is_some_and(BodyReader::needs_dataflow) {
-                let proof = dataflow::kept_in_program(budget, flow, program, solution);
+            if formed.is_ok()
+                && let Some(reader) = reader.filter(|reader| reader.needs_dataflow())
+            {
+                let leaves = reader.leaves();
+                let proof = dataflow::kept_in_program(budget, flow, program, solution, leaves);
                 observer.proof = Some(proof);
             }
             Ok(Ok(formed))
@@ -1015,6 +1019,10 @@ impl<'b> Placed<'b> {
     }
 }
 
+/// Why a value is not known when a ceiling left out some of what a callee leaves
+/// ([`crate::dataflow::Left::is_cut`]).
+const CUT: Exhaustion = Exhaustion::Cfg(CfgResource::Dataflow);
+
 /// The answers of `queries` from the states at the located points and the
 /// positions read there, each paid before it is formed. A refusal takes
 /// back the answers of the function already formed.
@@ -1034,6 +1042,10 @@ fn points_into(
     } = points;
     let program = solution.program();
     let start = out.len();
+    if let Err(stop) = cfg.charge_work(solution.summaries().len() as u64, WorkKind::Query) {
+        return Ok(Err(Exhaustion::Cfg(stop.resource())));
+    }
+    let cut = solution.summaries().iter().any(|one| one.left.is_cut());
     let mut next_read = 0usize;
     for query in queries {
         let at = vas
@@ -1105,6 +1117,9 @@ fn points_into(
             return Ok(Err(Exhaustion::Cfg(stop.resource())));
         }
         let answer = match present(value, &atoms[..count], ebp, extra, resolve) {
+            Some((Value::Top(TopCause::Any), _)) if cut => {
+                without(query, Evidence::Incomplete(CUT))
+            }
             Some((found, hypotheses)) => {
                 ValueAnswer::proven(found, hypotheses, registers.reach_hypotheses())
                     .supposing(program)

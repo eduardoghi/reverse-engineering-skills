@@ -189,7 +189,7 @@ pub(super) fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usiz
             partial: 0,
             conditional: 0,
             untracked: below(random, 3) == 0,
-            flags: false,
+            also: transfer::Also::Nothing,
             incomplete: below(random, 20) == 0,
             adds: [0, 5, -4][below(random, 3) as usize],
             load: (below(random, 2) == 0).then(|| {

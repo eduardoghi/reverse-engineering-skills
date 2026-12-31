@@ -10,7 +10,7 @@ use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, U
 use bpl_xref::claim::Weakness;
 use bpl_xref::dataflow::{
     DataflowOptions, DegradeCause, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Hypothesis,
-    HypothesisSet, Kind, OriginKind, Value as DataflowValue, VisitOrder,
+    HypothesisSet, Kind, MOST_LEFT, OriginKind, Value as DataflowValue, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::values::{
@@ -2234,11 +2234,11 @@ fn a_pop_after_a_callee_that_reserves_stack_does_not_take_the_word_pushed_before
     }
 }
 
-/// A local routine that writes by the EBP it receives changes the positions of its caller, on
-/// one path as on all, and so does one that reads the EBP that its own frame saved. Any other
-/// one with a frame of its own keeps them under the convention, and so does
-/// one that leaves the received EBP to a routine that it calls, which no reading of its body
-/// alone shows.
+/// A local routine that writes by the EBP it receives changes the positions of its caller, and the
+/// one that it leaves with a number on every path has that number. So does one that reads the EBP
+/// that its own frame saved. Any other one with a frame of its own keeps them under the convention,
+/// and so does one that leaves the received EBP to a routine that it calls, which no reading of its
+/// body alone shows.
 #[test]
 fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its_caller() {
     const DEEP: u32 = 0x1300;
@@ -2255,12 +2255,12 @@ fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its
         0x55, 0x8b, 0xec, 0x8b, 0x45, 0, 0xc7, 0x40, 0xfc, 2, 0, 0, 0, 0x5d, 0xc3,
     ];
     let passes = [call(LEAF, DEEP), vec![0xc3]].concat();
-    for (name, body, kept) in [
-        ("writes", writes, false),
-        ("writes on one path", &branch, false),
-        ("frame of its own", &own, true),
-        ("by the one that its frame saved", &saved, false),
-        ("passes it on", &passes, true),
+    for (name, body, expected) in [
+        ("writes", writes, Value::Const(2)),
+        ("writes on one path", &branch, Value::Top(TopCause::Any)),
+        ("frame of its own", &own, Value::Const(1)),
+        ("by the one that its frame saved", &saved, Value::Const(2)),
+        ("passes it on", &passes, Value::Const(1)),
     ] {
         let mut pe = Pe::new();
         pe.export("@Unit@Caller$qqrv", CALLER);
@@ -2285,14 +2285,103 @@ fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its
                 reg(CALLER, after, EBX),
             ],
         );
-        let expected = if kept {
-            Value::Const(1)
-        } else {
-            Value::Top(TopCause::Any)
-        };
         assert_eq!(value(&found[0]), expected, "{name}");
         // the body does not write EBX
         assert_eq!(value(&found[1]), Value::Const(1), "{name}");
+    }
+}
+
+/// A callee that writes over its argument and removes it leaves nothing there for its caller.
+#[test]
+fn an_argument_that_the_callee_removes_has_no_value_after_the_call() {
+    for (pops, kept) in [(0, true), (4, false)] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push ebp; mov ebp, esp; push 1
+        pe.code(CALLER, &[0x55, 0x8b, 0xec, 0x6a, 1]);
+        let site = CALLER + 5;
+        pe.code(site, &call(site, LEAF));
+        // mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
+        pe.code(site + 5, &[0x8b, 0x45, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3]);
+        // mov dword [esp+4], 5; ret pops
+        pe.code(LEAF, &[0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0xc2, pops, 0]);
+        let after = Point::Before(va(site + 8));
+        let eax = Location::Reg(EAX);
+        let found = full(&pe.build(), &[query(CALLER, after, eax)]);
+        assert_eq!(
+            value(&found[0]) == Value::Const(5),
+            kept,
+            "{pops} {found:?}"
+        );
+        assert_ne!(value(&found[0]), Value::Const(1), "{pops}");
+    }
+}
+
+/// A number that a callee leaves over part of a position is not the value of the position.
+#[test]
+fn a_number_over_part_of_a_position_leaves_it_without_a_value() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Caller$qqrv", CALLER);
+    // push ebp; mov ebp, esp; push 1; push 1
+    pe.code(CALLER, &[0x55, 0x8b, 0xec, 0x6a, 1, 0x6a, 1]);
+    let site = CALLER + 7;
+    pe.code(site, &call(site, LEAF));
+    // mov esp, ebp; pop ebp; ret
+    pe.code(site + 5, &[0x8b, 0xe5, 0x5d, 0xc3]);
+    // mov dword [esp+6], 5; ret
+    pe.code(LEAF, &[0xc7, 0x44, 0x24, 6, 5, 0, 0, 0, 0xc3]);
+    let after = Point::Before(va(site + 5));
+    for at in [-4, -8] {
+        let found = full(&pe.build(), &[query(CALLER, after, Location::Frame(at))]);
+        assert!(
+            !matches!(value(&found[0]), Value::Const(_)),
+            "{at} {found:?}"
+        );
+    }
+}
+
+/// A callee that leaves more values in the frame of its caller than its summary holds may have
+/// left one in any position, so one that is not known there is not known because of that ceiling.
+#[test]
+fn a_value_that_the_summary_of_a_callee_may_leave_out_is_incomplete() {
+    for (count, cut) in [(MOST_LEFT, false), (MOST_LEFT + 1, true)] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push ebp; mov ebp, esp; push ecx; mov dword [ebp-4], 1
+        pe.code(
+            CALLER,
+            &[0x55, 0x8b, 0xec, 0x51, 0xc7, 0x45, 0xfc, 1, 0, 0, 0],
+        );
+        let site = CALLER + 11;
+        pe.code(site, &call(site, LEAF));
+        // mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
+        pe.code(site + 5, &[0x8b, 0x45, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3]);
+        // mov dword [esp+at], 5 for each position above the frame of the caller, and ret
+        let mut body = Vec::new();
+        for at in 0..count as u32 {
+            body.extend([0xc7, 0x84, 0x24]);
+            body.extend([0x10 + 4 * at, 5].map(u32::to_le_bytes).concat());
+        }
+        body.push(0xc3);
+        pe.code(LEAF, &body);
+        let after = Point::Before(va(site + 5));
+        let found = full(
+            &pe.build(),
+            &[
+                query(CALLER, after, Location::Frame(-4)),
+                reg(CALLER, after, ESP),
+            ],
+        );
+        if cut {
+            let cause = Exhaustion::Cfg(CfgResource::Dataflow);
+            assert_eq!(found[0].evidence(), Evidence::Incomplete(cause));
+        } else {
+            assert_eq!(value(&found[0]), Value::Const(1));
+        }
+        assert!(matches!(
+            value(&found[1]),
+            Value::FrameAddr { .. } | Value::Entry { .. }
+        ));
     }
 }
 

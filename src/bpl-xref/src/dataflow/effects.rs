@@ -11,6 +11,7 @@
 
 use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::left::Left;
 use crate::cfg::{CallRef, ExceptionFrame, Flow};
 use crate::x86::GprMask;
 
@@ -101,6 +102,12 @@ pub struct CallSummary {
     /// What the proof of the registers that the body of the callee keeps rests on besides the
     /// convention ([`Hypothesis::PrivateFrame`]).
     pub proof: HypothesisSet,
+    /// What the callee leaves for certain in what it receives.
+    pub left: Left,
+    /// The callee may leave ESP over the frame of its caller, since its body calls nothing and
+    /// does not show where its returns find it. Then nothing is supposed of where the caller
+    /// writes by the stack after the call.
+    pub moves_stack: bool,
 }
 
 impl CallSummary {
@@ -167,6 +174,8 @@ impl ConservativeEffects {
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
+        left: Left::NOTHING,
+        moves_stack: false,
     };
 }
 
@@ -189,4 +198,6 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     stack_hypotheses: HypothesisSet::EMPTY,
     caller_frame: false,
     proof: HypothesisSet::EMPTY,
+    left: Left::NOTHING,
+    moves_stack: false,
 };

@@ -100,6 +100,8 @@ fn a_local_written_after_a_store_under_a_hypothesis_drops_that_hypothesis() {
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
+        left: crate::dataflow::Left::NOTHING,
+        moves_stack: false,
     };
     same_in_every_order(
         [

@@ -1045,7 +1045,8 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
     let before = cfg.session_work();
     let answers = ask(&mut session, &indexed, &mut cache, &mut cfg, &queries);
     let total = cfg.session_work() - before;
-    let mut expected = 0;
+    // the look at what the callee of the only call leaves
+    let mut expected = 1;
     let mut proven = 0;
     for (query, answer) in queries.iter().zip(&answers) {
         let Some(value) = answer.assert() else {

@@ -66,6 +66,7 @@ mod domain;
 mod effects;
 pub(crate) mod frame;
 mod hypotheses;
+mod left;
 pub(crate) mod points;
 mod replaced;
 mod solve;
@@ -93,6 +94,7 @@ pub use effects::{
     CallEffects, CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta,
 };
 pub use hypotheses::{Hypothesis, HypothesisSet};
+pub use left::{Left, MOST_LEFT, Received, Write};
 pub use solve::{Counts, PhaseCounts, STATE_HEIGHT, StackCheck, VisitOrder, state_height};
 pub use state::{MAX_KEYS, State, StateView};
 
@@ -272,6 +274,8 @@ pub struct Solution {
     program: ProgramSet,
     states: Vec<State>,
     summaries: Vec<CallSummary>,
+    /// Whether some callee leaves values in what it received ([`Left`]).
+    leaves: bool,
     keys: Vec<i32>,
     sets: Sets,
     hypotheses: HypothesisSet,
@@ -362,6 +366,10 @@ impl Solution {
     /// The sets that the values of the solution name.
     pub fn sets(&self) -> &Sets {
         &self.sets
+    }
+
+    pub(crate) fn summaries(&self) -> &[CallSummary] {
+        &self.summaries
     }
 
     /// The summary of the call at `index` of `Flow::calls`, the effect that
@@ -798,6 +806,8 @@ pub struct KeptAtReturns {
     /// from the entry, by the rules of `replaced`, bit `n` for the register `n`
     /// of `kept`.
     pub replaced: u8,
+    /// What every reached return leaves for certain, when it was asked.
+    pub left: Left,
     /// The hypotheses under which every reached normal return finds its
     /// return address where the call left it, `None` when ESP may be
     /// elsewhere.
@@ -817,6 +827,7 @@ pub(crate) fn kept_at_returns(
     budget: &mut CfgBudget<'_>,
     image: &PeView<'_>,
     flow: &Flow,
+    leaves: bool,
 ) -> Result<Result<Option<KeptAtReturns>, Exhaustion>, CfgError> {
     let (result, replay) = analyse_with(
         budget,
@@ -837,6 +848,7 @@ pub(crate) fn kept_at_returns(
                 &solution.keys,
                 &solution.sets,
                 &solution.summaries,
+                leaves,
             )
         },
     )?;
@@ -873,6 +885,7 @@ pub(crate) fn kept_in_program(
     flow: &Flow,
     program: &Program,
     solution: &Solution,
+    leaves: bool,
 ) -> Result<Option<KeptAtReturns>, Exhaustion> {
     let calls = solution.summaries.len();
     let handlers = program.blocks.iter().any(|block| block.saves_ebp.is_some());
@@ -890,6 +903,7 @@ pub(crate) fn kept_in_program(
             &solution.keys,
             &solution.sets,
             &solution.summaries,
+            leaves,
         )
         .map(Some);
     }
@@ -945,6 +959,7 @@ pub(crate) fn kept_in_program(
             &fixpoint.keys,
             &sets,
             &summaries,
+            leaves,
         )
         .map(Some)
     })();
@@ -964,7 +979,7 @@ fn nothing_kept(cause: DegradeCause) -> Option<KeptAtReturns> {
 /// The registers that every reached normal return of `program` gives back,
 /// and the ones that they replace, from the entry states of its fixed point.
 /// The replay of each block that returns is charged as dataflow work before it
-/// runs.
+/// runs. `leaves` asks what the program leaves too.
 fn returns_kept(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -972,11 +987,13 @@ fn returns_kept(
     keys: &[i32],
     sets: &Sets,
     summaries: &[CallSummary],
+    leaves: bool,
 ) -> Result<KeptAtReturns, Exhaustion> {
     let mut out = KeptAtReturns {
         reached: 0,
         kept: [Some(HypothesisSet::EMPTY); 4],
         replaced: 0,
+        left: Left::NOTHING,
         stack: Some(HypothesisSet::EMPTY),
         elsewhere: false,
     };
@@ -1028,6 +1045,9 @@ fn returns_kept(
         }
     }
     out.replaced = replaced.finish(budget, program, states, keys, sets, summaries)?;
+    if leaves && out.reached != 0 {
+        out.left = left::left(budget, program, states, keys, sets, summaries)?;
+    }
     Ok(out)
 }
 
@@ -1191,6 +1211,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
         .iter()
         .filter(|state| state.reached() && state.needs_return())
         .count() as u64;
+    let leaves = summaries.iter().any(|one| !one.left.is_empty());
     let solution = Solution {
         key: flow.key,
         exact: cause.is_none(),
@@ -1200,6 +1221,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
         }),
         states,
         summaries,
+        leaves,
         keys,
         sets,
         hypotheses,

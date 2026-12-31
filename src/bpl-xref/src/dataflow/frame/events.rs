@@ -41,6 +41,7 @@ use crate::dataflow::domain::{
 };
 use crate::dataflow::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
 use crate::dataflow::hypotheses::HypothesisSet;
+use crate::dataflow::left;
 use crate::dataflow::solve::{Meter, Program, STEP_WORK, charge};
 use crate::dataflow::state::{Keys, State, list_bytes, search_work, spend};
 use crate::dataflow::transfer::{
@@ -159,6 +160,9 @@ pub(crate) enum EventKind {
         esp: Option<i32>,
         pops: Option<u16>,
         caller_frame: bool,
+        /// The callee leaves values in places that a ceiling left out of its summary
+        /// ([`crate::dataflow::left::Reached::cut`]).
+        cut: bool,
     },
     /// Other code gets the control and may read and write anything.
     Handover,
@@ -347,10 +351,11 @@ pub(crate) fn most(op: &Op, summaries: &[CallSummary]) -> usize {
         Op::PopAll { .. } => 9,
         Op::Call { summary } => {
             let summary = summaries.get(summary as usize).unwrap_or(&UNKNOWN_CALL);
-            match summary.stack {
+            let call = match summary.stack {
                 StackDelta::LinksFrame => 7,
                 StackDelta::CalleePops(_) | StackDelta::Unknown => 5,
-            }
+            };
+            call + summary.left.writes().len()
         }
     }
 }
@@ -474,7 +479,7 @@ pub(crate) fn read(
                 reader.operation(&state, op, note, site, &mut cx)?;
                 reader.follow(&state, op, note);
                 let before = state.reg(ESP);
-                let by = mover(&state, op);
+                let by = mover(&state, op, cx.summaries);
                 transfer::apply(&mut state, op, site, &mut cx)?;
                 reader.stack(before, state.reg(ESP), by);
             }
@@ -559,7 +564,7 @@ fn full(reg: Gpr) -> View {
 }
 
 /// How `op` moves ESP, `None` when it does not write it.
-fn mover(state: &State, op: &Op) -> Option<Mover> {
+fn mover(state: &State, op: &Op, summaries: &[CallSummary]) -> Option<Mover> {
     let esp = full(ESP);
     let handover = matches!(
         op,
@@ -605,6 +610,13 @@ fn mover(state: &State, op: &Op) -> Option<Mover> {
             src: Src::Reg(from),
             ..
         } if from == full(EBP) => Mover::Frame,
+        Op::Call { summary }
+            if summaries
+                .get(summary as usize)
+                .is_some_and(|summary| summary.moves_stack) =>
+        {
+            Mover::Other
+        }
         Op::Call { .. } => Mover::Call,
         _ => Mover::Other,
     })
@@ -950,6 +962,7 @@ impl Reader<'_> {
                     self.exit_of(state, Way::Callee(reg), Src::Reg(full(reg)), site, cx)?;
                 }
                 let esp = state.reg(ESP);
+                let left = left::written(state, summary, cx.keys, cx.pay)?;
                 self.emit(
                     esp.hypotheses().union(summary.stack_hypotheses),
                     EventKind::Call {
@@ -959,8 +972,13 @@ impl Reader<'_> {
                             StackDelta::Unknown | StackDelta::LinksFrame => None,
                         },
                         caller_frame: summary.caller_frame,
+                        cut: left.cut,
                     },
                 );
+                for one in left.writes.into_iter().flatten() {
+                    let (at, none) = (Spot::At(one.at), HypothesisSet::EMPTY);
+                    self.write(at, 4, Written::Changed, false, state, none);
+                }
                 if summary.stack == StackDelta::LinksFrame {
                     let sets = cx.arena.sets();
                     self.push(state, 0, CONSTRUCTOR_RECORD, Written::Changed, sets);

@@ -10,6 +10,8 @@
 //! | the function writes some of its bytes, or may | [`LocalSite::Touched`] |
 //! | ESP goes up to a known place above it | [`LocalSite::Touched`] |
 //! | a push or a call with an unknown ESP | stays, with `StackBelowLocals`, unless the function gave its space back |
+//! | a call whose callee leaves a known value there | [`LocalSite::Left`] |
+//! | a call whose callee leaves more than its summary holds | [`LocalSite::Cut`] |
 //! | a write through an address that is not of the frame, or a call | [`LocalSite::Touched`] when exposed, and otherwise stays, with `PrivateLocals` |
 //! | a call, after a push wrote it | [`LocalSite::Touched`], since it may be an argument |
 //! | a handler starts | [`LocalSite::HandlerEntry`] |
@@ -74,6 +76,11 @@ pub(crate) enum LocalSite {
     HandlerEntry(Va),
     /// The instruction at the address wrote the four bytes.
     Stored(Va, StoredFrom),
+    /// The callee of the call at the address left another value there ([`crate::dataflow::left`]).
+    Left(Va),
+    /// The callee of the call at the address may have changed it, in a place that a ceiling left out
+    /// of its summary.
+    Cut(Va),
     /// The instruction at the address may have changed some of them.
     Touched(Va),
 }
@@ -398,31 +405,43 @@ impl<'a> Frame<'a> {
             }
             Some(place) => {
                 let op = (place - blocks.len()) as u32;
-                match self.stored(op, position).filter(|_| id & STORED != 0) {
-                    Some(from) => LocalSite::Stored(self.va(op), from),
-                    None => LocalSite::Touched(self.va(op)),
-                }
+                self.change(op, position, id & STORED != 0)
             }
         }
     }
 
-    /// From where `op` writes the four bytes of `position`.
-    fn stored(&self, op: u32, position: i32) -> Option<StoredFrom> {
-        let events = self.code.events.of_op(op).iter().rev();
-        events.map(|event| event.kind).find_map(|kind| match kind {
-            EventKind::Write {
-                spot: Spot::At(at),
-                size: 4,
-                value,
-                ..
-            } if at == position => match value {
-                Written::Register(reg) => Some(StoredFrom::Register(reg)),
-                Written::Constant(value) => Some(StoredFrom::Constant(value)),
-                Written::Loaded => Some(StoredFrom::Memory),
-                Written::Changed => None,
-            },
-            _ => None,
-        })
+    /// What `op` does to the four bytes of `position`, which it writes whole from one place only when
+    /// `stored`.
+    fn change(&self, op: u32, position: i32, stored: bool) -> LocalSite {
+        let at = self.va(op);
+        let calls = matches!(self.code.program.ops[op as usize], Op::Call { .. });
+        let mut site = LocalSite::Touched(at);
+        for event in self.code.events.of_op(op).iter().rev() {
+            match event.kind {
+                EventKind::Write {
+                    spot: Spot::At(written),
+                    size: 4,
+                    value,
+                    ..
+                } if written == position => {
+                    let from = match value {
+                        Written::Register(reg) => StoredFrom::Register(reg),
+                        Written::Constant(value) => StoredFrom::Constant(value),
+                        Written::Loaded => StoredFrom::Memory,
+                        Written::Changed if calls => return LocalSite::Left(at),
+                        Written::Changed => return site,
+                    };
+                    return if stored {
+                        LocalSite::Stored(at, from)
+                    } else {
+                        site
+                    };
+                }
+                EventKind::Call { cut: true, .. } => site = LocalSite::Cut(at),
+                _ => {}
+            }
+        }
+        site
     }
 
     /// The position whose four bytes `op` reads.
@@ -574,7 +593,8 @@ impl Point<'_> {
             EventKind::Handover
             | EventKind::Call {
                 caller_frame: true, ..
-            } => Change::Define(0, own),
+            }
+            | EventKind::Call { cut: true, .. } => Change::Define(0, own),
             EventKind::Call { esp, pops, .. } => {
                 let stack = match (esp.map(i64::from), pops) {
                     (Some(esp), Some(pops)) => {

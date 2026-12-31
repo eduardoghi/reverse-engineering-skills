@@ -1,0 +1,183 @@
+//! The calls through an object that a function keeps in a place of its frame, after a routine that
+//! leaves a number in the frame of its caller.
+
+use super::places::{ENTER, GIVE, KEEP, LEAVE, TAKE};
+use super::received::Passing;
+use super::*;
+use crate::dataflow::MOST_LEFT;
+
+/// The place of [`KEEP`] from the ESP of the routine that the function calls.
+const KEPT: u32 = 0x1c;
+
+/// The answer of a function that keeps its object, calls the routine of `code` and takes it back,
+/// with how many answers a quota cut.
+fn after(code: &[u8]) -> (Seen, String, u64) {
+    then(code, &[])
+}
+
+/// [`after`], where the function runs `next` after the call.
+fn then(code: &[u8], next: &[Code<'static>]) -> (Seen, String, u64) {
+    around(&[], code, next)
+}
+
+/// [`then`], where the function runs `before` before the call.
+fn around(before: &[Code<'static>], code: &[u8], next: &[Code<'static>]) -> (Seen, String, u64) {
+    let mut made = Passing::new();
+    let (routine, _) = made.unnamed(&[Bytes(code)]);
+    let last = [TAKE, TABLE, BY_EDX, LEAVE];
+    let all = [&[ENTER, KEEP], before, &[Call(routine)], next, &last].concat();
+    let (start, site) = made.unnamed(&all);
+    answer(made, start, site)
+}
+
+/// The answer of the call at `site` of the function at `start`, that receives an object in EAX.
+fn answer(mut made: Passing, start: u32, site: u32) -> (Seen, String, u64) {
+    made.passes(made.app.leaf, start);
+    let file = made.app.package.build();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&file, &mut budget).unwrap();
+    let options = VcallOptions {
+        json: false,
+        ..VcallOptions::default()
+    };
+    let mut out = Vec::new();
+    let sites = [Va(site.into())];
+    let report = run_vcall(&mut out, &[&view], &sites, &options, &mut budget).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    (made.answer(site), text, report.unread.sites)
+}
+
+/// `mov dword [esp+at], value` for each, and `ret`.
+fn stores(all: impl IntoIterator<Item = (u32, u32)>) -> Vec<u8> {
+    let mut code = Vec::new();
+    for (at, value) in all {
+        code.extend([0xc7, 0x84, 0x24]);
+        code.extend([at, value].map(u32::to_le_bytes).concat());
+    }
+    code.push(0xc3);
+    code
+}
+
+/// A routine that leaves a number where its caller keeps the object takes the class away, whatever
+/// the instruction and however the address is told. One that writes elsewhere, or that may leave
+/// what was there, takes nothing.
+#[test]
+fn a_number_that_a_routine_leaves_in_the_frame_of_its_caller_takes_the_class_away() {
+    let own = [
+        // push ebp; mov ebp, esp; mov dword [ebp+20h], 5; pop ebp; ret
+        &[0x55, 0x8b, 0xec, 0xc7, 0x45, 0x20, 5, 0, 0, 0, 0x5d, 0xc3][..],
+        // push ebp; pop eax; mov dword [eax-8], 5; ret
+        &[0x55, 0x58, 0xc7, 0x40, 0xf8, 5, 0, 0, 0, 0xc3],
+        // mov eax, 5; xchg [esp+1Ch], eax; ret
+        &[0xb8, 5, 0, 0, 0, 0x87, 0x44, 0x24, 0x1c, 0xc3],
+        // mov ecx, 1; mov eax, 5; lea edi, [esp+1Ch]; rep stosd; ret
+        &[
+            0xb9, 1, 0, 0, 0, 0xb8, 5, 0, 0, 0, 0x8d, 0x7c, 0x24, 0x1c, 0xf3, 0xab, 0xc3,
+        ],
+    ];
+    // pop ecx; add esp, 1Ch; push 5; sub esp, 18h; push ecx; ret
+    let pushed = [
+        0x59, 0x83, 0xc4, 0x1c, 0x6a, 5, 0x83, 0xec, 0x18, 0x51, 0xc3,
+    ];
+    let whole = stores([(KEPT, 5)]);
+    // One value or the other. test eax, eax; je over the first store and its ret
+    let branch = [&[0x85, 0xc0, 0x74, 12], &whole[..], &stores([(KEPT, 6)])].concat();
+    for code in own
+        .into_iter()
+        .chain([&pushed[..], &whole, &stores([(KEPT, 0)]), &branch])
+    {
+        let (seen, text, cut) = after(code);
+        assert_eq!((seen.level, cut), ("candidate", 0), "{code:02x?}");
+        assert_eq!(seen.missing, ["object-type"]);
+        assert!(text.contains("left another value"), "{text}");
+    }
+    // the answer says what took the class away from a place that the dataflow lost since
+    let (seen, text, _) = then(&whole, &[GIVE, UNKNOWN_CALL]);
+    assert_eq!(seen.level, "candidate");
+    assert!(text.contains("left another value"), "{text}");
+    let near = stores([(KEPT - 4, 5), (KEPT + 4, 5)]);
+    // mov [esp+1Ch], edx; ret, of a value that may be the one that was there
+    let unknown = [0x89, 0x54, 0x24, 0x1c, 0xc3];
+    // mov eax, [esp+1Ch]; mov dword [esp+1Ch], 5; mov [esp+1Ch], eax; ret
+    let back = [
+        &[0x8b, 0x44, 0x24, 0x1c][..],
+        &whole[..11],
+        &[0x89, 0x44, 0x24, 0x1c, 0xc3],
+    ]
+    .concat();
+    // test eax, eax; je over the store, and the ret
+    let maybe = [&[0x85, 0xc0, 0x74, 11], &whole[..]].concat();
+    // mov ecx, 0; mov eax, 5; lea edi, [esp+1Ch]; rep stosd; ret
+    let mut none = own[3].to_vec();
+    none[1] = 0;
+    // mov eax, 5; lea edi, [esp+1Ch]; rep stosd; ret, as many times as ECX says
+    let some = &own[3][5..];
+    for code in [&[0xc3][..], &near, &unknown, &back, &maybe, &none, some] {
+        let (seen, text, cut) = after(code);
+        assert_eq!((seen.level, cut), ("conditional", 0), "{code:02x?}");
+        assert!(!text.contains("left another value"), "{text}");
+    }
+}
+
+/// A routine that calls nothing and leaves ESP where nobody can tell may leave it over the frame of
+/// its caller, where the caller writes next. That takes away only what a write by the stack may
+/// change.
+#[test]
+fn a_routine_that_moves_the_stack_of_its_caller_leaves_nothing_supposed_of_the_next_push() {
+    // pop ecx; sub esp, eax; push ecx; ret
+    let moves = [0x59, 0x2b, 0xe0, 0x51, 0xc3];
+    // push ecx; pop ecx; ret
+    let keeps = [0x51, 0x59, 0xc3];
+    // push 5; add esp, 4
+    let push = [Bytes(&[0x6a, 5, 0x83, 0xc4, 4])];
+    for (code, next, level) in [
+        (&moves[..], &[][..], "conditional"),
+        (&moves, &push, "candidate"),
+        (&keeps, &push, "conditional"),
+    ] {
+        let (seen, text, cut) = then(code, next);
+        assert_eq!((seen.level, cut), (level, 0), "{code:02x?} {text}");
+    }
+}
+
+/// A routine that leaves more values than its summary holds may have left one anywhere, and the
+/// answer says that a ceiling cut it.
+#[test]
+fn an_answer_says_that_the_summary_of_a_callee_is_cut() {
+    let from = |count: usize| {
+        let far = (0..count).map(|at| (KEPT + 4 + 4 * at as u32, 5));
+        after(&stores(far))
+    };
+    let (seen, text, cut) = from(MOST_LEFT);
+    assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
+    // mov dword [edx+at], 5 for each, where EDX is no address of the frame
+    let mut foreign: Vec<u8> = (0..=MOST_LEFT as u8)
+        .flat_map(|at| [0xc7, 0x42, 4 * at, 5, 0, 0, 0])
+        .collect();
+    foreign.push(0xc3);
+    let (seen, text, cut) = after(&foreign);
+    assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
+    for count in [MOST_LEFT + 1, 2 * MOST_LEFT] {
+        let (seen, text, cut) = from(count);
+        assert_eq!(cut, 1, "{text}");
+        assert_ne!(seen.level, "conditional");
+    }
+}
+
+/// A number that a function keeps in its frame costs no second reading when no routine that it
+/// calls leaves any.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_cost_of_a_number_of_the_frame() {
+    let costs = [vec![0xc3], stores([(KEPT, 5)])].map(|code| {
+        let mut made = Passing::new();
+        let (routine, _) = made.unnamed(&[Bytes(&code)]);
+        // mov dword [ebp-8], 5
+        let keep = Bytes(&[0xc7, 0x45, 0xf8, 5, 0, 0, 0]);
+        let all = [ENTER, Call(routine), keep, TAKE, TABLE, BY_EDX, LEAVE];
+        let (_, site) = made.unnamed(&all);
+        let file = made.app.package.build();
+        spent(&[&file], &[site], false, Budget::default().limits()).1
+    });
+    assert_eq!(costs, [22_545, 25_159]);
+}

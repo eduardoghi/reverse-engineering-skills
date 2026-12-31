@@ -93,8 +93,8 @@ use crate::code_index::CodeIndex;
 use crate::dataflow::frame::cleanup::Managed;
 use crate::dataflow::{
     self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
-    DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution,
-    StackDelta,
+    DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Left, Preservation,
+    Solution, StackDelta,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
@@ -152,6 +152,11 @@ pub struct Fields {
     pub caller_frame: Sourced<bool>,
     /// Whether what the body proves rests on [`Hypothesis::PrivateFrame`] (`body::BodyFacts::private`).
     pub private: bool,
+    /// What the body leaves for certain in what it receives (`body::BodyFacts::left`).
+    pub left: Left,
+    /// The body does not show where it leaves ESP and no call of it explains that, and no source
+    /// tells the count.
+    pub moves_stack: bool,
 }
 
 /// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
@@ -170,6 +175,8 @@ impl Fields {
         flow: Sourced::new(CallFlow::MayNotReturn, EffectEvidence::Unknown),
         caller_frame: Sourced::new(false, EffectEvidence::AbiAssumed),
         private: false,
+        left: Left::NOTHING,
+        moves_stack: false,
     };
 
     /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
@@ -203,6 +210,8 @@ impl Fields {
             stack_hypotheses,
             caller_frame: self.caller_frame.value,
             proof,
+            left: self.left,
+            moves_stack: self.moves_stack,
         }
     }
 
@@ -237,6 +246,12 @@ impl Fields {
             flow: same(self.flow, other.flow, CallFlow::MayNotReturn),
             caller_frame: same(self.caller_frame, other.caller_frame, true),
             private: self.private || other.private,
+            left: if self.left == other.left {
+                self.left
+            } else {
+                Left::NOTHING
+            },
+            moves_stack: self.moves_stack || other.moves_stack,
         }
     }
 
@@ -255,6 +270,8 @@ impl Fields {
             && (other.stack.value == StackDelta::Unknown || self.stack == other.stack)
             && (other.flow.value == CallFlow::MayNotReturn || self.flow == other.flow)
             && (other.caller_frame.value || self.caller_frame == other.caller_frame)
+            && (other.left.is_empty() || self.left == other.left)
+            && (other.moves_stack || !self.moves_stack)
     }
 }
 
@@ -289,7 +306,9 @@ pub enum NameInfo {
     Bound,
 }
 
-/// What the body of a local callee gave.
+/// What the body of a local callee gave. Almost every one that is kept has facts, so a box for them
+/// would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BodyInfo {
     /// The target is not code of the image.
@@ -431,7 +450,10 @@ fn count_of_body(facts: &BodyFacts) -> Option<(u16, EffectEvidence)> {
         ReturnStack::Proven => EffectEvidence::BodyProven,
         ReturnStack::UnderAbi => EffectEvidence::BodyUnderAbi,
         ReturnStack::Assumed => EffectEvidence::AbiAssumed,
-        ReturnStack::Unknown | ReturnStack::Conflict | ReturnStack::Elsewhere => return None,
+        ReturnStack::Unknown
+        | ReturnStack::Moved
+        | ReturnStack::Conflict
+        | ReturnStack::Elsewhere => return None,
     };
     facts.pops.map(|pops| (pops, source))
 }
@@ -467,7 +489,8 @@ pub fn combine(
     let body_pops = body.and_then(count_of_body);
     // a name tells the arguments, and nothing of a block that the body moves ESP over
     let moved = body.is_some_and(|facts| {
-        facts.stack == ReturnStack::Unknown && facts.stack_writes == StackWrites::Other
+        matches!(facts.stack, ReturnStack::Unknown | ReturnStack::Moved)
+            && facts.stack_writes == StackWrites::Other
     });
     let unknown = Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown);
     fields.stack = match (body_pops, table_pops, name_pops) {
@@ -489,6 +512,8 @@ pub fn combine(
         ),
         (None, None, _) => unknown,
     };
+    fields.moves_stack =
+        stack == Some(ReturnStack::Moved) && fields.stack.value == StackDelta::Unknown;
     // a count the name does not admit, a range or an exact one, is a conflict with the name
     if let Some(name) = name {
         let admits =
@@ -511,6 +536,7 @@ pub fn combine(
     if body.is_some_and(|facts| facts.caller_frame) {
         fields.caller_frame = Sourced::new(true, EffectEvidence::BodyProven);
     }
+    fields.left = body.map_or(Left::NOTHING, |facts| facts.left);
     let body_unrestored = body.map_or(0, |facts| saved_bits(facts.unrestored));
     if body_unrestored != 0 {
         conflicts |= Conflicts::BODY_REGISTERS;

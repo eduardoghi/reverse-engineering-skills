@@ -94,7 +94,8 @@ pub enum CfgResource {
     /// Nesting of exception frames in one flow (`MAX_FRAME_DEPTH`).
     ExceptionDepth,
     /// Work or state memory of the local dataflow of one flow, whose ceilings
-    /// derive from the size of the flow (`crate::dataflow`).
+    /// derive from the size of the flow (`crate::dataflow`), or the places that
+    /// the summary of a callee holds (`crate::dataflow::MOST_LEFT`).
     Dataflow,
 }
 

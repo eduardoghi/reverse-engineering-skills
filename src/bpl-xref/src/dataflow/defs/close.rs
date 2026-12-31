@@ -22,7 +22,7 @@ use super::{
     handler, operation, step_work,
 };
 use crate::abi::{EffectCache, Target, target_of};
-use crate::cfg::{CallRef, CfgError, Flow, RelocationIndex, search_work};
+use crate::cfg::{CallRef, CfgError, CfgResource, Flow, RelocationIndex, search_work};
 use crate::dataflow::domain::{Arena, EAX, EBP, EDX, ESP, Kind, Part};
 use crate::dataflow::frame::cleanup::{Managed, ManagedType, Managing, TypeAt};
 use crate::dataflow::frame::{Decoded, Few, Leaf, LocalRead, LocalSite, LocalStats, StoredFrom};
@@ -129,6 +129,9 @@ pub enum Unfollowed {
     Lost,
     /// The same, and the quota ended the search for what was stored there.
     Unread(Exhaustion),
+    /// It came from a place of the frame where the callee of the call at the address left another
+    /// value.
+    Left(Va),
     /// It was loaded through an index, a segment or an address of another size, or it is not a
     /// whole dword.
     Address,
@@ -161,7 +164,8 @@ enum Finds {
         values: HypothesisSet,
         reach: HypothesisSet,
     },
-    /// Something that has no definition here, with all that the dataflow says of it.
+    /// Something that has no definition here, with all that the dataflow says of it. A number too,
+    /// when a callee may have left it there.
     Lost(Value),
 }
 
@@ -191,6 +195,8 @@ enum Position {
         reach: HypothesisSet,
         program: ProgramSet,
     },
+    /// What the callee of the call at the address left.
+    Left(Va),
     /// Something else too, or nothing says what.
     Other,
     Stopped(Exhaustion),
@@ -535,6 +541,7 @@ impl Read<'_> {
         for &(at, op) in &lost {
             let origin = match past.positions.find(op, meter)? {
                 Some(Position::Stopped(cause)) => Origin::Unfollowed(Unfollowed::Unread(cause)),
+                Some(Position::Left(at)) => Origin::Unfollowed(Unfollowed::Left(at)),
                 Some(Position::Stored {
                     from,
                     stores,
@@ -762,6 +769,7 @@ impl Read<'_> {
                         let (place, _) = transfer::place(&state, mem, &self.solution.sets);
                         matches!(place, Place::Frame(_)).then_some(Finds::Lost(value))
                     }
+                    Kind::Const(_) if self.solution.leaves => Some(Finds::Lost(value)),
                     _ => None,
                 };
                 if let Some(finds) = finds {
@@ -931,6 +939,10 @@ impl Position {
                     count += 1;
                 }
                 Leaf::Local(LocalSite::Stored(_, StoredFrom::Constant(0))) => nil = true,
+                Leaf::Local(LocalSite::Left(at)) => return Position::Left(at),
+                Leaf::Local(LocalSite::Cut(_)) => {
+                    return Position::Stopped(Exhaustion::Cfg(CfgResource::Dataflow));
+                }
                 Leaf::Local(_) => return Position::Other,
             }
         }

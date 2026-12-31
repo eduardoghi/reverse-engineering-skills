@@ -73,7 +73,7 @@ use crate::cfg::{
     WorkKind, search_work,
 };
 use crate::dataflow::{
-    FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, flow_evidence, kept_at_returns,
+    FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, Left, flow_evidence, kept_at_returns,
 };
 use crate::locate::Exhaustion;
 use crate::semantics::ops::may_keep_destination;
@@ -114,10 +114,13 @@ pub enum ReturnStack {
     /// follow the convention, also when a loop or two paths that meet left it unknown before a
     /// call.
     Assumed,
-    /// The body moves it by an amount that is not known, or it makes no call and the dataflow
-    /// does not show where it is, though each instruction tells its amount.
+    /// The body moves it by an amount that is not known and makes a call, or where it is rests on
+    /// more than the convention.
     #[default]
     Unknown,
+    /// The body makes no call and the dataflow, which follows all of it, does not show where it
+    /// is.
+    Moved,
     /// Two paths of the body leave it at known places that differ, or one leaves it elsewhere.
     Conflict,
     /// A `ret` finds a known address that is not the one of the call, and so it goes to another
@@ -174,6 +177,13 @@ pub struct BodyFacts {
     /// Some path from the entry reads the EBP of the caller other than to save it, before the
     /// body sets EBP or from the word of its own frame that saved it.
     pub caller_frame: bool,
+    /// The body has an `enter`, after which the dataflow does not follow ESP.
+    pub enters: bool,
+    /// The body writes through a register or may push above its return address, so `left` was
+    /// searched for.
+    pub leaves: bool,
+    /// The values that every reached normal return leaves for certain by what the body received.
+    pub left: Left,
     pub instructions: u64,
 }
 
@@ -248,7 +258,7 @@ pub(crate) fn prove_kept(
     facts: BodyFacts,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     let found = match plan(flow, &facts) {
-        Plan::Dataflow => match kept_at_returns(budget, image, flow)? {
+        Plan::Dataflow => match kept_at_returns(budget, image, flow, facts.leaves)? {
             Ok(found) => found,
             Err(exhaustion) => return Ok(Err(BodyRefusal::Exhausted(exhaustion))),
         },
@@ -306,9 +316,11 @@ pub(crate) fn with_proof(
                 Some(hypotheses) if hypotheses.is_empty() => ReturnStack::Proven,
                 Some(hypotheses) if hypotheses.is_subset(convention) => ReturnStack::UnderAbi,
                 Some(_) => ReturnStack::Unknown,
-                None => unproven,
+                None if calls || facts.enters => unproven,
+                None => ReturnStack::Moved,
             };
-            if facts.stack == ReturnStack::Unknown {
+            facts.left = found.left;
+            if matches!(facts.stack, ReturnStack::Unknown | ReturnStack::Moved) {
                 // The `ret` may leave by another stack, as the switch of a fiber does. Then the
                 // caller goes on when other code comes back, which may give it what this saved.
                 facts.unrestored = facts.unread;
@@ -351,25 +363,15 @@ pub(crate) enum Plan {
 pub(crate) fn plan(flow: &Flow, facts: &BodyFacts) -> Plan {
     plan_of(
         flow,
-        facts.returns,
-        facts.tails,
-        facts.other_exits,
+        facts,
         facts.incomplete_accesses,
         facts.written.0,
-        facts.stack_writes,
+        facts.leaves,
     )
 }
 
-fn plan_of(
-    flow: &Flow,
-    returns: u32,
-    tails: u32,
-    other_exits: u32,
-    incomplete: u32,
-    written: u16,
-    stack: StackWrites,
-) -> Plan {
-    if returns == 0 || tails != 0 || other_exits != 0 || incomplete != 0 {
+fn plan_of(flow: &Flow, facts: &BodyFacts, incomplete: u32, written: u16, leaves: bool) -> Plan {
+    if facts.returns == 0 || facts.tails != 0 || facts.other_exits != 0 || incomplete != 0 {
         return Plan::Nothing;
     }
     let mut saved = GprMask::default();
@@ -377,7 +379,8 @@ fn plan_of(
         saved.insert(register);
     }
     let handlers = has_handlers(flow);
-    if written & saved.0 == 0 && stack == StackWrites::None && !handlers {
+    let plain = facts.stack_writes == StackWrites::None && !handlers && !leaves;
+    if written & saved.0 == 0 && plain {
         // only the calls may change them
         let none = GprMask::default();
         return if flow.calls.is_empty() {
@@ -531,6 +534,16 @@ pub(crate) struct BodyReader<'f> {
     to_frame: bool,
     /// The body gives EBP a value that is neither its frame nor a word of its stack.
     ebp_as_data: bool,
+    /// Whether an instruction puts a number in memory, or a register, through a register.
+    writes: [bool; 2],
+    /// Whether an instruction gives a number to a register or to the stack.
+    numbers: bool,
+    /// Bytes that the instructions of the block moved ESP up by so far, from the last address that
+    /// EBP gave it if any. The calls do not count, since nothing that a body writes after one is
+    /// certain.
+    raised: i32,
+    /// Whether a push may write above the return address.
+    pushes_above: bool,
     /// Blocks read to their end.
     done: usize,
     /// What each block does with EBP, empty when a quota refused its memory.
@@ -580,6 +593,10 @@ impl<'f> BodyReader<'f> {
             last: None,
             to_frame: false,
             ebp_as_data: false,
+            writes: [false; 2],
+            numbers: false,
+            raised: 0,
+            pushes_above: false,
             done: 0,
             frames,
             ends: [0; STARTS.len()],
@@ -602,6 +619,7 @@ impl<'f> BodyReader<'f> {
             self.block = at;
             self.seen = 0;
             self.last = None;
+            self.raised = 0;
         }
         let (writes, restores) = saved_writes(instruction);
         self.read |= saved_reads(instruction);
@@ -609,8 +627,20 @@ impl<'f> BodyReader<'f> {
         self.written |= writes;
         self.restorable |= restores;
         self.facts.stack_writes = self.facts.stack_writes.max(stack_writes(instruction));
+        self.facts.enters |= instruction.mnemonic == Mnemonic::Enter;
         self.to_frame |= sets_stack_by_ebp(instruction);
         self.ebp_as_data |= sets_ebp_as_data(instruction);
+        if let Some(number) = writes_through(instruction) {
+            self.writes[usize::from(!number)] = true;
+        }
+        self.numbers |= gives_a_number(instruction);
+        // ESP only gets above the entry when some block raises it more than it lowers it.
+        let pushes = matches!(
+            instruction.mnemonic,
+            Mnemonic::Push | Mnemonic::Pushad | Mnemonic::Pushfd
+        );
+        self.pushes_above |= pushes && self.raised > 0;
+        self.raised = raised(self.raised, instruction);
         if let Ok(frames) = &mut self.frames {
             for frame in &mut frames[at].after {
                 *frame = frame.step(instruction);
@@ -624,6 +654,7 @@ impl<'f> BodyReader<'f> {
         self.seen += 1;
         let block = &self.flow.blocks[at];
         if self.seen == u32::from(block.instruction_count) {
+            self.pushes_above |= block.edge_count > 0 && self.raised > 0;
             if let Ok(frames) = &self.frames {
                 for (ends, frame) in self.ends.iter_mut().zip(frames[at].after) {
                     if block.edge_count > 0 || frame == Frame::Used {
@@ -671,13 +702,18 @@ impl<'f> BodyReader<'f> {
         self.complete()
             && plan_of(
                 self.flow,
-                self.facts.returns,
-                self.facts.tails,
-                self.facts.other_exits,
+                &self.facts,
                 self.incomplete,
                 self.written,
-                self.facts.stack_writes,
+                self.leaves(),
             ) == Plan::Dataflow
+    }
+
+    /// Whether the body may leave a known value in what it received.
+    pub(crate) fn leaves(&self) -> bool {
+        let [number, register] = self.writes;
+        let pushes = self.pushes_above || self.facts.stack_writes == StackWrites::Other;
+        number || (register || pushes) && self.numbers
     }
 
     /// Whether every block of the flow was read to its end.
@@ -718,6 +754,7 @@ impl<'f> BodyReader<'f> {
         if self.done != self.flow.blocks.len() {
             return Err(CfgError::Internal("a body read before its end"));
         }
+        self.facts.leaves = self.leaves();
         let facts = &mut self.facts;
         facts.ret_pops = self.pops.filter(|_| !facts.pops_conflict);
         // another exit may leave with another count
@@ -864,6 +901,31 @@ fn is_position(operand: Option<OperandKind>, register: Register) -> bool {
     )
 }
 
+/// How far up ESP is after `instruction`, given where it was before. Only what
+/// [`StackWrites::Counted`] tells counts.
+fn raised(before: i32, instruction: &Instruction) -> i32 {
+    use Mnemonic as M;
+    if sets_stack_by_ebp(instruction) {
+        return 0;
+    }
+    let operand = |at: usize| instruction.operands().get(at).map(|operand| operand.kind);
+    let esp = operand(0) == Some(OperandKind::Register(Register::ESP));
+    before.saturating_add(match (instruction.mnemonic, operand(1)) {
+        (M::Push | M::Pushfd | M::Enter, _) => -4,
+        (M::Pushad, _) => -32,
+        (M::Pop | M::Popfd, _) => 4,
+        (M::Popad, _) => 32,
+        (M::Inc, _) if esp => 1,
+        (M::Dec, _) if esp => -1,
+        (M::Add, Some(OperandKind::Immediate { value, .. })) if esp => value as i32,
+        (M::Sub, Some(OperandKind::Immediate { value, .. })) if esp => {
+            (value as i32).saturating_neg()
+        }
+        (M::Lea, Some(OperandKind::Memory(memory))) if esp => memory.displacement as i32,
+        _ => 0,
+    })
+}
+
 /// Whether `instruction` gives ESP the value of EBP, or a constant distance of it.
 fn sets_stack_by_ebp(instruction: &Instruction) -> bool {
     let operand = |at: usize| instruction.operands().get(at).map(|operand| operand.kind);
@@ -953,6 +1015,36 @@ fn is_tail(flow: &Flow, start: u32, len: u16) -> bool {
 fn is_described(instruction: &Instruction) -> bool {
     instruction.lists_its_changes()
         || matches!(instruction.mnemonic, Mnemonic::Pushad | Mnemonic::Popad)
+}
+
+/// Whether `instruction` puts a number in memory, when it puts there that or a register, through a
+/// register.
+fn writes_through(instruction: &Instruction) -> Option<bool> {
+    use Mnemonic as M;
+    let writes = matches!(instruction.mnemonic, M::Mov | M::Xchg | M::Stosd)
+        && instruction.operands().iter().any(|operand| {
+            matches!(operand.kind, OperandKind::Memory(memory)
+                if memory.base != Register::None && operand.access != OpAccess::Read)
+        });
+    writes.then(|| has_immediate(instruction))
+}
+
+fn has_immediate(instruction: &Instruction) -> bool {
+    let mut operands = instruction.operands().iter();
+    operands.any(|operand| matches!(operand.kind, OperandKind::Immediate { .. }))
+}
+
+/// Whether `instruction` gives a number to a register or to the stack, by an immediate, as the zero
+/// of `xor eax, eax` or as an address without registers.
+fn gives_a_number(instruction: &Instruction) -> bool {
+    use Mnemonic as M;
+    match (instruction.mnemonic, instruction.operands()) {
+        (M::Xor | M::Sub, [one, other]) if one.kind == other.kind => true,
+        (M::Lea, [_, address]) => matches!(address.kind, OperandKind::Memory(memory)
+            if memory.base == Register::None && memory.index == Register::None),
+        (M::Mov | M::Push | M::And, _) => has_immediate(instruction),
+        _ => false,
+    }
 }
 
 fn ret_immediate(instruction: &Instruction) -> u16 {

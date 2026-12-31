@@ -919,42 +919,45 @@ and may not return.
   routines called and the body itself follow the convention, also when a loop or two paths that meet
   left ESP unknown before a call. A body without calls gives no count when the dataflow does not
   show where its `ret` find ESP, even if each instruction tells its amount, as in a loop that
-  reserves a large frame page by page. One that moves ESP by a value, such as `sub esp, eax` with no
-  frame to restore it, gives no count, and its name gives none either, since it may reserve a block
-  of the stack for its caller, as `StackAlloc` of the `Grids` unit does. One that leaves ESP at
-  another known place, or whose `ret` finds a known address that is not the one of the call
-  (`ReturnStack::Elsewhere`), contradicts the table and the name too. The body proves `NoReturn`
-  only when it has no `ret`, tail, unresolved call or other exit. A callee-saved register it writes
-  while it cannot give the entry value back (no load or `pop` writes it, or nothing in the body
-  reads it) is destroyed. The body may write it on some paths only, so its old value stays possible
-  after the call. A read and a reload prove no restore. They deny one only when nothing that goes
-  into what each reached `ret` has in the register can bring its old value, as when the body saves
-  it and then loads another one, and the register is destroyed then too. A load from memory out of
-  the frame of the body is taken as another value, although the caller may have left the old one
-  there before the call, which is not seen. The register stays under the convention when the body
-  may choose what it leaves there by the old value, as in `cmp ebx, 5` before a `cmovne` or a `jne`,
-  unless it only chooses from where to load and does not write there, when the old value may choose
-  where the body writes and it then loads what it leaves, when the body may have put it there
-  itself, when it makes a call and loads or calculates the value, when it gives the register back on
-  some of its paths, and when the value comes from a calculation with the old one, with a flag or in
-  another block than the one of the `ret`, from an instruction that may not write or from a handler
-  of an exception, and when it holds only under a hypothesis. The dataflow of the body, every call
-  of it under `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds
-  the entry value, restored from the stack or from another register, with no hypothesis but
-  `PrivateFrame` (`BodyProven`) or also with the convention for its calls (`BodyProvenUnderAbi`).
-  `CallSummary::proof` has `PrivateFrame` when some register of the body rests on it, and then every
-  one that the call keeps lists it. Any other hypothesis, such as `NoAlias`, proves nothing, and
-  since those calls leave the stack unknown a save that crosses a call is not proven. A body without
-  a count because it moves ESP by a value, or calls nothing and does not show where its `ret` find
-  it, proves none of the four kept, and destroys only the ones that it writes and does not read. It
-  may leave by another stack, as the switch of a fiber does, and give the registers that it saved
-  back when the other side switches again. A body that writes none of the four, nor the word at ESP,
-  nor ESP but by its calls and returns, and has no exception handler keeps them without the
-  dataflow, under the convention when it makes calls. This dataflow has the ceilings of a flow of
-  its own, apart from those of the analysis of the function, so a function whose body needs it may
-  pay both. A body with an instruction that gives the control to other code (Local dataflow) proves
-  no register kept. A quota that stops it refuses the whole body, the bytes removed included, and
-  the callers take the default effect with that quota as its cause.
+  reserves a large frame page by page. Such a body may leave ESP over the frame of its caller, so
+  nothing is supposed of where the caller writes by the stack after the call
+  (`CallSummary::moves_stack`), unless it has an `enter`, which the dataflow does not follow. One
+  that moves ESP by a value, such as `sub esp, eax` with no frame to restore it, gives no count, and
+  its name gives none either, since it may reserve a block of the stack for its caller, as
+  `StackAlloc` of the `Grids` unit does. One that leaves ESP at another known place, or whose `ret`
+  finds a known address that is not the one of the call (`ReturnStack::Elsewhere`), contradicts the
+  table and the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved
+  call or other exit. A callee-saved register it writes while it cannot give the entry value back
+  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
+  on some paths only, so its old value stays possible after the call. A read and a reload prove no
+  restore. They deny one only when nothing that goes into what each reached `ret` has in the
+  register can bring its old value, as when the body saves it and then loads another one, and the
+  register is destroyed then too. A load from memory out of the frame of the body is taken as
+  another value, although the caller may have left the old one there before the call, which is not
+  seen. The register stays under the convention when the body may choose what it leaves there by the
+  old value, as in `cmp ebx, 5` before a `cmovne` or a `jne`, unless it only chooses from where to
+  load and does not write there, when the old value may choose where the body writes and it then
+  loads what it leaves, when the body may have put it there itself, when it makes a call and loads
+  or calculates the value, when it gives the register back on some of its paths, and when the value
+  comes from a calculation with the old one, with a flag or in another block than the one of the
+  `ret`, from an instruction that may not write or from a handler of an exception, and when it holds
+  only under a hypothesis. The dataflow of the body, every call of it under `ConservativeEffects`,
+  proves a register kept when every normal `ret` it reaches holds the entry value, restored from the
+  stack or from another register, with no hypothesis but `PrivateFrame` (`BodyProven`) or also with
+  the convention for its calls (`BodyProvenUnderAbi`). `CallSummary::proof` has `PrivateFrame` when
+  some register of the body rests on it, and then every one that the call keeps lists it. Any other
+  hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack unknown a
+  save that crosses a call is not proven. A body without a count because it moves ESP by a value, or
+  calls nothing and does not show where its `ret` find it, proves none of the four kept, and
+  destroys only the ones that it writes and does not read. It may leave by another stack, as the
+  switch of a fiber does, and give the registers that it saved back when the other side switches
+  again. A body that writes none of the four, nor the word at ESP, nor ESP but by its calls and
+  returns, and has no exception handler keeps them without the dataflow, under the convention when
+  it makes calls. This dataflow has the ceilings of a flow of its own, apart from those of the
+  analysis of the function, so a function whose body needs it may pay both. A body with an
+  instruction that gives the control to other code (Local dataflow) proves no register kept. A quota
+  that stops it refuses the whole body, the bytes removed included, and the callers take the default
+  effect with that quota as its cause.
 - A body that uses the EBP it receives works in the frame of its caller
   (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
   A use is the received value in an address, a copy, a store or a result that depends on it, on
@@ -977,9 +980,22 @@ and may not return.
   that local. One that has no frame and calls or jumps to a routine that reads `[ebp]`, as one
   that only loads EAX before the jump. The body of a routine that ends by a jump gives no count,
   so there the caller loses the positions of its stack unless a name or the table gives one.
-- A routine may write the words above its own return address, which are its arguments and the
-  stack of its caller. The caller takes them as kept under the convention (`AbiAssumed`), also
-  when the body shows the write.
+- A routine may write the words above its own return address, which are its arguments and the stack
+  of its caller. The caller takes them as kept under the convention (`AbiAssumed`), unless the body
+  shows that one of them has another value at every `ret` that it reaches (`CallSummary::left`). The
+  body shows that when the last write of the dword is a number, by an address told by what it
+  received in ESP, in another register or in an argument, with no hypothesis. The caller then has
+  that number there, or an unknown value when the number depends on the path, as after a store of
+  its own. An object of the same class is another value too, so the class of what was there is lost
+  with it. The answer is then a candidate, and a step of it names the call that left the value. What
+  may have changed the dword hides the write, which is a later write by an address told by something
+  else, one of a part of it, one that may not happen or a call. A write of a value that is not known
+  tells nothing, since it may put back what was there. So a routine that writes on some paths only,
+  one that writes after it moved ESP in a loop and one that calculates the address leave the
+  convention in the answer. A routine that leaves more than 32 values, or that writes numbers in
+  more than 512 places, has a summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an
+  answer that needs a position of the caller after the call is `Incomplete` with the quota of the
+  dataflow.
 - The constructor of a record has the name form of the one of a class and takes no flag in DL,
   so with two parameters or more it removes 4 bytes less than the name of the other says. When
   the two readings of a name differ, its count is used only if the image shows that the owner is
@@ -3509,11 +3525,12 @@ An answer lists the hypotheses of the dataflow that it rests on and four supposi
 
 - `private-locals`, that nothing reaches a position of the frame, nor gives back or leaves in the
   memory an address of it, except through an address that the function made and gave away in this
-  activation. That is so of a callee, and of what the function receives in a register or an argument,
-  EBP too, reads from the memory or from a position that it has not written, or takes from a limit of
-  the stack. The other case is an old address that happens to fall in the same place. The same holds
-  for the frame of a callee where it keeps the registers that it gives back, and is said of the
-  callee as a whole, so what a register that it never writes has rests on it too.
+  activation. That is so of a callee, and of what the function receives in a register or an
+  argument, EBP too, reads from the memory or from a position that it has not written, or takes from
+  a limit of the stack. The other case is an old address that happens to fall in the same place. The
+  same holds for the frame of a callee where it keeps the registers that it gives back, and is said
+  of the callee as a whole, so what a register that it never writes has rests on it too. A position
+  that a callee is seen to leave with another value has that value, and nothing is supposed of it.
 - `upward-blocks`, that a block given away starts at its address, grows up and does not get to the
   saved EBP. Then an address that left does not reach the positions below it.
 - `stack-below-locals`, that while ESP is unknown the stack is below every position that the

@@ -12,8 +12,8 @@ use bpl_xref::cfg::{BuildKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOp
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
     self, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause, EAX, EBP,
-    EBX, ECX, EDI, EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, Preservation, StackDelta,
-    VisitOrder,
+    EBX, ECX, EDI, EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, MOST_LEFT, Preservation,
+    Received, StackDelta, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::x86::GprMask;
@@ -176,11 +176,12 @@ type Sources = (
     Vec<Option<StackKnowledge>>,
 );
 
-const STACKS: [ReturnStack; 6] = [
+const STACKS: [ReturnStack; 7] = [
     ReturnStack::Proven,
     ReturnStack::UnderAbi,
     ReturnStack::Assumed,
     ReturnStack::Unknown,
+    ReturnStack::Moved,
     ReturnStack::Conflict,
     ReturnStack::Elsewhere,
 ];
@@ -289,7 +290,7 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                 {
                     let stands = match facts.stack {
                         ReturnStack::Conflict | ReturnStack::Elsewhere => false,
-                        ReturnStack::Unknown => {
+                        ReturnStack::Unknown | ReturnStack::Moved => {
                             row.is_some_and(|row| row.pops.is_some())
                                 || facts.stack_writes != StackWrites::Other
                                     && name == Some(StackKnowledge::Exact(proved / 4))
@@ -434,7 +435,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         HypothesisSet::of(Hypothesis::AbiAssumed),
     ));
     // the call is at the fourth byte
-    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 34] = [
+    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 35] = [
         ("ret", ret.to_vec(), ReturnStack::Proven, proven),
         (
             "push eax; pop ecx; ret",
@@ -585,7 +586,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "a stack kept in an argument across a store",
             [&[0x89, 0x64, 0x24, 4, 0x89, 0x10, 0x8b, 0x64, 0x24, 4], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         // mov eax, 4; add esp, -4092; push eax; dec eax; jne to the add, as a large frame is
@@ -599,32 +600,39 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "a block reserved in a loop and not given back",
             [reserve, ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         // push eax; dec ecx; jne to the push
         (
             "a loop of pushes",
             [&[0x50, 0x49, 0x75, 0xfc], ret].concat(),
+            ReturnStack::Moved,
+            None,
+        ),
+        // enter 8, 0; leave; ret 4
+        (
+            "an enter, which is not followed",
+            [&[0xc8, 8, 0, 0, 0xc9], ret].concat(),
             ReturnStack::Unknown,
             None,
         ),
         (
             "sub esp, eax; ret",
             [&[0x2b, 0xe0], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         (
             "and esp, -16; ret",
             [&[0x83, 0xe4, 0xf0], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         (
             "lea esp, [esp+edx*4]; ret",
             [&[0x8d, 0x24, 0x94], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         (
@@ -658,7 +666,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "a block for the caller",
             [&[0x59, 0x8b, 0xd4, 0x2b, 0xe0, 0x52, 0x51], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
     ];
@@ -685,7 +693,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
             });
             // an exact name stands only beside a body that moves ESP by no value
             let named = signature.is_some()
-                && stack == ReturnStack::Unknown
+                && matches!(stack, ReturnStack::Unknown | ReturnStack::Moved)
                 && facts.stack_writes == StackWrites::Counted;
             let expected = if named {
                 Some((
@@ -696,6 +704,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
                 expected
             };
             assert_eq!(found, expected, "{name} {signature:?}");
+            let moves = stack == ReturnStack::Moved && expected.is_none();
+            assert_eq!(effect.summary().moves_stack, moves, "{name} {signature:?}");
         }
     }
 }
@@ -2359,6 +2369,250 @@ fn with_call(before: &[u8], after: &[u8]) -> CallEffect {
     one(&mut pe, CALLEE, &bytes)
 }
 
+/// What a body leaves for certain is told by what it received, and what may change it hides it.
+#[test]
+fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
+    let eax = [0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    let other = [0xc7, 0x40, 8, 6, 0, 0, 0]; // mov dword [eax+8], 6
+    let load = [0x64, 0x8b, 0x0d, 0, 0, 0, 0]; // mov ecx, fs:[0]
+    let record = [0xc7, 0x41, 8, 5, 0, 0, 0]; // mov dword [ecx+8], 5
+    let ret = [0xc3];
+    // test edx, edx; je +8
+    let branch = [0x85, 0xd2, 0x74, 8];
+    let five = Some((8, Some(5)));
+    // the base, and the distance and the value of the only write
+    type Leaves = (Received, Option<(i32, Option<u32>)>);
+    let nothing: Leaves = (Received::Register(ESP), None);
+    let cases: [(&str, Vec<u8>, Leaves); 28] = [
+        (
+            "a register",
+            [&eax[..], &ret].concat(),
+            (Received::Register(EAX), five),
+        ),
+        // xor ecx, ecx; mov [eax+8], ecx
+        (
+            "a zero",
+            vec![0x31, 0xc9, 0x89, 0x48, 8, 0xc3],
+            (Received::Register(EAX), Some((8, Some(0)))),
+        ),
+        // mov dword [esp+4], 5; mov [edx], eax; mov ecx, [esp+4]; mov [eax+8], ecx, where the second
+        // store may be over the 5
+        (
+            "a number under a hypothesis",
+            vec![
+                0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0x89, 0x02, 0x8b, 0x4c, 0x24, 4, 0x89, 0x48, 8,
+                0xc3,
+            ],
+            nothing,
+        ),
+        // mov byte [eax+8], 5
+        ("a byte", vec![0xc6, 0x40, 8, 5, 0xc3], nothing),
+        // mov [eax+4], ecx
+        (
+            "a value right before it",
+            [&eax[..], &[0x89, 0x48, 4], &ret].concat(),
+            (Received::Register(EAX), five),
+        ),
+        // mov dword [edi+8], 5; rep stosd
+        (
+            "a fill of any length before it",
+            vec![0xc7, 0x47, 8, 5, 0, 0, 0, 0xf3, 0xab, 0xc3],
+            nothing,
+        ),
+        // sub esp, 10h; mov edi, esp; rep stosd; add esp, 10h
+        (
+            "a fill of any length in the frame",
+            [
+                &eax[..],
+                &[0x83, 0xec, 16, 0x8b, 0xfc, 0xf3, 0xab, 0x83, 0xc4, 16],
+                &ret,
+            ]
+            .concat(),
+            nothing,
+        ),
+        // pop ecx; pop edx; push 5; push ecx
+        (
+            "a push over an argument",
+            vec![0x59, 0x5a, 0x6a, 5, 0x51, 0xc3],
+            (Received::Register(ESP), Some((4, Some(5)))),
+        ),
+        // push 5; pop ecx; mov [eax+8], ecx
+        (
+            "a register given back",
+            vec![0x6a, 5, 0x59, 0x89, 0x48, 8, 0xc3],
+            (Received::Register(EAX), five),
+        ),
+        // push 5; mov ecx, [esp]; pop edx; mov [eax+8], ecx
+        (
+            "a number of the frame",
+            vec![0x6a, 5, 0x8b, 0x0c, 0x24, 0x5a, 0x89, 0x48, 8, 0xc3],
+            (Received::Register(EAX), five),
+        ),
+        // push 5; mov edx, esp; mov ecx, [edx]; pop edx; mov [eax+8], ecx
+        (
+            "a number of the frame by another register",
+            vec![0x6a, 5, 0x8b, 0xd4, 0x8b, 0x0a, 0x5a, 0x89, 0x48, 8, 0xc3],
+            (Received::Register(EAX), five),
+        ),
+        // push 5; lea edx, [esp]; mov ecx, [edx]; pop edx; mov [eax+8], ecx
+        (
+            "a number of the frame by an address",
+            vec![
+                0x6a, 5, 0x8d, 0x14, 0x24, 0x8b, 0x0a, 0x5a, 0x89, 0x48, 8, 0xc3,
+            ],
+            (Received::Register(EAX), five),
+        ),
+        // mov ecx, 5; jmp +0; xchg [eax+8], ecx
+        (
+            "a number of another block",
+            vec![0xb9, 5, 0, 0, 0, 0xeb, 0, 0x87, 0x48, 8, 0xc3],
+            (Received::Register(EAX), five),
+        ),
+        // push 5; pop ecx; mov ecx, [edx]; mov [eax+8], ecx
+        (
+            "a value of the memory",
+            vec![0x6a, 5, 0x59, 0x8b, 0x0a, 0x89, 0x48, 8, 0xc3],
+            nothing,
+        ),
+        // push ebp; mov ebp, esp; push edx; push edx; push edx; mov esp, ebp; pop ebp; pop ecx;
+        // pop edx; push 5; push ecx
+        (
+            "a push after the frame",
+            vec![
+                0x55, 0x8b, 0xec, 0x52, 0x52, 0x52, 0x8b, 0xe5, 0x5d, 0x59, 0x5a, 0x6a, 5, 0x51,
+                0xc3,
+            ],
+            (Received::Register(ESP), Some((4, Some(5)))),
+        ),
+        // mov ecx, 5; pushad; mov edx, [esp+18h]; add esp, 20h; mov [eax+8], edx
+        (
+            "a number of a pushad",
+            vec![
+                0xb9, 5, 0, 0, 0, 0x60, 0x8b, 0x54, 0x24, 0x18, 0x83, 0xc4, 0x20, 0x89, 0x50, 8,
+                0xc3,
+            ],
+            (Received::Register(EAX), five),
+        ),
+        // pop ecx; pop edx; jmp +0; push 5; push ecx
+        (
+            "a push of another block",
+            vec![0x59, 0x5a, 0xeb, 0, 0x6a, 5, 0x51, 0xc3],
+            (Received::Register(ESP), Some((4, Some(5)))),
+        ),
+        // mov dword [esp+4], 5; ret 4
+        (
+            "an argument",
+            vec![0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0xc2, 4, 0],
+            (Received::Register(ESP), Some((4, Some(5)))),
+        ),
+        // mov eax, [esp+4]; mov dword [eax+8], 5; ret
+        (
+            "by an argument",
+            [&[0x8b, 0x44, 0x24, 4][..], &eax, &ret].concat(),
+            (Received::Argument(4), five),
+        ),
+        (
+            "one value or the other",
+            [&branch[..], &eax, &ret, &other, &ret].concat(),
+            (Received::Register(EAX), Some((8, None))),
+        ),
+        (
+            "on one path",
+            [&branch[..], &eax, &ret, &ret].concat(),
+            nothing,
+        ),
+        // mov byte [eax+0Bh], 1
+        (
+            "a part of it after",
+            [&eax[..], &[0xc6, 0x40, 0x0b, 1], &ret].concat(),
+            nothing,
+        ),
+        // mov [edx], ecx, which may be the same place
+        (
+            "another address after",
+            [&eax[..], &[0x89, 0x0a], &ret].concat(),
+            nothing,
+        ),
+        (
+            "another address before",
+            [&[0x89, 0x0a][..], &eax, &ret].concat(),
+            (Received::Register(EAX), five),
+        ),
+        (
+            "the record of the last frame",
+            [&load[..], &record, &ret].concat(),
+            (Received::Record, five),
+        ),
+        // xor eax, eax; mov ecx, fs:[eax]
+        (
+            "the record by a register",
+            [&[0x31, 0xc0, 0x64, 0x8b, 0x08][..], &record, &ret].concat(),
+            (Received::Record, five),
+        ),
+        // mov ecx, [edx]
+        (
+            "by another load",
+            [&[0x8b, 0x0a][..], &record, &ret].concat(),
+            nothing,
+        ),
+        // mov ecx, fs:[4], which is no record
+        (
+            "another field of the thread",
+            [&[0x64, 0x8b, 0x0d, 4, 0, 0, 0][..], &record, &ret].concat(),
+            nothing,
+        ),
+    ];
+    for (name, bytes, (base, write)) in cases {
+        let left = one(&mut Pe::new(), CALLEE, &bytes).summary().left;
+        let found: Vec<_> = left
+            .writes()
+            .iter()
+            .map(|one| (one.disp, one.value))
+            .collect();
+        assert_eq!(found, write.into_iter().collect::<Vec<_>>(), "{name}");
+        assert_eq!((left.base(), left.is_cut()), (base, false), "{name}");
+    }
+    let called = with_call(&eax, &ret).summary().left;
+    assert!(called.is_empty());
+    // push ebx; mov ebx, eax; the call; mov dword [ebx+8], 5; pop ebx; ret, where the address rests
+    // on the convention of the call
+    let by_ebx = [0xc7, 0x43, 8, 5, 0, 0, 0, 0x5b, 0xc3];
+    let supposed = with_call(&[0x53, 0x8b, 0xd8], &by_ebx).summary().left;
+    assert!(supposed.is_empty());
+    // the routine called may leave another record there
+    let after = [&load[..], &record, &ret].concat();
+    assert!(with_call(&[], &after).summary().left.is_empty());
+    let writes = |places: std::ops::Range<u32>| -> Vec<u8> {
+        let one = |at: u32| {
+            let place = (4 * at).to_le_bytes();
+            // mov dword [eax+at], 5
+            [&[0xc7, 0x80][..], &place, &5u32.to_le_bytes()].concat()
+        };
+        places.flat_map(one).collect()
+    };
+    // je over all the places but the last one, which every path writes
+    for (count, cut) in [(512, false), (513, true)] {
+        let some = writes(0..count - 1);
+        let over = (some.len() as u32).to_le_bytes();
+        let last = writes(count - 1..count);
+        let body = [&[0x85, 0xd2, 0x0f, 0x84][..], &over, &some, &last, &ret].concat();
+        let left = one(&mut Pe::new(), CALLEE, &body).summary().left;
+        assert_eq!(
+            (left.writes().len(), left.is_cut()),
+            (usize::from(!cut), cut)
+        );
+    }
+    for count in [MOST_LEFT, MOST_LEFT + 1] {
+        let body = [writes(0..count as u32), ret.to_vec()].concat();
+        let left = one(&mut Pe::new(), CALLEE, &body);
+        let left = left.summary().left;
+        assert_eq!(
+            (left.writes().len(), left.is_cut()),
+            (MOST_LEFT, count > MOST_LEFT)
+        );
+    }
+}
+
 // A restore needs the entry value at every normal return. The dataflow of the body proves it
 // from the stack or from another register. A read followed by a reload that may bring back
 // another value proves nothing, and one that brings back another value denies it.
@@ -2781,10 +3035,12 @@ fn a_register_whose_old_value_no_return_can_have_is_not_kept() {
             ],
             assumed,
         ),
-        // push ebx; add ebx, eax; sub esp, eax; pop ebx; add esp, eax; ret
+        // push ebx; add ebx, eax; mov edx, esp; sub esp, eax; pop ebx; lea esp, [edx+4]; ret
         (
             "a load from the frame after a calculation",
-            vec![0x53, 0x03, 0xd8, 0x2b, 0xe0, 0x5b, 0x03, 0xe0, 0xc3],
+            vec![
+                0x53, 0x03, 0xd8, 0x8b, 0xd4, 0x2b, 0xe0, 0x5b, 0x8d, 0x62, 4, 0xc3,
+            ],
             assumed,
         ),
         // push ebx; mov [esp+8], edx; mov [ecx], eax; mov ebx, [esp+8]; pop eax; ret, where the
@@ -3352,11 +3608,11 @@ fn a_calculation_replaces_a_register_only_without_its_old_value() {
             vec![0x8b, 0xd1, 0x03, 0x14, 0x04, 0x8d, 0x1c, 0x0a, 0x58],
             assumed,
         ),
-        // sub esp, eax; mov edx, [esp]; add esp, eax; lea ebx, [edx+ecx]; pop eax
+        // mov eax, esp; sub esp, ecx; mov edx, [esp]; mov esp, eax; lea ebx, [edx+ecx]; pop eax
         (
             "a load from the frame that is lost",
             vec![
-                0x2b, 0xe0, 0x8b, 0x14, 0x24, 0x03, 0xe0, 0x8d, 0x1c, 0x0a, 0x58,
+                0x8b, 0xc4, 0x2b, 0xe1, 0x8b, 0x14, 0x24, 0x8b, 0xe0, 0x8d, 0x1c, 0x0a, 0x58,
             ],
             assumed,
         ),

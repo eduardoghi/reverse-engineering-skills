@@ -202,9 +202,12 @@ pub enum Unknown {
     NoValue,
     /// The value can be the object of the constructor that the routine is, and
     /// nobody asked of what class that one is
-    /// ([`super::ObjectReader::with_created`]). It comes last, so who did not
-    /// ask is told that before anything else.
+    /// ([`super::ObjectReader::with_created`]). It comes after the ones above, so
+    /// who did not ask is told that before any of them.
     Created,
+    /// It came from a place of the frame where a callee left another value ([`Unfollowed::Left`]).
+    /// It comes last, since nothing else that may be asked gives it a type.
+    ChangedPlace,
 }
 
 /// How far a type may be trusted.
@@ -492,6 +495,7 @@ impl From<Unfollowed> for Unknown {
         match why {
             Unfollowed::Frame => Unknown::Frame,
             Unfollowed::Lost | Unfollowed::Unread(_) => Unknown::LostPlace,
+            Unfollowed::Left(_) => Unknown::ChangedPlace,
             Unfollowed::Address => Unknown::Address,
             Unfollowed::Calculated => Unknown::Calculated,
             Unfollowed::Clobbered => Unknown::Clobbered,
