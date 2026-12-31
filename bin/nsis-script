@@ -35,7 +35,8 @@ output says where it stops and the exit status 2 says too. The status is also 2 
 prints and the code of the installer is packed or isn't a usual one, since how it reads its
 header and where its sections start can't be checked.
 
-What this keeps in memory depends on the header, of up to 64 MiB, and not on the size of the file.
+What this keeps in memory depends on the header, of up to 64 MiB, and not on the size of the file. What isn't a regular file,
+such as a pipe, is read whole first.
 
 When its first header says that it is an uninstaller, the program starts by copying itself and
 running a command. No instruction has the two texts, which print before the instructions as
@@ -52,6 +53,7 @@ import io
 import lzma
 import os
 import re
+import stat
 import struct
 import sys
 import zlib
@@ -766,8 +768,8 @@ def main():
     args = parser.parse_args()
     try:
         with open(args.file, "rb") as source:
-            # A pipe can't go back to what it already gave.
-            source = source if source.seekable() else io.BytesIO(source.read())
+            # A pipe can't go back to what it already gave, and on Windows it says that it can.
+            source = source if stat.S_ISREG(os.fstat(source.fileno()).st_mode) else io.BytesIO(source.read())
             total = source.seek(0, os.SEEK_END)
             start, first = first_header(source, total)
             build = read_build(read_at(source, 0, min(start, MAX_STUB)))

@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import tracemalloc
 import unittest
 import unittest.mock
@@ -236,6 +237,15 @@ class Layouts(ToolCase):
                     self.assertEqual(status, 2)
                     self.assertIn("Exec\t$TEMP\\keygen.exe", out)
                     self.assertIn(self.UNKNOWN, err)
+
+    def test_the_first_header_can_be_far_into_the_file(self):
+        # The file is looked at in pieces of 1 MiB that start after its first 512 bytes.
+        own = code()
+        for place in (1 << 20, (1 << 20) + 512, (1 << 20) + 1024, (2 << 20) + 1024):
+            with self.subTest(place=place):
+                status, out, err = self.run_tool(installer(header(ACTIONS), "lzma", own.ljust(place, b"\0")))
+                self.assertEqual((status, err), (0, ""))
+                self.assertIn("Exec\t$TEMP\\keygen.exe", out)
 
     def test_one_of_the_numbers_of_lzma_does_not_tell_it(self):
         # Official builds with another method can have one of the two.
@@ -575,6 +585,23 @@ class Limits(ToolCase):
                     tracemalloc.stop()
                 self.assertLess(most, 4 << 20)
 
+    def test_a_pipe_is_read_whole(self):
+        # More than a pipe holds, with the first header past the first piece.
+        data = installer(header(ACTIONS), "solid", code(solid=True).ljust((1 << 20) + 1024, b"\0"))
+        expected = self.main(data)
+        self.assertEqual(expected[0], 0)
+        read_end, write_end = os.pipe()
+
+        def write():
+            with open(write_end, "wb") as output:
+                output.write(data)
+
+        writer = threading.Thread(target=write)
+        writer.start()
+        self.tool.open = lambda path, mode: open(read_end, mode)
+        self.addCleanup(writer.join)
+        self.assertEqual(self.main(data), expected)
+
     def test_output_never_passes_its_limit(self):
         self.tool.MAX_OUTPUT = 3000
         for length in (10, 200, 900, 2900, 5000):
@@ -812,6 +839,14 @@ class Failures(ToolCase):
         block = bytearray(language_header([(EXEC, -1), (RET,)], [(1033, ["a.exe"])]))
         struct.pack_into("<I", block, 100, 9)
         self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], 2)
+
+    def test_a_language_string_after_the_last_one_is_a_doubt(self):
+        # The table after the one of the first language starts with its number, which is also where the text "a" is.
+        tables = [(1033, ["a"]), (1, ["a"])]
+        for index, status, text in ((0, 0, "a"), (1, 2, "$LANG(1)")):
+            code, out, err = self.run_tool(installer(language_header([(DELETE, -index - 1), (RET,)], tables), "stored"))
+            self.assertEqual((code, out.split("\n")[0]), (status, "DeleteFile\t" + text))
+            self.assertEqual("outside the blocks" in err, bool(status))
 
     def test_more_languages_than_there_are_numbers_for_are_a_doubt(self):
         block = bytearray(language_header([(DELETE, -1), (RET,)], [(1033, ["a"])]))
