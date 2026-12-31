@@ -1877,7 +1877,7 @@ impl Analysis<'_, '_> {
     /// `sites` the bytes of the branches to it. Keeps in `leads`, for each table of
     /// the function that has such an address, the first one. Who goes to the bytes
     /// before the part enters it when the code there runs into it
-    /// ([`Analysis::lands`]). Gives how many go there and may not get to the part.
+    /// ([`Analysis::lands`]).
     fn look_at(
         &mut self,
         session: &mut CallerSession,
@@ -2009,9 +2009,9 @@ impl Analysis<'_, '_> {
     }
 
     /// Adds to `found` the way in of who goes to `at`, which is certain, if the code
-    /// there gets to `part`. Gives 1 when it may not. What has a name or an address
-    /// before the part may be data, as a string that ends right where the part starts,
-    /// so it is code only when an exact flow has an instruction there.
+    /// there gets to `part`, and under a doubt when it may not. What has a name or an
+    /// address before the part may be data, as a string that ends right where the part
+    /// starts, so it is code only when an exact flow has an instruction there.
     fn enter(
         &mut self,
         session: &mut CallerSession,
