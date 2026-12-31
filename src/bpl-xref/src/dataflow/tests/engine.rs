@@ -390,7 +390,7 @@ fn measured_effects_keep_the_stack_and_list_the_measure() {
                         kind: OriginKind::CallResult,
                         frame: true,
                     },
-                    &[Hypothesis::AbiAssumed]
+                    &[Hypothesis::AbiAssumed, Hypothesis::RtlMeasured]
                 )
             );
         },

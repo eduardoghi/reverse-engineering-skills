@@ -15,9 +15,12 @@
 //! edge. At a loop head, a target of a back edge of the depth-first search
 //! from the entry (exception edges included), the join is followed by
 //! [`domain::alpha`], an upper closure, so the fixed point is still the least
-//! one and the same for every visit order. A successor whose entry changed is
-//! queued again. Every change raises an entry strictly in a lattice of height
-//! [`state_height`], so a block is visited at most that many times plus one.
+//! one and the same for every visit order. That holds because every transfer
+//! is monotone and depends on the values of the positions only, never on which
+//! of them the state lists or on what its base says of a side with every
+//! position listed. A successor whose entry changed is queued again. Every
+//! change raises an entry strictly in a lattice of height [`state_height`], so
+//! a block is visited at most that many times plus one.
 //!
 //! Each visit also unites the hypotheses of the state after every
 //! operation. A state of an earlier visit is below the final one at the same
@@ -414,7 +417,7 @@ pub(crate) fn iterate(
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
         ebps.clear();
-        let (exit, havoc_base) = {
+        let exit = {
             let mut pay = |units| {
                 charge(&mut *meter, &mut counts.work, units)?;
                 counts.positions += units;
@@ -427,8 +430,7 @@ pub(crate) fn iterate(
                 pay: &mut pay,
                 ranks: ranks.as_ref(),
             };
-            let exit = program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps)?;
-            (exit, entry[at].needs_return)
+            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps)?
         };
         exit_esp[at] = exit.reg(ESP);
         if let Some(ranks) = &mut ranks {
@@ -442,8 +444,8 @@ pub(crate) fn iterate(
             }
         }
         for succ in program.succs(block) {
-            // A handler may run from any point of the block, so it is reached
-            // only if the entry of the block is.
+            // The block ends with the instruction that opens the frame, so a
+            // handler runs only after the whole block.
             let havoc;
             let incoming = if succ.exceptional {
                 let ebp = succ.ebp_at.and_then(|op| {
@@ -451,7 +453,7 @@ pub(crate) fn iterate(
                         .find(|(at, _)| *at == op)
                         .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
                 });
-                havoc = State::havoc(havoc_base, ebp, keys);
+                havoc = State::havoc(exit.needs_return, ebp, keys);
                 &havoc
             } else {
                 &exit

@@ -455,11 +455,25 @@ fn answer(
         let work = cfg.session_work();
         let prepared = session
             .effects
-            .prepare(image, index, imports, cache, cfg, &session.calls)
+            .prepare(
+                image,
+                index,
+                tables.exports,
+                imports,
+                cache,
+                cfg,
+                &session.calls,
+            )
             .and_then(|()| {
-                session
-                    .effects
-                    .prepare_handlers(image, index, imports, cache, cfg, &session.stubs)
+                session.effects.prepare_handlers(
+                    image,
+                    index,
+                    tables.exports,
+                    imports,
+                    cache,
+                    cfg,
+                    &session.stubs,
+                )
             });
         session.stats.prepare_work += cfg.session_work() - work;
         prepared?;
@@ -580,7 +594,7 @@ pub(crate) fn analyse(
     }
     let mut observer = Fused {
         finder: Finder::new(vas, located),
-        reader: BodyReader::new(flow),
+        reader: BodyReader::new(cfg, image, flow),
         replayed: false,
         proof: None,
     };
@@ -650,15 +664,19 @@ pub(crate) fn analyse(
     // the analysis made, and is read again for a call otherwise.
     if reader.complete() {
         let needs_dataflow = reader.needs_dataflow();
-        let facts = reader.finish()?;
+        let facts = reader.finish(cfg)?;
         let found = match proof {
             Some(Ok(found)) => found,
             _ => None,
         };
-        if !needs_dataflow || proof.is_some_and(|proof| proof.is_ok()) {
+        if let Ok(facts) = facts
+            && (!needs_dataflow || proof.is_some_and(|proof| proof.is_ok()))
+        {
             let facts = crate::abi::with_proof(flow, facts, found);
             session.effects.keep_body(image, flow, facts, cfg);
         }
+    } else {
+        reader.discard(cfg);
     }
     Ok(match analysed? {
         (DataflowResult::Exact(solution), Some(formed)) => match formed? {

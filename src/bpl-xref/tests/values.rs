@@ -363,7 +363,15 @@ fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
         .unwrap();
     let mut effects = EffectCache::new();
     effects
-        .prepare(&image, &index, &imports, &mut flows, &mut cfg, &flow.calls)
+        .prepare(
+            &image,
+            &index,
+            &exports,
+            &imports,
+            &mut flows,
+            &mut cfg,
+            &flow.calls,
+        )
         .unwrap();
     let options = DataflowOptions {
         diagnostics: false,
@@ -1822,4 +1830,504 @@ fn a_push_of_a_segment_register_keeps_the_high_half_of_its_slot() {
     // The flags fill their slot, pushfd.
     let [_, found] = over_an_address(&[0x9c, 0x5a]);
     assert_eq!(found, Value::Top(TopCause::NotFrame));
+}
+
+/// The shape of `IntToStr`, which gives a helper in ESI the end of a buffer in its frame. The
+/// helper writes the digits backwards and gives ESI back lower, still in the frame, so what
+/// the function then passes in EDX is a frame address and the frame escapes. The ESI that
+/// the function saved is no longer known at its `ret`, and neither is what it returns.
+#[test]
+fn a_pointer_that_a_helper_moves_back_in_a_saved_register_is_a_frame_address() {
+    const HELPER: u32 = 0x1200;
+    const OTHER: u32 = 0x1300;
+    let mut pe = Pe::new();
+    pe.export("@Unit@Text$qqrv", 0x1100);
+    pe.export("@Unit@Helper$qqrv", HELPER);
+    pe.export("@Unit@Other$qqrv", OTHER);
+    // push esi; mov esi, esp; sub esp, 16; xor ecx, ecx; push edx; xor edx, edx
+    pe.code(
+        0x1100,
+        &[
+            0x56, 0x89, 0xe6, 0x83, 0xec, 16, 0x31, 0xc9, 0x52, 0x31, 0xd2,
+        ],
+    );
+    pe.code(0x110b, &call(0x110b, HELPER));
+    // mov edx, esi; pop eax
+    pe.code(0x1110, &[0x89, 0xf2, 0x58]);
+    pe.code(0x1113, &call(0x1113, OTHER));
+    // add esp, 16; pop esi; ret
+    pe.code(0x1118, &[0x83, 0xc4, 16, 0x5e, 0xc3]);
+    // dec esi; mov byte [esi], 0x30; ret
+    pe.code(HELPER, &[0x4e, 0xc6, 0x06, 0x30, 0xc3]);
+    // mov dword [edx], 0; ret
+    pe.code(OTHER, &[0xc7, 0x02, 0, 0, 0, 0, 0xc3]);
+    let before = |at: u32, of: Gpr| reg(0x1100, Point::Before(va(at)), of);
+    let found = full(
+        &pe.build(),
+        &[
+            before(0x1110, ESI),
+            before(0x1113, EDX),
+            before(0x1118, EAX),
+            before(0x111c, ESI),
+        ],
+    );
+    for (answer, name) in found.iter().zip(["helper", "passed", "result", "saved"]) {
+        let frame = matches!(
+            value(answer),
+            Value::Top(TopCause::Any | TopCause::CallResult { frame: true, .. })
+        );
+        assert!(frame, "{name} {answer:?}");
+    }
+}
+
+/// The functions of [`a_call_before_a_frame_marks_its_handler`], a frame after a call. Each has
+/// its name, its image, its entry, the opening, the starts of the handler bodies (one twice when
+/// it is the only one) and the code after the frame, and whether there is a call.
+fn frames_after_calls() -> Vec<(String, Vec<u8>, [u32; 5], bool)> {
+    use exception_images::{Code, Mode, Rtl, Terminal, except, finally, image, nop, on_clauses};
+    // Not called, jmp eax, which nothing follows, and mov eax, 1; ret.
+    let targets = [
+        None,
+        Some(&[0xff, 0xe0][..]),
+        Some(&[0xb8, 1, 0, 0, 0, 0xc3]),
+    ];
+    let mut images = Vec::new();
+    for form in 0..18 {
+        let (target, apart, kind) = (targets[form / 6], form & 1 != 0, form / 2 % 3);
+        let mut code = Code::new(Mode::Signature);
+        // push ebp; mov ebp, esp; mov ebx, 1
+        let mut pc = code.at(CALLER, &[0x55, 0x8b, 0xec, 0xbb, 1, 0, 0, 0]);
+        if let Some(target) = target {
+            code.at(LEAF, target);
+            pc = code.call(pc, LEAF);
+        }
+        if apart {
+            // test eax, eax; je to the next instruction
+            pc = code.at(pc, &[0x85, 0xc0, 0x74, 0x00]);
+        }
+        let (layout, handlers) = match kind {
+            0 => {
+                let layout = finally(&mut code, pc, Terminal::Ret, nop);
+                (layout, [layout.body; 2])
+            }
+            1 => {
+                let layout = except(&mut code, pc, Rtl::HandleAnyException, nop, nop);
+                (layout, [layout.body; 2])
+            }
+            // an `on` and an `else`
+            _ => {
+                let (layout, bodies) = on_clauses(&mut code, pc, &[(0x1800, 1), (0, 1)]);
+                (layout, [bodies[0], bodies[1]])
+            }
+        };
+        // nop; pop ebp; ret
+        code.at(layout.cont, &[0x90, 0x5d, 0xc3]);
+        images.push((
+            format!(
+                "{target:x?}, own block {apart}, {}",
+                ["finally", "except", "on"][kind]
+            ),
+            image(&code, None),
+            [CALLER, pc, handlers[0], handlers[1], layout.cont],
+            target.is_some(),
+        ));
+    }
+    images
+}
+
+/// A handler runs only after its frame is open, so a call before the opening, in the same block
+/// or in one before it, may keep the handler from being reached, whatever the target. Without a
+/// call no point of the function depends on one.
+#[test]
+fn a_call_before_a_frame_marks_its_handler() {
+    for (name, data, points, called) in frames_after_calls() {
+        let queries = points.map(|at| reg(CALLER, Point::Before(va(at)), EBX));
+        for (at, answer) in full(&data, &queries).iter().enumerate() {
+            let Evidence::Proven { reach, .. } = answer.evidence() else {
+                panic!("{name}, {at} {answer:?}");
+            };
+            let marked = HypothesisSet::of(Hypothesis::Returns);
+            let expected = if called && at > 0 {
+                marked
+            } else {
+                HypothesisSet::EMPTY
+            };
+            assert_eq!(reach, expected, "{name}, {at}");
+        }
+    }
+}
+
+/// What the call of [`left_by_a_call`] reaches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Leaving {
+    /// `TryFinallyExit`, by a direct call to its body or to the thunk of its import.
+    Exit,
+    /// `TryFinallyExit`, by a call through its import slot.
+    ExitSlot,
+    /// Another routine.
+    Leaf,
+}
+
+/// A function with a try/finally whose protected body leaves by a call, and whose finally body
+/// writes 3 in EBX, ESI, EDI and `[ebp-4]`, which hold 1 before the frame. When `opened` is false
+/// a path that jumps over the opening of the frame is the only one to the call. The image and the
+/// address of the call.
+fn left_by_a_call(mode: exception_images::Mode, leaving: Leaving, opened: bool) -> (Vec<u8>, u32) {
+    use exception_images::{Code, IAT_RVA, Rtl, image};
+    let mut code = Code::new(mode);
+    // ret
+    code.at(LEAF, &[0xc3]);
+    // push ebp; mov ebp, esp; push ecx; push ebx; push esi; push edi
+    let pc = code.at(CALLER, &[0x55, 0x8b, 0xec, 0x51, 0x53, 0x56, 0x57]);
+    // mov ebx, 1; mov esi, 1; mov edi, 1; mov dword [ebp-4], 1; test eax, eax
+    let ones = |to: u8| {
+        [
+            0xbb, to, 0, 0, 0, 0xbe, to, 0, 0, 0, 0xbf, to, 0, 0, 0, 0xc7, 0x45, 0xfc, to, 0, 0, 0,
+        ]
+    };
+    let pc = code.at(pc, &ones(1));
+    let jump = code.at(pc, &[0x85, 0xc0]);
+    let open = if opened { jump } else { jump + 2 };
+    let pc = code.open(open);
+    // je or jmp to the end of the protected body, over the call
+    let over = if opened { pc + 2 } else { pc };
+    let pc = if opened {
+        code.at(pc, &[0x85, 0xc0])
+    } else {
+        pc
+    };
+    let site = pc + 2;
+    let leave = match leaving {
+        Leaving::Exit => code.call_rtl(site, Rtl::TryFinallyExit),
+        Leaving::ExitSlot => {
+            // call dword [slot]
+            let slot = exception_images::BASE + IAT_RVA + 4 * Rtl::TryFinallyExit as u32;
+            let pc = code.at(site, &[0xff, 0x15]);
+            code.dword(pc, slot)
+        }
+        Leaving::Leaf => code.call(site, LEAF),
+    };
+    code.short(over, if opened { 0x74 } else { 0xeb }, leave + 5);
+    if !opened {
+        code.short(jump, 0x74, site);
+    }
+    let push = code.close(leave + 5);
+    let handler = code.at(push + 5, &ones(3));
+    let handler = code.at(handler, &[0xc3]);
+    let end = handler + 7;
+    code.push(push, end);
+    code.stub(handler, Rtl::HandleFinally);
+    code.short(handler + 5, 0xeb, push + 5);
+    code.set_handler(open, handler);
+    code.jmp(leave, end);
+    // pop edi; pop esi; pop ebx; mov esp, ebp; pop ebp; ret
+    code.at(end, &[0x5f, 0x5e, 0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+    (image(&code, None), site)
+}
+
+/// `TryFinallyExit` runs the finally body of the function that calls it, which may write EBX,
+/// ESI, EDI and every position of the frame. Only the frame pointer is kept, under the
+/// convention. Any other callee in its place keeps them all under it.
+#[test]
+fn a_call_that_runs_a_finally_body_keeps_only_the_frame_pointer() {
+    use exception_images::Mode;
+    for (mode, leaving, opened) in [
+        (Mode::Signature, Leaving::Exit, true),
+        (Mode::Name, Leaving::Exit, true),
+        (Mode::Name, Leaving::ExitSlot, true),
+        (Mode::Signature, Leaving::Exit, false),
+        (Mode::Name, Leaving::Exit, false),
+        (Mode::Name, Leaving::ExitSlot, false),
+        (Mode::Signature, Leaving::Leaf, true),
+        (Mode::Signature, Leaving::Leaf, false),
+    ] {
+        let (data, site) = left_by_a_call(mode, leaving, opened);
+        let places = [EBX, ESI, EDI]
+            .map(Location::Reg)
+            .into_iter()
+            .chain([Location::Frame(-4)]);
+        let queries: Vec<_> = places
+            .flat_map(|place| {
+                [Point::Before(va(site)), Point::After(va(site))].map(|at| query(CALLER, at, place))
+            })
+            .collect();
+        let found = full(&data, &queries);
+        let name = format!("{leaving:?}, opened {opened}");
+        for (query, answer) in queries.iter().zip(&found) {
+            let before = matches!(query.point, Point::Before(_));
+            // the opening of the frame lets every call reach its positions
+            let kept =
+                leaving == Leaving::Leaf && !(opened && query.location == Location::Frame(-4));
+            if before || kept {
+                assert_eq!(value(answer), Value::Const(1), "{name} {query:?}");
+            } else {
+                assert_eq!(value(answer), Value::Top(TopCause::Any), "{name} {query:?}");
+            }
+        }
+        let pointer = full(
+            &data,
+            &[
+                reg(CALLER, Point::Before(va(site)), EBP),
+                reg(CALLER, Point::After(va(site)), EBP),
+            ],
+        );
+        assert_eq!(value(&pointer[0]), value(&pointer[1]), "{name}");
+        let Evidence::Proven { hypotheses, .. } = pointer[1].evidence() else {
+            panic!("{name} {pointer:?}");
+        };
+        // the body of the other callee proves that it keeps EBP
+        let expected = if leaving == Leaving::Leaf {
+            HypothesisSet::EMPTY
+        } else {
+            HypothesisSet::of(Hypothesis::AbiAssumed)
+        };
+        assert_eq!(hypotheses, expected, "{name}");
+    }
+}
+
+/// A routine that reserves a block of the stack for its caller ends with a plain `ret`, and a
+/// `pop` after it takes a word of that block. No answer may name the word pushed before the
+/// call. One that brings ESP back keeps it, and so does one with a call of its own, under the
+/// convention.
+#[test]
+fn a_pop_after_a_callee_that_reserves_stack_does_not_take_the_word_pushed_before_it() {
+    const DEEP: u32 = 0x1300;
+    // pop ecx; mov edx, esp; sub esp, eax; push edx; push ecx; ret
+    let reserves: &[u8] = &[0x59, 0x8b, 0xd4, 0x2b, 0xe0, 0x52, 0x51, 0xc3];
+    // pop ecx; push eax; push ecx; ret, a word more
+    let leaves: &[u8] = &[0x59, 0x50, 0x51, 0xc3];
+    // push ebx; pop ebx; ret
+    let back: &[u8] = &[0x53, 0x5b, 0xc3];
+    let calls = [call(LEAF, DEEP), vec![0xc3]].concat();
+    for (name, body, stack) in [
+        ("reserves", reserves, None),
+        ("leaves a word", leaves, None),
+        ("brings it back", back, Some(HypothesisSet::EMPTY)),
+        (
+            "calls",
+            &calls,
+            Some(HypothesisSet::of(Hypothesis::AbiAssumed)),
+        ),
+    ] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push eax; the call; pop eax; ret
+        pe.code(CALLER, &[0x50]);
+        let site = CALLER + 1;
+        pe.code(site, &call(site, LEAF));
+        pe.code(site + 5, &[0x58, 0xc3]);
+        pe.code(LEAF, body);
+        pe.code(DEEP, &[0xc3]);
+        let found = full(
+            &pe.build(),
+            &[
+                reg(CALLER, Point::Before(va(site + 6)), EAX),
+                reg(CALLER, Point::Before(va(site + 5)), ESP),
+            ],
+        );
+        let popped = Value::Entry { reg: EAX, delta: 0 };
+        let pushed = Value::Entry {
+            reg: ESP,
+            delta: -4,
+        };
+        let kept = stack.is_some();
+        assert_eq!(value(&found[0]) == popped, kept, "{name}");
+        assert_eq!(value(&found[1]) == pushed, kept, "{name}");
+        if let Some(expected) = stack {
+            let Evidence::Proven { hypotheses, .. } = found[1].evidence() else {
+                panic!("{name} {found:?}");
+            };
+            assert_eq!(hypotheses, expected, "{name}");
+        }
+    }
+}
+
+/// A local routine that writes by the EBP it receives changes the positions of its caller, on
+/// one path as on all, and so does one that reads the EBP that its own frame saved. Any other
+/// one with a frame of its own keeps them under the convention, and so does
+/// one that leaves the received EBP to a routine that it calls, which no reading of its body
+/// alone shows.
+#[test]
+fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its_caller() {
+    const DEEP: u32 = 0x1300;
+    // mov dword [ebp-4], 2; ret
+    let writes: &[u8] = &[0xc7, 0x45, 0xfc, 2, 0, 0, 0, 0xc3];
+    // test eax, eax; je +5; push ebp; mov ebp, esp; pop ebp; ret, and the write
+    let branch = [&[0x85, 0xc0, 0x74, 5, 0x55, 0x8b, 0xec, 0x5d, 0xc3], writes].concat();
+    // push ebp; mov ebp, esp; push ecx; mov dword [ebp-4], 2; pop ecx; pop ebp; ret
+    let own = [
+        0x55, 0x8b, 0xec, 0x51, 0xc7, 0x45, 0xfc, 2, 0, 0, 0, 0x59, 0x5d, 0xc3,
+    ];
+    // push ebp; mov ebp, esp; mov eax, [ebp]; mov dword [eax-4], 2; pop ebp; ret
+    let saved = [
+        0x55, 0x8b, 0xec, 0x8b, 0x45, 0, 0xc7, 0x40, 0xfc, 2, 0, 0, 0, 0x5d, 0xc3,
+    ];
+    let passes = [call(LEAF, DEEP), vec![0xc3]].concat();
+    for (name, body, kept) in [
+        ("writes", writes, false),
+        ("writes on one path", &branch, false),
+        ("frame of its own", &own, true),
+        ("by the one that its frame saved", &saved, false),
+        ("passes it on", &passes, true),
+    ] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push ebp; mov ebp, esp; push ecx; push ebx; mov ebx, 1; mov dword [ebp-4], 1
+        pe.code(
+            CALLER,
+            &[
+                0x55, 0x8b, 0xec, 0x51, 0x53, 0xbb, 1, 0, 0, 0, 0xc7, 0x45, 0xfc, 1, 0, 0, 0,
+            ],
+        );
+        let site = CALLER + 17;
+        pe.code(site, &call(site, LEAF));
+        // mov eax, [ebp-4]; pop ebx; mov esp, ebp; pop ebp; ret
+        pe.code(site + 5, &[0x8b, 0x45, 0xfc, 0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+        pe.code(LEAF, body);
+        pe.code(DEEP, writes);
+        let after = Point::Before(va(site + 5));
+        let found = full(
+            &pe.build(),
+            &[
+                query(CALLER, after, Location::Frame(-4)),
+                reg(CALLER, after, EBX),
+            ],
+        );
+        let expected = if kept {
+            Value::Const(1)
+        } else {
+            Value::Top(TopCause::Any)
+        };
+        assert_eq!(value(&found[0]), expected, "{name}");
+        // the body does not write EBX
+        assert_eq!(value(&found[1]), Value::Const(1), "{name}");
+    }
+}
+
+/// The finally body that `TryFinallyExit` runs may write a register that the function never
+/// saves, so the function does not keep it for its callers, even when its only return follows
+/// that call. With another callee in its place the convention keeps it.
+#[test]
+fn a_function_that_runs_its_finally_body_by_a_call_keeps_no_register_that_it_does_not_save() {
+    use bpl_xref::x86::Register;
+    use exception_images::{Code, Mode, Rtl, image};
+    for leaves in [true, false] {
+        let mut code = Code::new(Mode::Signature);
+        code.at(LEAF, &[0xc3]);
+        // push ebp; mov ebp, esp; call LEAF, whose body proves more than the convention
+        let pc = code.at(CALLER, &[0x55, 0x8b, 0xec]);
+        let open = code.call(pc, LEAF);
+        let pc = code.open(open);
+        // test eax, eax; je over the call that leaves the frame
+        let jump = code.at(pc, &[0x85, 0xc0]);
+        let site = jump + 2;
+        let leave = if leaves {
+            code.call_rtl(site, Rtl::TryFinallyExit)
+        } else {
+            code.call(site, LEAF)
+        };
+        code.short(jump, 0x74, leave + 5);
+        let push = code.close(leave + 5);
+        // mov ebx, 3; ret, or two nops and the ret, the finally body
+        let body = push + 5;
+        let handler = if leaves {
+            code.at(body, &[0xbb, 3, 0, 0, 0, 0xc3])
+        } else {
+            code.at(body, &[0x90, 0x90, 0xc3])
+        };
+        code.stub(handler, Rtl::HandleFinally);
+        let after = code.short(handler + 5, 0xeb, body);
+        code.push(push, after);
+        code.set_handler(open, handler);
+        // the end of the frame raises, and only the call returns
+        let end = code.call_rtl(after, Rtl::RaiseExcept);
+        code.jmp(leave, end);
+        // mov esp, ebp; pop ebp; ret
+        code.at(end, &[0x8b, 0xe5, 0x5d, 0xc3]);
+        let data = image(&code, None);
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let query = reg(CALLER, Point::Before(va(end + 3)), EBX);
+        let answer = analysis.values(&[query]).unwrap().answers[0];
+        assert_eq!(
+            matches!(value(&answer), Value::Top(TopCause::Any)),
+            leaves,
+            "{answer:?}"
+        );
+        let facts = *analysis.effects().kept_body(CALLER).unwrap();
+        assert_eq!(facts.returns, 1);
+        assert!(!facts.kept.contains(Register::EBX), "{facts:?}");
+        let kept = facts.kept_under_abi.contains(Register::EBX);
+        assert_eq!(kept, !leaves, "{facts:?}");
+    }
+}
+
+#[path = "support/class_images.rs"]
+mod class_images;
+
+/// The constructor of a record has the name form of the one of a class, so the name of an
+/// imported one with two parameters counts only when the image imports the VMT of its owner from
+/// the same module. A count that the two readings share needs no VMT.
+#[test]
+fn the_stack_after_an_imported_constructor_needs_the_vmt_of_its_class() {
+    const POINT: &str = "@System@Types@TPoint@$bctr$qqrxixi";
+    const VMT: &str = "@System@Types@TPoint@";
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    for (name, symbol, expected) in [
+        (POINT, None, None),
+        (POINT, Some(("rtl290.bpl", VMT)), Some(-4)),
+        (POINT, Some(("RTL290.BPL", VMT)), Some(-4)),
+        (POINT, Some(("vcl290.bpl", VMT)), None),
+        (POINT, Some(("rtl290.bpl", "@System@Types@TPoinT@")), None),
+        (POINT, Some(("rtl290.bpl", "@System@Types@TPoint@X")), None),
+        ("@System@Types@TPoint@$bctr$qqrxi", None, Some(-8)),
+    ] {
+        let mut app = class_images::Package::new("app.bpl");
+        let slot = app.import("rtl290.bpl", name);
+        if let Some((module, symbol)) = symbol {
+            app.import(module, symbol);
+        }
+        app.align();
+        // jmp dword [slot]
+        let thunk = app.put(&[0xff, 0x25]);
+        app.pointer(slot);
+        app.align();
+        // push ebp; mov ebp, esp; push 5; push 7; mov edx, 1; mov ecx, 2; mov eax, esp
+        let start = app.put(&[
+            0x55, 0x8b, 0xec, 0x6a, 5, 0x6a, 7, 0xba, 1, 0, 0, 0, 0xb9, 2, 0, 0, 0, 0x8b, 0xc4,
+        ]);
+        app.put(&[0xe8]);
+        let after = app.here() + 4;
+        app.dword(thunk.wrapping_sub(after));
+        // pop ecx; mov esp, ebp; pop ebp; ret
+        let pop = app.put(&[0x59, 0x8b, 0xe5, 0x5d, 0xc3]);
+        app.export("@App@Run$qqrv", start);
+        let ask = |at: u32| ValueQuery {
+            function: Va(u64::from(start)),
+            point: Point::Before(Va(u64::from(at))),
+            location: Location::Reg(ESP),
+        };
+        // the end of the frame does not depend on the call
+        let list = full(&app.build(), &[ask(pop), ask(pop + 1), ask(pop + 3)]);
+        let found = value(&list[0]);
+        let at = |frame| Value::FrameAddr {
+            entry: frame - 4,
+            frame,
+        };
+        match expected {
+            Some(frame) => {
+                assert_eq!(found, at(frame), "{name} {symbol:?}");
+                let Evidence::Proven { hypotheses, .. } = list[0].evidence() else {
+                    panic!("{name} {symbol:?} {:?}", list[0]);
+                };
+                assert_eq!(hypotheses, assumed, "{name} {symbol:?}");
+            }
+            None => assert!(
+                matches!(found, Value::Top(_)),
+                "{name} {symbol:?} {found:?}"
+            ),
+        }
+        assert_eq!(value(&list[2]), at(0), "{name}");
+    }
 }

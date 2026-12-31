@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::cfg::CfgLimits;
-use crate::dataflow::{DataflowResult, VisitOrder};
+use crate::dataflow::{DataflowResult, KeptAtReturns, VisitOrder};
 use crate::{Budget, ClassIndex, ExportTable};
 
 #[allow(clippy::duplicate_mod)]
@@ -67,6 +67,7 @@ fn finally_ebp(evidence: bool) -> (dataflow::Value, bool) {
         .prepare(
             &image,
             &index,
+            &exports,
             &imports,
             &mut prepare,
             &mut cfg,
@@ -75,7 +76,15 @@ fn finally_ebp(evidence: bool) -> (dataflow::Value, bool) {
         .unwrap();
     assert!(cache.needs_stubs(&stubs));
     cache
-        .prepare_handlers(&image, &index, &imports, &mut prepare, &mut cfg, &stubs)
+        .prepare_handlers(
+            &image,
+            &index,
+            &exports,
+            &imports,
+            &mut prepare,
+            &mut cfg,
+            &stubs,
+        )
         .unwrap();
     assert!(!cache.needs_stubs(&stubs));
     assert_eq!(cache.handler_refusal(&stubs).unwrap(), None);
@@ -191,6 +200,7 @@ fn a_quota_between_the_stub_and_its_routine_is_the_refusal_of_the_handler() {
             .prepare(
                 &image,
                 &index,
+                &exports,
                 &imports,
                 &mut prepare,
                 &mut cfg,
@@ -201,7 +211,15 @@ fn a_quota_between_the_stub_and_its_routine_is_the_refusal_of_the_handler() {
         let left = cfg.parent_mut().remaining_memory();
         cfg.parent_mut().reserve(left - room).unwrap();
         cache
-            .prepare_handlers(&image, &index, &imports, &mut prepare, &mut cfg, &stubs)
+            .prepare_handlers(
+                &image,
+                &index,
+                &exports,
+                &imports,
+                &mut prepare,
+                &mut cfg,
+                &stubs,
+            )
             .unwrap();
         let refusal = cache.handler_refusal(&stubs).unwrap();
         match (
@@ -231,4 +249,44 @@ fn a_quota_between_the_stub_and_its_routine_is_the_refusal_of_the_handler() {
     let mut cache = EffectCache::new();
     cache.stubs.insert(HANDLER, Some(routine));
     assert!(cache.handler_refusal(&[HANDLER]).is_err());
+}
+
+/// A dataflow that reaches no return shows nothing of the stack or of a register, whatever the
+/// returns that it does not reach would hold.
+#[test]
+fn a_proof_that_reaches_no_return_proves_nothing() {
+    let (data, _) = finally_image();
+    let mut budget = Budget::default();
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let start = Va(image.image_base().0 + u64::from(FRAME));
+    let options = FlowOptions::LOCATE;
+    let flow = flows
+        .get(&image, &index, &imports, start, options, &mut cfg)
+        .unwrap();
+    let none = Some(HypothesisSet::EMPTY);
+    for (reached, stack, kept) in [
+        (0, ReturnStack::Assumed, 0),
+        (1, ReturnStack::Proven, SAVED.len() as u32),
+    ] {
+        let facts = BodyFacts {
+            returns: 1,
+            pops: Some(0),
+            stack_writes: StackWrites::Counted,
+            ..BodyFacts::default()
+        };
+        let found = KeptAtReturns {
+            reached,
+            kept: [none; 4],
+            stack: none,
+        };
+        let facts = crate::abi::with_proof(flow, facts, Some(found));
+        assert_eq!((facts.stack, facts.kept.0.count_ones()), (stack, kept));
+    }
 }
