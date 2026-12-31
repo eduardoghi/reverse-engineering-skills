@@ -150,6 +150,7 @@ fn a_list_without_a_caller_leaves_the_class_of_a_place() {
 /// frame only when what it rests on is.
 #[test]
 fn what_is_refused_is_not_read_for_a_place() {
+    let _direct = crate::vcall::Direct::new();
     let mut made = Passing::new();
     let hand = [ENTER, KEEP, GIVE, UNKNOWN_CALL, TAKE, TABLE, BY_EDX, LEAVE];
     let (start, site) = made.unnamed(&hand);
@@ -181,6 +182,7 @@ fn what_is_refused_is_not_read_for_a_place() {
 /// reading shows in the answer.
 #[test]
 fn what_is_refused_is_not_read_for_a_caller() {
+    let _direct = crate::vcall::Direct::new();
     let mut made = Passing::new();
     let (start, site) = made.unnamed(&BODY);
     let hand = [ENTER, KEEP, GIVE, UNKNOWN_CALL, TAKE, Call(start), LEAVE];
@@ -251,6 +253,7 @@ fn clearing(place: i8) -> Shapes {
 /// function that clears nothing there, and costs less.
 #[test]
 fn an_object_past_a_variable_that_the_function_clears_keeps_its_class() {
+    let _direct = crate::vcall::Direct::new();
     let name = "cleanup-bounds";
     let run = |made: &Shapes, options: &VcallOptions| {
         let file = made.package.build();
@@ -302,6 +305,7 @@ fn an_object_past_a_variable_that_the_function_clears_keeps_its_class() {
 /// one as it was, but for what says so, and never takes a place for one that has nothing.
 #[test]
 fn a_quota_in_the_frame_leaves_every_first_answer() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     // mov [ebp-0Ch], eax and mov eax, [ebp-0Ch]
     let again = [
@@ -415,6 +419,7 @@ fn a_pass_that_ends_with_part_of_the_answers_is_told_in_the_site() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_costs_of_the_places_in_the_answers() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     let costs = |file: &[u8], site: u32, refused: &[&str]| {
         let without = [refused, &["private-locals"]].concat();
@@ -442,8 +447,8 @@ fn the_costs_of_the_places_in_the_answers() {
     made.passes(made.app.leaf, start);
     let file = made.app.package.build();
     let received = [&[][..], &["indexed-owners"]].map(|names| costs(&file, site, names));
-    assert_eq!([place, both], [[8959, 30049], [10163, 33910]]);
-    assert_eq!(received, [[16840, 81438], [2639, 17397]]);
+    assert_eq!([place, both], [[8997, 30121], [10201, 33982]]);
+    assert_eq!(received, [[16878, 81510], [2639, 17405]]);
 }
 
 /// A list ends at a place that the dataflow lost, and does not go on to who gave the EBP of the
@@ -451,6 +456,7 @@ fn the_costs_of_the_places_in_the_answers() {
 /// from any address, to the byte.
 #[test]
 fn a_list_that_ends_at_a_lost_place_only_saves_work() {
+    let _direct = crate::vcall::Direct::new();
     // test ecx, ecx; je over the load that comes next
     let maybe = Bytes(&[0x85, 0xc9, 0x74, 3]);
     let shapes = [

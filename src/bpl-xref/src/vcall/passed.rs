@@ -28,6 +28,7 @@ use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::{CLOSED, Caller, CallerState, EdgeKind, Param};
 use crate::cfg::search_work;
 use crate::dataflow::{EAX, ESP, Gpr, HypothesisSet, Pointed};
+use crate::denial::Denial;
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -696,6 +697,8 @@ pub(super) enum Needs {
     /// Nothing gives it one, since the callee of the call at the address left another value in the
     /// place of the frame that it came from, if the hypotheses hold.
     Left(Va, Option<HypothesisSet>),
+    /// Nothing gives it one, since the code shows this against the one that it had.
+    Denied(Denial),
     /// This, which has a pass of its own.
     Later(Open),
     /// A quota left it unread.
@@ -747,6 +750,10 @@ impl TraceReader for NeedReader<'_, '_, '_, '_> {
             }
             let divided = objects.divided(trace, at, budget)?;
             let changed = objects.changed(trace, at, budget)?;
+            if let Some(denial) = objects.denial(trace, at, budget)? {
+                self.found.push(Needs::Denied(denial));
+                continue;
+            }
             self.found
                 .push(match (objects.get(at).evidence(), divided) {
                     (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, _) => Needs::Nothing,

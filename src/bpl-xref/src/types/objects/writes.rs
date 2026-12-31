@@ -2,7 +2,9 @@
 
 use super::{Alt, JOIN_WORK, ObjectReader, TypeAnswer, Unknown};
 use crate::dataflow::{HypothesisSet, Origin, Part, Reaching, Reader, TableSource, WrittenValue};
+use crate::denial::{Contrary, Denial};
 use crate::images::ImageVa;
+use crate::program::Supposition;
 use crate::rtti::VmtLayout;
 use crate::types::Class;
 use crate::values::Trace;
@@ -44,32 +46,47 @@ impl Bytes {
 }
 
 impl ObjectReader<'_, '_, '_> {
-    /// Whether the function wrote, on every way to `to`, in the first dword of `object`, which has
-    /// the address of its table, and what it last wrote there is no table of a class that the
-    /// object can be of. What the files declare of the object ended there. A value that comes from
-    /// outside of the function can be any table. One that the function makes and is not known is
-    /// taken for no such table when the function has none at hand.
-    pub(super) fn is_overwritten(
+    /// What denies the class of `object` when the function wrote, on every way to `to`, in its first
+    /// dword, which has the address of its table, and what it last wrote there is no table of a
+    /// class that the object can be of. What the files declare of the object ended there. A value
+    /// that comes from outside of the function can be any table. One that the function makes and is
+    /// not known is taken for no such table when the function has none at hand, and that is not
+    /// certain.
+    pub(super) fn overwritten(
         &self,
         image: usize,
         trace: &Trace,
         to: Reader,
         object: &TypeAnswer,
         budget: &mut Budget,
-    ) -> Result<bool> {
+    ) -> Result<Option<Denial>> {
         let written = trace.written(to, budget)?;
-        let (Some(_), Some((object, _))) = (written.first(), object.hint()) else {
-            return Ok(false);
+        let (Some(_), Some((found, _))) = (written.first(), object.hint()) else {
+            return Ok(None);
         };
-        let alts = object.alts();
+        let denied = |at: Va, number: Option<u32>, rests: HypothesisSet, is_certain: bool| {
+            let at = ImageVa { image, va: at };
+            let denied = denies(object, rests, at, Contrary::Table(number));
+            Ok(Some(denied.only_if(is_certain)))
+        };
+        let unfollowed = |at: Va, number: Option<u32>| {
+            let at = ImageVa { image, va: at };
+            let what = Contrary::Unfollowed(number);
+            let denied = denies(object, HypothesisSet::EMPTY, at, what);
+            Ok(Some(denied.only_if(false)))
+        };
+        let alts = found.alts();
         budget.work(alts.len() as u64)?;
         let is_object = |alt: &Alt| matches!(alt, Alt::Instance { .. });
         if alts.is_empty() || !alts.iter().all(is_object) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut unknown = None;
         let mut bytes = Bytes::default();
-        let mut is_last = false;
+        // The first of the last writes, and what all of them rest on.
+        let mut first = None;
+        let mut rests = HypothesisSet::EMPTY;
+        let mut is_certain = true;
         for one in written {
             budget.work(1)?;
             if let WrittenValue::Elsewhere(at) = one.value {
@@ -80,11 +97,10 @@ impl ObjectReader<'_, '_, '_> {
                     .is_some()
                     && !self.is_table(image, at, alts, budget)?
                 {
-                    return Ok(true);
+                    return unfollowed(one.at, Some(at));
                 }
                 continue;
             }
-            is_last |= !matches!(one.value, WrittenValue::Supposed { .. });
             let found = match &one.value {
                 &WrittenValue::Address(at) => {
                     bytes.take(at);
@@ -99,72 +115,93 @@ impl ObjectReader<'_, '_, '_> {
                     continue;
                 }
                 WrittenValue::Register(read) => {
+                    // What was written over another table is not told here.
+                    for &site in read.sites() {
+                        is_certain &= !self.is_replaced(trace.position(site, budget)?);
+                    }
                     match self.has_table(image, trace, read, alts, budget)? {
-                        None => return Ok(false),
+                        None => return Ok(None),
                         found => found,
                     }
                 }
                 WrittenValue::Unknown => None,
                 WrittenValue::Supposed { .. } => continue,
-                WrittenValue::Lost | WrittenValue::Elsewhere(_) => return Ok(true),
+                WrittenValue::Lost | WrittenValue::Elsewhere(_) => {
+                    return unfollowed(one.at, None);
+                }
             };
+            rests = rests.union(one.rests);
+            first = first.or(Some(one));
             match found {
-                Some(true) => return Ok(false),
+                Some(true) => return Ok(None),
                 Some(false) => {}
                 None => unknown = unknown.max(Some(one.at)),
             }
         }
-        if !is_last {
-            return Ok(false);
-        }
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        let number = number_of(trace, &first.value, budget)?;
         if bytes.is_later {
-            return Ok(unknown.is_none() && !self.can_be_made(&bytes, alts, budget)?);
+            return match unknown.is_none() && !self.can_be_made(&bytes, alts, budget)? {
+                true => denied(first.at, number, rests, is_certain),
+                false => Ok(None),
+            };
         }
         let Some(last) = unknown else {
-            return Ok(true);
+            return denied(first.at, number, rests, is_certain);
         };
         for source in trace.sources() {
             budget.work(1)?;
             let table = match *source {
                 TableSource::Address(at) => Some(at),
                 TableSource::Cell(at) => self.classes().set().images()[image].field(at, budget)?,
-                TableSource::Object(at) if at <= last => return Ok(false),
+                TableSource::Object(at) if at <= last => return Ok(None),
                 TableSource::Object(_) => None,
             };
             if let Some(table) = table
                 && self.is_table(image, table, alts, budget)?
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(true)
+        denied(last, None, rests, false)
     }
 
-    /// Whether the load at `at` in the list gets from a field the address of an object of the
-    /// module that a routine called just before left there, and the table that the file has in that
-    /// object is the one of a class that the field cannot have.
-    pub(super) fn is_changed(
+    /// What denies the class of the load at `at` in the list when it gets from a field the address
+    /// of an object of the module that a routine called just before left there, and the table that
+    /// the file has in that object is the one of a class that the field cannot have.
+    pub(super) fn changed_field(
         &self,
         image: usize,
         trace: &Trace,
         at: usize,
         budget: &mut Budget,
-    ) -> Result<bool> {
+    ) -> Result<Option<Denial>> {
         let to = Reader::Field(trace.origins()[at].0);
-        let written = trace.written(to, budget)?;
-        let Some(&WrittenValue::Address(number)) = written.first().map(|one| &one.value) else {
-            return Ok(false);
+        let Some(written) = trace.written(to, budget)?.first() else {
+            return Ok(None);
         };
-        let Some((found, _)) = self.answers.get(self.nodes[at].found).hint() else {
-            return Ok(false);
+        let WrittenValue::Address(number) = written.value else {
+            return Ok(None);
+        };
+        let object = self.answers.get(self.nodes[at].found);
+        let Some((found, _)) = object.hint() else {
+            return Ok(None);
         };
         let table = self.dword_at(image, number, budget)?;
-        self.is_another(image, table, found.alts(), budget)
+        let is_another = self.is_another(image, table, found.alts(), budget)?;
+        let va = written.at;
+        let denied = || {
+            let at = ImageVa { image, va };
+            denies(object, written.rests, at, Contrary::Field(number))
+        };
+        Ok(is_another.then(denied))
     }
 
     /// What it takes for a routine to change the table of `object` before `to` reads it to the one of
-    /// a class that the object cannot have, when `object` does not rest on that. It cannot deny the
-    /// class, and who has the answer is told that it rests on it.
+    /// a class that the object cannot have, when `object` does not rest on that. The class stays,
+    /// and who has the answer is told that it rests on it.
     pub(super) fn supposed(
         &self,
         image: usize,
@@ -378,6 +415,33 @@ impl ObjectReader<'_, '_, '_> {
             _ => false,
         }
     }
+}
+
+/// What a write that `rests` on this does against the class of `object` and that an object keeps its
+/// table. A class that is only a candidate is no statement that the write could contradict.
+fn denies(object: &TypeAnswer, rests: HypothesisSet, at: ImageVa, what: Contrary) -> Denial {
+    let basis = object.basis();
+    let rests = (basis.values.union(rests), basis.program);
+    Denial::new(at, what, Supposition::Declared, rests).only_if(object.missing().is_none())
+}
+
+/// The number that `value` is, when one instruction gives it.
+fn number_of(trace: &Trace, value: &WrittenValue, budget: &mut Budget) -> Result<Option<u32>> {
+    Ok(match value {
+        &(WrittenValue::Address(number) | WrittenValue::Number(number)) => Some(number),
+        WrittenValue::Register(read) => match read.from.single() {
+            Some(site) => match trace.origins()[trace.position(site, budget)?].1 {
+                Origin::Constant {
+                    value,
+                    part: Part::Full,
+                    ..
+                } => Some(value),
+                _ => None,
+            },
+            None => None,
+        },
+        _ => None,
+    })
 }
 
 #[cfg(test)]

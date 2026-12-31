@@ -5,14 +5,14 @@ use super::received::{BODY, CLOSED, HAND, KEEP, LEAVE, Passing, each_of};
 use super::typed::cast_to;
 use super::*;
 
-const NAME: &str = "called-start";
+pub(super) const NAME: &str = "called-start";
 /// `push ebp; mov ebp, esp`, and what undoes it.
-const PROLOGUE: Code<'static> = Bytes(&[0x55, 0x8b, 0xec]);
-const EPILOGUE: Code<'static> = Bytes(&[0x5d, 0xc3]);
+pub(super) const PROLOGUE: Code<'static> = Bytes(&[0x55, 0x8b, 0xec]);
+pub(super) const EPILOGUE: Code<'static> = Bytes(&[0x5d, 0xc3]);
 
 /// A function after constants that end as none does, so that only the call of an
 /// exported one says that it starts there.
-fn called(app: &mut App, pieces: &[Code<'_>]) -> (u32, u32) {
+pub(super) fn called(app: &mut App, pieces: &[Code<'_>]) -> (u32, u32) {
     app.package.align();
     app.package.put(b"\x0bABCDEFGHIJK");
     let pieces = [&[PROLOGUE][..], pieces, &[EPILOGUE]].concat();
@@ -49,6 +49,22 @@ fn an_answer_of_a_function_found_only_by_its_caller_supposes_it() {
     let text = unowned(&refused.answers[0]);
     assert!(text.ends_with("was left out (called-start)"), "{text}");
     assert_eq!(refused.report.incomplete.sites, 0);
+}
+
+/// The flow of such a start before the call does not reach it. Without the second examination the
+/// error still says that a start was left out.
+#[test]
+fn a_call_without_a_function_says_what_was_refused() {
+    let mut app = App::new();
+    called(&mut app, &[RET]);
+    app.package.align();
+    app.package.put(b"\x0bABCDEFGHIJK");
+    let (_, site) = put(&mut app.package, &[TABLE, BY_EDX, RET]);
+    let file = app.package.build();
+    let [whole, refused] = [VcallOptions::default(), refusing(&[NAME])]
+        .map(|options| ask(&[&file], &[site], &options).answers.remove(0));
+    assert!(!unowned(&whole).contains(NAME));
+    assert!(unowned(&refused).ends_with("was left out (called-start)"));
 }
 
 /// What the flow of such a function does not say rests on its start too, when
@@ -216,6 +232,7 @@ fn the_answers_of_called_starts_depend_on_no_other_site() {
 /// no owner was found only when it was examined whole.
 #[test]
 fn a_quota_of_the_second_examination_takes_no_answer_away() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     let (file, sites) = every_kind();
     let mut free = Budget::default();
@@ -280,6 +297,7 @@ fn a_quota_of_the_second_examination_takes_no_answer_away() {
 /// nothing else.
 #[test]
 fn a_pass_with_nothing_to_examine_costs_one_look_at_each_site() {
+    let _direct = crate::vcall::Direct::new();
     let mut made = Passing::new();
     let (start, site) = made.unnamed(&BODY);
     made.passes(made.app.leaf, start);
@@ -305,6 +323,7 @@ fn a_pass_with_nothing_to_examine_costs_one_look_at_each_site() {
 /// to be written, and pays for the three.
 #[test]
 fn a_site_of_the_pass_pays_for_its_searches_each_time_that_it_is_asked() {
+    let _direct = crate::vcall::Direct::new();
     const ASKED: usize = 64;
     // What one more question costs the pass when the others are of so many
     // sites. The lists depend on how many the questions are.

@@ -13,12 +13,15 @@
 
 use std::io::{self, Write};
 
+use super::denied::{self, Denials};
 use super::lists::{List, Lists, Row, Tables};
 use super::trace::{Alternative, Form, Function, Trace, Typing};
-use super::{Answer, Assumptions, Level, Place, Solved, entered};
+use super::{Answer, Assumptions, Lacks, Level, Place, Solved, entered};
 use crate::case::{exhaustion_text, gap_text};
 use crate::classes::{ClassId, OpenCause};
 use crate::dataflow::Hypothesis;
+use crate::denial::Denial;
+use crate::images::ImageVa;
 use crate::slots::Path;
 use crate::sorting::sort_held_by_key;
 use crate::strings::safe_bytes;
@@ -100,6 +103,8 @@ pub(super) fn site_bytes(
             unread: None,
             entry: None,
             accepted: Assumptions::ALL,
+            denials: Denials::default(),
+            lacks: Lacks::default(),
         };
         object(out, &place)?;
         outside(out, lists, tables)
@@ -364,14 +369,34 @@ fn list(names: impl Iterator<Item = impl AsRef<str>>) -> String {
     text
 }
 
+/// Where `denial` is, with the name of its module when that is not the one of the call.
+fn address(denial: &Denial, lists: &Lists<'_, '_>) -> String {
+    let ImageVa { image, va } = denial.at;
+    match lists.module(image).filter(|_| image != 0) {
+        None => format!("0x{:08x}", va.0),
+        Some(module) => format!("0x{:08x} of {}", va.0, safe_bytes(module)),
+    }
+}
+
+/// The steps that tell what the code shows against an answer, and that some of it is not shown.
+fn denied_steps(denials: Denials<'_>, lists: &Lists<'_, '_>) -> impl Iterator<Item = String> {
+    let steps = denials.shown();
+    let steps = steps.map(|denial| denied::step(denial, &address(denial, lists)));
+    let [certain, others] = denials.left_out();
+    let more = (certain + others > 0)
+        .then(|| format!("{certain} more contradictions and {others} more possible ones"));
+    steps.chain(more)
+}
+
 /// Writes one answer, and returns whether it left classes out.
-fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
+pub(super) fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
     let &Place {
         traced,
         lists,
         at,
         told,
         unread,
+        denials,
         ..
     } = place;
     let (site, one) = &traced.sites[at];
@@ -397,6 +422,18 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
     let missing = list(answer.lacks.names());
     if !missing.is_empty() {
         write!(out, "; missing {missing}")?;
+    }
+    for denial in denials.certain() {
+        let names: Vec<_> = denied::assumptions(denial).names().collect();
+        let at = address(denial, lists);
+        match &names[..] {
+            [name] => write!(out, "; contradicted {name} at {at}")?,
+            [one, other] => write!(out, "; {one} and {other} cannot both hold at {at}")?,
+            _ => {
+                let names = names.join(", ");
+                write!(out, "; {names} cannot all hold at {at}")?;
+            }
+        }
     }
     let unentered = entered::unread(place.entry);
     if let Some(cause) = answer.stopped.or(unread).or(unentered) {
@@ -435,6 +472,9 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         .chain(told)
         .chain(entered.as_deref())
     {
+        writeln!(out, "    {step}")?;
+    }
+    for step in denied_steps(denials, lists) {
         writeln!(out, "    {step}")?;
     }
     let mut alternatives = traced.alternatives(facts).iter().peekable();
@@ -818,13 +858,14 @@ fn key<W: Write>(out: &mut W, name: &str) -> io::Result<()> {
     write!(out, ",\n  \"{name}\": ")
 }
 
-fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
+pub(super) fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
     let &Place {
         traced,
         lists,
         at,
         told,
         unread,
+        denials,
         ..
     } = place;
     let (site, one) = &traced.sites[at];
@@ -844,6 +885,18 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
     strings(out, answer.assumed.names())?;
     key(out, "missing")?;
     strings(out, answer.lacks.names())?;
+    key(out, "conflicts")?;
+    array(out, denials.certain(), |out, denial| {
+        write!(out, "{{\"names\": ")?;
+        strings(out, denied::assumptions(denial).names())?;
+        let at = denial.at;
+        write!(out, ", \"at\": \"0x{:08x}\", \"module\": ", at.va.0)?;
+        match lists.module(at.image).filter(|_| at.image != 0) {
+            None => write!(out, "null")?,
+            Some(module) => quoted_name(out, module)?,
+        }
+        write!(out, "}}")
+    })?;
     key(out, "function")?;
     function(out, facts.function)?;
     key(out, "reach")?;
@@ -899,6 +952,8 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
     let steps = steps.chain(told.filter(|_| paid));
     let entered = entered::step(place.entry);
     let steps = steps.chain(entered.as_deref());
+    let against: Vec<_> = denied_steps(denials, lists).filter(|_| paid).collect();
+    let steps = steps.chain(against.iter().map(String::as_str));
     key(out, "steps")?;
     strings(out, steps)?;
     let targets = answer.level.has_targets();

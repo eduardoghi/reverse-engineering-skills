@@ -20,8 +20,8 @@
 //! before the load of a fixed address or of a field left there, in one block, is what the load
 //! gets.
 //!
-//! No hypothesis counts here, since what one gives cannot deny another one. What is written
-//! under one that the object does not rest on is given apart ([`WrittenValue::Supposed`]). After a
+//! What is written under a hypothesis that the object does not rest on is given apart
+//! ([`WrittenValue::Supposed`]), since the answer does not name it. After a
 //! call that is only supposed to keep a register, a write through it is of the object of the reader
 //! when nothing changed the register between the two. Both have the same value then, whatever it
 //! is. For the place that an object was loaded from, that is only looked for in one block. A value
@@ -58,6 +58,9 @@ pub struct Written {
     /// The instruction.
     pub at: Va,
     pub value: WrittenValue,
+    /// What it takes for the write to be there and to leave that. All of it is of the frame, or the
+    /// object of the reader rests on it too.
+    pub rests: HypothesisSet,
 }
 
 /// What reads the object after a write.
@@ -88,7 +91,7 @@ pub enum WrittenValue {
     /// Something of the function writes in a way that is not followed, and may have written there.
     Lost,
     /// This number is written there if these hold, by the function or by a routine that it calls,
-    /// and the object of the reader does not rest on them all. One hypothesis denies no other, so it is not known.
+    /// and the object of the reader does not rest on them all. So it is not known.
     Supposed { number: u32, needs: HypothesisSet },
     /// This number is written, on some way, over the first dword of what a place of the frame has,
     /// which may be the object.
@@ -1173,18 +1176,19 @@ impl Read<'_> {
         Ok(())
     }
 
-    /// What `touch` leaves in the first dword of its object, `None` when that is known only under
-    /// a hypothesis or can be any table.
+    /// What `touch` leaves in the first dword of its object, with what of the frame that
+    /// takes. `None` when it is known only under another hypothesis or can be any table.
     fn value_of(
         &self,
         touch: &Touch,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<Option<WrittenValue>, Stop> {
+    ) -> Result<Option<(WrittenValue, HypothesisSet)>, Stop> {
+        const ALONE: HypothesisSet = HypothesisSet::EMPTY;
         meter.charge(1)?;
         let op = touch.op as usize;
         if let Some((_, number)) = self.table_left(op) {
-            return Ok(Some(WrittenValue::Address(number)));
+            return Ok(Some((WrittenValue::Address(number), ALONE)));
         }
         let is_whole = matches!(
             touch.place,
@@ -1203,18 +1207,19 @@ impl Read<'_> {
             _ if is_whole && matches!(self.program.ops[op], Op::Pop { .. }) => None,
             Some(Src::Imm(value)) if is_whole => {
                 let is_none = self.relocations.required() == Some(true);
-                return Ok(Some(match is_none && !self.is_address(op, meter)? {
+                let written = match is_none && !self.is_address(op, meter)? {
                     true => WrittenValue::Number(value),
                     false => WrittenValue::Address(value),
-                }));
+                };
+                return Ok(Some((written, ALONE)));
             }
             Some(Src::Reg(view)) if is_whole && view.part == Part::Full => Some(view.reg),
-            _ => return Ok(Some(WrittenValue::Unknown)),
+            _ => return Ok(Some((WrittenValue::Unknown, ALONE))),
         };
         if from.is_some() {
             let [_, stored] = self.look(op, closing, meter)?;
             if self.is_told(&stored, meter)? {
-                return Ok(Some(WrittenValue::Register(stored)));
+                return Ok(Some((WrittenValue::Register(stored), stored.values)));
             }
         }
         let at = self.block_of(op, meter)?;
@@ -1233,7 +1238,7 @@ impl Read<'_> {
         let is_number = |value: &Value| matches!(value.kind(), Kind::Const(_));
         Ok(value.and_then(|value| match value.kind() {
             Kind::Const(number) if value.hypotheses().is_of_the_frame() => {
-                Some(WrittenValue::Address(number))
+                Some((WrittenValue::Address(number), value.hypotheses()))
             }
             // It comes from outside of the function, and can be any table.
             Kind::Entry { .. } | Kind::Arg { .. } | Kind::Origin { .. } => None,
@@ -1242,7 +1247,7 @@ impl Read<'_> {
             _ => value
                 .hypotheses()
                 .is_empty()
-                .then_some(WrittenValue::Unknown),
+                .then_some((WrittenValue::Unknown, ALONE)),
         }))
     }
 
@@ -1333,6 +1338,7 @@ impl Read<'_> {
                 to,
                 at: Va(self.base + u64::from(self.program.sites[op as usize])),
                 value: WrittenValue::Supposed { number, needs },
+                rests: needs,
             };
             let budget = meter.budget.parent_mut();
             budget.push(&mut closing.written, written)?;
@@ -1343,7 +1349,13 @@ impl Read<'_> {
             let tables = closing.tables.iter().copied().map(WrittenValue::Elsewhere);
             for value in lost.into_iter().chain(tables) {
                 let at = Va(self.base);
-                let written = Written { to, at, value };
+                let rests = HypothesisSet::EMPTY;
+                let written = Written {
+                    to,
+                    at,
+                    value,
+                    rests,
+                };
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut closing.written, written)?;
             }
@@ -1352,7 +1364,7 @@ impl Read<'_> {
         let first = closing.written.len();
         for at in 0..ways.room.found.len() {
             let touch = ways.touches[ways.room.found[at] as usize];
-            let Some(value) = self.value_of(&touch, closing, meter)? else {
+            let Some((value, rests)) = self.value_of(&touch, closing, meter)? else {
                 closing.written.truncate(first);
                 return Ok(());
             };
@@ -1366,6 +1378,7 @@ impl Read<'_> {
                 to,
                 at: Va(self.base + u64::from(self.program.sites[touch.op as usize])),
                 value,
+                rests: rests.union(ways.rests(&touch, meter)?),
             };
             let budget = meter.budget.parent_mut();
             budget.push(&mut closing.written, written)?;
@@ -1375,6 +1388,7 @@ impl Read<'_> {
                 to,
                 at: Va(self.base + u64::from(self.program.sites[op as usize])),
                 value: WrittenValue::Later { number, size },
+                rests: HypothesisSet::EMPTY,
             };
             let budget = meter.budget.parent_mut();
             budget.push(&mut closing.written, written)?;
@@ -1929,6 +1943,20 @@ impl Ways<'_, '_> {
         let both = self.read_by(reader, meter)?;
         // Which of the two registers of a call is asked is not said.
         Ok(one.is_some_and(|[one, _]| both == Some([one; 2])))
+    }
+
+    /// What it takes for `touch` to be where it is, by the register that it goes through and by the
+    /// place that gave it.
+    fn rests(&self, touch: &Touch, meter: &mut FlowMeter<'_, '_>) -> Result<HypothesisSet, Stop> {
+        let Some(place) = touch.place else {
+            return Ok(HypothesisSet::EMPTY);
+        };
+        Ok(match self.origin(place.base, meter)? {
+            Some(Origin::Held { entry: from, .. } | Origin::Load { base: from, .. }) => {
+                place.values.union(from.values)
+            }
+            _ => place.values,
+        })
     }
 
     fn is_call(&self, touch: &Touch) -> bool {

@@ -1,7 +1,9 @@
 //! What gives the class of a value, on the way back from its definition.
 
 use super::{NOTHING, Node, Objects, Role, Through, UNDECLARED, Variable, needed, typing};
+use crate::cfg::search_work;
 use crate::dataflow::{DefSite, Definitions, GivesBack, Gpr, HypothesisSet, Origin, Unfollowed};
+use crate::denial::Denial;
 use crate::images::ImageVa;
 use crate::types::{Basis, MAX_ALTS, Missing, Type, TypeAnswer, TypeEvidence, Unknown};
 
@@ -285,6 +287,64 @@ impl Objects<'_> {
             self.reach(&mut reached, read, budget)?;
         }
         Ok(None)
+    }
+
+    /// What the code shows against the class of `asked`, a place in [`Trace::asked`], when that is
+    /// why it has none. It is certain when every way that gives the value goes through a certain
+    /// one. A way that gives `nil` does not count, since a read through it fails.
+    pub fn denial(
+        &self,
+        trace: &Trace,
+        asked: usize,
+        budget: &mut Budget,
+    ) -> Result<Option<Denial>> {
+        let why = TypeEvidence::Unknown(Unknown::Overwritten);
+        let (true, Ok(value)) = (self.get(asked).evidence() == why, &trace.asked()[asked]) else {
+            return Ok(None);
+        };
+        budget.work(search_work(self.denied_asked.len()))?;
+        let own = self
+            .denied_asked
+            .binary_search_by_key(&asked, |&(at, _)| at);
+        if let Ok(own) = own {
+            return Ok(Some(self.denied_asked[own].1.under(value.program)));
+        }
+        let mut denial: Option<Denial> = None;
+        let mut is_every = true;
+        let mut reached = Vec::new();
+        let sites = typing(self.created, &value.read, budget)?;
+        self.reach(&mut reached, sites, budget)?;
+        let mut at = 0;
+        while let Some(&site) = reached.get(at) {
+            at += 1;
+            let place = trace.position(site, budget)?;
+            let node = &self.nodes[place];
+            if let Some(one) = self.denied_at(place) {
+                denial = Some(denial.map_or(one, |denial| denial.or(one)));
+                continue;
+            }
+            let origin = &trace.origins()[place].1;
+            match needed(origin, node.role) {
+                Some(read) => {
+                    let sites = typing(self.created, read, budget)?;
+                    is_every &= !sites.is_empty();
+                    self.reach(&mut reached, sites, budget)?;
+                }
+                None => is_every &= matches!(origin, Origin::Constant { value: 0, .. }),
+            }
+        }
+        Ok(denial.map(|denial| denial.only_if(is_every).under(value.program)))
+    }
+
+    /// What denies the definition at `place` itself, and not one that it needs.
+    fn denied_at(&self, place: usize) -> Option<Denial> {
+        let reason = self.nodes[place].reason? as usize;
+        let first = self.stopped.len() - self.denied.len();
+        let own = self.stopped[reason].1 as usize == place;
+        reason
+            .checked_sub(first)
+            .filter(|_| own)
+            .map(|at| self.denied[at])
     }
 
     /// Adds to `reached` those of `sites` that it does not have.

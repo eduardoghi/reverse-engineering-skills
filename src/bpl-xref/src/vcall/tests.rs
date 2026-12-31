@@ -13,6 +13,7 @@ use crate::values::local::LocalQuery;
 
 mod called;
 mod changed;
+mod contradictions;
 mod created;
 mod entered;
 mod given;
@@ -34,6 +35,8 @@ struct Seen {
     /// Without `known-addresses`, which every answer with targets has ([`ask_within`]).
     assumed: Vec<&'static str>,
     missing: Vec<&'static str>,
+    /// The names and the address of each contradiction.
+    conflicts: Vec<(Vec<&'static str>, u64)>,
     reach: bool,
     function: Option<Va>,
     offset: i32,
@@ -80,6 +83,7 @@ fn ask_within(files: &[&[u8]], sites: &[u32], options: &VcallOptions, budget: &m
                 form: facts.form.as_str(),
                 assumed: answer.assumed.names().filter(|name| !known(name)).collect(),
                 missing: answer.lacks.names().collect(),
+                conflicts: conflicts(&place),
                 reach: !facts.reach.is_empty(),
                 function: facts.function.map(|function| function.start),
                 offset: facts.offset,
@@ -110,6 +114,18 @@ fn assert_noted(solved: &Solved<'_, '_>) {
         let others = open.iter().any(|open| !LAST.contains(open));
         assert_eq!(Pass::Others.is_wanted(traced), others, "{open:?}");
     }
+}
+
+/// The names and the address of each contradiction of `place`.
+fn conflicts(place: &Place<'_, '_, '_>) -> Vec<(Vec<&'static str>, u64)> {
+    let certain = place.denials.certain();
+    let each = certain.map(|one| {
+        (
+            super::denied::assumptions(one).names().collect(),
+            one.at.va.0,
+        )
+    });
+    each.collect()
 }
 
 fn one(files: &[&[u8]], site: u32, options: &VcallOptions) -> Seen {
@@ -533,6 +549,7 @@ fn the_form_of_a_call_says_what_its_answer_is() {
                 form,
                 assumed: vec![],
                 missing,
+                conflicts: Vec::new(),
                 reach: false,
                 function: Some(Va(start.into())),
                 offset,
@@ -1122,6 +1139,7 @@ fn written_and_told(solved: &Solved<'_, '_>, places: &[usize]) -> (u64, u64) {
 /// the first, and nothing is written that was not paid for.
 #[test]
 fn the_work_of_the_budget_may_end_in_any_part() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     let Across { library, app, site } = across("lib.bpl");
     let mut app = app;
@@ -2863,7 +2881,7 @@ fn the_costs_of_the_lists_of_a_query() {
                 used.work - before.work,
                 used.memory_bytes - before.memory_bytes,
             ];
-            assert_eq!(spent, [759_337, 48_137]);
+            assert_eq!(spent, [759_527, 48_137]);
             Ok(())
         },
     )

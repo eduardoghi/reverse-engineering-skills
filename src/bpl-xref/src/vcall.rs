@@ -70,6 +70,7 @@ use crate::cfg::{CfgLimits, search_work};
 use crate::claim::is_fixed;
 use crate::classes::{ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::{Hypothesis, HypothesisSet};
+use crate::denial::Denial;
 use crate::images::ImageSet;
 use crate::interfaces::Interfaces;
 use crate::listed::listed;
@@ -82,6 +83,7 @@ use crate::strings::safe_bytes;
 use crate::types::{self, MissingSet, ObjectReader};
 use crate::{Budget, Error, FileTables, ImportTarget, PeView, Va};
 
+mod denied;
 mod entered;
 mod flows;
 mod lists;
@@ -91,6 +93,7 @@ mod tests;
 mod trace;
 mod write;
 
+use denied::{Denials, Denied};
 use flows::Open;
 use lists::{List, Lists, Moves};
 use trace::gained::{self, Gained};
@@ -562,6 +565,10 @@ impl<'t> Answer<'t> {
         if answer.level.has_targets() {
             answer.enter(place);
         }
+        if answer.level.has_targets() && place.lacks != Lacks::default() {
+            answer.level = Level::Candidate;
+            answer.lacks = place.lacks;
+        }
         answer
     }
 
@@ -600,6 +607,10 @@ struct Place<'t, 's, 'a> {
     /// once that was looked for, in an answer with targets.
     entry: Option<Entry>,
     accepted: Assumptions,
+    /// What the code shows against it.
+    denials: Denials<'t>,
+    /// What keeps it from naming targets whatever its trace says, nothing when nothing does.
+    lacks: Lacks,
 }
 
 /// The answers of a run.
@@ -615,6 +626,18 @@ struct Solved<'s, 'a> {
     /// none while they were not looked for ([`entered`]).
     entries: Vec<Option<Entry>>,
     accepted: Assumptions,
+    /// What the code shows against them, by the sites of the first trace.
+    denied: Denied,
+    /// Those that rest on something that the caller refused, asked again without it.
+    refused: Option<Refused<'s, 'a>>,
+}
+
+/// The answers without what the caller refused.
+struct Refused<'s, 'a> {
+    /// Their positions in the first trace, each with what the answer lacks with nothing refused,
+    /// when that has no targets.
+    sites: Vec<(usize, Lacks)>,
+    solved: Box<Solved<'s, 'a>>,
 }
 
 /// The answers of the sites that only the second examination gives an owner, or
@@ -628,16 +651,71 @@ struct Owned<'s, 'a> {
 }
 
 impl<'s, 'a> Solved<'s, 'a> {
-    /// The best answer for the site at `at` of the first trace.
+    /// The answer for the site at `at` of the first trace, without what the
+    /// caller refused.
     fn place<'t>(&'t self, at: usize) -> Place<'t, 's, 'a> {
+        let whole = self.whole(at);
+        let Some(refused) = &self.refused else {
+            return whole;
+        };
+        let Ok(here) = refused.sites.binary_search_by_key(&at, |&(site, _)| site) else {
+            return whole;
+        };
+        let lacks = match whole.lacks == Lacks::default() {
+            true => refused.sites[here].1,
+            false => whole.lacks,
+        };
+        Place {
+            entry: whole.entry,
+            denials: whole.denials,
+            lacks,
+            ..refused.solved.found(here)
+        }
+    }
+
+    /// The best answer for that site with nothing refused.
+    fn whole<'t>(&'t self, at: usize) -> Place<'t, 's, 'a> {
+        self.with(at, self.denied.of(at))
+    }
+
+    /// The same when the code shows `denials` against it.
+    fn with<'t>(&'t self, at: usize, denials: Denials<'t>) -> Place<'t, 's, 'a> {
         let entry = self.entries.get(at).copied().flatten();
+        let missing = denials.shown().map(denied::missing);
         Place {
             entry,
+            denials,
+            lacks: missing.fold(Lacks::default(), Lacks::with),
             ..self.found(at)
         }
     }
 
-    /// [`Solved::place`] without the ways to the site.
+    /// Gives `then` what the code shows against each answer in every trace, with
+    /// the position of its site in the first one.
+    fn each_denial(
+        &self,
+        budget: &mut Budget,
+        then: &mut dyn FnMut(usize, Denial, &mut Budget) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        budget.work(self.traced.denied.len() as u64)?;
+        for &(at, denial) in &self.traced.denied {
+            then(at, denial, budget)?;
+        }
+        for (second, _) in self.second.iter().chain(self.last.iter().flatten()) {
+            budget.work(second.trace.denied.len() as u64)?;
+            for &(here, denial) in &second.trace.denied {
+                then(second.first(here), denial, budget)?;
+            }
+        }
+        if let Some(Owned { sites, solved, .. }) = &self.gained {
+            let mut then =
+                |here: usize, denial, budget: &mut Budget| then(sites[here], denial, budget);
+            solved.each_denial(budget, &mut then)?;
+        }
+        Ok(())
+    }
+
+    /// [`Solved::whole`] without the ways to the site and what the code shows against it.
     fn found<'t>(&'t self, at: usize) -> Place<'t, 's, 'a> {
         if let Some(gained) = &self.gained
             && let Some(here) = gained::find(&gained.sites, at)
@@ -652,6 +730,8 @@ impl<'s, 'a> Solved<'s, 'a> {
             unread: None,
             entry: None,
             accepted: self.accepted,
+            denials: Denials::default(),
+            lacks: Lacks::default(),
         };
         let Some(open) = self.traced.sites[at]
             .1
@@ -706,7 +786,11 @@ impl<'s, 'a> Solved<'s, 'a> {
         let again = self.second.iter().chain(self.last.iter().flatten());
         let again: u64 = again.map(|(second, _)| second.trace.functions).sum();
         let gained = self.gained.as_ref().map_or(0, |one| one.solved.functions());
-        self.traced.functions + again + gained
+        let refused = self
+            .refused
+            .as_ref()
+            .map_or(0, |one| one.solved.functions());
+        self.traced.functions + again + gained + refused
     }
 
     /// The bytes paid for.
@@ -715,11 +799,43 @@ impl<'s, 'a> Solved<'s, 'a> {
         let again = self.second.iter().chain(self.last.iter().flatten());
         let again: u64 = again.map(|(_, lists)| lists.paid).sum();
         let gained = self.gained.as_ref().map_or(0, |one| one.solved.paid());
-        self.lists.paid + again + gained
+        let refused = self.refused.as_ref().map_or(0, |one| one.solved.paid());
+        self.lists.paid + again + gained + refused + self.denied.paid
     }
 }
 
 impl Place<'_, '_, '_> {
+    /// All that its text says that it rests on. One without a function may have
+    /// one that only [`Supposition::CalledStart`] gives, which it then tells of.
+    fn rests(&self) -> Assumptions {
+        let Ok(facts) = &self.traced.sites[self.at].1.facts else {
+            return Assumptions::program(ProgramSet::of(Supposition::CalledStart));
+        };
+        let reach = Assumptions {
+            values: facts.reach,
+            ..Assumptions::NONE
+        };
+        let ways = self.traced.alternatives(facts).iter();
+        let ways = ways.map(|way| way.origin);
+        ways.fold(
+            Answer::of(self, facts).assumed.union(reach),
+            Assumptions::union,
+        )
+    }
+
+    /// What keeps it from having targets, nothing when it has some.
+    fn lacking(&self) -> Lacks {
+        let Ok(facts) = &self.traced.sites[self.at].1.facts else {
+            return Lacks::default();
+        };
+        let answer = Answer::of(self, facts);
+        match answer.level.has_targets() {
+            true => Lacks::default(),
+            false if answer.lacks == Lacks::default() => answer.lacks.with(Missing::ObjectType),
+            false => answer.lacks,
+        }
+    }
+
     /// The quota that left it without an answer.
     fn stopped(&self) -> Option<Exhaustion> {
         let facts = self.traced.sites[self.at].1.facts.as_ref().ok()?;
@@ -751,6 +867,7 @@ pub fn run_vcall<W: Write>(
 }
 
 /// What every question of a run reads the types with.
+#[derive(Clone, Copy)]
 struct World<'w, 's, 'a> {
     classes: &'w ClassWorld<'s, 'a>,
     interfaces: &'w Interfaces<'a>,
@@ -901,6 +1018,8 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
             gained: None,
             entries: Vec::new(),
             accepted: self.options.accepted,
+            denied: Denied::default(),
+            refused: None,
         };
         solved.second =
             self.ask_again(analysis, again, &solved.traced, Pass::Others, &asked, stop)?;
@@ -909,6 +1028,205 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
             asked,
             solved: Box::new(solved),
         }))
+    }
+}
+
+/// The readers of the types that the answers of a run use.
+#[derive(Default)]
+struct Readers<'w, 's, 'a> {
+    first: Option<ObjectReader<'w, 's, 'a>>,
+    again: Option<ObjectReader<'w, 's, 'a>>,
+    owned: Option<ObjectReader<'w, 's, 'a>>,
+    owned_again: Option<ObjectReader<'w, 's, 'a>>,
+    lasts: [[Option<ObjectReader<'w, 's, 'a>>; 2]; LAST.len()],
+}
+
+impl<'w, 's, 'a> World<'w, 's, 'a> {
+    /// The answers for `distinct`, in ascending order, by every pass. `ascending`
+    /// has the position there of each site as many times as it was asked. `stop`
+    /// is as in [`World::ask_again`].
+    fn answer<'l>(
+        &self,
+        analysis: &mut Analysis<'a, '_>,
+        readers: &'l mut Readers<'w, 's, 'a>,
+        distinct: &[Va],
+        ascending: &[usize],
+        stop: &mut Option<Exhaustion>,
+    ) -> Result<Solved<'l, 'a>, AnalysisError>
+    where
+        'w: 'l,
+    {
+        let Readers {
+            first: objects,
+            again,
+            owned,
+            owned_again,
+            lasts,
+        } = readers;
+        // A refused supposition is not looked for, so its functions keep the
+        // answer of a flow that is not exact.
+        analysis.suppose(self.options.accepted.program);
+        if stop.is_none() {
+            *objects = unless_spent(stop, self.reader(analysis.budget()))?;
+        }
+        let traced = trace::trace(
+            analysis,
+            self.classes,
+            objects.as_mut(),
+            distinct,
+            self.options,
+            *stop,
+        )?;
+        let lists = lists::read(
+            self.classes,
+            objects.as_ref().map(|objects| objects.entries().symbols()),
+            self.interfaces,
+            &traced,
+            ascending,
+            self.options.accepted,
+            self.moves,
+            analysis.budget(),
+        )?;
+        let mut solved = Solved {
+            traced,
+            lists,
+            second: None,
+            last: [None, None],
+            gained: None,
+            entries: Vec::new(),
+            accepted: self.options.accepted,
+            denied: Denied::default(),
+            refused: None,
+        };
+        *stop = solved.traced.stop.or(solved.lists.stop());
+        let traced = &solved.traced;
+        solved.second = self.ask_again(analysis, again, traced, Pass::Others, ascending, stop)?;
+        // What the second examination of an address adds comes after everything
+        // that needs only the first one, which it takes nothing from.
+        if gained::is_accepted(self.options) {
+            solved.gained = self.gain(
+                analysis,
+                [owned, owned_again],
+                &mut solved.traced,
+                ascending,
+                stop,
+            )?;
+        }
+        // Reading the types can take most of a quota and only narrows an answer. By
+        // now every answer that needs no interface has its text paid for, so a quota
+        // that ends here takes none of them away. Those of the interfaces have theirs
+        // before the object of a constructor is asked about.
+        for (at, [last, owned]) in lasts.iter_mut().enumerate() {
+            let before = solved.second.as_ref().map(|(second, _)| second);
+            let pass = Pass::Last(LAST[at], before);
+            let traced = &solved.traced;
+            solved.last[at] = self.ask_again(analysis, last, traced, pass, ascending, stop)?;
+            if let Some(Owned { asked, solved, .. }) = &mut solved.gained {
+                let before = solved.second.as_ref().map(|(second, _)| second);
+                let pass = Pass::Last(LAST[at], before);
+                let traced = &solved.traced;
+                solved.last[at] = self.ask_again(analysis, owned, traced, pass, asked, stop)?;
+            }
+        }
+        Ok(solved)
+    }
+
+    /// Asks again the sites whose answer in `whole`, with nothing refused, rests
+    /// on something that the caller refused, of those asked as `asked` has them.
+    /// The others keep their answer.
+    fn refuse<'l>(
+        &self,
+        analysis: &mut Analysis<'a, '_>,
+        readers: &'l mut Readers<'w, 's, 'a>,
+        whole: &Solved<'_, '_>,
+        asked: &Asked,
+        stop: &mut Option<Exhaustion>,
+    ) -> Result<Option<Refused<'l, 'a>>, AnalysisError>
+    where
+        'w: 'l,
+    {
+        let mut again = Again::default();
+        let filled = again.fill(whole, asked, self.options.accepted, analysis.budget());
+        if unless_spent(stop, filled)?.is_none() {
+            // Saying that the quota ended takes work of its own, which the sites
+            // bound.
+            again = Again::default();
+            let mut own = Budget::default();
+            again.fill(whole, asked, self.options.accepted, &mut own)?;
+        }
+        let Again {
+            sites,
+            distinct,
+            ascending,
+        } = again;
+        if sites.is_empty() {
+            return Ok(None);
+        }
+        let solved = self.answer(analysis, readers, &distinct, &ascending, stop)?;
+        let solved = Box::new(solved);
+        Ok(Some(Refused { sites, solved }))
+    }
+}
+
+/// The sites to ask again without what the caller refused.
+#[derive(Default)]
+struct Again {
+    /// [`Refused::sites`].
+    sites: Vec<(usize, Lacks)>,
+    distinct: Vec<Va>,
+    /// The position in `distinct` of each one, as many times as it was asked, in
+    /// ascending order.
+    ascending: Vec<usize>,
+}
+
+impl Again {
+    fn fill(
+        &mut self,
+        whole: &Solved<'_, '_>,
+        asked: &Asked,
+        accepted: Assumptions,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        entered::pay_for_levels(whole, budget)?;
+        for (at, &site) in asked.distinct.iter().enumerate() {
+            let place = whole.whole(at);
+            if !place.rests().is_subset(accepted) {
+                budget.push(&mut self.sites, (at, place.lacking()))?;
+                budget.push(&mut self.distinct, site)?;
+            }
+        }
+        // One search of each time that a site was asked here, and one of each to be
+        // counted and to be written.
+        let asks = (3 * asked.ascending.len() + asked.distinct.len()) as u64;
+        budget.work(asks * search_work(self.sites.len()))?;
+        budget.allocate(&mut self.ascending, asked.ascending.len())?;
+        let find = |at: &usize| self.sites.binary_search_by_key(at, |&(site, _)| site).ok();
+        self.ascending
+            .extend(asked.ascending.iter().filter_map(find));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local!(static DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// While it lives the sites are only read without what is refused, so that a test sees what a
+/// reading costs by a run that refuses it.
+#[cfg(test)]
+struct Direct(());
+
+#[cfg(test)]
+impl Direct {
+    fn new() -> Self {
+        DIRECT.set(true);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Direct {
+    fn drop(&mut self) {
+        DIRECT.set(false);
     }
 }
 
@@ -950,90 +1268,38 @@ fn solve<T>(
         None => unless_spent(&mut stop, MethodWorld::build(&classes, budget))?,
         Some(_) => None,
     };
-    let mut objects = match &methods {
-        Some(methods) => unless_spent(&mut stop, ObjectReader::new(&classes, methods, budget))?,
-        None => None,
-    };
-    let analysis = match options.session_limits {
+    let mut analysis = match options.session_limits {
         Some(limits) => Analysis::with_session_limits(image, budget, limits),
         None => Analysis::new(image, budget),
     };
-    // A refused supposition is not looked for, so its functions keep the
-    // answer of a flow that is not exact.
-    let mut analysis = analysis.supposing(options.accepted.program);
-    let traced = trace::trace(
-        &mut analysis,
-        &classes,
-        objects.as_mut(),
-        &asked.distinct,
-        options,
-        stop,
-    )?;
     let interfaces = Interfaces::default();
     let moves = Moves::new(classes.set());
-    let lists = lists::read(
-        &classes,
-        objects.as_ref().map(|objects| objects.entries().symbols()),
-        &interfaces,
-        &traced,
-        &asked.ascending,
-        options.accepted,
-        &moves,
-        analysis.budget(),
-    )?;
+    // What the code shows against an answer is looked for with nothing refused,
+    // so that no refusal hides it.
+    let whole = VcallOptions {
+        accepted: Assumptions::ALL,
+        ..*options
+    };
+    let whole = &whole;
+    #[cfg(test)]
+    let whole = if DIRECT.get() { options } else { whole };
     let world = World {
         classes: &classes,
         interfaces: &interfaces,
         moves: &moves,
         methods: methods.as_ref(),
-        options,
+        options: whole,
     };
-    let mut readers: [Option<ObjectReader<'_, '_, '_>>; 3] = [const { None }; 3];
-    let [again, owned, owned_again] = &mut readers;
-    let mut lasts = [const { [const { None }; 2] }; LAST.len()];
-    let mut solved = Solved {
-        traced,
-        lists,
-        second: None,
-        last: [None, None],
-        gained: None,
-        entries: Vec::new(),
-        accepted: options.accepted,
-    };
-    let mut stop = solved.traced.stop.or(solved.lists.stop());
-    let sites = &asked.ascending;
-    let traced = &solved.traced;
-    solved.second =
-        world.ask_again(&mut analysis, again, traced, Pass::Others, sites, &mut stop)?;
-    // What the second examination of an address adds comes after everything
-    // that needs only the first one, which it takes nothing from.
-    if gained::is_accepted(options) {
-        solved.gained = world.gain(
-            &mut analysis,
-            [owned, owned_again],
-            &mut solved.traced,
-            sites,
-            &mut stop,
-        )?;
-    }
-    // Reading the types can take most of a quota and only narrows an answer. By
-    // now every answer that needs no interface has its text paid for, so a quota
-    // that ends here takes none of them away. Those of the interfaces have theirs
-    // before the object of a constructor is asked about.
-    for (at, [last, owned]) in lasts.iter_mut().enumerate() {
-        let before = solved.second.as_ref().map(|(second, _)| second);
-        let pass = Pass::Last(LAST[at], before);
-        let traced = &solved.traced;
-        solved.last[at] = world.ask_again(&mut analysis, last, traced, pass, sites, &mut stop)?;
-        if let Some(Owned { asked, solved, .. }) = &mut solved.gained {
-            let before = solved.second.as_ref().map(|(second, _)| second);
-            let pass = Pass::Last(LAST[at], before);
-            let traced = &solved.traced;
-            solved.last[at] =
-                world.ask_again(&mut analysis, owned, traced, pass, asked, &mut stop)?;
-        }
-    }
+    let mut readers = Readers::default();
+    let (distinct, sites) = (&asked.distinct, &asked.ascending);
+    let mut solved = world.answer(&mut analysis, &mut readers, distinct, sites, &mut stop)?;
     solved.entries = entered::ask(&mut analysis, &solved, sites)?;
+    solved.denied = Denied::gather(&solved, sites, analysis.budget())?;
+    let mut others = Readers::default();
+    if options.accepted != whole.accepted {
+        let world = World { options, ..world };
+        solved.refused = world.refuse(&mut analysis, &mut others, &solved, &asked, &mut stop)?;
+    }
     drop(analysis);
     let mut report = VcallReport {
         distinct: asked.distinct.len() as u64,

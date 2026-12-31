@@ -5,16 +5,16 @@ use super::*;
 use crate::cfg::CfgLimits;
 
 const EAX_CELL: u8 = 0xa1;
-const FIELD: Code<'static> = Bytes(&[0x8b, 0x40, 8]);
+pub(super) const FIELD: Code<'static> = Bytes(&[0x8b, 0x40, 8]);
 /// `push ebx; mov ebx, eax`, `mov eax, ebx` and `pop ebx`.
-const SAVE: Code<'static> = Bytes(&[0x53, 0x8b, 0xd8]);
-const BACK: Code<'static> = Bytes(&[0x8b, 0xc3]);
-const POP: Code<'static> = Bytes(&[0x5b]);
+pub(super) const SAVE: Code<'static> = Bytes(&[0x53, 0x8b, 0xd8]);
+pub(super) const BACK: Code<'static> = Bytes(&[0x8b, 0xc3]);
+pub(super) const POP: Code<'static> = Bytes(&[0x5b]);
 /// `mov dl, 1` and `mov dl, 0`.
 const NEW: Code<'static> = Bytes(&[0xb2, 1]);
 const KEEP: Code<'static> = Bytes(&[0xb2, 0]);
 
-type Part = Vec<Code<'static>>;
+pub(super) type Part = Vec<Code<'static>>;
 
 fn size(part: &[Code<'_>]) -> u32 {
     let each = part.iter().map(|code| match code {
@@ -38,7 +38,7 @@ fn placed(cells: &Cells, parts: &dyn Fn(u32) -> [Part; 3]) -> [Part; 3] {
     parts(cells.start + size(&before) + size(&after) + 6)
 }
 
-fn made(parts: &dyn Fn(&Cells) -> [Part; 3]) -> Shapes {
+pub(super) fn made(parts: &dyn Fn(&Cells) -> [Part; 3]) -> Shapes {
     shapes(Kind::default(), |cells| joined(cells, parts(cells)).0)
 }
 
@@ -55,7 +55,19 @@ fn made_by(parts: &dyn Fn(&Cells) -> [Part; 3]) -> Shapes {
     made
 }
 
+/// Nothing gives the class, and the answer says which code contradicts it.
 fn assert_denied(name: &str, made: &Shapes) {
+    let seen = made.answer(&VcallOptions::default());
+    assert_eq!(seen.conflicts.len(), 1, "{name}");
+    assert_untyped(name, made);
+}
+
+/// The names of what the code contradicts.
+fn contradicted(made: &Shapes) -> Vec<&'static str> {
+    made.answer(&VcallOptions::default()).conflicts.remove(0).0
+}
+
+fn assert_untyped(name: &str, made: &Shapes) {
     let seen = made.answer(&VcallOptions::default());
     assert_eq!((seen.level, seen.form), ("candidate", "object"), "{name}");
     assert_eq!(seen.missing, ["object-type"], "{name}");
@@ -70,7 +82,7 @@ fn assert_kept(name: &str, classes: &[usize], made: &Shapes) {
 }
 
 /// `mov dword [eax+disp], address`.
-fn put_at(disp: &'static [u8], address: u32) -> Part {
+pub(super) fn put_at(disp: &'static [u8], address: u32) -> Part {
     let [low, high @ ..] = disp else {
         return vec![Bytes(&[0xc7]), Address(0, address)];
     };
@@ -78,7 +90,7 @@ fn put_at(disp: &'static [u8], address: u32) -> Part {
     vec![Bytes(&[0xc7, 0x40]), Address(*low, address)]
 }
 
-fn with_return(code: &[Code<'static>]) -> Part {
+pub(super) fn with_return(code: &[Code<'static>]) -> Part {
     [code, &[RET]].concat()
 }
 
@@ -90,6 +102,7 @@ fn a_table_that_a_routine_writes_denies_the_class_of_the_object() {
         [vec![SAVE], with_return(&put), last()]
     };
     let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made(parts));
+    let untyped = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_untyped(name, &made(parts));
     let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[0, 1], &made(parts));
     denied("the table of another class", &|cells| first(cells, 2, &[]));
     kept("its own table", &|cells| first(cells, 0, &[]));
@@ -136,7 +149,7 @@ fn a_table_that_a_routine_writes_denies_the_class_of_the_object() {
     // push ebp; mov ebp, esp; push eax; push ebx; mov ebx, eax; a call; mov eax, ebx; the call of the
     // routine; mov eax, [ebp-4]; the site; pop ebx; leave. After the first call the place of the
     // frame rests on what the register does.
-    denied(
+    untyped(
         "by a register that another call is supposed to keep",
         &|cells| {
             let first = Bytes(&[0x55, 0x8b, 0xec, 0x50, 0x53, 0x8b, 0xd8]);
@@ -184,6 +197,7 @@ fn an_object_that_a_routine_puts_in_a_field_denies_its_class() {
     let last = || vec![BACK, FIELD, TABLE, BY_EDX, POP];
     let put = |address| [vec![SAVE], with_return(&put_at(&[8], address)), last()];
     let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made(parts));
+    let untyped = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_untyped(name, &made(parts));
     let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[2], &made(parts));
     denied("an object of another class", &|cells| put(cells.square));
     denied("by edx", &|cells| {
@@ -208,7 +222,7 @@ fn an_object_that_a_routine_puts_in_a_field_denies_its_class() {
         let put = put_at(&[12], cells.square);
         [vec![SAVE], with_return(&put), last()]
     });
-    denied(
+    untyped(
         "by a register that another call is supposed to keep",
         &|cells| {
             // As in the test above.
@@ -252,7 +266,7 @@ fn an_object_that_a_routine_puts_in_a_field_denies_its_class() {
 fn a_constructor_that_gives_back_an_object_of_another_class_makes_none() {
     let last = || vec![TABLE, BY_EDX];
     let new = |cells: &Cells| vec![NEW, Address(EAX_CELL, cells.square)];
-    let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made_by(parts));
+    let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_untyped(name, &made_by(parts));
     let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[1], &made_by(parts));
     // mov eax, address
     let given = |address| with_return(&[Address(0xb8, address)]);
@@ -300,7 +314,7 @@ fn a_constructor_that_gives_back_an_object_of_another_class_makes_none() {
             [vec![KEEP], given(at), last()]
         })
     };
-    assert_denied("with an object to use", &keeps(2));
+    assert_untyped("with an object to use", &keeps(2));
     assert_kept("one that it can be", &[0, 1], &keeps(1));
 }
 
@@ -314,7 +328,7 @@ fn a_constructor_that_gives_back_no_object_on_any_way_makes_none() {
         [&first[..], &with_return(&other)].concat()
     };
     let new = |cells: &Cells| vec![NEW, Address(EAX_CELL, cells.square)];
-    let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made_by(parts));
+    let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_untyped(name, &made_by(parts));
     let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[1], &made_by(parts));
     denied("a class", &|cells| {
         let class = vec![Address(0xb8, cells.vmts[1])];
@@ -625,6 +639,10 @@ fn a_routine_that_has_the_object_in_the_stack_denies_its_class() {
         let [before, routine, _] = first(by(WORD, cells.vmts[2]));
         [before, routine, vec![BACK, TABLE, BY_EDX, END]]
     });
+    // The write needs what the object alone does not, by a word that nothing else has the address of.
+    let by_word = made(&|cells| first(by(WORD, cells.vmts[2])));
+    let names = ["abi-assumed", "declared-types", "private-locals"];
+    assert_eq!(contradicted(&by_word), names);
     denied("in a field", &|cells| {
         // mov dword [ecx+8], address
         let put = vec![WORD, Bytes(&[0xc7, 0x41]), Address(8, cells.square)];

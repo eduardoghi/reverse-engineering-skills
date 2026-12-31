@@ -52,7 +52,7 @@ use crate::dataflow::DefinitionStats;
 use crate::locate::{
     Again, Exhaustion, ExportNeighbors, LEFT_OUT_WORK, Locator, LocatorTables, Place, Symbol,
 };
-use crate::program::ProgramSet;
+use crate::program::{ProgramSet, Supposition};
 use crate::sites::{BranchIndex, parent_exhaustion};
 use crate::sorting::{sort_by_key, sort_held, sort_room};
 use crate::strings::{StringCatalog, catalog, safe_budgeted};
@@ -319,6 +319,17 @@ impl<'a, 'p> Analysis<'a, 'p> {
     pub fn supposing(mut self, accepted: ProgramSet) -> Self {
         self.values.accepted = accepted;
         self
+    }
+
+    /// Makes the queries from here on suppose `accepted`. What the session keeps of the values and of
+    /// the callers may rest on what it accepted before, so it goes away when that changes any flow.
+    pub(crate) fn suppose(&mut self, accepted: ProgramSet) {
+        let frame = Supposition::ConstructorFrame;
+        if accepted.contains(frame) != self.values.accepted.contains(frame) {
+            self.values = ValueSession::new();
+            self.callers = CallerSession::default();
+        }
+        self.values.accepted = accepted;
     }
 
     /// What the answers of the session may suppose about the program.

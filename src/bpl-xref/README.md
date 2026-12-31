@@ -888,9 +888,8 @@ that calculations give back as it was, as two `bswap` do. An object whose own ta
 way may lose its class. The list has these writes (`Trace::written` and `Trace::sources`), and only
 of a flow that shows every way.
 
-What holds only under a hypothesis denies nothing, since one supposition cannot deny another. So the
-type stays when one way has no such write, when the address may be the table of a class that was not
-read, and when something after the write may have changed the dword. A call may, unless the body of
+The type stays when one way has no such write, when the address may be the table of a class that was
+not read, and when something after the write may have changed the dword. A call may, unless the body of
 the routine was read and writes nothing in memory (`CallSummary::writes_nothing`). So may a write
 that may not happen and one through an address that is not known to be of another part of the object
 or of the frame of the function, below ESP at its entry. When such a write puts a number that the
@@ -919,9 +918,9 @@ field are not seen.
 What a routine that the function calls leaves for certain in what it receives in EAX or EDX (see
 Call effects) counts as a write of the function there, and any other thing that the routine may
 write ends the search as before. The caller has the object after the call in a register that the
-routine keeps, so the answer rests on that and the write may rest on it too. One hypothesis denies
-no other, so a write that needs one that the object does not rest on denies nothing. When it would
-deny the class, the answer rests on that hypothesis too and names it. The table that the routine
+routine keeps, so the answer rests on that and the write may rest on it too. A write that needs a
+hypothesis that the object does not rest on leaves the type. When it would deny the class, the answer
+rests on that hypothesis too and names it. The table that the routine
 puts in the first dword is told from those of the object as above. When it puts a number in a
 published field that the function loads after the call, in the same block and with no write between
 the two, the number may be the address of an object of the module. The class of the field is denied
@@ -955,6 +954,14 @@ These writes of a routine are not seen, and the class stays under `known-address
 An object that the function puts in a published field denies the class of the field only when the
 function also wrote its table, since what created the object may have changed that. The load has to
 follow the store in one block, with nothing between them that may write in the field.
+
+`Objects::denial` gives what denied a type as a `Denial`, with the instruction, what it leaves there
+and the names that cannot hold together. They are those that the class rests on, `declared-types`,
+since an object keeps its table by it, and those of the frame that the write needs. `known-addresses`
+holds up every reading of a flow, so a denial has it only when it is what the code denies. A denial
+is certain, and a contradiction, when every way that gives the value goes through a write of a known
+value and the class is not one that something lacks to prove. A way that gives `nil` does not count.
+Any other denial only takes the type away.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
@@ -3059,6 +3066,27 @@ interface of the files, so such a call has candidates and no target.
   `instance-method`, the function can also be a class method, a static one or one of a record, and
   what it receives can be one register before. The candidates are those of that class only, and not
   every one that has the slot.
+- `conflicts` has the contradictions of an answer, sets of names that cannot all hold by the code that
+  was read, each with the address that shows it (`at`) and its `module`, which is null in the file of
+  the call. The text gives them after `missing`. An answer with one is never `conditional`. Only what
+  is so on every way that was read counts, by an exact flow, and what one way shows only takes the
+  class away. No set has all the names of another one, `known-addresses` is in one only when it is
+  what the code denies, and after four a step says how many others there are. A step tells each one in
+  words. They do not depend on `--without`, but a call that has no function without `called-start` gets
+  an error and no list. A quota that ends after one was found leaves it in the answer, which may be
+  `incomplete`.
+- An answer is in the first of these states that fits it:
+  - a contradiction of one name, which the code alone denies. The function writes the table of
+    another class in the object before the call, and the text says `missing object-type; contradicted
+    declared-types at 0x00401234`;
+  - a contradiction of more than one, that cannot all hold and of which the answer does not say which
+    is false. The function does that by a register that another call is supposed to keep, and the text
+    says `abi-assumed and declared-types cannot both hold at 0x00401234`;
+  - an analysis that was cut, with `incomplete` and the name of the quota;
+  - a statement, with `conditional`. What is not known is in `assumptions`, as in `assumes
+    declared-types, known-addresses` for the class of what a method receives;
+  - a possibility that is not stated, with `candidate` or `unknown`. `missing` says what lacks, as
+    `object-type` for an object that a call gave back without a type.
 - The class of an object is shown with where it comes from, a line for each place. That is the
   name or the RTTI of the function for what it receives, or the branches to it, a published field, a
   constructor, the call of `@ClassCreate` in a constructor, the cast of `as` or the reference of a
@@ -3152,14 +3180,17 @@ interface of the files, so such a call has candidates and no target.
 - An object keeps the class that it was created with, unless what the function itself last writes in
   place of its table, on every way to the call, can be the table of no class that it may have
   ([Objects of a function](#objects-of-a-function)). The answer is then a `candidate` with every
-  class that has the slot. Of the writes of a routine that the function calls, only a number that it
+  class that has the slot, and `conflicts` says where the write is when it is certain. Of the
+  writes of a routine that the function calls, only a number that it
   leaves for certain in what it receives in EAX, EDX or the stack is seen.
 - The class that a routine declares for what it receives is taken from the routine, and no caller is
   asked whether it passes another one. A test of the table before the call is not read either, so
   the classes that it excludes are still in the answer.
 - `--without NAME` refuses an assumption by the name that the answers give it, and `all`
   refuses every one. What rests on it goes away and `missing` names it, so refusing only
-  lowers an answer. These are the names, with the section that explains each one:
+  lowers an answer. Everything is read first with nothing refused, so a refusal hides no
+  contradiction. The sites whose answer rests on a refused name are then read again without it, which
+  takes more of the quota. These are the names, with the section that explains each one:
   - `given-modules`, that a module given with `--with` is the one that will be loaded ([Images and
     classes](#images-and-classes)). Of two that cannot be loaded together at least one is not used,
     standard error names both with the first symbol, and the exit status is 2;
@@ -3197,19 +3228,19 @@ interface of the files, so such a call has candidates and no target.
   dataflow lost can only narrow an answer, so they are read once every site of the run has its
   answer, in the same order. When a quota ends there, or
   before it, the answers that they could still narrow stay as they are, each one says that not all of
-  it was read, and the exit status is 2. `--without indexed-owners` leaves the callers out, `--without
-  declared-types` leaves out the calls that use a variable, and `--without private-locals` leaves the
-  lost places out.
+  it was read, and the exit status is 2. The sites read again for `--without
+  indexed-owners` get nothing from the callers, those for `--without declared-types` nothing from the
+  calls that use a variable, and those for `--without private-locals` nothing from the lost places.
 - The interface that the name of a function gives is looked for after all of that, and after the
   second examination below too. Reading the types of the files can take most of a quota, and a quota
   that ends there also leaves the answers as they are, with the same line and the exit status 2.
-  `--without declared-types` leaves the interfaces out.
+  The sites read again for `--without declared-types` get no interface.
 - The object of a class constructor is looked for last, after the interfaces, when the first reading
   of the constructor does not get to it. That is when the constructor keeps it in a place that the
   dataflow lost or passes it to a function that declares nothing, and when the object of the call
   can also be something else that none of the readings above knew. A quota that ends there does the
-  same, so this takes nothing from any other answer. `--without declared-types` and `--without
-  plain-new-instance` leave it out.
+  same, so this takes nothing from any other answer. The sites read again for `--without
+  declared-types` or `--without plain-new-instance` do without it.
 - The ways to the call past the start of its function are looked for at the end of the run, once for
   each function that has an answer with targets. They are an export or a published method, the entry
   point or a TLS callback, a relocated dword with the address and the bytes of a `call`, a `jmp`, a
@@ -3268,8 +3299,9 @@ interface of the files, so such a call has candidates and no target.
   when such a start and any other one hold it, or when the flow of one of them puts it inside another
   instruction. A quota that keeps it from a site
   without a function, when such a start was left out before it, leaves that site `incomplete` and
-  the exit status is 2, since code that covers it may exist. With `--without called-start` there is
-  no second examination, and a site without a function says when such a start was left out.
+  the exit status is 2, since code that covers it may exist. With `--without called-start` no
+  answer uses the second examination, and a site without a function says when such a start was left
+  out.
 - The list of the callers of a function that only a call or a jump gives never closes, so what they
   pass gives at most a `candidate` that lacks `every-caller`. A branch that only such a start would
   hold still leaves the list of callers open, of any function.

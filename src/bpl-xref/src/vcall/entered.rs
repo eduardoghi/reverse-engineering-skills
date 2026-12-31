@@ -12,13 +12,12 @@
 //! [`Analysis::entries_to`]: crate::analysis::Analysis::entries_to
 
 use super::{Answer, Solved, unless_spent};
-use crate::Budget;
-use crate::Va;
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::{Entry, WayIn, WayKind};
 use crate::cfg::search_work;
 use crate::locate::Exhaustion;
 use crate::sorting::sort_by_key;
+use crate::{Budget, Error, Va};
 
 /// More bytes than an answer takes to say what was found, in either format.
 const SAID: u64 = 256;
@@ -63,6 +62,27 @@ pub(super) fn keep(analysis: &mut Analysis<'_, '_>, function: Va) -> Result<(), 
     analysis.keep_map(function)
 }
 
+/// Pays for the order of the lists of each answer, found again.
+fn order_lists(solved: &Solved<'_, '_>, budget: &mut Budget) -> Result<(), Error> {
+    for at in 0..solved.traced.sites.len() {
+        let place = solved.found(at);
+        let facts = place.traced.sites[place.at].1.facts.iter();
+        let known = facts.map(|facts| place.traced.alternatives(facts).len());
+        let known: usize = known.sum();
+        budget.work((known * (known + 1) / 2) as u64)?;
+    }
+    Ok(())
+}
+
+/// Pays for seeing twice the level of each answer of `solved`, with what the code shows against it.
+pub(super) fn pay_for_levels(solved: &Solved<'_, '_>, budget: &mut Budget) -> Result<(), Error> {
+    let sites = solved.traced.sites.len();
+    let each = 2 * LEVEL + 10 * search_work(sites) + solved.denied.search_work();
+    budget.work(sites as u64 * each)?;
+    order_lists(solved, budget)?;
+    order_lists(solved, budget)
+}
+
 /// What the file shows for each site of the first trace of `solved`, `None` for
 /// the ones without targets. Each site was asked as many times as `ascending`
 /// has it.
@@ -85,13 +105,7 @@ pub(super) fn ask(
         // Each one is found here and again below.
         let each = LEVEL + 10 * search_work(sites.len());
         budget.work(sites.len() as u64 * each + ascending.len() as u64 * SAID)?;
-        for at in 0..sites.len() {
-            let place = solved.found(at);
-            let facts = place.traced.sites[place.at].1.facts.iter();
-            let known = facts.map(|facts| place.traced.alternatives(facts).len());
-            let known: usize = known.sum();
-            budget.work((known * (known + 1) / 2) as u64)?;
-        }
+        order_lists(solved, budget)?;
         budget.sort(sites.len())?;
         budget.allocate(&mut entries, sites.len())?;
         budget.allocate(&mut calls, sites.len())?;

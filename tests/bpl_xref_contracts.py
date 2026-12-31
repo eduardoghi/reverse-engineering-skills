@@ -443,7 +443,7 @@ VCALL_ROW = re.compile(r"      (0x[0-9a-f]{8}) (\S+) \((.*), ([^,()]+)\)(?: (\S+
 VCALL_ADDRESS = re.compile(r"      (0x[0-9a-f]{8}) ([^\s,]+)(?: (\S+))?, (\d+) class(?:es)?: (.*?)(?: and \d+ more)?")
 VCALL_NO_END = ", end of the table unknown"
 # What the candidate `vcall` adds to the keys of the reference.
-VCALL_KEYS = {"evidence", "assumptions", "missing", "function", "reach", "form",
+VCALL_KEYS = {"evidence", "assumptions", "missing", "conflicts", "function", "reach", "form",
               "candidates", "open", "modules", "without_slot", "quota"}
 
 

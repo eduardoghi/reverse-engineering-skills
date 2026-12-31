@@ -684,6 +684,10 @@ quota. Every answer is about each execution that goes through the call, read
 from the start of the function that it names. When another function may have the
 call too, the answer says why.
 
+When the code denies what an answer would assume, the answer says which names
+cannot all hold (`contradicted` for one, `cannot both hold` for two) and the
+address that shows it, and states nothing. `--without` does not change that.
+
 Inside a class constructor every answer that says something of the register
 assumes `constructor-frame`, that the exception frame unlinked at the end is the
 one that a routine of the RTL linked at the start, so every handler of the

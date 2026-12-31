@@ -13,6 +13,7 @@ use crate::cfg::search_work;
 use crate::dataflow::{
     DefSite, Definitions, EAX, GivesBack, HypothesisSet, Origin, Pointed, Reaching,
 };
+use crate::denial::Denial;
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
@@ -66,6 +67,8 @@ pub(super) enum Register {
         left: (u32, u32),
         /// What may still give it a type, when it has none.
         open: Option<Open>,
+        /// What took its type away.
+        denial: Option<Denial>,
     },
     Stopped(Exhaustion),
     /// The flow does not prove it, for what the evidence says.
@@ -249,10 +252,11 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                     let other = |at: usize| queries.get(at).map(|other| other.point);
                     let alone = other(at + 1) != Some(query.point)
                         && at.checked_sub(1).and_then(other) != Some(query.point);
-                    let (mut open, mut stopped) = (None, None);
+                    let (mut open, mut stopped, mut denial) = (None, None, None);
                     let typed = if query.reg != EAX || alone {
                         let answer = objects.get(at);
                         open = Open::of(answer);
+                        denial = objects.denial(trace, at, budget)?;
                         if let TypeEvidence::Incomplete(cause) = answer.evidence() {
                             stopped = Some(cause);
                         }
@@ -315,7 +319,12 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                             },
                         )?;
                     }
-                    defined(asked, (typed, stopped), (first, left.len() as u32), open)
+                    defined(
+                        asked,
+                        (typed, stopped),
+                        (first, left.len() as u32),
+                        (open, denial),
+                    )
                 }
             };
             self.flows.registers.push((*query, register));
@@ -352,7 +361,7 @@ fn defined(
     asked: &AskedValue,
     (typed, stopped): (Option<Typed>, Option<Exhaustion>),
     left: (u32, u32),
-    open: Option<Open>,
+    (open, denial): (Option<Open>, Option<Denial>),
 ) -> Register {
     Register::Defined {
         definitions: asked.read.from,
@@ -367,6 +376,7 @@ fn defined(
         stopped,
         left,
         open,
+        denial,
     }
 }
 
@@ -410,7 +420,8 @@ mod tests {
             reach,
             program,
         };
-        let Register::Defined { rests, .. } = defined(&asked, (None, None), (0, 0), None) else {
+        let Register::Defined { rests, .. } = defined(&asked, (None, None), (0, 0), (None, None))
+        else {
             panic!()
         };
         let entered = program.union(ENTERED);

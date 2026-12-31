@@ -25,6 +25,7 @@ use crate::classes::{ClassId, ClassWorld};
 use crate::dataflow::{
     DEFINITIONS, DefSite, Definitions, EAX, GivesBack, Gpr, HypothesisSet, Reaching,
 };
+use crate::denial::Denial;
 use crate::images::ImageVa;
 use crate::locate::{Coverage, Exhaustion};
 use crate::program::{ProgramSet, Supposition};
@@ -169,6 +170,9 @@ pub(super) struct Trace {
     pub functions: u64,
     /// The sites in the order in which they were asked.
     turns: Vec<Turn>,
+    /// What the code shows against the answers, by the positions of the sites
+    /// ([`super::denied`]).
+    pub denied: Vec<(usize, Denial)>,
     /// The quota that ended the questions.
     pub stop: Option<Exhaustion>,
 }
@@ -178,6 +182,18 @@ pub(super) fn span(range: (u32, u32)) -> Range<usize> {
 }
 
 impl Trace {
+    /// Notes what the code shows against the answer of `one`.
+    fn deny(&mut self, one: &Asked, denial: Denial, budget: &mut Budget) -> Result<(), Error> {
+        let called = match one.again {
+            true => CALLED.program,
+            false => ProgramSet::EMPTY,
+        };
+        // A way that gives `nil` may read a slot that is so far.
+        let is_certain = !may_reach_through_nil(one.call.offset);
+        let denial = denial.under(called).only_if(is_certain);
+        budget.push(&mut self.denied, (one.at, denial))
+    }
+
     /// Gives the site at `at` its answer, the only one that it gets.
     fn put(&mut self, at: usize, answer: Traced) {
         if let Some(open) = answer.facts.as_ref().ok().and_then(|facts| facts.open) {
@@ -652,6 +668,14 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             if let Some(cause) = facts.stopped.filter(|cause| cause.spent()) {
                 stop.get_or_insert(cause);
             }
+            if let Held::Defined {
+                denial: Some(denial),
+                ..
+            } = base
+                && facts.is_of_object()
+            {
+                self.trace.deny(one, denial, analysis.budget())?;
+            }
             if facts.may_have_targets() && kept != Some(one.function) {
                 super::entered::keep(analysis, one.function)?;
                 kept = Some(one.function);
@@ -820,6 +844,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 stopped,
                 left,
                 open,
+                ..
             } => (definitions, rests, typed, stopped, flows.left(left), open),
             Held::Unproven(evidence) => {
                 facts.lacks = facts.lacks.with(Missing::ExactFlow);
@@ -928,7 +953,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             [first, others @ ..] if others.iter().all(|way| way.form == first.form) => first.form,
             _ => Form::Mixed,
         };
-        let of_object = matches!(facts.form, Form::Object | Form::ClassReference);
+        let of_object = facts.is_of_object();
         if let Some(cause) = stopped.filter(|_| of_object) {
             return Ok(facts.stop(cause));
         }
@@ -967,7 +992,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
     /// alternative of it is a table that the call can read and all of that is
     /// accepted. A type is used whole or not at all.
     fn accept_type(&self, facts: &mut Facts, typed: &Typed, ways: &[Way<'_>]) -> bool {
-        if !matches!(facts.form, Form::Object | Form::ClassReference) {
+        if !facts.is_of_object() {
             return false;
         }
         let table = |way: &Way<'_>| {
@@ -1661,6 +1686,11 @@ fn tables(alt: &Alt) -> Option<Tables> {
 }
 
 impl Facts {
+    /// Whether the class of an object or of a reference says which tables the call reads.
+    fn is_of_object(&self) -> bool {
+        matches!(self.form, Form::Object | Form::ClassReference)
+    }
+
     /// Whether the answer names where the call goes, unless the lists take that
     /// from it.
     fn may_have_targets(&self) -> bool {

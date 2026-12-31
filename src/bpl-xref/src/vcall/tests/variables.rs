@@ -505,6 +505,7 @@ fn a_variable_and_what_the_callers_pass_give_one_class() {
 /// they rest on is refused or the variable that also reaches the call has none.
 #[test]
 fn a_variable_needs_the_callers_only_for_what_it_lacks() {
+    let _direct = crate::vcall::Direct::new();
     // test edx, edx; je over the load of the variable
     let either = Bytes(&[0x85, 0xd2, 0x74, 7]);
     // The work with the callers accepted and refused, by what reaches the call.
@@ -765,6 +766,7 @@ fn a_routine_of_a_unit_is_not_called_a_method() {
 /// they rest on is refused.
 #[test]
 fn the_uses_are_not_read_when_the_declarations_are_refused() {
+    let _direct = crate::vcall::Direct::new();
     let mut made = Shapes::new();
     let (shape, used) = (made.own[SHAPE], made.slot);
     let quiet = made.package.import("lib.bpl", "@Lib@Quiet");
@@ -799,6 +801,7 @@ fn the_uses_are_not_read_when_the_declarations_are_refused() {
 /// quota that ends there leaves each one as it was, but for what says so.
 #[test]
 fn a_quota_in_the_uses_leaves_every_first_answer() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     let mut made = Shapes::new();
     let shape = made.own[SHAPE];

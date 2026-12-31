@@ -112,6 +112,11 @@ impl Second {
         }
     }
 
+    /// The position in the first trace of the site at `here` of this one.
+    pub fn first(&self, here: usize) -> usize {
+        self.sites[here].0
+    }
+
     /// What came of the site at `at` of the first trace, one that is [`Open`],
     /// and its position here.
     pub fn outcome(&self, at: usize) -> (usize, Outcome) {
@@ -373,6 +378,10 @@ impl Second {
                     let text = tracer.trace.push_text(&text, analysis.budget())?;
                     self.sites[one.at].1 = Outcome::Told(text);
                     continue;
+                }
+                Needs::Denied(denial) => {
+                    tracer.trace.deny(one, denial, analysis.budget())?;
+                    Said::Nothing
                 }
                 Needs::Later(open) => Said::Later(open),
                 Needs::Stopped(cause) => Said::Stopped(cause),

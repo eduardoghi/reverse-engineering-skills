@@ -18,6 +18,7 @@ use crate::abi::Target;
 use crate::classes::ClassWorld;
 use crate::dataflow::{DefSite, EAX, ECX, EDX, Gpr, Part};
 use crate::dataflow::{HypothesisSet, Origin, Reaching, Reader, Unfollowed};
+use crate::denial::Denial;
 use crate::images::ImageVa;
 use crate::interfaces::{InterfaceKey, Interfaces};
 use crate::methods::MethodWorld;
@@ -66,7 +67,11 @@ pub struct ObjectReader<'w, 's, 'a> {
     stopped: Vec<(Id, u32)>,
     /// What the loads rest on by a write that is only supposed, by the definition.
     supposed: Vec<(u32, HypothesisSet)>,
+    /// What the code shows against each of the last ones of `stopped`, in their order.
+    denied: Vec<Denial>,
     asked: Vec<Id>,
+    /// The same against the questions themselves, by their places, in order.
+    denied_asked: Vec<(usize, Denial)>,
     wants_created: bool,
     /// That of the [`Origin::Created`] of the list, when it is wanted.
     created: Option<DefSite>,
@@ -96,6 +101,8 @@ pub struct Objects<'r> {
     /// What the flow of the list supposes about the program.
     program: ProgramSet,
     stopped: &'r [(Id, u32)],
+    denied: &'r [Denial],
+    denied_asked: &'r [(usize, Denial)],
     created: Option<DefSite>,
 }
 
@@ -192,7 +199,9 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             pending: Vec::new(),
             stopped: Vec::new(),
             supposed: Vec::new(),
+            denied: Vec::new(),
             asked: Vec::new(),
+            denied_asked: Vec::new(),
             wants_created: true,
             created: None,
         })
@@ -267,6 +276,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         self.suppose(image, trace, budget)?;
         self.explain(image, trace, budget)?;
         self.asked.clear();
+        self.denied_asked.clear();
         budget.allocate(&mut self.asked, trace.asked().len())?;
         let mut program = ProgramSet::EMPTY;
         for (at, asked) in trace.asked().iter().enumerate() {
@@ -275,9 +285,12 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     program = program.union(asked.program);
                     let answer = self.answer(trace, asked, budget)?;
                     let to = Reader::Asked(at as u32);
-                    match self.is_overwritten(image, trace, to, &answer, budget)? {
-                        true => TypeAnswer::unknown(Unknown::Overwritten),
-                        false => answer.under(Basis {
+                    match self.overwritten(image, trace, to, &answer, budget)? {
+                        Some(denial) => {
+                            budget.push(&mut self.denied_asked, (at, denial))?;
+                            TypeAnswer::unknown(Unknown::Overwritten)
+                        }
+                        None => answer.under(Basis {
                             values: self.supposed(image, trace, to, &answer, budget)?,
                             ..Basis::FILES
                         }),
@@ -297,6 +310,8 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             nodes: &self.nodes,
             program,
             stopped: &self.stopped,
+            denied: &self.denied,
+            denied_asked: &self.denied_asked,
             created: self.created,
         })
     }
@@ -309,6 +324,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         self.nodes.clear();
         self.users.clear();
         self.stopped.clear();
+        self.denied.clear();
         self.supposed.clear();
         self.pending.clear();
         self.created = None;
@@ -425,9 +441,12 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                 }
                 let object = self.found(trace, &base, budget)?;
                 let to = Reader::Load(site);
-                if self.is_overwritten(image, trace, to, &object, budget)?
-                    || self.is_changed(image, trace, at, budget)?
-                {
+                let denial = match self.overwritten(image, trace, to, &object, budget)? {
+                    None => self.changed_field(image, trace, at, budget)?,
+                    denial => denial,
+                };
+                if let Some(denial) = denial {
+                    budget.push(&mut self.denied, denial)?;
                     let stop = TypeAnswer::unknown(Unknown::Overwritten);
                     let id = self.answers.keep(stop, budget)?;
                     budget.push(&mut self.stopped, (id, at as u32))?;

@@ -547,6 +547,7 @@ impl Read<'_> {
                     to: holding.to,
                     at: Va(self.base + u64::from(self.program.sites[before.op])),
                     value: left_under(number, needs, rests),
+                    rests: needs,
                 };
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut closing.written, written)?;

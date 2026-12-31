@@ -459,6 +459,7 @@ fn an_answer_falls_without_the_known_addresses() {
 /// says so. With the supposition refused they fall. A certain way found before stays.
 #[test]
 fn a_quota_that_ends_before_the_search_is_told() {
+    let _direct = crate::vcall::Direct::new();
     let mut app = App::new();
     let sites = twice(&mut app);
     // The search of what comes after the first one goes on when it is found.

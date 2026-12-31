@@ -625,6 +625,7 @@ fn an_interface_goes_on_to_a_function_without_a_name() {
 
 #[test]
 fn nothing_is_read_when_the_declarations_are_refused() {
+    let _direct = crate::vcall::Direct::new();
     let (mut made, _) = shapes();
     let site = made.calls(&takes("", "App@IShape"));
     let nameless = made.calls(&takes("r", "App@IShape"));
@@ -642,6 +643,7 @@ fn nothing_is_read_when_the_declarations_are_refused() {
 /// interface.
 #[test]
 fn a_caller_gives_no_interface_when_the_declarations_are_refused() {
+    let _direct = crate::vcall::Direct::new();
     let (mut made, _) = shapes();
     let (start, site) = put(&mut made.package, &[TABLE, BY_EDX, RET]);
     made.function(&takes("", "App@IShape"), &[Call(start), RET]);
@@ -659,6 +661,7 @@ fn a_caller_gives_no_interface_when_the_declarations_are_refused() {
 /// that is enough for the first answers they are all there.
 #[test]
 fn a_quota_in_the_interfaces_leaves_every_first_answer() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     let (mut made, _) = shapes();
     for number in 0..40 {
@@ -936,6 +939,7 @@ fn take_nothing<const N: usize>(files: [(Vec<u8>, [u32; N]); 2], interfaces: usi
 /// a quota that ends there leaves the answer that this one has.
 #[test]
 fn the_objects_of_constructors_take_nothing_from_any_other_answer() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     let (mut made, leaf, cast) = with_leaf();
     let takes = takes("", "App@IShape");
@@ -1515,7 +1519,7 @@ fn the_costs_of_the_interfaces() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [18_907, 66_330]
+        [19_021, 66_546]
     );
 }
 
@@ -1525,6 +1529,7 @@ fn the_costs_of_the_interfaces() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_costs_of_the_objects_of_constructors() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     let (mut made, ..) = with_leaf();
     let sites = [(); 8].map(|()| made.constructor("", &[KEPT, TABLE, BY_EDX]));
@@ -1537,7 +1542,7 @@ fn the_costs_of_the_objects_of_constructors() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [85_240, 59_218]
+        [85_544, 59_794]
     );
 }
 
@@ -1860,6 +1865,6 @@ fn the_cost_of_saying_why_an_interface_is_not_known() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [1_495, 12_268]
+        [1_495, 12_276]
     );
 }

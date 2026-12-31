@@ -180,7 +180,7 @@ fn a_quota_that_ends_in_a_second_file_names_it() {
 }
 
 /// What tells the interface of a call comes after every other answer. A quota
-/// that ends there leaves an answer, the status 2 and the reason.
+/// that ends there leaves an answer, the status 2 and the reason. It is read whatever is refused.
 #[test]
 fn a_quota_that_ends_in_the_interfaces_is_told() {
     let mut package = Package::new("app.bpl");
@@ -202,6 +202,7 @@ fn a_quota_that_ends_in_the_interfaces_is_told() {
         let line = "1 of 1 sites answered without all that could narrow them";
         cuts.iter().filter(|text| text.contains(line)).count()
     };
-    assert!(told(&[]) > 0);
-    assert_eq!(told(&["--without", "declared-types"]), 0);
+    for more in [&[][..], &["--without", "declared-types"]] {
+        assert!(told(more) > 0, "{more:?}");
+    }
 }

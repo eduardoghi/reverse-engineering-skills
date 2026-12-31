@@ -92,6 +92,7 @@ fn a_constructor_knows_the_class_of_its_object() {
 /// run when what the class rests on is refused.
 #[test]
 fn a_constructor_knows_the_class_of_its_object_in_the_frame() {
+    let _direct = crate::vcall::Direct::new();
     let mut made = Passing::new();
     // mov [ebp-4], eax; mov eax, [ebp-4]
     let inner = [Bytes(&[0x89, 0x45, 0xfc, 0x8b, 0x45, 0xfc]), TABLE, BY_EDX];
@@ -172,6 +173,7 @@ fn a_way_around_the_test_of_the_flag_may_bring_a_class() {
 /// other pass. Nothing is asked when what the class of the object rests on is refused.
 #[test]
 fn what_may_be_the_object_or_something_else_is_asked_once_more() {
+    let _direct = crate::vcall::Direct::new();
     let _rest = crate::vcall::entered::Skipped::new();
     // The two get to one load of the table, or each one to its own.
     for apart in [false, true] {

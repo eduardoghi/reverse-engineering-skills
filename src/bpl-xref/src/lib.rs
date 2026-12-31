@@ -15,6 +15,7 @@ pub mod classes;
 pub mod code_index;
 mod commands;
 pub mod dataflow;
+pub mod denial;
 mod dfm;
 mod events;
 mod file_map;
