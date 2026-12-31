@@ -938,24 +938,23 @@ and may not return.
   itself, when it makes a call and loads or calculates the value, when it gives the register back on
   some of its paths, and when the value comes from a calculation with the old one, with a flag or in
   another block than the one of the `ret`, from an instruction that may not write or from a handler
-  of an exception, and when it holds only under a hypothesis. It stays so in a body with a `pushad`
-  too. The dataflow of the body, every call of it under `ConservativeEffects`, proves a register
-  kept when every normal `ret` it reaches holds the entry value, restored from the stack or from
-  another register, with no hypothesis but `PrivateFrame` (`BodyProven`) or also with the convention
-  for its calls (`BodyProvenUnderAbi`). `CallSummary::proof` has `PrivateFrame` when some register
-  of the body rests on it, and then every one that the call keeps lists it. Any other hypothesis,
-  such as `NoAlias`, proves nothing, and since those calls leave the stack unknown a save that
-  crosses a call is not proven. A body without a count because it moves ESP by a value, or calls
-  nothing and does not show where its `ret` find it, proves none of the four kept, and destroys only
-  the ones that it writes and does not read. It may leave by another stack, as the switch of a fiber
-  does, and give the registers that it saved back when the other side switches again. A body that
-  writes none of the four, nor the word at ESP, nor ESP but by its calls and returns, and has no
-  exception handler keeps them without the dataflow, under the convention when it makes calls. This
-  dataflow has the ceilings of a flow of its own, apart from those of the analysis of the function,
-  so a function whose body needs it may pay both. A body with an instruction that gives the control
-  to other code (Local dataflow) proves no register kept. A quota that stops it refuses the whole
-  body, the bytes removed included, and the callers take the default effect with that quota as its
-  cause.
+  of an exception, and when it holds only under a hypothesis. The dataflow of the body, every call
+  of it under `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds
+  the entry value, restored from the stack or from another register, with no hypothesis but
+  `PrivateFrame` (`BodyProven`) or also with the convention for its calls (`BodyProvenUnderAbi`).
+  `CallSummary::proof` has `PrivateFrame` when some register of the body rests on it, and then every
+  one that the call keeps lists it. Any other hypothesis, such as `NoAlias`, proves nothing, and
+  since those calls leave the stack unknown a save that crosses a call is not proven. A body without
+  a count because it moves ESP by a value, or calls nothing and does not show where its `ret` find
+  it, proves none of the four kept, and destroys only the ones that it writes and does not read. It
+  may leave by another stack, as the switch of a fiber does, and give the registers that it saved
+  back when the other side switches again. A body that writes none of the four, nor the word at ESP,
+  nor ESP but by its calls and returns, and has no exception handler keeps them without the
+  dataflow, under the convention when it makes calls. This dataflow has the ceilings of a flow of
+  its own, apart from those of the analysis of the function, so a function whose body needs it may
+  pay both. A body with an instruction that gives the control to other code (Local dataflow) proves
+  no register kept. A quota that stops it refuses the whole body, the bytes removed included, and
+  the callers take the default effect with that quota as its cause.
 - A body that uses the EBP it receives works in the frame of its caller
   (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
   A use is the received value in an address, a copy, a store or a result that depends on it, on

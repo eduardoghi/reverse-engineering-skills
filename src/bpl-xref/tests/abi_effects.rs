@@ -3450,6 +3450,59 @@ fn each_register_that_the_returns_replace_is_told_alone() {
     assert_eq!(values, [None, assumed, proven, proven]);
 }
 
+/// The eight words of a `pushad` and a `popad` are followed one by one.
+#[test]
+fn a_body_that_saves_all_the_registers_keeps_what_it_gives_back() {
+    let assumed = Some(Preservation::Assumed);
+    let proven = Some(Preservation::BodyProven);
+    let mut elsewhere = vec![0x8b, 0xc4, 0xbc];
+    elsewhere.extend_from_slice(&(BASE as u32 + CELL + 32).to_le_bytes());
+    elsewhere.extend([0x60, 0x8b, 0xe0]);
+    elsewhere.extend(with_cell(0x8b, 0x1d));
+    elsewhere.push(0xc3);
+    type Kept = [Option<Preservation>; 4];
+    let cases: [(&str, &[u8], Kept); 6] = [
+        // pushad; mov ebx, 1; xor esi, esi; popad; ret
+        (
+            "given back",
+            &[0x60, 0xbb, 1, 0, 0, 0, 0x33, 0xf6, 0x61, 0xc3],
+            [proven; 4],
+        ),
+        // pushad; mov dword [esp+16], 1; popad; ret
+        (
+            "one word changed",
+            &[0x60, 0xc7, 0x44, 0x24, 16, 1, 0, 0, 0, 0x61, 0xc3],
+            [None, proven, proven, proven],
+        ),
+        // pushad; push eax; popad; pop ecx; ret, where each register gets the word of another
+        ("one word more", &[0x60, 0x50, 0x61, 0x59, 0xc3], [None; 4]),
+        // pushad; sub esp, eax; popad; add esp, eax; ret
+        (
+            "moved by a value",
+            &[0x60, 0x2b, 0xe0, 0x61, 0x03, 0xe0, 0xc3],
+            [assumed; 4],
+        ),
+        // pushad; mov [esp+eax], ecx; popad; ret
+        (
+            "a word that is not known changed",
+            &[0x60, 0x89, 0x0c, 0x04, 0x61, 0xc3],
+            [assumed; 4],
+        ),
+        // mov eax, esp; mov esp, CELL+32; pushad; mov esp, eax; mov ebx, [CELL]; ret
+        (
+            "saved over another stack",
+            &elsewhere,
+            [assumed, proven, proven, proven],
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        let mut pe = Pe::new();
+        let effect = one(&mut pe, CALLEE, bytes);
+        let values = effect.fields.preserved.map(|field| field.value);
+        assert_eq!(values, expected, "{name}");
+    }
+}
+
 /// Work of a step of the dataflow, and of a look at the values of one instruction.
 const STEP: u64 = 8;
 const LOOK: u64 = 32;

@@ -157,7 +157,7 @@ pub struct BodyFacts {
     pub no_return: bool,
     /// EBX, ESI, EDI and EBP written by some instruction of the body.
     pub written: GprMask,
-    /// Instructions whose register accesses the decoder did not fully describe, or that give the
+    /// Instructions whose accesses are not described ([`is_described`]), or that give the
     /// control to other code ([`Instruction::hands_over`]), which may write a register that
     /// `written` lacks.
     pub incomplete_accesses: u32,
@@ -605,7 +605,7 @@ impl<'f> BodyReader<'f> {
         }
         let (writes, restores) = saved_writes(instruction);
         self.read |= saved_reads(instruction);
-        self.incomplete += u32::from(!instruction.lists_its_changes());
+        self.incomplete += u32::from(!is_described(instruction));
         self.written |= writes;
         self.restorable |= restores;
         self.facts.stack_writes = self.facts.stack_writes.max(stack_writes(instruction));
@@ -946,6 +946,13 @@ fn is_tail(flow: &Flow, start: u32, len: u16) -> bool {
     flow.unresolved.iter().any(|edge| {
         edge.reason == UnresolvedReason::TargetFunction && (start..end).contains(&edge.site_rva)
     })
+}
+
+/// Whether every register and memory that `instruction` may change is known. The decoder has no
+/// room for the eight words of a `pushad` or a `popad`, which the dataflow follows one by one.
+fn is_described(instruction: &Instruction) -> bool {
+    instruction.lists_its_changes()
+        || matches!(instruction.mnemonic, Mnemonic::Pushad | Mnemonic::Popad)
 }
 
 fn ret_immediate(instruction: &Instruction) -> u16 {
