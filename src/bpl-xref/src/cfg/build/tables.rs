@@ -246,6 +246,9 @@ pub(super) struct TableRecord {
     pub site: u32,
     /// Why the site is not a table. Rejected records add no successor.
     pub reason: Option<UnresolvedReason>,
+    /// The limit that ended the search for the bound of a rejected one. It says
+    /// nothing of what the table is, so no comparison of records reads it.
+    pub limit: Option<CfgResource>,
     pub table_rva: u32,
     pub index_rva: u32,
     pub bound: u32,
@@ -274,6 +277,7 @@ impl TableRecord {
         Self {
             site,
             reason: Some(reason),
+            limit: None,
             table_rva: 0,
             index_rva: 0,
             bound: 0,
@@ -284,6 +288,15 @@ impl TableRecord {
             first: 0,
             count: 0,
             confirmed: false,
+        }
+    }
+
+    /// The record with only what two rounds compare.
+    fn compared(&self) -> Self {
+        Self {
+            first: 0,
+            limit: None,
+            ..*self
         }
     }
 
@@ -356,8 +369,7 @@ impl Eq for TableSet {}
 impl TableSet {
     /// Records are compared without their offset into the target vector.
     pub(super) fn same(&self, left: &TableRecord, other: &Self, right: &TableRecord) -> bool {
-        TableRecord { first: 0, ..*left } == TableRecord { first: 0, ..*right }
-            && self.targets(left) == other.targets(right)
+        left.compared() == right.compared() && self.targets(left) == other.targets(right)
     }
 
     pub fn targets(&self, record: &TableRecord) -> &[u32] {
@@ -388,11 +400,7 @@ impl TableSet {
 
     pub(super) fn hash_into(&self, hasher: &mut impl Hasher) {
         for record in &self.records {
-            TableRecord {
-                first: 0,
-                ..*record
-            }
-            .hash(hasher);
+            record.compared().hash(hasher);
             self.targets(record).hash(hasher);
         }
     }
@@ -511,12 +519,16 @@ impl Builder<'_, '_, '_> {
         for &index in &scan.tables {
             let site = resolution.keys[index];
             let first = set.targets.len();
+            self.table_limit = None;
             let outcome = self.read_site(round, index, &relocations, decoder, &mut set);
             let record = match outcome {
                 Ok(Ok(record)) => record,
                 Ok(Err(reason)) => {
                     set.targets.truncate(first);
-                    TableRecord::rejected(site, reason)
+                    TableRecord {
+                        limit: self.table_limit.filter(|_| reason.lacks_bound()),
+                        ..TableRecord::rejected(site, reason)
+                    }
                 }
                 Err(stop) => {
                     result = Err(stop);
@@ -703,6 +715,7 @@ impl Builder<'_, '_, '_> {
         Ok(Ok(TableRecord {
             site,
             reason: None,
+            limit: None,
             table_rva,
             index_rva,
             bound: bound_count,

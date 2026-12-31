@@ -1510,7 +1510,10 @@ one is rejected. Reachability is recomputed after each rejection, so targets,
 calls and references that depended only on a rejected candidate disappear with
 it. Conflicts are settled one at a time in address order. A rejected candidate
 that is reached again without being covered by a kept instruction is restored,
-for at most 16 repair rounds. Blocks, edges, calls and unresolved references are
+for at most 16 repair rounds. When one more could keep other candidates, the flow is
+partial with `OverlapRepairs`. When the conflicts reject again exactly what the last
+round restored, any number of rounds gives the same instructions, and the flow is not
+partial for the rounds. Blocks, edges, calls and unresolved references are
 derived only from the kept instructions, and every reference starts at a kept
 instruction inside a kept block. The result does not depend on discovery order
 when no quota stops construction.
@@ -1945,15 +1948,16 @@ what its regions proved (`RegionBound`), and `FlowCache::get` never gives an
 extended flow. An extension that is refused after it found some bound shows its
 flow to the caller before it goes, since a jump that it holds is not proven
 exclusive to another start, and the next request builds it again. The cache
-keeps the last 128 of the other refusals, and builds no extension for them. A
+keeps the last 128 of the other refusals, with the limits that their regions came
+to, and builds no extension for them. A
 quota is no refusal. It leaves the flow partial with its resource, as in any
 other profile.
 
 `Partial` carries a reason, either a resource or a structural cause. Resources
 keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,
 `Redecode`, `TempMemory`, `RetainedMemory`, `LiveMemory` (total live),
-`SingleFlow`, `Span`, `Instructions`, `Blocks`, `Edges`, `RecoveryRounds` and
-`ExceptionDepth` belong to the CFG, and
+`SingleFlow`, `Span`, `Instructions`, `Blocks`, `Edges`, `RecoveryRounds`,
+`OverlapRepairs` and `ExceptionDepth` belong to the CFG, and
 `ParentWork` and `ParentMemory` mean that the parent `Budget` refused a charge.
 Structural causes are `InvalidInstruction`, `StructuralConflict` and
 `UnresolvedTarget`. The first decoding stop wins, then structural causes in
@@ -2252,9 +2256,12 @@ fallback after the exact resolution ran out of work) is kept apart in
 `AddressClaim::weakened`. That flow counts as any weak flow, and a command
 whose answer must not change with the budget reads the mark. The structural
 limits of a flow (instructions, blocks, edges, span, recovery rounds,
-exception depth) and the ones of its tables do not depend on the budget and leave
-no mark there. `AddressClaim::limit` keeps the first one that cut short the flow
-of a candidate or refused its extension.
+overlap repairs, exception depth) and the ones of its tables do not depend on the
+budget and leave no mark there. `AddressClaim::limit` keeps the one that ended the
+search for the bound of the jump at the address, or else the first one that cut short
+the flow of a candidate or refused its extension. The limit of another reference of
+the flow (`UnresolvedEdge::limit`) counts only when the flow does not hold the address
+as a jump, or when the refused extension bounded that jump.
 
 ### Analysis session
 
@@ -2574,9 +2581,10 @@ question gives the map of a flow, which the line of the maps not checked counts.
 A quota leaves every later address `not analyzed (work budget)`. The exit status
 is then 2, and one line on stderr counts those addresses. It is also 2, with a
 line of its own, when a quota left the reading of a map unchecked and when a
-limit cut short the flow of a site or refused its table, since a longer flow could
-accept a table that this one refused or bring other ways into the jump, also when a
-map read from the bytes answers the site. A malformed address is a usage error with exit 2, where the Python
+limit cut short the flow of a site, another table of the flow of its map or the
+block of its `cmp`, or refused its table, since a longer flow could accept a table
+that this one refused or bring other ways into the jump, also when a map read from
+the bytes answers the site. A malformed address is a usage error with exit 2, where the Python
 reference ends with a traceback. A hexadecimal address is always read as an
 address. A far `jmp` (which Capstone names `ljmp`) prints the `no jump at` line
 of the Python reference unless an exact flow starts an instruction there, since
@@ -2586,8 +2594,9 @@ The limits that no budget changes are told too, and the exit status is then 2. A
 limit takes the place of an answer that says that nothing gives a map, as `no owner
 was found for this address` or a bound that was not found. The line is `not analyzed
 (limit NAME)`, and the other sites go on. A map stays, with the limit in its
-`evidence:` line when it was read from the bytes. So does the refusal of a table
-that no bound would change. The first limit met has its name in the line:
+`evidence:` line when it was read from the bytes or its flow is partial. The refusal
+of a table that no bound would change stays as it is. The name is the one of the
+limit that ended the search for the jump itself, or else of the first limit met:
 
 - `BoundSearch` when the search for a bound went as far as it goes, which is 32
   instructions above the jump or one of the ceilings of [Bounds from every
@@ -2595,17 +2604,29 @@ that no bound would change. The first limit met has its name in the line:
 - `TableEntries` when the bound found is above 4,096 entries. The refusal `the bound
   exceeds 4096 entries` keeps its line;
 - `RecoveryRounds` when the tables of a flow did not settle in 16 rounds;
+- `OverlapRepairs` when the instructions of a flow that overlap did not settle in 16
+  rounds and more rounds could keep other ones. When they repeat what the last round
+  did, no number of rounds settles them, and that is no limit;
+- `BlockInstructions` when the steps on the selector before the `cmp` go through the
+  4,096 instructions of a block. The map says that the arithmetic is unknown;
 - `Instructions`, `Blocks`, `Edges`, `Span` and `ExceptionDepth` when the flow of a
   start near the site stopped there. It is also `Span` when every known start before
   the site is farther than a flow goes.
 
 The limit may be of the flow of another start than the one that holds the site,
-since past the limit that flow could reach it. A jump beyond the span counts, and
-one to before the start of its flow does not, since no limit keeps a flow from
-there. Two limits stay a doubt of the line and leave the status at 0. Only the
-nearest starts are looked at, and a line of `evidence:` says so in a map, but `no
-owner was found` does not. Without a flow, the bytes are read from at most 0x40
-before the jump.
+since past the limit that flow could reach it. A jump beyond the span counts. One to
+before the start of its flow or to another section does not, since no span takes a
+flow there.
+
+A flow may have a limit at one table, or at one jump beyond the span, and go on. A
+jump that the flow holds without a bound does not take that limit, since more ways
+into it give it none, and its line and the status stay. A jump that the flow does not
+hold does take it, because the way that the limit hides may lead there with a bound.
+The command does not tell whether it does.
+
+These stay a doubt of the line and leave the status at 0. Only the nearest starts are
+looked at, and a line of `evidence:` says so in a map, but `no owner was found` does
+not. Without a flow, the bytes are read from at most 0x40 before the jump.
 
 #### Bounds from every path
 
@@ -2880,7 +2901,7 @@ interface of the files, so such a call has candidates and no target.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
   only narrow it. It also names the limit of a single flow (blocks, edges, span, recovery rounds,
-  exception depth) that cut the flow of the function of a call, whose level is `unknown`.
+  overlap repairs, exception depth) that cut the flow of the function of a call, whose level is `unknown`.
 - A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
   is counted on standard error with the limit, and the exit status is 2. Fewer sites in a run do not
   change that. A caller whose flow a limit cut is not counted, since the answer says that it lacks

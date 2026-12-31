@@ -65,7 +65,7 @@ impl Default for CfgLimits {
 
 /// The quota that stopped an operation. Parent budget exhaustion is kept
 /// apart from the CFG's own quotas.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CfgResource {
     /// CFG work for the whole session (`CfgLimits::session_work`).
     SessionWork,
@@ -102,6 +102,12 @@ pub enum CfgResource {
     BoundSearch,
     /// Entries of one jump table (`MAX_TABLE_ENTRIES`).
     TableEntries,
+    /// Rounds that restore the instructions of a flow that an overlap rejected
+    /// (`MAX_REPAIR_ROUNDS`).
+    OverlapRepairs,
+    /// Instructions of one basic block (`MAX_BLOCK_INSTRUCTIONS`). A longer one is
+    /// split.
+    BlockInstructions,
 }
 
 /// How a quota behaves once it refused a charge, by how its budget counts
@@ -141,7 +147,9 @@ impl CfgResource {
             | Self::ExceptionDepth
             | Self::Dataflow
             | Self::BoundSearch
-            | Self::TableEntries => QuotaKind::PerOperation,
+            | Self::TableEntries
+            | Self::OverlapRepairs
+            | Self::BlockInstructions => QuotaKind::PerOperation,
         }
     }
 }
@@ -322,6 +330,7 @@ pub enum FaultSite {
     CacheAdminRefused,
     CacheEvict,
     CacheScratch,
+    CacheRefusal,
     CacheDropped,
     LeaseDropped,
     TransferTempToRetained,
@@ -357,6 +366,7 @@ impl FaultSite {
             Self::CacheAdminRefused => "cache-admin-refused",
             Self::CacheEvict => "cache-evict",
             Self::CacheScratch => "cache-scratch",
+            Self::CacheRefusal => "cache-refusal",
             Self::CacheDropped => "cache-dropped",
             Self::LeaseDropped => "lease-dropped",
             Self::TransferTempToRetained => "transfer-temp-to-retained",

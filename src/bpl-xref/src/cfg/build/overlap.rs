@@ -48,6 +48,62 @@ pub(super) struct Input<'a> {
     pub ranges: &'a [(u32, u32, u32)],
 }
 
+/// How a resolution ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Resolved {
+    /// The last pass reached every candidate, so nothing is left out.
+    Whole,
+    /// Candidates may be left out, and no other one can be restored.
+    Settled,
+    /// The repair rounds ended with a rejected candidate that no kept one
+    /// covers, and more rounds could end with other candidates.
+    Unrepaired,
+}
+
+fn repair_rounds() -> u32 {
+    #[cfg(test)]
+    if let Some(rounds) = ROUNDS.with(std::cell::Cell::get) {
+        return rounds;
+    }
+    MAX_REPAIR_ROUNDS
+}
+
+/// In the place of the covering end, a candidate that the last repair round
+/// restored and no conflict rejected yet.
+const RESTORED: u32 = u32::MAX;
+
+/// What happened since the last repair round. When the conflicts rejected again
+/// exactly what it restored, every other round does the same, so the candidates
+/// are settled whatever the number of rounds.
+struct SinceRepair {
+    /// Restored and not rejected again.
+    restored: usize,
+    /// Another candidate was rejected or a range was dropped, or there was no
+    /// round.
+    changed: bool,
+}
+
+impl SinceRepair {
+    /// A conflict rejected the candidate whose covering end is `cover`.
+    fn reject(&mut self, cover: &mut u32) {
+        if *cover == RESTORED {
+            *cover = 0;
+            self.restored -= 1;
+        } else {
+            self.changed = true;
+        }
+    }
+
+    /// How the resolution ends when another round has something to restore.
+    fn ended(&self) -> Resolved {
+        if self.changed || self.restored > 0 {
+            Resolved::Unrepaired
+        } else {
+            Resolved::Settled
+        }
+    }
+}
+
 /// Which work a payment is for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Charge {
@@ -153,14 +209,13 @@ pub(super) fn tree_bytes(count: u64, edges: u64) -> u64 {
 /// Resolves the overlaps of `inp` into `excluded` and `reach`, which start
 /// all false. The caller reserved `temp_bytes` before it built the keys and
 /// records. The tree algorithm reserves its own bytes through `host` and
-/// releases them before it returns. True when the last pass saw every
-/// candidate reached, so nothing is left out.
+/// releases them before it returns.
 pub(super) fn resolve(
     inp: &Input<'_>,
     excluded: &mut [bool],
     reach: &mut [bool],
     host: &mut dyn Host,
-) -> Result<bool, CfgStop> {
+) -> Result<Resolved, CfgStop> {
     let count = inp.keys.len();
     let mut scratch = Scratch {
         probe: vec![false; count],
@@ -171,8 +226,8 @@ pub(super) fn resolve(
     let ceiling = Costs::new(inp).fixed();
     #[cfg(test)]
     let ceiling = CEILING.with(std::cell::Cell::get).unwrap_or(ceiling);
-    if let Some(whole) = classic(inp, excluded, reach, &mut scratch, host, ceiling)? {
-        return Ok(whole);
+    if let Some(resolved) = classic(inp, excluded, reach, &mut scratch, host, ceiling)? {
+        return Ok(resolved);
     }
     #[cfg(test)]
     METER.with(|meter| {
@@ -184,7 +239,7 @@ pub(super) fn resolve(
     host.reserve(bytes)?;
     let result = Tree::run(inp, excluded, reach, scratch, host);
     host.release(bytes);
-    result.map(|()| false)
+    result
 }
 
 /// Arrays of the classic loop, reused by the tree algorithm.
@@ -197,8 +252,7 @@ struct Scratch {
 
 /// The classic loop, while its spent work stays within `ceiling`. `None` when
 /// the next pass would pass it, which leaves the state for the tree
-/// algorithm to discard. Otherwise, whether the last pass reached every
-/// candidate.
+/// algorithm to discard.
 #[allow(clippy::needless_range_loop)]
 fn classic(
     inp: &Input<'_>,
@@ -207,7 +261,7 @@ fn classic(
     scratch: &mut Scratch,
     host: &mut dyn Host,
     ceiling: u64,
-) -> Result<Option<bool>, CfgStop> {
+) -> Result<Option<Resolved>, CfgStop> {
     let count = inp.keys.len();
     let Scratch {
         probe,
@@ -216,6 +270,10 @@ fn classic(
         stack,
     } = scratch;
     let mut repairs = 0u32;
+    let mut since = SinceRepair {
+        restored: 0,
+        changed: true,
+    };
     let mut spent = 0u64;
     let pass = (count as u64)
         .saturating_add(inp.structural.len() as u64)
@@ -274,10 +332,14 @@ fn classic(
             }
             excluded[higher] = true;
             inp.reach(excluded, probe, stack);
-            if !probe[lower] {
+            let rejected = if probe[lower] {
+                higher
+            } else {
                 excluded[higher] = false;
                 excluded[lower] = true;
-            }
+                lower
+            };
+            since.reject(&mut cover[rejected]);
             continue;
         }
         // A kept instruction that intersects a data range loses unless the
@@ -307,14 +369,14 @@ fn classic(
             excluded[index] = true;
             inp.reach(excluded, probe, stack);
             let site_kept = inp.keys.binary_search(&site).is_ok_and(|site| probe[site]);
-            if !site_kept {
+            if site_kept {
+                since.reject(&mut cover[index]);
+            } else {
                 excluded[index] = false;
                 dropped_ranges[range] = true;
+                since.changed = true;
             }
             continue;
-        }
-        if repairs >= MAX_REPAIR_ROUNDS {
-            break;
         }
         let mut running = 0u32;
         let mut reached = 0usize;
@@ -325,7 +387,7 @@ fn classic(
                 running = running.max(inp.records[index].end(inp.keys[index]));
             }
         }
-        let mut repaired = false;
+        let mut repaired = 0;
         for index in (0..count).filter(|&index| reach[index]) {
             for successor in inp.successors(index) {
                 if let Ok(next) = inp.keys.binary_search(&successor)
@@ -333,17 +395,28 @@ fn classic(
                     && cover[next] <= inp.keys[next]
                     && !inp.inside_range(dropped_ranges, inp.keys[next])
                 {
+                    if repairs >= repair_rounds() {
+                        return Ok(Some(since.ended()));
+                    }
                     excluded[next] = false;
-                    repaired = true;
+                    cover[next] = RESTORED;
+                    repaired += 1;
                 }
             }
         }
-        if !repaired {
-            return Ok(Some(reached == count));
+        if repaired == 0 {
+            return Ok(Some(if reached == count {
+                Resolved::Whole
+            } else {
+                Resolved::Settled
+            }));
         }
+        since = SinceRepair {
+            restored: repaired,
+            changed: false,
+        };
         repairs += 1;
     }
-    Ok(Some(false))
 }
 
 /// Units that the tree algorithm pays for each of its fixed steps, from the
@@ -441,6 +514,8 @@ thread_local! {
     /// Ceiling of the classic loop instead of the fixed cost of the tree
     /// algorithm, to run either branch on any input.
     pub(crate) static CEILING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Repair rounds in the place of [`MAX_REPAIR_ROUNDS`].
+    pub(crate) static ROUNDS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `body` with `ceiling` for the classic loop.
@@ -494,7 +569,7 @@ impl<'a, 'h> Tree<'a, 'h> {
         reach: &'a mut [bool],
         scratch: Scratch,
         host: &'h mut dyn Host,
-    ) -> Result<(), CfgStop> {
+    ) -> Result<Resolved, CfgStop> {
         let costs = Costs::new(inp);
         host.pay(
             (costs.setup() + costs.adjacency()) * TOUCH_WORK,
@@ -878,10 +953,14 @@ impl<'a, 'h> Tree<'a, 'h> {
         Ok(None)
     }
 
-    fn resolve(&mut self) -> Result<(), CfgStop> {
+    fn resolve(&mut self) -> Result<Resolved, CfgStop> {
         let inp = self.inp;
         let n = inp.keys.len();
         let mut repairs = 0u32;
+        let mut since = SinceRepair {
+            restored: 0,
+            changed: true,
+        };
         self.build_tree()?;
         loop {
             // Conflicts between instructions, in address order. A conflict
@@ -897,10 +976,14 @@ impl<'a, 'h> Tree<'a, 'h> {
                 if inp.keys[p] < max_end {
                     let (lower, higher) = (coverer, p);
                     self.delete(higher)?;
-                    if !self.reach[lower] {
+                    let rejected = if self.reach[lower] {
+                        higher
+                    } else {
                         self.undo(higher)?;
                         self.delete(lower)?;
-                    }
+                        lower
+                    };
+                    since.reject(&mut self.cover[rejected]);
                     (max_end, coverer) = self.window(p)?;
                     continue;
                 }
@@ -929,13 +1012,13 @@ impl<'a, 'h> Tree<'a, 'h> {
                 self.delete(index)?;
                 self.paid(self.costs.search + 1)?;
                 let kept = self.find(site).is_some_and(|site| self.reach[site]);
-                if !kept {
+                if kept {
+                    since.reject(&mut self.cover[index]);
+                } else {
                     self.undo(index)?;
                     self.dropped[range] = true;
+                    since.changed = true;
                 }
-            }
-            if repairs >= MAX_REPAIR_ROUNDS {
-                break;
             }
             self.paid(self.costs.repair(self.edges()))?;
             let mut running = 0u32;
@@ -962,15 +1045,23 @@ impl<'a, 'h> Tree<'a, 'h> {
                         if inp.inside_range(&self.dropped, inp.keys[next]) {
                             continue;
                         }
+                        if repairs >= repair_rounds() {
+                            return Ok(since.ended());
+                        }
                         self.excluded[next] = false;
+                        self.cover[next] = RESTORED;
                         self.parent[next] = index as u32;
                         self.work.push(next as u32);
                     }
                 }
             }
             if self.work.is_empty() {
-                break;
+                return Ok(Resolved::Settled);
             }
+            since = SinceRepair {
+                restored: self.work.len(),
+                changed: false,
+            };
             repairs += 1;
             self.paid(self.work.len() as u64)?;
             for idx in 0..self.work.len() {
@@ -998,7 +1089,6 @@ impl<'a, 'h> Tree<'a, 'h> {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -1464,6 +1554,44 @@ pub(super) mod tests {
         assert!(switched > 400, "{switched} switched");
         eprintln!("{switched} switched, {rejecting} rejected something");
         assert!(rejecting > 1500, "{rejecting} rejected something");
+    }
+
+    /// A resolution that settles before the repair rounds end, or that repeats
+    /// itself, is the one of any higher number of rounds. One that is told to have
+    /// ended for them is the only kind that a higher number may change, and does
+    /// in some. Both algorithms tell the same.
+    #[test]
+    fn only_a_resolution_told_to_lack_rounds_changes_with_more() {
+        let mut rng = Rng(0x6a09_e667_f3bc_c908);
+        let (mut repeating, mut lacking, mut changed) = (0, 0, 0);
+        for case in 0..6000 {
+            let count = 1 + rng.below(if case % 10 == 0 { 200 } else { 30 }) as usize;
+            let graph = random_graph(&mut rng, count, case % 2 == 0);
+            let at = |rounds: u32, ceiling: u64| {
+                let mut got = (vec![false; count], vec![false; count]);
+                let mut host = TestHost::default();
+                ROUNDS.with(|cell| cell.set(Some(rounds)));
+                let ended = with_ceiling(Some(ceiling), || {
+                    resolve(&graph.input(), &mut got.0, &mut got.1, &mut host)
+                });
+                ROUNDS.with(|cell| cell.set(None));
+                (ended.unwrap() == Resolved::Unrepaired, got, host.paid)
+            };
+            let many = at(257, u64::MAX);
+            for rounds in [0, 1, 2, 3, MAX_REPAIR_ROUNDS] {
+                let (lacks, given, paid) = at(rounds, u64::MAX);
+                let tree = at(rounds, 0);
+                assert_eq!((tree.0, &tree.1), (lacks, &given), "{case}, {rounds}");
+                let next = at(rounds + 1, u64::MAX);
+                let same = next.1 == given && many.1 == given;
+                assert!(lacks || same, "{case}, {rounds}");
+                lacking += usize::from(lacks);
+                changed += usize::from(!same);
+                repeating += usize::from(!lacks && many.2 > paid);
+            }
+        }
+        eprintln!("{repeating} repeat, {lacking} lack rounds, {changed} change");
+        assert!(repeating > 1000 && changed > 50);
     }
 
     /// `rejected` pairs of a lower `ret` of 2 bytes and a branch inside it

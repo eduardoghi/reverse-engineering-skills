@@ -27,6 +27,9 @@ mod class_images;
 #[path = "support/probe_image.rs"]
 mod probe_image;
 
+#[path = "cli_output/limits.rs"]
+mod limits;
+
 #[path = "cli_output/status.rs"]
 mod status;
 

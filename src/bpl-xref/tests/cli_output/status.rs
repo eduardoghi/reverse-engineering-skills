@@ -16,10 +16,10 @@ use super::probe_image::{
 use super::{CLOSED_PIPE, Sink, run, text};
 
 /// A file in the temporary folder, removed at the end of the test.
-struct File(std::path::PathBuf);
+pub(super) struct File(std::path::PathBuf);
 
 impl File {
-    fn new(name: &str, data: &[u8]) -> Self {
+    pub(super) fn new(name: &str, data: &[u8]) -> Self {
         let name = format!("bpl-cli-status-{}-{name}.exe", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, data).unwrap();
@@ -43,7 +43,7 @@ impl Drop for File {
 
 /// The status, stdout and stderr of a run. A status 2 without a reason on
 /// stderr is an error in every test.
-fn told(file: &Path, args: &[&str]) -> (i32, String, String) {
+pub(super) fn told(file: &Path, args: &[&str]) -> (i32, String, String) {
     let ran = run(file, args, Sink::Read, Sink::Read);
     let status = ran.status.unwrap();
     let (stdout, stderr) = (text(&ran.stdout), text(&ran.stderr));

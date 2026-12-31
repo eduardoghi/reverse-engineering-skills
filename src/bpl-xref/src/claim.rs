@@ -105,9 +105,10 @@
 //! larger budget it could be exact and say something else, so
 //! [`AddressClaim::weakened`] keeps the first such quota. The structural
 //! limits of a flow (instructions, blocks, edges, span, recovery rounds,
-//! exception depth) and of its tables do not depend on the budget and do not
-//! count ([`budget_cause`]). The one that cut short a flow or refused its extension
-//! is in [`AddressClaim::limit`].
+//! overlap repairs, exception depth) and of its tables do not depend on the budget
+//! and do not count ([`budget_cause`]). The one that ended the search for the jump at
+//! the address, cut short a flow or refused its extension is in
+//! [`AddressClaim::limit`].
 
 use crate::Va;
 use crate::cfg::{
@@ -170,9 +171,14 @@ pub(crate) fn cut_cause(status: FlowStatus, resolution: OverlapResolution) -> Op
 }
 
 /// The limit of a single flow that no budget changes that ended one with `status`.
+/// The status names the span also for what is before the start or in another
+/// section, where a longer one would not go, so the references say whether it
+/// ended the flow ([`crate::cfg::UnresolvedEdge::limit`]).
 pub(crate) fn fixed_limit(status: FlowStatus) -> Option<CfgResource> {
     match status {
-        FlowStatus::Partial(PartialReason::Resource(resource)) if !is_budget(resource) => {
+        FlowStatus::Partial(PartialReason::Resource(resource))
+            if !is_budget(resource) && resource != CfgResource::Span =>
+        {
             Some(resource)
         }
         _ => None,
@@ -205,7 +211,9 @@ fn is_budget(resource: CfgResource) -> bool {
         | CfgResource::RecoveryRounds
         | CfgResource::ExceptionDepth
         | CfgResource::BoundSearch
-        | CfgResource::TableEntries => false,
+        | CfgResource::TableEntries
+        | CfgResource::OverlapRepairs
+        | CfgResource::BlockInstructions => false,
     }
 }
 
@@ -842,9 +850,12 @@ pub struct AddressClaim<S = SiteClaim> {
     /// session, the candidates of the second examination count even when it
     /// gives no owner.
     pub extendable: bool,
-    /// The first limit that no budget changes ([`is_fixed`]) that cut short the
+    /// The limit that no budget changes ([`is_fixed`]) that ended the search for
+    /// the bound of the jump at the address, or the first one that cut short the
     /// flow of an examined candidate or refused its extension. Under a higher
-    /// one that flow could hold the address, even when this one does not.
+    /// one that flow could hold the address, even when this one does not. A flow
+    /// that holds a jump that it finds no bound for keeps that whatever else it
+    /// would follow, so there only the limit of that jump counts.
     pub limit: Option<Exhaustion>,
 }
 
@@ -1138,8 +1149,11 @@ pub(crate) struct Candidate {
     pub extendable: bool,
     /// The refused extension of its flow holds the jump at the address.
     pub contested: bool,
-    /// The limit that cut its flow short or refused its extension.
+    /// The limit that cut its flow short or refused its extension, when a higher
+    /// one could change what it says of the address.
     pub limit: Option<CfgResource>,
+    /// The limit ended the search for the bound of the jump at the address.
+    pub of_the_jump: bool,
     pub says: Says,
     /// The operand field of the instruction that holds the address inside
     /// it (`Coverage::Inside`) when that field starts at the address.
@@ -1312,9 +1326,12 @@ impl Evidence<'_> {
         self.candidates.iter().any(|candidate| candidate.extendable)
     }
 
-    /// The first limit that cut a candidate short.
+    /// The limit of the jump at the address, or the first one that cut a candidate
+    /// short.
     fn limit(&self) -> Option<Exhaustion> {
-        let mut candidates = self.candidates.iter();
+        let of_the_jump = |candidate: &&Candidate| candidate.of_the_jump;
+        let jump = self.candidates.iter().find(of_the_jump);
+        let mut candidates = jump.into_iter().chain(self.candidates);
         candidates
             .find_map(|candidate| candidate.limit)
             .map(Exhaustion::Cfg)

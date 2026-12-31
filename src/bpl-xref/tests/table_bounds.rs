@@ -1380,7 +1380,14 @@ fn a_map_of_a_weak_flow_keeps_only_the_line_of_its_weakness() {
         edge: Some(UnresolvedReason::InsideInstruction),
     };
     let start = va(START);
-    assert_eq!(map.evidence, CaseEvidence::PartialFlow { start, weakness });
+    assert_eq!(
+        map.evidence,
+        CaseEvidence::PartialFlow {
+            start,
+            weakness,
+            limit: None
+        }
+    );
     assert_eq!(map.unfollowed, None);
 }
 

@@ -1437,6 +1437,7 @@ impl Builder<'_, '_, '_> {
             target_rva: target,
             target_known: target != 0,
             reason,
+            limit: reason.limit(),
         };
         match self.structures.frames.record(site) {
             Some(record) => match record.reason {

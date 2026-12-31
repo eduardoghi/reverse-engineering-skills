@@ -428,6 +428,9 @@ pub struct UnresolvedEdge {
     pub target_rva: u32,
     pub target_known: bool,
     pub reason: UnresolvedReason,
+    /// The limit that no budget changes that ended the reference there. A higher
+    /// one could follow it.
+    pub limit: Option<CfgResource>,
 }
 
 impl UnresolvedEdge {
@@ -609,6 +612,15 @@ pub(crate) struct Extension {
     pub limit: Option<CfgResource>,
     /// By site, for the tables that no chain bounds.
     pub bounds: Vec<RegionBound>,
+    /// The jumps that only a limit of their region left without a bound, by site,
+    /// when it is refused without a flow. Its bytes are retained.
+    pub limits: Vec<(u32, CfgResource)>,
+}
+
+impl Extension {
+    pub fn limit_bytes(limits: &Vec<(u32, CfgResource)>) -> u64 {
+        (limits.capacity() * size_of::<(u32, CfgResource)>()) as u64
+    }
 }
 
 /// Descriptor of a confirmed jump table. The value-to-target map is not

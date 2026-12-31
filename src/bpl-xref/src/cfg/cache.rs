@@ -88,17 +88,40 @@ enum AdminVec {
 }
 
 /// The key of a refused extension, field by field so that the limit fits in its
-/// size, and the limit that refused it.
+/// size, the limit that refused it and the ones of its tables
+/// ([`Extension::limits`]).
 struct Refusal {
     image_id: ImageId,
     start: Va,
     options: FlowOptions,
     limit: Option<CfgResource>,
+    limits: Vec<(u32, CfgResource)>,
 }
 
 impl Refusal {
     fn is_of(&self, key: &FlowKey) -> bool {
         self.start == key.start && self.image_id == key.image_id && self.options == key.options
+    }
+}
+
+/// Gives the references of `flow`, built without the extension, the `limits`
+/// that the regions of the refused one came to. A quota that ends before that
+/// leaves the flow to that quota, since a reference without its limit would blame
+/// the code.
+fn note_limits(flow: &mut Flow, limits: &[(u32, CfgResource)], budget: &mut CfgBudget<'_>) {
+    if limits.is_empty() {
+        return;
+    }
+    let work = (flow.unresolved.len() as u64).saturating_mul(search_work(limits.len()));
+    if let Err(stop) = budget.charge_work(work, WorkKind::Query) {
+        flow.status = FlowStatus::Partial(PartialReason::Resource(stop.resource()));
+        return;
+    }
+    let unbounded = |edge: &&mut UnresolvedEdge| edge.reason.lacks_bound();
+    for edge in flow.unresolved.iter_mut().filter(unbounded) {
+        if let Ok(at) = limits.binary_search_by_key(&edge.site_rva, |&(site, _)| site) {
+            edge.limit.get_or_insert(limits[at].1);
+        }
     }
 }
 
@@ -167,9 +190,11 @@ impl FlowCache {
     /// administrative capacity. A kept fact charges and releases its own
     /// bytes ([`FlowCache::fact_bytes`]).
     pub fn retained_bytes(&self) -> u64 {
+        let limits = |of: &Refusal| Extension::limit_bytes(&of.limits);
         self.entries
             .iter()
             .map(|flow| flow.live_bytes)
+            .chain(self.refusals.iter().map(limits))
             .sum::<u64>()
             .saturating_add(self.scratch_bytes)
             .saturating_add(self.admin_bytes)
@@ -539,12 +564,15 @@ impl FlowCache {
         }
         self.stats.misses += 1;
         self.release_scratch(budget);
+        // The limits of a refusal that the list does not keep.
+        let mut limits = Vec::new();
         if let Some(refusal) = self.refusals.iter().find(|refusal| refusal.is_of(&key)) {
             self.stats.extensions.remembered += 1;
             self.extension_limit = refusal.limit;
         } else {
             let before = budget.session_work();
-            let (mut flow, extension) = self.build(image, index, imports, key, budget)?;
+            let (mut flow, mut extension) = self.build(image, index, imports, key, budget)?;
+            limits = std::mem::take(&mut extension.limits);
             let ended = if budget_cause(flow.status, flow.overlap_resolution).is_some() {
                 Ended::Stopped
             } else {
@@ -559,6 +587,8 @@ impl FlowCache {
                 Ended::Refused => stats.refused += 1,
             }
             if ended != Ended::Refused {
+                let bytes = Extension::limit_bytes(&limits);
+                budget.release_retained(bytes, FaultSite::CacheRefusal);
                 return Ok(self.store(flow, extension.bounds, budget));
             }
             self.extension_limit = extension.limit.or(match flow.status {
@@ -566,7 +596,7 @@ impl FlowCache {
                 _ => None,
             });
             if flow.blocks.is_empty() {
-                self.remember(key, budget);
+                self.remember(key, &mut limits, budget);
             } else {
                 // Not remembered, since the next request reads it too.
                 contest(&flow, budget);
@@ -575,7 +605,14 @@ impl FlowCache {
                 budget.release_retained(bytes, FaultSite::CacheScratch);
             }
         }
-        let (flow, _) = self.build(image, index, imports, plain, budget)?;
+        let (mut flow, _) = self.build(image, index, imports, plain, budget)?;
+        let remembered = self.refusals.iter().find(|refusal| refusal.is_of(&key));
+        note_limits(
+            &mut flow,
+            remembered.map_or(&limits, |of| &of.limits),
+            budget,
+        );
+        budget.release_retained(Extension::limit_bytes(&limits), FaultSite::CacheRefusal);
         Ok(self.store(flow, Vec::new(), budget))
     }
 
@@ -661,19 +698,29 @@ impl FlowCache {
         Slot::Scratch
     }
 
-    /// Keeps that the extension of `key` is refused, if the list fits.
-    fn remember(&mut self, key: FlowKey, budget: &mut CfgBudget<'_>) {
+    /// Keeps that the extension of `key` is refused, and takes its `limits`, if
+    /// the list fits.
+    fn remember(
+        &mut self,
+        key: FlowKey,
+        limits: &mut Vec<(u32, CfgResource)>,
+        budget: &mut CfgBudget<'_>,
+    ) {
         if !self.reserve_admin(budget, AdminVec::Refusals, 0) {
             return;
         }
-        if self.refusals.len() >= RECENT_EVICTIONS {
-            self.refusals.pop_front();
+        if self.refusals.len() >= RECENT_EVICTIONS
+            && let Some(old) = self.refusals.pop_front()
+        {
+            let bytes = Extension::limit_bytes(&old.limits);
+            budget.release_retained(bytes, FaultSite::CacheRefusal);
         }
         self.refusals.push_back(Refusal {
             image_id: key.image_id,
             start: key.start,
             options: key.options,
             limit: self.extension_limit,
+            limits: std::mem::take(limits),
         });
     }
 
@@ -815,7 +862,67 @@ impl Drop for FlowCache {
 mod tests {
     use super::*;
     use crate::Budget;
+    use crate::cfg::UnresolvedReason;
     use crate::cfg::budget::CfgLimits;
+
+    fn open_at(sites: &[(u32, UnresolvedReason)]) -> Flow {
+        let key = FlowKey {
+            image_id: crate::ImageId::of(&[0]),
+            start: Va(0x40_1000),
+            options: FlowOptions::LOCATE,
+        };
+        let status = FlowStatus::Partial(PartialReason::UnresolvedTarget);
+        let mut flow = Flow::empty(key, status);
+        let edges = sites.iter().map(|&(site_rva, reason)| UnresolvedEdge {
+            site_rva,
+            target_rva: 0,
+            target_known: false,
+            reason,
+            limit: None,
+        });
+        flow.unresolved.extend(edges);
+        flow
+    }
+
+    /// The limits of a refused extension go to the tables without a bound at their
+    /// sites. A quota that ends before that is the reason of the whole flow.
+    #[test]
+    fn the_limits_of_a_refusal_go_to_its_tables_or_leave_the_flow_to_a_quota() {
+        let mut parent = Budget::default();
+        let limits = [
+            (0x1010, CfgResource::BoundSearch),
+            (0x1020, CfgResource::TableEntries),
+            (0x1030, CfgResource::BoundSearch),
+        ];
+        let open = || {
+            open_at(&[
+                (0x1008, UnresolvedReason::JumpTableNoBound),
+                (0x1010, UnresolvedReason::JumpTableAmbiguousBound),
+                (0x1020, UnresolvedReason::JumpTableUnrelocated),
+                (0x1030, UnresolvedReason::JumpTableNoBound),
+            ])
+        };
+        let mut cfg = CfgBudget::new(&mut parent, CfgLimits::default());
+        let mut flow = open();
+        note_limits(&mut flow, &limits, &mut cfg);
+        let noted: Vec<_> = flow.unresolved.iter().map(|edge| edge.limit).collect();
+        let search = Some(CfgResource::BoundSearch);
+        assert_eq!(noted, [None, search, None, search]);
+        assert_eq!(flow.status, open().status);
+        let work = cfg.session_work();
+        drop(cfg);
+        for session_work in 0..work {
+            let limits_of = CfgLimits {
+                session_work,
+                ..CfgLimits::default()
+            };
+            let mut cfg = CfgBudget::new(&mut parent, limits_of);
+            let mut flow = open();
+            note_limits(&mut flow, &limits, &mut cfg);
+            let ended = PartialReason::Resource(CfgResource::SessionWork);
+            assert_eq!(flow.status, FlowStatus::Partial(ended), "{session_work}");
+        }
+    }
 
     #[test]
     fn insertion_guard_checks_count_and_memory() {

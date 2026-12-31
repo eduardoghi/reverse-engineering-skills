@@ -59,7 +59,9 @@
 //! site that nothing gives a map, after the limit ended the search for a bound
 //! or the flow of a start near the site, is `not analyzed` with its name. A map
 //! and a refusal that no bound would change stay, and [`CaseReport::cut_short`]
-//! or [`CaseReport::unchecked`] counts the ones that the limit leaves in doubt.
+//! or [`CaseReport::unchecked`] counts the ones that the limit leaves in doubt. A
+//! limit that ended the search for another jump of the flow counts for a map of it,
+//! and not for a jump that the flow holds without a bound.
 //!
 //! The arithmetic on the selector right before the comparison is listed as
 //! the Python reference lists it. In a flow it is read from the block of the
@@ -119,12 +121,14 @@ use std::io::{self, Write};
 
 use crate::analysis::{Analysis, AnalysisError, Flows, unowned_claims};
 use crate::cfg::{
-    CfgBudget, CfgError, CfgResource, DECODE_WORK, Flow, FlowFailure, FlowStatus, JumpTable,
-    OverlapResolution, PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedEdge,
-    UnresolvedReason, Visit, WorkKind, run_bound, run_table, search_work, table_form,
+    BasicBlock, CfgBudget, CfgError, CfgResource, DECODE_WORK, Edge, Flow, FlowFailure, FlowStatus,
+    JumpTable, MAX_BLOCK_INSTRUCTIONS, OverlapResolution, PartialReason, RedecodeKind, RunBound,
+    Unfollowed, UnresolvedEdge, UnresolvedReason, Visit, WorkKind, run_bound, run_table,
+    search_work, table_form,
 };
 use crate::claim::{
-    AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause, is_fixed,
+    AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause, fixed_limit,
+    is_fixed,
 };
 use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
@@ -175,7 +179,13 @@ pub enum CaseEvidence {
     /// jump too, maybe without the bound.
     NotExclusive { start: Va, gap: Gap },
     /// A table of the weak flow of `start`, which proves nothing alone.
-    PartialFlow { start: Va, weakness: Weakness },
+    PartialFlow {
+        start: Va,
+        weakness: Weakness,
+        /// The first limit that no budget changes ([`is_fixed`]) that ended a part
+        /// of the flow. What it left out may reach the jump by another way.
+        limit: Option<Exhaustion>,
+    },
     /// Read from the bytes before the jump, for no flow gives the map. `why`
     /// is the reason.
     Unanchored { why: FromBytes },
@@ -270,6 +280,9 @@ pub enum UnknownArithmetic {
     /// A quota of the parent ended before the reading of a flow was checked
     /// against its start.
     NotChecked(Exhaustion),
+    /// A limit split the block of the comparison among the steps, which go on in
+    /// the block before it.
+    Cut(Exhaustion),
 }
 
 /// The selector arithmetic before the bound.
@@ -465,12 +478,20 @@ fn limit_of(reason: UnresolvedReason) -> Option<Exhaustion> {
     reason.limit().map(Exhaustion::Cfg)
 }
 
-/// The limit behind a weak flow, or behind the table that left its path open.
+/// The limit that ended a weak flow. The ones of its references, the span among
+/// them, only left out other ways into a jump that it holds, which give no bound
+/// to one without it.
 fn limit_behind(weakness: Weakness) -> Option<Exhaustion> {
-    weakness.limit().or(match weakness {
-        Weakness::OpenPath { edge: Some(edge) } => limit_of(edge),
-        _ => None,
-    })
+    let span = Exhaustion::Cfg(CfgResource::Span);
+    weakness.limit().filter(|&limit| limit != span)
+}
+
+/// The first limit that no budget changes that ended `flow` or a reference of it.
+fn limit_in(flow: &Flow) -> Option<Exhaustion> {
+    let of_references = || flow.unresolved.iter().find_map(|edge| edge.limit);
+    fixed_limit(flow.status)
+        .or_else(of_references)
+        .map(Exhaustion::Cfg)
 }
 
 /// Answers for the sites of one query. A site asked more than once has one
@@ -1073,9 +1094,10 @@ fn answers_of<'a, 'b>(
         let claim = &claims.claims[at];
         let alone = matches!(claim.owner, OwnerClaim::NotRecovered { examined: 0, .. });
         let limit = match claim.limit {
-            None if alone && analysis.past_every_span(sites[at])? => {
-                Some(Exhaustion::Cfg(CfgResource::Span))
-            }
+            None if alone => match analysis.past_every_span(sites[at]) {
+                Ok(past) => past.then_some(Exhaustion::Cfg(CfgResource::Span)),
+                Err(error) => Some(parent_exhaustion(&error).ok_or(error)?),
+            },
             limit => limit,
         };
         if let Some(cause) = limit {
@@ -1112,9 +1134,13 @@ fn answers_of<'a, 'b>(
                 CaseEvidence::Unanchored {
                     why: FromBytes::NoMap { limit, .. },
                 } => limit,
-                CaseEvidence::PartialFlow { weakness, .. } => limit_behind(weakness),
+                CaseEvidence::PartialFlow { limit, .. } => limit,
                 _ => None,
-            },
+            }
+            .or(match map.arithmetic {
+                Arithmetic::Unknown(UnknownArithmetic::Cut(limit)) => Some(limit),
+                _ => None,
+            }),
             _ => None,
         };
         if let Some(cause) = limit {
@@ -1353,7 +1379,11 @@ fn from_flow(
         let evidence = match hold {
             Hold::Exact => CaseEvidence::Flow { start },
             Hold::NotExclusive(gap) => CaseEvidence::NotExclusive { start, gap },
-            Hold::Weak(weakness) => CaseEvidence::PartialFlow { start, weakness },
+            Hold::Weak(weakness) => CaseEvidence::PartialFlow {
+                start,
+                weakness,
+                limit: limit_in(flow),
+            },
         };
         return flow_map(image, flow, cfg, site, flow.jump_tables[at], evidence)
             .map(|(map, since)| (CaseOutcome::Map(map), since));
@@ -1688,12 +1718,27 @@ fn flow_arithmetic(
     }
     // Every instruction from the block start to the comparison is a step, so
     // the steps may go on in a block that falls into this one.
-    if loaded.is_none() && falls_into_with_step(image, flow, cfg, chain, &name)? {
-        return Ok(Reading {
-            arithmetic: Arithmetic::Unknown(UnknownArithmetic::BranchTarget),
-            label_offset: None,
-            since: chain,
-        });
+    if loaded.is_none()
+        && let Some(before) = falls_into(image, flow, cfg, chain)?
+    {
+        let split = is_split(image, flow, cfg, chain)?;
+        if step_on(&before, &name).is_some() {
+            let limit = Exhaustion::Cfg(CfgResource::BlockInstructions);
+            return Ok(Reading {
+                arithmetic: Arithmetic::Unknown(if split {
+                    UnknownArithmetic::Cut(limit)
+                } else {
+                    UnknownArithmetic::BranchTarget
+                }),
+                label_offset: None,
+                since: chain,
+            });
+        }
+        // Only that one runs before the steps.
+        if split {
+            loaded = Some(loads(&before, selector));
+            since = Some(before.address);
+        }
     }
     let label_offset = match loaded {
         Some(true) if !steps.is_empty() => steps
@@ -1877,28 +1922,26 @@ fn resynchronizes<'i>(
     Ok(window.contains(&Meets::Reaches) && !window.contains(&Meets::Passes))
 }
 
-/// Whether the block of `flow` that ends where the block of `chain` starts
-/// falls through into it with a step on the selector as its last instruction.
-fn falls_into_with_step(
+/// The block of `flow` that ends where the block of `chain` starts, and that one.
+fn meeting(image: &PeView<'_>, flow: &Flow, chain: Va) -> Option<(BasicBlock, BasicBlock)> {
+    let rva = (chain.0 - image.image_base().0) as u32;
+    let block = *flow.block_at(Rva(rva))?;
+    let previous = *flow.block_at(Rva(block.start_rva.checked_sub(1)?))?;
+    (previous.start_rva + u32::from(previous.len) == block.start_rva).then_some((previous, block))
+}
+
+/// The instruction that falls through into the block of `chain`, from the block
+/// of `flow` that ends where it starts.
+fn falls_into(
     image: &PeView<'_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     chain: Va,
-    selector: &str,
-) -> Result<bool, CfgError> {
-    let base = image.image_base().0;
-    let Some(block) = flow.block_at(Rva((chain.0 - base) as u32)) else {
-        return Ok(false);
+) -> Result<Option<Instruction>, CfgError> {
+    let Some((previous, _)) = meeting(image, flow, chain) else {
+        return Ok(None);
     };
-    let start = block.start_rva;
-    let Some(previous) = start.checked_sub(1).and_then(|rva| flow.block_at(Rva(rva))) else {
-        return Ok(false);
-    };
-    if previous.start_rva + u32::from(previous.len) != start {
-        return Ok(false);
-    }
     let mut last: Option<Instruction> = None;
-    let previous = *previous;
     cfg.visit_block(
         image,
         flow,
@@ -1909,10 +1952,25 @@ fn falls_into_with_step(
             Visit::Continue
         },
     )?;
-    Ok(last.is_some_and(|instruction| {
-        instruction.flow == crate::x86::FlowControl::Next
-            && step_on(&instruction, selector).is_some()
-    }))
+    Ok(last.filter(|instruction| instruction.flow == crate::x86::FlowControl::Next))
+}
+
+/// Whether the block of `chain` starts there only because the one before it has as
+/// many instructions as a block may have.
+fn is_split(
+    image: &PeView<'_>,
+    flow: &Flow,
+    cfg: &mut CfgBudget<'_>,
+    chain: Va,
+) -> Result<bool, CfgError> {
+    let full =
+        |of: &(BasicBlock, BasicBlock)| u32::from(of.0.instruction_count) >= MAX_BLOCK_INSTRUCTIONS;
+    let Some((_, block)) = meeting(image, flow, chain).filter(full) else {
+        return Ok(false);
+    };
+    cfg.charge_work(flow.edges.len() as u64, WorkKind::Query)?;
+    let into = |edge: &&Edge| edge.target_rva == block.start_rva;
+    Ok(flow.edges.iter().filter(into).count() == 1)
 }
 
 /// One straight run that ends with the jump, and what it reads.
@@ -2520,6 +2578,10 @@ fn unknown_text(cause: UnknownArithmetic) -> String {
             exhaustion_text(quota)
         ),
         UnknownArithmetic::BranchTarget => "other paths reach the cmp".to_owned(),
+        UnknownArithmetic::Cut(limit) => format!(
+            "the {} split the block of the cmp",
+            exhaustion_kind_text(limit)
+        ),
     }
 }
 
@@ -2577,12 +2639,22 @@ fn write_map<W: Write>(
     writeln!(out)?;
     match map.evidence {
         CaseEvidence::Flow { .. } => {}
-        CaseEvidence::PartialFlow { start, weakness } => writeln!(
-            out,
-            "    evidence: flow is partial ({}), from the flow of 0x{:08x}",
-            weakness_text(weakness),
-            start.0
-        )?,
+        CaseEvidence::PartialFlow {
+            start,
+            weakness,
+            limit,
+        } => {
+            write!(
+                out,
+                "    evidence: flow is partial ({}",
+                weakness_text(weakness)
+            )?;
+            // The weakness may already be that limit.
+            if let Some(limit) = limit.filter(|&limit| weakness.limit() != Some(limit)) {
+                write!(out, ", {}", exhaustion_kind_text(limit))?;
+            }
+            writeln!(out, "), from the flow of 0x{:08x}", start.0)?;
+        }
         CaseEvidence::NotExclusive { start, gap } => writeln!(
             out,
             "    evidence: reached from 0x{:08x}, not proven exclusive ({})",
