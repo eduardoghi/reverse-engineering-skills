@@ -64,6 +64,8 @@ pub struct ObjectReader<'w, 's, 'a> {
     pending: Vec<u32>,
     /// The definitions with a reason of their own.
     stopped: Vec<(Id, u32)>,
+    /// What the loads rest on by a write that is only supposed, by the definition.
+    supposed: Vec<(u32, HypothesisSet)>,
     asked: Vec<Id>,
     wants_created: bool,
     /// That of the [`Origin::Created`] of the list, when it is wanted.
@@ -189,6 +191,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             users: Vec::new(),
             pending: Vec::new(),
             stopped: Vec::new(),
+            supposed: Vec::new(),
             asked: Vec::new(),
             wants_created: true,
             created: None,
@@ -261,6 +264,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
     ) -> Result<Objects<'_>> {
         self.start(image, trace, budget)?;
         self.settle(image, trace, budget)?;
+        self.suppose(image, trace, budget)?;
         self.explain(image, trace, budget)?;
         self.asked.clear();
         budget.allocate(&mut self.asked, trace.asked().len())?;
@@ -273,7 +277,10 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     let to = Reader::Asked(at as u32);
                     match self.is_overwritten(image, trace, to, &answer, budget)? {
                         true => TypeAnswer::unknown(Unknown::Overwritten),
-                        false => answer,
+                        false => answer.under(Basis {
+                            values: self.supposed(image, trace, to, &answer, budget)?,
+                            ..Basis::FILES
+                        }),
                     }
                 }
                 Err(why) => TypeAnswer::refused(*why),
@@ -302,6 +309,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         self.nodes.clear();
         self.users.clear();
         self.stopped.clear();
+        self.supposed.clear();
         self.pending.clear();
         self.created = None;
         budget.work(origins.len() as u64)?;
@@ -351,8 +359,12 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             self.nodes[at as usize].pending = false;
             let step = self.step(image, trace, at as usize, budget)?;
             budget.work(JOIN_WORK)?;
+            let found = step.found.under(Basis {
+                values: self.supposed_at(at, budget)?,
+                ..Basis::FILES
+            });
             let before = *self.answers.get(self.nodes[at as usize].found);
-            let found = self.answers.keep(before.join(step.found), budget)?;
+            let found = self.answers.keep(before.join(found), budget)?;
             if found == self.nodes[at as usize].found {
                 continue;
             }
@@ -365,6 +377,19 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             })?;
         }
         Ok(())
+    }
+
+    /// What the definition at `at` rests on by a write of a routine that is only supposed.
+    fn supposed_at(&self, at: u32, budget: &mut Budget) -> Result<HypothesisSet> {
+        if self.supposed.is_empty() {
+            return Ok(HypothesisSet::EMPTY);
+        }
+        budget.work(crate::cfg::search_work(self.supposed.len()))?;
+        let found = self.supposed.binary_search_by(|&(own, _)| {
+            crate::look();
+            own.cmp(&at)
+        });
+        Ok(found.map_or(HypothesisSet::EMPTY, |found| self.supposed[found].1))
     }
 
     /// Gives a reason to each definition that needs one that has no type.

@@ -19,10 +19,11 @@
 //! changed it. Each way can have an earlier load of its own. What the last write before the load of
 //! a fixed address or of a field left there, in one block, is what the load gets.
 //!
-//! No hypothesis counts here, since what one gives cannot deny another one. After a call that is
-//! only supposed to keep a register, a write through it is of the object of the reader when
-//! nothing changed the register between the two. Both have the same value then, whatever it is.
-//! For the place that an object was loaded from, that is only looked for in one block. A value
+//! No hypothesis counts here, since what one gives cannot deny another one. What a routine leaves
+//! under one that the object does not rest on is given apart ([`WrittenValue::Supposed`]). After a
+//! call that is only supposed to keep a register, a write through it is of the object of the reader
+//! when nothing changed the register between the two. Both have the same value then, whatever it
+//! is. For the place that an object was loaded from, that is only looked for in one block. A value
 //! that is known only under one is no write that says something. [`Hypothesis::PrivateFrame`] alone
 //! is none of these ([`HypothesisSet::is_of_the_frame`]). It holds while no address of the frame
 //! got out, which already tells where an object is not.
@@ -81,6 +82,9 @@ pub enum WrittenValue {
     Later { number: u32, size: u8 },
     /// Something of the function writes in a way that is not followed, and may have written there.
     Lost,
+    /// The routine of a call leaves this number there if these hold, and the object of the reader
+    /// does not rest on them all. One hypothesis denies no other, so it is not known.
+    Supposed { number: u32, needs: HypothesisSet },
     /// This number is written, on some way, over the first dword of what a place of the frame has,
     /// which may be the object.
     Elsewhere(u32),
@@ -209,6 +213,15 @@ fn number_left(summary: &CallSummary, disp: i32) -> Option<(usize, u32)> {
         _ => writes.find(|write| write.disp == disp)?.value()?,
     };
     Some((which, number))
+}
+
+/// The number that a routine leaves in an object if `needs` hold, where the reader has it by what
+/// `rests` says.
+fn left_under(number: u32, needs: HypothesisSet, rests: HypothesisSet) -> WrittenValue {
+    match needs.is_subset(rests) {
+        true => WrittenValue::Address(number),
+        false => WrittenValue::Supposed { number, needs },
+    }
 }
 
 /// The stack argument that has the address of what the routine of a call leaves, by its distance
@@ -541,6 +554,8 @@ pub(super) struct Room {
     /// The operations of the blocks looked at that write only below what the caller has, and the
     /// part of each block there.
     own: Vec<(u32, Apart)>,
+    /// The call that ended the search and what it takes for it to be the last write.
+    supposed: Option<(u32, HypothesisSet)>,
     /// The writes after them that can be anywhere, each with its number and in how many bytes.
     later: Vec<(u32, u32, u8)>,
     looked: Vec<(u32, u32)>,
@@ -1294,6 +1309,17 @@ impl Read<'_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
         if !ways.find(op, base, meter)? {
+            if let Some((op, needs)) = ways.room.supposed
+                && let Some((_, number)) = self.table_left(op as usize)
+            {
+                let written = Written {
+                    to,
+                    at: Va(self.base + u64::from(self.program.sites[op as usize])),
+                    value: WrittenValue::Supposed { number, needs },
+                };
+                let budget = meter.budget.parent_mut();
+                budget.push(&mut closing.written, written)?;
+            }
             let is_lost = closing.is_lost || ways.is_by_index(base, meter)?;
             let lost = is_lost.then_some(WrittenValue::Lost);
             let tables = closing.tables.iter().copied().map(WrittenValue::Elsewhere);
@@ -1510,7 +1536,7 @@ impl Read<'_> {
             let (site, origin) = closing.origins[at];
             if let Origin::Load { base, disp } = origin
                 && let Some(op) = self.op_of(site, meter)?
-                && let Some((call, number)) = self.left_before(op, (&base, disp), closing, meter)?
+                && let Some((call, value)) = self.left_before(op, (&base, disp), closing, meter)?
             {
                 let to = match disp {
                     0 if self.table_left(call).is_none() => Reader::Load(site),
@@ -1519,7 +1545,7 @@ impl Read<'_> {
                 let written = Written {
                     to,
                     at: Va(self.base + u64::from(self.program.sites[call])),
-                    value: WrittenValue::Address(number),
+                    value,
                 };
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut closing.written, written)?;
@@ -1530,14 +1556,15 @@ impl Read<'_> {
 
     /// The call whose routine left a number at `disp` of the object of `base`, with the number, when it
     /// is in the block of the load `op` and nothing between the two writes in memory. What tells
-    /// that both have one object is all in what `base` rests on, as the answer is.
+    /// that both have one object is all in what `base` rests on, as the answer is, or the number is
+    /// only supposed.
     fn left_before(
         &self,
         op: usize,
         (base, disp): (&Reaching, i32),
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<Option<(usize, u32)>, Stop> {
+    ) -> Result<Option<(usize, WrittenValue)>, Stop> {
         let program = self.program;
         let first = program.blocks[self.block_of(op, meter)?].first_op as usize;
         if !matches!(base.from, Definitions::One(_)) {
@@ -1562,30 +1589,30 @@ impl Read<'_> {
                 let Some(number) = number.and_then(|write| write.value()) else {
                     return Ok(None);
                 };
-                let has = self.has_argument((at, argument), (op, base), closing, meter)?;
-                return Ok(has.then_some((at, number)));
+                let same = self.has_argument((at, argument), (op, base), closing, meter)?;
+                return Ok(same.map(|(needs, rests)| (at, left_under(number, needs, rests))));
             }
             let Some((which, number)) = number_left(summary, disp) else {
                 return Ok(None);
             };
             let given = self.look(at, closing, meter)?[which];
-            let is_same = given.from == base.from && given.values.is_subset(base.values);
-            return Ok(is_same.then_some((at, number)));
+            let value = left_under(number, given.values, base.values);
+            return Ok((given.from == base.from).then_some((at, value)));
         }
         Ok(None)
     }
 
-    /// Whether the word of the frame that is the `argument` of the routine called at `call` has the
-    /// object of `base`, which the load `op` of the same block reads. It does when that object was
-    /// loaded from there after the call, or when both have one value. What tells it is all in what
-    /// the object rests on.
+    /// What it takes for the word of the frame that is the `argument` of the routine called at `call`
+    /// to have the object of `base`, which the load `op` of the same block reads, and what the
+    /// object rests on. It has it when the object was loaded from there after the call, or when both
+    /// have one value.
     fn has_argument(
         &self,
         (call, argument): (usize, i32),
         (op, base): (usize, &Reaching),
         closing: &Closing,
         meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<bool, Stop> {
+    ) -> Result<Option<(HypothesisSet, HypothesisSet)>, Stop> {
         let (
             Definitions::One(site),
             Op::Move {
@@ -1594,10 +1621,10 @@ impl Read<'_> {
             },
         ) = (base.from, &self.program.ops[op])
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some((reg, _)) = based(mem) else {
-            return Ok(false);
+            return Ok(None);
         };
         meter.charge(closing.origins.len() as u64)?;
         let rests = closing.origins.iter().find(|(own, _)| *own == site);
@@ -1611,13 +1638,16 @@ impl Read<'_> {
         let loaded = loaded.filter(|(_, mem)| mem.size == 4);
         let block = self.block_of(op, meter)?;
         let first = self.program.blocks[block].first_op as usize;
-        let (mut word, mut given, mut is_same) = (None, None, false);
+        let (mut word, mut given) = (None, None);
+        let (mut by_place, mut by_value) = (None, None);
+        let mut stack = HypothesisSet::EMPTY;
         self.each_state(block, op + 1 - first, meter, |index, state, cx| {
             if index == call {
                 let esp = state.reg(ESP);
+                stack = esp.hypotheses();
                 // The call puts the return address below it.
                 word = match esp.kind() {
-                    Kind::Entry { reg: ESP, delta } if esp.hypotheses().is_subset(rests) => delta
+                    Kind::Entry { reg: ESP, delta } => delta
                         .checked_sub(4)
                         .and_then(|top| top.checked_add(argument)),
                     _ => None,
@@ -1631,8 +1661,8 @@ impl Read<'_> {
                 && at == index
             {
                 let (place, needs) = transfer::place(state, mem, &self.solution.sets);
-                is_same = needs.is_subset(rests)
-                    && matches!(place, transfer::Place::Frame(at) if Some(at) == word);
+                let is_one = matches!(place, transfer::Place::Frame(at) if Some(at) == word);
+                by_place = is_one.then(|| needs.union(stack));
             } else if index == op
                 && let Some(given) = given
             {
@@ -1641,13 +1671,19 @@ impl Read<'_> {
                     Kind::Entry { reg, .. } => reg != ESP,
                     kind => matches!(kind, Kind::Origin { .. }),
                 };
-                is_same |= is_one
-                    && given.kind() == read.kind()
-                    && given.hypotheses().union(read.hypotheses()).is_subset(rests);
+                let needs = given.hypotheses().union(read.hypotheses());
+                by_value = (is_one && given.kind() == read.kind()).then(|| needs.union(stack));
             }
             Ok(())
         })?;
-        Ok(is_same)
+        // One of the two is enough.
+        let known = [by_place, by_value].into_iter().flatten();
+        let known = known
+            .clone()
+            .find(|needs| needs.is_subset(rests))
+            .or(by_place)
+            .or(by_value);
+        Ok(known.map(|needs| (needs, rests)))
     }
 
     /// Whether the routine of a call only writes below what the function has.
@@ -2086,6 +2122,7 @@ impl Ways<'_, '_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
         self.room.found.clear();
+        self.room.supposed = None;
         self.room.later.clear();
         self.room.through.clear();
         let near = (!read.values.is_of_the_frame()).then_some(op);
@@ -2327,6 +2364,9 @@ impl Ways<'_, '_> {
                 return Ok(true);
             }
             if base != object.base || !self.is_same(touch, &place, object, meter)? {
+                if base == object.base && touch.sure && self.is_call(touch) {
+                    self.room.supposed = Some((touch.op, place.values));
+                }
                 return self.passes(touch.op, step, object, meter);
             }
             if place.is_apart(0) {

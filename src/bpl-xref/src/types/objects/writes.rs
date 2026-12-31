@@ -1,7 +1,7 @@
 //! The tables that the function writes over what the files declare.
 
 use super::{Alt, JOIN_WORK, ObjectReader, TypeAnswer, Unknown};
-use crate::dataflow::{Origin, Part, Reaching, Reader, TableSource, WrittenValue};
+use crate::dataflow::{HypothesisSet, Origin, Part, Reaching, Reader, TableSource, WrittenValue};
 use crate::images::ImageVa;
 use crate::rtti::VmtLayout;
 use crate::types::Class;
@@ -84,7 +84,7 @@ impl ObjectReader<'_, '_, '_> {
                 }
                 continue;
             }
-            is_last = true;
+            is_last |= !matches!(one.value, WrittenValue::Supposed { .. });
             let found = match &one.value {
                 &WrittenValue::Address(at) => {
                     bytes.take(at);
@@ -105,6 +105,7 @@ impl ObjectReader<'_, '_, '_> {
                     }
                 }
                 WrittenValue::Unknown => None,
+                WrittenValue::Supposed { .. } => continue,
                 WrittenValue::Lost | WrittenValue::Elsewhere(_) => return Ok(true),
             };
             match found {
@@ -159,6 +160,72 @@ impl ObjectReader<'_, '_, '_> {
         };
         let table = self.dword_at(image, number, budget)?;
         self.is_another(image, table, found.alts(), budget)
+    }
+
+    /// What it takes for a routine to change the table of `object` before `to` reads it to the one of
+    /// a class that the object cannot have, when `object` does not rest on that. It cannot deny the
+    /// class, and who has the answer is told that it rests on it.
+    pub(super) fn supposed(
+        &self,
+        image: usize,
+        trace: &Trace,
+        to: Reader,
+        object: &TypeAnswer,
+        budget: &mut Budget,
+    ) -> Result<HypothesisSet> {
+        let mut all = HypothesisSet::EMPTY;
+        for one in trace.written(to, budget)? {
+            budget.work(1)?;
+            let (WrittenValue::Supposed { number, needs }, Some((found, _))) =
+                (one.value, object.hint())
+            else {
+                continue;
+            };
+            let is_another = match to {
+                Reader::Field(_) => {
+                    let table = self.dword_at(image, number, budget)?;
+                    self.is_another(image, table, found.alts(), budget)?
+                }
+                _ => {
+                    !found.alts().is_empty()
+                        && !self.is_table(image, number, found.alts(), budget)?
+                }
+            };
+            if is_another {
+                all = all.union(needs);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Finds what each load of the list rests on by [`ObjectReader::supposed`] and puts it in their
+    /// answers and in those of who needs them.
+    pub(super) fn suppose(
+        &mut self,
+        image: usize,
+        trace: &Trace,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        if !trace.writes_any() {
+            return Ok(());
+        }
+        for (at, &(site, origin)) in trace.origins().iter().enumerate() {
+            budget.work(1)?;
+            let Origin::Load { base, .. } = origin else {
+                continue;
+            };
+            let object = self.found(trace, &base, budget)?;
+            let table = self.supposed(image, trace, Reader::Load(site), &object, budget)?;
+            let field = *self.answers.get(self.nodes[at].found);
+            let field = self.supposed(image, trace, Reader::Field(site), &field, budget)?;
+            let needs = table.union(field);
+            if !needs.is_empty() {
+                budget.push(&mut self.supposed, (at as u32, needs))?;
+                budget.push(&mut self.pending, at as u32)?;
+                self.nodes[at].pending = true;
+            }
+        }
+        self.settle(image, trace, budget)
     }
 
     /// What the file has in the dword at `at`.

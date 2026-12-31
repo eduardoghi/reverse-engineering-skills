@@ -526,6 +526,67 @@ fn a_routine_that_has_the_object_in_the_stack_denies_its_class() {
     });
 }
 
+/// Two registers have the object. A routine that is read puts one of them back after another call,
+/// and nothing tells it of the other one, so each is kept under a name of its own. What a routine
+/// then writes by one of them is not known of the one that is read, and the answer names it.
+#[test]
+fn an_answer_names_what_the_write_of_a_routine_rests_on() {
+    // push esi; push edi; mov esi, eax; mov edi, eax
+    const BOTH: Code<'static> = Bytes(&[0x56, 0x57, 0x8b, 0xf0, 0x8b, 0xf8]);
+    // mov eax, esi and mov eax, edi
+    const ESI: Code<'static> = Bytes(&[0x8b, 0xc6]);
+    const EDI: Code<'static> = Bytes(&[0x8b, 0xc7]);
+    // pop edi; pop esi
+    const END: Code<'static> = Bytes(&[0x5f, 0x5e]);
+    let made = |[by, read]: [Code<'static>; 2], field: bool, put: &dyn Fn(&Cells) -> Part| {
+        self::made(&|cells| {
+            let after = match field {
+                true => vec![read, FIELD, TABLE, BY_EDX, END],
+                false => vec![read, TABLE, BY_EDX, END],
+            };
+            let put = with_return(&put(cells));
+            let keeps = cells.start + size(&[BOTH, by]) + 10 + size(&after) + 1 + size(&put);
+            // push esi; a call; pop esi; ret
+            let keeper = [Bytes(&[0x56]), UNKNOWN_CALL, Bytes(&[0x5e]), RET];
+            let both = [&put[..], &keeper].concat();
+            [vec![BOTH, Call(keeps), by], both, after]
+        })
+    };
+    const NAMES: [&str; 2] = ["abi-assumed", "abi-body-under-abi"];
+    for ways in [[ESI, EDI], [EDI, ESI]] {
+        type Put = fn(&Cells) -> Part;
+        let cases: [(bool, &[usize], Put, Put); 2] = [
+            (
+                false,
+                &[0, 1],
+                |cells| put_at(&[], cells.vmts[2]),
+                |cells| put_at(&[], cells.vmts[0]),
+            ),
+            (
+                true,
+                &[2],
+                |cells| put_at(&[8], cells.square),
+                |cells| put_at(&[8], cells.other),
+            ),
+        ];
+        for (field, classes, other, own) in cases {
+            let named = |put: Put| {
+                let made = made(ways, field, &put);
+                assert_kept("under a name", classes, &made);
+                let seen = made.answer(&VcallOptions::default());
+                NAMES.map(|name| seen.assumed.contains(&name))
+            };
+            assert_eq!(named(other), [true; 2], "{field}");
+            // What the object can have anyway changes nothing.
+            assert_ne!(named(own), [true; 2], "{field}");
+            for name in NAMES {
+                let seen = made(ways, field, &other).answer(&refusing(&[name]));
+                assert_eq!(seen.level, "candidate", "{field} {name}");
+            }
+        }
+    }
+}
+
 /// Two functions that differ only in what their routines write have each its own answer, before and
 /// after the other one.
 #[test]

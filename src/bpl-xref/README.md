@@ -918,19 +918,23 @@ field are not seen.
 What a routine that the function calls leaves for certain in what it receives in EAX or EDX (see
 Call effects) counts as a write of the function there, and any other thing that the routine may
 write ends the search as before. The caller has the object after the call in a register that the
-routine keeps, so the answer rests on that and the write may rest on it too. The table that the
-routine puts in the first dword is told from those of the object as above. When it puts a number in
-a published field that the function loads after the call, in the same block and with no write
-between the two, the number may be the address of an object of the module. The class of the field is
-denied when the file has there the table of a class that the field cannot have. The file only says
-what that object is when the module is loaded, so this denies a class and never gives one.
+routine keeps, so the answer rests on that and the write may rest on it too. One hypothesis denies
+no other, so a write that needs one that the object does not rest on denies nothing. When it would
+deny the class, the answer rests on that hypothesis too and names it. The table that the routine
+puts in the first dword is told from those of the object as above. When it puts a number in a
+published field that the function loads after the call, in the same block and with no write between
+the two, the number may be the address of an object of the module. The class of the field is denied
+when the file has there the table of a class that the field cannot have. The file only says what
+that object is when the module is loaded, so this denies a class and never gives one.
 
 A routine can also have the object in a word of the frame of the function, which it reads as a stack
 argument. What it leaves there for certain, the table or a field, counts when the function reads it
 after the call in the same block, with no write between the two. The object then was loaded from that
 same word after the call, or the word had the value of the register that the function reads by. All
-that tells this is among what the object rests on. A routine that writes by another register or on
-some paths only is not seen, nor is one whose word is a copy of a place that the dataflow lost.
+that tells this has to be among what the object rests on, as above. A routine that writes by
+another register or on some paths only is not seen, nor is one that puts one of two tables by the
+path, one that fills a field with a write wider than a dword, or one whose word is a copy of a place
+that the dataflow lost.
 
 An object that the function puts in a published field denies the class of the field only when the
 function also wrote its table, since what created the object may have changed that. The load has to
