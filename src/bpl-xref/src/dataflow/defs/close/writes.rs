@@ -9,14 +9,15 @@
 //! and the read may have changed the table again. A call may, and so may a write through an address
 //! that is not known to be of another place. One that puts a number is given too, since that may
 //! leave no table of the class wherever it is. A routine that writes nothing in memory changes
-//! none, and what one leaves for certain in what it receives is a write of the call. Another part of the same object is another place. So is one of the frame below what the
-//! caller has, unless the object can be there, which one of an entry of the function is not, nor
-//! any other one while no address of the frame got out. Two registers have one object when one
-//! definition gives both. An object can also have been in a place of the frame or have had a number
-//! added once. The object of a load is also what an earlier load of that place got, when nothing
-//! between them may have changed it. Each way can have an earlier load of its own. What the last
-//! write before the load of a fixed address or of a field left there, in one block, is what the
-//! load gets.
+//! none, and what one leaves for certain in what it receives is a write of the call. When it has
+//! the object in a word of the frame, that only counts for a read just after it. Another part of
+//! the same object is another place. So is one of the frame below what the caller has, unless the
+//! object can be there, which one of an entry of the function is not, nor any other one while no
+//! address of the frame got out. Two registers have one object when one definition gives both. An
+//! object can also have been in a place of the frame or have had a number added once. The object of
+//! a load is also what an earlier load of that place got, when nothing between them may have
+//! changed it. Each way can have an earlier load of its own. What the last write before the load of
+//! a fixed address or of a field left there, in one block, is what the load gets.
 //!
 //! No hypothesis counts here, since what one gives cannot deny another one. After a call that is
 //! only supposed to keep a register, a write through it is of the object of the reader when
@@ -115,7 +116,7 @@ pub(crate) struct FirstDwords {
     /// Whether it gets what EBP has, and EBP what another one than ESP has.
     by_frame: bool,
     moves_frame: bool,
-    /// Whether a routine that it calls leaves a number in what it receives in EAX or EDX.
+    /// Whether a routine that it calls leaves a number in what it receives in EAX, EDX or the stack.
     pub(super) is_changed: bool,
 }
 
@@ -139,9 +140,8 @@ impl FirstDwords {
     pub(crate) fn note(&mut self, at: u32, op: &Op, summaries: &[CallSummary]) {
         if let &Op::Call { summary } = op
             && let Some(summary) = summaries.get(summary as usize)
-            && received_by(summary).is_some()
         {
-            self.is_changed = true;
+            self.is_changed |= received_by(summary).is_some() || by_argument(summary).is_some();
             // The nearest to what was received is the first one.
             if number_left(summary, 0).is_some() {
                 self.plain.add(at);
@@ -209,6 +209,15 @@ fn number_left(summary: &CallSummary, disp: i32) -> Option<(usize, u32)> {
         _ => writes.find(|write| write.disp == disp)?.value()?,
     };
     Some((which, number))
+}
+
+/// The stack argument that has the address of what the routine of a call leaves, by its distance
+/// from the ESP of the entry.
+fn by_argument(summary: &CallSummary) -> Option<i32> {
+    match summary.left.base() {
+        Received::Argument(at) if !summary.left.writes().is_empty() => Some(at),
+        _ => None,
+    }
 }
 
 /// The other register whose value `op` leaves in `to`, with a number added or not, or that has the
@@ -1488,7 +1497,9 @@ impl Read<'_> {
         number_left(self.program.summaries.get(summary as usize)?, 0)
     }
 
-    /// Finds the loads of the list that get from a field the number that a routine left there.
+    /// Finds the loads of the list that get from an object the number that a routine left there. A
+    /// routine that has the object in a register and writes its table is found with the other
+    /// writes.
     fn find_changed(
         &self,
         closing: &mut Closing,
@@ -1501,8 +1512,12 @@ impl Read<'_> {
                 && let Some(op) = self.op_of(site, meter)?
                 && let Some((call, number)) = self.left_before(op, (&base, disp), closing, meter)?
             {
+                let to = match disp {
+                    0 if self.table_left(call).is_none() => Reader::Load(site),
+                    _ => Reader::Field(site),
+                };
                 let written = Written {
-                    to: Reader::Field(site),
+                    to,
                     at: Va(self.base + u64::from(self.program.sites[call])),
                     value: WrittenValue::Address(number),
                 };
@@ -1513,7 +1528,7 @@ impl Read<'_> {
         Ok(())
     }
 
-    /// The call whose routine left a number at `disp` of what `base` has, with the number, when it
+    /// The call whose routine left a number at `disp` of the object of `base`, with the number, when it
     /// is in the block of the load `op` and nothing between the two writes in memory. What tells
     /// that both have one object is all in what `base` rests on, as the answer is.
     fn left_before(
@@ -1541,6 +1556,15 @@ impl Read<'_> {
                 return Ok(None);
             };
             meter.charge(summary.left.writes().len() as u64)?;
+            if let Some(argument) = by_argument(summary) {
+                let mut writes = summary.left.writes().iter();
+                let number = writes.find(|write| write.disp == disp);
+                let Some(number) = number.and_then(|write| write.value()) else {
+                    return Ok(None);
+                };
+                let has = self.has_argument((at, argument), (op, base), closing, meter)?;
+                return Ok(has.then_some((at, number)));
+            }
             let Some((which, number)) = number_left(summary, disp) else {
                 return Ok(None);
             };
@@ -1549,6 +1573,81 @@ impl Read<'_> {
             return Ok(is_same.then_some((at, number)));
         }
         Ok(None)
+    }
+
+    /// Whether the word of the frame that is the `argument` of the routine called at `call` has the
+    /// object of `base`, which the load `op` of the same block reads. It does when that object was
+    /// loaded from there after the call, or when both have one value. What tells it is all in what
+    /// the object rests on.
+    fn has_argument(
+        &self,
+        (call, argument): (usize, i32),
+        (op, base): (usize, &Reaching),
+        closing: &Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<bool, Stop> {
+        let (
+            Definitions::One(site),
+            Op::Move {
+                src: Src::Load(mem),
+                ..
+            },
+        ) = (base.from, &self.program.ops[op])
+        else {
+            return Ok(false);
+        };
+        let Some((reg, _)) = based(mem) else {
+            return Ok(false);
+        };
+        meter.charge(closing.origins.len() as u64)?;
+        let rests = closing.origins.iter().find(|(own, _)| *own == site);
+        let rests = base.values.union(match rests {
+            Some((_, Origin::Held { entry, reach })) => entry.values.union(*reach),
+            Some((_, Origin::Stored { value, reach, .. })) => value.values.union(*reach),
+            _ => HypothesisSet::EMPTY,
+        });
+        let loaded = self.op_of(site, meter)?;
+        let loaded = loaded.and_then(|at| Some((at, of_frame(&self.program.ops[at])?)));
+        let loaded = loaded.filter(|(_, mem)| mem.size == 4);
+        let block = self.block_of(op, meter)?;
+        let first = self.program.blocks[block].first_op as usize;
+        let (mut word, mut given, mut is_same) = (None, None, false);
+        self.each_state(block, op + 1 - first, meter, |index, state, cx| {
+            if index == call {
+                let esp = state.reg(ESP);
+                // The call puts the return address below it.
+                word = match esp.kind() {
+                    Kind::Entry { reg: ESP, delta } if esp.hypotheses().is_subset(rests) => delta
+                        .checked_sub(4)
+                        .and_then(|top| top.checked_add(argument)),
+                    _ => None,
+                };
+                (cx.pay)(search_work(cx.keys.len()))?;
+                if let Some(slot) = word.and_then(|word| cx.keys.binary_search(&word).ok()) {
+                    given = Some(state.slot_paid(slot, cx.keys, &mut cx.pay)?);
+                }
+            } else if index > call
+                && let Some((at, mem)) = loaded
+                && at == index
+            {
+                let (place, needs) = transfer::place(state, mem, &self.solution.sets);
+                is_same = needs.is_subset(rests)
+                    && matches!(place, transfer::Place::Frame(at) if Some(at) == word);
+            } else if index == op
+                && let Some(given) = given
+            {
+                let read = state.reg(reg);
+                let is_one = match given.kind() {
+                    Kind::Entry { reg, .. } => reg != ESP,
+                    kind => matches!(kind, Kind::Origin { .. }),
+                };
+                is_same |= is_one
+                    && given.kind() == read.kind()
+                    && given.hypotheses().union(read.hypotheses()).is_subset(rests);
+            }
+            Ok(())
+        })?;
+        Ok(is_same)
     }
 
     /// Whether the routine of a call only writes below what the function has.

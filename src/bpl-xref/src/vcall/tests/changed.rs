@@ -16,15 +16,18 @@ const KEEP: Code<'static> = Bytes(&[0xb2, 0]);
 
 type Part = Vec<Code<'static>>;
 
+fn size(part: &[Code<'_>]) -> u32 {
+    let each = part.iter().map(|code| match code {
+        Bytes(bytes) | Site(bytes) => bytes.len() as u32,
+        Address(..) | Call(_) | Jump(_) => 5,
+    });
+    each.sum()
+}
+
 /// A function whose code is `before`, a call of `routine`, `after` and a return, with the address
 /// of the routine, which comes right after it.
 fn joined(cells: &Cells, [before, routine, after]: [Part; 3]) -> (Part, u32) {
-    let size = |code: &Code<'_>| match code {
-        Bytes(bytes) | Site(bytes) => bytes.len() as u32,
-        Address(..) | Call(_) | Jump(_) => 5,
-    };
-    let parts = before.iter().chain(&after);
-    let start = cells.start + parts.map(size).sum::<u32>() + 6;
+    let start = cells.start + size(&before) + size(&after) + 6;
     let code = [&before[..], &[Call(start)], &after, &[RET], &routine].concat();
     (code, start)
 }
@@ -395,6 +398,134 @@ fn a_routine_changes_the_same_places_of_the_frame_and_of_an_object() {
     }
 }
 
+/// The routine reads the object in a word of the frame of its caller, as an argument in the stack.
+#[test]
+fn a_routine_that_has_the_object_in_the_stack_denies_its_class() {
+    // push ebp; mov ebp, esp; sub esp, 16; push ebx; mov ebx, eax; mov [ebp-8], eax;
+    // mov [ebp-12], ecx
+    const FRAME: Code<'static> = Bytes(&[
+        0x55, 0x8b, 0xec, 0x83, 0xec, 16, 0x53, 0x8b, 0xd8, 0x89, 0x45, 0xf8, 0x89, 0x4d, 0xf4,
+    ]);
+    // lea eax, [ebp-4]
+    const LEAK: Code<'static> = Bytes(&[0x8d, 0x45, 0xfc]);
+    // mov eax, [ebp-8]
+    const OWN: Code<'static> = Bytes(&[0x8b, 0x45, 0xf8]);
+    // pop ebx; leave
+    const END: Code<'static> = Bytes(&[0x5b, 0xc9]);
+    // mov ecx, [esp+16], which is the word at ebp-8
+    const WORD: Code<'static> = Bytes(&[0x8b, 0x4c, 0x24, 16]);
+    // mov ecx, [esp+12], which is the one below
+    const OTHER: Code<'static> = Bytes(&[0x8b, 0x4c, 0x24, 12]);
+    let by = |word, table: u32| vec![word, Bytes(&[0xc7]), Address(1, table)];
+    let last = || vec![OWN, TABLE, BY_EDX, END];
+    let first = |routine: Part| [vec![FRAME], with_return(&routine), last()];
+    // Another routine receives an address of the frame, so the words below it are only supposed to stay.
+    let leaked = |cells: &Cells, routine: Part| {
+        let [frame, routine, last] = first(routine);
+        let before = [&frame[..], &[LEAK]].concat();
+        let other = cells.start + size(&before) + 5 + size(&last) + 6 + size(&routine);
+        // mov eax, 1
+        let both = [&routine[..], &[Bytes(&[0xb8, 1, 0, 0, 0]), RET]].concat();
+        [[before, vec![Call(other)]].concat(), both, last]
+    };
+    let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made(parts));
+    let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[0, 1], &made(parts));
+    denied("the table of another class", &|cells| {
+        first(by(WORD, cells.vmts[2]))
+    });
+    denied("after an address of the frame got out", &|cells| {
+        leaked(cells, by(WORD, cells.vmts[2]))
+    });
+    denied("by an exchange", &|cells| {
+        // mov eax, address; xchg [ecx], eax
+        leaked(
+            cells,
+            vec![WORD, Address(0xb8, cells.vmts[2]), Bytes(&[0x87, 1])],
+        )
+    });
+    denied("by one turn of a fill", &|cells| {
+        // push edi; mov edi, [esp+20]; mov ecx, 1; mov eax, address; rep stosd; pop edi
+        leaked(
+            cells,
+            vec![
+                Bytes(&[0x57, 0x8b, 0x7c, 0x24, 20, 0xb9, 1, 0, 0, 0]),
+                Address(0xb8, cells.vmts[2]),
+                Bytes(&[0xf3, 0xab, 0x5f]),
+            ],
+        )
+    });
+    denied("by a push", &|cells| {
+        // mov edx, esp; lea esp, [ecx+4]; push address; mov esp, edx
+        leaked(
+            cells,
+            vec![
+                WORD,
+                Bytes(&[0x8b, 0xd4, 0x8d, 0x61, 4]),
+                Address(0x68, cells.vmts[2]),
+                Bytes(&[0x8b, 0xe2]),
+            ],
+        )
+    });
+    denied("read by a register that the routine keeps", &|cells| {
+        let [before, routine, _] = first(by(WORD, cells.vmts[2]));
+        [before, routine, vec![BACK, TABLE, BY_EDX, END]]
+    });
+    denied("in a field", &|cells| {
+        // mov dword [ecx+8], address
+        let put = vec![WORD, Bytes(&[0xc7, 0x41]), Address(8, cells.square)];
+        let [before, routine, _] = leaked(cells, put);
+        [before, routine, vec![OWN, FIELD, TABLE, BY_EDX, END]]
+    });
+    kept("its own table", &|cells| first(by(WORD, cells.vmts[0])));
+    kept("the table of a class below", &|cells| {
+        leaked(cells, by(WORD, cells.vmts[1]))
+    });
+    kept("in what another word has", &|cells| {
+        leaked(cells, by(OTHER, cells.vmts[2]))
+    });
+    kept("in what another word has, with no address out", &|cells| {
+        first(by(OTHER, cells.vmts[2]))
+    });
+    kept("when the word rests on more than the object", &|cells| {
+        let [frame, routine, _] = first(by(WORD, cells.vmts[2]));
+        [
+            [frame, vec![UNKNOWN_CALL]].concat(),
+            routine,
+            vec![BACK, TABLE, BY_EDX, END],
+        ]
+    });
+    kept("in another part of the object", &|cells| {
+        leaked(
+            cells,
+            vec![WORD, Bytes(&[0xc7, 0x41]), Address(4, cells.vmts[2])],
+        )
+    });
+    kept("on one way of the routine", &|cells| {
+        // test edx, edx; je past the write
+        let way = Bytes(&[0x85, 0xd2, 0x74, 6]);
+        let put = by(WORD, cells.vmts[2]);
+        leaked(cells, [&[WORD, way], &put[1..]].concat())
+    });
+    kept("before a write that may be there", &|cells| {
+        // mov [edx], edx
+        let other = vec![Bytes(&[0x89, 0x12])];
+        leaked(cells, [by(WORD, cells.vmts[2]), other].concat())
+    });
+    kept("while the word has another object", &|cells| {
+        // mov [ebp-8], ecx; the call; mov [ebp-8], ebx
+        let [before, routine, after] = first(by(WORD, cells.vmts[2]));
+        let other = vec![Bytes(&[0x89, 0x4d, 0xf8])];
+        let back = vec![Bytes(&[0x89, 0x5d, 0xf8])];
+        [[before, other].concat(), routine, [back, after].concat()]
+    });
+    kept("its own table after it", &|cells| {
+        // mov dword [ebx], address
+        let own = vec![Bytes(&[0xc7]), Address(3, cells.vmts[0])];
+        let [before, routine, after] = first(by(WORD, cells.vmts[2]));
+        [before, routine, [own, after].concat()]
+    });
+}
+
 /// Two functions that differ only in what their routines write have each its own answer, before and
 /// after the other one.
 #[test]
@@ -441,7 +572,16 @@ fn a_quota_in_the_search_of_what_a_routine_writes_is_told() {
         let last = vec![BACK, FIELD, TABLE, BY_EDX, POP];
         [vec![SAVE], with_return(&put), last]
     });
-    for made in [table, field] {
+    let stack = made(&|cells| {
+        // push eax; the routine has it in [esp+4]; pop eax
+        let put = [
+            Bytes(&[0x8b, 0x4c, 0x24, 4, 0xc7]),
+            Address(1, cells.vmts[2]),
+        ];
+        let last = vec![Bytes(&[0x58]), TABLE, BY_EDX];
+        [vec![Bytes(&[0x50])], with_return(&put), last]
+    });
+    for made in [table, field, stack] {
         let file = made.package.build();
         let run = |session_work| {
             let mut limits = CfgLimits::for_budget(&Budget::default(), 1 << 20);

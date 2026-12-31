@@ -923,8 +923,14 @@ routine puts in the first dword is told from those of the object as above. When 
 a published field that the function loads after the call, in the same block and with no write
 between the two, the number may be the address of an object of the module. The class of the field is
 denied when the file has there the table of a class that the field cannot have. The file only says
-what that object is when the module is loaded, so this denies a class and never gives one. A routine
-that writes by another register, by an argument or on some paths only is not seen.
+what that object is when the module is loaded, so this denies a class and never gives one.
+
+A routine can also have the object in a word of the frame of the function, which it reads as a stack
+argument. What it leaves there for certain, the table or a field, counts when the function reads it
+after the call in the same block, with no write between the two. The object then was loaded from that
+same word after the call, or the word had the value of the register that the function reads by. All
+that tells this is among what the object rests on. A routine that writes by another register or on
+some paths only is not seen, nor is one whose word is a copy of a place that the dataflow lost.
 
 An object that the function puts in a published field denies the class of the field only when the
 function also wrote its table, since what created the object may have changed that. The load has to
@@ -3102,7 +3108,7 @@ interface of the files, so such a call has candidates and no target.
   place of its table, on every way to the call, can be the table of no class that it may have
   ([Objects of a function](#objects-of-a-function)). The answer is then a `candidate` with every
   class that has the slot. Of the writes of a routine that the function calls, only a number that it
-  leaves for certain in what it receives in EAX or EDX is seen.
+  leaves for certain in what it receives in EAX, EDX or the stack is seen.
 - The class that a routine declares for what it receives is taken from the routine, and no caller is
   asked whether it passes another one. A test of the table before the call is not read either, so
   the classes that it excludes are still in the answer.
