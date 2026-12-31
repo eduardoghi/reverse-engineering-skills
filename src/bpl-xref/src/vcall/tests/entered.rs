@@ -291,6 +291,25 @@ fn a_branch_inside_an_instruction_is_told_of_the_calls_past_it() {
     assert_eq!(each(&app, [site - 8, site]), [DOUBTED; 2]);
 }
 
+/// The bytes that read as a branch may be of another function, which is between two parts of this
+/// one. The part before them leads to the call and does not have them.
+#[test]
+fn a_branch_inside_another_function_between_two_parts_is_told() {
+    // The number of its `mov ecx` is a jump to the second part, or none. Then ret.
+    let cases = [
+        ([0xb9, 0x90, 0xeb, 2, 0x90, 0xc3], DOUBTED),
+        ([0xb9, 0x90, 0x90, 2, 0x90, 0xc3], HOLDS),
+    ];
+    for (other, expected) in cases {
+        let mut app = App::new();
+        let site = parted(&mut app, &other);
+        let start = site - 5 - other.len() as u32;
+        app.function(&[Call(start), RET]);
+        app.package.export("@App@Other$qqrv", start);
+        assert_eq!(each(&app, [site; 2]), [expected; 2], "{other:x?}");
+    }
+}
+
 /// Two parts next to each other, the first of which goes only to the other call. The last byte of
 /// its `jmp` is an `inc eax` for who comes there, and runs into the second one.
 #[test]
