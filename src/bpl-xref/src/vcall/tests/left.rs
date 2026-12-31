@@ -311,6 +311,35 @@ fn an_answer_says_that_a_limit_hides_whether_a_callee_links_a_frame() {
     assert!(text.contains("quota Edges"), "{text}");
 }
 
+/// The shapes by which a body gets a number and the place where it leaves it.
+#[test]
+fn a_routine_leaves_a_number_however_it_gets_there() {
+    // push ebp; mov ebp, esp; the code; and mov esp, ebp; pop ebp; ret
+    let framed = |code: &[u8]| {
+        let leave = [0x8b, 0xe5, 0x5d, 0xc3];
+        [&[0x55, 0x8b, 0xec][..], code, &leave].concat()
+    };
+    // lea esp, [ebp+24h]; push 5
+    let raised = framed(&[0x8d, 0x65, 0x24, 0x6a, 5]);
+    // lea esp, [ebp-24h]; push 5
+    let lowered = framed(&[0x8d, 0x65, 0xdc, 0x6a, 5]);
+    // lea ecx, [esp+1Ch]; mov dword [ecx*1], 5; ret
+    let indexed = vec![
+        0x8d, 0x4c, 0x24, KEPT as u8, 0xc7, 0x04, 0x0d, 0, 0, 0, 0, 5, 0, 0, 0, 0xc3,
+    ];
+    // or ecx, -1; mov [esp+1Ch], ecx; ret
+    let ones = vec![0x83, 0xc9, 0xff, 0x89, 0x4c, 0x24, KEPT as u8, 0xc3];
+    for (code, level) in [
+        (raised, "candidate"),
+        (lowered, "conditional"),
+        (indexed, "candidate"),
+        (ones, "candidate"),
+    ] {
+        let (seen, text, cut) = after(&code);
+        assert_eq!((seen.level, cut), (level, 0), "{code:02x?} {text}");
+    }
+}
+
 /// A routine that calls nothing and leaves ESP where nobody can tell may leave it over the frame of
 /// its caller, where the caller writes next. That takes away only what a write by the stack may
 /// change.

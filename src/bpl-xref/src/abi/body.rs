@@ -906,14 +906,18 @@ fn is_position(operand: Option<OperandKind>, register: Register) -> bool {
     )
 }
 
-/// How far up ESP is after `instruction`, given where it was before. Only what
-/// [`StackWrites::Counted`] tells counts.
+/// How far up ESP is after `instruction`, given where it was before, from the
+/// address that EBP has once it gives one. Only what [`StackWrites::Counted`]
+/// tells counts.
 fn raised(before: i32, instruction: &Instruction) -> i32 {
     use Mnemonic as M;
-    if sets_stack_by_ebp(instruction) {
-        return 0;
-    }
     let operand = |at: usize| instruction.operands().get(at).map(|operand| operand.kind);
+    if sets_stack_by_ebp(instruction) {
+        return match operand(1) {
+            Some(OperandKind::Memory(memory)) => memory.displacement as i32,
+            _ => 0,
+        };
+    }
     let esp = operand(0) == Some(OperandKind::Register(Register::ESP));
     before.saturating_add(match (instruction.mnemonic, operand(1)) {
         (M::Push | M::Pushfd | M::Enter, _) => -4,
@@ -1029,7 +1033,8 @@ fn writes_through(instruction: &Instruction) -> Option<bool> {
     let writes = matches!(instruction.mnemonic, M::Mov | M::Xchg | M::Stosd)
         && instruction.operands().iter().any(|operand| {
             matches!(operand.kind, OperandKind::Memory(memory)
-                if memory.base != Register::None && operand.access != OpAccess::Read)
+                if (memory.base, memory.index) != (Register::None, Register::None)
+                    && operand.access != OpAccess::Read)
         });
     writes.then(|| has_immediate(instruction))
 }
@@ -1039,15 +1044,15 @@ fn has_immediate(instruction: &Instruction) -> bool {
     operands.any(|operand| matches!(operand.kind, OperandKind::Immediate { .. }))
 }
 
-/// Whether `instruction` gives a number to a register or to the stack, by an immediate, as the zero
-/// of `xor eax, eax` or as an address without registers.
+/// Whether `instruction` may give a number to a register or to the stack, by an immediate, as the
+/// zero of `xor eax, eax` or as an address without registers.
 fn gives_a_number(instruction: &Instruction) -> bool {
     use Mnemonic as M;
     match (instruction.mnemonic, instruction.operands()) {
         (M::Xor | M::Sub, [one, other]) if one.kind == other.kind => true,
         (M::Lea, [_, address]) => matches!(address.kind, OperandKind::Memory(memory)
             if memory.base == Register::None && memory.index == Register::None),
-        (M::Mov | M::Push | M::And, _) => has_immediate(instruction),
+        (M::Mov | M::Push | M::And | M::Or, _) => has_immediate(instruction),
         _ => false,
     }
 }
