@@ -517,9 +517,9 @@ fn a_write_at_one_of_many_places_changes_the_record() {
         ("from the end of a movsb", |code| {
             code.put(&[0x8b, 0xfc, 0xa4, 0xc6, 0x47, 3, 0]);
         }),
-        // and ecx, 7; mov [esp+4*ecx], eax
+        // and ecx, 1; mov [esp+4*ecx], eax
         ("an index over ESP", |code| {
-            code.put(&[0x83, 0xe1, 7, 0x89, 0x04, 0x8c]);
+            code.put(&[0x83, 0xe1, 1, 0x89, 0x04, 0x8c]);
         }),
         // sub esp, 8; mov edi, esp; mov ecx, 4; rep movsd; add esp, 8
         ("rep movsd from below it", |code| {
@@ -531,9 +531,9 @@ fn a_write_at_one_of_many_places_changes_the_record() {
             code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 5, 0, 0, 0]);
             code.put(&[0x66, 0xf3, 0xa5, 0x83, 0xc4, 8]);
         }),
-        // and ecx, 3; mov [esp+4*ecx-4], eax
-        ("an index from below it", |code| {
-            code.put(&[0x83, 0xe1, 3, 0x89, 0x44, 0x8c, 0xfc]);
+        // and ecx, 1; mov [esp+4*ecx+4], eax
+        ("an index up to its end", |code| {
+            code.put(&[0x83, 0xe1, 1, 0x89, 0x44, 0x8c, 4]);
         }),
         // and ecx, 1; mov [ebp+4*ecx-36], eax
         ("an index over EBP", |code| {
@@ -555,7 +555,26 @@ fn a_write_at_one_of_many_places_changes_the_record() {
         let answer = ask(&mut guarded(body), "handled", EBP);
         assert_eq!(answer.evidence(), replaced, "{name}");
     }
-    let around: [Body; 14] = [
+    let around: [Body; 18] = [
+        // and ecx, 1; mov [esp+4*ecx-4], eax
+        ("an index that may be below it", |code| {
+            code.put(&[0x83, 0xe1, 1, 0x89, 0x44, 0x8c, 0xfc]);
+        }),
+        // and ecx, 1; mov [esp+4*ecx+8], eax
+        ("an index that may be above it", |code| {
+            code.put(&[0x83, 0xe1, 1, 0x89, 0x44, 0x8c, 8]);
+        }),
+        // and ecx, 3; mov [esp+4*ecx], eax
+        ("an index of more places than it has", |code| {
+            code.put(&[0x83, 0xe1, 3, 0x89, 0x04, 0x8c]);
+        }),
+        // sub esp, 128; xor eax, eax; mov al, cl; inc dword ptr [esp+4*eax-132]; add esp, 128, as
+        // for an array whose first index is 65
+        ("an array that does not start at 0", |code| {
+            code.put(&[0x81, 0xec, 0x80, 0, 0, 0, 0x33, 0xc0, 0x8a, 0xc1]);
+            code.put(&[0xff, 0x84, 0x84, 0x7c, 0xff, 0xff, 0xff]);
+            code.put(&[0x81, 0xc4, 0x80, 0, 0, 0]);
+        }),
         // sub esp, 8; mov edi, esp; mov ecx, 2; rep stosd; add esp, 8
         ("rep stosd that ends at it", |code| {
             code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 2, 0, 0, 0]);

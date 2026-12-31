@@ -3452,8 +3452,8 @@ is `Incomplete` while a record is linked. These writes count too:
 
 - all the bytes of a `rep movs` or `rep stos` with a known count, and what the block writes
   by the EDI that a string instruction leaves, with the direction flag clear;
-- a write by an address of the frame plus an index whose highest bits are known, over every
-  record that some value of the index reaches;
+- a write by an address of the frame plus an index whose highest bits are known, over a record
+  that has the places of every value of the index;
 - a write by what `fs:[0]` gave where only some of the paths link a record, over every record
   that is linked;
 - a write by an address that the function put in a variable before a call, as if the callee did
@@ -3575,8 +3575,9 @@ execution that comes back from that handler. The frames are these:
 - one that is linked inside a recognized frame, where the write looks like its unlinking;
 - one whose handler, or whose link to a frame outside it, is replaced after it is linked by a write
   that the search of `dataflow/records.rs` does not take to it. That is one by an index of no known
-  range, by a register with different addresses on different paths, by ESP inside a handler or by a
-  pointer that nothing in the function shows. The other writes refuse the function;
+  range, by an index of a known range that also goes out of the record, as the one of an array that
+  does not start at 0, by a register with different addresses on different paths, by ESP inside a
+  handler or by a pointer that nothing in the function shows. The other writes refuse the function;
 - one that a called routine opens, unless the function unlinks it outside of the recognized
   frames. In the code of the Microsoft compiler another called routine unlinks it.
 

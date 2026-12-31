@@ -615,8 +615,9 @@ impl<'a> Lot<'a> {
     /// there does after a call. The answer that supposes the one supposes the other. EBP rests on
     /// `ebp-handler` once a handler comes back, and that takes no write away from a record outside.
     ///
-    /// A write that may start at more than one place, by an index of a known range or by the record
-    /// that `fs:[0]` has on some of the paths, is over every record that it may reach.
+    /// A write by an index of a known range changes a record that has all the places where it may go. One
+    /// that may also go out of the record tells nothing of it, as an index that the program keeps in
+    /// its array. One by the record that `fs:[0]` has on some of the paths is over each of them.
     #[allow(clippy::too_many_arguments)]
     fn see(
         &mut self,
@@ -667,12 +668,17 @@ impl<'a> Lot<'a> {
             if let Some((low, high, under)) = spread(state, mem) {
                 let size = high - low + size;
                 let places = linked.records & self.places(Asks::Shared(under), there);
+                let whole = self.records.iter().enumerate().filter(|(_, record)| {
+                    let at = record.at;
+                    at.is_some_and(|at| at <= low && low + size <= at + END)
+                });
+                let whole = whole.fold(0, |all, (index, _)| all | 1 << index);
                 let write = Write {
                     at: low,
                     size,
                     value: None,
                 };
-                self.over(write, places, under);
+                self.over(write, places & whole, under);
                 return Ok(());
             }
             let Some(base) = state.regs.get(usize::from(mem.base)).filter(|_| plain) else {
