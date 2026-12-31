@@ -76,7 +76,8 @@ jobs:
           # Some tests of hsp-unpack make local accounts on Windows and remove them. They need an administrator
           # and only run where this says that the machine may be changed.
           HSP_UNPACK_ACCOUNT_TESTS: ${{ matrix.tool == 'hsp-unpack' && matrix.os == 'windows-latest' && '1' || '' }}
-        run: cargo test --locked --workspace
+        # Each program of tests runs even when one before it fails, so one run tells everything.
+        run: cargo test --locked --workspace --no-fail-fast
       - name: Build from two directories and compare
         run: python src/native/build.py ${{ matrix.tool }} --verify
       - name: Check the third-party notices
