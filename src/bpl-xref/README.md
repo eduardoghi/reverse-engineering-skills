@@ -2675,8 +2675,8 @@ list is closed only when all of these hold.
   `inside-called` and `inside-jumped`). An export counts with any name and with none. An address in
   the 64 bytes before a part of the caller counts as one of that part when the bytes from there on,
   read as code, get to the part past no `jmp`, no `ret` and no instruction of the caller, as from
-  padding or from the middle of the instruction before it. Who goes farther back into the middle of
-  an instruction, and from there runs into the part, is not seen. A named or relocated address there
+  padding or from the middle of the instruction before it. Who goes farther back is looked for by
+  the second search below. A named or relocated address there
   may be of data, as of a string, so it counts only when an exact flow has an instruction at it or
   has a `call` by the dword with the address. An export there with only an ordinal counts too, since
   no name tells that it is data. The dwords of a jump table that the flow of the caller recognizes
@@ -2700,8 +2700,8 @@ list is closed only when all of these hold.
   `call` to the middle do not count inside another instruction of an exact flow, which
   `indexed-owners` says that nothing decodes otherwise.
 - No one that is certain to goes to one of the 64 bytes before the function and from there runs into
-  it, as from its padding or from the middle of the instruction before it (`entered-before`).
-  `indexed-owners` speaks of any other.
+  it, as from its padding or from the middle of the instruction before it (`entered-before`). The
+  second search below looks for who goes farther back, and `indexed-owners` speaks of any other.
 - Neither the function nor a caller has a call through a register, or a place of its frame by EBP,
   that has the address of the function on every way by the code alone (`called-by-register`), as one
   that the code computes. An address past its start counts too, and so does one past the start of a
@@ -2719,6 +2719,22 @@ list is closed only when all of these hold.
   ends. The answer of `vcall` is then the one without the callers, and the run says so and ends with
   2.
 
+A second search asks what the first one left open (`Analysis::add_shown`), which is whether
+something that runs gets to a branch that is not certain yet, and whether something that runs gets to
+the bytes before a part and from there runs into it, however far back that is. The list is open for
+both reasons as for the ones above, by `inside-jumped` or `entered-before`. In this search every
+call returns, but the ones to a routine that by its name does not give the control back. So it finds
+who comes after a `call` in a function whose flow is not exact, and it is a way that the files show
+and not one that is certain to be taken. It goes back by the branches, by what falls into the next
+instruction, by the exception frames, by a `jmp`, a `call` or a `push` with `ret` that has the
+address or takes it from a relocated dword, and by the jump tables. A function that may read a table
+is read forward from its start, and its table has the cells that its base and the bounds of its
+index say, so `jmp [table - 8 + eax*4]` goes only to what it reads. The search ends at the start of
+a function. It does not go on from the instructions of the caller itself, whose flow says where they
+go, so it does not find who comes after a `call` of the caller that by the flow does not give the
+control back. Each question takes at most the work of one flow. When that is not enough, the list is
+refused with the quota, as in the first search.
+
 A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
 accept that. `known-addresses` is that only the code of the executable sections runs, and that it
 enters a function, at its start, past it or in the 64 bytes before it, only by a near direct branch
@@ -2727,12 +2743,10 @@ image gives to who loads it, as an export, the entry point or a TLS callback. Co
 data or in the headers, a far branch, `xbegin` and an address that the code computes or that no
 relocation shows, as one that `push` and `ret` go to, are not looked for, but for the calls by a
 register or a place of the frame or of the stack of the function and of its callers. Nor is a table of the
-function that another one reads from an address out of the table, as `jmp [table - 4 + eax*4]`, nor,
-on the way to a branch into a caller, a table that is read from an address in another row of relocated
-dwords, as `jmp [table - 8 + eax*4]` with the pointer of something else before the table. Nor
-is code that begins inside an instruction, one of the function too, more than 64 bytes before a part
-of the function and runs from there into the part. Nor is code that no flow examines and that takes
-the `jmp` or the `ret` that guards the part for bytes of another instruction. It also has the
+function that another one reads from an address out of the table, as `jmp [table - 4 + eax*4]`, nor
+a table whose base is more than 4,096 bytes before the cell that leads there. Nor is what comes
+after a `call` of the function that by its flow does not give the control back, when it does. It
+also has the
 conditions of what runs inside a function:
 
 - no handler goes on inside a function after a fault or an exception, except where the flow of the
@@ -3325,7 +3339,10 @@ interface of the files, so such a call has candidates and no target.
   branch with a condition, `loop` or `jecxz` to it. Only what goes on to the call by the edges of the
   flow counts. A `call` of the function to the instruction after it, by which code gets its own
   address, does not when the flow goes on there, since the dataflow keeps nothing of the stack past
-  it. One that is certain, as a branch in an exact flow, leaves the answer a `candidate`
+  it. A second search follows back, however far, what may run into such a part or have such a branch,
+  as for the callers ([Callers](#callers)). When it does not end in the work of one flow, the answer
+  keeps its level and names the quota. One that is certain, as a branch in an exact flow, or that
+  the second search finds leaves the answer a `candidate`
   that lacks `base-definition`, and a step says where it is. The answer names `indexed-owners` when
   something is not certain:
   - bytes that no exact flow has are right before a part of the function that goes on to the call.

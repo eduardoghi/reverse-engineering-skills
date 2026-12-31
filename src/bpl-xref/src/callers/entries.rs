@@ -270,7 +270,20 @@ impl Analysis<'_, '_> {
             ways.clear();
             let bytes = std::slice::from_ref(&part.bytes);
             let searched = self.ways_into(session, &map.places, bytes, ways);
-            let mut spent = None;
+            // What a quota leaves out of the second search leaves these ways as they are.
+            let shown = match &searched {
+                Ok(_) => self.add_shown(session, std::slice::from_ref(&map.places), bytes, ways, 0),
+                Err(_) => Ok(()),
+            };
+            let mut spent = match shown {
+                Ok(()) => None,
+                Err(Stop::Quota(cause)) if cause.spent() => Some(cause),
+                Err(Stop::Quota(cause)) => {
+                    unread(entries, part.first, cause);
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             for &way in &*ways {
                 let leads = search_work(blocks.len()) + 2 * search_work(sites.len());
                 let searches = 1 + u64::from(way.doubt == Some(Doubt::Inside));

@@ -35,6 +35,9 @@ use crate::claim::{left_by_a_limit, opens};
 use crate::sites::is_prefix;
 use crate::xref::ReferenceIndex;
 
+mod shown;
+mod tables;
+
 /// Bytes charged for an entry of a tree. The nodes may be less than half full and have links.
 const SEEN_ENTRY: u64 = 4 * size_of::<Va>() as u64;
 const KNOWN_ENTRY: u64 = 4 * size_of::<(Va, Verdict)>() as u64;
@@ -137,6 +140,35 @@ pub(super) struct Back {
     handlers: BTreeSet<Va>,
     /// The work of the session where this search stops.
     most: u64,
+    /// What a search for any way that the files show has besides.
+    shown: Shown,
+}
+
+/// What a search in which every call returns ([`Analysis::add_shown`]) has besides the rest.
+#[derive(Default)]
+struct Shown {
+    /// Whether this search is one.
+    on: bool,
+    /// The addresses that are asked about apart, so who goes right to them is not looked for.
+    apart: Option<Range<Va>>,
+    /// The addresses right before the one that is asked about that are asked about with it.
+    along: Option<Range<u64>>,
+    /// The flows of the function, by [`FlowPlaces::sizes`].
+    of: Vec<(u32, [usize; 3])>,
+    /// Where the instructions start of each block of those flows that was read, by the flow.
+    blocks: BTreeMap<(usize, usize), Vec<Va>>,
+    /// What is left to look at, with the way into the part that it is on.
+    queue: Vec<(Item, Option<WayIn>)>,
+    /// The address in the run that each of the senders gives, and the dword that has it.
+    given: Vec<(Va, Va)>,
+    /// Where each function that was read goes by a table or by an address that it has.
+    aims: BTreeMap<Va, tables::Aims>,
+}
+
+impl Shown {
+    fn is_apart(&self, at: Va) -> bool {
+        self.apart.as_ref().is_some_and(|apart| apart.contains(&at))
+    }
 }
 
 impl Back {
@@ -147,7 +179,7 @@ impl Back {
 
     /// Whether an earlier search found that something which runs gets to `at` past no call.
     fn lives(&self, at: Va) -> bool {
-        !self.tells && self.live.contains(&at)
+        !self.tells && !self.shown.on && self.live.contains(&at)
     }
 
     /// Keeps that the code gets from `start`, in the run, to its end.
@@ -199,7 +231,10 @@ impl Back {
     /// this search stops, which would depend on what was asked before. Each address also takes some
     /// of that work, so the part of the others is at most as many times larger as its price for one.
     fn look_up(&mut self, count: u64, more: u64, budget: &mut Budget) -> crate::Result<()> {
-        let kept = search_work(self.dead.len()) + search_work(self.live.len());
+        let kept = match self.shown.on {
+            true => 0,
+            false => search_work(self.dead.len()) + search_work(self.live.len()),
+        };
         let one = search_work(self.seen.len()) + more;
         budget.work(count.saturating_mul(one + kept))?;
         self.most = self.most.saturating_add(count.saturating_mul(kept));
@@ -237,7 +272,7 @@ impl Analysis<'_, '_> {
                 back.cells.clear();
                 back.handlers.clear();
             }
-            let is_new = self.run_to(item, way, back)?;
+            let is_new = self.run_to(item, way, &[], back)?;
             // The run may have ended here before all that comes to it.
             if self.budget().used().work > back.most {
                 let cause = Exhaustion::Cfg(CfgResource::FlowWork);
@@ -319,8 +354,15 @@ impl Analysis<'_, '_> {
 
     /// Leaves in `back.run` the addresses from which the code gets to the instruction at `at`,
     /// without the ones that were seen before, and in `back.queues` the calls that it does not go
-    /// past. `false` when it was seen itself.
-    fn run_to(&mut self, item: Item, way: usize, back: &mut Back) -> Result<bool, Stop> {
+    /// past. `false` when it was seen itself. The code does not go on from an instruction of the
+    /// flows of `own`, which say where that is.
+    fn run_to(
+        &mut self,
+        item: Item,
+        way: usize,
+        own: &[FlowPlaces],
+        back: &mut Back,
+    ) -> Result<bool, Stop> {
         let (image, at) = (self.image(), item.at);
         back.look_up(1, 0, self.budget())?;
         if back.was_seen(at, way) {
@@ -332,6 +374,7 @@ impl Analysis<'_, '_> {
         self.budget().push(&mut back.run, at)?;
         self.budget().push(&mut back.nexts, at)?;
         let mut here = at.0;
+        let along = back.shown.along.take().unwrap_or(0..0);
         // An instruction that comes right before one of these starts at most this far.
         while here > 0 && back.run[back.run.len() - 1].0 - here < MAX_INSTRUCTION {
             // Nothing before an address that something gets to tells more.
@@ -344,20 +387,30 @@ impl Analysis<'_, '_> {
             if back.was_seen(Va(here), way) {
                 continue;
             }
+            if along.contains(&here) {
+                back.see(Va(here), way, self.budget())?;
+                self.budget().push(&mut back.run, Va(here))?;
+                self.budget().push(&mut back.nexts, Va(here))?;
+                continue;
+            }
+            // Who goes to these is asked about apart.
+            if back.shown.is_apart(Va(here)) {
+                continue;
+            }
             let Some(one) = self.read_one(Va(here))? else {
                 continue;
             };
             let next = Va(here + u64::from(one.len));
             let into = goes_on(one.flow) && back.runs(next);
             let same = !into && item.is_with_a_prefix(image, Va(here), next);
-            if !into && !same {
+            if !into && !same || self.is_of(own, Va(here), back)? {
                 continue;
             }
             if into && matches!(one.flow, FlowControl::Call | FlowControl::IndirectCall) {
                 if self.is_the_end(&one)? {
                     continue;
                 }
-                if way & PAST == 0 {
+                if way & PAST == 0 && !back.shown.on {
                     let call = Item {
                         at: Va(here),
                         end: next,
@@ -407,7 +460,7 @@ impl Analysis<'_, '_> {
         for next in first..last {
             let index = self.code_index()?;
             let at = index.starts()[next].va;
-            if !back.runs(at) {
+            if !back.runs(at) || back.shown.is_apart(at) {
                 continue;
             }
             if starts_a_function(index, at) {
@@ -417,7 +470,8 @@ impl Analysis<'_, '_> {
         }
         let live = Some(low).filter(|&low| back.lives(low));
         let told = live.or(back.told.first().copied());
-        Ok(told.or_else(|| entries.iter().copied().find(|&at| back.runs(at))))
+        let enters = |&at: &Va| back.runs(at) && !back.shown.is_apart(at);
+        Ok(told.or_else(|| entries.iter().copied().find(enters)))
     }
 
     /// Whether the function at `start` runs for all that its flow says, which it does when the flow
@@ -602,31 +656,51 @@ fn find_senders(
     let kept = references.relocated_between(Va(low.0.saturating_sub(5)), high, budget)?;
     for &(to, at) in kept {
         budget.work(2 * search + 4)?;
-        let runs = back.runs(to);
-        if !runs {
-            let after = jump_len(image, to).map(|len| Va(to.0 + len));
-            let Some(after) = after.filter(|&after| back.runs(after)) else {
-                continue;
-            };
-            if count_pairs(image, references, after, budget)? > 0 {
-                continue;
+        if back.shown.is_apart(to) {
+            continue;
+        }
+        add_senders(image, references, (to, at), back, budget)?;
+        if back.shown.on {
+            let more = back.senders.len() - back.shown.given.len();
+            budget.work(more as u64)?;
+            for _ in 0..more {
+                budget.push(&mut back.shown.given, (to, at))?;
             }
         }
-        if add_opening(image, (to, at), back, budget)? || !runs {
-            continue;
-        }
-        let push = before(at, 1).filter(|&push| {
-            let closes = |rva: Rva| closes_a_frame(image, rva.0);
-            byte_at(image, push) == Some(PUSH) && image.va_to_rva(push).is_some_and(closes)
-        });
-        if let Some(push) = push {
-            budget.push(&mut back.senders, push)?;
-            continue;
-        }
-        add_tables(image, references, at, back, budget)?;
-        add_pairs(image, references, at, back, budget)?;
     }
     Ok(())
+}
+
+/// Adds the instructions that give the code to `to` by the dword at `at`.
+fn add_senders(
+    image: &PeView<'_>,
+    references: &ReferenceIndex,
+    (to, at): (Va, Va),
+    back: &mut Back,
+    budget: &mut Budget,
+) -> crate::Result<()> {
+    let runs = back.runs(to);
+    if !runs {
+        let after = jump_len(image, to).map(|len| Va(to.0 + len));
+        let Some(after) = after.filter(|&after| back.runs(after)) else {
+            return Ok(());
+        };
+        if count_pairs(image, references, after, budget)? > 0 {
+            return Ok(());
+        }
+    }
+    if add_opening(image, (to, at), back, budget)? || !runs {
+        return Ok(());
+    }
+    let push = before(at, 1).filter(|&push| {
+        let closes = |rva: Rva| closes_a_frame(image, rva.0);
+        byte_at(image, push) == Some(PUSH) && image.va_to_rva(push).is_some_and(closes)
+    });
+    if let Some(push) = push {
+        return budget.push(&mut back.senders, push);
+    }
+    add_tables(image, references, at, back, budget)?;
+    add_pairs(image, references, at, back, budget)
 }
 
 /// Adds the opening of an exception frame whose handler is `to`, which the dword at `at` gives.
@@ -660,6 +734,10 @@ fn add_tables(
     budget: &mut Budget,
 ) -> crate::Result<()> {
     const LOOSE: Va = Va(u64::MAX);
+    // The operand of a jump comes right before its table and is no cell of it.
+    if back.shown.on && before(at, 3).is_some_and(|jump| jumps_by_a_table(image, jump, at)) {
+        return Ok(());
+    }
     let tables = match &mut back.tables {
         Some(tables) => tables,
         none => {
@@ -672,7 +750,7 @@ fn add_tables(
     let rows = &tables.rows[(at.0 % 4) as usize];
     budget.work(search_work(rows.len()) + 2 * search_work(back.cells.len()) + 1)?;
     budget.reserve(2 * SEEN_ENTRY)?;
-    if !tables.loose.is_empty() && back.cells.insert(LOOSE) {
+    if !back.shown.on && !tables.loose.is_empty() && back.cells.insert(LOOSE) {
         for &jump in &tables.loose {
             budget.push(&mut back.senders, jump)?;
         }
@@ -698,12 +776,7 @@ fn read_tables(
     // In the order of the addresses, so the jumps by one row come together.
     for &(base, operand) in references.relocated_between(Va(0), Va(u64::MAX), budget)? {
         budget.work(4)?;
-        // `jmp [index*4+table]`, without the ESP that is no index.
-        let jumps = |&jump: &Va| {
-            bytes_between(image, jump, operand).is_some_and(
-                |bytes| matches!(*bytes, [0xff, 0x24, sib] if sib & 0xc7 == 0x85 && sib != 0xa5),
-            )
-        };
+        let jumps = |&jump: &Va| jumps_by_a_table(image, jump, operand);
         let Some(jump) = before(operand, 3).filter(jumps) else {
             continue;
         };
@@ -723,6 +796,14 @@ fn read_tables(
         budget.push(rows, row)?;
     }
     Ok(tables)
+}
+
+/// Whether the bytes from `jump` up to its `operand` are those of `jmp [index*4+table]`, without
+/// the ESP that is no index.
+fn jumps_by_a_table(image: &PeView<'_>, jump: Va, operand: Va) -> bool {
+    bytes_between(image, jump, operand).is_some_and(
+        |bytes| matches!(*bytes, [0xff, 0x24, sib] if sib & 0xc7 == 0x85 && sib != 0xa5),
+    )
 }
 
 /// The last one of the relocated dwords in a row from `cell` on, by `step`.

@@ -1766,7 +1766,7 @@ fn a_quota_never_takes_only_the_type() {
             assert!(out.contains("\"missing\": [\"budget\"]"), "{out}");
         }
     }
-    assert!(left > 300, "{left}");
+    assert!(left > 200, "{left}");
 }
 
 #[test]

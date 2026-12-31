@@ -1269,9 +1269,9 @@ fn the_maps_read_from_the_bytes_come_after_the_sites_without_one() {
             parent: None,
         };
         let report = report(&data, &sites, true, under).unwrap();
-        let [read, refused] = &answers(&report)[..] else {
-            unreachable!("two sites");
-        };
+        let found = answers(&report);
+        // The search for other ways in comes after everything else.
+        let [read, refused] = &[0, 1].map(|at| as_searched(&found[at], &whole[at]));
         let cut = without_the_quota(read) != *read;
         assert_eq!(report.unchecked, u64::from(cut), "{value} {report:?}");
         if read == &whole[0] {

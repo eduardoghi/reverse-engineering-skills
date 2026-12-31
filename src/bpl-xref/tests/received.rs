@@ -605,5 +605,5 @@ fn the_cost_of_what_a_function_receives() {
         let after = used(&mut analysis);
         costs.push([0, 1, 2].map(|at| after[at] - before[at]));
     }
-    assert_eq!(costs, [[59419, 427259, 9055], [41830, 273892, 1853]]);
+    assert_eq!(costs, [[63301, 427803, 9055], [41830, 273892, 1853]]);
 }

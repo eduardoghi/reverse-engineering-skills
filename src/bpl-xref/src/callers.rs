@@ -127,7 +127,7 @@ pub enum OpenCause {
     /// A `call` goes to the middle of a caller.
     InsideCalled,
     /// A jump that is certain to be an instruction goes to the middle of a caller
-    /// from outside of it.
+    /// from outside of it, or the code of another function runs into it.
     InsideJumped,
     /// Something that is certain goes to the bytes before the function and runs into
     /// its start.
@@ -270,6 +270,8 @@ pub enum WayKind {
     Called,
     /// A `jmp`, one with a condition, `loop` or `jecxz`.
     Jumped,
+    /// A function starts there, before what was looked at, and its code runs into it.
+    Started,
 }
 
 impl WayKind {
@@ -280,7 +282,7 @@ impl WayKind {
             Self::Loader => OpenCause::InsideLoader,
             Self::Pointed => OpenCause::InsidePointed,
             Self::Called => OpenCause::InsideCalled,
-            Self::Jumped => OpenCause::InsideJumped,
+            Self::Jumped | Self::Started => OpenCause::InsideJumped,
         }
     }
 }
@@ -548,6 +550,15 @@ pub(crate) struct FlowPlaces {
 }
 
 impl FlowPlaces {
+    /// The first instruction of the function and how much its flow has, which tell the flows that a
+    /// session reads from each other.
+    fn sizes(&self) -> (u32, [usize; 3]) {
+        (
+            self.entry,
+            [self.spans.len(), self.starts.len(), self.jumps.len()],
+        )
+    }
+
     fn holds(spans: &[(u32, u32)], rva: u32) -> bool {
         Self::index_of(spans, rva).is_some()
     }
@@ -1085,8 +1096,11 @@ impl Analysis<'_, '_> {
             flow => exact(flow).and_then(|flow| Ok(places.read(image, flow, cfg.parent_mut())?)),
         })??;
         let before = [function..function];
+        let first = ways.len();
         self.ways_into(session, places, &before, ways)?;
-        Ok(())
+        // The start itself is what the callers go to.
+        let start = [function..Va(function.0 + 1)];
+        self.add_shown(session, std::slice::from_ref(places), &start, ways, first)
     }
 
     /// Whether nothing else may take in the last instruction before `end` of the flow
@@ -1446,8 +1460,9 @@ impl Analysis<'_, '_> {
             let from = Va(base + u64::from(from));
             Va(from.0 + u64::from(from == start))..Va(base + u64::from(to))
         }));
+        let first = ways.len();
         self.ways_into(session, places, &stretch, ways)?;
-        Ok(())
+        self.add_shown(session, std::slice::from_ref(places), &stretch, ways, first)
     }
 
     /// Whether the flow that `places` was read from has an instruction that starts at

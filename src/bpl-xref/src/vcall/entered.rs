@@ -183,6 +183,7 @@ pub(super) fn step(entry: Option<Entry>) -> Option<String> {
         WayKind::Pointed => format!("the address at 0x{from:08x} is that of"),
         WayKind::Called => format!("the call at 0x{from:08x} goes to"),
         WayKind::Jumped => format!("the branch at 0x{from:08x} goes to"),
+        WayKind::Started => "a function starts at".to_owned(),
     };
     let to = match at == into {
         true => format!("0x{:08x}", at.0),

@@ -292,7 +292,7 @@ fn a_call_beside_the_object_costs_the_same_after_a_longer_chain() {
         assert_eq!(known, [&[true][..], &vec![false; calls]].concat());
         used.work
     };
-    let [short, long] = [100, 400].map(|loads| (work(loads, 20) - work(loads, 10)) / 10);
+    let [short, long] = [100, 1600].map(|loads| (work(loads, 20) - work(loads, 10)) / 10);
     // The searches take a few steps more.
     assert!(long < short + 100, "{short} {long}");
 }

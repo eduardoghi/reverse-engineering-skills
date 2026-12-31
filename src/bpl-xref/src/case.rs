@@ -2967,6 +2967,7 @@ fn way_text(way: &WayIn) -> String {
         WayKind::Pointed => format!("0x{from:08x} holds the address 0x{at:08x}"),
         WayKind::Called => format!("the call at 0x{from:08x} goes to 0x{at:08x}"),
         WayKind::Jumped => format!("the jump at 0x{from:08x} goes to 0x{at:08x}"),
+        WayKind::Started => format!("a function starts at 0x{at:08x}"),
     };
     if way.into != way.at {
         text.push_str(&format!(", which runs into 0x{:08x}", way.into.0));

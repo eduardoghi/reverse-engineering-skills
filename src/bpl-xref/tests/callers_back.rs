@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use bpl_xref::analysis::Analysis;
 use bpl_xref::callers::{CallerState, OpenCause};
 use bpl_xref::case::run_case;
-use bpl_xref::cfg::CfgResource;
+use bpl_xref::cfg::{CfgLimits, CfgResource};
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, PeView, Va};
 
@@ -25,6 +25,7 @@ use locate_images::OPTIONAL;
 
 const CALLED: CallerState = CallerState::Open(OpenCause::InsideCalled);
 const JUMPED: CallerState = CallerState::Open(OpenCause::InsideJumped);
+const POINTED: CallerState = CallerState::Open(OpenCause::InsidePointed);
 const CLOSED: CallerState = CallerState::Closed;
 /// So large that a session has room for the whole work of a flow.
 const LARGE: u32 = 0x80_0000;
@@ -182,9 +183,10 @@ fn the_limit_of_a_routine_is_told_when_it_runs() {
     }
 }
 
-/// Past a call that may not return only an exact flow says that the jump runs.
+/// Past a call that may not return, the first search takes only an exact flow. The second one finds
+/// the jump when something runs what comes before it.
 #[test]
-fn past_a_call_only_an_exact_flow_counts() {
+fn past_a_call_the_flow_need_not_be_exact() {
     // `test edx, edx; je E.c; jmp ecx`.
     let open = "db 85 d2; jz E.c; db ff e1; E.c:";
     let program = |e: &str, called: &str| {
@@ -193,8 +195,9 @@ fn past_a_call_only_an_exact_flow_counts() {
     // The exact one calls the other after another call.
     let hidden = |text: String| text.replace("E2", "R2");
     check(&hidden(program("call T; call E2", "")), JUMPED);
-    check(&hidden(program("call E2", "call T;")), CLOSED);
-    check(&program("jmp E2", "call T;"), CLOSED);
+    check(&hidden(program("call E2", "call T;")), JUMPED);
+    check(&program("jmp E2", "call T;"), JUMPED);
+    check(&hidden(program("ret; int3 1; call E2", "call T;")), CLOSED);
     // This one never returns, whatever the flow says.
     let raises = format!("{F}; align; {RAISE}: ret; align; E: call {RAISE}; {ENTERS}");
     check(&raises, CLOSED);
@@ -250,6 +253,7 @@ fn a_limit_that_may_hide_a_call_inside_an_instruction_is_told() {
 }
 
 /// `E` calls another function and then jumps to before its own start, where its flow does not go.
+/// The second search finds what an open path leaves out of the first one.
 #[test]
 fn a_jump_to_before_a_function_leaves_the_rest_of_its_flow_exact() {
     let blocks = limited(CfgResource::Blocks);
@@ -266,7 +270,7 @@ fn a_jump_to_before_a_function_leaves_the_rest_of_its_flow_exact() {
         // `jmp ecx` and an invalid instruction by another path.
         (
             format!("db 85 d2; jz E.o; db ff e1; E.o: call T; {ENTERS}"),
-            CLOSED,
+            JUMPED,
         ),
         (
             format!("db 85 d2; jz E.o; db 0f 0b; E.o: call T; {ENTERS}"),
@@ -274,12 +278,12 @@ fn a_jump_to_before_a_function_leaves_the_rest_of_its_flow_exact() {
         ),
         (
             format!("db 85 d2; jz E.o; db 0f 04; E.o: call T; {ENTERS}"),
-            CLOSED,
+            JUMPED,
         ),
         // The same after a jump to before the function, which its status then tells of.
         (
             format!("db 85 d2; jz N3; jz E.o; db 0f 04; E.o: call T; {ENTERS}"),
-            CLOSED,
+            JUMPED,
         ),
         // Only the limit leaves more than the jump out.
         ("call T; blocks 33000; jmp B".to_owned(), blocks),
@@ -289,7 +293,7 @@ fn a_jump_to_before_a_function_leaves_the_rest_of_its_flow_exact() {
         ),
         (
             "db 85 d2; jz E.o; db ff e1; E.o: call T; blocks 33000; jmp B".to_owned(),
-            CLOSED,
+            JUMPED,
         ),
     ] {
         let program = format!("{F}; align; T: ret; int3 1; B: call T; {ENTERS}; align; E: {body}");
@@ -556,4 +560,279 @@ fn what_other_searches_keep_brings_no_search_nearer_to_its_limit() {
             }
         }
     }
+}
+
+/// `F` with 200 bytes that no flow has between its two parts, and who may go to them.
+fn parted(between: &str, more: &str) -> String {
+    format!(
+        "align; F: call L; jmp P; {between}; P: nop 4; call X; ret; align; X: ret; align; L: ret
+         align; N0: ret; align; N1: ret; align; N2: ret; align; N3: ret; align; D: dd D
+         {NAMED}; {more}"
+    )
+}
+
+/// `test edx, edx; je E.o; jmp ecx`, which leaves the flow of `E` open.
+const OPEN: &str = "db 85 d2; jz E.o; db ff e1; E.o:";
+
+/// Each one that runs into the second part from farther back than the first search looks, and next
+/// to it the same code that nothing runs.
+#[test]
+fn who_runs_into_a_part_from_far_before_it_opens_the_list() {
+    let nops = "M: nop 200";
+    let past_a_call = format!("{OPEN} call T; jmp M");
+    for (between, e, state) in [
+        (nops, "db b8 05 00 00 00; jmp M", JUMPED),
+        (nops, "db b8 05 00 00 00; jz M; ret", JUMPED),
+        // `mov ecx`, whose number is the first bytes of the part, also after a `ret` inside of
+        // another instruction.
+        ("M: nop 199; db b9", "jmp M", JUMPED),
+        ("M: nop 194; db 05; ret; nop 3; db b9", "jmp M", JUMPED),
+        // After a call, in a flow that is not exact.
+        (nops, &past_a_call, JUMPED),
+        // `call [C]`, `jmp [C]` and `push [C]; ret`.
+        (nops, "db ff 15; dd C; ret", POINTED),
+        (nops, "db ff 25; dd C", POINTED),
+        (nops, "db ff 35; dd C; ret", POINTED),
+        // `push M; ret`, `mov eax, M; jmp eax`, `mov ecx, [C]; call ecx` and `mov eax, [C]; jmp eax`.
+        (nops, "db 68; dd M; ret", POINTED),
+        (nops, "db b8; dd M; db ff e0", POINTED),
+        (nops, "db 8b 0d; dd C; db ff d1; ret", POINTED),
+        (nops, "db a1; dd C; db ff e0", POINTED),
+        // `mov eax, M` that goes on into a `jmp eax` which was read before it.
+        (
+            nops,
+            "jz E.a; jmp E.j; E.a: db b8; dd M; E.j: db ff e0",
+            POINTED,
+        ),
+        // `imul ecx, ecx, 1` leaves nothing known of the bounds.
+        (
+            nops,
+            "cmp ecx, 1; ja N0; db 6b c9 01; table ecx C-8",
+            POINTED,
+        ),
+        // The last value of the index is the first one with a cell.
+        (nops, "cmp ecx, 2; ja N0; table ecx C-8", POINTED),
+    ] {
+        let program = |e: &str| {
+            let more = format!("align; T: ret; align; C0: dd D D; C: dd M; dd D; align; E: {e}");
+            parted(between, &more)
+        };
+        check(&program(e), state);
+        check(&program(&format!("ret; int3 1; {e}")), CLOSED);
+    }
+}
+
+/// A function that only its prologue gives may not run, so its table leads there only for who is
+/// known to run it.
+#[test]
+fn a_table_of_a_function_that_nothing_runs_leaves_the_list_closed() {
+    // `push ebp; mov ebp, esp`, and `test edx, edx; je +2; jmp ecx`, which leaves the flow open.
+    let reader = "align; Q: db 55 8b ec 85 d2 74 02 ff e1; cmp ecx, 2; ja N0; table ecx C-8";
+    for (e, state) in [
+        ("call Q; ret", POINTED),
+        ("ret; int3 1; call Q; ret", CLOSED),
+    ] {
+        let more = format!("align; C0: dd D D; C: dd M; dd D; {reader}; align; E: {e}");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// The same code when it does not go to the address that it has, or not on into the part.
+#[test]
+fn what_does_not_go_on_into_a_part_leaves_the_list_closed() {
+    let nops = "M: nop 200";
+    for (between, e) in [
+        ("M: nop 100; ret; nop 99", "jmp M"),
+        (&format!("M: nop 100; call {RAISE}; nop 95"), "jmp M"),
+        // `mov ecx, [C]` and `mov ecx, M`, which no jump uses.
+        (nops, "db 8b 0d; dd C; ret"),
+        (nops, "db b9; dd M; ret"),
+        // `mov eax, [C]; mov eax, ecx; jmp eax`.
+        (nops, "db a1; dd C; db 8b c1 ff e0"),
+        // `push M; pop eax; ret`.
+        (nops, "db 68; dd M; db 58; ret"),
+        // The bounds of the index leave the cell out, by `cmp ecx, 1` and by `cmp ecx, 3; jb +0`.
+        (nops, "cmp ecx, 1; ja N0; table ecx C-8"),
+        (
+            nops,
+            "cmp ecx, 4; ja N0; cmp ecx, 3; db 0f 82 00 00 00 00; table ecx C-8",
+        ),
+    ] {
+        let program = parted(
+            between,
+            &format!("align; {RAISE}: ret; align; C0: dd D D; C: dd M; dd D D; align; E: {e}"),
+        );
+        check(&program, CLOSED);
+    }
+}
+
+/// The bytes after the number of `mov al` are the ones of a `ret`, inside of the first instruction of
+/// the part, so who gets there does not go on into it.
+#[test]
+fn who_leaves_from_inside_of_a_part_does_not_run_into_it() {
+    for (number, state) in [("c3", CLOSED), ("90", JUMPED)] {
+        let program = parted("M: nop 199; db b0", "align; E: jmp M");
+        let first = format!("P: db b8 {number} 90 90 90");
+        check(&program.replace("P: nop 4", &first), state);
+    }
+}
+
+/// The jump by a table comes after a `ret` of its function, so reading this one does not get to it,
+/// and any cell of its row counts.
+#[test]
+fn a_table_that_no_reading_gets_to_counts_by_its_row() {
+    let more = "align; C0: dd D D; C: dd M; dd D
+         align; Z: ret; int3 1; V: table ecx C-8; align; E: jmp V";
+    check(&parted("M: nop 200", more), POINTED);
+}
+
+/// Without bounds the cells of a table end at the first dword that is no address. When the first one
+/// is none, 16 are read.
+#[test]
+fn a_table_without_bounds_ends_with_its_row() {
+    for (cells, state) in [
+        ("dd D D D M", POINTED),
+        ("dd D D; nop 4; dd M", CLOSED),
+        ("nop 60; dd M", POINTED),
+        ("nop 64; dd M", CLOSED),
+    ] {
+        let more = format!("align; K: {cells}; align; E: table ecx K");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// `xor eax, eax; push ebp; push H; push fs:[eax]; mov fs:[eax], esp`, where the code past the jump
+/// at `H` has the address, and the same without the frame.
+#[test]
+fn the_code_of_an_exception_frame_is_of_its_function() {
+    for (links, state) in [
+        ("64 ff 30 64 89 20", POINTED),
+        ("90 90 90 90 90 90", CLOSED),
+    ] {
+        let more = format!(
+            "align; T: ret; align; C: dd M; align
+             E: db 31 c0 55 68; dd H; db {links}; ret; H: jmp T; db a1; dd C; db ff e0"
+        );
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// The base of a table is looked for up to 4,096 bytes before the cell.
+#[test]
+fn the_base_of_a_table_is_looked_for_up_to_a_limit() {
+    for (cell, state) in [(1024, POINTED), (1025, CLOSED)] {
+        let more = format!(
+            "align; B: nop 4100; align; C: dd M; align
+             E: cmp ecx, {cell}; ja N0; cmp ecx, {cell}; db 0f 82 00 00 00 00
+             table ecx C-{}",
+            4 * cell
+        );
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// The work of a list, and its state when one search may take `flow_work`.
+fn within(data: &[u8], callees: &[u32], flow_work: Option<u64>) -> (Vec<CallerState>, u64) {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut limits = CfgLimits::for_budget(&budget, data.len() as u64);
+    limits.flow_work = flow_work.unwrap_or(limits.flow_work);
+    let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+    let states = callees.iter().map(|&at| {
+        let set = analysis.callers(Va(u64::from(at))).unwrap();
+        set.state()
+    });
+    let states = states.collect();
+    (states, analysis.budget().used().work)
+}
+
+/// The search ends at the last unit that it may take, and one less is a limit that is told.
+#[test]
+fn a_search_from_a_part_tells_its_limit_to_the_unit() {
+    let (data, labels) = file(&parted("M: nop 3000", "align; E: jmp M"));
+    let ask = |work: u64| within(&data, &[labels["X"]], Some(work)).0[0];
+    // The flows themselves take less than this.
+    let (mut less, mut enough) = (20_000, 4_000_000);
+    assert_eq!(
+        (ask(less), ask(enough)),
+        (limited(CfgResource::FlowWork), JUMPED)
+    );
+    while enough - less > 1 {
+        let middle = less.midpoint(enough);
+        match ask(middle) {
+            JUMPED => enough = middle,
+            state => {
+                assert_eq!(state, limited(CfgResource::FlowWork), "{middle}");
+                less = middle;
+            }
+        }
+    }
+    assert!(enough > 100_000, "{enough}");
+}
+
+/// No limit leaves the list closed over a branch that the second search finds.
+#[test]
+fn a_search_from_a_branch_tells_its_limit() {
+    let (data, labels) = file(&format!(
+        "{F}; align; T: ret; align; E: call R2; ret; {APART}; R2: {} call T; {ENTERS}",
+        OPEN.replace("E.o", "R2.o")
+    ));
+    let mut seen = [0; 2];
+    for work in (1_000..40_000).step_by(97) {
+        let state = within(&data, &[labels["X"]], Some(work)).0[0];
+        let is_found = state == JUMPED;
+        assert!(
+            is_found || state == limited(CfgResource::FlowWork),
+            "{work} {state:?}"
+        );
+        seen[usize::from(is_found)] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}
+
+/// Twice as many bytes before a part, or as many functions with the address, take about twice the
+/// work.
+#[test]
+fn the_work_of_a_search_from_a_part_grows_as_what_it_reads() {
+    let far = |count: u32| parted(&format!("M: nop {count}"), "align; E: ret");
+    let many = |count: u32| {
+        let one = "db a1; dd C; ret; align;";
+        let readers = one.repeat(count as usize / 20);
+        parted(
+            "M: nop 200",
+            &format!("align; C: dd M; align; E: ret; align; {readers}"),
+        )
+    };
+    for (name, program) in [
+        ("bytes", &far as &dyn Fn(u32) -> String),
+        ("readers", &many),
+    ] {
+        let [first, second, third] = [2_000, 4_000, 8_000].map(|count| {
+            let (data, labels) = file(&program(count));
+            let (states, work) = within(&data, &[labels["X"]], None);
+            assert_eq!(states, [CLOSED], "{name}");
+            work
+        });
+        let (once, twice) = (second - first, third - second);
+        assert!(2 * twice <= 5 * once, "{name}: {first} {second} {third}");
+    }
+}
+
+/// What reading a function took is not of the limit of the search that needed it first, so no
+/// limit makes one list depend on the other.
+#[test]
+fn a_function_that_was_read_for_a_list_changes_no_limit_of_another() {
+    let more = "align; F2: call L; jmp P2; M2: nop 150; P2: nop 4; call X2; ret; align; X2: ret
+         align; C: dd M; C2: dd M2; align; E: blocks 200; cmp ecx, 1; ja N0; table ecx C";
+    let (data, labels) = file(&parted("M: nop 150", more));
+    let both = [labels["X"], labels["X2"]];
+    let mut seen = [0; 2];
+    for work in (4_000..60_000).step_by(1_301) {
+        let alone = both.map(|callee| within(&data, &[callee], Some(work)).0[0]);
+        assert_eq!(within(&data, &both, Some(work)).0, alone, "{work}");
+        let turned = within(&data, &[both[1], both[0]], Some(work)).0;
+        assert_eq!(turned, [alone[1], alone[0]], "{work}");
+        seen[usize::from(alone[0] == POINTED)] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
 }

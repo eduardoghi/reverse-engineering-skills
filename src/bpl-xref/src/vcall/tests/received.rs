@@ -861,7 +861,7 @@ fn the_work_of_the_flows_may_end_in_the_callers() {
             .all(|(a, b)| a != b)
     );
     let (mut cut_first, mut cut_second, mut done) = (0, 0, 0);
-    for work in (0..20_000).step_by(20) {
+    for work in (0..60_000).step_by(60) {
         let cut = run(work, Assumptions::ALL);
         let (incomplete, unread) = (cut.report.incomplete.sites, cut.report.unread.sites);
         assert!(incomplete + unread <= 2, "{work}");
@@ -904,7 +904,7 @@ fn a_flow_that_does_not_fit_leaves_only_its_own_calls() {
         let mut made = Passing::new();
         let (start, site) = made.unnamed(&BODY);
         let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
-        let long = [0x90; 4000];
+        let long = [0x90; 20_000];
         let (second, more) = made.unnamed(&BODY);
         made.passes(made.app.leaf, second);
         large(&mut made, start, &[Bytes(&long), load, of, cast]);
@@ -912,6 +912,8 @@ fn a_flow_that_does_not_fit_leaves_only_its_own_calls() {
         let run = |flow_work| {
             let mut limits = CfgLimits::for_budget(&Budget::default(), 1 << 20);
             limits.flow_work = flow_work;
+            limits.redecode_work = 8 << 20;
+            limits.session_work = 32 << 20;
             let options = VcallOptions {
                 session_limits: Some(limits),
                 ..VcallOptions::default()
@@ -920,7 +922,7 @@ fn a_flow_that_does_not_fit_leaves_only_its_own_calls() {
         };
         let whole = run(8 << 20);
         assert_eq!(whole.report.unread, Cut::default(), "{case}");
-        let cut = run(3000);
+        let cut = run(15_000);
         assert_eq!(cut.report.incomplete, Cut::default(), "{case}");
         let lowest = cut.report.unread.lowest.map(|(at, _)| at);
         assert_eq!(cut.report.unread.sites, 1, "{case} {:?}", cut.answers);
@@ -1027,7 +1029,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [89_674, 205_685]);
+    assert_eq!(spent, [145_331, 220_037]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

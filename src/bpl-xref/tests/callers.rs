@@ -1133,8 +1133,8 @@ fn each_limit_of_a_flow_that_may_enter_a_caller_is_told() {
 
 /// A jump past the span of a flow is under that limit only when it stays in the section.
 /// Past the end of the section no limit lets the flow go on, so the jump to the middle of G
-/// after a call counts as in an exact flow, unless a `jmp ecx` leaves another path open, when it
-/// is only what the closed list supposes. Before any call it runs all the same.
+/// after a call counts as in an exact flow, also when a `jmp ecx` leaves another path open. Before
+/// any call it runs all the same.
 #[test]
 fn a_jump_to_another_section_is_under_no_limit() {
     let (span, end) = (0x4_0000, 0x5_0000);
@@ -1142,8 +1142,8 @@ fn a_jump_to_another_section_is_under_no_limit() {
     let span_ends = limited(CfgResource::Span);
     for (to, past, open) in [
         (LARGE + span, span_ends, span_ends),
-        (LARGE + end, jumped, CallerState::Closed),
-        (LARGE + end + 0x10, jumped, CallerState::Closed),
+        (LARGE + end, jumped, jumped),
+        (LARGE + end + 0x10, jumped, jumped),
     ] {
         let jump = LARGE + 8;
         // `je +2; jmp ecx`.
@@ -1164,7 +1164,8 @@ fn a_jump_to_another_section_is_under_no_limit() {
             assert_eq!(asked(&data, F).0, state, "{to:x}");
         }
     }
-    // The last instruction of the section goes nowhere, so the flow leaves more than a jump out.
+    // The last instruction of the section goes nowhere, so the flow leaves more than a jump out, and
+    // the second search finds the jump.
     let last = LARGE + 0xfff;
     let mut code = [&[0x85, 0xd2][..], &branch(&[0x0f, 0x84], LARGE + 2, last)].concat();
     code.extend(past_a_call(LARGE + 8, G + 5));
@@ -1172,7 +1173,7 @@ fn a_jump_to_another_section_is_under_no_limit() {
     let mut pe = image();
     pe.export("@Unit@Large$qqrv", LARGE);
     let data = with_section(pe.build(), LARGE, &code, 0x1000, CODE);
-    assert_eq!(asked(&data, F).0, CallerState::Closed);
+    assert_eq!(asked(&data, F).0, jumped);
 }
 
 /// A function before the caller jumps past its span, which may lead to that call. The limit
@@ -1301,7 +1302,7 @@ fn the_repairs_of_a_flow_that_may_enter_a_caller_are_told() {
     let repairs = limited(CfgResource::OverlapRepairs);
     let past: fn(u32, u32) -> Vec<u8> = past_a_call;
     for (last, jump, state) in [
-        (16, past, CallerState::Closed),
+        (16, past, jumped),
         (17, past, repairs),
         (17, |at, to| branch(&[0xe9], at, to), jumped),
     ] {
@@ -1380,10 +1381,11 @@ fn who_else_has_the_table_of_a_caller_wins_over_a_limit() {
 
 /// A dword has the address of `nop` right before the prologue of code that runs into a
 /// part of G. The four starts before the `nop` are other ones than the four before the
-/// part, and one of them is a function that a limit cuts short, which may have it.
+/// part, and one of them may be a function that a limit cuts short, which may have it. The second
+/// search finds the function with the prologue in both cases.
 #[test]
-fn a_limit_before_the_padding_of_a_part_is_told() {
-    for (whole, state) in [(true, CallerState::Closed), (false, LIMIT)] {
+fn code_with_a_prologue_before_a_part_runs_into_it() {
+    for whole in [true, false] {
         let mut pe = image();
         let part = 0x1c34;
         pe.code(
@@ -1404,6 +1406,7 @@ fn a_limit_before_the_padding_of_a_part_is_told() {
         pe.code(part - 8, &[0x90, 0x90, 0x90, 0x90, 0x55, 0x8b, 0xec, 0x5d]);
         put(&mut pe, part, &[&[0x43], &branch(&[0xe9], part + 1, G + 8)]);
         point(&mut pe, part - 8);
+        let state = CallerState::Open(OpenCause::InsideJumped);
         assert_eq!(asked(&pe.build(), F).0, state, "{whole}");
     }
 }
@@ -1527,30 +1530,40 @@ fn who_goes_to_the_bytes_before_the_function_leaves_the_list_open() {
     closed(&pe, &[CALLED]);
     let mut pe = image();
     rounds(&mut pe, 0x1800, |at| past_a_call(at, F - 1));
-    assert_eq!(asked(&pe.build(), F).0, LIMIT);
+    let entered = CallerState::Open(OpenCause::EnteredBefore);
+    assert_eq!(asked(&pe.build(), F).0, entered);
 }
 
 /// The address of the `nop` right before F in a dword may be the one of data. It is code
 /// when an exact flow calls by that dword.
 #[test]
 fn who_calls_by_a_dword_the_bytes_before_the_function_leaves_the_list_open() {
-    let image = |opcode: u8, named: bool| {
+    let image = |opcode: &[u8], named: bool| {
         let mut pe = image();
         fence(&mut pe);
         pe.code(F - 2, &[0xc3, 0x90]);
         point(&mut pe, F - 1);
-        put(&mut pe, 0x1800, &[&[0xff, opcode], &BY_POINTER[2..]]);
+        put(&mut pe, 0x1800, &[opcode, &BY_POINTER[2..]]);
         pe.relocations.push(0x1802);
         if named {
             pe.export("@Unit@By$qqrv", 0x1800);
         }
         pe
     };
-    let edges = open(&image(0x15, true).build(), OpenCause::EnteredBefore);
+    let edges = open(
+        &image(&[0xff, 0x15], true).build(),
+        OpenCause::EnteredBefore,
+    );
     assert_eq!(edges, [CALLED]);
-    // No flow has the instruction, and `push [dword]` only reads the address.
-    closed(&image(0x15, false), &[CALLED]);
-    closed(&image(0x35, true), &[CALLED]);
+    // `push [dword]; ret` goes there too, and `mov ecx, [dword]; ret` only reads the address.
+    let edges = open(
+        &image(&[0xff, 0x35], true).build(),
+        OpenCause::EnteredBefore,
+    );
+    assert_eq!(edges, [CALLED]);
+    closed(&image(&[0x8b, 0x0d], true), &[CALLED]);
+    // No flow has the instruction.
+    closed(&image(&[0xff, 0x15], false), &[CALLED]);
 }
 
 /// The name of an export right before F may say that it is of data, and one with only an
@@ -1675,7 +1688,8 @@ fn a_jump_into_the_middle_of_a_caller_leaves_the_list_open() {
                     at,
                     &[&[0x74, 2, 0xff, 0xe1][..], &past(at + 9)].concat(),
                 );
-                closed(&pe, &[CALLED]);
+                let edges = open(&pe.build(), OpenCause::InsideJumped);
+                assert_eq!(edges, [CALLED], "{at:x} {opcode:x?}");
             }
         }
     }
@@ -2062,10 +2076,10 @@ fn a_closed_list_does_not_show_what_it_supposes() {
         same(&pe.build());
     }
 
-    // `indexed-owners`. A function from afar jumps to code that falls into F, from
-    // farther than is looked at.
+    // `mov edx, F - 71; dec edx; jmp edx`, to code that falls into F.
     let mut pe = image();
-    put(&mut pe, H, &[&other, &branch(&[0xe9], H + 5, F - 72)]);
+    let address = [&[0xba][..], &(BASE as u32 + F - 71).to_le_bytes()].concat();
+    put(&mut pe, H, &[&other, &address, &[0x4a, 0xff, 0xe2]]);
     pe.export("@Unit@H$qqrv", H);
     for at in [0x1180, 0x1188, 0x1190, 0x1198] {
         pe.code(at, &[0xc3])
@@ -2073,6 +2087,11 @@ fn a_closed_list_does_not_show_what_it_supposes() {
     }
     pe.code(F - 72, &[0x90; 72]);
     same(&pe.build());
+    // The second search finds a jump there, however far it is.
+    put(&mut pe, H, &[&other, &branch(&[0xe9], H + 5, F - 72)]);
+    assert_eq!(open(&pe.build(), OpenCause::EnteredBefore), [CALLED]);
+
+    // `indexed-owners`.
     // Code after F, which goes back to its start, jumps past it. No flow has
     // that code until it has a name.
     let mut pe = image();
@@ -2232,9 +2251,9 @@ fn the_costs_of_the_callers() {
         found.push(costs(&data, Some(limits), &[None, f, f]));
     }
     let expected: [&[[u64; 3]]; 5] = [
-        &[[24719, 48, 0], [9669, 46613, 776], [2, 0, 0], [9, 64, 0]],
+        &[[24719, 48, 0], [22540, 49205, 776], [2, 0, 0], [9, 64, 0]],
         &[[32980, 48, 0]],
-        &[[24752, 144, 0], [7684, 50724, 800]],
+        &[[24752, 144, 0], [17043, 53140, 800]],
         &[[24672, 48, 0], [134, 32075, 49], [2, 0, 0]],
         &[[24672, 48, 0], [130, 32011, 45], [71, 0, 25]],
     ];

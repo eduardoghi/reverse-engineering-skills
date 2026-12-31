@@ -762,7 +762,8 @@ fn a_map_pays_one_pass_over_the_open_references_of_its_flow() {
         let none = work(entries, 0);
         for calls in [10, 60] {
             let more = work(entries, calls) - none - u64::from(calls);
-            assert!(more <= 8, "{entries} {calls}: {more}");
+            // The search for other ways in looks once at each address near a cell.
+            assert!(more <= 8 + u64::from(calls), "{entries} {calls}: {more}");
         }
     }
 }

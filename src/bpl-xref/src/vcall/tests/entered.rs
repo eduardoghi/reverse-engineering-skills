@@ -401,6 +401,91 @@ fn a_branch_to_the_padding_before_a_part_denies_the_call() {
     assert!(text.contains(&step), "{text}");
 }
 
+/// `test edx, edx; je +2; jmp ecx`, which leaves a flow open.
+const OPEN: Code<'_> = Bytes(&[0x85, 0xd2, 0x74, 2, 0xff, 0xe1]);
+
+/// Who goes farther back than the padding that is looked through, or gets there only past a call
+/// of a flow that is not exact, is found by the second search.
+#[test]
+fn who_runs_into_a_part_from_far_before_it_denies_the_call() {
+    let nops = [0x90; 100];
+    let mut stops = nops;
+    stops[50] = 0xc3;
+    for (name, between, before, calls, expected) in [
+        ("a jump", nops, &[][..], false, DENIED),
+        ("a jump that nothing runs", nops, &[RET], false, DOUBTED),
+        ("past a call", nops, &[OPEN], true, DENIED),
+        (
+            "past a call that nothing runs",
+            nops,
+            &[RET, OPEN],
+            true,
+            DOUBTED,
+        ),
+        ("a return on the way", stops, &[], false, DOUBTED),
+    ] {
+        let mut app = App::new();
+        let site = parted(&mut app, &between);
+        let (called, _) = app.function(&[RET]);
+        let mut code = before.to_vec();
+        if calls {
+            code.push(Call(called));
+        }
+        code.push(Jump(site - 5 - 100));
+        app.function(&code);
+        assert_eq!(seen(&app, [site; 2]), [expected; 2], "{name}");
+    }
+}
+
+/// One of two branches runs, and only the call that it leads to falls.
+#[test]
+fn a_branch_that_nothing_runs_is_only_told_beside_one_that_runs() {
+    let mut app = App::new();
+    let sites = twice(&mut app);
+    let (called, _) = app.function(&[RET]);
+    app.function(&[OPEN, Call(called), Jump(sites[1])]);
+    app.function(&[RET, OPEN, Call(called), Jump(sites[0])]);
+    assert_eq!(each(&app, sites), [DOUBTED, DENIED]);
+}
+
+/// The limit of one search leaves the answer with its level, and names itself and the owners.
+#[test]
+fn a_search_that_does_not_end_leaves_the_level_and_is_told() {
+    let mut app = App::new();
+    let site = parted(&mut app, &[0x90; 120]);
+    let file = app.package.build();
+    let run = |flow_work: u64| {
+        let mut limits = CfgLimits::for_budget(&Budget::default(), 1 << 20);
+        limits.flow_work = flow_work;
+        let options = VcallOptions {
+            session_limits: Some(limits),
+            ..VcallOptions::default()
+        };
+        let run = ask(&[&file], &[site], &options);
+        let answer = run.answers.into_iter().next().unwrap().unwrap();
+        assert_eq!(answer.level, "conditional", "{flow_work}");
+        assert!(answer.assumed.contains(&"indexed-owners"), "{flow_work}");
+        let cut = run.report.unentered;
+        assert!(
+            cut.quotas
+                .iter()
+                .all(|cut| cut.0 == Exhaustion::Cfg(CfgResource::FlowWork))
+        );
+        cut.sites == 1
+    };
+    // More than the padding that is looked through has the name in any case.
+    let (mut less, mut enough) = (3_000, 1 << 20);
+    assert!(run(less) && !run(enough));
+    while enough - less > 1 {
+        let middle = less.midpoint(enough);
+        match run(middle) {
+            true => less = middle,
+            false => enough = middle,
+        }
+    }
+    assert!(!run(enough) && run(enough - 1));
+}
+
 /// Bytes that read as a branch to the function, in no examined flow, may be one.
 #[test]
 fn the_bytes_of_a_branch_are_told() {

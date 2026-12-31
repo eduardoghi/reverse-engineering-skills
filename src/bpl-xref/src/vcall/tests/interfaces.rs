@@ -856,7 +856,11 @@ fn two_parameters(modifiers: &str) -> (Vec<u8>, [u32; 2]) {
 /// interface of the first `interfaces` sites, which the second one lacks.
 fn take_nothing<const N: usize>(files: [(Vec<u8>, [u32; N]); 2], interfaces: usize) {
     let _rest = crate::vcall::entered::Skipped::new();
-    let options = VcallOptions::default();
+    // The limits of the session are far, so that only the one of the run ends the work.
+    let options = VcallOptions {
+        session_limits: Some(CfgLimits::for_budget(&Budget::default(), 32 << 20)),
+        ..VcallOptions::default()
+    };
     let run = |view: &PeView<'_>, sites: &[u32; N], limits| {
         let sites = sites.map(|site| Va(site.into()));
         let mut budget = Budget::new(limits);

@@ -202,7 +202,7 @@ fn left_open(
         WayKind::Pointed => cut,
         WayKind::Jumped if way.doubt == Some(Doubt::Inside) => way.cut.or(cut),
         WayKind::Called | WayKind::Jumped => way.cut,
-        WayKind::Named | WayKind::Loader => None,
+        WayKind::Named | WayKind::Loader | WayKind::Started => None,
     };
     Ok((found.iter().filter(|way| goes_in(way))).find_map(left))
 }
