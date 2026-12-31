@@ -615,9 +615,9 @@ impl<'a> Lot<'a> {
     /// there does after a call. The answer that supposes the one supposes the other. EBP rests on
     /// `ebp-handler` once a handler comes back, and that takes no write away from a record outside.
     ///
-    /// A write by an index of a known range changes a record that has all the places where it may go. One
-    /// that may also go out of the record tells nothing of it, as an index that the program keeps in
-    /// its array. One by the record that `fs:[0]` has on some of the paths is over each of them.
+    /// A write by an index of a known range changes the records that have, together, all the places where
+    /// it may go. One that may also go out of them tells nothing, as an index that the program keeps
+    /// in its array. One by the record that `fs:[0]` has on some of the paths is over each of them.
     #[allow(clippy::too_many_arguments)]
     fn see(
         &mut self,
@@ -663,17 +663,16 @@ impl<'a> Lot<'a> {
             if let Some((low, high, under)) = spread(state, mem) {
                 let size = high - low + size;
                 let places = linked.records & self.places(Asks::Shared(under), there);
-                let whole = self.records.iter().enumerate().filter(|(_, record)| {
-                    let at = record.at;
-                    at.is_some_and(|at| at <= low && low + size <= at + END)
-                });
-                let whole = whole.fold(0, |all, (index, _)| all | 1 << index);
-                let write = Write {
-                    at: low,
-                    size,
-                    value: None,
-                };
-                self.over(write, places & whole, under);
+                let count = self.records.len();
+                pay((count * count) as u64)?;
+                if low + size <= self.end(places, low) {
+                    let write = Write {
+                        at: low,
+                        size,
+                        value: None,
+                    };
+                    self.over(write, places, under);
+                }
                 return Ok(());
             }
             let Some(base) = state.regs.get(usize::from(mem.base)).filter(|_| plain) else {
@@ -709,6 +708,22 @@ impl<'a> Lot<'a> {
             self.edi = Some((at + size, asks));
         }
         self.write(code, state, Write { at, size, value }, linked, asks, pay)
+    }
+
+    /// Where the bytes from `low` on stop being of one of the records `places`, which may follow each
+    /// other.
+    fn end(&self, places: u64, low: i64) -> i64 {
+        let mut end = low;
+        let after = |end: i64| {
+            self.records.iter().enumerate().find_map(|(index, record)| {
+                let at = record.at.filter(|_| places & 1 << index != 0)?;
+                (at <= end && end < at + END).then_some(at + END)
+            })
+        };
+        while let Some(next) = after(end) {
+            end = next;
+        }
+        end
     }
 
     /// ESP where the dataflow does not know it. How far it is from the last record is certain,

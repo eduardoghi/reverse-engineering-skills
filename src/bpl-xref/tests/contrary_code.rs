@@ -413,6 +413,56 @@ fn two(inside: &[u8], caught: &[u8], after: &[u8]) -> Code {
     })
 }
 
+/// A write by an index changes one of two records that follow each other when each place where it may
+/// go is of one of them. A place between them that is of none leaves both as they were.
+#[test]
+fn a_write_at_one_of_many_places_changes_one_of_two_records() {
+    // and ecx, 3; mov [esp+4*ecx+at], eax
+    let write = |at: u8| [0x83, 0xe1, 3, 0x89, 0x44, 0x8c, at];
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
+    for at in [0, 4, 8] {
+        let answer = ask(&mut two(&write(at), &[0x90], &[]), "handled", EBP);
+        assert_eq!(answer.evidence(), replaced, "{at}");
+    }
+    for at in [0xfc, 12] {
+        let answer = ask(&mut two(&write(at), &[0x90], &[]), "handled", EBP);
+        assert!(frame(answer).is_some(), "{at}: {answer:?}");
+    }
+    // The inner one no longer counts after it is closed.
+    let closed = |mask: u8, at: u8| {
+        guarded(|code| {
+            opens_a_frame(code, "inner");
+            code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+            // sub esp, 12; and ebx, mask; mov [esp+4*ebx+at], eax; add esp, 12
+            code.put(&[0x83, 0xec, 12, 0x83, 0xe3, mask, 0x89, 0x44, 0x9c, at]);
+            code.put(&[0x83, 0xc4, 12]).short(0xeb, "between");
+            code.place("inner").jump("any").place("caught").put(&[0x90]);
+            code.place("between").put(&[0x90]);
+        })
+    };
+    let answer = ask(&mut closed(1, 12), "handled", EBP);
+    assert_eq!(answer.evidence(), replaced);
+    let answer = ask(&mut closed(3, 8), "handled", EBP);
+    assert!(frame(answer).is_some(), "{answer:?}");
+    let apart = |at: u8| {
+        guarded(|code| {
+            // push eax
+            code.put(&[0x50]);
+            opens_a_frame(code, "inner");
+            code.put(&write(at));
+            code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+            code.short(0xeb, "between");
+            code.place("inner").jump("any").place("caught");
+            // pop eax
+            code.place("between").put(&[0x58]);
+        })
+    };
+    for at in [4, 8] {
+        let answer = ask(&mut apart(at), "handled", EBP);
+        assert!(frame(answer).is_some(), "{at}: {answer:?}");
+    }
+}
+
 /// After the handler of the inner record, the frame rests on `ebp-handler`, and a write by it goes over
 /// the outer one. The link of the inner one is the only way to the handler of the outer one.
 #[test]
