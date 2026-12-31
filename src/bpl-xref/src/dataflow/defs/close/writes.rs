@@ -97,6 +97,9 @@ pub(crate) struct FirstDwords {
     added: u64,
     /// Whether ESP gets what another register than EBP has, which can be the object.
     moves_stack: bool,
+    /// Whether it gets what EBP has, and EBP what another one than ESP has.
+    by_frame: bool,
+    moves_frame: bool,
 }
 
 /// Some operations, in order.
@@ -117,7 +120,9 @@ impl Noted {
 
 impl FirstDwords {
     pub(crate) fn note(&mut self, at: u32, op: &Op) {
-        self.moves_stack |= moves_stack(op);
+        self.moves_stack |= gives(op, ESP).is_some_and(|from| from != EBP);
+        self.by_frame |= gives(op, ESP) == Some(EBP);
+        self.moves_frame |= gives(op, EBP).is_some_and(|from| from != ESP);
         if let Some((_, disp)) = addition(op) {
             self.added |= 1 << (disp.wrapping_neg() & 63);
         }
@@ -157,23 +162,37 @@ impl FirstDwords {
     }
 }
 
-/// Whether `op` leaves in ESP what another register than EBP has, with a number added or not.
-fn moves_stack(op: &Op) -> bool {
+/// The other register whose value `op` leaves in `to`, with a number added or not, or that has the
+/// address of what it loads there.
+fn gives(op: &Op, to: Gpr) -> Option<Gpr> {
     let from = match *op {
-        Op::Move {
-            dst: View { reg: ESP, .. },
-            src,
-        } => match src {
+        Op::Move { dst, src } if dst.reg == to => match src {
             Src::Reg(from) => from.reg,
             Src::Load(mem) => mem.base,
-            _ => return false,
+            _ => return None,
         },
-        Op::Lea { dst: ESP, base, .. } => base,
-        Op::Xchg { a, b } if a.reg == ESP => b.reg,
-        Op::Xchg { a, b } if b.reg == ESP => a.reg,
-        _ => return false,
+        Op::Lea { dst, base, .. } if dst == to => base,
+        Op::Xchg { a, b } if a.reg == to => b.reg,
+        Op::Xchg { a, b } if b.reg == to => a.reg,
+        Op::Leave if to == ESP => EBP,
+        _ => return None,
     };
-    u32::from(from) < PLACES && from != EBP && from != ESP
+    (u32::from(from) < PLACES && from != to).then_some(from)
+}
+
+/// How much more than EBP `op` leaves in ESP, but for a `mov`, which gives ESP the same definition.
+fn from_frame(op: &Op) -> Option<i32> {
+    match *op {
+        Op::Lea {
+            dst: ESP,
+            base: EBP,
+            index: NO_REG,
+            disp,
+            ..
+        } => Some(disp as i32),
+        Op::Leave => Some(4),
+        _ => None,
+    }
 }
 
 /// How much `op` adds to ESP, when that is all that it does to it.
@@ -1023,14 +1042,17 @@ impl Read<'_> {
 
     /// Whether a write by ESP can be in an object.
     fn moves_stack(&self) -> bool {
-        self.program.first_dwords.moves_stack
+        let noted = &self.program.first_dwords;
+        noted.moves_stack || noted.by_frame && noted.moves_frame
     }
 
     /// The registers that `op` reads, with ESP when a write by it can be in an object. The second
     /// ones have the index of a write in the place of its base, when it can be the base.
     pub(super) fn regs_of(&self, op: &Op) -> [Option<[Gpr; 2]>; 2] {
         let first = match *op {
-            _ if !self.moves_stack() || stack_step(op).is_none() => reads_of(op),
+            _ if !self.moves_stack() => reads_of(op),
+            _ if from_frame(op).is_some() => Some([EBP; 2]),
+            _ if stack_step(op).is_none() => reads_of(op),
             Op::Push {
                 src: Some(Src::Reg(from)),
                 ..
@@ -1071,7 +1093,7 @@ impl Read<'_> {
                 break;
             };
             let what = &self.program.ops[op];
-            let Some(step) = stack_step(what) else {
+            let Some(step) = stack_step(what).or_else(|| from_frame(what)) else {
                 break;
             };
             if matches!(what, Op::Push { .. } | Op::PushAll { .. })

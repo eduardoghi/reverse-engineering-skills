@@ -917,6 +917,28 @@ fn a_push_in_the_object_denies_its_class() {
             [&first[..], &last].concat()
         });
     }
+    let by_frame: [(&str, &'static [u8]); 5] = [
+        // mov ebp, eax; lea esp, [ebp+4]
+        ("lea from EBP", &[0x8b, 0xe8, 0x8d, 0x65, 4]),
+        // mov ebp, eax; leave
+        ("leave", &[0x8b, 0xe8, 0xc9]),
+        // lea ebp, [eax+4]; mov esp, ebp
+        ("mov from EBP", &[0x8d, 0x68, 4, 0x8b, 0xe5]),
+        // lea ebp, [eax+8]; lea esp, [ebp-4]
+        ("lea twice", &[0x8d, 0x68, 8, 0x8d, 0x65, 0xfc]),
+        // lea ebp, [eax+4]; xchg esp, ebp
+        ("xchg with EBP", &[0x8d, 0x68, 4, 0x87, 0xe5]),
+    ];
+    for (name, way) in by_frame {
+        let made = |cells: &Cells, table: usize| {
+            // push ebp; mov ecx, esp; and at the end mov esp, ecx; pop ebp after the call
+            let first = [Bytes(&[0x55, 0x8b, 0xcc]), Bytes(way), push(cells, table)];
+            let last = [Bytes(&[0x8b, 0xe1]), TABLE, BY_EDX, Bytes(&[0x5d]), RET];
+            [&first[..], &last].concat()
+        };
+        assert_denied(name, |cells| made(cells, 2));
+        assert_kept(name, &["declared-types"], &[0, 1], |cells| made(cells, 0));
+    }
     assert_denied("after a call", |cells| {
         // push ebx; mov ebx, eax; call; mov ecx, esp; mov esp, ebx; add esp, 4; push address;
         // mov esp, ecx; mov eax, ebx; the call by the table; pop ebx
