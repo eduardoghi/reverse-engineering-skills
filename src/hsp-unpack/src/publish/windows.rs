@@ -37,7 +37,6 @@ const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
 const FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const DELETE: u32 = 0x0001_0000;
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -129,9 +128,11 @@ impl Folder {
             check_is_file(&fs::metadata(&path)?)?;
         }
         // Without sharing, Windows refuses a file that is open, as the input is, and as a program
-        // that runs. Whoever can't read it, write to it and delete it doesn't replace it either.
+        // that runs. Whoever can't write to it and delete it doesn't replace it either. Reading isn't
+        // asked for, since only a named stream is read, and an antivirus can scan all of a file
+        // before it lets one open it to read.
         let file = OpenOptions::new()
-            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .access_mode(GENERIC_WRITE | DELETE)
             .share_mode(0)
             .custom_flags(FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
@@ -1711,5 +1712,55 @@ mod tests {
         assert_eq!(text_of(&old), "old");
         assert_eq!(sddl(&old), before);
         assert_eq!(names(&scratch.out), ["old", "own"]);
+    }
+
+    #[test]
+    fn a_file_that_the_account_may_write_and_not_read_is_replaced_and_stays_unreadable() {
+        if !accounts::are_allowed() {
+            return;
+        }
+        let scratch = Scratch::shared("unread");
+        let writer = account("unread");
+        let grant = format!("{}:(OI)(CI)M", writer.name());
+        icacls(&scratch.out, &["/grant"], &[&grant]);
+        let [plain, streamed] = ["plain", "streamed"].map(|name| {
+            let path = scratch.out.join(name);
+            writer.run(|| fs::write(&path, "old")).unwrap().unwrap();
+            path
+        });
+        let mut stream = streamed.clone().into_os_string();
+        stream.push(":kept");
+        fs::write(&stream, "stream").unwrap();
+        let own = format!("{}:(W,D,RC,RA)", writer.name());
+        for path in [&plain, &streamed] {
+            let grants = ["*S-1-5-32-544:F", &own];
+            icacls(path, &["/inheritance:r", "/grant:r"], &grants);
+            assert_eq!(try_to_read(&writer, path), Err(Some(5)));
+        }
+        let before = [&plain, &streamed].map(|path| sddl(path));
+        let done = writer.run(|| {
+            let mut tried = None;
+            let done = scratch.publish_with("plain", |mut file| {
+                let found = File::open(&temporary_files(&scratch.out)[0]);
+                tried = Some(found.map(drop).map_err(|error| error.raw_os_error()));
+                file.write_all(b"new")
+            });
+            // Its streams can't be copied without reading them.
+            (done, tried, scratch.publish("streamed", "new"))
+        });
+        let (done, tried, refused) = done.unwrap();
+        done.unwrap();
+        assert_eq!(
+            tried,
+            Some(Err(Some(5))),
+            "while the new content is written"
+        );
+        let message = error(refused);
+        assert!(message.contains("named streams"), "{message}");
+        assert_eq!([text_of(&plain), text_of(&streamed)], ["new", "old"]);
+        assert_eq!(fs::read_to_string(&stream).unwrap(), "stream");
+        assert_eq!([&plain, &streamed].map(|path| sddl(path)), before);
+        assert_eq!(try_to_read(&writer, &plain), Err(Some(5)));
+        assert_eq!(names(&scratch.out), ["plain", "streamed"]);
     }
 }
