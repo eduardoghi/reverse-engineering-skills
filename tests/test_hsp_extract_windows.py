@@ -36,7 +36,7 @@ if os.name == "nt":
     import msvcrt
     from ctypes import wintypes
 
-    from test_hsp_extract import CREATED, WindowsFiles
+    from test_hsp_extract import CREATED, FOLDER_AUDIT, WindowsFiles
 
     DISPOSABLE = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     LIMIT = 60  # seconds, only so that a test that goes wrong doesn't hang
@@ -399,6 +399,25 @@ if os.name == "nt":
                     self.assertEqual(file.read_bytes(), NEW)
                     self.assertEqual(metadata(file), before)
                     self.assert_no_leftover(folder)
+
+        def test_folder_that_denies_changing_lists_and_has_its_files_audited_takes_the_new_file(self):
+            # The new file gets the audit entries of the folder, which the old one lacks, and its list can't be changed.
+            self.audit(self.out, FOLDER_AUDIT)
+            self.command("icacls", str(self.out), "/grant", "*S-1-3-4:(OI)(CI)F")
+            self.command("icacls", str(self.out), "/deny", "*S-1-1-0:(OI)(CI)(WDAC)")
+            self.file.write_bytes(OLD)
+            self.audit(self.file, "S:P")
+            self.assertNotIn("(AU;", self.audited(self.file))
+            self.assertFalse(self.security(self.file).auditable)
+            before = metadata(self.file)
+            code, _, err = self.finish(self.start())
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.file.read_bytes(), NEW)
+            self.assertIn("(AU;ID", self.audited(self.file))
+            after = metadata(self.file)
+            self.assertEqual(after[0].partition("S:")[0], before[0].partition("S:")[0])
+            self.assertEqual(after[1:], before[1:])
+            self.assert_no_leftover()
 
         def test_folder_that_denies_changing_lists_is_refused_when_it_gives_another_list(self):
             # Windows takes no descriptor for a new file there, so it can only have what the folder gives.
