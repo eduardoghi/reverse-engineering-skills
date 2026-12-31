@@ -184,7 +184,7 @@ fn the_class_of_the_object_gives_the_targets() {
     assert_eq!(seen.rows, [made.row(0), made.row(1)]);
     let text = made.text(false);
     for line in [
-        "; assumes declared-types\n",
+        "; assumes declared-types, known-addresses\n",
         "    object: TShape or a class below it\n      edx is loaded from [eax] at 0x",
         &format!("      eax is the eax that the function received, by the name {NAME}\n"),
         "    targets at offset 0x4: 2 addresses, 2 classes; more may exist (exported)\n",
@@ -303,15 +303,15 @@ fn a_list_that_nothing_opens_says_so() {
     assert!(json.contains("]],\n  \"open\": []"), "{json}");
 }
 
-/// The class of a reference that the code loads needs no supposition.
+/// The class of a reference that the code loads supposes nothing of its own.
 #[test]
-fn a_reference_of_a_class_is_proven() {
+fn a_reference_of_a_class_is_known() {
     let made = shapes(Kind::default(), |cells| {
         // mov eax, [cell]; call [eax+4]
         vec![Address(EAX_CELL, cells.square), Site(&[0xff, 0x50, 4]), RET]
     });
     let seen = made.answer(&VcallOptions::default());
-    assert_eq!((seen.level, seen.form), ("proven", "class-reference"));
+    assert_eq!((seen.level, seen.form), ("conditional", "class-reference"));
     assert!(seen.assumed.is_empty() && seen.missing.is_empty());
     assert_eq!(seen.rows, [made.row(1)]);
     let text = made.text(false);
@@ -347,10 +347,10 @@ fn the_slot_of_an_exact_class_needs_a_relocation() {
         let create = Call(cells.create);
         vec![Bytes(&[0xb2, 1]), class, create, TABLE, BY_EDX, RET]
     };
-    for (code, level) in [(reference, "proven"), (constructor, "conditional")] {
+    for code in [reference, constructor] {
         let mut made = shapes(Kind::default(), code);
         let before = made.answer(&VcallOptions::default());
-        assert_eq!((before.level, before.missing.len()), (level, 0));
+        assert_eq!((before.level, before.missing.len()), ("conditional", 0));
         assert!(made.text(false).contains(": TOther, exactly\n"));
         made.package.leave_unrelocated(made.other.vmt);
         assert_eq!(made.answer(&VcallOptions::default()), before);
@@ -479,7 +479,7 @@ fn a_type_that_may_be_wrong_gives_candidates_of_its_class() {
     assert_eq!(seen.rows, [made.row(0), made.row(1)]);
     let text = made.text(false);
     for line in [
-        "; assumes declared-types; missing instance-method\n",
+        "; assumes declared-types, known-addresses; missing instance-method\n",
         "    object: maybe TShape or a class below it\n",
         "    candidates of that class at offset 0x4: 2 addresses, 2 classes, and the call may \
          reach any of them or none; more may exist (exported)\n",
@@ -703,7 +703,7 @@ fn a_way_that_gives_nil_has_no_table() {
         })
     };
     let (seen, text) = made(4);
-    assert_eq!((seen.level, seen.rows.len()), ("proven", 1));
+    assert_eq!((seen.level, seen.rows.len()), ("conditional", 1));
     assert!(
         text.contains("    nil, so no call comes from here\n"),
         "{text}"

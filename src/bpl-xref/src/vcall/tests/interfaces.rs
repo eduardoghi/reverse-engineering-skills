@@ -671,7 +671,7 @@ fn a_quota_in_the_interfaces_leaves_every_first_answer() {
     let mut free = Budget::default();
     let view = PeView::parse(&file, &mut free).unwrap();
     let free = free.limits();
-    let accepted = refusing(&["known-addresses", "called-start"]).accepted;
+    let accepted = refusing(&["indexed-owners", "called-start"]).accepted;
     for json in [false, true] {
         let run = |limits, accepted| {
             let mut budget = Budget::new(limits);
@@ -699,7 +699,7 @@ fn a_quota_in_the_interfaces_leaves_every_first_answer() {
             "{}",
             whole[1].0
         );
-        let refused = refusing(&["known-addresses", "called-start", "declared-types"]).accepted;
+        let refused = refusing(&["indexed-owners", "called-start", "declared-types"]).accepted;
         let (first, _, before) = run(free, refused);
         assert_eq!(whole[2], first[2]);
         for (all, refused, by_work) in [
@@ -743,7 +743,7 @@ fn the_types_are_read_once_for_every_call() {
         work_of(
             &file,
             &sites,
-            &refusing(&["known-addresses", "called-start"]),
+            &refusing(&["indexed-owners", "called-start"]),
         )
     };
     // One more call costs the same whatever was read before it, but for the
@@ -1415,7 +1415,7 @@ fn the_costs_of_the_interfaces() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [18_634, 60_442]
+        [18_672, 60_442]
     );
 }
 
@@ -1436,7 +1436,7 @@ fn the_costs_of_the_objects_of_constructors() {
     });
     assert_eq!(
         [with[0] - without[0], with[1] - without[1]],
-        [84_532, 56_162]
+        [84_836, 56_162]
     );
 }
 

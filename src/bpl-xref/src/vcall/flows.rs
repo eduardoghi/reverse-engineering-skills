@@ -13,13 +13,17 @@ use crate::cfg::search_work;
 use crate::dataflow::{Definitions, EAX, HypothesisSet, Origin, Reaching};
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
-use crate::program::ProgramSet;
+use crate::program::{ProgramSet, Supposition};
 use crate::types::{
     Declaration, MissingSet, ObjectReader, Passed, Source, Sources, Type, TypeAnswer, TypeEvidence,
     Unknown,
 };
 use crate::values::{AskedValue, DefEvidence, DefinitionQuery, Refusal, TraceReader, Traced};
 use crate::{Budget, Error, Result, Va};
+
+/// What all that a flow says of a register rests on, since that is for who
+/// enters at the start of the function and goes through it by its instructions.
+const ENTERED: ProgramSet = ProgramSet::of(Supposition::KnownAddresses);
 
 /// What a fact of the flow rests on.
 #[derive(Clone, Copy, Default)]
@@ -295,7 +299,7 @@ fn defined(
         rests: Rests {
             assumed: Assumptions {
                 values: asked.read.values,
-                program: asked.program,
+                program: asked.program.union(ENTERED),
             },
             reach: asked.reach,
         },
@@ -316,7 +320,7 @@ fn typed(answer: &TypeAnswer) -> Option<Typed> {
         rests: Rests {
             assumed: Assumptions {
                 values: basis.values,
-                program: basis.program,
+                program: basis.program.union(ENTERED),
             },
             reach: basis.reach,
         },
@@ -348,11 +352,16 @@ mod tests {
         let Register::Defined { rests, .. } = defined(&asked, None, (0, 0), None) else {
             panic!()
         };
-        assert_eq!(rests.assumed, Assumptions { values, program });
+        let entered = program.union(ENTERED);
+        let all = Assumptions {
+            values,
+            program: entered,
+        };
+        assert_eq!(rests.assumed, all);
         assert_eq!(rests.reach, reach);
         let refused = rests.refused(Assumptions::NONE);
         assert_eq!(refused.values, values.union(reach));
-        assert_eq!(refused.program, program);
+        assert_eq!(refused.program, entered);
         assert!(rests.refused(Assumptions::ALL).is_empty());
         for both in [rests.union(Rests::default()), Rests::default().union(rests)] {
             assert_eq!((both.assumed, both.reach), (rests.assumed, reach));

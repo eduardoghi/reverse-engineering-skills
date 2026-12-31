@@ -25,6 +25,7 @@ mod variables;
 struct Seen {
     level: &'static str,
     form: &'static str,
+    /// Without `known-addresses`, which every answer with targets has ([`ask_within`]).
     assumed: Vec<&'static str>,
     missing: Vec<&'static str>,
     reach: bool,
@@ -65,10 +66,13 @@ fn ask_within(files: &[&[u8]], sites: &[u32], options: &VcallOptions, budget: &m
             };
             let answer = Answer::of(traced, lists, at, facts);
             let rows = answer.lists.iter().flat_map(|list| lists.rows(list));
+            let known = |name: &&str| *name == "known-addresses";
+            let entered = answer.assumed.names().any(|name| known(&name));
+            assert!(entered || !answer.level.has_targets());
             Ok(Seen {
                 level: answer.level.as_str(),
                 form: facts.form.as_str(),
-                assumed: answer.assumed.names().collect(),
+                assumed: answer.assumed.names().filter(|name| !known(name)).collect(),
                 missing: answer.lacks.names().collect(),
                 reach: !facts.reach.is_empty(),
                 function: facts.function.map(|function| function.start),
@@ -233,7 +237,7 @@ fn the_form_of_a_call_says_what_its_answer_is() {
             "the VMT of a class",
             vec![Address(0xba, leaf), BY_EDX, RET],
             "class-table",
-            "proven",
+            "conditional",
             vec![],
             of_leaf.clone(),
         ),
@@ -249,7 +253,7 @@ fn the_form_of_a_call_says_what_its_answer_is() {
                 RET,
             ],
             "class-table",
-            "proven",
+            "conditional",
             vec![],
             [of_base.clone(), of_leaf.clone()].concat(),
         ),
@@ -268,7 +272,7 @@ fn the_form_of_a_call_says_what_its_answer_is() {
                 RET,
             ],
             "class-table",
-            "proven",
+            "conditional",
             vec![],
             [of_base, of_leaf.clone()].concat(),
         ),
@@ -284,7 +288,7 @@ fn the_form_of_a_call_says_what_its_answer_is() {
                 RET,
             ],
             "class-table",
-            "proven",
+            "conditional",
             vec![],
             of_leaf.clone(),
         ),
@@ -293,7 +297,7 @@ fn the_form_of_a_call_says_what_its_answer_is() {
             // mov ecx, leaf; mov edx, ecx
             vec![Address(0xb9, leaf), Bytes(&[0x8b, 0xd1]), BY_EDX, RET],
             "class-table",
-            "proven",
+            "conditional",
             vec![],
             of_leaf.clone(),
         ),
@@ -301,7 +305,7 @@ fn the_form_of_a_call_says_what_its_answer_is() {
             "a VMT in eax",
             vec![Address(0xb8, leaf), Site(&[0xff, 0x50, 4]), RET],
             "class-table",
-            "proven",
+            "conditional",
             vec![],
             of_leaf.clone(),
         ),
@@ -545,7 +549,7 @@ fn a_site_without_a_call_has_an_error_and_the_others_their_answers() {
     ];
     for (answer, error) in answers.iter().zip(errors) {
         match answer {
-            Ok(seen) => assert_eq!((seen.level, error), ("proven", "")),
+            Ok(seen) => assert_eq!((seen.level, error), ("conditional", "")),
             Err(text) => assert!(!error.is_empty() && text.starts_with(error), "{text}"),
         }
     }
@@ -615,7 +619,7 @@ fn a_refused_assumption_lowers_the_answer_that_rests_on_it() {
         assert_eq!((reach.level, reach.missing), ("unknown", vec!["returns"]));
         let others: Vec<_> = Assumptions::ALL
             .names()
-            .filter(|&other| other != name && other != "returns")
+            .filter(|other| ![name, "returns", "known-addresses"].contains(other))
             .collect();
         assert_eq!(level(site, &refusing(&others)), all);
     }
@@ -633,9 +637,10 @@ fn a_refused_assumption_lowers_the_answer_that_rests_on_it() {
     assert_eq!((refused.level, refused.form), ("unknown", "unknown"));
     assert_eq!(refused.missing, ["abi-assumed"]);
 
-    let names: Vec<_> = Assumptions::ALL.names().collect();
+    let names = Assumptions::ALL.names();
+    let names: Vec<_> = names.filter(|&name| name != "known-addresses").collect();
     let all = level(plain, &VcallOptions::default());
-    assert_eq!(all.level, "proven");
+    assert_eq!(all.level, "conditional");
     assert_eq!(level(plain, &refusing(&names)), all);
 }
 
@@ -806,9 +811,11 @@ fn a_function_not_proven_the_only_one_is_said_beside_the_level() {
         file, start, site, ..
     } = entered(crate::locate::MAX_CANDIDATES);
     let seen = one(&[&file], site, &VcallOptions::default());
-    assert_eq!((seen.level, seen.missing), ("proven", vec![]));
+    assert_eq!((seen.level, seen.missing), ("conditional", vec![]));
     let text = written(&file, &[site], false);
-    let level = format!("    evidence: proven for executions that enter at 0x{start:08x}\n");
+    let level = format!(
+        "    evidence: conditional for executions that enter at 0x{start:08x}; assumes known-addresses\n"
+    );
     assert!(text.contains(&level), "{text}");
     let reached = format!(
         "    reached from 0x{start:08x}, not proven exclusive (the search left out starts before "
@@ -825,7 +832,7 @@ fn a_function_not_proven_the_only_one_is_said_beside_the_level() {
     let file = app.package.build();
     let text = written(&file, &[site], false);
     let owner = format!(
-        "    evidence: proven for executions that enter at 0x{start:08x}\n    function 0x{start:08x}\n"
+        "    evidence: conditional for executions that enter at 0x{start:08x}; assumes known-addresses\n    function 0x{start:08x}\n"
     );
     assert!(text.contains(&owner), "{text}");
     let json = written(&file, &[site], true);
@@ -1113,7 +1120,7 @@ fn the_work_of_the_budget_may_end_in_any_part() {
             ..free.limits()
         });
         // What is read after the last answer has tests of its own.
-        let options = refusing(&["known-addresses", "called-start"]);
+        let options = refusing(&["indexed-owners", "called-start"]);
         let answers = solve(
             &views,
             &sites,
@@ -1192,13 +1199,15 @@ fn the_text_and_the_json_show_every_assumption() {
     ]);
     let file = app.package.build();
     let text = written(&file, &[site], false);
-    assert!(text.contains(" and pass calls that may not return (returns); assumes abi-assumed\n"));
+    assert!(text.contains(
+        " and pass calls that may not return (returns); assumes abi-assumed, known-addresses\n"
+    ));
     let json = written(&file, &[site], true);
     for line in [
         "\"evidence\": \"conditional\"",
         "\"targets\": [\n",
         "\"candidates\": []",
-        "\"assumptions\": [\"abi-assumed\"]",
+        "\"assumptions\": [\"abi-assumed\", \"known-addresses\"]",
         "\"missing\": []",
         "\"reach\": [\"returns\"]",
     ] {
@@ -1591,10 +1600,10 @@ fn the_report_counts_the_sites_of_each_quota() {
 #[test]
 fn a_number_without_a_relocation_is_no_vmt() {
     for (fixed, damaged, relocated, level) in [
-        (false, false, [true, true], "proven"),
+        (false, false, [true, true], "conditional"),
         (false, false, [true, false], "unknown"),
         (false, false, [false, true], "unknown"),
-        (true, false, [false, false], "proven"),
+        (true, false, [false, false], "conditional"),
         (false, true, [true, true], "unknown"),
     ] {
         let mut app = App::new();
@@ -1623,7 +1632,7 @@ fn a_number_without_a_relocation_is_no_vmt() {
         let file = app.package.build();
         let seen = one(&[&file], site, &VcallOptions::default());
         assert_eq!(seen.level, level, "{fixed} {damaged} {relocated:?}");
-        assert_eq!(seen.rows.len(), usize::from(level == "proven"));
+        assert_eq!(seen.rows.len(), usize::from(level == "conditional"));
     }
 }
 
@@ -1634,16 +1643,16 @@ fn a_number_without_a_relocation_is_no_vmt() {
 fn an_unsound_relocation_table_proves_no_vmt() {
     type Change = fn(&mut Package, u32);
     let changes: [(Change, &str); 9] = [
-        (|_, _| {}, "proven"),
+        (|_, _| {}, "conditional"),
         (|app, at| app.relocate(at), "unknown"),
         (|app, at| app.relocate(at + 1), "unknown"),
         (|app, at| app.relocate(at + 3), "unknown"),
-        (|app, at| app.relocate(at + 4), "proven"),
+        (|app, at| app.relocate(at + 4), "conditional"),
         // IMAGE_REL_BASED_HIGH
         (|app, at| app.relocate_as(at, 1), "unknown"),
         (|app, at| app.relocate_as(at + 8, 1), "unknown"),
         // IMAGE_REL_BASED_ABSOLUTE, which is only padding
-        (|app, at| app.relocate_as(at, 0), "proven"),
+        (|app, at| app.relocate_as(at, 0), "conditional"),
         (|app, _| (app.fixed, app.unmarked) = (true, true), "unknown"),
     ];
     for (number, (change, level)) in changes.into_iter().enumerate() {
@@ -1654,7 +1663,11 @@ fn an_unsound_relocation_table_proves_no_vmt() {
         let file = app.package.build();
         let seen = one(&[&file], site, &VcallOptions::default());
         assert_eq!(seen.level, level, "{number}");
-        assert_eq!(seen.rows.len(), usize::from(level == "proven"), "{number}");
+        assert_eq!(
+            seen.rows.len(),
+            usize::from(level == "conditional"),
+            "{number}"
+        );
     }
 }
 
@@ -1665,14 +1678,14 @@ fn an_unsound_relocation_table_proves_no_vmt() {
 fn a_slot_without_a_relocation_has_no_proven_target() {
     let relocation = vec!["slot-relocation"];
     for (left, offset, fixed, level, missing) in [
-        (None, 4, false, "proven", vec![]),
+        (None, 4, false, "conditional", vec![]),
         (Some(4), 4, false, "candidate", relocation.clone()),
-        (Some(4), 0, false, "proven", vec![]),
-        (Some(0), 4, false, "proven", vec![]),
+        (Some(4), 0, false, "conditional", vec![]),
+        (Some(0), 4, false, "conditional", vec![]),
         (Some(0), 0, false, "candidate", relocation),
         (None, 0x40, false, "unknown", vec!["slot"]),
         (Some(4), 0x40, false, "unknown", vec!["slot"]),
-        (Some(4), 4, true, "proven", vec![]),
+        (Some(4), 4, true, "conditional", vec![]),
     ] {
         let mut app = App::new();
         let vmt = app.leaf.vmt;
@@ -1772,7 +1785,7 @@ fn a_slot_of_either_known_class_needs_a_relocation() {
         let file = app.package.build();
         let seen = one(&[&file], site, &VcallOptions::default());
         let (level, missing) = match base_left || leaf_left {
-            false => ("proven", vec![]),
+            false => ("conditional", vec![]),
             true => ("candidate", vec!["slot-relocation"]),
         };
         assert_eq!((seen.level, seen.missing), (level, missing), "{turn}");
@@ -1891,7 +1904,7 @@ fn a_call_in_a_function_refused_for_a_linked_frame_says_why() {
             assert_eq!((seen.level, seen.missing), ("unknown", vec!["exact-flow"]));
             assert!(seen.rows.is_empty(), "{text}");
         } else {
-            assert_eq!(seen.level, "proven", "{text}");
+            assert_eq!(seen.level, "conditional", "{text}");
         }
     }
 }
@@ -1998,7 +2011,7 @@ fn an_answer_inside_a_constructor_assumes_its_frame() {
     let file = app.package.build();
     let others: Vec<_> = Assumptions::ALL
         .names()
-        .filter(|&name| name != "constructor-frame")
+        .filter(|name| !["constructor-frame", "known-addresses"].contains(name))
         .collect();
     for ((start, site), level, rows) in asked {
         let seen = one(&[&file], site, &VcallOptions::default());
@@ -2012,8 +2025,11 @@ fn an_answer_inside_a_constructor_assumes_its_frame() {
         assert_eq!(without.missing, ["exact-flow"]);
         assert!(without.assumed.is_empty() && without.rows.is_empty());
         let assumed = [
-            (false, "assumes constructor-frame"),
-            (true, "\"assumptions\": [\"constructor-frame\"]"),
+            (false, "assumes constructor-frame, known-addresses"),
+            (
+                true,
+                "\"assumptions\": [\"constructor-frame\", \"known-addresses\"]",
+            ),
         ];
         for (json, line) in assumed {
             let text = written(&file, &[site], json);
@@ -2781,7 +2797,7 @@ fn the_costs_of_the_lists_of_a_query() {
                 used.work - before.work,
                 used.memory_bytes - before.memory_bytes,
             ];
-            assert_eq!(spent, [758_205, 47_225]);
+            assert_eq!(spent, [758_379, 47_225]);
             Ok(())
         },
     )

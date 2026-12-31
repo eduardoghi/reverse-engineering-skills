@@ -459,7 +459,7 @@ fn a_refused_declaration_takes_the_class_of_the_variable_away() {
     let seen = one(&[&file], site, &refusing(&["declared-types"]));
     assert!(is_without_a_type(&seen, &made));
     // What only the callers rest on takes nothing from it.
-    let seen = one(&[&file], site, &refusing(&["known-addresses"]));
+    let seen = one(&[&file], site, &refusing(&["indexed-owners"]));
     assert_eq!(seen.missing, ["variable-type"]);
     assert_eq!(seen.assumed, ["declared-types"]);
 }
@@ -491,12 +491,10 @@ fn a_variable_and_what_the_callers_pass_give_one_class() {
         let seen = one(&[&file], site, &VcallOptions::default());
         let text = written(&file, &[site], false);
         assert_eq!(seen.missing, ["variable-type"], "{text}");
-        let assumed = ["declared-types", "known-addresses", "indexed-owners"];
-        assert!(seen.assumed.iter().all(|name| assumed.contains(name)));
-        assert_eq!(seen.assumed.len(), 3, "{:?}", seen.assumed);
+        assert_eq!(seen.assumed, ["declared-types", "indexed-owners"]);
         let classes = &[SHAPE, SQUARE, OTHER][..2 + usize::from(mixed)];
         assert_eq!(seen.rows, made.rows(classes), "{text}");
-        for name in ["known-addresses", "indexed-owners", "declared-types"] {
+        for name in ["indexed-owners", "declared-types"] {
             let seen = one(&[&file], site, &refusing(&[name]));
             assert!(is_without_a_type(&seen, &made), "{name}");
         }
@@ -821,7 +819,7 @@ fn a_quota_in_the_uses_leaves_every_first_answer() {
     let view = PeView::parse(&file, &mut free).unwrap();
     let free = free.limits();
     // What is read after the uses has tests of its own.
-    let accepted = refusing(&["known-addresses", "called-start"]).accepted;
+    let accepted = refusing(&["indexed-owners", "called-start"]).accepted;
     for json in [false, true] {
         let run = |limits, accepted| {
             let mut budget = Budget::new(limits);
@@ -849,7 +847,7 @@ fn a_quota_in_the_uses_leaves_every_first_answer() {
             "{}",
             whole[1].0
         );
-        let refused = refusing(&["known-addresses", "called-start", "declared-types"]).accepted;
+        let refused = refusing(&["indexed-owners", "called-start", "declared-types"]).accepted;
         let (first, _, before) = run(free, refused);
         assert_ne!(whole[1], first[1]);
         assert_ne!(whole[0], first[0]);

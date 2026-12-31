@@ -152,7 +152,11 @@ fn a_limit_that_cuts_the_flow_is_told() {
         let run = ask_within(&[&file], &sites, &VcallOptions::default(), &mut enough());
         for answer in &run.answers[..2] {
             let seen = answer.as_ref().unwrap();
-            assert_eq!((seen.level, seen.form), ("proven", "class-table"), "{by:?}");
+            assert_eq!(
+                (seen.level, seen.form),
+                ("conditional", "class-table"),
+                "{by:?}"
+            );
         }
         let limit = Exhaustion::Cfg(by);
         for (answer, held) in run.answers[2..].iter().zip(held) {

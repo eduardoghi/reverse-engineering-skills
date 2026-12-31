@@ -78,14 +78,28 @@ listed! {
         /// links for a constructor is one of the function.
         StackBelowLocals = "stack-below-locals",
         /// Only the code of the executable sections runs, and it enters a
-        /// function, at its start or past it, only by a near direct branch
-        /// (`call`, `jmp`, one with a condition, `loop` or `jecxz`) or through a
-        /// relocated address. Code in a section of data or in the headers, a far
-        /// branch, `xbegin`, an address that is computed or that no relocation
-        /// shows, as one that `push` and `ret` go to, or one that code outside
-        /// the image finds by itself would enter it unseen. So would code that jumps
-        /// by a table of the function that it reads from an address out of the table,
-        /// as `jmp [table - 4 + eax*4]`.
+        /// function, at its start, past it or in the 64 bytes before it, only by
+        /// a near direct branch (`call`, `jmp`, one with a condition, `loop` or
+        /// `jecxz`), through a relocated address or by an address that the image
+        /// gives to who loads it, as an export, the entry point or a TLS
+        /// callback. Code in a section of data or in the headers, a far branch,
+        /// `xbegin`, an address that is computed or that no relocation shows, as
+        /// one that `push` and `ret` go to, or one that code outside the image
+        /// finds by itself would enter it unseen. So would code that jumps by a
+        /// table of the function that it reads from an address out of the table,
+        /// as `jmp [table - 4 + eax*4]`, code that begins inside an instruction,
+        /// one of the function too, more than 64 bytes before a part of the
+        /// function and runs from there into the part, and code that no flow
+        /// examines and that takes the `jmp` or the `ret` that guards the part
+        /// for bytes of another instruction. No handler goes on inside a function
+        /// after a fault or an exception, except where the flow of the function
+        /// shows, nor gives it back with anything changed in its registers, flags
+        /// or frame. A call gives the control back once, and only to the
+        /// instruction after it. A routine that by its name does not give the
+        /// control back does not. Nothing else that runs at the same time changes
+        /// the frame of a function. The code and the tables of the files do not
+        /// change while the program runs, and an object keeps the table that it
+        /// was created with.
         KnownAddresses = "known-addresses",
         /// No code outside of the examined flows runs into a function or into one
         /// of its callers, whether it falls into them, jumps past their start or

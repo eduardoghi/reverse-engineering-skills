@@ -438,8 +438,8 @@ fn the_costs_of_the_places_in_the_answers() {
     let (start, site) = made.unnamed(&hand);
     made.passes(made.app.leaf, start);
     let file = made.app.package.build();
-    let received = [&[][..], &["known-addresses"]].map(|names| costs(&file, site, names));
-    assert_eq!([place, both], [[8632, 27561], [9784, 31230]]);
+    let received = [&[][..], &["indexed-owners"]].map(|names| costs(&file, site, names));
+    assert_eq!([place, both], [[8670, 27561], [9822, 31230]]);
     assert_eq!(received, [[14452, 66110], [2560, 16245]]);
 }
 

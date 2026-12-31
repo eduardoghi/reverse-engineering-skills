@@ -664,7 +664,8 @@ given, and an interface is the identity that `InterfaceWorld` gives it. `vcall` 
 A `TypeAnswer` is a type with what it rests on, or the reason why there is none, and `level` puts it
 in one of five:
 
-- `Proven`, by the files and the code alone
+- `Proven`, by the files and the flow of the function alone. It says nothing of an execution of the
+  program, and who states one also supposes `known-addresses`, as `vcall` does
 - `Conditional`, proven under the hypotheses of the values, those of reaching the point, or the
   suppositions about the program that the answer lists
 - `Candidate`, which would be proven if what it lists as missing held
@@ -2404,18 +2405,32 @@ list is closed only when all of these hold.
 
 A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
 accept that. `known-addresses` is that only the code of the executable sections runs, and that it
-enters a function, at its start or past it, only by a near direct branch (`call`, `jmp`, one with a
-condition, `loop` or `jecxz`) or a relocated address. Code in a section of data or in the headers, a
-far branch, `xbegin` and an address that the code computes or that no relocation shows, as one that
-`push` and `ret` go to, are not looked for. Nor is a table of the function that another one reads
-from an address out of the table, as `jmp [table - 4 + eax*4]`. `indexed-owners` is that no code
-outside of the examined flows, which code that the index does not have never is, runs into the
-function or into one of its callers, whether it falls into them, jumps past their start or begins to
-decode inside an instruction. That instruction may be one of the function itself, as a `call` whose
-four bytes of distance have the ones of a `loop`. The flow of a start that only a call or a jump
-gives is not examined, so for an address that another flow holds it is one of those too. So is a
-jump of an examined flow that is not exact, unless it counts as certain above, and so is the running
-of such a flow into what comes after it.
+enters a function, at its start, past it or in the 64 bytes before it, only by a near direct branch
+(`call`, `jmp`, one with a condition, `loop` or `jecxz`), a relocated address or an address that the
+image gives to who loads it, as an export, the entry point or a TLS callback. Code in a section of
+data or in the headers, a far branch, `xbegin` and an address that the code computes or that no
+relocation shows, as one that `push` and `ret` go to, are not looked for. Nor is a table of the
+function that another one reads from an address out of the table, as `jmp [table - 4 + eax*4]`. Nor
+is code that begins inside an instruction, one of the function too, more than 64 bytes before a part
+of the function and runs from there into the part. Nor is code that no flow examines and that takes
+the `jmp` or the `ret` that guards the part for bytes of another instruction. It also has the
+conditions of what runs inside a function:
+
+- no handler goes on inside a function after a fault or an exception, except where the flow of the
+  function shows, nor gives it back with anything changed in its registers, flags or frame;
+- a call gives the control back once, and only to the instruction after it, and a routine that by
+  its name does not give the control back does not;
+- nothing else that runs at the same time changes the frame of a function;
+- the code and the tables of the files do not change while the program runs, and an object keeps
+  the table that it was created with.
+
+`indexed-owners` is that no code outside of the examined flows, which code that the index does not
+have never is, runs into the function or into one of its callers, whether it falls into them, jumps
+past their start or begins to decode inside an instruction. That instruction may be one of the
+function itself, as a `call` whose four bytes of distance have the ones of a `loop`. The flow of a
+start that only a call or a jump gives is not examined, so for an address that another flow holds it
+is one of those too. So is a jump of an examined flow that is not exact, unless it counts as certain
+above, and so is the running of such a flow into what comes after it.
 
 The reasons are looked for in that order, from the cheapest, and the first one ends the search, with
 the branches asked by lots of 128. So an open list has some callers, or none that were looked for. A
@@ -2672,12 +2687,14 @@ that offset (`vcall` module). The class of the object that the table was loaded 
 of `ObjectReader` (Objects of a function). Without a class the table may be of any class or
 interface of the files, so such a call has candidates and no target.
 
-- Each answer has one level. `proven` and `conditional` prove the class or the interface of the
-  object and list the targets that the files have, which may be none, the second under the
-  assumptions listed beside it. The call goes to one of them for sure only when `open` is empty.
-  `candidate` lists what the call may reach, and `incomplete` ran out of a quota before the answer.
-  `unknown` has no table to look at, or only tables without the slot, which are those of a known
-  class and of the ones below it in the files. The files may not have the table of the known class.
+- Each answer has one level. `conditional` proves the class or the interface of the object, under
+  the assumptions listed beside it, and lists the targets that the files have, which may be none.
+  `proven` would do that without an assumption, and no answer has it, since what a flow says of a
+  register always rests on `known-addresses` ([Callers](#callers)). The call goes to one of them for
+  sure only when `open` is empty. `candidate` lists what the call may reach, and `incomplete` ran out
+  of a quota before the answer. `unknown` has no table to look at, or only tables without the slot,
+  which are those of a known class and of the ones below it in the files. The files may not have the
+  table of the known class.
   It is also the level of an exact class whose slot does not hold the address of code.
 - The level speaks of the class and `open` of the list. An object of a class or of one below it can
   be of a class of another module when the class is exported, so the line of its targets ends
@@ -2801,7 +2818,8 @@ interface of the files, so such a call has candidates and no target.
     `exact-flow` ([Local dataflow](#local-dataflow));
   - `private-locals`, `upward-blocks`, `stack-below-locals` and `cleanup-bounds`, about what is kept
     in the frame ([Stack positions](#stack-positions));
-  - `known-addresses` and `indexed-owners`, about the callers of a function ([Callers](#callers));
+  - `known-addresses` and `indexed-owners`, about what enters a function and what runs inside it
+    ([Callers](#callers)). Every answer that has a value of a register rests on the first;
   - `called-start`, about the second examination, which is below;
   - the hypotheses of the values and of the reach, such as `abi-assumed` for `AbiAssumed` ([Local
     dataflow](#local-dataflow)).
@@ -2827,9 +2845,9 @@ interface of the files, so such a call has candidates and no target.
   dataflow lost can only narrow an answer, so they are read once every site of the run has its
   answer, in the same order. When a quota ends there, or
   before it, the answers that they could still narrow stay as they are, each one says that not all of
-  it was read, and the exit status is 2. `--without known-addresses` and `--without indexed-owners`
-  leave the callers out, `--without declared-types` leaves out the calls that use a variable, and
-  `--without private-locals` leaves the lost places out.
+  it was read, and the exit status is 2. `--without indexed-owners` leaves the callers out, `--without
+  declared-types` leaves out the calls that use a variable, and `--without private-locals` leaves the
+  lost places out.
 - The interface that the name of a function gives is looked for after all of that, and after the
   second examination below too. Reading the types of the files can take most of a quota, and a quota
   that ends there also leaves the answers as they are, with the same line and the exit status 2.
@@ -3088,9 +3106,9 @@ the same place, and when a limit of the stack or the address of the block of
 the thread comes from a register or from memory. The engine then keeps a
 local that a write changes, and lists no hypothesis for it.
 
-Every answer supposes one thing of the program that it does not list. A function is entered only
-at its start and where its flow shows, and every normal `ret` goes to the instruction after the
-call.
+A solution does not list what every one supposes, that a function is entered only at its start and
+where its flow shows, and that every normal `ret` goes to the instruction after the call. The answers
+of `vcall` name it `known-addresses` ([Callers](#callers)).
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of

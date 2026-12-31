@@ -185,7 +185,7 @@ fn the_answers_of_called_starts_depend_on_no_other_site() {
         assert_eq!(seen(at).missing.contains(&"every-caller"), at == 0);
         assert!(CLOSED.iter().all(|name| seen(at).assumed.contains(name)));
     }
-    assert_eq!(seen(3).level, "proven");
+    assert_eq!(seen(3).level, "conditional");
     for at in [5, 6, 7] {
         assert_eq!(
             (seen(at).level, &seen(at).missing[..]),

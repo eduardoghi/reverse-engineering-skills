@@ -17,7 +17,7 @@ pub(super) const KEEP: Code<'static> = Bytes(&[0x53, 0x8b, 0xd8]);
 pub(super) const HAND: Code<'static> = Bytes(&[0x8b, 0xc3]);
 pub(super) const LEAVE: Code<'static> = Bytes(&[0x5b, 0xc3]);
 
-pub(super) const CLOSED: [&str; 2] = ["known-addresses", "indexed-owners"];
+pub(super) const CLOSED: [&str; 1] = ["indexed-owners"];
 
 impl Passing {
     pub(super) fn new() -> Self {
@@ -292,7 +292,7 @@ fn a_caller_that_is_a_constructor_assumes_its_frame() {
         let level = (seen.level, seen.form);
         assert_eq!(level, ("conditional", "object"), "{hands_on} {seen:?}");
         assert_eq!(seen.rows, [made.app.row(2, made.app.leaf)]);
-        for name in ["constructor-frame", "known-addresses", "indexed-owners"] {
+        for name in ["constructor-frame", "indexed-owners"] {
             assert!(seen.assumed.contains(&name), "{name} {:?}", seen.assumed);
         }
         let file = made.app.package.build();
@@ -301,7 +301,8 @@ fn a_caller_that_is_a_constructor_assumes_its_frame() {
         // Nothing else that the answer rests on is left out of it. The calls
         // before the branch return, which it says apart.
         assert!(seen.reach);
-        let told = |name: &&str| seen.assumed.contains(name) || *name == "returns";
+        let every = ["returns", "known-addresses"];
+        let told = |name: &&str| seen.assumed.contains(name) || every.contains(name);
         let others: Vec<_> = Assumptions::ALL
             .names()
             .filter(|name| !told(name))
@@ -439,7 +440,7 @@ fn a_list_that_may_lack_a_caller_gives_candidates() {
     let refused = one(
         &[&made.app.package.build()],
         site,
-        &refusing(&["known-addresses"]),
+        &refusing(&["indexed-owners"]),
     );
     assert_eq!(refused.rows, made.rows());
 }
@@ -715,7 +716,7 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
     let run = |limits, json, accepted| run_of(&sites, limits, json, accepted);
     // What comes after the callers has a test of its own.
     let every = refusing(&["called-start"]).accepted;
-    let alone = refusing(&["called-start", "known-addresses"]).accepted;
+    let alone = refusing(&["called-start", "indexed-owners"]).accepted;
     for json in [false, true] {
         let (first, report, before) = run(free, json, alone);
         assert_eq!((report.incomplete.sites, report.unread.sites), (0, 0));
@@ -820,7 +821,7 @@ fn the_work_of_the_flows_may_end_in_the_callers() {
         };
         ask(&[&file], &[site, more], &options)
     };
-    let alone = refusing(&["known-addresses"]).accepted;
+    let alone = refusing(&["indexed-owners"]).accepted;
     let first = run(1 << 20, alone);
     let whole = run(1 << 20, Assumptions::ALL);
     assert_eq!(whole.report.unread.sites, 0);
@@ -942,7 +943,7 @@ fn live_memory_never_leaves_a_caller_out_in_silence() {
         let (each, report, _) = each_of(&image, &sites, free.limits(), &options);
         (each, report)
     };
-    let (first, _) = run(limits, refusing(&["known-addresses"]).accepted);
+    let (first, _) = run(limits, refusing(&["indexed-owners"]).accepted);
     let whole = run(limits, Assumptions::ALL);
     assert!(whole.0.iter().zip(&first).all(|(a, b)| a != b));
     type Live = fn(&mut CfgLimits, u64);
@@ -990,7 +991,7 @@ fn the_costs_of_what_the_callers_pass() {
         };
         each_of(&image, &sites, free.limits(), &options).2
     };
-    let first = used(refusing(&["known-addresses"]).accepted);
+    let first = used(refusing(&["indexed-owners"]).accepted);
     let whole = used(Assumptions::ALL);
     let spent = [
         whole.work - first.work,
