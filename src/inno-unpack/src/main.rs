@@ -61,8 +61,8 @@ Options:
   --dump OUT        also write the compiled script to this file
   --proc NAME       only this procedure or event, in any case
   --only GLOB       only the destinations that match, in any case. It can repeat, and * also crosses \\
-  --threads N       from 1 to 64 (default 4, or fewer on a machine with fewer processors). On Linux, a limit on
-                    memory leaves fewer
+  --threads N       from 1 to 64 (default 4, or fewer on a machine with fewer processors, and only one of them takes
+                    the chunks with dictionaries over 8 MiB). On Linux, a limit on memory leaves fewer
   -h, --help        show this help
   --version         show the version
 

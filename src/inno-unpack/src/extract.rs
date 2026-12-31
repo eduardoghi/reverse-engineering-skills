@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::iter;
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -32,8 +34,11 @@ use crate::report::{
 use crate::setup::{Digest, Location, Setup};
 
 pub const MAX_THREADS: usize = 64;
-/// More of them rarely help, because a solid installer has a single chunk.
-const THREADS: usize = 4;
+/// The largest dictionary for each thread when their number isn't asked for. The first takes any, and the others together
+/// add up to 20 MiB, so more threads never take much more memory than one. A thread can keep the memory of the largest
+/// dictionary that it had, which a limit on the ones in use wouldn't count. More threads rarely help, because a solid
+/// installer has a single chunk.
+const SHARES: [u64; 4] = [u64::MAX, 1 << 23, 1 << 23, 1 << 22];
 /// The compiler filters files in pieces of this size.
 const PIECE: usize = 1 << 16;
 /// Bytes that may be read or decompressed again because files or chunks overlap, which no compiler makes them do.
@@ -646,12 +651,55 @@ impl Hasher {
     }
 }
 
+/// Chunks that can go to any thread that takes dictionaries this large.
+struct Queue<'a> {
+    share: u64,
+    chunks: Vec<&'a Chunk<'a>>,
+    next: AtomicUsize,
+}
+
+/// Puts each chunk, given with the memory that it takes, in the queue of the smallest share where it fits. They go from the
+/// largest share, which has to fit everything, to the smallest.
+fn queues<'a>(
+    chunks: impl Iterator<Item = (&'a Chunk<'a>, u64)>,
+    shares: &[u64],
+) -> Vec<Queue<'a>> {
+    let mut queues: Vec<Queue> = Vec::new();
+    for &share in shares {
+        if queues.last().is_none_or(|last| last.share != share) {
+            queues.push(Queue {
+                share,
+                chunks: Vec::new(),
+                next: AtomicUsize::new(0),
+            });
+        }
+    }
+    for (chunk, memory) in chunks {
+        if let Some(queue) = queues.iter_mut().rfind(|queue| queue.share >= memory) {
+            queue.chunks.push(chunk);
+        }
+    }
+    queues.retain(|queue| !queue.chunks.is_empty());
+    queues
+}
+
+/// Takes the chunks that fit in a share until there are none left. The ones that fewer threads can take go first.
+fn take<'q, 'a>(queues: &'q [Queue<'a>], share: u64) -> impl Iterator<Item = &'a Chunk<'a>> + 'q {
+    let queues = queues.iter().filter(move |queue| queue.share <= share);
+    queues.flat_map(|queue| {
+        iter::from_fn(|| {
+            let next = queue.next.fetch_add(1, Ordering::Relaxed);
+            queue.chunks.get(next).copied()
+        })
+    })
+}
+
 /// What the threads share.
 struct Pool<'a> {
     setup: &'a Setup,
     staging: &'a Path,
     chunks: &'a [Chunk<'a>],
-    next: AtomicUsize,
+    queues: Vec<Queue<'a>>,
     /// The earliest file that failed. Work on later ones is useless.
     stop: AtomicUsize,
     gate: Gate,
@@ -667,13 +715,18 @@ impl<'a> Pool<'a> {
     }
 
     /// Extracts on several threads and publishes on this one.
-    fn share(&self, threads: usize, jobs: &'a [Job], publisher: &mut Publisher<'a>) -> Result<()> {
+    fn share(&self, shares: &[u64], jobs: &'a [Job], publisher: &mut Publisher<'a>) -> Result<()> {
         thread::scope(|scope| {
             let (sender, results) = mpsc::channel();
-            for _ in 0..threads {
+            for &share in shares {
+                if self.queues.iter().all(|queue| queue.share > share) {
+                    continue;
+                }
                 let sender = sender.clone();
-                // With fewer threads than asked for, the ones that started do all the work.
-                let _ = thread::Builder::new().spawn_scoped(scope, move || self.work(&sender));
+                // With fewer threads than asked for, the ones that started do the work that fits in their share, and
+                // what is left goes to this thread.
+                let _ =
+                    thread::Builder::new().spawn_scoped(scope, move || self.work(share, &sender));
             }
             drop(sender);
             let done = publish(jobs, &results, publisher);
@@ -709,9 +762,9 @@ impl<'a> Pool<'a> {
         self.alone(publisher)
     }
 
-    /// Takes chunks until there are none left, and sends what became of each file.
-    fn work(&self, results: &mpsc::Sender<(usize, Result<Outcome>)>) {
-        while let Some(chunk) = self.chunks.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+    /// Extracts the chunks that fit in this share, and sends what became of each file.
+    fn work(&self, share: u64, results: &mpsc::Sender<(usize, Result<Outcome>)>) {
+        for chunk in take(&self.queues, share) {
             let mut reader = Reader::new(self, chunk);
             for job in chunk.jobs {
                 let result = reader.extract(job);
@@ -920,14 +973,24 @@ pub fn extract(
     }
     // Without a handler, an interruption would leave the temporary directory behind.
     interrupt::listen(&INTERRUPTED);
-    let threads = threads.unwrap_or_else(|| {
-        let available = thread::available_parallelism();
-        available.map_or(1, |count| count.get().min(THREADS))
-    });
+    let mut shares = threads.map_or(SHARES.to_vec(), |threads| vec![u64::MAX; threads]);
+    if threads.is_none() {
+        shares.truncate(thread::available_parallelism().map_or(1, NonZero::get));
+    }
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
     let plan = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &plan.jobs)?;
-    let threads = limits::threads(threads.min(chunks.len()), MEMORY);
+    shares.truncate(limits::threads(shares.len().min(chunks.len()), MEMORY));
+    let sized = chunks.iter().map(|chunk| {
+        let job = chunk.jobs.first().filter(|_| shares.len() > 1);
+        let memory = job.and_then(|job| {
+            let cipher = setup.chunk_cipher(&job.location);
+            // What is wrong with it is said when it is extracted.
+            let opened = Opened::new(&setup.source, &chunk.place, cipher).ok()?;
+            Some(opened.memory())
+        });
+        (chunk, memory.unwrap_or(0))
+    });
     // Until the staging folder is gone, a signal doesn't end the program by itself.
     let held = Hold::new(&INTERRUPTED);
     let staging = staging_folder(&root.path).map_err(at(&root.path))?;
@@ -935,13 +998,13 @@ pub fn extract(
         setup,
         staging: &staging,
         chunks: &chunks,
-        next: AtomicUsize::new(0),
+        queues: queues(sized, &shares),
         stop: AtomicUsize::new(usize::MAX),
         gate: Gate::new(),
     };
     let mut publisher = Publisher::new(&staging);
-    let done = if threads > 0 {
-        match pool.share(threads, &plan.jobs, &mut publisher) {
+    let done = if !shares.is_empty() {
+        match pool.share(&shares, &plan.jobs, &mut publisher) {
             // Only what fails again, with one thread, is a failure.
             Err(Error::Other(_)) => pool.again_alone(&mut publisher),
             done => done,
@@ -1081,6 +1144,45 @@ mod tests {
         assert!(publisher.place(&staged, &targets.each_ref()).is_err());
         assert_eq!(publisher.unwritable, 0);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_one_thread_takes_large_dictionaries() {
+        const MIB: u64 = 1 << 20;
+        let sizes = [64, 0, 8, 4, 32, 9, 6, 64, 1].map(|size| size * MIB);
+        let chunks = sizes.map(|_| Chunk {
+            place: Place {
+                pos: 0,
+                compressed_size: 0,
+                method: Method::Stored,
+                total: 0,
+            },
+            jobs: &[],
+        });
+        // What a thread with the second share takes, and then one with the first.
+        let taken = |shares: &[u64], first: u64, second: u64| {
+            let queues = queues(chunks.iter().zip(sizes), shares);
+            [first, second].map(|share| {
+                let chunks = take(&queues, share).map(|chunk| {
+                    let index = chunks.iter().position(|other| std::ptr::eq(chunk, other));
+                    sizes[index.unwrap()] / MIB
+                });
+                chunks.collect::<Vec<_>>()
+            })
+        };
+        let all = sizes.map(|size| size / MIB).to_vec();
+        assert_eq!(
+            taken(&SHARES, SHARES[3], SHARES[0]),
+            [vec![0, 4, 1], vec![64, 32, 9, 64, 8, 6]]
+        );
+        assert_eq!(
+            taken(&SHARES, SHARES[1], SHARES[0]),
+            [vec![8, 6, 0, 4, 1], vec![64, 32, 9, 64]]
+        );
+        assert_eq!(taken(&SHARES[..1], u64::MAX, 0), [all.clone(), vec![]]);
+        // The number of threads that was asked for shares everything.
+        assert_eq!(taken(&[u64::MAX; 3], u64::MAX, u64::MAX), [all, vec![]]);
+        assert!(SHARES[1..].iter().sum::<u64>() <= 20 * MIB);
     }
 
     #[test]
