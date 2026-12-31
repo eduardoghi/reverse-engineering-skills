@@ -47,8 +47,9 @@ options:
   -h, --help       show this help and exit
   --version        show the version and exit
 
-The recording is a file that perf record wrote, compressed with -z or not. One written with --threads isn't read. One that perf
-wrote to a pipe, with -o -, doesn't say where it ends, so when it was cut between two records nothing tells that it was.
+The recording is a file that perf record wrote, compressed with -z or not. One written with --threads isn't read. perf_data - reads
+standard input, which takes only what perf record writes to a pipe, with -o -. That one doesn't say where it ends, so one that
+ends in samples is taken as cut, and nothing tells when it was cut after a marker that perf leaves between them.
 
 The exit code is 0 with a report, 1 without one, when perf didn't finish the recording or when no path can start at the image
 of --module, because no image of that name has code that was read, and 2 for a wrong command line. It is also 1 when stderr

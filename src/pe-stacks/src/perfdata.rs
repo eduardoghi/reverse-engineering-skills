@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Take};
 
 use crate::bytes::{u16_at, u32_at, u64_at};
 use crate::zst::Zstd;
@@ -15,6 +15,8 @@ const RECORD_LOST_SAMPLES: u32 = 13;
 const RECORD_ATTR: u32 = 64;
 const RECORD_TRACING_DATA: u32 = 66;
 const RECORD_AUXTRACE: u32 = 71;
+/// The size of the recording of a pipe is unknown, so no limit is reached before its end.
+const NO_END: u64 = u64::MAX;
 const RECORD_COMPRESSED: u32 = 81;
 const RECORD_COMPRESSED2: u32 = 83;
 
@@ -163,10 +165,9 @@ impl Event {
 }
 
 pub struct Recording {
-    file: BufReader<File>,
+    /// The records, from the first one, limited to where perf says that they end.
+    data: Take<Box<dyn BufRead>>,
     events: Events,
-    start: u64,
-    end: u64,
     format: Format,
 }
 
@@ -203,13 +204,8 @@ impl Recording {
         let field = |at| u64_at(&header, at).ok_or(DAMAGED);
         match field(8)? {
             PIPE_HEADER => {
-                return Ok(Recording {
-                    events: Events::of_pipe(&mut file, length)?,
-                    file,
-                    start: PIPE_HEADER,
-                    end: length,
-                    format: Format::Pipe,
-                });
+                file.seek(SeekFrom::Start(PIPE_HEADER)).map_err(failed)?;
+                return Recording::piped(Box::new(file.take(length - PIPE_HEADER)));
             }
             HEADER.. => {}
             _ => return Err(DAMAGED.to_string()),
@@ -226,25 +222,57 @@ impl Recording {
         let end = end
             .filter(|&end| start <= end && end <= length)
             .ok_or(DAMAGED)?;
+        file.seek(SeekFrom::Start(start)).map_err(failed)?;
+        let data: Box<dyn BufRead> = Box::new(file);
         Ok(Recording {
-            file,
+            data: data.take(end - start),
             events,
-            start,
-            end,
             format,
+        })
+    }
+
+    /// The recording that comes through a stream, which can only be read once. perf writes that format to a pipe.
+    pub fn stream(mut input: impl BufRead + 'static) -> Result<Recording, String> {
+        let mut header = Vec::new();
+        (&mut input)
+            .take(PIPE_HEADER)
+            .read_to_end(&mut header)
+            .map_err(failed)?;
+        if header.is_empty() {
+            return Err("empty recording".to_string());
+        }
+        if !header.starts_with(b"PERFILE2") {
+            return Err("not a perf.data file of this byte order".to_string());
+        }
+        match u64_at(&header, 8).ok_or(DAMAGED)? {
+            PIPE_HEADER => Recording::piped(Box::new(input)),
+            HEADER.. => Err("standard input takes only what perf writes to a pipe, with -o -. Give the path of this file".to_string()),
+            _ => Err(DAMAGED.to_string()),
+        }
+    }
+
+    /// The recording of a pipe, from after its header. The events are read ahead, and what that takes is kept to be read again.
+    fn piped(mut input: Box<dyn BufRead>) -> Result<Recording, String> {
+        let mut head = Kept {
+            input: (&mut input).take(MAX_IDS_BYTES - PIPE_HEADER),
+            bytes: Vec::new(),
+        };
+        let events = Events::of_pipe(&mut head)?;
+        let data: Box<dyn BufRead> = Box::new(Cursor::new(head.bytes).chain(input));
+        Ok(Recording {
+            data: data.take(NO_END),
+            events,
+            format: Format::Pipe,
         })
     }
 
     /// Calls `sink` with every sample that has a copy of the stack, in the order of the file. A recording that stops before its
     /// end is read up to the last record that is whole, unless perf wrote where the end is.
     pub fn samples(
-        mut self,
+        self,
         sink: impl FnMut(Sample) -> Result<(), String>,
     ) -> Result<Summary, String> {
-        self.file
-            .seek(SeekFrom::Start(self.start))
-            .map_err(failed)?;
-        let mut data = self.file.take(self.end - self.start);
+        let mut data = self.data;
         let mut records = Records {
             events: self.events,
             sink,
@@ -255,7 +283,9 @@ impl Recording {
         let mut whole = true;
         let mut zstd = Zstd::default();
         let mut body = Vec::new();
-        while data.limit() > 0 {
+        let mut last = 0;
+        let piped = self.format == Format::Pipe;
+        while data.limit() > 0 && !(piped && data.fill_buf().map_err(failed)?.is_empty()) {
             let kind = match next_record(&mut data, &mut body) {
                 Ok(kind) => kind,
                 Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
@@ -264,6 +294,7 @@ impl Recording {
                 }
                 Err(error) => return Err(failed(error)),
             };
+            last = kind;
             let chunk = match kind {
                 RECORD_COMPRESSED => body.as_slice(),
                 RECORD_COMPRESSED2 => {
@@ -284,11 +315,13 @@ impl Recording {
         if !whole && self.format == Format::Finished {
             return Err(DAMAGED.to_string());
         }
+        // perf marks the end of each pass over its buffers, so what it writes to a pipe doesn't end in samples.
+        let cut = piped && [RECORD_SAMPLE, RECORD_COMPRESSED, RECORD_COMPRESSED2].contains(&last);
         Ok(Summary {
             samples: records.samples,
             // The two count the same losses in different ways, so they aren't added.
             lost: records.lost_records.max(records.lost_samples),
-            finished: whole && self.format != Format::Unfinished,
+            finished: whole && !cut && self.format != Format::Unfinished,
         })
     }
 }
@@ -312,6 +345,20 @@ fn next_record(data: &mut impl Read, body: &mut Vec<u8>) -> io::Result<u32> {
         return Err(ErrorKind::UnexpectedEof.into());
     }
     Ok(kind)
+}
+
+/// Keeps a copy of what is read from `input`.
+struct Kept<R> {
+    input: R,
+    bytes: Vec<u8>,
+}
+
+impl<R: Read> Read for Kept<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let read = self.input.read(out)?;
+        self.bytes.extend(out.iter().take(read));
+        Ok(read)
+    }
 }
 
 /// The events of the recording.
@@ -339,12 +386,19 @@ impl Events {
     }
 
     /// The events of a recording that perf wrote to a pipe, which come before the records of the kernel.
-    fn of_pipe(file: &mut BufReader<File>, length: u64) -> Result<Events, String> {
-        file.seek(SeekFrom::Start(PIPE_HEADER)).map_err(failed)?;
-        let mut data = file.take(length.min(PIPE_HEADER + MAX_IDS_BYTES) - PIPE_HEADER);
+    fn of_pipe(data: &mut Kept<impl Read>) -> Result<Events, String> {
         let (mut events, mut body) = (Vec::new(), Vec::new());
-        while data.limit() > 0 {
-            let kind = next_record(&mut data, &mut body).map_err(failed)?;
+        loop {
+            let before = data.bytes.len();
+            let kind = match next_record(data, &mut body) {
+                // The data can end right after the events.
+                Err(error)
+                    if error.kind() == ErrorKind::UnexpectedEof && data.bytes.len() == before =>
+                {
+                    break;
+                }
+                kind => kind.map_err(failed)?,
+            };
             if kind == RECORD_ATTR {
                 let size = u32_at(&body, 4).ok_or(DAMAGED)?.max(64) as usize;
                 let ids = body.get(size..).ok_or(DAMAGED)?.to_vec();

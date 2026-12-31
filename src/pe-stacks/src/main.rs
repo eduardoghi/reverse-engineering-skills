@@ -12,7 +12,7 @@ mod report;
 mod zst;
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, ErrorKind, Write};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -26,8 +26,11 @@ const FAILED: u8 = 1;
 const MAX_MAPS: u64 = 1 << 26;
 const MAX_REPORT: usize = 1 << 30;
 
-/// Gives every sample of the recording to the report.
-fn read_recording(path: &Path, report: &mut Report) -> Result<(), String> {
+/// Reads the header and the events of the recording at `path`, or of standard input for `-`.
+fn open_recording(path: &Path) -> Result<Recording, String> {
+    if path.as_os_str() == "-" {
+        return Recording::stream(BufReader::with_capacity(1 << 18, io::stdin().lock()));
+    }
     // Opening a FIFO would wait for a writer, so the type is asked first.
     let kind = fs::metadata(path).map_err(|e| e.to_string())?;
     if kind.is_dir() && path.join("data").is_file() {
@@ -36,7 +39,12 @@ fn read_recording(path: &Path, report: &mut Report) -> Result<(), String> {
     if !kind.is_file() {
         return Err("not a regular file".to_string());
     }
-    let recording = Recording::open(File::open(path).map_err(|e| e.to_string())?)?;
+    Recording::open(File::open(path).map_err(|e| e.to_string())?)
+}
+
+/// Gives every sample of the recording to the report.
+fn read_recording(path: &Path, report: &mut Report) -> Result<(), String> {
+    let recording = open_recording(path)?;
     let Summary {
         samples,
         lost,

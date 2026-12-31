@@ -5,6 +5,7 @@
 #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -296,7 +297,8 @@ fn recording(data: &[u8]) -> Vec<u8> {
     recording_of(&[(PLAIN, 0)], data)
 }
 
-/// The recording as perf writes it to a pipe, where each event is a record, among others of perf.
+/// The recording as perf writes it to a pipe, where each event is a record, among others of perf, and the data ends with the
+/// mark of a finished pass.
 fn piped(events: &[(u64, u64)], data: &[u8]) -> Vec<u8> {
     let file = recording_of(events, b"");
     let attributes = file[104 + 8 * events.len()..].chunks(144);
@@ -305,7 +307,15 @@ fn piped(events: &[(u64, u64)], data: &[u8]) -> Vec<u8> {
         out.extend(record(64, &[&attribute[..128], &id.to_le_bytes()].concat()));
     }
     // What follows the size of the tracing data is padded.
-    out.extend([&record(66, &[5, 0, 0, 0]), &[0xff; 8][..], data].concat());
+    out.extend(
+        [
+            &record(66, &[5, 0, 0, 0]),
+            &[0xff; 8][..],
+            data,
+            &record(68, b""),
+        ]
+        .concat(),
+    );
     out
 }
 
@@ -586,13 +596,18 @@ fn a_recording_that_perf_did_not_finish_is_read_up_to_the_cut() {
     let (out, err) = expect(0, &["--maps", &maps, &data]);
     assert!(!out.contains("finish"), "{out}");
     assert_eq!(err, "");
-    let data = folder.write("perf.data", &whole[..whole.len() - 3]);
-    let (out, err) = expect(1, &["--maps", &maps, &data]);
-    assert!(
-        out.starts_with("1 samples of 32-bit code\nperf didn't finish"),
-        "{out}"
-    );
-    assert!(err.contains("perf didn't finish"), "{err}");
+    // Cut inside the last sample, and right after it, where only the mark is missing.
+    for (cut, samples) in [(8 + 3, 1), (8, 2)] {
+        let data = folder.write("perf.data", &whole[..whole.len() - cut]);
+        let (out, err) = expect(1, &["--maps", &maps, &data]);
+        assert!(
+            out.starts_with(&format!(
+                "{samples} samples of 32-bit code\nperf didn't finish"
+            )),
+            "{out}"
+        );
+        assert!(err.contains("perf didn't finish"), "{err}");
+    }
 
     let data = folder.write("perf.data", unfinished(recording(&one()[..50])));
     fails(&["--maps", &maps, &data], "damaged or incomplete recording");
@@ -1013,6 +1028,80 @@ fn compressed_records_are_read_wherever_they_are_split() {
         "{out}"
     );
     assert!(err.contains("perf didn't finish this recording"), "{err}");
+}
+
+/// Runs the tool on `-` with `input` in standard input, written in pieces.
+fn from_stdin(maps: &str, input: &[u8]) -> Output {
+    let mut child = tool()
+        .args(["--maps", maps, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        // The tool can refuse the input before the end of it.
+        scope.spawn(move || {
+            input
+                .chunks(1000)
+                .try_for_each(|part| stdin.write_all(part))
+        });
+        child.wait_with_output().unwrap()
+    })
+}
+
+#[test]
+fn standard_input_takes_what_perf_writes_to_a_pipe() {
+    let folder = Folder::new("stdin");
+    let maps = folder.maps(&hot_dll());
+    let each = sample(SECOND, RUNNING, &[AFTER_EAX, AFTER_REL32]);
+    let many = each.repeat(3000);
+    let whole = piped(&[(PLAIN, 0)], &many);
+    let done = from_stdin(&maps, &whole);
+    let (out, err) = (
+        String::from_utf8(done.stdout).unwrap(),
+        String::from_utf8(done.stderr).unwrap(),
+    );
+    assert_eq!((done.status.code(), err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, report(&folder, &whole, &[]));
+
+    // Cut inside a record, and between two records.
+    for (cut, samples) in [(8 + 3, 2999), (8, 3000), (8 + each.len(), 2999)] {
+        let done = from_stdin(&maps, &whole[..whole.len() - cut]);
+        let out = String::from_utf8(done.stdout).unwrap();
+        assert_eq!(done.status.code(), Some(1), "{cut}");
+        assert!(
+            out.starts_with(&format!(
+                "{samples} samples of 32-bit code\nperf didn't finish"
+            )),
+            "{out}"
+        );
+        assert!(
+            String::from_utf8_lossy(&done.stderr).starts_with("pe-stacks: -: perf didn't finish")
+        );
+    }
+
+    for (input, message) in [
+        (&b""[..], "empty recording"),
+        (&whole[..5], "not a perf.data file"),
+        (&whole[..12], "damaged or incomplete recording"),
+        (&whole[..16], "damaged or incomplete recording"),
+        (&whole[..60], "damaged or incomplete recording"),
+        (&recording(&one()), "Give the path of this file"),
+    ] {
+        let done = from_stdin(&maps, input);
+        let err = String::from_utf8(done.stderr).unwrap();
+        assert_eq!(
+            (done.status.code(), done.stdout.len()),
+            (Some(1), 0),
+            "{err}"
+        );
+        assert!(
+            err.starts_with("pe-stacks: -: ") && err.contains(message),
+            "{err}"
+        );
+    }
 }
 
 #[test]
