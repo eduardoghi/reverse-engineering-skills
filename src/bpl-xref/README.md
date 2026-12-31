@@ -838,9 +838,9 @@ a call only because it defines EAX, nor from the field that some other code writ
   it (`ObjectReader::with_places`). Zero stored there is `nil`. A place that may also have something
   else has no type, nor has one with another constant, an address of the frame or the value of an
   entry with something added. A `pop` is not followed.
-- A constructor calls the `NewInstance` of the class, which can be any routine. The answer supposes
-  `plain-new-instance` unless the slot of an exact class has the one of `TObject` or of
-  `TInterfacedObject`, by name or because it is the one of the class at the top of the line.
+- A constructor calls the `NewInstance` of the class, which can be any routine and is not read. The
+  answer supposes `plain-new-instance` unless the slot of an exact class has the one of `TObject` or
+  of `TInterfacedObject`, by name or because it is the one of the class at the top of the line.
 - A load through `nil` fails, so what follows it has only the other alternatives, unless the offset
   is large enough to reach memory in use.
 - An exact class has no field past the size of its objects, and two published fields with different
@@ -2868,6 +2868,9 @@ interface of the files, so such a call has candidates and no target.
   its class.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
   over it is not followed.
+- The class that a routine declares for what it receives is taken from the routine, and no caller is
+  asked whether it passes another one. A test of the table before the call is not read either, so
+  the classes that it excludes are still in the answer.
 - The slots of a class and of the ones below it are read as the files have them, whatever the
   image, without a look at the relocations. A slot without one would be wrong in an image that was
   moved, and the level does not show it. An exact class that another way to the call gives is read
@@ -2973,7 +2976,8 @@ interface of the files, so such a call has candidates and no target.
   function of each
   site that has none, and what it finds goes through all of the above. It supposes `called-start`,
   that what reads as a call or a jump is one and that the address that it goes to starts a function
-  though nothing else says so, and it takes nothing from the other answers. A site gets no function
+  though nothing else says so, and it takes nothing from the other answers. The bytes of that call
+  may be inside an instruction of another function, and nobody looks. A site gets no function
   when such a start and any other one hold it, or when the flow of one of them puts it inside another
   instruction. A quota that keeps it from a site
   without a function, when such a start was left out before it, leaves that site `incomplete` and

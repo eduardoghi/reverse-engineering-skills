@@ -31,14 +31,18 @@ listed! {
         /// constructor gives back the object that it received or created, and not
         /// another one that it put in `Self`. An object keeps the class that it
         /// was created with. Code that writes the address of another VMT over it
-        /// is not followed.
+        /// is not followed. The cast of `as` gives an object of the class that it
+        /// names, whatever the routine of the module given does. Who calls a
+        /// routine passes what the routine declares, and no caller is asked about
+        /// it. A test of the table before the call is not read.
         Declared = "declared-types",
         /// A published field has `nil` or an object of the class that the RTTI
         /// gives. The library writes the ones of a form by name, and does not
-        /// check the class.
+        /// check the class. An object that the function itself puts in the field
+        /// is not compared, since its table may have been changed before.
         PublishedField = "published-field",
         /// The `NewInstance` that a class overrides gives an object of that very
-        /// class, as those of the RTL do.
+        /// class, as those of the RTL do. Its code is not read.
         PlainNewInstance = "plain-new-instance",
         /// The exception frame that a class constructor unlinks at its end is the
         /// one that `ClassCreate` linked at its start, so every handler of the
@@ -145,8 +149,10 @@ listed! {
         CleanupBounds = "cleanup-bounds",
         /// What reads as a call or a jump is one, and the address that it goes to
         /// starts a function, though the bytes before that address do not look
-        /// like the end of another one and nothing else says so. Whatever the
-        /// second examination of an address adds supposes it.
+        /// like the end of another one and nothing else says so. The bytes of
+        /// that call may be inside an instruction of another function, and
+        /// nobody looks. Whatever the second examination of an address adds
+        /// supposes it.
         CalledStart = "called-start",
     }
 }
