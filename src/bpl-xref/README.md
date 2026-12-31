@@ -3276,7 +3276,9 @@ on hypotheses counts only over a record whose place, or what is there after a
 call, rests on them too, and `HandlerReplaced` gives them. Any other write keeps
 the hypothesis of the record. The search and the pass share a
 ceiling of `1024 * instructions + 4096` units per flow, apart from the one of
-the dataflow (`CfgResource::Dataflow`). A flow that gets to it is `Incomplete`.
+the dataflow (`CfgResource::Dataflow`). A flow that gets to it is `Incomplete`. The
+records are looked at in lots of 64, one lot at a time, so the memory of the
+search, which counts toward the ceiling of the dataflow, is linear in the blocks.
 
 `dataflow/shown.rs` follows the addresses of the frame that come back to the
 function, from the first record of `fs:[0]`, from a variable at a known address

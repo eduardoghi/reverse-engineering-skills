@@ -57,12 +57,16 @@ pub(crate) struct Known {
     pub at: i32,
 }
 
-/// Goes over the operations of the block at `at`, with the state before each.
+/// What pays for the work of an operation.
+pub(super) type Pay<'a> = dyn FnMut(u64) -> Result<(), Exhaustion> + 'a;
+
+/// Goes over the operations of the block at `at`, with the state before each. `see` gets what pays
+/// for its own work.
 pub(super) fn walk(
     code: Code<'_>,
     at: usize,
     meter: &mut dyn Meter,
-    mut see: impl FnMut(u32, u32, &State),
+    mut see: impl FnMut(u32, u32, &State, &mut Pay<'_>) -> Result<(), Exhaustion>,
 ) -> Result<(), Exhaustion> {
     let Code {
         program,
@@ -84,7 +88,7 @@ pub(super) fn walk(
     let mut state = transfer::start(&fixpoint.entry[at], &mut cx)?;
     let ops = program.ops(block).iter().zip(program.sites(block));
     for (index, (op, &site)) in ops.enumerate() {
-        see(block.first_op + index as u32, site, &state);
+        see(block.first_op + index as u32, site, &state, &mut *cx.pay)?;
         transfer::apply(&mut state, op, site, &mut cx)?;
     }
     Ok(())
@@ -487,15 +491,16 @@ pub(super) fn shown(
         beyond: Cell::new(false),
     };
     for at in (0..blocks).filter(sources) {
-        walk(code, at, meter, |op, _, state| {
+        walk(code, at, meter, |op, _, state, _| {
             let mem = match program.ops[op as usize] {
                 Op::Store { mem, .. } if is_source(state, &program.ops[op as usize], &[]) => mem,
                 Op::Pop {
                     store: Some(mem), ..
                 } => mem,
-                _ => return,
+                _ => return Ok(()),
             };
             pass.variables.extend(variable(state, mem));
+            Ok(())
         })?;
     }
     meter.charge(sort_work(pass.variables.len()))?;
@@ -522,8 +527,9 @@ pub(super) fn shown(
         meter.charge(
             (width + program.ops(&program.blocks[at]).len() * pass.variables.len()) as u64,
         )?;
-        walk(code, at, meter, |op, site, state| {
+        walk(code, at, meter, |op, site, state, _| {
             pass.step(&mut now, state, &program.ops[op as usize], site);
+            Ok(())
         })?;
         let block = &program.blocks[at];
         meter.charge(u64::from(block.succs) * width as u64)?;
@@ -561,7 +567,7 @@ pub(super) fn shown(
         let known = 2 * (out.registers.len() + 2 * ops) * size_of::<Known>();
         let writes = 2 * (out.writes.len() + ops) * size_of::<(u32, i32)>();
         meter.hold(kept + (known + writes) as u64)?;
-        walk(code, at, meter, |op, site, state| {
+        walk(code, at, meter, |op, site, state, _| {
             let done = pass.step(&mut now, state, &program.ops[op as usize], site);
             let set = done.set.into_iter().flatten();
             let set = set.filter(|&(reg, _)| reg != ESP);
@@ -569,6 +575,7 @@ pub(super) fn shown(
                 .extend(set.map(|(reg, at)| Known { op, reg, at }));
             out.writes.extend(done.wrote.map(|at| (op, at)));
             out.below |= done.below;
+            Ok(())
         })?;
     }
     Ok(out)

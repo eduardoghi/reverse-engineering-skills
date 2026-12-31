@@ -18,16 +18,17 @@
 //! # Cost
 //!
 //! A block is read again only when what the fixed point noted of it ([`super::solve::Noted`]) says
-//! that it may change what is linked, or write as high as a record.
+//! that it may change what is linked, or write as high as a record. The records are looked at in lots,
+//! and only one lot has its blocks in memory at a time.
 //!
 //! [`Hypothesis::EbpHandler`]: super::Hypothesis::EbpHandler
 //! [`DegradeCause::HandlerReplaced`]: super::DegradeCause::HandlerReplaced
 
 use super::domain::{EBP, ECX, EDI, ESP, Kind, Part, Value};
 use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
-use super::shown::{self, Code, Known, Shown, based, walk, writes};
+use super::shown::{self, Code, Known, Pay, Shown, based, walk, writes};
 use super::solve::{Fixpoint, Meter, Program, Succ};
-use super::state::State;
+use super::state::{State, spend};
 use super::transfer::{self, BinOp, Mem, NO_REG, Op, Place, Segment, Src, View};
 use crate::cfg::{search_work, sort_work};
 use crate::dataflow::{HypothesisSet, Sets};
@@ -92,8 +93,6 @@ struct Lot<'a> {
     handler: Option<HypothesisSet>,
     /// The records whose EBP another one replaces, by their bits.
     frames: u64,
-    /// The writes of the block over a record, whose positions are paid once it is read.
-    searched: u64,
 }
 
 /// Where [`Look::First`] puts the record of a load that is not always the same one. No record is there.
@@ -140,9 +139,10 @@ pub(super) fn search(
     let count = (0..blocks).filter(|&at| opens(at)).count() + usize::from(constructor.is_some());
     let states = fixpoint.entry.iter().map(State::heap_bytes).sum::<u64>() + sets.bytes();
     let lots = count.div_ceil(LOT);
-    let list = count * (size_of::<Record>() + size_of::<u32>()) + lots * size_of::<Lot<'_>>();
-    let visits = blocks * lots * (size_of::<Linked>() + size_of::<bool>())
-        + blocks * (size_of::<bool>() + size_of::<u32>());
+    let list = count * (size_of::<Record>() + size_of::<u32>());
+    // One lot is looked at at a time.
+    let visit = size_of::<Linked>() + 2 * size_of::<bool>() + size_of::<u32>();
+    let visits = blocks * lots.min(1) * visit;
     let held = states + (list + visits) as u64;
     meter.hold(held)?;
     let mut records = Vec::with_capacity(count);
@@ -166,7 +166,7 @@ pub(super) fn search(
     if let Some(op) = constructor {
         let next = program.blocks.partition_point(|block| block.first_op <= op);
         let at = next - 1;
-        walk(code, at, meter, |here, _, state| {
+        walk(code, at, meter, |here, _, state, _| {
             if here == op
                 && let Kind::Entry { reg: ESP, delta } = state.reg(ESP).kind()
             {
@@ -178,26 +178,30 @@ pub(super) fn search(
                     ebp: Some(state.reg(EBP)),
                 });
             }
+            Ok(())
         })?;
     }
-    let mut all = Vec::with_capacity(lots);
-    for records in records.chunks_mut(LOT) {
-        all.push(Lot::of(records, code, meter)?);
-    }
+    let all = records.len() <= LOT;
     let mut first = Vec::new();
+    // What the only lot has linked, which the writes ask for again.
+    let mut only = None;
     let reads = |at: usize| fixpoint.notes[at].takes_first();
-    if !all.is_empty() && (0..blocks).any(reads) {
+    if !records.is_empty() && (0..blocks).any(reads) {
         let ops = program.ops.iter();
         let loads = ops.filter(|op| first_load(op).is_some()).count();
         let bytes = (loads * lots + (loads * lots).div_ceil(2)) * size_of::<(u32, i32)>();
         meter.charge(program.ops.len() as u64 + sort_work(loads * lots))?;
         meter.hold(held + bytes as u64)?;
         first.reserve_exact(loads * lots);
-        for lot in &mut all {
+        for records in records.chunks_mut(LOT) {
+            let mut lot = Lot::of(records, code, meter)?;
             lot.mix(code, meter)?;
-            for at in (0..blocks).filter(|&at| lot.seen[at]).collect::<Vec<_>>() {
-                lot.follow(code, at, &mut Look::First(&mut first), meter)?;
+            for at in 0..blocks {
+                if lot.seen[at] {
+                    lot.follow(code, at, &mut Look::First(&mut first), meter)?;
+                }
             }
+            only = all.then_some((lot.entry, lot.seen));
         }
         // The lowest record of every lot is the last one.
         sort_held(&mut first);
@@ -212,11 +216,15 @@ pub(super) fn search(
     } = shown::shown(code, &first, room, meter)?;
     let mut found = Found {
         handler: None,
-        frames: Vec::with_capacity(all.iter().map(|lot| lot.records.len()).sum()),
+        frames: Vec::with_capacity(records.len()),
         below,
         registers,
     };
-    for lot in &mut all {
+    for records in records.chunks_mut(LOT) {
+        let mut lot = match only.take() {
+            Some((entry, seen)) => Lot::with(records, entry, seen),
+            None => Lot::of(records, code, meter)?,
+        };
         lot.look(code, &writes, meter)?;
         if let Some(under) = lot.handler {
             found.handler = Some(least(found.handler, under));
@@ -245,6 +253,17 @@ fn first_load(op: &Op) -> Option<Mem> {
 }
 
 impl<'a> Lot<'a> {
+    fn with(records: &'a mut [Record], entry: Vec<Linked>, seen: Vec<bool>) -> Self {
+        Lot {
+            records,
+            entry,
+            seen,
+            mixed: 0,
+            handler: None,
+            frames: 0,
+        }
+    }
+
     /// What each block has linked at its entry. A block is seen again only when more records are.
     fn of(
         records: &'a mut [Record],
@@ -260,15 +279,11 @@ impl<'a> Lot<'a> {
                 queue.push(record.block);
             }
         }
-        let mut lot = Lot {
+        let mut lot = Lot::with(
             records,
-            entry: vec![Linked::default(); blocks],
-            seen: vec![false; blocks],
-            mixed: 0,
-            handler: None,
-            frames: 0,
-            searched: 0,
-        };
+            vec![Linked::default(); blocks],
+            vec![false; blocks],
+        );
         while let Some(at) = queue.pop() {
             let at = at as usize;
             queued[at] = false;
@@ -428,7 +443,7 @@ impl<'a> Lot<'a> {
             _ => 0,
         };
         meter.charge(self.records.len() as u64 + ops as u64 * (1 + each))?;
-        walk(code, at, meter, |index, site, state| {
+        walk(code, at, meter, |index, site, state, pay| {
             let op = program.ops[index as usize];
             let esp = match state.reg(ESP).kind() {
                 Kind::Entry { reg: ESP, delta } => Some(i64::from(delta)),
@@ -451,7 +466,7 @@ impl<'a> Lot<'a> {
                     Look::Writes(shown) => {
                         let found = shown.binary_search_by_key(&index, |&(op, _)| op);
                         let shown = found.ok().map(|at| shown[at].1);
-                        self.see(code, state, &op, linked, shown);
+                        self.see(code, state, &op, linked, shown, pay)?;
                     }
                 }
             }
@@ -501,9 +516,8 @@ impl<'a> Lot<'a> {
                     linked.low = Some(at);
                 }
             }
+            Ok(())
         })?;
-        let searched = std::mem::take(&mut self.searched);
-        meter.charge(2 * searched * search_work(code.fixpoint.keys.len()))?;
         Ok(linked)
     }
 
@@ -512,72 +526,86 @@ impl<'a> Lot<'a> {
     ///
     /// An address under a hypothesis denies only a record whose place rests on it too, or what is
     /// there does after a call. The answer that supposes the one supposes the other.
-    fn see(&mut self, code: Code<'_>, state: &State, op: &Op, linked: Linked, shown: Option<i32>) {
-        writes(op, |mem, src| {
-            let from = based(state, mem, |reg| {
-                let value = *state.regs.get(usize::from(reg))?;
-                match value.kind() {
-                    Kind::Entry { reg: ESP, delta } => Some((delta, value.hypotheses())),
-                    _ => None,
-                }
-            });
-            let from = from.map(|((from, hypotheses), more)| {
-                (i64::from(from) + i64::from(more), Some(hypotheses))
-            });
-            let plain = mem.index == NO_REG && mem.bit == NO_REG && mem.segment == Segment::Flat;
-            let low = linked.low.filter(|_| {
-                let unknown = !matches!(state.reg(ESP).kind(), Kind::Entry { reg: ESP, .. });
-                plain && mem.base == ESP && unknown
-            });
-            // How far it is from the last record is certain, whatever the place of that rests on.
-            let low = low.zip(self.last(linked.records));
-            let low = low.map(|(low, last)| {
-                let hypotheses = self.records[last].hypotheses;
-                (low + i64::from(mem.disp as i32), Some(hypotheses))
-            });
-            let shown = shown.map(|shown| (i64::from(shown), None));
-            let Some((at, hypotheses)) = from.or(low).or(shown) else {
-                return;
-            };
-            let value = match src {
-                Some(Src::Reg(view)) if view.part == Part::Full => Some(state.reg(view.reg)),
-                Some(Src::Imm(number)) => Some(Value::constant(number)),
+    fn see(
+        &mut self,
+        code: Code<'_>,
+        state: &State,
+        op: &Op,
+        linked: Linked,
+        shown: Option<i32>,
+        pay: &mut Pay<'_>,
+    ) -> Result<(), Exhaustion> {
+        let mut write = None;
+        writes(op, |mem, src| write = Some((mem, src)));
+        let Some((mem, src)) = write else {
+            return Ok(());
+        };
+        let from = based(state, mem, |reg| {
+            let value = *state.regs.get(usize::from(reg))?;
+            match value.kind() {
+                Kind::Entry { reg: ESP, delta } => Some((delta, value.hypotheses())),
                 _ => None,
-            };
-            let size = if repeats(state, op) { 1 } else { mem.size };
-            let reaches = |(index, record): (usize, &Record)| {
-                let start = record.at.filter(|_| linked.records & 1 << index != 0);
-                start
-                    .is_some_and(|start| at < start + END && at + i64::from(size) > start + HANDLER)
-            };
-            if !self.records.iter().enumerate().any(reaches) {
-                return;
             }
-            self.searched += 1;
-            // The first position that it goes over, and what is there.
-            let keys = &code.fixpoint.keys;
-            let first = keys.partition_point(|&key| i64::from(key) + 4 <= at);
-            let there = keys.get(first).copied().map(i64::from);
-            let there = there.filter(|&key| key < at + i64::from(size));
-            let there = there.map(|key| (key, state.slot(first, keys)));
-            // The number that is there changes nothing, as the same handler.
-            let same = there.zip(value).is_some_and(|((key, there), value)| {
-                let whole = key == at && size == 4;
-                whole && matches!(value.kind(), Kind::Const(_)) && there.kind() == value.kind()
-            });
-            if same {
-                return;
-            }
-            let there = there.map_or(HypothesisSet::EMPTY, |(_, there)| there.hypotheses());
-            let places = self.records.iter().enumerate();
-            let places = places.filter(|(_, record)| {
-                let shared = record.hypotheses.union(there);
-                hypotheses.is_none_or(|hypotheses| hypotheses.is_subset(shared))
-            });
-            let places = places.fold(0, |all, (index, _)| all | 1 << index);
-            let under = hypotheses.unwrap_or_default();
-            self.over(at, size, linked.records & places, value, under);
         });
+        let from = from.map(|((from, hypotheses), more)| {
+            (i64::from(from) + i64::from(more), Some(hypotheses))
+        });
+        let plain = mem.index == NO_REG && mem.bit == NO_REG && mem.segment == Segment::Flat;
+        let low = linked.low.filter(|_| {
+            let unknown = !matches!(state.reg(ESP).kind(), Kind::Entry { reg: ESP, .. });
+            plain && mem.base == ESP && unknown
+        });
+        // How far it is from the last record is certain, whatever the place of that rests on.
+        let low = low.zip(self.last(linked.records));
+        let low = low.map(|(low, last)| {
+            let hypotheses = self.records[last].hypotheses;
+            (low + i64::from(mem.disp as i32), Some(hypotheses))
+        });
+        let shown = shown.map(|shown| (i64::from(shown), None));
+        let Some((at, hypotheses)) = from.or(low).or(shown) else {
+            return Ok(());
+        };
+        let value = match src {
+            Some(Src::Reg(view)) if view.part == Part::Full => Some(state.reg(view.reg)),
+            Some(Src::Imm(number)) => Some(Value::constant(number)),
+            _ => None,
+        };
+        let size = if repeats(state, op) { 1 } else { mem.size };
+        let reaches = |(index, record): (usize, &Record)| {
+            let start = record.at.filter(|_| linked.records & 1 << index != 0);
+            start.is_some_and(|start| at < start + END && at + i64::from(size) > start + HANDLER)
+        };
+        if !self.records.iter().enumerate().any(reaches) {
+            return Ok(());
+        }
+        // The first position that it goes over, and what is there.
+        let keys = &code.fixpoint.keys;
+        pay(2 * search_work(keys.len()))?;
+        spend(2 * search_work(keys.len()));
+        let first = keys.partition_point(|&key| i64::from(key) + 4 <= at);
+        let there = keys.get(first).copied().map(i64::from);
+        let there = there.filter(|&key| key < at + i64::from(size));
+        let there = there.map(|key| (key, state.slot(first, keys)));
+        // The number that is there changes nothing, as the same handler.
+        let same = there.zip(value).is_some_and(|((key, there), value)| {
+            key == at
+                && size == 4
+                && matches!(value.kind(), Kind::Const(_))
+                && value.kind() == there.kind()
+        });
+        if same {
+            return Ok(());
+        }
+        let there = there.map_or(HypothesisSet::EMPTY, |(_, there)| there.hypotheses());
+        let places = self.records.iter().enumerate();
+        let places = places.filter(|(_, record)| {
+            let shared = record.hypotheses.union(there);
+            hypotheses.is_none_or(|hypotheses| hypotheses.is_subset(shared))
+        });
+        let places = places.fold(0, |all, (index, _)| all | 1 << index);
+        let under = hypotheses.unwrap_or_default();
+        self.over(at, size, linked.records & places, value, under);
+        Ok(())
     }
 
     /// Notes what `size` bytes written at `offset` of the frame change in the records `linked`.

@@ -508,7 +508,7 @@ pub(super) fn changes(
     let mut changes = Changes::with_capacity(most);
     for at in blocks {
         let first = program.blocks[at].first_op;
-        shown::walk(code, at, meter, |op, site, state| {
+        shown::walk(code, at, meter, |op, site, state, _| {
             let mut one = Noted::default();
             let (index, op) = ((op - first) as usize, &program.ops[op as usize]);
             one.note(state, op, index, &program.summaries, sets);
@@ -518,6 +518,7 @@ pub(super) fn changes(
                 Some(last) if last.0 == site => last.1 |= arguments,
                 _ => changes.push((site, arguments)),
             }
+            Ok(())
         })?;
     }
     changes.sort_unstable();

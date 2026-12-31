@@ -381,13 +381,65 @@ fn a_write_changes_the_record_that_it_reaches() {
     assert_eq!(kept(first), [true, false]);
 }
 
+/// The names of `count` try/finally.
+fn names(count: usize) -> Vec<[&'static str; 3]> {
+    let name = |at| ["one", "body", "after"].map(|name| &*format!("{name} {at}").leak());
+    (0..count).map(name).collect()
+}
+
+/// Every lot is looked at with its own blocks also when the function reads `fs:[0]`, which looks at them
+/// before.
+#[test]
+fn a_read_of_the_first_record_changes_no_lot() {
+    let of = |write: &[u8]| {
+        let mut code = Code::default();
+        code.place("start");
+        code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
+        for [handler, body, after] in names(66) {
+            opens_a_frame(&mut code, handler);
+            if after == "after 0" {
+                // mov ecx, fs:[0]
+                code.put(&[0x64, 0x8b, 0x0d, 0, 0, 0, 0]).put(write);
+            }
+            code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+            code.short(0xeb, after);
+            code.place(handler).jump("any").place(body);
+            code.put(&[0x90; 24]).put(&[0xeb, 0xfe]).place(after);
+        }
+        code.put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+        frame(ask(&mut code, "body 0", EBP)).is_some()
+    };
+    assert!(of(&[0x90]));
+    // mov [ecx+8], eax
+    assert!(!of(&[0x89, 0x41, 8]));
+}
+
+/// Many try/except one after the other, with branches in each, fit in the memory of the dataflow.
+#[test]
+fn many_records_fit_in_the_memory_of_a_flow() {
+    let mut code = Code::default();
+    code.place("start");
+    code.put(&[0x55, 0x8b, 0xec, 0x83, 0xec, 0x18]);
+    for [handler, _, after] in names(129) {
+        opens_a_frame(&mut code, handler);
+        for _ in 0..8 {
+            // test ecx, ecx; je to the next
+            code.put(&[0x85, 0xc9, 0x74, 0]);
+        }
+        code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+        code.short(0xeb, after);
+        code.place(handler).jump("any").place(after);
+    }
+    code.place("next").put(&[0x8b, 0xe5, 0x5d, 0xc3]);
+    let answer = ask(&mut code, "next", EBP);
+    assert!(frame(answer).is_some(), "{answer:?}");
+}
+
 /// The last one of many records, one after the other. They are looked at in lots.
 #[test]
 fn every_record_is_looked_at() {
     const COUNT: usize = 66;
-    let names: Vec<[&'static str; 3]> = (0..COUNT)
-        .map(|at| ["one", "body", "after"].map(|name| &*format!("{name} {at}").leak()))
-        .collect();
+    let names = names(COUNT);
     for changed in [0, 63, 64, COUNT - 1] {
         let mut code = Code::default();
         code.place("start");
