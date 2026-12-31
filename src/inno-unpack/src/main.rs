@@ -16,6 +16,7 @@ mod glob;
 #[path = "../../native/common/interrupt.rs"]
 mod interrupt;
 mod layout;
+mod limits;
 mod output;
 mod pe;
 mod report;
@@ -60,7 +61,8 @@ Options:
   --dump OUT        also write the compiled script to this file
   --proc NAME       only this procedure or event, in any case
   --only GLOB       only the destinations that match, in any case. It can repeat, and * also crosses \\
-  --threads N       from 1 to 64 (default 4, or fewer on a machine with fewer processors)
+  --threads N       from 1 to 64 (default 4, or fewer on a machine with fewer processors). On Linux, a limit on
+                    memory leaves fewer
   -h, --help        show this help
   --version         show the version
 
@@ -226,7 +228,17 @@ fn run(request: &Request, out: &mut Output) -> Result<u8> {
     Ok(0)
 }
 
+/// A write past the limit on the size of a file raises SIGXFSZ, which ends the program and leaves its temporary directory
+/// there. With a handler the write fails instead, as in Python, which ignores that signal.
+#[cfg(target_os = "linux")]
+fn keep_running_at_the_file_size_limit() {
+    // Without a handler the signal ends the program, and there is nothing else to do.
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGXFSZ, std::sync::Arc::default());
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    keep_running_at_the_file_size_limit();
     let request = match parse(lexopt::Parser::from_env()) {
         Ok(request) => request,
         Err(message) => return usage_error(TOOL, USAGE, &message),

@@ -1556,3 +1556,141 @@ fn nothing_made_up_is_kept_for_a_file_that_setup_does_not_check() {
     );
     assert!(!folder.0.join("out/a").exists());
 }
+
+/// An installer with this many files of this size, each in a chunk of its own, that Setup installs without checking. Their
+/// hashes don't match, so a run that extracts them all ends with 1.
+#[cfg(target_os = "linux")]
+fn many(count: u32, size: usize) -> Vec<u8> {
+    let chunk = [&b"zlb\x1a"[..], &vec![7; size]].concat();
+    let files: Vec<_> = (0..count)
+        .map(|number| File {
+            unchecked: true,
+            ..file(
+                &number.to_string(),
+                number * chunk.len() as u32,
+                size as u64,
+            )
+        })
+        .collect();
+    // A file without PE headers would be read whole, which takes memory of its own.
+    program_with(&files, &chunk.repeat(count as usize), false, &[], 0)
+}
+
+/// Extracts under a limit that the words before the program set, and returns the exit code, the last line of stderr and
+/// what is in the output.
+#[cfg(target_os = "linux")]
+fn extract_under(
+    test: &str,
+    limit: &[&str],
+    data: &[u8],
+    threads: &str,
+) -> (Option<i32>, String, Vec<String>) {
+    let folder = Folder::new(test);
+    let path = folder.write("setup.exe", data);
+    let out = folder.0.join("out");
+    let output = Command::new(limit[0])
+        .args(&limit[1..])
+        .arg(env!("CARGO_BIN_EXE_inno-unpack"))
+        .args(["extract".as_ref(), path.as_os_str(), out.as_os_str()])
+        .args(["--threads", threads])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let last = said.lines().last().unwrap_or_default().to_owned();
+    (output.status.code(), last, names_in(&out))
+}
+
+/// Words that run a program after `ulimit`. The descriptors that the tests may hand down are closed, so that a limit on
+/// them means the same everywhere.
+#[cfg(target_os = "linux")]
+fn ulimit(limit: &str) -> [String; 3] {
+    let script =
+        format!("exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ulimit {limit} && exec \"$0\" \"$@\"");
+    ["sh".to_owned(), "-c".to_owned(), script]
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_past_the_size_limit_is_an_error_that_leaves_no_temporary_folder() {
+    let limit = ulimit("-f 8");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(4, 1 << 16);
+    let (code, message, left) = extract_under("file-size", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert!(message.contains("File too large"), "{message}");
+    assert_eq!(left, [""; 0]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn threads_that_cannot_start_leave_the_work_to_the_program() {
+    let limit = ["prlimit", "--nproc=1"];
+    let data = many(8, 8);
+    let (code, message, left) = extract_under("processes", &limit, &data, "4");
+    assert_eq!(code, Some(1), "{message}");
+    assert_eq!(left.len(), 8);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptors_that_threads_run_out_of_are_enough_for_one() {
+    // The output, the installer and one file at a time.
+    let limit = ulimit("-n 6");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(64, 1 << 16);
+    let (code, message, left) = extract_under("descriptors", &limit, &data, "64");
+    assert_eq!(code, Some(1), "{message}");
+    assert_eq!(left.len(), 64);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_descriptor_for_a_file_leaves_no_temporary_folder() {
+    // The installer takes the last ones, so no file can be written.
+    let limit = ulimit("-n 5");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(4, 1 << 16);
+    let (code, message, left) = extract_under("no-descriptor", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert_eq!(left, Vec::<String>::new(), "{message}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_on_the_address_space_takes_threads_away() {
+    let data = many(64, 1 << 16);
+    // In KiB. The first leaves no room for a thread, and the second for a few.
+    for space in ["-v 200000", "-v 600000"] {
+        let limit = ulimit(space);
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, left) = extract_under("space", &limit, &data, "64");
+        assert_eq!(code, Some(1), "{space} {message}");
+        assert_eq!(left.len(), 64, "{space}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_the_system_refuses_is_not_damage_in_the_installer() {
+    const SIZE: usize = 1 << 25;
+    // Stored pieces of 64 KiB in LZMA2, after the property for a dictionary of 32 MiB.
+    let mut stream = vec![26];
+    for index in 0..SIZE >> 16 {
+        stream.extend([if index == 0 { 1 } else { 2 }, 0xFF, 0xFF]);
+        stream.resize(stream.len() + (1 << 16), 7);
+    }
+    stream.push(0);
+    let files = [File {
+        method: Method::Lzma2,
+        chunk_size: stream.len() as u64,
+        ..file("a", 0, SIZE as u64)
+    }];
+    let chunks = [&b"zlb\x1a"[..], &stream].concat();
+    let data = program_with(&files, &chunks, false, &[], 0);
+    let limit = ulimit("-v 30000");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let (code, message, left) = extract_under("memory", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert_eq!(message, "inno-unpack: not enough memory for this installer");
+    assert_eq!(left, [""; 0]);
+}

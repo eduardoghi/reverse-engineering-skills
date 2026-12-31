@@ -8,7 +8,7 @@ use chacha20::XChaCha20;
 use chacha20::cipher::StreamCipher;
 use lzma_rust2::{Lzma2Reader, LzmaReader};
 
-use crate::error::{Error, Result, fail};
+use crate::error::{Error, NOT_ENOUGH_MEMORY, Result, fail};
 use crate::layout::Method;
 use crate::source::Source;
 
@@ -182,7 +182,7 @@ impl Decoder<'_> {
     pub fn read_exact(&mut self, block: &mut [u8]) -> Result<()> {
         let read = self.reader.read_exact(block);
         read.map_err(|error| {
-            if self.is_past_end() {
+            if self.is_past_end() && error.kind() != io::ErrorKind::OutOfMemory {
                 Error::Installer(ENDS_EARLY.to_owned())
             } else {
                 corrupt(error)
@@ -193,8 +193,11 @@ impl Decoder<'_> {
 
 pub const ENDS_EARLY: &str = "a chunk ends before the files it holds";
 
-/// What a decoder says about bad data.
+/// What a decoder says about bad data, or about memory that it didn't get, which says nothing about the data.
 fn corrupt(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return Error::Other(NOT_ENOUGH_MEMORY.to_owned());
+    }
     Error::Installer(if error.kind() == io::ErrorKind::UnexpectedEof {
         ENDS_EARLY.to_owned()
     } else {
