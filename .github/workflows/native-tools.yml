@@ -73,8 +73,8 @@ jobs:
       - name: Run the Rust tests
         working-directory: src/${{ matrix.tool }}
         env:
-          # Some tests of hsp-unpack make local accounts on Windows and remove them. They need an administrator
-          # and only run where this says that the machine may be changed.
+          # Some tests of hsp-unpack make local accounts and virtual disks on Windows and remove them. They need an
+          # administrator and only run where this says that the machine may be changed.
           HSP_UNPACK_ACCOUNT_TESTS: ${{ matrix.tool == 'hsp-unpack' && matrix.os == 'windows-latest' && '1' || '' }}
         # Each program of tests runs even when one before it fails, so one run tells everything.
         run: cargo test --locked --workspace --no-fail-fast

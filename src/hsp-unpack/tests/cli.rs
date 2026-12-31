@@ -985,3 +985,108 @@ fn what_a_kill_leaves_is_as_closed_as_the_file_that_was_there() {
     assert!(size(&left) > 0 && fs::File::open(&left).is_ok());
     assert_eq!(fs::read(&restricted).unwrap(), b"old");
 }
+
+/// A volume in a virtual disk, which is taken away when this is dropped.
+#[cfg(windows)]
+struct Volume {
+    root: PathBuf,
+    disk: PathBuf,
+}
+
+#[cfg(windows)]
+impl Volume {
+    fn new(folder: &std::path::Path, kind: &str) -> Self {
+        let disk = folder.join(format!("{kind}.vhdx"));
+        // A drive without a disk in it gives another error than one that isn't there.
+        let letter = ('D'..='Z').rfind(|letter| {
+            let root = format!(r"{letter}:\");
+            fs::exists(root).is_ok_and(|exists| !exists)
+        });
+        let letter = letter.unwrap();
+        diskpart(&disk, "create", "maximum=300 type=expandable").unwrap();
+        // From here on the disk is detached even if the volume isn't made.
+        let volume = Self {
+            root: PathBuf::from(format!(r"{letter}:\")),
+            disk,
+        };
+        let steps = format!(
+            "attach vdisk\ncreate partition primary\nformat fs={kind} quick\nassign letter={letter}"
+        );
+        diskpart(&volume.disk, "select", &format!("\n{steps}")).unwrap();
+        volume
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = diskpart(&self.disk, "select", "\ndetach vdisk");
+    }
+}
+
+/// Runs a command of `diskpart` for a virtual disk, with what follows it.
+#[cfg(windows)]
+fn diskpart(disk: &std::path::Path, command: &str, rest: &str) -> Result<(), String> {
+    let script = disk.with_extension("txt");
+    let text = format!("{command} vdisk file=\"{}\" {rest}\n", disk.display());
+    fs::write(&script, text).unwrap();
+    let done = Command::new("diskpart").arg("/s").arg(&script).output();
+    let done = done.unwrap();
+    if done.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&done.stdout).into_owned())
+    }
+}
+
+/// These have no reparse points, no named streams and no renaming over a file that is open, and tell an
+/// access list that they don't hold.
+#[cfg(windows)]
+#[test]
+fn fat_and_exfat_get_new_files_and_keep_what_they_hold_of_a_replaced_one() {
+    use std::os::windows::fs::{FileTimesExt, MetadataExt};
+    use std::time::{Duration, SystemTime};
+    // It changes the machine, as the accounts of other tests do.
+    if !win_security::accounts::are_allowed() {
+        return;
+    }
+    let folder = folder("volumes");
+    let input = folder.join("a.dpm");
+    fs::write(&input, archive(&[("b", b"new")])).unwrap();
+    for kind in ["fat32", "exfat"] {
+        let volume = Volume::new(&folder, kind);
+        let out = volume.root.join("out");
+        fs::create_dir(&out).unwrap();
+        let file = out.join("b");
+        let extract = || run(tool(&["extract"], &input).arg(&out));
+        assert_eq!(extract().0, Some(0), "{kind}");
+        assert_eq!(fs::read(&file).unwrap(), b"new", "{kind}");
+
+        fs::write(&file, "old").unwrap();
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let opened = fs::File::options().write(true).open(&file).unwrap();
+        opened
+            .set_times(fs::FileTimes::new().set_created(when))
+            .unwrap();
+        drop(opened);
+        windows("attrib", "+H".as_ref(), &["+S", file.to_str().unwrap()]);
+        let created = fs::metadata(&file).unwrap().creation_time();
+        let (code, _, err) = extract();
+        assert_eq!(code, Some(0), "{kind}: {err}");
+        assert_eq!(fs::read(&file).unwrap(), b"new", "{kind}");
+        let found = fs::metadata(&file).unwrap();
+        assert_eq!(found.creation_time(), created, "{kind}");
+        assert_eq!(found.file_attributes() & 0x6, 0x6, "{kind}");
+        windows("attrib", "-H".as_ref(), &["-S", file.to_str().unwrap()]);
+
+        fs::write(&file, "old").unwrap();
+        let held = fs::File::open(&file).unwrap();
+        assert_eq!(extract().0, Some(2), "{kind}");
+        drop(held);
+        windows("attrib", "+R".as_ref(), &[file.to_str().unwrap()]);
+        assert_eq!(extract().0, Some(2), "{kind}");
+        assert_eq!(fs::read(&file).unwrap(), b"old", "{kind}");
+        let left = fs::read_dir(&out).unwrap().map(|entry| entry.unwrap());
+        assert_eq!(left.map(|entry| entry.path()).collect::<Vec<_>>(), [file]);
+    }
+}
