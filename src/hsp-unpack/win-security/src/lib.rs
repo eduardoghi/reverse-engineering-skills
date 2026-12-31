@@ -6,8 +6,8 @@
 //! only for the tests.
 //!
 //! `Security` doesn't have the audit entries, which take a privilege to read, nor the process trust
-//! label and the access filters, which are other entries of the same list. Whoever compares two of
-//! them doesn't see a difference in those. On another system there is nothing here but the tests of those two.
+//! label and the access filters, which are other entries of the same list. It tells whether there can
+//! be any, and whoever compares two of them doesn't see a difference in those. On another system there is nothing here but the tests of those two.
 
 #[cfg(any(windows, test))]
 #[forbid(unsafe_code)]

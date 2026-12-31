@@ -21,8 +21,8 @@ const HEADER: usize = 20;
 const LIST_HEADER: usize = 8;
 
 /// The owner, the group, the access list and the integrity label of a file, with its resource
-/// attributes and its central policy. What Windows audits isn't here, since reading that takes a
-/// privilege.
+/// attributes and its central policy. Of what Windows audits there is only whether there can be any,
+/// since reading that takes a privilege.
 ///
 /// Two are equal when they say the same, also about what is inherited from the folder.
 #[derive(Clone, PartialEq, Eq)]
@@ -37,6 +37,8 @@ pub struct Security {
     is_auto_inherited: bool,
     /// The entries that aren't about access. Whether they are inherited isn't kept.
     labels: Option<List>,
+    /// Whether the file has a list for the labels and the audit entries, also one that looks empty.
+    has_system_list: bool,
 }
 
 #[derive(Clone)]
@@ -73,6 +75,7 @@ impl Security {
             access: list(DACL_PRESENT, 16)?,
             is_protected: control & DACL_PROTECTED != 0,
             is_auto_inherited: control & DACL_AUTO_INHERITED != 0,
+            has_system_list: labels.is_some(),
             labels: labels
                 .map(|labels| labels.as_own())
                 .filter(|labels| !labels.entries.is_empty()),
@@ -85,6 +88,26 @@ impl Security {
         let entries = |one: &Self| one.access.as_ref().map(List::as_own);
         (&self.owner, &self.group, &self.labels) == (&other.owner, &other.group, &other.labels)
             && entries(self) == entries(other)
+    }
+
+    /// Whether the file can have audit entries, or others that take a privilege to read.
+    ///
+    /// Who asks only for the labels gets the list of the file without the entries that it can't read,
+    /// and no list when the file has none, as [MS-FSA] 2.1.5.14 says. So an empty list hides
+    /// something, and one with a label can.
+    pub fn can_be_audited(&self) -> bool {
+        self.has_system_list
+    }
+
+    /// Whether both say the same but for whether they can be audited, which the folder decides for a
+    /// new file.
+    pub fn is_same_access(&self, other: &Self) -> bool {
+        let has_system_list = other.has_system_list;
+        *other
+            == Self {
+                has_system_list,
+                ..self.clone()
+            }
     }
 
     /// Whether both have the same owner.
@@ -218,7 +241,11 @@ impl fmt::Debug for Security {
         match &self.labels {
             None => Ok(()),
             Some(labels) => write!(to, ", labels {labels:?}"),
+        }?;
+        if self.has_system_list && self.labels.is_none() {
+            write!(to, ", with entries that aren't shown")?;
         }
+        Ok(())
     }
 }
 
@@ -357,6 +384,7 @@ pub(crate) mod tests {
                 owner: Vec::new(),
                 group: Vec::new(),
                 labels: None,
+                has_system_list: false,
                 ..old
             };
             assert_eq!(parse(&written), expected);
@@ -382,6 +410,29 @@ pub(crate) mod tests {
             let start = u32_at(&written, 16).unwrap();
             assert_eq!(written[start], 4);
         }
+    }
+
+    /// What Windows gives for each kind of file to who can't read the audit entries.
+    #[test]
+    fn a_list_for_audit_entries_is_seen_also_when_it_looks_empty() {
+        let access = list(&[entry(0, 0, 1, EVERYONE)]);
+        let with =
+            |control, labels: &[u8]| parse(&descriptor(control, [SYSTEM, SYSTEM, labels, &access]));
+        let none = with(DACL_PRESENT, &[]);
+        // As a file is that had its entries removed.
+        let null = with(LISTS, &[]);
+        assert!(!none.can_be_audited() && !null.can_be_audited());
+        assert_eq!(none, null);
+        let hidden = with(LISTS, &list(&[]));
+        let labeled = with(LISTS, &list(&[low_label(0)]));
+        for security in [&hidden, &labeled] {
+            assert!(security.can_be_audited(), "{security:?}");
+            assert_ne!(*security, none);
+        }
+        assert!(format!("{hidden:?}").ends_with("with entries that aren't shown"));
+        // The folder can have the new file audited when the old one isn't.
+        assert!(hidden.is_same_access(&none) && none.is_same_access(&hidden));
+        assert!(!labeled.is_same_access(&hidden) && !hidden.is_same_access(&labeled));
     }
 
     /// The first lets everyone in and the second nobody, so one must never become the other.
