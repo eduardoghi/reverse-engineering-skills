@@ -2261,13 +2261,18 @@ def rename_info(target, flags):
 
     name = target.encode("utf-16-le", "surrogatepass")
 
-    class RenameInfo(ctypes.Structure):
-        _fields_ = [("flags", ctypes.c_uint32), ("root", ctypes.c_void_p), ("length", ctypes.c_uint32),
-                    ("name", ctypes.c_uint16 * (len(name) // 2 + 1))]
+    def layout(units):
+        class RenameInfo(ctypes.Structure):
+            _fields_ = [("flags", ctypes.c_uint32), ("root", ctypes.c_void_p), ("length", ctypes.c_uint32),
+                        ("name", ctypes.c_uint16 * units)]
+        return RenameInfo
 
-    info = RenameInfo(flags, None, len(name))
+    # The size that SetFileInformationByHandle asks for is the one of the structure and the name, with zeros after it.
+    declared = layout(1)
+    size = ctypes.sizeof(declared) + len(name)
+    info = layout((size - declared.name.offset + 1) // 2)(flags, None, len(name))
     ctypes.memmove(info.name, name, len(name))
-    return info, RenameInfo.name.offset + len(name) + 2
+    return info, size
 
 
 class WindowsOutputFolder:
@@ -2445,10 +2450,13 @@ class WindowsOutputFolder:
         return security
 
     def _give_access(self, descriptor, security, shown):
-        """Give a file the DACL of security, as it is."""
+        """Give a file the DACL of security, as it is. Whoever calls this reads it back, which decides where a file
+        system, as FAT and exFAT can, says that it doesn't do this."""
         words = self._words(descriptor_of_access(security))
         if not self.api.SetKernelObjectSecurity(self._handle(descriptor), DACL_INFORMATION, words):
-            raise self._error(shown)
+            code = self.ctypes.get_last_error()
+            if code not in NOT_SUPPORTED_ERRORS:
+                raise self._error(shown, code)
 
     @contextlib.contextmanager
     def _temporary(self, shown, security=None, attributes=0):
@@ -2647,29 +2655,37 @@ class WindowsOutputFolder:
     def _check_last_moment(self, new, held, security, before, shown):
         """Between the last look at the old file and the rename, someone could still change it. The new one is in
         place, but nobody else can open it yet, so a DACL that changed is given to it now. A change that the new file
-        can't get is told."""
+        can't get is told, and so is an old file that can't be read again."""
+        def told(what):
+            return HspError(f"{escape(shown)}: the new file is in place, but {what}")
+
+        def unread(reason):
+            return told(f"the old one couldn't be read again ({reason}), so a change to it right before would be lost")
+
+        def lost(what):
+            return told(f"the {what} of the old one changed right before, and the new one doesn't have that")
+
         try:
             now = self._security(held, shown)
-        except OSError:
-            now = None  # Windows may not tell any more about a file whose name is gone
-        is_kept = True
-        if security is not None and now is not None and not is_same_security(now, security):
-            try:
-                self._give_access(new, now, shown)
-                is_kept = is_same_security(self._security(new, shown), now)
-            except OSError:
-                is_kept = False
-        what = "owner or the access list"
-        if is_kept:
-            try:
-                state = self._tell(held, shown)[0]
-            except OSError:
-                return
-            if (state.size, state.written) == (before.size, before.written):
-                return
-            what = "content"
-        raise HspError(f"{escape(shown)}: the new file is in place, but the {what} of the old one changed right before, "
-                       f"and the new one doesn't have that")
+        except OSError as error:
+            raise unread(error.strerror) from error
+        if security is not None:
+            if now is None:
+                raise unread("Windows tells no access list for it any more")
+            if not is_same_security(now, security):
+                try:
+                    self._give_access(new, now, shown)
+                    is_kept = is_same_security(self._security(new, shown), now)
+                except OSError:
+                    is_kept = False
+                if not is_kept:
+                    raise lost("owner or the access list")
+        try:
+            state = self._tell(held, shown)[0]
+        except OSError as error:
+            raise unread(error.strerror) from error
+        if (state.size, state.written) != (before.size, before.written):
+            raise lost("content")
 
 
 def output_folder(path, source):
@@ -2762,8 +2778,9 @@ even when it can be written to, and so is a file of Administrators without eleva
 entries are the ones that the folder gives. The process trust labels, the access filters, the
 extended attributes of NTFS, the object identifier, the short name and attributes such as archive,
 temporary, offline and pinned aren't kept or can change, and none of this is told. An owner or
-content of the old file that changes right as it is replaced is told with status 2, and the new
-file is in place.
+content of the old file that changes right as it is replaced is told with status 2, and so is an
+old file that can't be read again then. The new file is in place in both. In a folder that Windows
+encrypts, a file that isn't encrypted is refused, since the new one would be.
 
 Nothing is written through a link, a junction, a pipe, a socket, a device or a folder that has
 the name of a file. These aren't written over either: the file being read, a file that changes

@@ -318,6 +318,10 @@ class WindowsRules(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<H", written, 2)[0], 0x9004)
         # The kinds of entry with an object need revision 4, so it stays.
         self.assertEqual(written[struct.unpack_from("<I", written, 16)[0]], 4)
+        # Each of the two lists keeps its own.
+        labeled = descriptor(LISTS, SYSTEM_SID, SYSTEM_SID, windows_acl(self.LABEL, revision=4), windows_acl())
+        written = hsp.descriptor_to_create(hsp.parse_security(labeled))
+        self.assertEqual([written[struct.unpack_from("<I", written, at)[0]] for at in (12, 16)], [4, 2])
 
     def test_access_list_is_given_alone_and_as_it_is(self):
         for marks in (0, 0x1000, 0x400, 0x1400):
@@ -399,12 +403,14 @@ class WindowsRules(unittest.TestCase):
         info, size = hsp.rename_info(target, 3)
         name = target.encode("utf-16-le")
         pointer = ctypes.sizeof(ctypes.c_void_p)
-        self.assertEqual(size, 2 * pointer + 4 + len(name) + 2)
+        # sizeof(FILE_RENAME_INFO), which has room for one character, and the name.
+        self.assertEqual(size, 2 * pointer + 8 + len(name))
+        self.assertGreaterEqual(len(bytes(info)), size)
         data = bytes(info)[:size]
         self.assertEqual(struct.unpack_from("<I", data)[0], 3)
         self.assertEqual(data[pointer:2 * pointer], bytes(pointer))  # no RootDirectory
         self.assertEqual(struct.unpack_from("<I", data, 2 * pointer)[0], len(name))
-        self.assertEqual(data[2 * pointer + 4:], name + b"\0\0")
+        self.assertEqual(data[2 * pointer + 4:], name + bytes(size - 2 * pointer - 4 - len(name)))
 
     def test_change_right_before_the_rename_is_given_to_the_new_file_or_told(self):
         before = hsp.FileState(1, 2, 3, 4, 0x20)
@@ -421,27 +427,50 @@ class WindowsRules(unittest.TestCase):
                     raise OSError(0, "no")
                 return now if descriptor == "held" else gets or (given[-1] if given else old)
 
+            def tell(descriptor, shown):
+                if "tell" in fails:
+                    raise OSError(0, "no")
+                return state, 5
+
             def give(descriptor, wanted, shown):
                 if "give" in fails:
                     raise OSError(0, "no")
                 given.append(wanted)
 
             folder._security, folder._give_access = security, give
-            folder._tell = lambda descriptor, shown: (state, 5)
+            folder._tell = tell
             folder._check_last_moment("new", "held", old, before, "b.bin")
             return given
 
         self.assertEqual(check(), [])
         self.assertEqual(check(changed), [changed])
-        self.assertEqual(check(fails=("held",)), [])  # Windows may not tell about a file without a name
         for what, options in (
-            ("owner or the access list", {"now": changed, "fails": ("give",)}),
-            ("owner or the access list", {"now": changed._replace(owner=EVERYONE_SID), "gets": old}),
-            ("content", {"state": before._replace(size=9)}),
-            ("content", {"state": before._replace(written=9)}),
+            ("the owner or the access list of", {"now": changed, "fails": ("give",)}),
+            ("the owner or the access list of", {"now": changed._replace(owner=EVERYONE_SID), "gets": old}),
+            ("the content of", {"state": before._replace(size=9)}),
+            ("the content of", {"state": before._replace(written=9)}),
+            ("the old one couldn't be read again", {"fails": ("held",)}),
+            ("the old one couldn't be read again", {"fails": ("tell",)}),
+            ("the old one couldn't be read again", {"now": None}),
         ):
-            with self.subTest(what=what), self.assertRaisesRegex(hsp.HspError, f"new file is in place, but the {what} of"):
+            with self.subTest(options), self.assertRaisesRegex(hsp.HspError, f"new file is in place, but {what}"):
                 check(**options)
+
+    def test_file_system_that_takes_no_access_list_leaves_it_to_the_reading_back(self):
+        folder = hsp.WindowsOutputFolder.__new__(hsp.WindowsOutputFolder)
+        folder._words = lambda data: data
+        folder._handle = lambda descriptor: descriptor
+        folder._error = lambda path, code=None: OSError(0, f"error {code}", path)
+        folder.api = SimpleNamespace(SetKernelObjectSecurity=lambda *args: 0)
+        security = hsp.parse_security(self.sample())
+        for code in (1, 50, 5, 1307):
+            folder.ctypes = SimpleNamespace(get_last_error=lambda: code)
+            with self.subTest(code=code):
+                if code in (1, 50):
+                    folder._give_access(0, security, "b.bin")
+                    continue
+                with self.assertRaisesRegex(OSError, f"error {code}"):
+                    folder._give_access(0, security, "b.bin")
 
     def test_reparse_points_that_stand_for_something_else_are_refused(self):
         folder = hsp.WindowsOutputFolder.__new__(hsp.WindowsOutputFolder)
@@ -1443,6 +1472,56 @@ if os.name == "nt":
                     self.assertEqual(self.file.read_bytes(), NEW)
                     self.assert_no_leftover()
 
+        def test_old_file_that_cannot_be_read_again_after_the_rename_ends_with_2(self):
+            api = hsp.windows_api()
+            for name in ("GetKernelObjectSecurity", "GetFileInformationByHandleEx"):
+                renamed = []
+
+                def rename(handle, information, *args):
+                    done = api.SetFileInformationByHandle(handle, information, *args)
+                    if information == hsp.FILE_RENAME_INFO_EX:
+                        renamed.append(done)
+                    return done
+
+                def read(*args):
+                    if renamed:
+                        ctypes.set_last_error(5)
+                        return 0
+                    return getattr(api, name)(*args)
+
+                with self.subTest(name):
+                    self.fresh()
+                    with self.calls(SetFileInformationByHandle=rename, **{name: read}):
+                        result = self.inside()
+                    self.assert_refused(result)
+                    self.assertIn("the new file is in place, but the old one couldn't be read again", result[2])
+                    self.assertEqual(self.file.read_bytes(), NEW)
+                    self.assert_no_leftover()
+
+        def test_file_system_that_takes_no_access_list_is_judged_by_what_the_file_has(self):
+            def refused(*args):
+                ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
+                return 0
+
+            # A protected DACL without the mark of inheritance is what the creation alone gives.
+            self.file.write_bytes(OLD)
+            security = self.security(self.file)
+            closed = security._replace(access=hsp.own_entries(security.access), protected=True, inherited=False)
+            with self.opened(self.file, hsp.READ_CONTROL | hsp.WRITE_DAC) as (folder, file):
+                folder._give_access(file, closed, str(self.file))
+            with self.calls(SetKernelObjectSecurity=refused):
+                code, _, err = self.inside()
+            self.assertEqual(code, 0, err)
+            self.assertTrue(hsp.is_same_security(self.security(self.file), closed))
+            self.file.unlink()
+            self.file.write_bytes(OLD)
+            with self.calls(SetKernelObjectSecurity=refused):
+                result = self.inside()
+            self.assert_refused(result)
+            self.assertIn("keep the access list of the old one", result[2])
+            self.assertEqual(self.file.read_bytes(), OLD)
+            self.assert_no_leftover()
+
         def test_link_or_folder_that_comes_at_the_last_moment_is_not_followed(self):
             outside = self.base / "outside"
             outside.write_bytes(OLD)
@@ -1556,10 +1635,11 @@ if os.name == "nt":
                 code, _, err = result
                 statuses.append(code)
                 self.assertIn(code, (0, 2), err)
-                self.assertEqual(self.file.read_bytes(), OLD if code else NEW, err)
+                is_new = not code or "the new file is in place" in err
+                self.assertEqual(self.file.read_bytes(), NEW if is_new else OLD, err)
 
             self.every_call(fail, check)
-            # A call that only asks about the old file once the new one is in place takes nothing away.
+            # Most calls stop the replacement, and only a few have another way or nothing left to stop.
             self.assertGreater(statuses.count(2), statuses.count(0))
 
         def test_interruption_before_any_call_leaves_no_handle_and_no_temporary_file(self):
