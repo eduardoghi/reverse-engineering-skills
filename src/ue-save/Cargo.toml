@@ -19,7 +19,8 @@ tests = ["test_ue_data.SaveTest", "test_ue_data.GvasSaves", "test_output.Output"
 [dependencies]
 lexopt = "=0.3.2"
 libloading = "=0.9.1"
-miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+# `simd`, because without it the checksum of zlib is about half of the instructions of an inflate.
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc", "simd"] }
 
 [lints.rust]
 unsafe_code = "deny"
