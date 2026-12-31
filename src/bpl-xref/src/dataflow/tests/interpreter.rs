@@ -48,7 +48,7 @@ use super::super::domain::{
 };
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
-use super::super::left::{LEFT_PLACES, Left, Received, Write};
+use super::super::left::{LEFT_PLACES, Left, Received, Write, Wrote};
 use super::super::points::{self, Position, Read};
 use super::super::solve::{
     self, Block, Fixpoint, Program, Succ, Unmetered, VisitOrder, state_height, xorshift,
@@ -1403,8 +1403,11 @@ impl Machine {
             let value = random.imm32();
             self.write(at, 4, value, false, true);
         }
-        for (at, value, frame) in left {
-            self.write(at, 4, value, false, frame);
+        for (at, size, value, frame) in left {
+            for from in (0..size).step_by(4) {
+                let (at, size) = (at.wrapping_add(from), (size - from).min(4));
+                self.write(at, size, value, false, frame);
+            }
         }
         self.in_callee = false;
         if summary.flow != CallFlow::Returns {
@@ -1455,9 +1458,9 @@ impl Machine {
         true
     }
 
-    /// Where the callee leaves the values of `summary`, and whether that is by an address of the
-    /// frame.
-    fn left(&mut self, summary: &CallSummary, random: &mut Random) -> Vec<(u32, u32, bool)> {
+    /// Where the callee leaves the values of `summary`, with their bytes, and whether that is by an
+    /// address of the frame.
+    fn left(&mut self, summary: &CallSummary, random: &mut Random) -> Vec<(u32, u32, u32, bool)> {
         let esp = usize::from(ESP);
         let entry = self.regs[esp].wrapping_sub(4);
         self.in_callee = true;
@@ -1474,13 +1477,17 @@ impl Machine {
         let writes = summary.left.writes().iter();
         let leave = |write: &Write, random: &mut Random| {
             let at = base.wrapping_add(write.disp as u32);
-            let value = write.value.unwrap_or_else(|| random.imm32());
-            (at, value, frame)
+            let value = write.value().unwrap_or_else(|| random.imm32());
+            (at, u32::from(write.size()), value, frame)
         };
         let mut out: Vec<_> = writes.map(|write| leave(write, random)).collect();
         if summary.left.cut().is_some() && !out.is_empty() {
             let disp = 4 * random.below(12) as i32 - 24;
-            out.insert(0, leave(&Write { disp, value: None }, random));
+            let any = Write {
+                disp,
+                what: Wrote::Other(4),
+            };
+            out.insert(0, leave(&any, random));
         }
         out
     }
@@ -1990,9 +1997,12 @@ fn left(random: &mut Random) -> Left {
     let mut writes: Vec<Write> = Vec::new();
     for _ in 0..random.below(5) {
         let disp = first + 4 * random.below(6) as i32;
-        let value = (!random.coin(4)).then(|| random.imm32());
+        let what = match random.below(7) {
+            0..4 => Wrote::Number(random.imm32()),
+            at => Wrote::Other([4, 1, 8][at as usize - 4]),
+        };
         if writes.iter().all(|other| other.disp != disp) {
-            writes.push(Write { disp, value });
+            writes.push(Write { disp, what });
         }
     }
     Left::of(base, &writes, random.coin(6))

@@ -97,7 +97,7 @@ pub use effects::{
     CallEffects, CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta,
 };
 pub use hypotheses::{Hypothesis, HypothesisSet};
-pub use left::{Left, MOST_LEFT, Received, Write};
+pub use left::{Left, MOST_LEFT, Received, Write, Wrote};
 pub use solve::{Counts, PhaseCounts, STATE_HEIGHT, StackCheck, VisitOrder, state_height};
 pub use state::{MAX_KEYS, State, StateView};
 
@@ -1127,8 +1127,24 @@ fn returns_kept(
     Ok(out)
 }
 
-/// Whether some instruction of `program` gives ESP a value that is no address of the stack of the
-/// call. The replay of each block is charged as the ones of [`returns_kept`].
+/// Whether `op` gives `to` the value of `from`, or a constant distance of it, for ESP and EBP.
+fn takes_from(op: &Op, to: Gpr, from: Gpr) -> bool {
+    match *op {
+        Op::Leave => (to, from) == (ESP, EBP),
+        Op::Move {
+            dst,
+            src: Src::Reg(src),
+        } => (dst.reg, src.reg) == (to, from),
+        Op::Lea {
+            dst, base, index, ..
+        } => (dst, base, index) == (to, from, transfer::NO_REG),
+        _ => false,
+    }
+}
+
+/// Whether some instruction of `program` takes ESP from an EBP that is not shown to be an address of
+/// the stack of the call, as one that the body takes from the stack after a loop that moves ESP.
+/// The replay of each block is charged as the ones of [`returns_kept`].
 fn switches_stack(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -1153,12 +1169,20 @@ fn switches_stack(
             ranks: None,
         };
         let mut state = transfer::start(entry, &mut cx)?;
+        // EBP has what this block took from ESP, so it is of the same stack wherever that is
+        let mut own = false;
         for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
             transfer::apply(&mut state, op, *site, &mut cx)?;
-            let esp = state.reg(ESP).kind();
-            if !matches!(esp, Kind::Entry { reg: ESP, .. } | Kind::TopF) {
+            let known = match state.reg(ESP).kind() {
+                Kind::Entry { reg: ESP, .. } => true,
+                Kind::TopF => own,
+                _ => false,
+            };
+            if takes_from(op, ESP, EBP) && !known {
                 return Ok(true);
             }
+            let kept = !matches!(op, Op::Call { .. }) && op.written() >> EBP & 1 == 0;
+            own = takes_from(op, EBP, ESP) || own && kept;
         }
     }
     Ok(false)

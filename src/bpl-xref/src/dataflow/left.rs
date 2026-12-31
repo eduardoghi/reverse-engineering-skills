@@ -52,12 +52,54 @@ pub enum Received {
     Record,
 }
 
-/// A dword that a routine leaves at a distance from what it received.
+/// What a routine leaves at a distance from what it received.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Write {
     pub disp: i32,
-    /// `None` when it is one of some numbers, or what an instruction that only writes puts there.
-    pub value: Option<u32>,
+    pub what: Wrote,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wrote {
+    /// This dword.
+    Number(u32),
+    /// So many bytes of another value, the fewest when the paths differ. They are one of some
+    /// numbers, no dword, or what an instruction that only writes puts there.
+    Other(u8),
+}
+
+impl Default for Wrote {
+    fn default() -> Self {
+        Self::Other(0)
+    }
+}
+
+impl Wrote {
+    /// What is left by one of two writes in the same place.
+    fn join(self, other: Self) -> Self {
+        let size = |what| Write { disp: 0, what }.size();
+        match self == other {
+            true => self,
+            false => Self::Other(size(self).min(size(other))),
+        }
+    }
+}
+
+impl Write {
+    pub fn value(&self) -> Option<u32> {
+        match self.what {
+            Wrote::Number(value) => Some(value),
+            Wrote::Other(_) => None,
+        }
+    }
+
+    /// How many bytes it changes.
+    pub fn size(&self) -> u8 {
+        match self.what {
+            Wrote::Number(_) => 4,
+            Wrote::Other(size) => size,
+        }
+    }
 }
 
 /// What a routine leaves for certain. The places are all told by one base, since a write by another
@@ -83,7 +125,7 @@ impl Left {
         count: 0,
         writes: [Write {
             disp: 0,
-            value: None,
+            what: Wrote::Other(0),
         }; MOST_LEFT],
         cut: None,
     };
@@ -141,7 +183,8 @@ struct Touch {
     /// Where it writes, `None` when that may be anywhere out of the frame.
     place: Option<Place>,
     size: u8,
-    /// What it leaves there for certain, `Some(None)` when nothing tells which value.
+    /// What it leaves there for certain, `Some(None)` when nothing tells which value or it is of no
+    /// dword.
     value: Option<Option<u32>>,
     /// The load that gave the address of a place of [`Received::Record`], if that is what it read.
     record: Option<u32>,
@@ -227,7 +270,7 @@ pub(super) fn left(
     let blocks = program.blocks.len() * (size_of::<Kept>() + size_of::<u32>());
     let room = stores * (size_of::<Touch>() + size_of::<Place>());
     let room = room + blocks + program.ops.len() * size_of::<u32>();
-    let each = size_of::<Option<Option<u32>>>() + size_of::<(Place, Option<u32>)>();
+    let each = size_of::<Option<Wrote>>() + size_of::<(Place, Wrote)>();
     let room = room + stores * size_of::<Reach>() + stores.min(PLACES) * each;
     budget
         .reserve_temp(room as u64)
@@ -286,19 +329,22 @@ pub(super) fn left(
         let each = 5 * search_work(places.len()) + batches;
         charge_budget(budget, each * touched.len() as u64)?;
         let mut reaches = Vec::with_capacity(stores);
-        // What the writes of a known value leave in each one, `Some(None)` when it is not the same,
-        // whether or not each write reaches a return.
-        let mut values: Vec<Option<Option<u32>>> = vec![None; places.len()];
+        // What the writes of a known value leave in each one, with no value when it is not the same,
+        // and the bytes that all of them write, whether or not each write reaches a return.
+        let mut values: Vec<Option<Wrote>> = vec![None; places.len()];
         for touch in &touched {
             let reach = Reach::of(touch, &places);
             if let Some(at) = reach.known {
                 let value = &mut values[usize::from(at)];
-                let same = value.is_none_or(|one| Some(one) == touch.value);
-                *value = Some(touch.value.flatten().filter(|_| same));
+                let own = touch
+                    .value
+                    .flatten()
+                    .map_or(Wrote::Other(touch.size), Wrote::Number);
+                *value = Some(value.map_or(own, |one| one.join(own)));
             }
             reaches.push(reach);
         }
-        let mut found: Vec<(Place, Option<u32>)> = Vec::with_capacity(places.len());
+        let mut found: Vec<(Place, Wrote)> = Vec::with_capacity(places.len());
         for (batch, some) in places.chunks(BATCH).enumerate() {
             let first = batch * BATCH;
             let mut blocks = vec![Kept::default(); program.blocks.len()];
@@ -307,11 +353,11 @@ pub(super) fn left(
             }
             let kept = kept(budget, program, states, blocks, some.len())?;
             let left = (0..some.len()).filter(|at| kept >> at & 1 != 0);
-            found.extend(left.map(|at| (some[at], values[first + at].flatten())));
+            found.extend(left.map(|at| (some[at], values[first + at].unwrap_or_default())));
         }
         charge_budget(budget, sort_work(found.len()))?;
         found.sort_unstable_by_key(|(place, _)| place.order());
-        for (place, value) in found {
+        for (place, what) in found {
             let count = usize::from(left.count);
             debug_assert!(count == 0 || left.base == place.base);
             left.base = place.base;
@@ -321,7 +367,7 @@ pub(super) fn left(
             }
             left.writes[count] = Write {
                 disp: place.disp,
-                value,
+                what,
             };
             left.count += 1;
         }
@@ -589,7 +635,7 @@ fn touch_of(
     };
     let value = match (src, popped) {
         (Some(Src::Imm(value)), _) => Some(Some(value)),
-        (Some(Src::Reg(view)), _) if view.part == Part::Full => number(state.reg(view.reg), sets),
+        (Some(Src::Reg(view)), _) => number(state.reg(view.reg), sets),
         (_, Some(popped)) => number(popped, sets),
         _ => only_writes(op).map(|_| None),
     };
@@ -597,7 +643,9 @@ fn touch_of(
         block,
         place: Some(Place { base, disp }),
         size: mem.size,
-        value: value.filter(|_| mem.size == 4),
+        value: value
+            .filter(|_| mem.size != 0)
+            .map(|value| value.filter(|_| mem.size == 4)),
         record,
     })
 }
@@ -695,12 +743,13 @@ thread_local! {
     pub(super) static LEFT_PLACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A dword of the frame of a caller that a call leaves with another value.
+/// Bytes of the frame of a caller that a call leaves with another value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Written {
     /// From the ESP of the entry of the caller.
     pub at: i32,
-    /// `None` when the callee leaves one of some values.
+    pub size: u8,
+    /// `None` when the callee leaves one of some values, or no dword.
     pub value: Option<u32>,
 }
 
@@ -785,7 +834,8 @@ pub(crate) fn written(
             let at = base.checked_add(write.disp);
             *out = at.map(|at| Written {
                 at,
-                value: write.value,
+                size: write.size(),
+                value: write.value(),
             });
         }
     }

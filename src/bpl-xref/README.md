@@ -1011,17 +1011,17 @@ and may not return.
   its instructions do not tell and returns by a stack that nobody can tell, or by a known place that
   is not the one of the call, gives back none of the registers that it writes, so they are
   destroyed. A `mov esp, ebp` or a `leave` moves ESP by a value unless EBP is there an address of
-  the stack of the call, which a word taken from the stack may not be. That takes too the ones of a
-  routine that aligns the stack or reserves a block by a value and restores ESP from memory. One
-  that makes calls, has an `enter` or moves ESP only by amounts that its instructions tell, as in a
-  loop, destroys only the ones that it writes and does not read, since what it saved may come back
-  when the other side switches again. A body that writes none of the four, nor the word at ESP, nor
-  ESP but by its calls and returns, and has no exception handler keeps them without the dataflow,
-  under the convention when it makes calls. This dataflow has the ceilings of a flow of its own,
-  apart from those of the analysis of the function, so a function whose body needs it may pay both.
-  A body with an instruction that gives the control to other code (Local dataflow) proves no
-  register kept. A quota that stops it refuses the whole body, the bytes removed included, and the
-  callers take the default effect with that quota as its cause.
+  the stack of the call, which the received EBP and a word taken from the stack may not be. That
+  takes too the ones of a routine that aligns the stack or reserves a block by a value and restores
+  ESP from memory. One that makes calls, has an `enter` or moves ESP only by amounts that its
+  instructions tell, as in a loop, destroys only the ones that it writes and does not read, since
+  what it saved may come back when the other side switches again. A body that writes none of the
+  four, nor the word at ESP, nor ESP but by its calls and returns, and has no exception handler
+  keeps them without the dataflow, under the convention when it makes calls. This dataflow has the
+  ceilings of a flow of its own, apart from those of the analysis of the function, so a function
+  whose body needs it may pay both. A body with an instruction that gives the control to other code
+  (Local dataflow) proves no register kept. A quota that stops it refuses the whole body, the bytes
+  removed included, and the callers take the default effect with that quota as its cause.
 - A body that uses the EBP it receives works in the frame of its caller
   (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
   A use is the received value in an address, a copy, a store or a result that depends on it, on
@@ -1053,30 +1053,31 @@ and may not return.
   and `PrivateFrame`. So one that calls another routine and then writes by its own frame pointer is
   read. In the caller that address may rest on what every position of it rests on after the call,
   as the ESP that an earlier call gives back does, and the value then lists it. The caller has that
-  number there, or an unknown value when the number depends on the path, as after a store of its
-  own. An object of the same class is another value too, so the class of what was there is lost
-  with it. The answer is then a candidate, and a step of it names the call that left the value, and
-  what its address rests on. After a call of which nothing is known the ESP of the caller is not
-  known either. A routine that then writes by ESP above the arguments that it removes may write
-  over any position, also when it writes in its own arguments and leaves them to its caller, as a
-  `cdecl` routine does. Nothing is supposed of the positions, and a step of the answer names that
-  call too. What may have changed the dword hides the write, which is a later write by an address
-  told by something else, one of a part of it, one that may not happen or a call. A variable of the
+  number there, as after a store of its own, or an unknown value over the bytes of the write when
+  the number depends on the path or the write is not of a dword. An object of the same class is
+  another value too, so the class of what was there is lost with it. The answer is then a
+  candidate, and a step of it names the call that left the value, and what its address rests on.
+  After a call of which nothing is known the ESP of the caller is not known either. A routine that
+  then writes by ESP above the arguments that it removes may write over any position, also when it
+  writes in its own arguments and leaves them to its caller, as a `cdecl` routine does. Nothing is
+  supposed of the positions, and a step of the answer names that call too. What may have changed
+  the dword hides the write, which is a later write by an address told by something else, one of a
+  part of it, which is told in its place, one that may not happen or a call. A variable of the
   module and the block of the thread are no place of a frame, so a write there hides nothing. The
   code that a jump leads to is not read, and keeps the frame by the convention, as a routine that
   is called does. A routine that is only the jump leaves what that code leaves, which is read once
   for all the routines that only jump there. A write by `fs` of no exception frame of the flow
   keeps a body from being exact, and what it leaves is read too when it returns with no frame
-  linked. A value that an instruction writes without reading memory, as `stosd`, `movd` and `fstp`
-  do, and a register with one of some numbers leave an unknown one there. A write of any other
-  value that is not known tells nothing, since it may put back what was there. So a routine that
-  writes on some paths only, one that writes by ESP after it moved it in a loop or after a call,
-  one that calls another routine after the write, one that writes a value that the dataflow does
-  not follow, as an `add` or a `cmpxchg` of memory, an `imul` and a `rep stosd` of more than one
-  do, and one that calculates the address leave the convention in the answer. A routine that leaves
-  more than 32 values, or that writes numbers in more than 512 places, has a summary with a mark
-  that it is cut (`dataflow::MOST_LEFT`). Then an answer that needs a position of the caller after
-  the call is `Incomplete` with the quota of the dataflow.
+  linked. A value of any size that an instruction writes without reading memory, as `stosd`,
+  `movd`, `movq` and `fstp` do, and a register with one of some numbers leave an unknown one there.
+  A write of any other value that is not known tells nothing, since it may put back what was there.
+  So a routine that writes on some paths only, one that writes by ESP after it moved it in a loop
+  or after a call, one that calls another routine after the write, one that writes a value that the
+  dataflow does not follow, as an `add` or a `cmpxchg` of memory, an `imul` and a `rep stosd` of
+  more than one do, and one that calculates the address leave the convention in the answer. A
+  routine that leaves more than 32 values, or that writes numbers in more than 512 places, has a
+  summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an answer that needs a position
+  of the caller after the call is `Incomplete` with the quota of the dataflow.
 - The body also shows when every `ret` that it reaches has in EAX what the routine received there
   (`CallSummary::gives_eax`), with no hypothesis. A constructor that receives a class reference and
   gives it back made no object, so it gives no type, and a step of the answer says why. The caller
@@ -3309,8 +3310,8 @@ marks the handler too. The result is
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans, traps or a jump or return to
 another code segment, and whose final states agree on the stack pointer and have no return that finds a known address
-other than the one that the function received (`ReturnsElsewhere`), nor a call that gives in EAX,
-ECX or EDX an address below ESP, where the routine called has the address of its return and may
+other than the one that the function received (`ReturnsElsewhere`), nor a call that gives in a
+register other than EBP an address below ESP, where the routine called has the address of its return and may
 write over it (the same cause); a weak flow
 is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may

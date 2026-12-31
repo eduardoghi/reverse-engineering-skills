@@ -1903,11 +1903,14 @@ fn a_routine_that_receives_an_address_below_the_stack_has_no_answer_after_it() {
         runtime(&mut code);
         edi(&code)
     };
-    let below: [&[u8]; 4] = [
+    let below: [&[u8]; 7] = [
         &[0x8d, 0x44, 0x24, 0xfc],       // lea eax, [esp-4]
         &[0x8d, 0x4c, 0x24, 0xfb],       // lea ecx, [esp-5]
         &[0x8b, 0xd4, 0x83, 0xea, 1],    // mov edx, esp; sub edx, 1
         &[0x54, 0x58, 0x83, 0xe8, 0x40], // push esp; pop eax; sub eax, 40h
+        &[0x8d, 0x5c, 0x24, 0xfc],       // lea ebx, [esp-4]
+        &[0x8d, 0x74, 0x24, 0xfc],       // lea esi, [esp-4]
+        &[0x8d, 0x7c, 0x24, 0xfc],       // lea edi, [esp-4]
     ];
     for given in below {
         let cause = DegradeCause::ReturnsElsewhere;
@@ -1918,9 +1921,9 @@ fn a_routine_that_receives_an_address_below_the_stack_has_no_answer_after_it() {
         );
     }
     let above: [&[u8]; 3] = [
-        &[0x8b, 0xc4],             // mov eax, esp
-        &[0x8d, 0x44, 0x24, 4],    // lea eax, [esp+4]
-        &[0x8d, 0x5c, 0x24, 0xfc], // lea ebx, [esp-4], which is no parameter
+        &[0x8b, 0xc4],          // mov eax, esp
+        &[0x8d, 0x44, 0x24, 4], // lea eax, [esp+4]
+        &[0x8d, 0x5c, 0x24, 4], // lea ebx, [esp+4]
     ];
     for given in above {
         gives_one(asked(given));

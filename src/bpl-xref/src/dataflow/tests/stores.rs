@@ -3,7 +3,7 @@
 use super::super::domain::{self, EAX, EBP, EBX, ECX, EDX, ESI, ESP, Kind, OriginKind, Value};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
-use super::super::left::{Left, Received, Write};
+use super::super::left::{Left, Received, Write, Wrote};
 use super::super::state::State;
 use super::super::transfer;
 use super::lattice::op;
@@ -523,7 +523,7 @@ fn what_a_callee_leaves_lists_what_its_address_rests_on() {
     let keys = [-12, -10, -4];
     let write = Write {
         disp: 0,
-        value: Some(5),
+        what: Wrote::Number(5),
     };
     let left = Left::of(Received::Register(EBP), &[write], false);
     let shared = HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame);
@@ -564,7 +564,7 @@ fn what_a_callee_leaves_by_an_argument_lists_what_the_stack_pointer_rests_on() {
     let keys = [-16, -12];
     let write = Write {
         disp: 0,
-        value: Some(5),
+        what: Wrote::Number(5),
     };
     let mut state = State::entry();
     state.regs[usize::from(ESP)] = Value::entry(ESP, -16).assuming(BODY);

@@ -2543,7 +2543,7 @@ fn left_by_eax(bytes: &[u8]) -> Vec<(i32, Option<u32>)> {
     let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
     let writes = left.writes().iter();
     assert!(left.is_empty() || left.base() == Received::Register(EAX));
-    writes.map(|one| (one.disp, one.value)).collect()
+    writes.map(|one| (one.disp, one.value())).collect()
 }
 
 /// A value that comes from no memory and that the dataflow does not know is another one. One that a
@@ -2558,7 +2558,7 @@ fn a_body_tells_the_values_that_it_only_writes() {
     let store = [0x89, 0x48, 8];
     // test edx, edx; je to the next instruction
     let ways = [0x85, 0xd2, 0x74, 0];
-    let cases: [(&str, Vec<u8>, Written); 16] = [
+    let cases: [(&str, Vec<u8>, Written); 21] = [
         // push 5; pop [eax+8]
         ("a pop", vec![0x6a, 5, 0x8f, 0x40, 8], five),
         (
@@ -2578,7 +2578,19 @@ fn a_body_tells_the_values_that_it_only_writes() {
         ("a pop of a register", vec![0x52, 0x8f, 0x40, 8], nothing),
         ("movd", vec![0x66, 0x0f, 0x7e, 0x40, 8], other),
         ("fstp of 4 bytes", vec![0xd9, 0x58, 8], other),
-        ("fstp of 8 bytes", vec![0xdd, 0x58, 8], nothing),
+        // a write of another size than a dword is another value too
+        ("fstp of 8 bytes", vec![0xdd, 0x58, 8], other),
+        ("movq", vec![0x66, 0x0f, 0xd6, 0x40, 8], other),
+        ("a byte", vec![0xc6, 0x40, 8, 0], other),
+        ("a word", vec![0x66, 0xc7, 0x40, 8, 0, 0], other),
+        // mov ecx, 5; mov [eax+8], cl
+        (
+            "a part of a number",
+            vec![0xb9, 5, 0, 0, 0, 0x88, 0x48, 8],
+            other,
+        ),
+        // mov [eax+8], cl
+        ("a part of a register", vec![0x88, 0x48, 8], nothing),
         // lea edi, [eax+8]
         ("stosd", vec![0x8d, 0x78, 8, 0xab], other),
         ("rep stosd", vec![0x8d, 0x78, 8, 0xf3, 0xab], nothing),
@@ -2631,6 +2643,65 @@ fn a_body_tells_the_values_that_it_only_writes() {
         let both = [alone, vec![(16, Some(9))]].concat();
         assert_eq!(left_by_eax(&read), both, "{name}, after another write");
     }
+}
+
+/// A write that only puts a value is told by the received ESP or EBP too, whatever the distance is
+/// from the register that has the address.
+#[test]
+fn a_body_tells_what_it_only_writes_by_esp_and_by_ebp() {
+    let left = |bytes: &[u8]| {
+        let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
+        let writes = left.writes().iter();
+        let writes: Vec<_> = writes
+            .map(|one| (one.disp, one.size(), one.value()))
+            .collect();
+        (left.base(), writes)
+    };
+    let eight = |base| (base, vec![(8, 4, None)]);
+    let movd = |tail: &[u8]| [&[0x66, 0x0f, 0x7e][..], tail].concat();
+    // push ebp; push eax; pop ebp; movd [ebp-8], xmm0, with eax+16 in ebp; pop ebp; ret
+    let by_ebp = [
+        &[0x55, 0x8d, 0x40, 16, 0x50, 0x5d][..],
+        &movd(&[0x45, 0xf8]),
+        &[0x5d, 0xc3],
+    ];
+    assert_eq!(left(&by_ebp.concat()), eight(Received::Register(EAX)));
+    // push 5; pop [ebp-8] in the place of the movd
+    let popped = [
+        &[0x55, 0x8d, 0x40, 16, 0x50, 0x5d][..],
+        &[0x6a, 5, 0x8f, 0x45, 0xf8, 0x5d, 0xc3],
+    ];
+    let five = (Received::Register(EAX), vec![(8, 4, Some(5))]);
+    assert_eq!(left(&popped.concat()), five);
+    // mov ecx, 8; movd [esp+ecx], xmm0; ret
+    let by_index = [&[0xb9, 8, 0, 0, 0][..], &movd(&[0x04, 0x0c]), &[0xc3]];
+    assert_eq!(left(&by_index.concat()), eight(Received::Register(ESP)));
+    // add esp, 8; movd [esp], xmm0; sub esp, 8; ret
+    let by_sum = [
+        &[0x83, 0xc4, 8][..],
+        &movd(&[0x04, 0x24]),
+        &[0x83, 0xec, 8, 0xc3],
+    ];
+    assert_eq!(left(&by_sum.concat()), eight(Received::Register(ESP)));
+    // a local of the body is no place of the caller
+    let local = [
+        &[0x55, 0x8b, 0xec, 0x51][..],
+        &movd(&[0x45, 0xfc]),
+        &[0x59, 0x5d, 0xc3],
+    ];
+    assert_eq!(left(&local.concat()).1, []);
+    // movq [eax+8], xmm0; and mov byte [eax+8], 0, on one of two paths
+    let movq = [0x66, 0x0f, 0xd6, 0x40, 8];
+    let wide = (Received::Register(EAX), vec![(8, 8, None)]);
+    assert_eq!(left(&[&movq[..], &[0xc3]].concat()), wide);
+    let paths = [
+        &[0x85, 0xd2, 0x74, 6][..],
+        &[0xc6, 0x40, 8, 0, 0xeb, 5],
+        &movq,
+        &[0xc3],
+    ];
+    let least = (Received::Register(EAX), vec![(8, 1, None)]);
+    assert_eq!(left(&paths.concat()), least);
 }
 
 /// A write by `fs` that is of no exception frame of the flow keeps the body from being exact. What
@@ -2768,7 +2839,11 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
             nothing,
         ),
         // mov byte [eax+8], 5
-        ("a byte", vec![0xc6, 0x40, 8, 5, 0xc3], nothing),
+        (
+            "a byte",
+            vec![0xc6, 0x40, 8, 5, 0xc3],
+            (Received::Register(EAX), Some((8, None))),
+        ),
         // mov [eax+4], ecx
         (
             "a value right before it",
@@ -2887,7 +2962,7 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
         (
             "a part of it after",
             [&eax[..], &[0xc6, 0x40, 0x0b, 1], &ret].concat(),
-            nothing,
+            (Received::Register(EAX), Some((11, None))),
         ),
         // mov [edx], ecx, which may be the same place
         (
@@ -2929,7 +3004,7 @@ fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
         let found: Vec<_> = left
             .writes()
             .iter()
-            .map(|one| (one.disp, one.value))
+            .map(|one| (one.disp, one.value()))
             .collect();
         assert_eq!(found, write.into_iter().collect::<Vec<_>>(), "{name}");
         assert_eq!((left.base(), left.cut().is_some()), (base, false), "{name}");
@@ -3875,7 +3950,66 @@ fn a_body_that_changes_to_another_stack_by_ebp_or_by_a_known_place_gives_back_no
     ];
     let known = [&[0x68][..], &place].concat(); // push CELL
     let direct = [&[0xbc][..], &place].concat(); // mov esp, CELL
-    let cases: [(&str, Vec<u8>); 8] = [
+    // mov ecx, 3; push ecx; dec ecx; jnz to the push
+    let deep = [0xb9, 3, 0, 0, 0, 0x51, 0x49, 0x75, 0xfc];
+    // pop ecx; mov [ebp-24], ecx; mov [ebp-28], ebp; push ebx, so that the block of the caller has
+    // the address where the call returns
+    let moved = [0x59, 0x89, 0x4d, 0xe8, 0x89, 0x6d, 0xe4, 0x53];
+    let cases: [(&str, Vec<u8>); 15] = [
+        (
+            "a word after a loop",
+            [&all[..1], &deep, &push, &all[1..], &over, &back].concat(),
+        ),
+        // sub esp, 8; popad
+        (
+            "a word of popad after a loop",
+            [
+                &all[..1],
+                &deep,
+                &push,
+                &[0x83, 0xec, 8, 0x61],
+                &over,
+                &back,
+            ]
+            .concat(),
+        ),
+        // lea esp, [ebp-32]
+        (
+            "the value received in ebp, never saved",
+            [&moved[..], &[0x8d, 0x65, 0xe0], &back].concat(),
+        ),
+        // push ebp; pop ebp; lea esp, [ebp-32]
+        (
+            "a distance of the value received in ebp",
+            [&moved[..], &[0x55, 0x5d, 0x8d, 0x65, 0xe0], &back].concat(),
+        ),
+        // push ebp; pop ebp; lea esp, [ebp-36]; mov ecx, 1; add esp, 4; dec ecx; jnz to the add
+        (
+            "the value received in ebp before a loop",
+            [
+                &moved[..],
+                &[0x55, 0x5d, 0x8d, 0x65, 0xdc, 0xb9, 1, 0, 0, 0],
+                &[0x83, 0xc4, 4, 0x49, 0x75, 0xfa],
+                &back,
+            ]
+            .concat(),
+        ),
+        // sub ebp, 32; push ebp; pop ebp; mov esp, ebp
+        (
+            "a value calculated from the one received in ebp",
+            [&moved[..], &[0x83, 0xed, 32, 0x55, 0x5d], &over, &back].concat(),
+        ),
+        // lea eax, [ebp-32]; push eax; mov ebp, esp; leave; mov esp, ebp
+        (
+            "a word by leave",
+            [
+                &moved[..],
+                &[0x8d, 0x45, 0xe0, 0x50, 0x8b, 0xec, 0xc9],
+                &over,
+                &back,
+            ]
+            .concat(),
+        ),
         // push ebp; pop ebp
         (
             "the value received in ebp",

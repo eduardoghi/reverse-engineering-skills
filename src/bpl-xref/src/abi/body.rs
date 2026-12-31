@@ -36,8 +36,8 @@
 //!   none kept. A body that calls nothing and moves ESP by a value too has every register that it
 //!   writes in `unrestored` (`ReturnStack::Moved` or `Conflict` with `StackWrites::Other`), and any
 //!   other one only the ones that no instruction reads (`unread`). ESP moves by a value when it
-//!   takes an EBP that the dataflow does not show to be an address of the stack of the call
-//!   (`dataflow::KeptAtReturns::switches`).
+//!   takes the received EBP, or one that the dataflow does not show to be an address of the stack
+//!   of the call (`dataflow::KeptAtReturns::switches`).
 //! - `caller_frame` tells that some path from the entry uses the EBP that the body receives,
 //!   so the body works by the frame pointer of its caller, as a routine written in assembly
 //!   to share the code of others does. That is a read of EBP before the whole register is
@@ -181,8 +181,8 @@ pub struct BodyFacts {
     /// Some path from the entry reads the EBP of the caller other than to save it, before the
     /// body sets EBP or from the word of its own frame that saved it.
     pub caller_frame: bool,
-    /// ESP may take the value of EBP after a word of the stack was put there, so only the dataflow
-    /// tells whether it is still the stack of the call.
+    /// ESP may take the value of EBP while that is what the body received there or a word of the
+    /// stack, so only the dataflow tells whether it is still the stack of the call.
     pub pops_frame: bool,
     /// The body has an `enter`, after which the dataflow does not follow ESP.
     pub enters: bool,
@@ -609,7 +609,7 @@ pub(crate) struct BodyReader<'f> {
     to_frame: bool,
     /// The body gives EBP a value that is neither its frame nor a word of its stack.
     ebp_as_data: bool,
-    /// EBP has a word of the stack at this point of the block.
+    /// EBP has what the body received, or a word of the stack, at this point of the block.
     popped: bool,
     /// Whether an instruction puts a number in memory, or a register, through a register.
     writes: [bool; 2],
@@ -700,7 +700,7 @@ impl<'f> BodyReader<'f> {
             self.block = at;
             self.seen = 0;
             self.last = None;
-            self.popped = false;
+            self.popped = self.entry == Some(at);
             self.raised = 0;
         }
         let (writes, restores) = saved_writes(instruction);
@@ -1156,17 +1156,13 @@ fn writes_through(instruction: &Instruction) -> Option<bool> {
             return None;
         }
         if (memory.base, memory.index) != (Register::None, Register::None) {
-            writes = Some((operand.access, memory));
+            writes = Some(operand.access);
         }
     }
-    let (access, memory) = writes?;
-    let disp = memory.displacement as i32;
+    let access = writes?;
     match instruction.mnemonic {
         M::Mov | M::Xchg => Some(has_immediate(instruction)),
-        // a local and the word at ESP are no place of the caller
-        _ if memory.base == Register::EBP && disp < 0 => None,
-        _ if memory.base == Register::ESP && disp < 4 => None,
-        _ if access == OpAccess::Write && memory.size.size() == 4 => Some(true),
+        _ if access == OpAccess::Write => Some(true),
         M::Stosd => Some(false),
         _ => None,
     }

@@ -1165,8 +1165,12 @@ pub(crate) fn call(
     }
     // The arguments that the callee removes are pruned with the rest below ESP.
     for one in written.writes.into_iter().flatten() {
-        let near = below(one.at.saturating_sub(3))..below(one.at.saturating_add(4));
-        (cx.pay)(work(one.at.saturating_sub(3)) + work(one.at.saturating_add(4)))?;
+        let (from, to) = (
+            one.at.saturating_sub(3),
+            one.at.saturating_add(i32::from(one.size)),
+        );
+        let near = below(from)..below(to);
+        (cx.pay)(work(from) + work(to))?;
         let sets = cx.arena.sets();
         let new = one
             .value

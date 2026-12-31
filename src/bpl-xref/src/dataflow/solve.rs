@@ -39,7 +39,8 @@ use std::collections::BinaryHeap;
 use super::DegradeCause;
 use super::defs::FirstDwords;
 use super::domain::{
-    Arena, EAX, EBP, ECX, EDX, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT, Value,
+    Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT,
+    Value,
 };
 use super::effects::CallSummary;
 use super::hypotheses::{Hypothesis, HypothesisSet};
@@ -177,7 +178,8 @@ fn is_elsewhere(address: Value, sets: &Sets) -> bool {
     }
 }
 
-/// Whether a routine called at `state` receives an address below ESP in a register. That is where
+/// Whether a routine called at `state` receives an address below ESP in a register other than EBP,
+/// which is taken for the frame of the caller. That is where
 /// the call puts the address of its return, and nothing that the caller gives is there. The register
 /// may be one that the routine does not read, which is not looked at.
 fn may_change_the_return(state: &State) -> bool {
@@ -188,7 +190,7 @@ fn may_change_the_return(state: &State) -> bool {
     else {
         return false;
     };
-    [EAX, ECX, EDX]
+    [EAX, ECX, EDX, EBX, ESI, EDI]
         .into_iter()
         .any(|reg| matches!(state.reg(reg).kind(), Kind::Entry { reg: ESP, delta } if delta < top))
 }
