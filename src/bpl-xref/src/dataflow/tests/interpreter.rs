@@ -29,6 +29,8 @@
 //! incoming arguments of the caller), every value outside its abstract value
 //! must list one of them.
 
+mod definitions;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
