@@ -2514,3 +2514,55 @@ fn the_stack_after_an_imported_constructor_needs_the_vmt_of_its_class() {
         assert_eq!(value(&list[2]), at(0), "{name}");
     }
 }
+
+/// What a callee leaves in the frame of its caller is the same whether its own function was asked
+/// before, asked in the same query or never asked.
+#[test]
+fn what_a_callee_leaves_is_the_same_in_any_order_of_the_functions() {
+    let store = [0xc7, 0x44, 0x24, 28, 5, 0, 0, 0]; // mov dword [esp+28], 5
+    let jump = |from: u32| -> Vec<u8> {
+        let to = WEAK.wrapping_sub(from + 5).to_le_bytes();
+        [&[0xe9][..], &to].concat()
+    };
+    let leaves = [&store[..], &[0xc3]].concat();
+    let writes = [&store[..], &jump(LEAF + store.len() as u32)].concat();
+    let cases: [(&str, &[u8], &[u8], Value); 3] = [
+        ("only the jump", &jump(LEAF), &leaves, Value::Const(5)),
+        ("a write and the jump", &writes, &[0xc3], Value::Const(5)),
+        ("a jump to nothing", &jump(LEAF), &[0xc3], Value::Const(7)),
+    ];
+    // after mov eax, [ebp-8]
+    let loaded = reg(CALLER, Point::After(va(CALLER + 18)), EAX);
+    let leaf = reg(LEAF, Point::Before(va(LEAF)), ESP);
+    for (name, callee, next, expected) in cases {
+        for named in [false, true] {
+            let mut pe = Pe::new();
+            pe.export("@Unit@Caller$qqrv", CALLER);
+            pe.export("@Unit@Leaf$qqrv", LEAF);
+            if named {
+                pe.export("@Unit@Weak$qqrv", WEAK);
+            }
+            // push ebp; mov ebp, esp; sub esp, 32; mov dword [ebp-8], 7
+            let open = [
+                0x55, 0x8b, 0xec, 0x83, 0xec, 32, 0xc7, 0x45, 0xf8, 7, 0, 0, 0,
+            ];
+            pe.code(CALLER, &open);
+            pe.code(CALLER + 13, &call(CALLER + 13, LEAF));
+            // mov eax, [ebp-8]; mov esp, ebp; pop ebp; ret
+            pe.code(CALLER + 18, &[0x8b, 0x45, 0xf8, 0x8b, 0xe5, 0x5d, 0xc3]);
+            pe.code(LEAF, callee);
+            pe.code(WEAK, next);
+            let data = pe.build();
+            let alone = full(&data, &[loaded]);
+            assert_eq!(value(&alone[0]), expected, "{name}, {named}");
+            assert_eq!(full(&data, &[leaf, loaded])[1..], alone, "{name}, {named}");
+            assert_eq!(full(&data, &[loaded, leaf])[..1], alone, "{name}, {named}");
+            let mut budget = Budget::new(generous());
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            analysis.values(&[leaf]).unwrap();
+            let after = analysis.values(&[loaded]).unwrap().answers;
+            assert_eq!(after, alone, "{name}, {named}");
+        }
+    }
+}
