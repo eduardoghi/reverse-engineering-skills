@@ -2542,9 +2542,10 @@ class WindowsOutputFolder:
         rename leaves the DACL of the new file as it is, while ReplaceFileW adds the entries of the folder to it."""
         with self._opened() as holding:
             with self._opened() as writing:
-                # The access that writing over it would ask for, sharing nothing, which a read-only file, a running
-                # program and a file that another program has open refuse.
-                old = self._open(writing, path, GENERIC_READ | GENERIC_WRITE | DELETE, share=SHARE_NONE)
+                # What replacing it takes, sharing nothing, which a read-only file, a running program and a file that
+                # another program has open refuse. Reading isn't asked for, since only a named stream is read, and an
+                # antivirus can scan all of a file before it lets one open it to read.
+                old = self._open(writing, path, GENERIC_WRITE | DELETE, share=SHARE_NONE)
                 self._require_file(old, shown)
                 self._check_in_folder(old, shown)
                 if os.path.samestat(os.fstat(old), self.source):

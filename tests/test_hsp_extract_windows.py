@@ -9,6 +9,7 @@ tests that act between two steps of the Python code in the test process say so.
 """
 import contextlib
 import faulthandler
+import io
 import os
 import secrets
 import shutil
@@ -922,6 +923,54 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         self.assertEqual(changed_by, [DENIED, DENIED])
                     # With the list of the old one, only that the file is shared with nobody keeps the reader out.
                     self.assertEqual(later, [(SHARING_VIOLATION, DENIED, DENIED, DENIED)] * 2)
+
+        def file_without_read_access(self, stream=False):
+            """self.file as one of the other account, which may write and delete it, and not read it."""
+            self.command("icacls", str(self.out), "/grant", f"{self.other.name}:(OI)(CI)M")
+            with self.other.acting():
+                self.file.write_bytes(OLD)
+            if stream:
+                self.write_stream("kept", b"stream", self.file)
+            self.command("icacls", str(self.file), "/inheritance:r", "/grant:r", "*S-1-5-32-544:F",
+                         f"{self.other.name}:(W,D,RC,RA)")
+            self.assertEqual(self.other.code(self.file), DENIED)
+            self.assertEqual(self.other.code(self.file, FILE_APPEND_DATA), 0)
+            return metadata(self.file)
+
+        def test_file_that_the_account_may_write_but_not_read_is_replaced_and_stays_unreadable(self):
+            before = self.file_without_read_access()
+            result = self.extract_as_other([("b.bin", NEW)])
+            self.assertEqual(result[0], 0, result)
+            self.assertEqual(self.file.read_bytes(), NEW)
+            self.assertEqual(metadata(self.file), before)
+            self.assertEqual(self.other.code(self.file), DENIED)
+            self.assert_no_leftover()
+
+        def test_new_content_of_a_file_that_the_account_may_not_read_is_never_open_to_it(self):
+            """The Python code in the test process, which acts as the other account, to try while it writes."""
+            before = self.file_without_read_access()
+            arguments = ["hsp-unpack", "extract", self.write(program([("b.bin", NEW)])), str(self.out)]
+            tried = []
+
+            def look():  # on the thread that already acts as the account
+                tried.append(open_code(next(self.out.glob(".hsp-unpack-*.part"))))
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "argv", arguments), contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err), self.before(hsp.os, "write", look), self.other.acting():
+                code = hsp.main()
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertEqual(tried, [DENIED])
+            self.assertEqual(metadata(self.file), before)
+
+        def test_stream_that_the_account_may_not_read_keeps_the_old_file(self):
+            before = self.file_without_read_access(stream=True)
+            result = self.extract_as_other([("b.bin", NEW)])
+            self.assertEqual(result[0], 2, result)
+            self.assertIn("keep the named streams of the old one", result[2])
+            self.assertEqual(self.file.read_bytes(), OLD)
+            self.assertEqual(metadata(self.file), before)
+            self.assert_no_leftover()
 
         def test_account_without_access_to_the_folder_keeps_the_file(self):
             for name in ("may not add files", "may not open it"):
