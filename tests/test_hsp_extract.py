@@ -944,7 +944,8 @@ if os.name == "nt":
             self.assert_no_leftover()
 
         def owner(self, path):
-            script = (f"(Get-Acl -LiteralPath '{path}').GetOwner("
+            # Get-Acl is in a module, which Windows PowerShell doesn't load with the module path of PowerShell 7.
+            script = (f"[System.IO.File]::GetAccessControl('{path}', 'Owner').GetOwner("
                       f"[System.Security.Principal.SecurityIdentifier]).Value")
             done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
                                   timeout=60, check=True)
