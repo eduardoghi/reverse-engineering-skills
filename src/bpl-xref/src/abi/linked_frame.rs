@@ -66,6 +66,9 @@ const FS_PREFIX: u8 = 0x64;
 /// It also bounds the arrivals, so the insert of one among them, which is not charged, moves at
 /// most this many, and a reading, which is charged, makes at most two inserts.
 const READ_LIMIT: usize = 1024;
+/// The frames of a flow that an instruction is looked for in, for one unit of work. An instruction
+/// may be looked for twice.
+const FRAMES_PER_UNIT: u64 = 4;
 /// The work of a look for the routine of a handler.
 const LOOK_WORK: u64 = 32;
 
@@ -813,7 +816,12 @@ fn may_link_somewhere<'a>(
     flow: &Flow,
 ) -> Result<bool, CfgError> {
     let mut links = false;
-    for block in flow.blocks.iter().filter(|block| may_name_fs(image, block)) {
+    for block in &flow.blocks {
+        let looks = names_of_fs(image, block);
+        if looks == 0 {
+            continue;
+        }
+        charge_the_frames(budget, flow, looks)?;
         let mut registers = Registers::default();
         budget.visit_block(image, flow, block, RedecodeKind::Semantic, |instruction| {
             links |= registers.chain_write(instruction) == Some(ChainWrite::MayLink)
@@ -930,9 +938,10 @@ fn walk_the_blocks<'a>(
         let block = &flow.blocks[at];
         let edges = edges_of(flow, block);
         budget.charge_work(
-            1 + edges.len() as u64 * search_work(flow.blocks.len()),
+            1 + edges.len() as u64 * search_work(flow.blocks.len()) + u64::from(block.len),
             WorkKind::Query,
         )?;
+        charge_the_frames(budget, flow, names_of_fs(image, block))?;
         budget.visit_block(image, flow, block, RedecodeKind::Semantic, |instruction| {
             match registers.chain_write(instruction) {
                 Some(ChainWrite::MayLink) if !links_a_frame_of(image, flow, instruction) => {
@@ -995,9 +1004,22 @@ fn block_of(flow: &Flow, rva: u32) -> Option<usize> {
     (rva < block.start_rva + u32::from(block.len)).then_some(at)
 }
 
-fn may_name_fs(image: &PeView<'_>, block: &BasicBlock) -> bool {
+/// The most instructions of `block` that may go through `fs`. Who asks pays for its bytes.
+fn names_of_fs(image: &PeView<'_>, block: &BasicBlock) -> usize {
     let code = image.tail(Rva(block.start_rva)).unwrap_or_default();
-    memchr::memchr(FS_PREFIX, &code[..code.len().min(usize::from(block.len))]).is_some()
+    memchr::memchr_iter(FS_PREFIX, &code[..code.len().min(usize::from(block.len))]).count()
+}
+
+/// Charges the looks of `count` instructions among the frames of `flow` ([`links_a_frame_of`] and
+/// [`in_a_frame`]).
+fn charge_the_frames(
+    budget: &mut CfgBudget<'_>,
+    flow: &Flow,
+    count: usize,
+) -> Result<(), CfgError> {
+    let frames = flow.exception_frames.len() as u64;
+    let work = count as u64 * frames.div_ceil(FRAMES_PER_UNIT);
+    Ok(budget.charge_work(work, WorkKind::Query)?)
 }
 
 /// Whether `instruction` is the link of a frame that the flow holds, the one that its region
@@ -1007,9 +1029,10 @@ fn links_a_frame_of(image: &PeView<'_>, flow: &Flow, instruction: &Instruction) 
         return false;
     };
     let end = rva.0 + u32::from(instruction.len);
-    flow.exception_frames
-        .iter()
-        .any(|frame| frame.region_start == end)
+    flow.exception_frames.iter().any(|frame| {
+        crate::look();
+        frame.region_start == end
+    })
 }
 
 /// Whether `instruction` lies between the opening and the stub of a frame that the flow holds,
@@ -1018,9 +1041,10 @@ fn in_a_frame(image: &PeView<'_>, flow: &Flow, instruction: &Instruction) -> boo
     let Some(rva) = image.va_to_rva(instruction.address) else {
         return false;
     };
-    flow.exception_frames
-        .iter()
-        .any(|frame| (frame.open_rva..frame.handler_rva).contains(&rva.0))
+    flow.exception_frames.iter().any(|frame| {
+        crate::look();
+        (frame.open_rva..frame.handler_rva).contains(&rva.0)
+    })
 }
 
 #[cfg(test)]

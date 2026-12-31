@@ -1,7 +1,7 @@
 //! The reading that tells whether a routine may link a frame, over routines assembled here.
 
 use super::*;
-use crate::cfg::{CfgLimits, CfgResource};
+use crate::cfg::{CfgLimits, CfgResource, FlowCache, FlowOptions};
 use crate::{Budget, ClassIndex, ExportTable, ImportTable, Limits};
 
 #[allow(clippy::duplicate_mod)]
@@ -799,4 +799,67 @@ fn a_look_for_the_routine_of_a_handler_is_paid() {
         least_work(&not_looked) + LOOK_WORK,
         least_work(&looked) + decode
     );
+}
+
+/// What the flow of a routine with `frames` finally frames and `reads` loads of `fs:[esi]` costs to
+/// look for a link that it leaves, and the looks among its frames. Each load is by `fs` or, with the
+/// same length, by `ds`. The routine links another frame and takes it out.
+fn looked(frames: u32, reads: usize, by_fs: bool) -> (u64, u64) {
+    let load = [if by_fs { 0x64 } else { 0x3e }, 0x8b, 0x06];
+    let write = |routine: u32| {
+        let mut code = Vec::new();
+        for _ in 0..frames {
+            code.extend(frame(code.len() as u32, &[], &[], routine, &TO_THE_BODY));
+        }
+        // push dword fs:[0]
+        code.extend([0x64, 0xff, 0x35, 0, 0, 0, 0]);
+        code.extend(LINK);
+        code.extend(load.repeat(reads));
+        code.extend(UNLINK);
+        code.extend(RET);
+        code
+    };
+    let routine = write(0).len() as u32;
+    let mut pe = Pe::new();
+    pe.code(TEXT_RVA, &[write(routine), RET.to_vec()].concat());
+    pe.export("@Unit1@Start$qqrv", TEXT_RVA);
+    pe.export(HANDLE_FINALLY, TEXT_RVA + routine);
+    let data = pe.build();
+    let mut own = Budget::default();
+    let image = PeView::parse(&data, &mut own).unwrap();
+    let exports = ExportTable::parse(&image, &mut own).unwrap();
+    let imports = ImportTable::parse(&image, &mut own).unwrap();
+    let classes = ClassIndex::discover(&image, &mut own).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut own).unwrap();
+    let mut budget = CfgBudget::new(&mut own, CfgLimits::default());
+    let mut flows = FlowCache::new();
+    let start = Va(u64::from(START));
+    let options = FlowOptions::LOCATE;
+    let flow = flows
+        .get(&image, &index, &imports, start, options, &mut budget)
+        .unwrap();
+    assert_eq!(flow.exception_frames.len(), frames as usize);
+    assert_ne!(flow.metrics.frame_orphans, 0);
+    crate::LOOKED.set(0);
+    let before = budget.session_work();
+    let walk = &mut Walk::default();
+    assert!(!returns_linked(&mut budget, &image, flow, walk).unwrap());
+    (budget.session_work() - before, crate::LOOKED.get())
+}
+
+/// An instruction that goes through `fs` is looked for among all the frames of the flow, and that is
+/// paid for by the frames.
+#[test]
+fn the_looks_among_the_frames_are_paid() {
+    for (frames, reads) in [(4, 200), (8, 200), (8, 400)] {
+        let (paid, looks) = looked(frames, reads, true);
+        let (alone, few) = looked(frames, reads, false);
+        let more = looks - few;
+        assert!(more >= u64::from(frames) * reads as u64, "{frames} {reads}");
+        // An instruction is looked for twice at most.
+        assert!(
+            2 * FRAMES_PER_UNIT * (paid - alone) >= more,
+            "{frames} {reads}"
+        );
+    }
 }
