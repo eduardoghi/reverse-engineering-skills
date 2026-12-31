@@ -422,9 +422,7 @@ file-backed executable code. Import slots, zero-fill, padding without content,
 truncated regions and addresses outside executable sections are counted and reported
 on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
 function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
-for absent classes and types, and escape names from the file before writing. Virtual
-slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
-stage; call resolution is not implemented here.
+for absent classes and types, and escape names from the file before writing.
 
 ## Images and classes
 
@@ -464,7 +462,8 @@ open when:
 
 - `exported`, the class or one known to descend from it is imported or exported, by any address of
   its structure or by a cell with the address of its VMT, or the export table is damaged
-- `invalid-line`, a class of the images has a parent cell that names no class
+- `invalid-line`, a class of the images has a parent cell that names no class, or has no parent and
+  is not `TObject`, the only class of the language without one
 - `unseen-classes`, the relocations of an image are damaged, its file ends before the bytes that a
   section declares, or something in it has the shape of a class that `ClassIndex` does not have and
   a known class as its parent
@@ -475,14 +474,93 @@ these conditions at every byte that the file has for the headers and the section
 own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
 open.
 
-A closed list still supposes one thing of the images, which holds for the whole tool and which the
-answers do not repeat. Every class has the shape of a VMT in one of the two layouts, with its bytes
-in the file. The shape is a first cell with the address of the VMT, a name and a field for the
-parent, each of these dwords whole in the headers or in one section. So are the cell that the field
-for the parent leads to and each exported dword that has a VMT. What has that shape but no known
-class as its parent opens nothing, since any large image has such data. Under that condition a
+A closed list still supposes two things of the images, which hold for the whole tool and which the
+answers do not repeat. A class named `TObject` without a parent is the root, and not a class that
+lost its parent. Every class has the shape of a VMT in one of the two layouts, with its bytes in the
+file. The shape is a first cell with the address of the VMT, a name and a field for the parent, each
+of these dwords whole in the headers or in one section. So are the cell that the field for the
+parent leads to and each exported dword that has a VMT. What has that shape but no known class as
+its parent opens nothing, since any large image has such data. Under the condition on the shape a
 class that was not found but descends from a known one opens the list all the same, because the
 first one below the known class has it as its parent.
+
+## Slots of a VMT
+
+`SlotReader` lists the code that a call through a VMT can reach, that of an object or of a class
+reference. No command uses it yet. The caller says what it knows of the receiver and the offset
+that the call reads. The receiver is an exact class, a class or one below it, the class of an import
+that the images do not have or one below that, or any class. The methods of `TObject` are at
+negative offsets, between `vmtParent` and the VMT.
+
+An answer always says how complete its list is. `Closed` has every target, under the suppositions of
+the answer, the two conditions on the classes above and that nothing writes to a VMT while the
+program runs. `Refused` means that the quota ran out. The list has the first targets of the whole
+one, and the reasons seen until then are not given. `Open` gives the reasons why some may be
+missing, those of the lists of classes and these:
+
+- `class-not-given`, the class asked about is in a module that was not given, or the images do not
+  resolve its symbol, as when two of them are the same module, the symbol is ambiguous, the export
+  is forwarded or missing, or the table of exports is damaged
+- `other-modules`, any other module can have more classes, as when nothing is known of the receiver
+- `table-end-unknown`, the table does not end at a structure of its own class in its section, as
+  the compilers write it, so the slot may be past the end. Its target is listed with `bounded`
+  false, and what it holds may be no method
+- `unread-slot`, a slot does not hold the address of code, or an import may fill it
+
+A table of the VMT ends at the first structure after it, which has to be of the class itself and a
+whole number of slots away. A field of another class that points into the table leaves the end
+unknown. So does a field of its own, when it points inside a slot, which is never an end, or to the
+start of one, because the loader relocates that dword. In an image without relocations, or where a
+damaged table of them lacks that dword, only a field that points inside a slot is told apart, and
+the end supposes that none points to the start of a slot of its own VMT.
+
+A target is the address that the slot has, inside a section of code. That a routine starts there is
+not checked, but the call goes there all the same.
+
+`SlotAnswer::complete_under` gives the list only when it is closed and supposes no more than the
+caller accepts. An empty one means that no class that the receiver can have has the slot, so what is
+known of the receiver and the call contradict each other. An empty list can also come from images of
+different versions, and then no supposition of the answer says so.
+
+A slot of a package often holds a jump through an import, which `ImageSet::import_jump` follows to
+the method in the other image. The slots of the abstract methods hold one routine of the RTL, and
+`SlotReader::is_known_abstract` knows it by its symbol. An executable has the routine without a
+symbol, so there the answer `false` does not say that the method has a body.
+
+`SlotAnswer::lacking` counts the tables of the receiver that do not have the slot. When the list has
+targets too, the call says that the object is of a class that has it, as in a method that turns
+`Self` into a class below its own. A class has at least the slots of the one above it in the same
+image, so the end of a shorter table is not known.
+
+### Slots of an interface
+
+`InterfaceWorld` reads the interface types of the images, by address and never by name, with the line
+of each one up to the root, and the entries of the interface table of every class. With it a
+`SlotReader` also answers for a call through an interface, by its type or its GUID, or through any
+interface. Such a list is never closed, since any module can implement an interface.
+
+The slot of an interface holds a stub, and `Path` says what was read of it:
+
+- `Interface`, the stub takes the offset of the entry back from the interface pointer and jumps to
+  the method, so the call reaches a method of that object
+- `Virtual`, the stub makes the same adjustment and calls a virtual method, which is listed for the
+  class of the entry and for each one below it
+- `Unadjusted`, the stub jumps to this code with another object or without that adjustment, as when
+  a property gives the interface. The code is reached, but the file does not confirm the receiver
+- `Stub`, the code is not of a known form, and the target is the stub itself
+
+An entry has the interface of its GUID, whatever type the table names for it, as `GetInterface`
+looks it up. A `dispinterface` with that GUID has a line of its own, and counts only when no other
+type of the images declares the GUID. The type counts only for an entry without a GUID. A generic
+interface without a GUID has one type in each module that uses it, and a question about one does not
+list the entries of the other. Three reasons open the list besides those above:
+
+- `unknown-interface`, an entry may be of the interface asked about, but the images do not have its
+  type or a type of its line, or have only a `dispinterface` with its GUID, whose line is another
+  one, or it has no GUID and the table does not name its type
+- `method-table-missing`, a class gives the interface by a property and has no method table for it.
+  The call reads the table of the object that the property gives, which the list does not have
+- `unread-interfaces`, the interface table of some class cannot be read
 
 ## Borland names and Delphi signatures
 

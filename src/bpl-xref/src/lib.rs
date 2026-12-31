@@ -21,6 +21,7 @@ pub mod fingerprint;
 mod hash_bytes;
 mod image;
 pub mod images;
+pub mod interfaces;
 mod limits;
 pub mod locate;
 pub mod program;
@@ -28,6 +29,7 @@ mod resources;
 mod rtti;
 mod sha256;
 pub mod sites;
+pub mod slots;
 mod strings;
 mod symbols;
 #[cfg(test)]
