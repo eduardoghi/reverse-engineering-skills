@@ -737,6 +737,20 @@ fn only_jump(flow: &Flow) -> Option<u32> {
     }
 }
 
+/// Where the code of a routine is whose own `flow` is only a direct jump past its reach. That code
+/// has a reach of its own, so its flow says all that the routine does and nothing of it is cut.
+fn past_reach(image: &PeView<'_>, flow: &Result<&Flow, CfgError>) -> Option<Va> {
+    let flow = flow.as_ref().ok()?;
+    let ([block], [edge]) = (&flow.blocks[..], &flow.unresolved[..]) else {
+        return None;
+    };
+    let is_far = edge.reason == UnresolvedReason::OutsideSpan && edge.limit.is_some();
+    let to = edge
+        .target()
+        .filter(|_| is_far && block.instruction_count == 1)?;
+    Some(Va(image.image_base().0 + u64::from(to)))
+}
+
 impl EffectCache {
     pub fn new() -> Self {
         Self::default()
@@ -1294,7 +1308,10 @@ impl EffectCache {
         }
         self.stats.flows += 1;
         let work = budget.session_work();
-        let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        let mut flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        if let Some(to) = past_reach(image, &flow) {
+            flow = flows.get(image, index, imports, to, FlowOptions::LOCATE, budget);
+        }
         self.stats.flow_work += budget.session_work() - work;
         let flow = match flow {
             Ok(flow) => flow,
@@ -1449,7 +1466,11 @@ impl EffectCache {
         (to, links_frame, exact): Jump,
     ) -> Result<Result<Left, BodyRefusal>, CfgError> {
         let start = Va(image.image_base().0 + u64::from(to));
-        let flow = match flows.get(image, index, imports, start, FlowOptions::LOCATE, budget) {
+        let mut flow = flows.get(image, index, imports, start, FlowOptions::LOCATE, budget);
+        if let Some(to) = past_reach(image, &flow) {
+            flow = flows.get(image, index, imports, to, FlowOptions::LOCATE, budget);
+        }
+        let flow = match flow {
             Ok(flow) => flow,
             Err(CfgError::InvalidStart) => return Ok(Ok(Left::NOTHING)),
             Err(CfgError::Exhausted(resource)) => {
@@ -1617,7 +1638,10 @@ impl EffectCache {
             return Ok(Ok(linked));
         }
         let work = budget.session_work();
-        let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        let mut flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        if let Some(to) = past_reach(image, &flow) {
+            flow = flows.get(image, index, imports, to, FlowOptions::LOCATE, budget);
+        }
         self.stats.flow_work += budget.session_work() - work;
         let flow = flow?;
         let linked = self.search_link(budget, image, flow)?;

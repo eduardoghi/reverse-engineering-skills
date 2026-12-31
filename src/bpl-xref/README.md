@@ -1206,7 +1206,8 @@ of the live memory refuses the body of its target only, and keeps the quota
 (`BodyRefusal::Exhausted`). A fixed limit that leaves out a part of the body does the same, with
 `Span` for a jump in the section of the start to 256 KiB or more past it, and `Edges` for a table of
 more than 4096 entries, one whose bound may be further up than the `MAX_BOUND_CHAIN` instructions
-before its jump and an `on` table of more than `MAX_ON_ENTRIES`. The edge that is not followed keeps
+before its jump and an `on` table of more than `MAX_ON_ENTRIES`. A routine that is only such a far
+jump is read where it goes instead, from there with a reach of its own. The edge that is not followed keeps
 it (`UnresolvedEdge::limit`). The part may give back another EBP, remove any number of bytes or
 return with a frame linked, so every answer of a caller names the limit, one before the call
 included, and the exit code is 2. An effect that a quota refused, either way, has the default fields

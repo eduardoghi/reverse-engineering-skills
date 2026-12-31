@@ -455,6 +455,15 @@ impl Reading<'_, '_> {
         (from < FLOW_LIMIT).then_some(to)
     }
 
+    /// Where the routine is, when it starts with a jump to `va` past what a flow of it reaches. It is
+    /// read from there, as its flow is.
+    fn past_reach(&self, va: u32) -> Option<u32> {
+        let to = self.image.va_to_rva(Va(u64::from(va)))?;
+        let from = to.0.checked_sub(self.entry)?;
+        let same = self.image.section_at(to)?.rva == self.image.section_at(Rva(self.entry))?.rva;
+        (from >= FLOW_LIMIT && same).then_some(to.0)
+    }
+
     /// Arrives where `instruction`, at `rva`, goes on. `false` when the flow has to tell.
     fn follow(
         &mut self,
@@ -522,6 +531,12 @@ impl Reading<'_, '_> {
             // to another code segment
             if target.is_none() {
                 return Ok(false);
+            }
+            if rva == self.entry
+                && instruction.flow == FlowControl::UnconditionalBranch
+                && let Some(to) = target.and_then(|target| self.past_reach(target))
+            {
+                self.entry = to;
             }
             match target.and_then(|target| self.inside(target)) {
                 // a flow leaves where a function starts, and a frame linked here stays so
