@@ -92,11 +92,17 @@ impl Security {
 
     /// Whether the file can have audit entries, or others that take a privilege to read.
     ///
-    /// Who asks only for the labels gets the list of the file without the entries that it can't read,
-    /// and no list when the file has none, as [MS-FSA] 2.1.5.14 says. So an empty list hides
-    /// something, and one with a label can.
+    /// Who asks only for the labels gets the list of the file without the entries that it can't read, and
+    /// no list when the file has none, as [MS-FSA] 2.1.5.14 says and NTFS, ReFS and a share of Windows
+    /// do. So an empty list hides something, but for one without entries that ReFS can keep, and one with
+    /// a label can. Samba gives no list to who can't read all of it.
     pub fn can_be_audited(&self) -> bool {
         self.has_system_list
+    }
+
+    /// Whether the entries that can be read are any, as an integrity label.
+    pub fn has_labels(&self) -> bool {
+        self.labels.is_some()
     }
 
     /// Whether both say the same but for whether they can be audited, which the folder decides for a
@@ -429,6 +435,7 @@ pub(crate) mod tests {
             assert!(security.can_be_audited(), "{security:?}");
             assert_ne!(*security, none);
         }
+        assert!(labeled.has_labels() && !hidden.has_labels());
         assert!(format!("{hidden:?}").ends_with("with entries that aren't shown"));
         // The folder can have the new file audited when the old one isn't.
         assert!(hidden.is_same_access(&none) && none.is_same_access(&hidden));

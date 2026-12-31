@@ -8,9 +8,9 @@
 //! anything is written to it. An old file whose owner or access list a new one can't get is left as
 //! it was.
 //!
-//! The audit entries take a privilege to read and to give, which isn't asked for. Without it, Windows
-//! still tells that a file has a list for them. An old file with one is left as it was, since a new one
-//! only gets the audit entries of the folder.
+//! The audit entries take a privilege to read and to give, which isn't asked for. Without it, NTFS, ReFS
+//! and a share of Windows still tell that a file has a list for them. An old file with one is left as it
+//! was, since a new one only gets the audit entries of the folder. Samba doesn't tell.
 //!
 //! The temporary file stays open and shared with nobody until it has its name, and it is renamed and
 //! removed by its handle. So nobody opens it before it is in place, and no other file is taken for
@@ -147,8 +147,10 @@ impl Folder {
             return Err(in_the_way("a file that Windows encrypts"));
         }
         let security = security(&held).map_err(|error| not_kept(ACCESS, error))?;
-        if security.as_ref().is_some_and(Security::can_be_audited) {
-            return Err(not_kept("audit entries", unreadable()));
+        if let Some(security) = &security
+            && security.can_be_audited()
+        {
+            return Err(may_be_audited(security));
         }
         Ok(Some(Old {
             found,
@@ -440,12 +442,21 @@ fn another() -> io::Error {
     io::Error::other("Windows gave it another")
 }
 
-/// A label or a resource attribute stands in the same list as the audit entries, and then Windows
-/// doesn't tell whether there are any.
-fn unreadable() -> io::Error {
-    io::Error::other(
-        "their list, which labels and resource attributes are also in, takes a privilege to read",
-    )
+/// The refusal of a file whose list can have audit entries. One that looks empty has them, but for one
+/// without any that ReFS can keep, and nothing tells of one with a label.
+fn may_be_audited(security: &Security) -> io::Error {
+    if security.has_labels() {
+        io::Error::other(
+            "the old one has an integrity label, a resource attribute or a central policy, and then \
+             Windows doesn't tell without a privilege whether it has audit entries too, which a new \
+             file can't keep, so the old one stays",
+        )
+    } else {
+        not_kept(
+            "audit entries",
+            io::Error::other("reading them takes a privilege"),
+        )
+    }
 }
 
 fn check_is_file(found: &fs::Metadata) -> io::Result<()> {
@@ -1205,7 +1216,11 @@ mod tests {
             assert!(before.0.contains("(AU;"), "{name}: {before:?}");
             let done = scratch.publish(name, "new");
             let after = (audited(&old), sddl(&old));
-            let expected = "a new file can't keep the audit entries of the old one";
+            let expected = if name.ends_with("label") {
+                "the old one has an integrity label, a resource attribute or a central policy"
+            } else {
+                "a new file can't keep the audit entries of the old one"
+            };
             let is_told = matches!(&done, Err(error) if error.to_string().starts_with(expected));
             if !is_told || after != before || text_of(&old) != "old" {
                 failures.push(format!("{name}: {done:?}\n  {before:?}\n  {after:?}"));
