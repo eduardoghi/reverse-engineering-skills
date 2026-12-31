@@ -7,15 +7,16 @@
 //!
 //! A write is only given when the flow has every way, it certainly happens and nothing between it
 //! and the read may have changed the table again. A call may, and so may a write through an address
-//! that is not known to be of another place. One that puts a number is given too, since that may leave
-//! no table of the class wherever it is. A routine that writes nothing in memory changes none. Another part of the same object is another place. So
-//! is one of the frame below what the caller has, unless the object can be there, which one of an
-//! entry of the function is not, nor any other one while no address of the frame got out. Two
-//! registers have one object when one definition gives both. An object can
-//! also have been in a place of the frame or have had a number added once. The object of a load is
-//! also what an earlier load of that place got, when nothing between them may have
-//! changed it. Each way can have an earlier load of its own. What the last write before the load
-//! of a fixed address left there, in one block, is what the load gets.
+//! that is not known to be of another place. One that puts a number is given too, since that may
+//! leave no table of the class wherever it is. A routine that writes nothing in memory changes
+//! none. Another part of the same object is another place. So is one of the frame below what the
+//! caller has, unless the object can be there, which one of an entry of the function is not, nor
+//! any other one while no address of the frame got out. Two registers have one object when one
+//! definition gives both. An object can also have been in a place of the frame or have had a number
+//! added once. The object of a load is also what an earlier load of that place got, when nothing
+//! between them may have changed it. Each way can have an earlier load of its own. What the last
+//! write before the load of a fixed address or of a field left there, in one block, is what the
+//! load gets.
 //!
 //! No hypothesis counts here, since what one gives cannot deny another one. After a call that is
 //! only supposed to keep a register, a write through it is of the object of the reader when
@@ -263,6 +264,8 @@ pub(super) struct Touch {
     place: Option<Place>,
     /// Whether it certainly writes there, and not something that is known only under a hypothesis.
     sure: bool,
+    /// The definition whose value it writes, when that is one.
+    puts: Option<DefSite>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -461,6 +464,15 @@ pub(super) struct Room {
     numbers: Numbers,
 }
 
+/// Whether the function puts what `site` gives in a field that the list reads.
+fn is_put(site: DefSite, closing: &Closing, meter: &mut FlowMeter<'_, '_>) -> Result<bool, Stop> {
+    if closing.puts.is_empty() {
+        return Ok(false);
+    }
+    meter.charge(search_work(closing.puts.len()))?;
+    Ok(closing.puts.binary_search(&site).is_ok())
+}
+
 /// What is known of a write that is not known to be in an object.
 #[derive(Clone, Copy, Debug, Default)]
 struct Apart {
@@ -526,6 +538,20 @@ impl Read<'_> {
                 loads |= 1 << (disp >> 2 & 63);
             }
         }
+        for at in 0..closing.origins.len() {
+            let (site, origin) = closing.origins[at];
+            if matches!(origin, Origin::Load { .. })
+                && let Some(op) = self.op_of(site, meter)?
+                && let Some(stored) = self.put_before(op, closing, meter)?
+                && let Definitions::One(site) = stored.from
+            {
+                let budget = meter.budget.parent_mut();
+                budget.push(&mut closing.puts, site)?;
+            }
+        }
+        meter.budget.parent_mut().sort(closing.puts.len())?;
+        sort_held(&mut closing.puts);
+        closing.puts.dedup();
         let mut useful = self.moves_stack();
         for op in listed.iter().map(|&op| op as usize).chain(rest) {
             if useful {
@@ -557,6 +583,11 @@ impl Read<'_> {
                 let id = self.id_of(base, meter)?;
                 closing.need(id, base, meter.budget.parent_mut())?;
             }
+        }
+        for at in 0..closing.puts.len() {
+            let site = closing.puts[at];
+            let id = self.id_of(site, meter)?;
+            closing.need(id, site, meter.budget.parent_mut())?;
         }
         Ok(())
     }
@@ -635,7 +666,7 @@ impl Read<'_> {
                             && matches!(program.ops[at - 1], Op::Store { mem: to, .. } if to == mem)
                     }
                 },
-                _ if addition(before).is_some() => true,
+                _ if addition(before).is_some() || !closing.puts.is_empty() => true,
                 _ => closing.has(id),
             });
         }
@@ -661,7 +692,7 @@ impl Read<'_> {
         if place.is_apart(0) {
             return Ok(false);
         }
-        if closing.has(self.id_of(place.base, meter)?) {
+        if closing.has(self.id_of(place.base, meter)?) || is_put(place.base, closing, meter)? {
             return Ok(true);
         }
         let made = self
@@ -688,6 +719,7 @@ impl Read<'_> {
             op: op as u32,
             place: None,
             sure: false,
+            puts: None,
         };
         let what = &self.program.ops[op];
         let (mut mem, src) = match *what {
@@ -730,6 +762,10 @@ impl Read<'_> {
             let place = self.below_stack(place, closing, meter)?;
             touch.place = Some(self.without_addition(place, closing, meter)?);
         }
+        touch.puts = match (src, stored.from) {
+            (Some(Src::Reg(view)), Definitions::One(site)) if view.part == Part::Full => Some(site),
+            _ => None,
+        };
         touch.sure = mem.size != 0
             && happens(what)
             && (!matches!(src, Some(Src::Reg(_))) || stored.values.is_of_the_frame());
@@ -1076,7 +1112,7 @@ impl Read<'_> {
     }
 
     /// Puts in `origins` where the loads of a place of the frame that the states lost read, and
-    /// what a load of a fixed address gets from the write just before it.
+    /// what a load of a fixed address, or of a field, gets from the write before it.
     fn follow_places(
         &self,
         origins: &mut [(DefSite, Origin)],
@@ -1085,7 +1121,7 @@ impl Read<'_> {
     ) -> Result<(), Stop> {
         for (site, origin) in origins {
             let is_cell = match origin {
-                Origin::Cell { .. } => true,
+                Origin::Cell { .. } | Origin::Load { .. } => true,
                 Origin::Held { entry, .. } if entry.values.is_of_the_frame() => continue,
                 Origin::Held { .. } | Origin::Stored { .. } | Origin::Unfollowed(_) => false,
                 _ => continue,
@@ -1094,7 +1130,11 @@ impl Read<'_> {
                 continue;
             };
             if is_cell {
-                if let Some(stored) = self.stored_before(op, closing, meter)? {
+                let stored = match origin {
+                    Origin::Load { .. } => self.put_before(op, closing, meter)?,
+                    _ => self.stored_before(op, closing, meter)?,
+                };
+                if let Some(stored) = stored {
                     let reach = HypothesisSet::EMPTY;
                     *origin = Origin::Held {
                         entry: stored,
@@ -1152,6 +1192,73 @@ impl Read<'_> {
         let [_, stored] = self.look(before, closing, meter)?;
         let is_one = matches!(stored.from, Definitions::One(_)) && stored.values.is_of_the_frame();
         Ok(is_one.then_some(stored))
+    }
+
+    /// What the load of a field by `op` gets, when its block put it there from a register with one
+    /// definition. Between the two, what the block writes through registers is another part of the
+    /// object that has the field, or the table of the one that is there. That one has its table in
+    /// its first dword, so the field is not there too.
+    fn put_before(
+        &self,
+        op: usize,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<Reaching>, Stop> {
+        let program = self.program;
+        let Op::Move {
+            src: Src::Load(field),
+            ..
+        } = &program.ops[op]
+        else {
+            return Ok(None);
+        };
+        let Some((base, disp)) = based(field).filter(|(base, _)| ![EBP, ESP].contains(base)) else {
+            return Ok(None);
+        };
+        let first = program.blocks[self.block_of(op, meter)?].first_op as usize;
+        let mut object = None;
+        for at in (first..op).rev() {
+            meter.charge(1)?;
+            let before = &program.ops[at];
+            let used = 1 << base | object.map_or(0, |reg: Gpr| 1 << reg);
+            let is_other = matches!(
+                before,
+                Op::Call { .. }
+                    | Op::Push { .. }
+                    | Op::PushAll { .. }
+                    | Op::Generic {
+                        incomplete: true,
+                        ..
+                    }
+            );
+            if is_other || before.written() & used != 0 {
+                return Ok(None);
+            }
+            let Some((mem, _)) = write_of(before) else {
+                continue;
+            };
+            match based(&mem) {
+                Some((from, at)) if from == base && mem.size != 0 => {
+                    if !reaches(at, mem.size, disp) {
+                        continue;
+                    }
+                }
+                Some((from, 0)) if mem.size == 4 && object.is_none_or(|reg| reg == from) => {
+                    object = Some(from);
+                    continue;
+                }
+                _ => return Ok(None),
+            }
+            let is_put = matches!(*before, Op::Store { src: Src::Reg(view), .. }
+                if view.part == Part::Full && object.is_none_or(|reg| reg == view.reg));
+            if !is_put || (mem.disp, mem.size) != (field.disp, field.size) {
+                return Ok(None);
+            }
+            let [_, stored] = self.look(at, closing, meter)?;
+            let is_one = matches!(stored.from, Definitions::One(_));
+            return Ok((is_one && stored.values.is_of_the_frame()).then_some(stored));
+        }
+        Ok(None)
     }
 
     /// Whether the routine of a call only writes below what the function has.
@@ -1249,6 +1356,9 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Place, Stop> {
+        if is_put(place.base, closing, meter)? {
+            return Ok(place);
+        }
         let Some(op) = self.op_of(place.base, meter)? else {
             return Ok(place);
         };
@@ -1327,7 +1437,7 @@ struct Object {
     near: Option<usize>,
     /// The operation that reads.
     reader: usize,
-    /// Whether it was loaded from a place of the frame that the states lost.
+    /// Whether it was loaded from a place of the frame that the states lost, or can be there.
     framed: bool,
     /// Whether it is known not to be in the frame of the function, once that was looked for.
     outside: Cell<Option<bool>>,
@@ -1538,9 +1648,10 @@ impl Ways<'_, '_> {
         let Definitions::One(base) = base.from else {
             return Ok(false);
         };
+        let has = base;
         let base = self.root(base, meter)?;
         let made = self.read.op_of(base, meter)?;
-        let framed = made.is_some_and(|op| of_frame(&self.read.program.ops[op]).is_some());
+        let mut framed = made.is_some_and(|op| of_frame(&self.read.program.ops[op]).is_some());
         let mut near_place = None;
         let from = match self.loaded(base, meter)? {
             Some(((from, _), _)) if !framed && !self.is_followed(from, meter)? => {
@@ -1553,7 +1664,11 @@ impl Ways<'_, '_> {
             _ => None,
         };
         if !self.is_followed(base, meter)? {
-            return Ok(false);
+            // What the function put somewhere can be an address of its frame.
+            if has == base {
+                return Ok(false);
+            }
+            framed = true;
         }
         let mut object = Object {
             base,
@@ -1756,6 +1871,13 @@ impl Ways<'_, '_> {
         };
         let base = self.root(place.base, meter)?;
         if step == Step::Held {
+            // The place that has the object is not where that has its table.
+            if base != object.base
+                && let Some(puts) = touch.puts
+                && self.root(puts, meter)? == object.base
+            {
+                return Ok(true);
+            }
             if base != object.base || !self.is_same(touch, &place, object, meter)? {
                 return self.passes(touch.op, step, object, meter);
             }

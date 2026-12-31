@@ -497,6 +497,99 @@ fn a_write_through_a_variable_denies_the_class() {
     });
 }
 
+/// What the function wrote in an object that it puts in a field is of the object of the field.
+#[test]
+fn a_table_written_in_an_object_put_in_a_field_denies_its_class() {
+    // The write in the object of EDX, and mov [eax+8], edx.
+    let table = |cells: &Cells| [PUT, Address(2, cells.vmts[0])];
+    let store = Bytes(&[0x89, 0x50, 8]);
+    let last = [FIELD, TABLE, BY_EDX, RET];
+    let join = |parts: &[&[Code<'static>]]| [&parts.concat()[..], &last].concat();
+    assert_denied("before", |cells| join(&[&table(cells), &[store]]));
+    assert_denied("after", |cells| join(&[&[store], &table(cells)]));
+    // mov [eax+12], ecx
+    let other = Bytes(&[0x89, 0x48, 12]);
+    assert_denied(
+        "with another field between the store and the table",
+        |cells| join(&[&[store, other], &table(cells)]),
+    );
+    assert_denied("in the frame", |cells| {
+        // sub esp, 32; lea ecx, [esp+8]; mov dword [ecx], address; mov [eax+8], ecx; mov eax,
+        // [eax+8]; the call; add esp, 32
+        let place = Bytes(&[0x83, 0xec, 32, 0x8d, 0x4c, 0x24, 8, 0xc7]);
+        let put = [Address(1, cells.vmts[0]), Bytes(&[0x89, 0x48, 8])];
+        let end = Bytes(&[0x83, 0xc4, 32]);
+        [&[place][..], &put, &[FIELD, TABLE, BY_EDX, end, RET]].concat()
+    });
+    assert_denied("in a part of what a register has", |cells| {
+        // lea ecx, [edx+4]; mov dword [ecx], address; mov [eax+8], ecx
+        let place = Bytes(&[0x8d, 0x4a, 4, 0xc7]);
+        let put = [Address(1, cells.vmts[0]), Bytes(&[0x89, 0x48, 8])];
+        [&[place][..], &put, &last].concat()
+    });
+    let assumed = ["declared-types", "published-field"];
+    let kept = |name, code: &dyn Fn(&Cells) -> Vec<Code<'static>>| {
+        assert_kept(name, &assumed, &[2], code);
+    };
+    kept("a table of its class", &|cells| {
+        join(&[&[PUT, Address(2, cells.vmts[2]), store]])
+    });
+    kept(
+        "another field after the table, where the object can be",
+        &|cells| join(&[&table(cells), &[store, other]]),
+    );
+    // mov [ecx], ecx
+    kept("a write between that may be in the field", &|cells| {
+        join(&[&table(cells), &[store, Bytes(&[0x89, 0x09])]])
+    });
+    // mov edx, ecx, before the store or between it and the load with a write by EDX
+    let copy = Bytes(&[0x8b, 0xd1]);
+    kept("another object", &|cells| {
+        join(&[&table(cells), &[copy, store]])
+    });
+    kept("a write in another object", &|cells| {
+        join(&[&[store, copy], &table(cells)])
+    });
+    kept("what the field had, put back", &|cells| {
+        // mov ecx, [eax+8]; the store; mov [eax+8], ecx
+        let had = Bytes(&[0x8b, 0x48, 8]);
+        join(&[&table(cells), &[had, store, Bytes(&[0x89, 0x48, 8])]])
+    });
+    // mov dword [ecx], 1
+    kept("a number between that may be in the field", &|cells| {
+        join(&[&table(cells), &[store, Bytes(&[0xc7, 0x01, 1, 0, 0, 0])]])
+    });
+    kept("a table between that may be in the field", &|cells| {
+        let other = [PUT, Address(1, cells.vmts[0])];
+        join(&[&table(cells), &[store], &other])
+    });
+    kept("a write over a part of the field", &|cells| {
+        // mov [eax+9], edx
+        join(&[&table(cells), &[Bytes(&[0x89, 0x50, 9])]])
+    });
+    kept("the same field of another object", &|cells| {
+        // push ebx; push esi; mov esi, eax; mov ebx, edx; a new object; the write in EBX;
+        // mov [esi+8], ebx; mov esi, eax; mov eax, [esi+8]; the call; pop esi; pop ebx
+        let first = Bytes(&[0x53, 0x56, 0x8b, 0xf0, 0x8b, 0xda]);
+        let new = [NEW, Address(EAX_CELL, cells.shape), Call(cells.create)];
+        let put = [PUT, Address(3, cells.vmts[0])];
+        let load = Bytes(&[0x89, 0x5e, 8, 0x8b, 0xf0, 0x8b, 0x46, 8]);
+        let last = [load, TABLE, BY_EDX, Bytes(&[0x5e, 0x5b]), RET];
+        [&[first][..], &new, &put, &last].concat()
+    });
+    kept(
+        "a write of another part of the object that may be in the field",
+        &|cells| {
+            // mov [edx+4], ecx
+            join(&[&table(cells), &[store, Bytes(&[0x89, 0x4a, 4])]])
+        },
+    );
+    kept("half of the field", &|cells| {
+        // mov [eax+8], dx
+        join(&[&table(cells), &[Bytes(&[0x66, 0x89, 0x50, 8])]])
+    });
+}
+
 #[test]
 fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
     let after = |first: &[Code<'static>]| [first, &[TABLE, BY_EDX, RET]].concat();
@@ -981,6 +1074,16 @@ fn an_object_kept_in_the_frame_can_be_denied() {
     assert_denied("by the place", |cells| {
         made(put_table(cells.vmts[2]).to_vec())
     });
+    assert_denied("what a field of it has", |cells| {
+        // As above, with mov ecx, [eax+8]; mov dword [ecx], address, and mov eax, [eax+8] at the end
+        let start = &[
+            0x55, 0x8b, 0xec, 0x83, 0xec, 8, 0x89, 0x45, 0xfc, 0x8b, 0x45, 0xfc, 0x8b, 0x48, 8,
+            0xc7,
+        ];
+        let read = Bytes(&[0x8b, 0x45, 0xfc, 0x8b, 0x40, 8]);
+        let last = [read, TABLE, BY_EDX, Bytes(&[0xc9]), RET];
+        [&[Bytes(start), Address(1, cells.vmts[0])][..], &last].concat()
+    });
     // mov ecx, address; mov [ebp-8], ecx; mov dword [eax+4], 0; mov ecx, [ebp-8]; mov [eax], ecx
     let by_places = |at: u32| {
         let between = &[
@@ -1081,6 +1184,11 @@ fn a_push_in_the_object_denies_its_class() {
         assert_denied(name, |cells| made(cells, 2));
         assert_kept(name, &["declared-types"], &[0, 1], |cells| made(cells, 0));
     }
+    assert_denied("by EBP, with no other move of ESP", |cells| {
+        // push ebp; mov ebp, eax; lea esp, [ebp+4]; push address
+        let first = Bytes(&[0x55, 0x8b, 0xe8, 0x8d, 0x65, 4]);
+        vec![first, push(cells, 2), TABLE, BY_EDX, RET]
+    });
     assert_denied("after a call", |cells| {
         // push ebx; mov ebx, eax; call; mov ecx, esp; mov esp, ebx; add esp, 4; push address;
         // mov esp, ecx; mov eax, ebx; the call by the table; pop ebx
@@ -1577,6 +1685,20 @@ fn a_table_of_a_class_with_a_parent_elsewhere_denies_nothing() {
     assert_eq!([0, 1, 2].map(answer), ["conditional"; 3]);
 }
 
+/// The write in the field is found from the start of the block, however far it is.
+#[test]
+fn an_object_put_in_a_field_long_before_denies_its_class() {
+    for count in [0, 15, 16, 400] {
+        assert_denied(&count.to_string(), |cells| {
+            // mov dword [edx], address; mov [eax+8], edx; inc ecx, many times; mov eax, [eax+8]
+            let mut code = vec![PUT, Address(2, cells.vmts[0]), Bytes(&[0x89, 0x50, 8])];
+            code.extend(std::iter::repeat_n(Bytes(&[0x41]), count));
+            code.extend([FIELD, TABLE, BY_EDX, RET]);
+            code
+        });
+    }
+}
+
 /// The table of an object that the function puts in a field may have been
 /// changed before, so the class of that object says nothing of the field.
 #[test]
@@ -1826,10 +1948,14 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
         [&put[..], &[Address(0x15, cell)]].concat()
     };
     assert_eq!(answer(&by_cell), every);
-    let closed: [(&str, &'static [u8]); 7] = [
+    let closed: [(&str, &'static [u8]); 8] = [
         (
             "mov [ebp-4], ecx; call [ebp-8]",
             &[0x89, 0x4d, 0xfc, 0xff, 0x55, 0xf8],
+        ),
+        (
+            "mov [ebp-4], ecx; mov [ebp-6], eax; call [ebp-4]",
+            &[0x89, 0x4d, 0xfc, 0x89, 0x45, 0xfa, 0xff, 0x55, 0xfc],
         ),
         (
             "mov [ebp-4], ecx; mov [ebp-2], eax; call [ebp-4]",
@@ -1863,6 +1989,16 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
     // mov [ebp-4], ecx; another call; call [ebp-4]
     let called = |_| vec![Bytes(&[0x89, 0x4d, 0xfc, 0xff, 0xd0, 0xff, 0x55, 0xfc])];
     assert_eq!(answer(&called), ("conditional", vec![]));
+    // mov [cell], ecx; another call; call [cell]
+    let by_cell = |cell| {
+        let put = [
+            Bytes(&[0x89]),
+            Address(0x0d, cell),
+            Bytes(&[0xff, 0xd0, 0xff]),
+        ];
+        [&put[..], &[Address(0x15, cell)]].concat()
+    };
+    assert_eq!(answer(&by_cell), ("conditional", vec![]));
 }
 
 /// The class can come from a caller of the caller, which was read then. A call of that one through a
@@ -1906,6 +2042,51 @@ fn a_call_by_the_caller_of_a_caller_takes_the_type_away() {
             assert_eq!((seen.level, &seen.missing[..]), expected, "{name}");
         }
     }
+}
+
+/// A quota that ends that search says so, and the class does not stay as if none did.
+#[test]
+fn a_quota_in_the_search_of_the_callers_of_the_callers_is_told() {
+    let mut made = Passing::new();
+    let (start, site) = made.unnamed(&BODY);
+    // call the function; nop; ret
+    let (between, _) = made.unnamed(&[Call(start), Bytes(&[0x90]), RET]);
+    let leaf = made.app.leaf;
+    let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
+    let number = start.wrapping_sub(1).to_le_bytes();
+    // mov ecx, number; inc ecx; call ecx
+    let by = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
+    let pass = [load, of, cast, Call(between)];
+    made.app.function(&[&pass[..], &by, &[RET]].concat());
+    let file = made.app.package.build();
+    let run = |change: &dyn Fn(&mut CfgLimits)| {
+        let mut limits = CfgLimits::for_budget(&Budget::default(), 1 << 20);
+        change(&mut limits);
+        let options = VcallOptions {
+            session_limits: Some(limits),
+            ..VcallOptions::default()
+        };
+        let mut run = ask(&[&file], &[site], &options);
+        (run.answers.remove(0).unwrap(), run.report)
+    };
+    let whole = run(&|_| {}).0;
+    assert_eq!(
+        (whole.level, &whole.missing[..]),
+        ("candidate", &["every-caller"][..])
+    );
+    let mut ends = [0; 2];
+    for work in (0..60_000).step_by(20) {
+        for of_flow in [false, true] {
+            let (seen, report) = run(&|limits| match of_flow {
+                true => limits.flow_work = work,
+                false => limits.session_work = work,
+            });
+            let is_cut = report.incomplete.sites + report.unread.sites > 0;
+            assert!(is_cut || seen == whole, "{of_flow} {work}: {seen:?}");
+            ends[usize::from(is_cut)] += 1;
+        }
+    }
+    assert!(ends[0] > 100 && ends[1] > 100, "{ends:?}");
 }
 
 /// One that is too long to be read may call it that way. The answer is then the one without the

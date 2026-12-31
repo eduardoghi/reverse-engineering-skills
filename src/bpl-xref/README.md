@@ -903,8 +903,9 @@ it have one value. An index is a part of the displacement when the code alone gi
 so is the base when the object is in an index without a scale. A `rep stosd` writes one dword when
 the code alone puts 1 in ECX. A write with any other index or count, a write in a field and what a
 routine that the function calls writes are not seen. An object that the function puts in a published
-field does not deny the class of the field, since the table of that object may have been changed
-before.
+field denies the class of the field only when the function also wrote its table, since what created
+the object may have changed that. The load has to follow the store in one block, with nothing between
+them that may write in the field.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a

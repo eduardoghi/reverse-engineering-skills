@@ -280,6 +280,8 @@ pub(crate) struct Closing {
     lost: Vec<(u32, u32)>,
     /// What may write in an object of the list, in the order of the operations.
     touches: Vec<Touch>,
+    /// What gives the objects that the function puts in fields that the list reads, in order.
+    puts: Vec<DefSite>,
     counts: Counts,
     room: Room,
     /// The last writes of what the list reads.
@@ -322,6 +324,7 @@ impl Closing {
         self.replayed.clear();
         self.lost.clear();
         self.touches.clear();
+        self.puts.clear();
         self.written.clear();
         self.sources.clear();
         self.counts.forget();

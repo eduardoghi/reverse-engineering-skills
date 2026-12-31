@@ -761,8 +761,8 @@ fn a_body_says_whether_it_writes_in_memory() {
         ),
         // call eax
         ("a call", &[0xff, 0xd0], false),
-        // int 0x2e
-        ("a call of the system", &[0xcd, 0x2e], false),
+        // bound eax, [ecx]
+        ("a trap that may run more", &[0x62, 0x01], false),
         // int3
         ("an interruption", &[0xcc], false),
     ];
