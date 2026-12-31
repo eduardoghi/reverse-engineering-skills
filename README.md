@@ -552,11 +552,15 @@ listed here can't be given to the new file, `extract` stops with status 2 and th
 and macOS they are the owner, the group and the extended attributes, and on Linux the POSIX ACL too. The
 `security.*` attributes are the ones that the folder gives, and the `trusted.*` ones, which a program without
 privilege may not see, are then lost. What else the folder gives a new file, such as the compression of
-btrfs, stays. On Windows they are the ACL, the hidden and system attributes, the named streams and the
-creation time. The owner differs there. The version in Python keeps it or refuses the file. The version in
-Rust, in `src/hsp-unpack`, doesn't keep it, so the new file belongs to who extracts. That version also writes
-the new content of a restricted file to a temporary file with the ACL that the folder gives, so whoever can
-read the folder can read it until the file is in place.
+btrfs, stays.
+
+On Windows the other things are the owner, the ACL, the hidden and system attributes, the named streams and
+the creation time. Windows only lets a file belong to who extracts or to a group that can own files, so a file of someone
+else is refused there even when it can be written to. The new content is written to a temporary file that
+has the owner and the ACL of the old one from the start, so nobody who is kept out of the old one can read
+it meanwhile. The audit entries of the ACL and the extended attributes of NTFS aren't kept or compared. The
+version in Rust, in `src/hsp-unpack`, also keeps the primary group, the integrity label and the resource
+attributes or refuses the file, and it refuses one that Windows encrypts (EFS).
 
 `extract` also refuses with status 2 a link, a junction, a pipe, a socket, a device or a folder with the
 name of a file, the file being read, a file that changes while its replacement is written, and a file that

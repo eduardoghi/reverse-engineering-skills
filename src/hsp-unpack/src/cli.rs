@@ -71,17 +71,23 @@ gives a new file stays. In a user namespace, an owner or group that isn't mapped
 a file, and two of them look the same. DIR is opened once, so swapping it or a folder above it
 sends no file elsewhere, and extract ends with 2 when DIR moved.
 
-On Windows, a replaced file keeps its ACL, hidden and system attributes, streams and creation
-time, but NOT its owner, so the new file belongs to who extracts. Its new content is first written
-to a temporary file with the ACL that DIR gives, so whoever can read DIR can read a restricted
-file until it is in place. DIR and the folders above it can't be renamed while extract runs, and a
-folder for which Windows gives no final path, as on some RAM disks and network shares, is refused.
+On Windows, a replaced file keeps its owner, group, ACL, integrity label, hidden, system and not
+indexed attributes, streams and creation time, or isn't replaced. Its new content is written to a
+temporary file that has that owner and ACL from the start, so nobody who is kept out of the old one
+can read it meanwhile. Windows only lets a file belong to who extracts or to a group that can own
+files, as an elevated administrator has, so a file of someone else is refused even when it can be
+written to. A file that Windows encrypts (EFS) is refused too. The audit entries are the ones that
+the folder gives, and the extended attributes of NTFS are lost, both without a word. DIR and the
+folders above it can't be renamed while extract runs, and a folder for which Windows gives no final
+path, as on some RAM disks and network shares, is refused.
 
 After SIGKILL or a loss of power, a .hsp-unpack-*.part file can be left where a file was being
 replaced, and for a new file too where the system has no file without a name. On Windows the
 replacement isn't atomic, so one killed during it can leave the old content only in a
-.hsp-unpack-*.old file. Nothing is flushed to the disk, so a power failure can also lose what was
-just written.
+.hsp-unpack-*.old file, which can be renamed back. Both are as closed as the file that was there.
+Another program that writes in DIR can still get in the way, so the safe place is a new folder that
+only you can write. Nothing is flushed to the disk, so a power failure can also lose what was just
+written.
 
 The archive doesn't say the encoding of its names, so with auto all of them are read in the one
 that they fit. If they fit both, a warning says so, and CP1252 is used only when each character
