@@ -51,19 +51,18 @@ impl Folder {
             self.system.create(temporary, old.as_ref())
         });
         let (temporary, file) = created.map_err(&failed)?;
-        // Declared before the file, so that the file is closed before its name is removed.
         let mut temporary = Temporary {
             folder: &self.system,
-            name: Some(temporary),
+            name: temporary,
+            is_placed: false,
         };
+        // Moved after `temporary`, so that it is closed before its name is removed.
         let file = file;
         fill(&file)?;
-        let done = match &temporary.name {
-            Some(from) => self.system.commit(file, from, name, old, &self.next),
-            None => Ok(()),
-        };
-        done.map_err(&failed)?;
-        temporary.name = None;
+        self.system
+            .commit(file, &temporary.name, name, old, &self.next)
+            .map_err(&failed)?;
+        temporary.is_placed = true;
         Ok(())
     }
 
@@ -76,14 +75,15 @@ impl Folder {
 /// A file that this created, which is removed unless it gets the name of its destination.
 struct Temporary<'a> {
     folder: &'a system::Folder,
-    name: Option<String>,
+    name: String,
+    is_placed: bool,
 }
 
 impl Drop for Temporary<'_> {
     fn drop(&mut self) {
-        if let Some(name) = &self.name {
+        if !self.is_placed {
             // There is nothing more to do about a file that can't be removed.
-            let _ = self.folder.remove(name);
+            let _ = self.folder.remove(&self.name);
         }
     }
 }

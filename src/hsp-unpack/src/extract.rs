@@ -134,6 +134,8 @@ pub fn extract(
         return Err(Failure::Interrupted);
     }
     written.check_place(folder).map_err(not_written(folder))?;
+    // What follows can wait for a reader, and DIR doesn't have to stay held for that.
+    drop(written);
     let folder = escape_os(folder.as_os_str());
     let (count, stored) = (entries.len(), kept.len() as u64);
     out.line(&format!("{count} files written to {folder}"))?;

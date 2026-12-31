@@ -259,6 +259,10 @@ fn attributes(file: &File) -> io::Result<Vec<(CString, Vec<u8>)>> {
         .collect()
 }
 
+fn is_acl(attribute: &&(CString, Vec<u8>)) -> bool {
+    attribute.0.as_c_str() == ACL
+}
+
 /// Gives the new file what the old one had. It only gets more open as the last steps, and never
 /// more than the old one was.
 fn keep(file: &File, kept: &Kept) -> io::Result<()> {
@@ -269,13 +273,9 @@ fn keep(file: &File, kept: &Kept) -> io::Result<()> {
         fchown(file, owner, group).map_err(|error| not_kept("owner and group", error))?;
     }
     let has = attributes(file)?;
-    let is_acl = |(name, _): &&(CString, Vec<u8>)| name.as_c_str() == ACL;
     // The ACL comes last, since it can take the write access that the other attributes ask for.
-    let others = kept
-        .attributes
-        .iter()
-        .filter(|attribute| !is_acl(attribute));
-    for attribute in others.chain(kept.attributes.iter().filter(is_acl)) {
+    let (lists, others): (Vec<_>, Vec<_>) = kept.attributes.iter().partition(is_acl);
+    for attribute in others.into_iter().chain(lists.iter().copied()) {
         if !has.contains(attribute) {
             let (name, value) = attribute;
             rustix::fs::fsetxattr(file, name.as_c_str(), value, XattrFlags::empty()).map_err(
@@ -287,7 +287,7 @@ fn keep(file: &File, kept: &Kept) -> io::Result<()> {
         }
     }
     // A default ACL of the folder gave the new file one that the old file doesn't have.
-    if has.iter().find(is_acl).is_some() && kept.attributes.iter().find(is_acl).is_none() {
+    if lists.is_empty() && has.iter().any(|attribute| is_acl(&attribute)) {
         rustix::fs::fremovexattr(file, ACL)
             .map_err(|error| not_kept("extended attributes", error.into()))?;
     }
@@ -554,11 +554,15 @@ mod tests {
             assert_eq!(error(done), "Permission denied (os error 13)", "{name}");
             assert_eq!(text(&path), "old");
         }
+        // A shell that waits for a line, which is one program under any name.
         let running = scratch.out.join("running");
-        fs::copy("/bin/sleep", &running).unwrap();
+        fs::copy("/bin/sh", &running).unwrap();
+        let mut command = std::process::Command::new(&running);
+        command.args(["-c", "read line"]);
+        command.stdin(std::process::Stdio::piped());
         // A test that starts a program at the same time holds the copy open for a moment.
         let mut child = loop {
-            match std::process::Command::new(&running).arg("60").spawn() {
+            match command.spawn() {
                 Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
                     std::thread::yield_now();
                 }

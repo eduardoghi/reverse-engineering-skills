@@ -326,7 +326,7 @@ fn shell(trap: &str) -> Command {
     command
 }
 
-/// The size of the file that is being written when the signals come, which is enough for the tool to
+/// The size of the large file, which the signals come in the middle of, which is enough for the tool to
 /// be still at it when it is stopped.
 #[cfg(target_os = "linux")]
 const BIG: u64 = 1 << 26;
