@@ -526,3 +526,34 @@ fn a_map_that_is_partial_and_a_list_of_callers_take_nothing_from_each_other() {
         }
     }
 }
+
+/// The bytes before the jump to `E.a` are of no function. A search that looks at 80,000 of them
+/// ends before its limit, and one that looks at 200,000 does not, whatever the search for the
+/// callers of `X` kept before, which are the bytes of `E0` or of `Q0`.
+#[test]
+fn what_other_searches_keep_brings_no_search_nearer_to_its_limit() {
+    let work = Exhaustion::Cfg(CfgResource::FlowWork);
+    let far = APART.replace('W', "V");
+    for (other, state) in [("E0", JUMPED), ("int3 1; Q0", CLOSED)] {
+        for (count, limit) in [(80_000, None), (200_000, Some(work))] {
+            let program = format!(
+                "{F}; align; D0: ret; align; E: cmp eax, 1; E.a: ja D0; S: table eax TS; A: ret
+                 B: ret; align; TS: dd A B; {NAMED}; {APART}; {other}: nop 40000; jmp P
+                 {far}; int3 1; Q1: nop {count}; jmp E.a; align; Z: ret"
+            );
+            let (data, labels) = file(&program);
+            let at = |label: &str| Va(u64::from(labels[label]));
+            for after in [false, true] {
+                let mut budget = Budget::default();
+                let view = PeView::parse(&data, &mut budget).unwrap();
+                let mut analysis = Analysis::new(&view, &mut budget);
+                if after {
+                    assert_eq!(analysis.callers(at("X")).unwrap().state(), state, "{other}");
+                }
+                let sites = [("S".to_owned(), at("S"))];
+                let report = run_case(&mut Vec::new(), &mut analysis, &sites).unwrap();
+                assert_eq!(report.unsearched_cause, limit, "{other}, {count}, {after}");
+            }
+        }
+    }
+}

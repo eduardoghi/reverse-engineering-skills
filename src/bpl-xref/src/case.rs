@@ -1174,7 +1174,9 @@ fn answers_of<'a, 'b>(
         }
     }
     // The lines that it adds or takes cost nothing to write.
-    let unsearched = ways::search(analysis, &mut distinct, accepted)?;
+    let unsearched = ways::search(analysis, &mut distinct, accepted, |at| {
+        claims.claims[order[at]].cut
+    })?;
     let mut not_analyzed = 0;
     let mut cut_short = 0;
     let mut cut_short_at = None;

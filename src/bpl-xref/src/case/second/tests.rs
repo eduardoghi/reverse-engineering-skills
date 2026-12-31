@@ -85,7 +85,7 @@ fn the_second_pass_pays_for_the_memory_of_every_list_it_makes() {
         } else {
             let distinct = [JumpSite(shared), JumpSite(own)];
             analysis.jump_claims(&distinct).unwrap();
-            super::super::ways::search(&mut analysis, maps, ProgramSet::ALL).unwrap();
+            super::super::ways::search(&mut analysis, maps, ProgramSet::ALL, |_| None).unwrap();
         }
         analysis.budget().used().memory_bytes
     };

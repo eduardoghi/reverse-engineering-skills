@@ -84,11 +84,13 @@ fn count(unsearched: &mut Unsearched, cause: Exhaustion) {
 ///
 /// A map of a flow that is not exact supposes more than this, and its evidence says so.
 /// It is searched after the others and only for the branches that a quota or a limit
-/// left open ([`left_open`]).
+/// left open ([`left_open`]). `cut` gives [`crate::claim::AddressClaim::cut`] of the jump
+/// of each one, by its position.
 pub(super) fn search(
     analysis: &mut Analysis<'_, '_>,
     distinct: &mut [Option<CaseOutcome>],
     accepted: ProgramSet,
+    cut: impl Fn(usize) -> Option<Exhaustion>,
 ) -> Result<Unsearched, AnalysisError> {
     let mut ended = None;
     let mut unsearched: Unsearched = None;
@@ -129,7 +131,7 @@ pub(super) fn search(
             });
         }
     }
-    for outcome in distinct {
+    for (at, outcome) in distinct.iter_mut().enumerate() {
         let Some(CaseOutcome::Map(map)) = outcome else {
             continue;
         };
@@ -143,7 +145,7 @@ pub(super) fn search(
         let mut stretch = Vec::new();
         let open = match ended {
             Some(_) => ended,
-            None => left_open(analysis, &mut read, map, start, &mut stretch)?,
+            None => left_open(analysis, &mut read, map, (start, cut(at)), &mut stretch)?,
         };
         if let Some(cause) = open {
             ended = ended.or(open.filter(|cause| cause.kind() == QuotaKind::Cumulative));
@@ -159,11 +161,16 @@ pub(super) fn search(
 /// is not exact. Only the bytes of a branch to that code count, since a flow that was cut
 /// short with none of them may still lead anywhere. A branch that is certain with no limit
 /// is not told, for the map proves nothing of who else gets to its jump.
+///
+/// `cut` is the limit of a flow near the jump, which past it may have the jump too. That flow
+/// may go in by a relocated dword with an address there, or have as code the bytes of a
+/// branch that are inside another instruction, and then nothing else tells the limit. A
+/// `call` is no such branch, since a flow does not follow it.
 fn left_open(
     analysis: &mut Analysis<'_, '_>,
     read: &mut Read,
     map: &CaseMap,
-    start: Va,
+    (start, cut): (Va, Option<Exhaustion>),
     stretch: &mut Vec<Range<Va>>,
 ) -> Result<Option<Exhaustion>, AnalysisError> {
     if let Err(error) = stretch_of(analysis, map, stretch) {
@@ -172,7 +179,8 @@ fn left_open(
     // Most maps have none, and a flow that is not exact is built again to be read.
     match analysis.is_branched_into(stretch)? {
         Ok(true) => {}
-        Ok(false) => return Ok(None),
+        Ok(false) if cut.is_none() => return Ok(None),
+        Ok(false) => {}
         Err(cause) => return Ok(Some(cause)),
     }
     let mut found = Vec::new();
@@ -188,12 +196,15 @@ fn left_open(
     }
     let goes_in = |way: &WayIn| {
         let within = |from| stretch.iter().any(|range| range.contains(&from));
-        matches!(way.kind, WayKind::Called | WayKind::Jumped)
-            && way.at == way.into
-            && !way.from.is_some_and(within)
+        way.at == way.into && !way.from.is_some_and(within)
     };
-    let mut cuts = (found.iter().filter(|way| goes_in(way))).filter_map(|way| way.cut);
-    Ok(cuts.next())
+    let left = |way: &WayIn| match way.kind {
+        WayKind::Pointed => cut,
+        WayKind::Jumped if way.doubt == Some(Doubt::Inside) => way.cut.or(cut),
+        WayKind::Called | WayKind::Jumped => way.cut,
+        WayKind::Named | WayKind::Loader => None,
+    };
+    Ok((found.iter().filter(|way| goes_in(way))).find_map(left))
 }
 
 /// The start whose exact flow gives the map, the first one when there are

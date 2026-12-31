@@ -410,6 +410,35 @@ fn a_limit_that_lets_no_one_into_a_map_of_a_partial_flow_is_not_told() {
     }
 }
 
+/// The table of `F`, which a limit refused, leads to the jump at `S` by its address or by a `jmp`
+/// inside an instruction of `O`, whose flow is exact. Without the limit `F` has the jump too, and
+/// there is no map. It does not have it by a `call`, and then the limit changes nothing.
+#[test]
+fn a_limit_that_hides_a_jump_inside_an_instruction_is_told_by_a_map_of_a_partial_flow() {
+    let open = "ended before the image was searched for other ways into 0x";
+    let (one, none) = ("case on eax (0..1)", "owners disagree");
+    let inside = |code: &str| format!("O: nop 1; db c7 05; C: {code} S; db 90 90 90; ret;");
+    let framed = "align; C: db 55 8b ec; call S; ret; int3 7;".to_owned();
+    for (code, to, says, limit, whole) in [
+        (inside("jmp"), "C", open, Some("BoundSearch"), none),
+        (String::new(), "S", open, Some("BoundSearch"), none),
+        (inside("call"), "C", one, None, one),
+        (framed, "C", one, None, one),
+    ] {
+        for (nops, says, limit) in [("nop 32;", says, limit), ("", whole, None)] {
+            let program = format!(
+                "F: cmp ecx, 1; ja D; {nops} table ecx TA; D: ret; int3 7;
+                 N: cmp eax, 1; ja D; S: table eax TB; A: ret; B: ret; int3 7;
+                 P0: ret; int3 7; P1: ret; int3 7; P2: ret; int3 7; P3: ret; int3 7;
+                 {code} TB: dd A B; int3 8; TA: dd 2 {to}"
+            );
+            let named = ["F", "N", "P0", "P1", "P2", "P3", "O"];
+            let exports = &named[..if program.contains("O:") { 7 } else { 6 }];
+            check("inside", &program, exports, &[("S", says, limit)]);
+        }
+    }
+}
+
 /// `O` has an exact flow and only reads its own table. In the same row of addresses is the one of
 /// `F`, which leads to the jump at `C` and whose limit hides that. The jump may be right after `F`
 /// or far from it, past other starts. A start that runs for certain has a limit like any other one,

@@ -194,16 +194,23 @@ impl Back {
         known == Verdict::Certain
     }
 
-    fn search(&self) -> u64 {
+    /// Pays for looking `count` addresses up in what this search and the ones before it keep, with
+    /// `more` work for each one. The part of the others is paid for and is not of the work where
+    /// this search stops, which would depend on what was asked before. Each address also takes some
+    /// of that work, so the part of the others is at most as many times larger as its price for one.
+    fn look_up(&mut self, count: u64, more: u64, budget: &mut Budget) -> crate::Result<()> {
         let kept = search_work(self.dead.len()) + search_work(self.live.len());
-        search_work(self.seen.len()) + kept
+        let one = search_work(self.seen.len()) + more;
+        budget.work(count.saturating_mul(one + kept))?;
+        self.most = self.most.saturating_add(count.saturating_mul(kept));
+        Ok(())
     }
 }
 
 impl Analysis<'_, '_> {
     /// Whether something that runs gets to `site`, but by the tables and the frames of the function
     /// that `places` was read from. It takes at most the work of one flow, without the ones that it
-    /// reads and what stays for the next searches.
+    /// reads, what stays for the next searches and what it pays for what the ones before it left.
     pub(super) fn look_back(
         &mut self,
         session: &mut CallerSession,
@@ -215,11 +222,11 @@ impl Analysis<'_, '_> {
         back.queues.iter_mut().for_each(Vec::clear);
         back.cells.clear();
         back.handlers.clear();
-        let most = self.with_session(|cfg| cfg.limits.flow_work);
-        back.most = self.budget().used().work.saturating_add(most);
         self.budget().push(&mut back.queues[0], Item::of(*site))?;
         (back.cut, back.left) = (None, None);
         back.recalls = !self.is_among_the_dead(places, back)?;
+        let most = self.with_session(|cfg| cfg.limits.flow_work);
+        back.most = self.budget().used().work.saturating_add(most);
         let (mut certain, mut last, mut own) = (false, 0, false);
         while let Some(way) = back.queues.iter().position(|queue| !queue.is_empty()) {
             let Some(item) = back.queues[way].pop() else {
@@ -315,8 +322,7 @@ impl Analysis<'_, '_> {
     /// past. `false` when it was seen itself.
     fn run_to(&mut self, item: Item, way: usize, back: &mut Back) -> Result<bool, Stop> {
         let (image, at) = (self.image(), item.at);
-        let search = back.search();
-        self.budget().work(search)?;
+        back.look_up(1, 0, self.budget())?;
         if back.was_seen(at, way) {
             return Ok(false);
         }
@@ -334,8 +340,7 @@ impl Analysis<'_, '_> {
                 break;
             }
             here -= 1;
-            let search = back.search() + search_work(back.run.len());
-            self.budget().work(search)?;
+            back.look_up(1, search_work(back.run.len()), self.budget())?;
             if back.was_seen(Va(here), way) {
                 continue;
             }
@@ -418,11 +423,13 @@ impl Analysis<'_, '_> {
     /// Whether the function at `start` runs for all that its flow says, which it does when the flow
     /// is exact or lacks only what is out of it.
     fn ask_start(&mut self, start: Va, back: &mut Back) -> Result<Verdict, Stop> {
-        self.budget().work(search_work(back.known.len()))?;
+        let before = self.budget().used().work;
+        let search = search_work(back.known.len());
+        self.budget().work(search)?;
         if let Some(&known) = back.known.get(&start) {
+            back.most = back.most.saturating_add(search);
             return Ok(known);
         }
-        let before = self.budget().used().work;
         let read = self.with_flows(|flows, cache, cfg| {
             let flow = flows.get(cache, cfg, start)?;
             if let Err(error) = cfg.parent_mut().work(flow.unresolved.len() as u64) {
@@ -489,7 +496,7 @@ impl Analysis<'_, '_> {
     ) -> Result<bool, Stop> {
         let image = self.image();
         let (low, high) = (back.run[back.run.len() - 1], Va(back.run[0].0 + 1));
-        let one = search_work(back.run.len()) + search_work(back.told.len()) + back.search();
+        let one = search_work(back.run.len()) + search_work(back.told.len());
         back.short.clear();
         back.found.clear();
         let mut short = std::mem::take(&mut back.short);
@@ -497,7 +504,7 @@ impl Analysis<'_, '_> {
         budget.work(2 * search_work(branches.sites().len()))?;
         let long = branches.between(low, high).map_err(Stop::Quota)?;
         short_branches(image, low, high, &mut short, budget)?;
-        budget.work(((long.len() + short.len()) as u64).saturating_mul(one))?;
+        back.look_up((long.len() + short.len()) as u64, one, budget)?;
         for of in long.iter().chain(&short) {
             let (to, calls) = (of.target(), of.form == BranchForm::Call);
             let past = way & PAST != 0;

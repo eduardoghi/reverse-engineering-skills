@@ -2414,8 +2414,9 @@ list is closed only when all of these hold.
   may not return, only an exact flow will do, and a `call` to a routine whose flow is exact is
   looked for as the jump is. A flow is as good as an exact one there when all that it leaves out is
   where its jumps go out of it, as to before its start. The search takes at most the work of one
-  flow, and the list is refused with `FlowWork` when that is not enough and nothing else opens it.
-  The other bytes of a jump are what `indexed-owners` speaks of. A jump does not count when the flow
+  flow, without what it pays to look up what the searches before it kept, and the list is refused
+  with `FlowWork` when that is not enough and nothing else opens it. The other bytes of a jump are
+  what `indexed-owners` speaks of. A jump does not count when the flow
   of another caller by the same branch follows it, since the registers that it brings are read
   there. The function itself is held to this when it goes back to its own start. The bytes of a
   `call` to the middle do not count inside another instruction of an exact flow, which
@@ -2556,10 +2557,13 @@ answers depend on the set of addresses and the budget, not on their order.
 - A map under `evidence: flow is partial` is searched after those, and only for the bytes
   of a near branch that go to that code and that a quota or a limit left open, as a jump
   past a table that a limit refused. The code there may go into the jump without the test,
-  so the line of `evidence:`, the count and the status are the same ones. A flow that a
-  limit cut and that has no such bytes counts for nothing, and neither does a branch that
-  is certain and that no limit touches, since that map proves nothing of who else gets to
-  its jump. When a limit left open whether the branch runs, or another way to it, or cut the
+  so the line of `evidence:`, the count and the status are the same ones. When a limit cut
+  a flow near the jump, a relocated dword with an address in that code counts as such bytes,
+  and so do the ones of a jump inside another instruction, which only that flow may have as
+  code, though it may lead elsewhere. A flow that a limit cut and that has none of these
+  counts for nothing, and neither does a `call` inside another instruction far from that
+  flow, nor a branch that is certain and that no limit touches, since that map proves
+  nothing of who else gets to its jump. When a limit left open whether the branch runs, or another way to it, or cut the
   flow of a function that gets to it, the limit is told also if the branch is certain by a
   way that the search found. A map that already names a limit of its own flow is not
   searched.
