@@ -65,6 +65,10 @@ pub struct Class<'n> {
     /// The interface table and the published fields.
     pub interfaces: u32,
     pub fields: u32,
+    /// The table of published and described methods.
+    pub method_table: u32,
+    /// The size of an instance.
+    pub size: u32,
     /// The layout of Delphi 2009 or later.
     pub modern: bool,
     /// Bytes from an aligned address to the class.
@@ -76,6 +80,20 @@ pub struct Class<'n> {
     pub inherited: &'n [u32],
     pub methods: &'n [u32],
 }
+
+/// A method that the extended RTTI of a class describes.
+#[derive(Clone, Copy, Default)]
+pub struct Method<'n> {
+    pub name: &'n str,
+    pub code: u32,
+    pub flags: u16,
+    pub index: i16,
+    /// The convention, the cell of the result and the parameters.
+    pub signature: Option<(u8, u32, &'n [Param<'n>])>,
+}
+
+/// The flags, the cell of the type, the place and the name.
+pub type Param<'n> = (u8, u32, u16, &'n str);
 
 /// Where the VMT of a class is and the cell that names the class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -224,7 +242,9 @@ impl Package {
         slots[0] = vmt;
         slots[1] = class.interfaces;
         slots[5] = class.fields;
+        slots[6] = class.method_table;
         slots[8] = name;
+        slots[PARENT_SLOT - 1] = class.size;
         slots[PARENT_SLOT] = class.parent;
         for (back, &method) in class.inherited.iter().enumerate() {
             slots[count - 1 - back] = method;
@@ -444,7 +464,7 @@ pub struct Interface {
     pub kind: u32,
 }
 
-/// Where the type info of an interface is and the cell that points at it.
+/// Where the type info of a type is and the cell that points at it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Kind {
     pub info: u32,
@@ -484,6 +504,17 @@ impl Package {
         Kind { info, cell }
     }
 
+    /// The type info of the class at `vmt`, up to the address of the VMT.
+    pub fn class_type(&mut self, name: &str, vmt: u32) -> Kind {
+        self.align();
+        let cell = self.here();
+        let info = self.pointer(cell + 4) + 4;
+        self.put(&[7, name.len() as u8]);
+        self.put(name.as_bytes());
+        self.pointer(vmt);
+        Kind { info, cell }
+    }
+
     /// A `dispinterface`.
     pub fn dispatch_type(&mut self, name: &str, parent: u32, guid: [u8; 16]) -> Kind {
         let kind = self.interface_type(name, parent, guid);
@@ -507,5 +538,62 @@ impl Package {
             }
         }
         table
+    }
+
+    /// A table of methods with the code and the name of the published ones,
+    /// which have no signature, and a record for each described one. The entry
+    /// of each record is after the table.
+    pub fn method_table(&mut self, published: &[(u32, &str)], described: &[Method<'_>]) -> u32 {
+        self.align();
+        let table = self.put(&(published.len() as u16).to_le_bytes());
+        for &(code, name) in published {
+            self.method_entry(&Method {
+                name,
+                code,
+                ..Method::default()
+            });
+        }
+        self.put(&(described.len() as u16).to_le_bytes());
+        let first = self.here();
+        for method in described {
+            self.pointer(BASE);
+            self.put(&method.flags.to_le_bytes());
+            self.put(&method.index.to_le_bytes());
+        }
+        for (record, method) in (first..).step_by(8).zip(described) {
+            let entry = self.method_entry(method);
+            self.patch(record, entry);
+        }
+        table
+    }
+
+    fn method_entry(&mut self, method: &Method<'_>) -> u32 {
+        let entry = self.put(&[0, 0]);
+        self.pointer(method.code);
+        self.name(method.name.as_bytes());
+        if let Some((convention, result, params)) = method.signature {
+            self.put(&[3, convention]);
+            self.pointer(result);
+            self.put(&[8, 0, params.len() as u8]);
+            for &(flags, kind, place, name) in params {
+                self.put(&[flags]);
+                self.pointer(kind);
+                self.put(&place.to_le_bytes());
+                self.name(name.as_bytes());
+                self.put(&[2, 0]);
+            }
+            // The attributes of the method.
+            self.put(&[2, 0]);
+        }
+        let size = (self.here() - entry) as u16;
+        let at = (entry - BASE - TEXT_RVA) as usize;
+        self.text[at..at + 2].copy_from_slice(&size.to_le_bytes());
+        entry
+    }
+
+    /// Writes `bytes` over those at `at`.
+    pub fn overwrite(&mut self, at: u32, bytes: &[u8]) {
+        let at = (at - BASE - TEXT_RVA) as usize;
+        self.text[at..at + bytes.len()].copy_from_slice(bytes);
     }
 }

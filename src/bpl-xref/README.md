@@ -562,6 +562,132 @@ list the entries of the other. Three reasons open the list besides those above:
   The call reads the table of the object that the property gives, which the list does not have
 - `unread-interfaces`, the interface table of some class cannot be read
 
+## Methods of the extended RTTI
+
+From Delphi 2010 on, the table of methods of a class has a second part with a record for each method
+that the compiler describes. `MethodWorld` reads it and finds the records of a routine by its
+address. No command uses it yet. A record gives the kind of the method, which is static, instance,
+class, constructor or destructor, and its entry gives the convention and where each parameter is,
+in a register or in the frame. Parameters whose places do not fit the format leave the entry without
+a signature.
+
+A table gives all its records or none, because a count or a size that is wrong puts everything after
+it out of place. The layout of Delphi 2 to 2007 has no second part. Delphi 2009 has the VMT of the
+later ones without it, and what follows its table is taken for a part only when each record leads to
+an entry that holds together, of code or of the one address in data that the linker of an executable
+gives to every method that it drops. Not every method has a record. The compiler describes the public and
+published ones by default, and a unit can ask for more or for none.
+
+## Types of values
+
+`Type` is what a value can be when it is an object, a class reference or an interface. It is a set of
+alternatives, each with its class exact or as the one that it descends from, and it says apart
+whether the value can be `nil`. A class is its VMT, or a symbol of its module when the module was not
+given, and an interface is the identity that `InterfaceWorld` gives it. No command uses the types
+yet.
+
+A `TypeAnswer` is a type with what it rests on, or the reason why there is none, and `level` puts it
+in one of five:
+
+- `Proven`, by the files and the code alone
+- `Conditional`, proven under the hypotheses of the values, those of reaching the point, or the
+  suppositions about the program that the answer lists
+- `Candidate`, which would be proven if what it lists as missing held
+- `Unknown`, with the reason
+- `Incomplete`, a quota stopped the work
+
+`assert_under` gives only a proof, and only to who accepts the hypotheses of its values and all that
+it supposes of the program. Those of reaching the point do not change the type, and go with the
+proof. `hint` also gives a candidate, with its evidence. What a candidate lacks is not one of the
+suppositions, so no proof can be made to list it. Of two statements that contradict each other, the
+one without a type says that it is not known, and not that the value is no object.
+
+The value that comes from one of two places has the alternatives of both and rests on what each one
+rests on. It is a candidate when one of them is, and without a type when one of them is. More
+alternatives than `MAX_ALTS` leave it without a type. An alternative that another one covers stays
+until the type is read with `reduced`, so the order of the joins does not change the answer. A type
+that was reduced is only to be read. Joining it again would give another answer at the limit and
+depend on the order. An alternative is covered only when the files show the descent without an
+import.
+
+`nil` says that the value can also be `nil`, and a type without it says that it cannot. Any caller
+can pass `nil`, so every value on entry has it, and only what proves that the value is not `nil`
+takes it away.
+
+`EntryReader` says what a routine receives in EAX and in which register its first declared parameter
+goes. That register has what it lacks and what it rests on too, even when nothing is said of EAX,
+and is read in the same way. The record of the routine in the extended RTTI decides when there is
+one. Otherwise its decorated names do, and the class is that of the VMT that the same image exports
+with the symbol of the name, so the methods of a record give no class:
+
+| routine | EAX |
+|---|---|
+| described as an instance method or a destructor | an object of the type of its `Self`, or of its class when the record has no type |
+| described as a class method | a class reference |
+| described as static | the first parameter, so nothing is said of it |
+| constructor, by the record or by the name | the object or a class reference |
+| destructor, by the name | an object |
+| named in the layout of Delphi 2 to 2007 | an object |
+| the same, with a class reference as the first parameter | the object or that class reference, since an instance method that takes a class has the same name |
+| named in the later layout, where class and static methods have no mark | the same, as a candidate that lacks `instance-method` |
+| method of a class helper, unless its record has the type | unknown |
+| described without a signature, as the compiler leaves a method that takes an open array | by the kind of the record, when the image exports the routine only as that method and with the `register` convention, and unknown when it exports no name |
+| constructor or destructor of a class and operator (`$bcctr$`, `$bcdtr$` and `_op_`), by the name | unknown |
+| any convention other than `register` | unknown |
+
+A record can have the address of another routine, as Delphi 2010 writes for a generic method. When
+the image exports names for the routine, only a record of the method of one of them counts, with the
+same kind, name and class of `Self`. The name of the method of a helper has the class of the helper
+instead, which is the one with the record, and the answer supposes `given-modules` when only another
+image shows that this class is a helper. When nothing given shows whether it is one, the routine is
+what the record says or what the names say, so the answer has both. Without a record that counts, or
+with more than one that differ and that every name can be of, the names alone decide. A record that
+is of one name and not of another says nothing of EAX, and neither do records that differ in a
+routine without a name. Their order does not matter. A record alone there has nothing to compare it
+with, in a package as in an executable, and no mark for a generic method is known in it. Then only
+`declared-types` covers it.
+
+Giving a module takes nothing from what the name of an import says of its routine, unless the module
+exports the routine with one more name, of another method.
+
+A method that takes a class first can take a different number of bytes from the stack in each of its
+two readings. When the effect of the call says which one the body proves (see Call effects), the
+caller passes it to `EntryReader`, and only that reading stays. In the later layout the body can
+only show that the method is static, because an object and the class of a class method take the same
+register.
+
+The layout of an image is the one that more of its classes fit. When as many fit the other, as in an
+image without classes, a name says only what it says in the later layout, and the body adds nothing.
+
+All of it supposes `declared-types`. The routine is what its name or its record says, and each value
+is of the declared class, which a cast or a routine in assembly can break. The names of Delphi 2005
+to 2007 do not tell a static method of a class from an instance one, and the supposition covers it.
+A routine of a module that was not given is of a class only when some image imports the VMT of that
+class. Otherwise it can be of a record, and the answer is a candidate that lacks `instance-method`,
+even when the name tells the kind.
+
+A class whose line leaves the images can be a helper. A helper declares no data and descends only
+from another helper, so each one has the size of `TClassHelperBase`, 20 bytes in the layout of
+Delphi 2 to 2007 and 24 in the later one, and a class of another size is a common one whatever its
+name and its line. A common class does not descend from a helper either, which `declared-types`
+supposes. So when a class below the same import has another size, none of that family is a helper.
+Otherwise the answer is a candidate that lacks `not-a-helper`. It supposes `given-modules` when only
+another image shows the size or the rest of the line. One more image can turn a candidate into a
+proof, and takes nothing from a proof that does not suppose `given-modules`, as long as the classes
+of each image are all of one layout. One with classes of both can take a proof back, and never makes
+a false one. A file that no compiler made can have a helper of another size, which is then taken for
+a common class.
+
+A common class can also be taken for a helper, and its module then takes the proof that the import
+alone gave. One case is a class of another unit with the name `TClassHelperBase` and that same size,
+in an image that does not export it, since the symbol of the export tells the two apart. The other is
+a class without data right below the true one, which only a helper is meant to be.
+
+The constructor of a helper of a record receives no flag in DL, as that of the record, so its first
+parameter is not in ECX. That register is not said when `Self` is of no class or of a type that
+cannot be read, nor when the class is a helper and the record does not have the type. When the class
+can be a helper, the register is a candidate that lacks `not-a-helper`.
+
 ## Borland names and Delphi signatures
 
 `abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out
