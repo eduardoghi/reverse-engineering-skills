@@ -107,7 +107,9 @@ and game files. New skills get added as they're needed.
   official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
   a given offset. Each command also exits with 2 when its output lacks something, such as a file that had to
   be written as stored or an instruction that it couldn't read, after giving all the rest.
-  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key.
+  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key. A file
+  that is already in the output folder is replaced only when the new one is complete, keeping its
+  permissions and attributes, and a link or a special file there is refused.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,
@@ -541,6 +543,16 @@ references resolve through the AX tables. COM methods are identified by their in
 Loop back edges that depend on the active runtime loop and jumps through variables have no direct
 static target in the listing.
 
+`extract` writes each file beside its destination and gives it the name only when it is complete, so a
+failure or an interruption leaves what was there as it was. This needs write permission in the output
+folder, and room for the old and the new file at once. The new file keeps the permissions, owner,
+group, extended attributes and ACL of the one it replaces, and on Windows its ACL, hidden and system
+attributes, named streams and creation time. When one of these can't be kept, `extract` stops with
+status 2 and the old file stays. Other hard links to the old file keep its content. A link, a junction,
+a pipe, a socket, a device or a folder with the name of a file is refused too, as is the file being
+read. The output folder is opened once, so a link put in its place later isn't followed.
+`extract --help` tells what a killed extraction leaves behind.
+
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
 prove the content of another file, so `extract` counts one as decoded only when the decoded bytes follow
@@ -557,14 +569,6 @@ too, with `.scrambled` and `.unconfirmed`. Trying the keys takes time, so an arc
 texts, and of 65,536 keys that read the first 64 bytes of one as text. The texts after either limit are
 written as unproven. When `start.ax` isn't encrypted, nothing tells which of the two ways is right, and one
 file can follow a format in one and hold something else in the other, so none is decoded.
-
-`extract` writes each file under a temporary name in the output folder and renames it when it is
-complete. A file that is already there is replaced only then, and after a failure or an interruption
-it stays as it was. That takes the right to write in the folder, even for a file that can be written
-over, and the other hard links of a replaced file keep the old content. A link, a junction, a pipe or
-a folder under the name of a file is refused, so nothing is written outside the folder. A replaced
-file keeps its permissions and the metadata that the system lets a new file have, or isn't replaced.
-`hsp-unpack extract --help` says what each system keeps and what it doesn't.
 
 An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
 when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7. Use
