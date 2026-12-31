@@ -7,6 +7,7 @@
 They need Cargo with the toolchain of the example and, on Windows, its x86_64-pc-windows-gnu target. The
 workflow native-tools.yml has both. `unittest discover` doesn't find this file.
 """
+import ctypes
 import os
 import re
 import shutil
@@ -507,6 +508,24 @@ class LauncherTests(ExampleTests):
                             result = subprocess.run(f'cmd /d /s /c "{name} one"', capture_output=True, encoding="utf-8",
                                                     cwd=place / "work", env={**os.environ, "PATH": first + path}, timeout=60)
                             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
+
+        def test_a_folder_mounted_as_in_a_container(self):
+            """There cmd says that a file exists with a backslash at the end. A bind link is what mounts it."""
+            try:
+                api = ctypes.WinDLL("bindfltapi.dll")
+                create, remove = api.CreateBindLink, api.RemoveBindLink
+            except (OSError, AttributeError):
+                self.skipTest("this Windows has no bind links")
+            with tempfile.TemporaryDirectory() as directory:
+                mounted = Path(directory).resolve()
+                status = create(ctypes.c_wchar_p(str(mounted)), ctypes.c_wchar_p(str(self.root)), 0, 0, None)
+                if status:
+                    self.skipTest(f"CreateBindLink gave {status & 0xffffffff:#x}, and it needs an administrator")
+                try:
+                    launcher = mounted / "bin" / self.launcher.name
+                    self.assertEqual(self.launch("one", command=[launcher]), (0, "one\n", ""))
+                finally:
+                    remove(ctypes.c_wchar_p(str(mounted)))
 
         def test_the_python_of_path(self):
             """It can be in quotes, or a version of pyenv-win, whose python.bat must not run."""
