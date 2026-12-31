@@ -3,16 +3,24 @@
 //!
 //! The file that is replaced keeps its owner, group, mode, ACL and extended attributes, or isn't
 //! replaced. The `security` attributes are the exception. The new file has the ones that the system
-//! gives it, so a capability of the old one goes, as when it is written in place.
+//! gives it, so a capability of the old one goes, as when it is written in place. A `trusted`
+//! attribute isn't listed to who has no privilege over the system, so it is lost without a word.
+//!
+//! On Linux a new file is written without a name, where the system can, and is given its name when
+//! it is complete, so nothing of it is left when the program is killed.
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::fs::{File, Permissions};
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+use rustix::fs::CWD;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, XattrFlags};
 use rustix::io::Errno;
 
@@ -21,13 +29,27 @@ use super::changed;
 /// The attribute that holds the ACL of a file on Linux.
 const ACL: &CStr = c"system.posix_acl_access";
 
-pub struct Folder(OwnedFd);
+pub struct Folder {
+    dir: OwnedFd,
+    /// The mode and the owner of DIR, and the user that the program writes as.
+    mode: u32,
+    owner: u32,
+    user: u32,
+    /// Whether a new file is written without a name.
+    #[cfg(target_os = "linux")]
+    unnamed: Cell<bool>,
+    /// Where the system lists the open files, by which one without a name is linked.
+    #[cfg(target_os = "linux")]
+    descriptors: &'static str,
+}
 
 /// The regular file that is replaced.
 pub struct Old {
-    /// Its device and inode.
+    /// What the system kept about it before anything was written.
     found: Stat,
     kept: Kept,
+    /// Held open, so no other file gets its inode while the new one is written.
+    _file: File,
 }
 
 /// What the new file gets from the one that it replaces.
@@ -47,11 +69,22 @@ impl Folder {
         #[cfg(not(target_os = "linux"))]
         let access = OFlags::RDONLY;
         let flags = access | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        Ok(Self(rustix::fs::open(path, flags, Mode::empty())?))
+        let dir = File::from(rustix::fs::open(path, flags, Mode::empty())?);
+        let info = dir.metadata()?;
+        Ok(Self {
+            dir: dir.into(),
+            mode: info.mode(),
+            owner: info.uid(),
+            user: nix::unistd::geteuid().as_raw(),
+            #[cfg(target_os = "linux")]
+            unnamed: Cell::new(has_unnamed_files()),
+            #[cfg(target_os = "linux")]
+            descriptors: "/proc/self/fd",
+        })
     }
 
     pub fn check_place(&self, path: &Path) -> io::Result<()> {
-        let written = rustix::fs::fstat(&self.0)?;
+        let written = rustix::fs::fstat(&self.dir)?;
         match rustix::fs::stat(path) {
             Ok(found) if is_same(&found, &written) => Ok(()),
             _ => Err(io::Error::other(
@@ -63,7 +96,7 @@ impl Folder {
 
     /// What is under `name`, without following a link.
     fn stat(&self, name: &str) -> io::Result<Option<Stat>> {
-        match rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+        match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(found) => Ok(Some(found)),
             Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(error.into()),
@@ -75,14 +108,14 @@ impl Folder {
             return Ok(None);
         };
         // Looked at first, since opening a device can do something to it.
-        check_is_file(&found)?;
+        self.check_replaced(&found)?;
         // Opened for writing, so that what can't be written over stays refused. A pipe that took
         // the place of the file doesn't block.
         let flags =
             OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-        let file = File::from(rustix::fs::openat(&self.0, name, flags, Mode::empty())?);
+        let file = File::from(rustix::fs::openat(&self.dir, name, flags, Mode::empty())?);
         let found = rustix::fs::fstat(&file)?;
-        check_is_file(&found)?;
+        self.check_replaced(&found)?;
         if is_same(&found, &rustix::fs::stat(input)?) {
             return Err(io::Error::other("this is the file being read"));
         }
@@ -93,7 +126,20 @@ impl Folder {
             mode: info.mode() & 0o777,
             attributes: attributes(&file)?,
         };
-        Ok(Some(Old { found, kept }))
+        Ok(Some(Old {
+            found,
+            kept,
+            _file: file,
+        }))
+    }
+
+    /// Fails on what extract doesn't write over.
+    fn check_replaced(&self, found: &Stat) -> io::Result<()> {
+        check_is_file(found)?;
+        if is_planted(self.mode, self.owner, found.st_uid, self.user) {
+            return Err(refused("a file of another user in a shared sticky folder"));
+        }
+        Ok(())
     }
 
     /// A new file gets the permissions that the umask leaves. One that replaces another is only of
@@ -104,8 +150,40 @@ impl Folder {
         if old.is_none() {
             mode |= Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
         }
-        let file = rustix::fs::openat(&self.0, name, flags | OFlags::CLOEXEC, mode)?;
+        let file = rustix::fs::openat(&self.dir, name, flags | OFlags::CLOEXEC, mode)?;
         Ok(file.into())
+    }
+
+    /// A file that has no name in the folder, where the system has them. It goes away with its
+    /// descriptor.
+    #[cfg(target_os = "linux")]
+    pub fn create_unnamed(&self) -> Option<File> {
+        if !self.unnamed.get() {
+            return None;
+        }
+        // It is read too, to be copied when it can't be linked.
+        let flags = OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC;
+        let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
+        let file = rustix::fs::openat(&self.dir, ".", flags, mode).ok();
+        // A file system that doesn't have them isn't asked again.
+        self.unnamed.set(file.is_some());
+        file.map(File::from)
+    }
+
+    /// Gives a file that has no name one that is free. Returns false if the system doesn't link it.
+    #[cfg(target_os = "linux")]
+    pub fn name_unnamed(&self, file: &File, name: &str) -> io::Result<bool> {
+        // Some file systems only tell when a descriptor is closed that the data doesn't fit.
+        nix::unistd::close(file.try_clone()?)?;
+        let source = format!("{}/{}", self.descriptors, file.as_raw_fd());
+        match rustix::fs::linkat(CWD, source, &self.dir, name, AtFlags::SYMLINK_FOLLOW) {
+            Ok(()) => Ok(true),
+            Err(Errno::EXIST) => Err(changed()),
+            Err(_) => {
+                self.unnamed.set(false);
+                Ok(false)
+            }
+        }
     }
 
     pub fn commit(
@@ -122,13 +200,12 @@ impl Folder {
         // Some file systems only tell at the end that the data doesn't fit, and dropping the file
         // wouldn't say it.
         nix::unistd::close(file)?;
-        if let Some(old) = &old {
-            let is_unchanged = self
+        if let Some(old) = &old
+            && !self
                 .stat(name)?
-                .is_some_and(|now| is_same(&now, &old.found) && is_file(&now));
-            if !is_unchanged {
-                return Err(changed());
-            }
+                .is_some_and(|now| is_unchanged(&old.found, &now))
+        {
+            return Err(changed());
         }
         self.place(temporary, name, old.is_some())
     }
@@ -138,7 +215,7 @@ impl Folder {
         if !replaces {
             return self.place_new(temporary, name);
         }
-        Ok(rustix::fs::renameat(&self.0, temporary, &self.0, name)?)
+        Ok(rustix::fs::renameat(&self.dir, temporary, &self.dir, name)?)
     }
 
     fn place_new(&self, temporary: &str, name: &str) -> io::Result<()> {
@@ -146,7 +223,7 @@ impl Folder {
         {
             use rustix::fs::RenameFlags;
             let flags = RenameFlags::NOREPLACE;
-            match rustix::fs::renameat_with(&self.0, temporary, &self.0, name, flags) {
+            match rustix::fs::renameat_with(&self.dir, temporary, &self.dir, name, flags) {
                 Ok(()) => return Ok(()),
                 // The file system doesn't have this kind of rename.
                 Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
@@ -158,7 +235,7 @@ impl Folder {
     }
 
     fn link_new(&self, temporary: &str, name: &str) -> io::Result<()> {
-        match rustix::fs::linkat(&self.0, temporary, &self.0, name, AtFlags::empty()) {
+        match rustix::fs::linkat(&self.dir, temporary, &self.dir, name, AtFlags::empty()) {
             Ok(()) => self.remove(temporary),
             Err(Errno::EXIST) => Err(changed()),
             // Nor hard links. A file that appears from here on is replaced.
@@ -166,14 +243,14 @@ impl Folder {
                 if self.stat(name)?.is_some() {
                     return Err(changed());
                 }
-                Ok(rustix::fs::renameat(&self.0, temporary, &self.0, name)?)
+                Ok(rustix::fs::renameat(&self.dir, temporary, &self.dir, name)?)
             }
             Err(error) => Err(error.into()),
         }
     }
 
     pub fn remove(&self, name: &str) -> io::Result<()> {
-        Ok(rustix::fs::unlinkat(&self.0, name, AtFlags::empty())?)
+        Ok(rustix::fs::unlinkat(&self.dir, name, AtFlags::empty())?)
     }
 }
 
@@ -189,8 +266,39 @@ fn is_same(one: &Stat, other: &Stat) -> bool {
     (one.st_dev, one.st_ino) == (other.st_dev, other.st_ino)
 }
 
-fn is_file(found: &Stat) -> bool {
-    FileType::from_raw_mode(found.st_mode) == FileType::RegularFile
+/// Whether the file is the same, and nothing wrote to it or changed what the system keeps about it.
+fn is_unchanged(before: &Stat, now: &Stat) -> bool {
+    let kept = |found: &Stat| (found.st_mode, found.st_uid, found.st_gid, found.st_size);
+    // The change time also moves with the attributes and the ACL.
+    let times = |found: &Stat| {
+        let written = (found.st_mtime, found.st_mtime_nsec);
+        (written, found.st_ctime, found.st_ctime_nsec)
+    };
+    is_same(before, now) && kept(before) == kept(now) && times(before) == times(now)
+}
+
+/// Whether a file may have been put there by someone else to be written into. It is what Linux
+/// refuses, with `fs.protected_regular` at 2, to an open that can create the file, as writing in
+/// place did. A rename over the file doesn't ask, and root gets through it.
+fn is_planted(folder_mode: u32, folder_owner: u32, owner: u32, user: u32) -> bool {
+    let is_sticky = folder_mode & 0o1000 != 0;
+    let is_shared = folder_mode & 0o022 != 0;
+    is_sticky && is_shared && owner != folder_owner && owner != user
+}
+
+/// Whether a file without a name can be used. Before Linux 6.0 it didn't get the umask on a file
+/// system without ACLs, and without /proc it can't be named.
+#[cfg(target_os = "linux")]
+fn has_unnamed_files() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| is_recent(&release))
+}
+
+#[cfg(target_os = "linux")]
+fn is_recent(release: &str) -> bool {
+    let major = release.split('.').next();
+    major
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 6)
 }
 
 fn check_is_file(found: &Stat) -> io::Result<()> {
@@ -203,8 +311,12 @@ fn check_is_file(found: &Stat) -> io::Result<()> {
         FileType::CharacterDevice | FileType::BlockDevice => "a device",
         FileType::Unknown => "something that isn't a file",
     };
+    Err(refused(kind))
+}
+
+fn refused(kind: &str) -> io::Error {
     let message = format!("{kind} is there, which extract doesn't write over");
-    Err(io::Error::other(message))
+    io::Error::other(message)
 }
 
 /// The extended attributes of a file that go to the one that replaces it.
@@ -342,6 +454,15 @@ mod tests {
             self.publish_with(name, |mut file| file.write_all(text.as_bytes()))
         }
 
+        /// The output folder, where a new file is written under a temporary name, as where the
+        /// system doesn't have files without one.
+        fn output_without_unnamed_files(&self) -> Output {
+            let output = Output::open(&self.out).unwrap();
+            #[cfg(target_os = "linux")]
+            output.system.unnamed.set(false);
+            output
+        }
+
         /// The names in the output folder.
         fn names(&self) -> Vec<String> {
             names(&self.out)
@@ -467,11 +588,17 @@ mod tests {
     fn a_rename_that_fails_leaves_the_old_file() {
         let scratch = Scratch::new("rename");
         let old = scratch.old("old", 0o644);
+        let output = scratch.output_without_unnamed_files();
         for name in ["old", "new"] {
-            let done = scratch.publish_with(name, |_| {
-                let temporary = scratch.names().into_iter().find(|name| name != "old");
-                fs::remove_file(scratch.out.join(temporary.unwrap()))
-            });
+            let done = output.publish(
+                name,
+                &scratch.input,
+                |error| error,
+                |_| {
+                    let temporary = scratch.names().into_iter().find(|name| name != "old");
+                    fs::remove_file(scratch.out.join(temporary.unwrap()))
+                },
+            );
             assert_eq!(error(done), "No such file or directory (os error 2)");
         }
         assert_eq!((scratch.names(), &*text(&old)), (vec!["old".into()], "old"));
@@ -628,14 +755,19 @@ mod tests {
         };
         fs::write(temporary(0), "of someone").unwrap();
         symlink(&outside, temporary(1)).unwrap();
-        scratch.publish("new", "new").unwrap();
+        let publish = |name: &str| {
+            let output = scratch.output_without_unnamed_files();
+            let fill = |mut file: &File| file.write_all(name.as_bytes());
+            output.publish(name, &scratch.input, |error| error, fill)
+        };
+        publish("new").unwrap();
         assert_eq!(text(&temporary(0)), "of someone");
         assert_eq!(text(&outside), "outside");
         assert_eq!(scratch.names().len(), 3);
         for number in 2..100 {
             fs::write(temporary(number), "of someone").unwrap();
         }
-        let done = scratch.publish("more", "more");
+        let done = publish("more");
         assert_eq!(
             error(done),
             "every name tried for the temporary file is taken"
@@ -750,6 +882,177 @@ mod tests {
         let done = scratch.publish_with("gone", |_| fs::remove_file(&gone));
         assert_eq!(error(done), changed);
         assert!(!gone.exists());
+    }
+
+    #[test]
+    fn a_file_that_is_written_to_meanwhile_is_left_alone() {
+        let scratch = Scratch::new("written");
+        type Change<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+        let append = |path: &Path| {
+            let mut file = fs::OpenOptions::new().append(true).open(path)?;
+            file.write_all(b" and more")
+        };
+        let close = |path: &Path| fs::set_permissions(path, Permissions::from_mode(0o600));
+        let touch = |path: &Path| {
+            let file = fs::OpenOptions::new().write(true).open(path)?;
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+        };
+        let label = |path: &Path| {
+            set_attribute(path, "user.note", b"new");
+            Ok(())
+        };
+        let name_again = |path: &Path| fs::hard_link(path, path.with_extension("other"));
+        let cases: [(&str, &str, Change); 5] = [
+            ("appended", "old and more", &append),
+            ("closed", "old", &close),
+            ("touched", "old", &touch),
+            ("labelled", "old", &label),
+            ("linked", "old", &name_again),
+        ];
+        for (name, after, change) in cases {
+            let path = scratch.old(name, 0o644);
+            let done = scratch.publish_with(name, |mut file| {
+                change(&path)?;
+                file.write_all(b"new")
+            });
+            assert_eq!(error(done), changed().to_string(), "{name}");
+            assert_eq!(text(&path), after, "{name}");
+        }
+        assert_eq!(mode(&scratch.out.join("closed")), 0o600);
+        // No temporary file is left.
+        assert_eq!(scratch.names().len(), cases.len() + 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_old_file_is_held_until_the_new_one_is_in_place() {
+        let scratch = Scratch::new("kept-open");
+        let old = scratch.old("old", 0o644);
+        let removed = PathBuf::from(format!("{} (deleted)", old.display()));
+        let done = scratch.publish_with("old", |_| {
+            fs::remove_file(&old)?;
+            let mut open = fs::read_dir("/proc/self/fd")?.filter_map(Result::ok);
+            assert!(open.any(|entry| fs::read_link(entry.path()).is_ok_and(|to| to == removed)));
+            Ok(())
+        });
+        assert_eq!(error(done), changed().to_string());
+    }
+
+    #[test]
+    fn the_file_of_someone_else_in_a_shared_folder_is_not_replaced() {
+        let scratch = Scratch::new("planted");
+        let old = scratch.old("old", 0o666);
+        // Only the user of the test is sure to exist, so it is the folder that is said to be of
+        // others, and the program to run as one more.
+        let mut output = Output::open(&scratch.out).unwrap();
+        let user = output.system.user;
+        output.system.mode = 0o41777;
+        output.system.owner = user.wrapping_add(1);
+        output.system.user = user.wrapping_add(2);
+        let done = output.publish("old", &scratch.input, |error| error, |_| panic!("written"));
+        assert_eq!(
+            error(done),
+            "a file of another user in a shared sticky folder is there, which extract doesn't \
+             write over"
+        );
+        assert_eq!(text(&old), "old");
+        assert_eq!(scratch.names(), ["old"]);
+    }
+
+    #[test]
+    fn a_file_is_planted_only_by_another_user_in_a_shared_sticky_folder() {
+        let (folder, file, user) = (1, 2, 3);
+        for (mode, owner, writer, planted) in [
+            (0o1777, file, user, true),
+            (0o1775, file, user, true),
+            (0o1757, file, user, true),
+            // Of the owner of the folder, or of who extracts.
+            (0o1777, folder, user, false),
+            (0o1777, user, user, false),
+            // Root is one more user.
+            (0o1777, file, 0, true),
+            (0o1777, folder, 0, false),
+            // Not sticky, or only the owner can write.
+            (0o0777, file, user, false),
+            (0o1755, file, user, false),
+        ] {
+            let found = is_planted(0o40000 | mode, folder, owner, writer);
+            assert_eq!(found, planted, "{mode:o} {owner} {writer}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_file_has_no_name_while_it_is_written() {
+        let scratch = Scratch::new("unnamed");
+        scratch
+            .publish_with("new", |mut file| {
+                assert_eq!(scratch.names(), [""; 0]);
+                file.write_all(b"new")
+            })
+            .unwrap();
+        assert_eq!(scratch.names(), ["new"]);
+        assert_eq!(text(&scratch.out.join("new")), "new");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_file_that_can_not_be_linked_is_copied() {
+        let scratch = Scratch::new("copied");
+        let mut output = Output::open(&scratch.out).unwrap();
+        output.system.descriptors = "/proc/self/none";
+        for name in ["first", "second"] {
+            let fill = |mut file: &File| file.write_all(name.as_bytes());
+            output
+                .publish(name, &scratch.input, |error| error, fill)
+                .unwrap();
+            assert_eq!(text(&scratch.out.join(name)), name);
+        }
+        assert_eq!(scratch.names(), ["first", "second"]);
+        // It isn't tried again.
+        assert!(!output.system.unnamed.get());
+    }
+
+    /// The mode, group and ACL that the folder gives don't depend on the way that is taken.
+    #[test]
+    fn a_new_file_is_the_same_with_and_without_a_name_while_written() {
+        let scratch = Scratch::new("same");
+        fs::set_permissions(&scratch.out, Permissions::from_mode(0o2770)).unwrap();
+        let user = fs::metadata(&scratch.input).unwrap().uid();
+        for acl in [false, true] {
+            if acl {
+                set_attribute(&scratch.out, "system.posix_acl_default", &access_list(user));
+            }
+            scratch.publish(&format!("unnamed-{acl}"), "new").unwrap();
+            let output = scratch.output_without_unnamed_files();
+            let name = format!("named-{acl}");
+            output
+                .publish(&name, &scratch.input, |error| error, |_| Ok(()))
+                .unwrap();
+            let found = |name: String| {
+                let path = scratch.out.join(name);
+                let info = fs::metadata(&path).unwrap();
+                let list = attributes(&File::open(&path).unwrap()).unwrap();
+                (info.mode(), info.gid(), list)
+            };
+            let one = found(format!("unnamed-{acl}"));
+            assert_eq!(one, found(name), "with an ACL: {acl}");
+            assert_eq!(one.2.iter().any(|attribute| is_acl(&attribute)), acl);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_without_a_name_are_used_from_linux_6() {
+        for (release, recent) in [
+            ("6.0.0\n", true),
+            ("7.3.8-arch1-1", true),
+            ("5.15.0-100-generic", false),
+            ("4.18.0", false),
+            ("", false),
+        ] {
+            assert_eq!(is_recent(release), recent, "{release:?}");
+        }
     }
 
     /// What comes after the last look at the destination is met by the rename itself.

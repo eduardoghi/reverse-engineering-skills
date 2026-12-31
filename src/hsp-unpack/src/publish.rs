@@ -1,13 +1,16 @@
 //! Writes the files of `extract`, each one under its name only when it is complete.
 //!
-//! A file is written under a temporary name beside its destination and then renamed over it, so a
-//! failure leaves the file that was there as it was. Only a new name or a regular file is written.
-//! A link, a junction, a pipe or a folder in its place is refused. `Folder` holds DIR open, and what
-//! that protects against differs between the systems, as `unix.rs` and `windows.rs` say.
+//! A file is written apart, under a temporary name beside its destination or without a name, and
+//! gets its name when it is complete, so a failure leaves the file that was there as it was. Only a
+//! new name or a regular file is written.
+//! A link, a junction, a pipe or a folder in its place is refused. `Folder` holds DIR open, and
+//! what that protects against differs between the systems, as `unix.rs` and `windows.rs` say.
 
 use std::cell::Cell;
 use std::fs::File;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::io::Seek;
 use std::path::Path;
 
 #[cfg(unix)]
@@ -47,6 +50,34 @@ impl Folder {
         fill: impl FnOnce(&File) -> Result<(), E>,
     ) -> Result<(), E> {
         let old = self.system.existing(name, input).map_err(&failed)?;
+        #[cfg(target_os = "linux")]
+        if old.is_none()
+            && let Some(unnamed) = self.system.create_unnamed()
+        {
+            fill(&unnamed)?;
+            let is_named = self.system.name_unnamed(&unnamed, name);
+            if !is_named.map_err(&failed)? {
+                // It is copied into a file that has a name from the start.
+                self.publish_named(name, None, &failed, |mut new| {
+                    let mut unnamed = &unnamed;
+                    let copied = unnamed.rewind();
+                    let copied = copied.and_then(|()| io::copy(&mut unnamed, &mut new));
+                    copied.map(drop).map_err(&failed)
+                })?;
+            }
+            return Ok(());
+        }
+        self.publish_named(name, old, failed, fill)
+    }
+
+    /// Writes a file under a temporary name, and then gives it its name.
+    fn publish_named<E>(
+        &self,
+        name: &str,
+        old: Option<system::Old>,
+        failed: impl Fn(io::Error) -> E,
+        fill: impl FnOnce(&File) -> Result<(), E>,
+    ) -> Result<(), E> {
         let created = create_free(&self.next, "part", |temporary| {
             self.system.create(temporary, old.as_ref())
         });
