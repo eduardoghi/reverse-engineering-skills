@@ -65,8 +65,9 @@ pub(crate) enum Spot {
         regs: u8,
         /// The dataflow proves the address out of the frame, under the hypotheses of the event.
         outside: bool,
-        /// The access starts at the address in the registers or above it and has a fixed size.
-        forward: bool,
+        /// Where the access starts from the address in the registers, `None` when that or its size is
+        /// not known.
+        from: Option<i32>,
     },
     /// At this offset of the block of the thread, `None` when it is not known. A write through
     /// `fs:` that may be past the block is at [`Spot::Unknown`].
@@ -545,8 +546,8 @@ fn mask(reg: u8) -> u8 {
     if usize::from(reg) < GPRS { 1 << reg } else { 0 }
 }
 
-/// Whether the access starts at the registers of its address or above them.
-fn forward(state: &State, mem: Mem) -> bool {
+/// How far from the registers of its address the access starts.
+fn from(state: &State, mem: Mem) -> Option<i32> {
     let index = match mem.index {
         NO_REG => Some(0),
         // The hypotheses of the index are among those of the address.
@@ -556,7 +557,8 @@ fn forward(state: &State, mem: Mem) -> bool {
         },
     };
     // A bit offset leaves the size at zero.
-    mem.size != 0 && index.is_some_and(|index| index.wrapping_add(mem.disp) as i32 >= 0)
+    let index = index.filter(|_| mem.size != 0);
+    index.map(|index| index.wrapping_add(mem.disp) as i32)
 }
 
 fn full(reg: Gpr) -> View {
@@ -668,7 +670,7 @@ impl Reader<'_> {
                 let spot = Spot::Through {
                     regs: mask(mem.base) | mask(mem.index) | mask(mem.bit),
                     outside,
-                    forward: forward(state, mem),
+                    from: from(state, mem),
                 };
                 let memory = if outside {
                     state.memory

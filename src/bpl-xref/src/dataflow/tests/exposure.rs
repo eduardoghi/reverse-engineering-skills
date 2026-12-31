@@ -12,6 +12,8 @@ use super::super::frame::events::{self, Events, Solved};
 use super::super::frame::exposure::{BATCH, Exposed, Exposure, Pass};
 use super::super::frame::space::{self, Given, Space};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
+use super::super::records;
+use super::super::shown::Known;
 use super::super::solve::{self, Fixpoint, Program, Unmetered, VisitOrder};
 use super::super::state::SPENT;
 use super::super::transfer::{Op, Segment, Src};
@@ -22,7 +24,7 @@ use crate::cfg::{ExceptionFrame, FrameKind, NO_PARENT, search_work, sort_work};
 use crate::semantics::notes::Note;
 use crate::test_alloc;
 use crate::x86::GprMask;
-use Class::{Foreign, Leftover, Own};
+use Class::{Astray, Foreign, Leftover, Moved, Near, Own};
 
 /// `push ebp`, `mov ebp, esp`, three pushes and 16 bytes of locals, so that EBP is 4 below the
 /// entry and ESP 32.
@@ -61,6 +63,10 @@ fn code(text: &str) -> (Vec<Vec<u8>>, Vec<CallSummary>) {
                 ..known
             }),
             "lost" => Some(ConservativeEffects::SUMMARY),
+            "gives" => Some(CallSummary {
+                gives_eax: true,
+                ..known
+            }),
             "links" => Some(CallSummary {
                 stack: StackDelta::LinksFrame,
                 ..ConservativeEffects::SUMMARY
@@ -143,6 +149,7 @@ pub(super) struct Solution<'s> {
     pub frames: Vec<ExceptionFrame>,
     pub events: Events,
     pub cleanup: Cleanup,
+    shown: Vec<Known>,
 }
 
 impl<'s> Solution<'s> {
@@ -155,6 +162,8 @@ impl<'s> Solution<'s> {
         let mut sets = Sets::default();
         let order = VisitOrder::ReversePostorder;
         let fixpoint = solve::solve(&sample.program, order, &mut Unmetered, &mut sets).unwrap();
+        let program = &sample.program;
+        let found = records::search(program, None, &fixpoint, &sets, &mut Unmetered).unwrap();
         let mut solution = Solution {
             sample,
             sets,
@@ -163,8 +172,8 @@ impl<'s> Solution<'s> {
             frames: frames_of(&sample.program),
             events: Events::default(),
             cleanup: Cleanup::default(),
+            shown: found.registers,
         };
-        let program = &sample.program;
         let (solved, frames) = (solution.solved(), &solution.frames);
         let events = events::read(
             program,
@@ -199,6 +208,7 @@ impl<'s> Solution<'s> {
             solved: self.solved(),
             notes: &self.notes,
             events: &self.events,
+            shown: &self.shown,
         }
     }
 
@@ -258,6 +268,7 @@ fn each_operation_gives_its_class() {
     let own = |reg: Gpr| (reg, Own);
     let foreign = |reg: Gpr| (reg, Foreign);
     let leftover = |reg: Gpr| (reg, Leftover);
+    let moved = |reg: Gpr| (reg, Moved);
     // The registers whose class changes.
     type Case<'a> = (&'a str, &'a str, &'a [(Gpr, Class)]);
     let cases: &[Case] = &[
@@ -304,7 +315,7 @@ fn each_operation_gives_its_class() {
         ("add ebx, eax", "01c3", &[own(EBX)]),
         ("add eax, ebx", "01d8", &[]),
         ("add ebx, dword ptr [ebp-8]", "035df8", &[own(EBX)]),
-        ("add ebx, dword ptr [ebp-12]", "035df4", &[]),
+        ("add ebx, dword ptr [ebp-12]", "035df4", &[moved(EBX)]),
         ("sub ebx, ecx", "29cb", &[own(EBX)]),
         ("add ecx, 4", "83c104", &[own(ECX)]),
         ("sub eax, eax", "29c0", &[foreign(EAX)]),
@@ -317,13 +328,13 @@ fn each_operation_gives_its_class() {
         ("and eax, eax", "21c0", &[]),
         ("cmp ebx, eax", "39c3", &[]),
         ("inc ecx", "41", &[own(ECX)]),
-        ("neg ebx", "f7db", &[]),
+        ("neg ebx", "f7db", &[moved(EBX)]),
         ("shl ecx, 2", "c1e102", &[own(ECX)]),
-        ("shl ebx, 2", "c1e302", &[]),
+        ("shl ebx, 2", "c1e302", &[moved(EBX)]),
         ("shl ebx, cl", "d3e3", &[own(EBX)]),
         ("lea ebx, [eax+4]", "8d5804", &[own(EBX)]),
         ("lea ebx, [esi+ecx*4]", "8d1c8e", &[own(EBX)]),
-        ("lea eax, [esi+edi*4]", "8d04be", &[foreign(EAX)]),
+        ("lea eax, [esi+edi*4]", "8d04be", &[moved(EAX)]),
         ("lea eax, [0x404000]", "8d0500404000", &[foreign(EAX)]),
         ("movzx ebx, al", "0fb6d8", &[own(EBX)]),
         ("movsx eax, bl", "0fbec3", &[foreign(EAX)]),
@@ -493,6 +504,123 @@ fn a_load_of_no_place_gives_what_the_function_keeps() {
         let text = format!("lost {text} 89e6 8b1e");
         assert_eq!(last(&text, -16).after[usize::from(EBX)], expected, "{name}");
     }
+}
+
+/// What the code shows of the addresses of the frame that come back, from a variable or from a
+/// callee, and what it does with them and with others. The offsets are from the entry, 4 above EBP.
+#[test]
+fn a_pointer_that_comes_back_has_the_offset_that_the_code_shows() {
+    // lea ebx, [ebp-12]; mov [0x404000], ebx; mov esi, [0x404000]
+    const PUTS: &str = "8d5df4 891d00404000";
+    const TAKES: &str = "8b3500404000";
+    let of = |text: &str| last(text, -16).after[usize::from(ESI)];
+    for (name, text, expected) in [
+        ("as it was", String::new(), Near(-16)),
+        ("add esi, 4", "83c604".into(), Near(-12)),
+        (
+            "sub esi, 4; dec esi; inc esi; inc esi",
+            "83ee04 4e 46 46".into(),
+            Near(-19),
+        ),
+        ("lea esi, [esi-8]", "8d76f8".into(), Near(-24)),
+        ("add esi, ecx", "01ce".into(), Astray),
+        ("shl esi, 1", "d1e6".into(), Astray),
+        ("lea esi, [esi+eax]", "8d3406".into(), Astray),
+        ("push esi; pop esi", "56 5e".into(), Near(-16)),
+    ] {
+        assert_eq!(of(&format!("{PUTS} {TAKES} {text}")), expected, "{name}");
+    }
+    // The load comes first.
+    assert_eq!(of(&format!("{TAKES} {PUTS}")), Foreign);
+    // lea ebx, [ebp-8]; mov [0x404000], ebx
+    assert_eq!(
+        of(&format!("{PUTS} 8d5df8 891d00404000 {TAKES}")),
+        Near(-12)
+    );
+    // A call and a write through another pointer may change the variable.
+    assert_eq!(of(&format!("{PUTS} known {TAKES}")), Foreign);
+    assert_eq!(of(&format!("{PUTS} 8903 {TAKES}")), Near(-16));
+    assert_eq!(of(&format!("{PUTS} 890f {TAKES}")), Foreign);
+    // mov [0x404004], ebx; mov bx, [0x404000]; mov esi, [ecx]
+    assert_eq!(of(&format!("8d5df4 891d04404000 {TAKES}")), Foreign);
+    assert_eq!(of(&format!("{PUTS} 668b3500404000")), Foreign);
+    assert_eq!(of(&format!("{PUTS} 31c9 8b31")), Foreign);
+    // mov byte ptr [0x404001], 0 and mov dword ptr [0x403ffe], 0 write over part of it.
+    assert_eq!(of(&format!("{PUTS} c6050140400000 {TAKES}")), Foreign);
+    assert_eq!(of(&format!("{PUTS} c705fe3f400000000000 {TAKES}")), Foreign);
+    // lea eax, [ebp-12]; call; mov esi, eax
+    assert_eq!(of("8d45f4 gives 89c6"), Near(-16));
+    assert_eq!(of("8d45f4 known 89c6"), Foreign);
+    assert_eq!(of(&format!("{PUTS} 8d45f4 known 89c6")), Foreign);
+    assert_eq!(of("8d4df4 gives 89c6"), Foreign);
+    // sub esi, 4 and add esi, 4, with nothing of the frame in it
+    assert_eq!(of("83ee04"), Moved);
+    assert_eq!(of("83c604"), Foreign);
+}
+
+/// What an operation does to a register counts in the next blocks too, also when no address of the
+/// frame gets to it.
+#[test]
+fn what_was_done_to_a_pointer_goes_on_to_the_next_block() {
+    let edges = [vec![(1, false)], vec![(2, false)], vec![]];
+    let of = |first: &str, second: &str| {
+        let texts = [&format!("FRAME {first}"), second, "90"];
+        let point = study(&blocks(&texts, &edges), &[]).pop().unwrap();
+        point.unwrap().before[usize::from(ESI)]
+    };
+    assert_eq!(of("90", "90"), Foreign);
+    assert_eq!(of("90", "83ee04"), Moved);
+    let given = "8d5df4 891d00404000 8b3500404000";
+    assert_eq!(of(given, "83c604"), Near(-12));
+    // One path has an address of the frame, and the other has none.
+    let edges = [
+        vec![(1, false), (2, false)],
+        vec![(2, false)],
+        vec![(3, false)],
+        vec![],
+    ];
+    let texts = ["FRAME", given, "83c604", "90"];
+    let point = study(&blocks(&texts, &edges), &[]).pop().unwrap();
+    assert_eq!(point.unwrap().before[usize::from(ESI)], Near(-12));
+    // The path that goes by the block between adds 4, and the other one does not.
+    let edges = [vec![(1, false), (2, false)], vec![(2, false)], vec![]];
+    let texts = [&format!("FRAME {given}"), "83c604", "90"];
+    let point = study(&blocks(&texts, &edges), &[]).pop().unwrap();
+    assert_eq!(point.unwrap().before[usize::from(ESI)], Astray);
+}
+
+/// `fs:[0]` has the record of the function only where every path links it.
+#[test]
+fn the_first_record_is_known_where_every_path_links_it() {
+    let shows = |texts: &[&str], edges: &[Vec<(u32, bool)>]| {
+        let points = study(&blocks(texts, edges), &[]);
+        let mut after = points.iter().flatten().map(|point| point.after);
+        after.any(|after| matches!(after[usize::from(ESI)], Near(_)))
+    };
+    let is_known = |ways: &[(u32, bool)]| {
+        let edges = [
+            ways.to_vec(),
+            vec![(3, false), (4, true)],
+            vec![(3, false)],
+            vec![],
+            vec![],
+        ];
+        // sub esp, 12, the room of a record, and mov esi, fs:[0]
+        let texts = ["FRAME", "OPEN", "83ec0c", "648b3500000000", "90"];
+        shows(&texts, &edges)
+    };
+    assert!(is_known(&[(1, false)]));
+    assert!(!is_known(&[(1, false), (2, false)]));
+    assert!(!is_known(&[(2, false)]));
+    // The first block runs again with the record still linked, and with ESP as at the entry. The
+    // first time that it runs, the record is one of a caller.
+    let edges = [
+        vec![(1, false)],
+        vec![(2, false), (3, true)],
+        vec![(0, false)],
+        vec![],
+    ];
+    assert!(!shows(&["648b3500000000", "OPEN", "83c40c", "90"], &edges));
 }
 
 /// How far the addresses that left reach a position at the end of a program.
@@ -1080,7 +1208,7 @@ fn the_register_that_a_program_writes_through_has_its_class() {
             "lea eax, [ebp-4]; mov dword ptr [0x404f00], eax; mov eax, dword ptr [0x404f00]; mov dword ptr [eax], 9",
             "8d45fc a3004f4000 a1004f4000 c70009000000",
             EAX,
-            Foreign,
+            Near(-8),
         ),
     ];
     for &(name, text, reg, expected) in cases {
@@ -1830,28 +1958,39 @@ impl Values for Cells {
         class
     }
 
-    fn map(&self, value: Class, map: Map) -> Class {
+    fn map(&mut self, value: Class, map: Map) -> Class {
         match (map, value) {
-            (Map::Used, Leftover) => Own,
+            (Map::Same, _) => value,
             (Map::Left, Own) => Leftover,
+            (Map::Left, _) => value,
+            (_, Leftover) => Own,
+            (Map::Add(more), Near(offset)) => Near(offset + more),
+            (Map::Add(..0) | Map::Move, Foreign) => Moved,
+            (Map::Move, Near(_)) => Astray,
             _ => value,
         }
     }
 
     fn join(&mut self, one: Class, other: Class) -> Class {
-        one.max(other)
+        match (one, other) {
+            (Near(one), Near(other)) if one != other => Astray,
+            _ => one.max(other),
+        }
     }
 
     fn read(&mut self, cells: RangeInclusive<i32>) -> Class {
-        let held = cells.filter_map(|cell| self.held.get(&cell).copied());
-        held.max().unwrap_or(Foreign)
+        cells.fold(Foreign, |all, cell| {
+            let held = self.held.get(&cell).copied();
+            self.join(all, held.unwrap_or_default())
+        })
     }
 
     fn write(&mut self, cells: RangeInclusive<i32>, value: Class) {
         for cell in cells {
-            let held = self.held.entry(cell).or_default();
-            self.rose |= value > *held;
-            *held = value.max(*held);
+            let old = self.held.get(&cell).copied().unwrap_or_default();
+            let new = self.join(old, value);
+            self.rose |= new != old;
+            self.held.insert(cell, new);
         }
     }
 }
@@ -1888,8 +2027,9 @@ fn classes_slowly(
         for succ in program.succs(&program.blocks[block]) {
             let exit = if succ.exceptional { handler() } else { exit };
             for (held, class) in entry[succ.target as usize].iter_mut().zip(exit) {
-                rose |= class > *held;
-                *held = class.max(*held);
+                let new = cells.join(*held, class);
+                rose |= new != *held;
+                *held = new;
             }
         }
         if rose {
@@ -1934,13 +2074,19 @@ fn expose_slowly(
 
 /// A program of the forms that the pass tells apart.
 pub(super) fn random_program(random: &mut Random) -> Sample {
-    const PIECES: [&str; 83] = [
+    const PIECES: [&str; 88] = [
+        // lea ebx, [ebp-12]; mov [0x404000], ebx; mov esi, [0x404000]; mov esi, fs:[0]; sub esi, 4.
+        "8d5df4 891d00404000 8b3500404000",
+        "8d5df4 891d00404000",
+        "8b3500404000",
+        "648b3500000000",
+        "83ee04",
         // A record at an unknown place and mov ebx, [ebp-32], one of a constructor that is taken
         // out, and lea eax, [ebp-16], a call that may give it back and mov ecx, [ebx-16].
         "lost OPEN 8b5de0",
         "CREATE known UNLINK",
-        "8d45f0 known 89c3 OPEN 8b4bf0",
-        "8d45f0 known 89c3 OPEN 8b4bf0",
+        "8d45f0 gives 89c3 OPEN 8b4bf0",
+        "8d45f0 gives 89c3 OPEN 8b4bf0",
         "CREATE",
         "CREATE",
         "UNLINK",
@@ -2114,11 +2260,13 @@ fn the_classes_and_the_exposure_do_not_depend_on_the_order() {
             let given = space.entry(block);
             count("something given back", i32::try_from(given.below).is_ok());
             count("raised without end", given.esp == i64::MAX);
+            let near = |class: &Class| matches!(class, Near(_));
+            count("near", classes.entry(block).iter().any(near));
         }
         count("shared", space.shared());
     }
     eprintln!("{seen:?}");
-    assert_eq!(seen.len(), 6);
+    assert_eq!(seen.len(), 7);
     assert!(seen.values().all(|&count| count > 150), "{seen:?}");
 }
 

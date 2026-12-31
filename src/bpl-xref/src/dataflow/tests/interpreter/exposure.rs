@@ -34,6 +34,8 @@ const SAVED: i64 = -4;
 
 #[derive(Debug, Default)]
 struct Seen {
+    /// Registers with an address that `dataflow::shown` follows.
+    shown: u64,
     /// Marked registers of the function and leftovers, after an operation.
     own: u64,
     leftover: u64,
@@ -470,7 +472,9 @@ impl Run {
                 _ => random.imm32(),
             };
             let at = usize::from(reg);
-            if destroyed & 1 << reg == 0
+            if reg == EAX && summary.gives_eax {
+                self.machine.frame[at] = false;
+            } else if destroyed & 1 << reg == 0
                 && let Some(&(_, preservation)) = kept.next()
             {
                 if breaks(preservation.hypotheses()) && random.coin(2) {
@@ -575,7 +579,7 @@ impl Run {
     ) -> Result<Option<Lapse>, String> {
         let mut loads = self.machine.accesses.iter();
         let loaded = loads.any(|one| !one.write && one.frame);
-        if loaded && read == Some(Class::Foreign) && !exposed.all {
+        if loaded && read.is_some_and(Class::foreign) && !exposed.all {
             // Only `popad` has more than one answer, and it comes without a class.
             return match broke[0] {
                 None => Err("the memory gives a frame address".into()),
@@ -592,8 +596,8 @@ impl Run {
                 // it over a leftover.
                 _ if loaded && exposed.all && !self.idle[reg] => self.machine.frame[reg] = false,
                 Class::Leftover => seen.leftover += 1,
-                Class::Foreign if broke[reg].is_some() => return Ok(broke[reg]),
-                Class::Foreign => return Err(format!("register {reg} has a frame address")),
+                _ if broke[reg].is_some() => return Ok(broke[reg]),
+                _ => return Err(format!("register {reg} has a frame address")),
             }
         }
         if exposed.all {
@@ -745,6 +749,15 @@ fn check_paths(
                             .step(instruction, &[], &mut call, broken, random);
                     }
                 }
+                // The place of a record may rest on what a callee does.
+                let shown = code.shown.iter().filter(|_| broken.is_empty());
+                for known in shown.filter(|known| known.op as usize == op) {
+                    seen.shown += 1;
+                    let at = run.offset(run.machine.regs[usize::from(known.reg)]);
+                    if at != i64::from(known.at) {
+                        return Err(context(format!("{known:?} is at {at}")));
+                    }
+                }
                 let links = |summary: u32| {
                     program.summaries[summary as usize].stack == StackDelta::LinksFrame
                 };
@@ -762,7 +775,7 @@ fn check_paths(
                             ..
                         } => {
                             let mut used = (0..GPRS).filter(|&reg| regs & 1 << reg != 0);
-                            through |= used.all(|reg| before[reg] == Class::Foreign);
+                            through |= used.all(|reg| before[reg].foreign());
                         }
                         EventKind::Open { frame, at } => {
                             let constructor = frame.is_none();
@@ -1062,6 +1075,7 @@ fn the_classes_and_the_exposure_hold_on_concrete_executions() {
     let lapses = &seen.lapses[..Lapse::Cleared as usize];
     assert!(lapses.iter().all(|&count| count > 20), "{seen:?}");
     let counts = [
+        seen.shown,
         seen.own,
         seen.leftover,
         seen.reached,
@@ -1082,6 +1096,8 @@ fn the_definitions_of_the_positions_hold_on_concrete_executions() {
     let mut random = Random(0x93e1_04c7_5bd8_2a6f);
     let mut seen = Seen::default();
     for program in 0..3_000 {
+        // A program that runs in another way leaves the next ones as they are.
+        let mut random = Random(random.next());
         let sample = if random.coin(2) {
             random_program(&mut random)
         } else {
@@ -1122,7 +1138,10 @@ fn the_definitions_of_the_positions_hold_on_concrete_executions() {
         locals.pairs,
     ];
     assert!(counts.iter().all(|&count| count > 300), "{seen:?}");
-    let rare = locals.names.iter().chain([&locals.moved, &locals.places]);
+    // The last name has a program of its own, in
+    // `a_definition_lists_that_no_callee_goes_past_what_is_cleared`. Few of these come to it.
+    let [names @ .., _] = &locals.names;
+    let rare = names.iter().chain([&locals.moved, &locals.places]);
     assert!(rare.copied().all(|count| count > 50), "{seen:?}");
 }
 

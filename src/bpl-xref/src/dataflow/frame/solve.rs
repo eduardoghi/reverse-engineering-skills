@@ -589,13 +589,32 @@ impl Point<'_> {
                         own
                     })
                 }
-                Spot::Through { regs, forward, .. } => {
-                    let mut used = (0..GPRS).filter(|&reg| regs & 1 << reg != 0);
-                    let mine = used.any(|reg| self.step.before[reg] != Class::Foreign);
+                Spot::Through { regs, from, .. } => {
+                    let used = (0..GPRS).filter(|&reg| regs & 1 << reg != 0);
+                    let class = used.map(|reg| self.step.before[reg]);
+                    let class = class.fold(Class::Foreign, Class::join);
                     let left = self.exposed.positions | self.exposed.spared != 0;
-                    if mine || (!forward && left) {
+                    let up = from.is_some_and(|from| from >= 0);
+                    let hit = match (class, from) {
+                        (Class::Near(near), Some(from)) => covers(near.wrapping_add(from), size),
+                        // It may be any address of the frame, above or below its block.
+                        (Class::Astray, _) => true,
+                        _ => false,
+                    };
+                    if !class.foreign() || hit || (!up && left) {
                         return Change::Define(0, own);
                     }
+                    // Nothing shows that it stayed in its block.
+                    let moved = left && class != Class::Foreign;
+                    let own = if moved {
+                        own.supposing(Supposition::UpwardBlocks)
+                    } else {
+                        own
+                    };
+                    let keep = |rest: Option<Rest>, by: fn(Rest) -> Change| match rest {
+                        Some(rest) => by(rest.union(own)),
+                        None => Change::Define(0, own),
+                    };
                     keep(self.private(position, bit), Change::Keep)
                 }
                 Spot::Thread(_) => Change::Keep(Rest::NOTHING),

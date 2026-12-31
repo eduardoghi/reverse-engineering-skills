@@ -201,14 +201,14 @@ fn lost(reg: u8) -> Spot {
     Spot::Through {
         regs: 1 << reg,
         outside: false,
-        forward: true,
+        from: Some(0),
     }
 }
 
 const HEAP: Spot = Spot::Through {
     regs: 1 << ESI,
     outside: true,
-    forward: true,
+    from: Some(0),
 };
 
 /// `lea edi, [ebp+offset]`. EBP is 4 below the entry stack pointer.
@@ -337,29 +337,29 @@ fn a_known_index_has_an_exact_place() {
     let unknown = Spot::Through {
         regs: 1 << EBP | 1 << EAX,
         outside: false,
-        forward: false,
+        from: None,
     };
     assert_eq!(first_read(&events[2]), unknown);
 }
 
-/// Whether an access through a pointer may start below it.
+/// Where an access through a pointer starts from it.
 #[test]
-fn an_access_goes_forward_from_its_registers() {
+fn an_access_starts_at_a_distance_from_its_registers() {
     let through = |bytes: &[u8]| match write(&framed(&[bytes], vec![])[0]) {
-        Spot::Through { regs, forward, .. } => (regs, forward),
+        Spot::Through { regs, from, .. } => (regs, from),
         other => panic!("{other:?}"),
     };
     let (ebx, ecx) = (1 << EBX, 1 << ECX);
-    assert_eq!(through(&[0x89, 0x03]), (ebx, true));
-    assert_eq!(through(&[0x89, 0x43, 4]), (ebx, true));
-    assert_eq!(through(&[0x89, 0x43, 0xfc]), (ebx, false));
-    assert_eq!(through(&[0x89, 0x04, 0x0b]), (ebx | ecx, false));
+    assert_eq!(through(&[0x89, 0x03]), (ebx, Some(0)));
+    assert_eq!(through(&[0x89, 0x43, 4]), (ebx, Some(4)));
+    assert_eq!(through(&[0x89, 0x43, 0xfc]), (ebx, Some(-4)));
+    assert_eq!(through(&[0x89, 0x04, 0x0b]), (ebx | ecx, None));
     // bts [ebx], ecx, fxsave [ebx] and mov [0x404000], eax.
-    assert_eq!(through(&[0x0f, 0xab, 0x0b]), (ebx | ecx, false));
+    assert_eq!(through(&[0x0f, 0xab, 0x0b]), (ebx | ecx, None));
     let saved = framed(&[&[0x0f, 0xae, 0x03]], vec![]);
-    let forward = |spot| matches!(spot, Spot::Through { forward: true, .. });
-    assert!(!forward(write(&saved[0])));
-    assert_eq!(through(&[0xa3, 0, 0x40, 0x40, 0]), (0, true));
+    let known = |spot| matches!(spot, Spot::Through { from: Some(_), .. });
+    assert!(!known(write(&saved[0])));
+    assert_eq!(through(&[0xa3, 0, 0x40, 0x40, 0]), (0, Some(0x40_4000)));
     // clzero, which the operation does not place.
     let cleared = framed(&[&[0x0f, 0x01, 0xfc]], vec![]);
     assert_eq!(write(&cleared[0]), Spot::Unknown);
@@ -402,7 +402,7 @@ fn a_pointer_is_outside_until_an_address_escapes() {
     let no_register = Spot::Through {
         regs: 0,
         outside: true,
-        forward: true,
+        from: Some(0x40_4000),
     };
     assert_eq!(write(&events[7]), no_register);
     assert!(of(7).unwrap().hypotheses.contains(Hypothesis::AbiAssumed));
@@ -583,7 +583,7 @@ fn a_constructor_opens_a_record_with_its_call() {
     let lost = Spot::Through {
         regs: 1 << ESP,
         outside: false,
-        forward: true,
+        from: Some(0),
     };
     assert_eq!(of(&[room, CALL, room, CALL], 3), record(None, lost));
     let events = framed(&[room, CALL, unlink, &[0x83, 0xc4, 0x0c]], vec![create]);

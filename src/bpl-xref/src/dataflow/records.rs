@@ -25,7 +25,7 @@
 
 use super::domain::{EBP, ECX, EDI, ESP, Kind, Part, Value};
 use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
-use super::shown::{self, Code, based, frame_in, walk, writes};
+use super::shown::{self, Code, Known, Shown, based, frame_in, walk, writes};
 use super::solve::{Fixpoint, Meter, Program, Succ};
 use super::state::State;
 use super::transfer::{self, BinOp, Mem, NO_REG, Op, Place, Segment, Src, View};
@@ -59,6 +59,8 @@ pub(super) struct Found {
     pub handler: bool,
     /// The blocks that open the records whose EBP another one replaces.
     pub frames: Vec<u32>,
+    /// [`Shown::registers`].
+    pub registers: Vec<Known>,
 }
 
 /// A record, linked by the last operation of its block or, for the one of a constructor, by a call
@@ -200,10 +202,11 @@ pub(super) fn search(
         first.retain(|&(_, at)| at != UNTOLD);
     }
     let room = held + (first.capacity() * size_of::<(u32, i32)>()) as u64;
-    let writes = shown::shown(code, &first, room, meter)?;
+    let Shown { registers, writes } = shown::shown(code, &first, room, meter)?;
     let mut found = Found {
         handler: false,
         frames: Vec::with_capacity(all.iter().map(|lot| lot.records.len()).sum()),
+        registers,
     };
     for lot in &mut all {
         lot.look(code, &writes, meter)?;

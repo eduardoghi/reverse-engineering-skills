@@ -3672,7 +3672,12 @@ An answer lists the hypotheses of the dataflow that it rests on and four supposi
   of the callee as a whole, so what a register that it never writes has rests on it too. A position
   that a callee is seen to leave with another value has that value, and nothing is supposed of it.
 - `upward-blocks`, that a block given away starts at its address, grows up and does not get to the
-  saved EBP. Then an address that left does not reach the positions below it.
+  saved EBP. Then an address that left does not reach the positions below it. The same is taken of a
+  pointer that comes back to the function, from the memory or from a callee, and that the function
+  moves. Where the code shows which address of the frame such a pointer is, a write through it
+  reaches the position or not, and nothing is taken for granted. After the function adds a number
+  that the code does not tell, or in a loop that moves it, a write through it reaches every position.
+  That is so of what `dataflow/shown.rs` follows.
 - `stack-below-locals`, that while ESP is unknown the stack is below every position that the
   function still reads. The `pop` and the `add esp` of the function count from the last place where
   ESP was known, with what a callee removes when its body says so, and a loop that only raises it

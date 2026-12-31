@@ -396,7 +396,8 @@ fn summary(random: &mut Random) -> CallSummary {
         left: Left::NOTHING,
         writes_nothing: false,
         moves_stack: false,
-        gives_eax: false,
+        // Apart, so that the other draws do not depend on it.
+        gives_eax: Random(random.0 ^ 0x5be0_cd19_137e_2179).coin(6),
     }
 }
 

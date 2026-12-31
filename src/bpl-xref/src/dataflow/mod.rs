@@ -118,6 +118,7 @@ use domain::Arena;
 #[cfg(test)]
 pub(crate) use domain::with_test_sets;
 use replaced::{KEPT, Replaced};
+pub(crate) use shown::Known;
 pub(crate) use solve::Program;
 #[cfg(test)]
 pub(crate) use solve::STEP_WORK;
@@ -320,6 +321,8 @@ pub struct Solution {
     summaries: Vec<CallSummary>,
     /// Whether some callee leaves values in what it received ([`Left`]).
     leaves: bool,
+    /// The registers with an address of the frame that the values do not have, by the operation.
+    shown: Vec<Known>,
     keys: Vec<i32>,
     sets: Sets,
     hypotheses: HypothesisSet,
@@ -345,6 +348,7 @@ impl Drop for Solution {
     fn drop(&mut self) {
         drop(std::mem::take(&mut self.states));
         drop(std::mem::take(&mut self.summaries));
+        drop(std::mem::take(&mut self.shown));
         drop(std::mem::take(&mut self.keys));
         drop(std::mem::take(&mut self.sets));
         if let Some(session) = self.session.take() {
@@ -1286,6 +1290,7 @@ fn analyse_under<'p, O: Observe, R>(
         }
         let mut fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
         let mut stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
+        let mut shown = Vec::new();
         let mut record_work = 0;
         let created = frame.and_then(|frame| frame.call_in(flow));
         let created = created.and_then(|call| {
@@ -1301,6 +1306,7 @@ fn analyse_under<'p, O: Observe, R>(
             };
             let found = records::search(&program, created, &fixpoint, &sets, &mut apart)?;
             record_work = apart.spent;
+            shown = found.registers;
             stack.handlers_replaced = u32::from(found.handler);
             if stack.conflict().is_none() && !found.frames.is_empty() {
                 for &block in &found.frames {
@@ -1311,10 +1317,10 @@ fn analyse_under<'p, O: Observe, R>(
                 stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
             }
         }
-        Ok((program, fixpoint, stack, record_work))
+        Ok((program, fixpoint, stack, shown, record_work))
     })();
     let decode_work = meter.budget.redecode_work() - redecode_before;
-    let (mut program, fixpoint, stack, record_work) = match run {
+    let (mut program, fixpoint, stack, shown, record_work) = match run {
         Ok(run) => run,
         Err(stop) => {
             meter.budget.release_temp(temp, FaultSite::DataflowTemp);
@@ -1351,6 +1357,7 @@ fn analyse_under<'p, O: Observe, R>(
     // are their capacities, reserved first when they pass the reservation.
     let retained = (states.capacity() * size_of::<State>()
         + summaries.capacity() * size_of::<CallSummary>()
+        + shown.capacity() * size_of::<Known>()
         + keys.capacity() * size_of::<i32>()) as u64
         + states.iter().map(State::heap_bytes).sum::<u64>()
         + sets.bytes();
@@ -1390,6 +1397,7 @@ fn analyse_under<'p, O: Observe, R>(
         states,
         summaries,
         leaves,
+        shown,
         keys,
         sets,
         hypotheses,

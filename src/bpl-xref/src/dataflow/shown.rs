@@ -38,6 +38,23 @@ pub(super) struct Code<'a> {
     pub sets: &'a Sets,
 }
 
+/// What the pass finds, each list by the operation, in order.
+#[derive(Debug, Default)]
+pub(super) struct Shown {
+    /// The registers that an operation leaves with an address of the frame, and its offset.
+    pub registers: Vec<Known>,
+    /// The writes through such a register, and the offset where they start.
+    pub writes: Vec<(u32, i32)>,
+}
+
+/// The register `reg` has the address of the frame at `at` after the operation `op`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Known {
+    pub op: u32,
+    pub reg: Gpr,
+    pub at: i32,
+}
+
 /// Goes over the operations of the block at `at`, with the state before each.
 pub(super) fn walk(
     code: Code<'_>,
@@ -184,6 +201,13 @@ struct Pass<'a> {
     beyond: Cell<bool>,
 }
 
+/// What an operation does besides changing what is held.
+#[derive(Default)]
+struct Done {
+    set: [Option<(Gpr, i32)>; 2],
+    wrote: Option<i32>,
+}
+
 impl Pass<'_> {
     fn at(&self, held: &[Held], state: &State, reg: Gpr) -> Held {
         frame_in(state, reg).or_else(|| self.beyond(*held[..GPRS].get(usize::from(reg))?))
@@ -249,11 +273,10 @@ impl Pass<'_> {
         }
     }
 
-    /// Changes `held` by `op`, at `site`, which runs in `state`. Gives the offset where it writes
-    /// through an address that the dataflow does not know.
-    fn step(&self, held: &mut [Held], state: &State, op: &Op, site: u32) -> Held {
+    /// Changes `held` by `op`, at `site`, which runs in `state`.
+    fn step(&self, held: &mut [Held], state: &State, op: &Op, site: u32) -> Done {
         let summaries = &self.code.program.summaries;
-        let mut wrote = None;
+        let mut done = Done::default();
         let whole = |view: View| view.part == Part::Full;
         let mut set = [None; 2];
         self.beyond.set(false);
@@ -338,7 +361,7 @@ impl Pass<'_> {
         }
         writes(op, |mem, src| {
             let at = self.position(held, state, mem);
-            wrote = at.filter(|_| self.beyond.get());
+            done.wrote = at.filter(|_| self.beyond.get());
             if at.is_some() || mem.segment == Segment::Fs {
                 return;
             }
@@ -388,7 +411,8 @@ impl Pass<'_> {
         for (reg, at) in set.into_iter().flatten().filter(|&(reg, _)| reg != ESP) {
             held[usize::from(reg)] = Some(at);
         }
-        wrote
+        done.set = set;
+        done
     }
 }
 
@@ -430,16 +454,15 @@ fn changed(op: &Op, summaries: &[CallSummary]) -> u8 {
     }
 }
 
-/// The writes through an address that `code` shows, by the operation, in order, with the offset where
-/// they start. `first` are the loads of `fs:[0]`, sorted by their address, with
+/// The addresses that `code` shows. `first` are the loads of `fs:[0]`, sorted by their address, with
 /// the record that it has there. `held` is what the caller has in memory.
 pub(super) fn shown(
     code: Code<'_>,
     first: &[(u32, i32)],
     held: u64,
     meter: &mut dyn Meter,
-) -> Result<Vec<(u32, i32)>, Exhaustion> {
-    let mut out = Vec::new();
+) -> Result<Shown, Exhaustion> {
+    let mut out = Shown::default();
     let program = code.program;
     let blocks = program.blocks.len();
     meter.charge(blocks as u64)?;
@@ -524,13 +547,18 @@ pub(super) fn shown(
         meter.charge(
             (width + program.ops(&program.blocks[at]).len() * pass.variables.len()) as u64,
         )?;
-        // An operation writes at most once.
+        // An operation leaves at most two registers and writes at most once.
         let ops = program.blocks[at].ops as usize;
-        let writes = 2 * (out.len() + ops) * size_of::<(u32, i32)>();
-        meter.hold(kept + writes as u64)?;
+        let known = 2 * (out.registers.len() + 2 * ops) * size_of::<Known>();
+        let writes = 2 * (out.writes.len() + ops) * size_of::<(u32, i32)>();
+        meter.hold(kept + (known + writes) as u64)?;
         walk(code, at, meter, |op, site, state| {
-            let wrote = pass.step(&mut now, state, &program.ops[op as usize], site);
-            out.extend(wrote.map(|at| (op, at)));
+            let done = pass.step(&mut now, state, &program.ops[op as usize], site);
+            let set = done.set.into_iter().flatten();
+            let set = set.filter(|&(reg, _)| reg != ESP);
+            out.registers
+                .extend(set.map(|(reg, at)| Known { op, reg, at }));
+            out.writes.extend(done.wrote.map(|at| (op, at)));
         })?;
     }
     Ok(out)

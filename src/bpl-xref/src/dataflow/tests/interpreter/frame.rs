@@ -134,14 +134,16 @@ impl Step<'_> {
             Spot::Through {
                 regs,
                 outside,
-                forward,
+                from,
             } => {
                 let mut one = (0..GPRS).filter(|&reg| regs & 1 << reg != 0);
-                let above = match (one.next(), one.next()) {
-                    (Some(reg), None) => access.address.wrapping_sub(self.before[reg]) as i32 >= 0,
+                let starts = match (one.next(), one.next(), from) {
+                    (Some(reg), None, Some(from)) => {
+                        access.address == self.before[reg].wrapping_add(from as u32)
+                    }
                     _ => true,
                 };
-                !(outside && access.write && access.in_frame) && (above || !forward)
+                !(outside && access.write && access.in_frame) && starts
             }
             Spot::Thread(offset) => {
                 let from = access.address.wrapping_sub(THREAD);

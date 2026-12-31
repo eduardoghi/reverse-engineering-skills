@@ -106,9 +106,9 @@ fn left(
 ) -> Option<Left> {
     let used = regs.iter().enumerate();
     let used = used.filter(|&(reg, _)| source.regs & 1 << reg != 0);
-    let mut class = used.map(|(_, &class)| class).max().unwrap_or_default();
+    let mut class = used.fold(Class::Foreign, |all, (_, &class)| all.join(class));
     if source.load {
-        class = class.max(loaded);
+        class = class.join(loaded);
     }
     if source.own {
         class = Class::Own;
@@ -119,7 +119,10 @@ fn left(
         Received::NotFrame => None,
         _ if kept => None,
         Received::Exact(offset) => Some(Left::At(offset)),
-        Received::Anywhere => (class != Class::Foreign).then_some(Left::Anywhere),
+        Received::Anywhere => match class {
+            Class::Near(offset) => Some(Left::At(offset)),
+            class => (!class.foreign()).then_some(Left::Anywhere),
+        },
     }
 }
 
