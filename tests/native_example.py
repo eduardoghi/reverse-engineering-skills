@@ -435,6 +435,13 @@ class LauncherTests(ExampleTests):
             self.clone()
             self.assertEqual(self.launch("", "a b", command=command), (0, "\na b\n", ""))
 
+        def test_git_bash_starts_nothing_but_the_executable(self):
+            """Each process there costs more CPU than the launcher and a short call together."""
+            bash = Path(os.environ["ProgramFiles"], "Git", "bin", "bash.exe")
+            status, out, trace = self.launch("one", command=[bash, "-x", (self.root / "bin" / TOOL).as_posix()])
+            self.assertEqual((status, out), (0, "one\n"), trace)
+            self.assertNotIn("uname", trace)
+
         def test_powershell_passes_the_arguments_and_the_status(self):
             command = ["powershell", "-NoProfile", "-Command", "& $env:LAUNCHER --status 7 'a b' 100% x; exit $LASTEXITCODE"]
             self.assertEqual(self.launch(command=command, LAUNCHER=str(self.launcher)), (7, "a b\n100%\nx\n", ""))

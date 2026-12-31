@@ -67,14 +67,16 @@ launch() {
     esac
 
     # A release has the executables of the systems with released=yes.
-    python=python3 suffix='' released='' machine=$(uname -sm)
+    python=python3 suffix='' released=''
+    # Git Bash is told by its library, without a process. There each one costs more than the rest of this launcher.
+    if [ -e /usr/bin/msys-2.0.dll ]; then machine=Windows; else machine=$(uname -sm); fi
     case $machine in
         'Linux x86_64') target=linux-amd64 released=yes ;;
         'Linux aarch64') target=linux-arm64 ;;
         'Darwin x86_64') target=darwin-amd64 ;;
         'Darwin arm64') target=darwin-arm64 ;;
         # Git Bash and Cygwin. Windows on ARM runs x86-64 executables.
-        MINGW* | MSYS* | CYGWIN*) target=windows-amd64 released=yes python=python suffix=.exe ;;
+        Windows | MINGW* | MSYS* | CYGWIN*) target=windows-amd64 released=yes python=python suffix=.exe ;;
         *) target=unknown ;;
     esac
     reference=$source/$tool/reference/$tool
