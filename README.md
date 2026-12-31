@@ -134,7 +134,7 @@ There are two repositories:
   development happens. It has the source, the tests, the issues and the pull requests, and no executables.
 - [reverse-engineering-skills-dist](https://github.com/eduardoghi/reverse-engineering-skills-dist) only holds the
   releases. Each one has the plugin as it was in a commit of the development repository, plus the executables of
-  `go-inspect` for Linux and Windows on x86-64. Nothing is developed there.
+  `go-inspect` and `ue-locres` for Linux and Windows on x86-64. Nothing is developed there.
 
 Install the plugin from the release repository, as below. A copy that was installed from the address of the
 development repository still works and gets the same releases with the same update commands, so there is no need to
