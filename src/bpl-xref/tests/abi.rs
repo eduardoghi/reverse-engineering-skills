@@ -283,6 +283,42 @@ fn templates_hide_dollars_and_ats_in_components() {
     }
 }
 
+/// The arguments of a template can be templates, and can be none at all.
+#[test]
+fn templates_can_be_inside_others() {
+    let names: [(&[u8], u32); 4] = [
+        (
+            b"@Unit@%TList__1$21Unit@%TPair__2$12Unit@TOther%%@Run$qqrii",
+            3,
+        ),
+        (
+            b"@Unit@%TMap__1$44Unit@%TPair__2$26Unit@%TList__1$12Unit@TOne%%%@TKeys@Run$qqrii",
+            4,
+        ),
+        (b"@Unit@%TMap__1$i%@%TKeys$%@Run$qqrii", 4),
+        (b"@Unit@TOne@%Get$21Unit@%TPair__2$ii%%$qqrii", 3),
+    ];
+    for (name, components) in names {
+        let s = sig(name);
+        assert_eq!(s.completeness(), SigCompleteness::Complete);
+        assert_eq!(s.components(), components);
+        assert_eq!(s.self_kind(), SelfKind::Instance);
+        assert_eq!(locs(&s), [EDX, ECX]);
+        assert!(!s.helper());
+    }
+    // The class itself has no signature.
+    let class = sig(b"@Unit@%TList__1$21Unit@%TPair__2$12Unit@TOther%%@");
+    assert_eq!(class.grammar(), Grammar::NoMarker);
+    assert_eq!(class.completeness(), SigCompleteness::NotFunction);
+    for name in [
+        &b"@Unit@%TList__1$21Unit@%TPair__2$ii%@Run$qqri"[..],
+        b"@Unit@%TList__1$i%%@Run$qqri",
+        b"@Unit@%TList__1$21Unit@%TPair__2$ii%",
+    ] {
+        assert_eq!(sig(name).grammar(), Grammar::Invalid);
+    }
+}
+
 // Adversarial names of the 4A plan, section 6.1.
 #[test]
 fn malformed_names_are_never_complete() {

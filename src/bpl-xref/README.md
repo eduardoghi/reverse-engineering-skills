@@ -568,11 +568,11 @@ list the entries of the other. Three reasons open the list besides those above:
 its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
 of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
 packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
-`%...%` templates). A method pointer is two stack dwords even when written `ynp`, as the
-`ret N` of those routines shows, and one pointer only by reference (`r`). Other pointers
-around `y` were not measured and make the name malformed. The name never codes the return
-type, so the signature has no result location, and the constructor of a class is the only
-routine said to return its object in EAX.
+`%...%` templates) and, in later ones, templates in the arguments of others. A method pointer is
+two stack dwords even when written `ynp`, as the `ret N` of those routines shows, and one pointer
+only by reference (`r`). Other pointers around `y` were not measured and make the name malformed.
+The name never codes the return type, so the signature has no result location, and the constructor
+of a class is the only routine said to return its object in EAX.
 
 Register parameters take EAX, EDX and ECX after Self and the constructor or destructor flag in
 DL. A location that depends on what the name does not say is `Loc::Unknown`. That covers named
