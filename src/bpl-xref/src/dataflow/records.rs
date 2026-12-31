@@ -34,7 +34,7 @@ use super::domain::{EBP, ECX, EDI, ESP, Kind, OriginKind, Part, Value};
 use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::Hypothesis;
 use super::left::{self, Put, Received};
-use super::shown::{self, Code, Known, Pay, Shown, based, changed, spread, walk, writes};
+use super::shown::{self, Code, Known, Pay, Shown, changed, spread, walk, writes};
 use super::solve::{Fixpoint, Meter, Program, Succ};
 use super::state::{State, spend};
 use super::transfer::{self, BinOp, Mem, NO_REG, Op, Place, Segment, Src, View};
@@ -638,15 +638,10 @@ impl<'a> Lot<'a> {
         let Some((mem, src)) = write else {
             return Ok(());
         };
-        let from = based(state, mem, |reg| {
-            let value = *state.regs.get(usize::from(reg))?;
-            match value.kind() {
-                Kind::Entry { reg: ESP, delta } => Some((delta, value.hypotheses())),
-                _ => None,
-            }
-        });
-        let from = from.map(|((from, hypotheses), more)| {
-            (i64::from(from) + i64::from(more), Asks::Shared(hypotheses))
+        // An index that is a number only under hypotheses is as an address that rests on them.
+        let from = transfer::address(state, mem, code.sets).and_then(|(at, rests)| match at {
+            Kind::Entry { reg: ESP, delta } => Some((i64::from(delta), Asks::Shared(rests))),
+            _ => None,
         });
         let plain = mem.index == NO_REG && mem.bit == NO_REG && mem.segment == Segment::Flat;
         let low = self.low(state, linked).filter(|_| plain && mem.base == ESP);

@@ -192,6 +192,13 @@ fn a_write_rests_on_no_more_than_the_record() {
         Some(HypothesisSet::EMPTY)
     );
     assert_eq!(of(&["FRAME OPEN", "83e601 known 8904b4"]), None);
+    // mov esi, 1; mov [esp+4*esi], eax, with the call between them, or before the record
+    let index = "be01000000";
+    let write = |between: &str| format!("{index} {between} 8904b4");
+    assert_eq!(of(&["FRAME OPEN", &write("")]), Some(HypothesisSet::EMPTY));
+    assert_eq!(of(&["FRAME OPEN", &write("known")]), abi);
+    let before = format!("FRAME {index} known OPEN");
+    assert_eq!(of(&[&before, "8904b4"]), None);
     // The first write rests on nothing.
     let both = format!("8d1c24 {OVER} known {by_ebx}");
     let nothing = Some(HypothesisSet::EMPTY);

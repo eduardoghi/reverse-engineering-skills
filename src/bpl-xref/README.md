@@ -3444,7 +3444,8 @@ may be of a caller, through the link. A write is seen when its address is
 one of the frame or one that `dataflow/shown.rs` follows. An address that rests
 on hypotheses counts only over a record whose place, or what is there after a
 call, rests on them too, and `HandlerReplaced` gives them. `EbpHandler` always
-counts, as in a write by EBP after a handler comes back. A call writes what the
+counts, as in a write by EBP after a handler comes back. An index that is a
+number only under hypotheses makes such an address. A call writes what the
 body of its callee leaves for certain (`dataflow/left.rs`), by an address of the
 frame that it receives or by `fs:[0]`, over every record that is linked where
 only some of the paths link one. A callee whose summary is cut may leave more than it says, so the flow
@@ -3576,8 +3577,10 @@ execution that comes back from that handler. The frames are these:
 - one whose handler, or whose link to a frame outside it, is replaced after it is linked by a write
   that the search of `dataflow/records.rs` does not take to it. That is one by an index of no known
   range, by an index of a known range that also goes out of the record, as the one of an array that
-  does not start at 0, by a register with different addresses on different paths, by ESP inside a
-  handler or by a pointer that nothing in the function shows. The other writes refuse the function;
+  does not start at 0, by an index whose number rests on a hypothesis that neither the place of the
+  record nor what is there does, or whose range rests on one that the place does not, by a register
+  with different addresses on different paths, by ESP inside a handler or by a pointer that nothing
+  in the function shows. The other writes refuse the function;
 - one that a called routine opens, unless the function unlinks it outside of the recognized
   frames. In the code of the Microsoft compiler another called routine unlinks it.
 
