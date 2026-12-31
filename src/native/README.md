@@ -82,11 +82,15 @@ message.
 
 ## Interruptions
 
-A tool that hears interruptions removes the file that it was writing and ends with status 130. When its caller
-ignores one of SIGINT, SIGTERM and SIGHUP on Linux, as `nohup` does, and another one comes while the tool writes
-files, it cleans up first and then has five seconds to write its last messages. If nobody reads them in that
-time, it still ends with 130 and the messages are lost. Files that are complete stay. `interrupt.rs` has the
-reason, and each tool that includes it tests this with a pipe that nobody reads.
+`extract` of `inno-unpack` and of `hsp-unpack` hears interruptions. It then ends with status 130, and the files that
+are complete stay. `inno-unpack` removes its temporary folder. `hsp-unpack` removes a new file that it was writing,
+and one that it was writing over stays cut. The other commands that write a file, such as `engine` of `inno-unpack`
+and `script --dump` of `hsp-unpack`, don't hear interruptions.
+
+When the caller ignores one of SIGINT, SIGTERM and SIGHUP on Linux, as `nohup` does, and another one comes while
+files are written, the tool cleans up first and then has five seconds to write its last messages. What isn't read in
+that time is lost, also with a reader that is only slow, and the status is still 130. Another signal in that time
+ends the tool by that signal. `interrupt.rs` has the reason, and both tools test this with a pipe that nobody reads.
 
 ## Tests
 

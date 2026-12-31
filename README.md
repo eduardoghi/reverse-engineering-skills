@@ -550,10 +550,13 @@ room for the old and the new file at once. Other hard links to a replaced file k
 A replaced file keeps its permissions, without setuid, setgid and sticky, and when one of the other things
 listed here can't be given to the new file, `extract` stops with status 2 and the old file stays. On Linux
 and macOS they are the owner, the group and the extended attributes, and on Linux the POSIX ACL too. The
-`security.*` attributes are the ones that the folder gives, and the `trusted.*` ones, which a program without
-privilege may not see, are then lost. What else the folder gives a new file, such as the compression of
-btrfs, stays. On Windows they are the owner, the ACL, the hidden and system attributes, the named
-streams and the creation time. The audit entries of the ACL aren't compared.
+`security.*` attributes are the ones that the folder gives, and the `trusted.*` ones, which a program
+without privilege may not see, are then lost. What else the folder gives a new file, such as the compression
+of btrfs, stays. The creation time and the file flags, such as the ones of `chattr`, aren't kept.
+
+On Windows they are the owner, the ACL, the hidden and system attributes, the named streams and the creation
+time. The audit entries of the ACL, the integrity label, the primary group and the extended attributes of
+NTFS aren't kept or compared.
 
 This is what the version in Python does. The one in Rust, in `src/hsp-unpack`, still writes in place and
 follows a link that is already in the output folder.
@@ -574,16 +577,21 @@ and it refuses a volume that gives no final path for the folder, as some RAM dis
 Extract into a new folder that only you can write and that nothing else writes in meanwhile. Another program
 that writes there while `extract` runs can still get in the way:
 
-- What it changes in the old file between the last look at it and the replacement is lost, with status 0.
-  A change before that is seen by the size, the times and what else the system tells, and the old file stays.
-- It can swap the temporary file before it gets its name.
+- What it writes to the old file, or puts at its name, between the last look and the replacement is lost,
+  with status 0, and so is what it writes later through a file that it already had open. A change before
+  that is seen by the size, the times and what else the system tells, except one that keeps size, mode and
+  owner within one tick of the clock of the file system.
+- It can swap the temporary file before it gets its name, and its own is then published, with status 0.
 - On Windows, what happens to a link that it puts at the name right before the replacement isn't documented.
 
-An extraction that is killed, or a loss of power, can leave files in the folder:
+An extraction that is killed, or a loss of power, can leave files in the folder, and so can a failure that
+names the file in its message:
 
 - `.hsp-unpack-PID-N.part` is a new file that may be cut. Remove it and extract again.
-- `.hsp-unpack-PID-N.old`, only on Windows, is the old file. If nothing has its name any more, rename it back.
-  If the new file is there, compare the two before removing the old one.
+- `.hsp-unpack-PID-N.old`, only on Windows, holds the old file, or is empty when the kill came before the
+  replacement. Its name doesn't say which file that was, and `list` gives the names to look for. If nothing
+  has the name of the old file any more, rename the `.old` back. If the name is there, remove an empty
+  `.old`, and compare the two before removing any other.
 
 Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, FAT and network
 folders weren't tested.
