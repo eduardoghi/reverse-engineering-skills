@@ -292,12 +292,23 @@ fn write_by_index(op: &Op) -> Option<(Gpr, Option<Src>)> {
 }
 
 /// Where `op` writes in memory and what, when it certainly leaves that there. Not for `push`, which
-/// writes only through ESP.
+/// writes only through ESP. A `rep stosd` is given as if it ran once.
 pub(super) fn write_of(op: &Op) -> Option<(Mem, Option<Src>)> {
     let (mem, src) = match *op {
         Op::Store { mem, src } => Some((mem, Some(src))),
         Op::XchgMem { reg, mem } => Some((mem, Some(Src::Reg(reg)))),
         Op::Push { .. } | Op::PushAll { .. } => None,
+        Op::Generic {
+            also: Also::Fills,
+            store: Some(mem),
+            ..
+        } => {
+            let whole = View {
+                reg: EAX,
+                part: Part::Full,
+            };
+            Some((Mem { size: 4, ..mem }, Some(Src::Reg(whole))))
+        }
         _ => transfer::stored(op).map(|mem| (mem, None)),
     }?;
     // One register is the base, whichever way the encoding says it.
@@ -308,7 +319,7 @@ pub(super) fn write_of(op: &Op) -> Option<(Mem, Option<Src>)> {
     Some((Mem { base, index, ..mem }, src))
 }
 
-/// Whether the write of `op` happens each time that it runs.
+/// Whether the write of `op` happens each time that it runs, a `rep stosd` by its count.
 fn happens(op: &Op) -> bool {
     match *op {
         // A `push` of a segment writes at least the low half of its dword.
@@ -319,7 +330,7 @@ fn happens(op: &Op) -> bool {
         | Op::PushAll { .. } => true,
         Op::Generic {
             incomplete, also, ..
-        } => !incomplete && !matches!(also, Also::Fills | Also::MayStore),
+        } => !incomplete && also != Also::MayStore,
         _ => false,
     }
 }
@@ -571,7 +582,7 @@ impl Read<'_> {
             sure: false,
         };
         let what = &self.program.ops[op];
-        let (mem, src) = match *what {
+        let (mut mem, src) = match *what {
             Op::Push { .. } | Op::PushAll { .. } if !self.moves_stack() => {
                 return Ok(Some(touch));
             }
@@ -582,6 +593,17 @@ impl Read<'_> {
                 None => return Ok(None),
             },
         };
+        let fills = matches!(
+            what,
+            Op::Generic {
+                also: Also::Fills,
+                ..
+            }
+        );
+        // One dword is the same in both directions.
+        if fills && self.number_in(ECX, op, meter)? != Some(1) {
+            mem.size = 0;
+        }
         let Some((by_index, disp)) = self.disp_of(op, &mem, meter)? else {
             return Ok(Some(touch));
         };

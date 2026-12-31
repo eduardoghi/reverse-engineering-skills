@@ -472,9 +472,9 @@ fn a_write_that_does_not_deny_the_class_keeps_the_answer() {
         after(&[PUT, Address(1, cells.vmts[2])])
     });
     kept("a write whose extent is not known", &|cells| {
-        // mov ecx, 1; mov edi, eax; rep stosd
+        // mov ecx, 2; mov edi, eax; rep stosd
         let [put, address] = put_table(cells.vmts[2]);
-        let fill = Bytes(&[0xb9, 1, 0, 0, 0, 0x8b, 0xf8, 0xf3, 0xab]);
+        let fill = Bytes(&[0xb9, 2, 0, 0, 0, 0x8b, 0xf8, 0xf3, 0xab]);
         after(&[put, address, fill])
     });
     kept("a loop to the start of the function", &|cells| {
@@ -708,6 +708,54 @@ fn a_write_with_a_known_index_is_one_at_its_place() {
                 RET,
             ];
             [&[first, Call(cells.start)][..], &write, &last].concat()
+        });
+    }
+}
+
+/// A `rep stosd` writes one dword when the code puts 1 in ECX.
+#[test]
+fn a_repeated_write_of_one_dword_denies_the_class() {
+    // The start; mov eax, address; rep stosd; mov eax, edx; the call by the table
+    let made = |cells: &Cells, start: &'static [u8], at: usize| {
+        let fill = Bytes(&[0xf3, 0xab, 0x8b, 0xc2]);
+        let address = Address(0xb8, cells.vmts[at]);
+        vec![Bytes(start), address, fill, TABLE, BY_EDX, RET]
+    };
+    // mov edx, eax; mov edi, eax; mov ecx, 1, and the same with jmp +0
+    let first: [&'static [u8]; 2] = [
+        &[0x8b, 0xd0, 0x8b, 0xf8, 0xb9, 1, 0, 0, 0],
+        &[0x8b, 0xd0, 0x8b, 0xf8, 0xb9, 1, 0, 0, 0, 0xeb, 0],
+    ];
+    for start in first {
+        assert_denied("one dword", |cells| made(cells, start, 2));
+        assert_kept("the same class", &["declared-types"], &[0, 1], |cells| {
+            made(cells, start, 0)
+        });
+    }
+    // The function has the table of the class at hand, so what the write leaves has to be known.
+    assert_denied("with the right table in a register", |cells| {
+        // mov ebx, address, and then the same
+        let right = Address(0xbb, cells.vmts[0]);
+        [&[right][..], &made(cells, first[0], 2)].concat()
+    });
+    let kept: [(&str, &'static [u8]); 4] = [
+        ("a count that is not known", &[0x8b, 0xd0, 0x8b, 0xf8]),
+        // xor ecx, ecx
+        ("none", &[0x8b, 0xd0, 0x8b, 0xf8, 0x31, 0xc9]),
+        // lea edi, [eax+4]
+        (
+            "the next field",
+            &[0x8b, 0xd0, 0x8d, 0x78, 4, 0xb9, 1, 0, 0, 0],
+        ),
+        // mov edi, esi
+        (
+            "another object",
+            &[0x8b, 0xd0, 0x8b, 0xfe, 0xb9, 1, 0, 0, 0],
+        ),
+    ];
+    for (name, start) in kept {
+        assert_kept(name, &["declared-types"], &[0, 1], |cells| {
+            made(cells, start, 2)
         });
     }
 }
