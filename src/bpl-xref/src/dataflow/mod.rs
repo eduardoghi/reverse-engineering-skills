@@ -67,6 +67,8 @@ mod effects;
 pub(crate) mod frame;
 mod hypotheses;
 mod left;
+#[expect(dead_code, reason = "only the tests read what a call may leave")]
+pub(crate) mod may;
 pub(crate) mod points;
 mod records;
 mod replaced;
