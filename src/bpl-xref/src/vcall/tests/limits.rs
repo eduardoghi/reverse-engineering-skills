@@ -196,11 +196,11 @@ fn passing(app: &mut App, routines: [u32; 2], by: Option<CfgResource>) -> [u32; 
 /// and the report names it. The other functions keep their answers.
 #[test]
 fn a_limit_that_cuts_the_flow_is_told() {
-    // Whether each of the two calls still has the function, and how many are told. The start is no
-    // candidate for a call past the span.
+    // Whether each of the two calls still has the function, and how many are told. The function of
+    // the edges is longer than the span, which is the limit of its second call.
     let cases = [
         (CfgResource::Blocks, [true, false], 2),
-        (CfgResource::Span, [true, false], 1),
+        (CfgResource::Span, [true, false], 2),
         (CfgResource::Edges, [false, false], 1),
         (CfgResource::RecoveryRounds, [true, true], 2),
         (CfgResource::ExceptionDepth, [true, false], 2),
@@ -230,12 +230,16 @@ fn a_limit_that_cuts_the_flow_is_told() {
                 Err(text) => assert!(!held && text.contains("no owner"), "{by:?} {text}"),
             }
         }
-        let limited = |sites, lowest: u32| Cut {
-            sites,
-            lowest: Some((Va(lowest.into()), limit)),
-            quotas: vec![(limit, sites)],
+        let mut limited = Cut {
+            sites: count,
+            lowest: Some((Va(cut[0].into()), limit)),
+            quotas: vec![(limit, count)],
         };
-        assert_eq!(run.report.limited, limited(count, cut[0]), "{by:?}");
+        if by == CfgResource::Edges {
+            limited.sites += 1;
+            limited.quotas.push((Exhaustion::Cfg(CfgResource::Span), 1));
+        }
+        assert_eq!(run.report.limited, limited, "{by:?}");
         assert_eq!(run.report.incomplete, Cut::default());
         assert_eq!(run.report.unread, Cut::default());
         let json = written_within(&file, &sites, true, &mut enough());
@@ -253,13 +257,15 @@ fn a_limit_that_cuts_the_flow_is_told() {
 /// `jmp eax` leaves that flow open as well. The start of the function may be one that only a call
 /// gives.
 #[test]
-fn a_table_above_the_entries_is_told_when_nothing_else_leaves_the_flow_open() {
+fn a_table_above_the_entries_is_told() {
+    // The call before the table is not told when a jump leaves the flow open as well. The one
+    // after it, that only the table leads to, always is.
     for (named, last, register, told) in [
-        (true, MAX_TABLE_ENTRIES, false, true),
-        (false, MAX_TABLE_ENTRIES, false, true),
-        (false, 0, false, false),
-        (true, MAX_TABLE_ENTRIES, true, false),
-        (true, 0, false, false),
+        (true, MAX_TABLE_ENTRIES, false, 2),
+        (false, MAX_TABLE_ENTRIES, false, 2),
+        (false, 0, false, 0),
+        (true, MAX_TABLE_ENTRIES, true, 1),
+        (true, 0, false, 0),
     ] {
         let mut app = App::new();
         let leaf = app.leaf.vmt;
@@ -304,15 +310,16 @@ fn a_table_above_the_entries_is_told_when_nothing_else_leaves_the_flow_open() {
             &mut enough(),
         );
         let limit = Exhaustion::Cfg(CfgResource::TableEntries);
+        let lowest = if told == 2 { before } else { after };
         let limited = Cut {
-            sites: 2,
-            lowest: Some((Va(before.into()), limit)),
-            quotas: vec![(limit, 2)],
+            sites: told,
+            lowest: Some((Va(lowest.into()), limit)),
+            quotas: vec![(limit, told)],
         };
         let shown = format!("{named} {last} {register} {:?}", run.answers);
         assert_eq!(
             run.report.limited,
-            if told { limited } else { Cut::default() },
+            if told > 0 { limited } else { Cut::default() },
             "{shown}"
         );
         assert!(run.answers[1].is_err(), "{shown}");

@@ -2441,10 +2441,12 @@ the branches asked by lots of 128. So an open list has some callers, or none tha
 quota gives `Refused` and never a shorter list, closed or open, also when it only weakened a flow or
 when another branch of the lot has a reason. So does a fixed limit of one flow that the search
 reads, as the one of its blocks, which no budget changes (`Flow::first_limit`), but only when
-nothing else opens the list. A `jmp eax` in the flow that the limit cut opens it too. The span is a
-limit only for a jump that stays in the section, since a flow ends there anyway. A way into a caller
-that a quota or a limit left open counts only when it goes on to the branch. An answer is kept for
-the session, unless a quota shared by the session refused it.
+nothing else opens the list. A `call` into the middle that the limit may hide opens it when the flow
+already had a `jmp eax`, since that flow would leave the `call` open without the limit too. When the
+limit came first, whether there is a `jmp eax` after it is not known, and the limit is told. The
+span is a limit only for a jump that stays in the section, since a flow ends there anyway. A way
+into a caller that a quota or a limit left open counts only when it goes on to the branch. An answer
+is kept for the session, unless a quota shared by the session refused it.
 
 `Analysis::received` says what a function receives in EAX, EDX or ECX, by the value of the
 register before each branch of its closed list of callers. Each part names the caller and the
@@ -2970,7 +2972,8 @@ interface of the files, so such a call has candidates and no target.
   that leaves open who calls a function. A limit found after another reason is named only when the code, as a
   `jmp eax`, does not keep that flow from being exact as well.
 - A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
-  is counted on standard error with the limit, and the exit status is 2. Fewer sites in a run do not
+  is counted on standard error with the limit, and the exit status is 2. The limit is the span when
+  every known start before a call is farther than a flow goes. Fewer sites in a run do not
   change that. So is one whose answer could be narrower if a limit did not leave open who calls a
   function. A routine called whose flow a limit cut leaves the answer `incomplete` ([Local
   dataflow](#local-dataflow)). Neither the text nor the JSON says which calls without a function

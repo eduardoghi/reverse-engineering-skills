@@ -953,6 +953,45 @@ fn a_fixed_limit_of_a_flow_that_may_enter_a_caller_is_told() {
 /// What a limit left open is worth something only when nothing else opens the list, in
 /// the same caller or in one after it, and when it leads to the branch.
 #[test]
+fn a_limit_of_the_code_before_a_function_hides_no_other_reason() {
+    // The flow right before the function ends at a limit, so it may run into it.
+    let function = 0x1b10;
+    let image = || {
+        let mut pe = image();
+        rounds(&mut pe, 0x1800, |_| Vec::new());
+        pe.code(function, &[0x89, 0xc1, 0xc3]);
+        enters(&mut pe, H, &branch(&[0xe8], H + 5, function));
+        pe
+    };
+    let found = |pe: &Pe| asked(&pe.build(), function).0;
+    assert_eq!(found(&image()), LIMIT);
+    let mut pe = image();
+    enters(&mut pe, K, &branch(&[0xe8], K + 5, H + 5));
+    assert_eq!(found(&pe), CallerState::Open(OpenCause::InsideCalled));
+    // No flow has this call.
+    let mut pe = image();
+    pe.code(0x1700, &branch(&[0xe8], 0x1700, function));
+    assert_eq!(found(&pe), CallerState::Open(OpenCause::SiteUnverified));
+}
+
+#[test]
+fn a_limit_adds_nothing_to_a_call_that_its_flow_leaves_open() {
+    // `test eax, eax; je over; jmp eax` before what reaches the limit. Without it the call is as
+    // open as its bytes are, and the jump may still be certain.
+    for (opcode, state) in [
+        (0xe8, CallerState::Open(OpenCause::InsideCalled)),
+        (0xe9, limited(CfgResource::Blocks)),
+    ] {
+        let mut code = vec![0x85, 0xc0, 0x74, 2, 0xff, 0xe0];
+        code.extend(BLOCK.repeat(33_000));
+        let site = LARGE + code.len() as u32;
+        code.extend(branch(&[opcode], site, G + 5));
+        code.push(0xc3);
+        assert_eq!(asked(&large(&mut image(), &code), F).0, state);
+    }
+}
+
+#[test]
 fn a_way_that_is_certain_needs_nothing_from_a_limit() {
     let cut = |target: u32| {
         let mut pe = image();

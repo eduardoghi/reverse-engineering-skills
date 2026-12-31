@@ -19,6 +19,7 @@ use super::{Assumptions, Lacks, Missing, VcallOptions, analysis_quota, unless_sp
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::Param;
 use crate::case::{degrade_text, weakness_text};
+use crate::cfg::CfgResource;
 use crate::cfg::{RelocationIndex, search_work};
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt};
 use crate::classes::{ClassId, ClassWorld};
@@ -745,7 +746,12 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                     weakness_text(weakness)
                 ))
             }
-            OwnerClaim::NotRecovered { nearest, limit, .. } => {
+            OwnerClaim::NotRecovered {
+                nearest,
+                limit,
+                examined,
+                ..
+            } => {
                 let mut text = UNOWNED.to_owned();
                 if let Some(nearest) = nearest {
                     text.push_str(&format!(" (nearest start 0x{:08x})", nearest.0));
@@ -757,7 +763,14 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                     text.push_str(LEFT_OUT);
                 }
                 self.error(at, &text, analysis.budget())?;
-                self.trace.sites[at].1.facts = Err(limit.or(claim.cut));
+                // A flow that no limit cut could hold the call, as `case` says of a jump.
+                let limit = match limit.or(claim.cut).or(claim.limit) {
+                    None if examined == 0 && analysis.past_every_span(site)? => {
+                        Some(Exhaustion::Cfg(CfgResource::Span))
+                    }
+                    limit => limit,
+                };
+                self.trace.sites[at].1.facts = Err(limit);
                 return Ok(None);
             }
             OwnerClaim::NotCode(_) | OwnerClaim::NotAnalyzed { .. } => None,

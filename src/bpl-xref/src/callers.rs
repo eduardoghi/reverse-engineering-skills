@@ -960,15 +960,19 @@ impl Analysis<'_, '_> {
             doubts.doubt(holder, OpenCause::HeldElsewhere);
         }
         self.fallen_into(session, function, &mut doubts)?;
-        if let Some(state) = doubts.reason()? {
-            return Ok(state);
-        }
+        // Any other reason opens the list whatever a limit left out here.
+        let mut limit = match doubts.reason() {
+            Ok(None) => None,
+            Ok(Some(state)) => return Ok(state),
+            Err(Stop::Quota(cause)) if is_fixed(cause) => Some(cause),
+            Err(error) => return Err(error),
+        };
 
         let search = 2 * search_work(self.branches()?.sites().len());
         self.budget().work(search)?;
         let count = self.branches()?.of(function).map_err(Stop::Quota)?.len();
         let first = session.callers.len();
-        let (mut loops, mut limit) = (false, None);
+        let mut loops = false;
         for from in (0..count).step_by(CLAIM_BATCH) {
             let to = count.min(from + CLAIM_BATCH);
             self.budget().work((to - from) as u64)?;
@@ -2694,6 +2698,10 @@ impl Analysis<'_, '_> {
                     other = true;
                 }
                 Reading::Absent => {}
+                // Without the limit this flow would leave the call as open as its bytes do.
+                _ if entry.form == BranchForm::Call
+                    && holder.besides
+                    && holder.weakened.is_some_and(is_fixed) => {}
                 _ => doubts.unsure(holder),
             }
         }
