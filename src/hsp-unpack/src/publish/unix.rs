@@ -207,14 +207,14 @@ impl Folder {
         }
     }
 
+    /// Nothing can fail here once the file has its name.
     pub fn commit(
         &self,
         file: File,
         temporary: &str,
         name: &str,
         old: Option<Old>,
-        _: &Cell<u32>,
-    ) -> io::Result<()> {
+    ) -> io::Result<io::Result<()>> {
         if let Some(old) = &old {
             keep(&file, &old.kept)?;
         }
@@ -231,7 +231,7 @@ impl Folder {
         let replaces = old.is_some();
         // A network share can refuse a rename over a file that is open.
         drop(old);
-        self.place(temporary, name, replaces)
+        self.place(temporary, name, replaces).map(Ok)
     }
 
     /// Gives the temporary file its name. A new name is only taken if it is still free.

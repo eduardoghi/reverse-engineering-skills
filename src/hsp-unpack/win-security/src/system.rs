@@ -4,15 +4,15 @@
 
 use std::fs::File;
 use std::io;
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
-    INVALID_HANDLE_VALUE,
+    ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::{
     ATTRIBUTE_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
@@ -20,13 +20,17 @@ use windows_sys::Win32::Security::{
     SCOPE_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SetKernelObjectSecurity,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    MoveFileExW, ReplaceFileW,
+    BY_HANDLE_FILE_INFORMATION, COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CREATE_NEW,
+    CreateFileW, DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_RENAME_INFO, FileDispositionInfo, FileIdInfo, FileRenameInfo, FileRenameInfoEx,
+    FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    SetFileInformationByHandle, WRITE_DAC,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
 use windows_sys::core::BOOL;
 
-use crate::Security;
+use crate::{Security, Stream, streams as list};
 
 /// What `READ_CONTROL` lets a program read. The rest of the SACL takes a privilege.
 const READABLE: u32 = OWNER_SECURITY_INFORMATION
@@ -37,6 +41,12 @@ const READABLE: u32 = OWNER_SECURITY_INFORMATION
     | SCOPE_SECURITY_INFORMATION;
 /// More than two lists of 64 KiB, the most that one can have, and two SIDs.
 const LARGEST: u32 = 1 << 18;
+/// The most that is read of the names of the streams of a file.
+const LARGEST_LIST: usize = 1 << 24;
+/// `FILE_RENAME_FLAG_REPLACE_IF_EXISTS` and `FILE_RENAME_FLAG_POSIX_SEMANTICS`, which the declarations
+/// for programs don't have.
+const REPLACE: u32 = 0x1;
+const POSIX: u32 = 0x2;
 /// The attributes of a file, in what `CreateFileW` takes together with its own flags.
 const ATTRIBUTES: u32 = 0x7FFF;
 
@@ -100,9 +110,9 @@ fn has_no_security(error: &io::Error) -> bool {
     is(error, ERROR_INVALID_FUNCTION) || is(error, ERROR_NOT_SUPPORTED)
 }
 
-/// Creates a file that isn't there, to be written, and shares it with nobody. With `security`, it
-/// has that owner and that access from the start and gets no access from the folder. `attributes` are
-/// the ones of the file.
+/// Creates a file that isn't there, to be written, renamed and discarded, and shares it with nobody.
+/// With `security`, it has that owner and that access from the start, gets no access from the folder,
+/// and can take another access list. `attributes` are the ones of the file.
 ///
 /// It may still not get them, as on a file system without them, so what it got has to be read back.
 pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> io::Result<File> {
@@ -114,6 +124,10 @@ pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> 
         lpSecurityDescriptor: pointer.unwrap_or(ptr::null_mut()),
         bInheritHandle: 0,
     };
+    // Windows grants what is asked for in the call that creates a file, whatever its access list says,
+    // so nothing has to be opened again later.
+    let rights = GENERIC_READ | GENERIC_WRITE | DELETE;
+    let rights = rights | if security.is_some() { WRITE_DAC } else { 0 };
     // A link that is there is a name that is taken, and not one to create the target of.
     let flags = attributes & ATTRIBUTES | FILE_FLAG_OPEN_REPARSE_POINT;
     // SAFETY: `path` ends in a zero. `given` has its own size, and its descriptor is null or points
@@ -122,7 +136,7 @@ pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> 
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
-            GENERIC_WRITE,
+            rights,
             0,
             &given,
             CREATE_NEW,
@@ -137,7 +151,7 @@ pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> 
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-/// Gives the access list of `security` to a file that was opened with `WRITE_DAC`, as it is, with the
+/// Gives the access list of `security` to a file that `create_new` made with one, as it is, with the
 /// marks of what came from the folder. The owner, the group and the labels stay.
 pub fn give_access(file: &File, security: &Security) -> io::Result<()> {
     let descriptor = aligned(&security.for_access_alone());
@@ -157,23 +171,18 @@ pub fn give_access(file: &File, security: &Security) -> io::Result<()> {
 
 /// Which file is open. Two handles of one file give the same.
 pub fn identity(file: &File) -> io::Result<Identity> {
-    let mut found = FILE_ID_INFO::default();
-    let size = size_of::<FILE_ID_INFO>() as u32;
-    // SAFETY: the handle is open, and `found` is the structure that this class of the call fills, with
-    // its own size.
-    let done = check(unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&raw mut found).cast(),
-            size,
-        )
-    });
-    if done.is_ok() {
-        return Ok(Identity {
-            volume: found.VolumeSerialNumber,
-            file: Number::Long(found.FileId.Identifier),
-        });
+    let long = ask(file, FileIdInfo, size_of::<FILE_ID_INFO>()).ok();
+    if let Some(long) = long.as_ref().and_then(|bytes| {
+        Some(Identity {
+            volume: u64::from_ne_bytes(*bytes.first_chunk()?),
+            file: Number::Long(
+                *bytes
+                    .get(offset_of!(FILE_ID_INFO, FileId)..)?
+                    .first_chunk()?,
+            ),
+        })
+    }) {
+        return Ok(long);
     }
     // Not every file system has the long number, and every one answers this.
     let mut found = BY_HANDLE_FILE_INFORMATION::default();
@@ -185,31 +194,140 @@ pub fn identity(file: &File) -> io::Result<Identity> {
     })
 }
 
-/// Renames a file to a name of the same volume that is free. One that is taken is refused.
-pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    let [from, to] = [wide(from)?, wide(to)?];
-    // SAFETY: both paths end in a zero.
-    check(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) })
+/// The streams of a file that have a name, in order. A file system without them has none.
+pub fn streams(file: &File) -> io::Result<Vec<Stream>> {
+    let mut size = 1 << 12;
+    loop {
+        match ask(file, FileStreamInfo, size) {
+            Ok(bytes) => {
+                let found = list::parse(&bytes);
+                return found.ok_or_else(|| {
+                    io::Error::other("Windows gave a list of streams that isn't understood")
+                });
+            }
+            Err(error) if is(&error, ERROR_MORE_DATA) && size < LARGEST_LIST => size *= 4,
+            Err(error) if is(&error, ERROR_HANDLE_EOF) || is_not_supported(&error) => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
-/// Puts `new` in the place of `old`, which gets the name `backup`. The new file gets the access list
-/// and the named streams of the old one, and a failure to give them is an error.
-///
-/// It isn't atomic, so an error can leave the old file under the name `backup`. A file that has that
-/// name is lost.
-pub fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
-    let [old, new, backup] = [wide(old)?, wide(new)?, wide(backup)?];
-    // SAFETY: the three paths end in a zero, and the two pointers that are reserved are null.
+/// What Windows tells about an open file for a class of information, in up to `size` bytes. The ones
+/// that it doesn't fill are zero.
+fn ask(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, size: usize) -> io::Result<Vec<u8>> {
+    // Aligned for every structure that is asked for.
+    let mut buffer = vec![0_u64; size.div_ceil(size_of::<u64>())];
+    let size = size_of_val(buffer.as_slice()) as u32;
+    // SAFETY: the handle is open. `buffer` can be written for the `size` bytes that the call is told,
+    // and is aligned to 8 bytes, which is the most that a class asks for.
     check(unsafe {
-        ReplaceFileW(
-            old.as_ptr(),
-            new.as_ptr(),
-            backup.as_ptr(),
-            0,
-            ptr::null(),
-            ptr::null(),
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            class,
+            buffer.as_mut_ptr().cast(),
+            size,
+        )
+    })?;
+    Ok(buffer.into_iter().flat_map(u64::to_ne_bytes).collect())
+}
+
+/// What `rename` does about a file that has the name already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    /// It stays, and the renaming fails.
+    Nothing,
+    /// It is replaced, unless someone has it open. Every file system knows this one.
+    Closed,
+    /// It is replaced, and who has it open keeps it. Windows 10 1607 brought this one, and only some
+    /// file systems know it. `is_not_supported` tells the error of the others.
+    Open,
+}
+
+/// Gives a file that `create_new` made another name on its volume, while it is open. `to` is a full
+/// path. The file keeps its owner, its access list and all the rest, and isn't open to anyone else
+/// meanwhile. A link that has the name is replaced and not followed.
+pub fn rename(file: &File, to: &Path, over: Over) -> io::Result<()> {
+    let (class, flags) = match over {
+        Over::Nothing => (FileRenameInfo, 0),
+        // The other class has a boolean at the same place, for which this is true.
+        Over::Closed => (FileRenameInfo, REPLACE),
+        Over::Open => (FileRenameInfoEx, REPLACE | POSIX),
+    };
+    let to: Vec<_> = wide(to)?.into_iter().flat_map(u16::to_ne_bytes).collect();
+    // The number of bytes of the name is told without the zero at its end.
+    let size = (to.len() - size_of::<u16>()) as u32;
+    // The folder of the name stays null, since the path has it.
+    let mut bytes = vec![0; offset_of!(FILE_RENAME_INFO, FileName)];
+    put(&mut bytes, offset_of!(FILE_RENAME_INFO, Anonymous), flags);
+    put(
+        &mut bytes,
+        offset_of!(FILE_RENAME_INFO, FileNameLength),
+        size,
+    );
+    bytes.extend(to);
+    tell(file, class, &bytes)
+}
+
+/// Marks a file that `create_new` made, so that it goes away when it is closed, whatever its name is
+/// then.
+pub fn discard(file: &File) -> io::Result<()> {
+    // FILE_DISPOSITION_INFO has only a boolean.
+    tell(file, FileDispositionInfo, &[1])
+}
+
+/// Changes something about an open file. `bytes` are the structure of the class.
+fn tell(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, bytes: &[u8]) -> io::Result<()> {
+    let words = aligned(bytes);
+    // SAFETY: the handle is open. `words` is aligned to 8 bytes, stays there during the call, which
+    // only reads it, and has at least the bytes that the call is told. The two callers give the
+    // structure of the class, and the size of the name in one of them doesn't lead out of it.
+    check(unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            class,
+            words.as_ptr().cast(),
+            bytes.len() as u32,
         )
     })
+}
+
+fn put(bytes: &mut [u8], at: usize, value: u32) {
+    let place = bytes.iter_mut().skip(at);
+    place
+        .zip(value.to_ne_bytes())
+        .for_each(|(to, from)| *to = from);
+}
+
+/// Turns the compression of a file that `create_new` made on or off.
+pub fn compress(file: &File, is_compressed: bool) -> io::Result<()> {
+    let format = if is_compressed {
+        COMPRESSION_FORMAT_DEFAULT
+    } else {
+        COMPRESSION_FORMAT_NONE
+    };
+    let mut returned = 0;
+    // SAFETY: the handle is open and wasn't opened for overlapped calls, so the last pointer can be
+    // null. `format` can be read for its size, nothing is written back but `returned`, and both stay
+    // there during the call.
+    check(unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_COMPRESSION,
+            (&raw const format).cast(),
+            size_of_val(&format) as u32,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    })
+}
+
+/// Whether an error says that the file system or the version of Windows doesn't have what was asked.
+pub fn is_not_supported(error: &io::Error) -> bool {
+    has_no_security(error) || is(error, ERROR_INVALID_PARAMETER)
 }
 
 /// The error of the last call, if it failed. Nothing may come between them.
@@ -249,8 +367,8 @@ fn aligned(bytes: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, OpenOptions};
-    use std::io::Write;
-    use std::os::windows::fs::{OpenOptionsExt, symlink_file};
+    use std::io::{Read, Write};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt, symlink_file};
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -356,11 +474,10 @@ mod tests {
         }
     }
 
-    /// The call marks nothing by itself and takes nothing from the folder.
+    /// The call marks nothing by itself and takes nothing from the folder, and so does a renaming, in
+    /// both ways to do it.
     #[test]
     fn an_access_list_is_given_as_another_file_has_it() {
-        const WRITE_DAC: u32 = 0x0004_0000;
-        const READ_CONTROL: u32 = 0x0002_0000;
         let folder = Folder::new("exact");
         let mut failures = Vec::new();
         for (name, change) in [
@@ -375,17 +492,22 @@ mod tests {
                 assert!(done.status.success(), "icacls failed: {done:?}");
             }
             let old = security_of(&open(&path));
-            let new = folder.0.join(format!("new {name}"));
-            let created = security_of(&create_new(&new, Some(&old), 0).unwrap());
-            let mut options = OpenOptions::new();
-            let options = options.access_mode(READ_CONTROL | WRITE_DAC);
-            let file = options.open(&new).unwrap();
-            let given = give_access(&file, &old);
-            let got = security_of(&file);
-            if given.is_err() || got != old {
-                failures.push(format!(
-                    "{name}: {given:?}\n  old {old:?}\n  created {created:?}\n  given {got:?}"
-                ));
+            for over in [Over::Closed, Over::Open] {
+                let new = folder.0.join("new");
+                let file = create_new(&new, Some(&old), 0).unwrap();
+                let created = security_of(&file);
+                let given = give_access(&file, &old);
+                let got = security_of(&file);
+                let renamed = rename(&file, &path, over);
+                drop(file);
+                let last = security_of(&open(&path));
+                if given.is_err() || renamed.is_err() || got != old || last != old {
+                    failures.push(format!(
+                        "{name}, {over:?}: {given:?} and {renamed:?}\n  old {old:?}\n  created \
+                         {created:?}\n  given {got:?}\n  renamed {last:?}"
+                    ));
+                }
+                let _ = fs::remove_file(&new);
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -444,22 +566,71 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_moved_only_to_a_free_name_and_replaced_only_by_one_that_exists() {
-        let folder = Folder::new("moved");
-        let (from, to) = (folder.file("from"), folder.file("to"));
-        let (nothing, backup) = (folder.0.join("nothing"), folder.0.join("backup"));
-        let taken = move_new(&from, &to).unwrap_err();
-        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
-        let missing = replace(&to, &nothing, &backup).unwrap_err();
-        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
-        assert_eq!(fs::read(&to).unwrap(), b"to");
-        assert!(!backup.exists());
+    fn a_file_is_renamed_while_it_is_open_to_nobody_else() {
+        let folder = Folder::new("renamed");
+        let (new, taken) = (folder.0.join("new"), folder.file("taken"));
+        let mut file = create_new(&new, None, 0).unwrap();
+        file.write_all(b"new").unwrap();
+        let refused = rename(&file, &taken, Over::Nothing).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{refused}");
+        assert_eq!(fs::read(&taken).unwrap(), b"taken");
 
-        replace(&to, &from, &backup).unwrap();
-        assert_eq!(fs::read(&to).unwrap(), b"from");
-        assert_eq!(fs::read(&backup).unwrap(), b"to");
-        move_new(&backup, &nothing).unwrap();
-        assert_eq!(fs::read(&nothing).unwrap(), b"to");
-        assert!(!backup.exists() && !from.exists());
+        // Who has the old file open keeps it.
+        let mut old = open(&taken);
+        rename(&file, &taken, Over::Open).unwrap();
+        let mut text = String::new();
+        old.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "taken");
+        // 32 is ERROR_SHARING_VIOLATION.
+        let other = File::open(&taken).map(drop).unwrap_err();
+        assert_eq!(other.raw_os_error(), Some(32), "{other}");
+
+        let free = folder.0.join("\u{1f600} free");
+        rename(&file, &free, Over::Nothing).unwrap();
+        rename(&file, &folder.file("closed"), Over::Closed).unwrap();
+        drop(file);
+        assert_eq!(fs::read(folder.0.join("closed")).unwrap(), b"new");
+        assert!(!new.exists() && !taken.exists() && !free.exists());
+    }
+
+    #[test]
+    fn a_file_that_is_discarded_goes_away_under_any_name() {
+        let folder = Folder::new("discarded");
+        let (one, other) = (folder.0.join("one"), folder.0.join("other"));
+        let file = create_new(&one, None, 0).unwrap();
+        rename(&file, &other, Over::Nothing).unwrap();
+        fs::write(&one, "someone").unwrap();
+        discard(&file).unwrap();
+        drop(file);
+        assert!(!other.exists(), "the file stayed");
+        assert_eq!(fs::read(&one).unwrap(), b"someone");
+    }
+
+    #[test]
+    fn the_streams_of_a_file_are_told_and_its_compression_is_set() {
+        const COMPRESSED: u32 = 0x800;
+        let folder = Folder::new("streams");
+        let path = folder.0.join("file");
+        let file = create_new(&path, None, 0).unwrap();
+        assert_eq!(streams(&file).unwrap(), []);
+        let named = |name: &str| format!("{}:{name}", path.display());
+        fs::write(named("note"), "text").unwrap();
+        // More than fits in the first buffer.
+        let count = 60;
+        for number in 0..count {
+            fs::write(named(&format!("{number:0100}")), "").unwrap();
+        }
+        let found = streams(&file).unwrap();
+        assert_eq!(found.len(), count + 1);
+        let note = Stream {
+            name: ":note:$DATA".encode_utf16().collect(),
+            size: 4,
+        };
+        assert_eq!(found.last(), Some(&note));
+        for is_compressed in [true, false] {
+            compress(&file, is_compressed).unwrap();
+            let attributes = file.metadata().unwrap().file_attributes();
+            assert_eq!(attributes & COMPRESSED != 0, is_compressed);
+        }
     }
 }

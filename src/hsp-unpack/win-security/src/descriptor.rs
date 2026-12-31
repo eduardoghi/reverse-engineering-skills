@@ -80,7 +80,8 @@ impl Security {
     }
 
     /// Whether both let the same people do the same, wherever the entries came from.
-    pub fn is_as_closed_as(&self, other: &Self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_as_closed_as(&self, other: &Self) -> bool {
         let entries = |one: &Self| one.access.as_ref().map(List::as_own);
         (&self.owner, &self.group, &self.labels) == (&other.owner, &other.group, &other.labels)
             && entries(self) == entries(other)
@@ -194,7 +195,7 @@ fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(*bytes))
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
     let bytes = bytes.get(at..)?.first_chunk()?;
     usize::try_from(u32::from_le_bytes(*bytes)).ok()
 }

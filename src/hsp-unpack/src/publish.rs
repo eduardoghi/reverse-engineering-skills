@@ -90,17 +90,11 @@ impl Folder {
         };
         // Moved after `temporary`, so that it is closed before its name is removed.
         let file = file;
-        let filled = fill(&file);
-        #[cfg(windows)]
-        if filled.is_err() {
-            system::empty(&file);
-        }
-        filled?;
-        self.system
-            .commit(file, &temporary.name, name, old, &self.next)
-            .map_err(&failed)?;
+        fill(&file)?;
+        let placed = self.system.commit(file, &temporary.name, name, old);
+        let placed = placed.map_err(&failed)?;
         temporary.is_placed = true;
-        Ok(())
+        placed.map_err(&failed)
     }
 
     /// Fails when DIR no longer leads to the folder that was written to.
