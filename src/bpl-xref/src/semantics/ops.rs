@@ -429,7 +429,7 @@ fn mem_of(
     }
 }
 
-fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
+pub(crate) fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
     let mem = mem_of(
         memory.segment,
         memory.base,

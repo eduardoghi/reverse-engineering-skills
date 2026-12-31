@@ -43,6 +43,7 @@ use crate::xref::ReferenceSource;
 use crate::{Budget, Error, PeView, Rva, Va};
 
 mod entries;
+mod kept;
 #[cfg(test)]
 mod map_tests;
 mod received;

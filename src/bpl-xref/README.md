@@ -2515,9 +2515,11 @@ list is closed only when all of these hold.
   that the code computes. An address past its start counts too, and so does one past the start of a
   caller from which the edges of the flow lead to the branch. A call through a place of the stack by
   ESP leaves the list open whatever is there, since that often rests on what a routine called before
-  gives back. A value that is known only because a routine called before keeps the register is left
-  to `known-addresses`, and so are a call through another place of the memory and a call by the
-  callers of a caller. A session reads each function once for all the lists. For one list, the
+  gives back. A value that the code puts in memory and takes back, or calls through, before the next
+  call is the same whatever the register of that place has, so it is followed to the register that
+  had it. A value that is known only because a routine called before keeps the register is left to
+  `known-addresses`, and so are a place that another write may have changed and a call by the callers
+  of a caller. A session reads each function once for all the lists. For one list, the
   registers are read in functions with up to 4,096 instructions in all, in the order of their
   addresses. When one is left past that and no other opens the list, the list is refused by its
   quota of instructions, as when any other quota ends. The answer of `vcall` is then the one without

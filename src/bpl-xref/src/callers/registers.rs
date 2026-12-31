@@ -3,16 +3,18 @@
 //! No relocation shows an address that the code computes, and a closed list supposes that none
 //! enters the function. The code that was read to close the list can deny that, when one of its
 //! calls goes through a register, or through a place of its frame, that has the start of the
-//! function or an address past it, there or in a caller. A session reads each function once, for
-//! every list that it is in.
+//! function or an address past it, there or in a caller. A value that was in memory for a while
+//! before the call is followed back to the register that had it ([`super::kept`]). A session reads
+//! each function once, for every list that it is in.
 
+use super::kept::{Room, called_from_memory};
 use super::{CallerSession, Inside, OpenCause, Stop, exact, parent_exhaustion};
 use crate::analysis::{Analysis, FlowRefusal};
 use crate::cfg::{CfgResource, QuotaKind, search_work};
 use crate::claim::FlowDoubt;
 use crate::dataflow::DegradeCause;
 use crate::locate::Exhaustion;
-use crate::semantics::ops::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, Gpr};
+use crate::semantics::ops::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, Gpr, NO_REG};
 use crate::values::{Evidence, Location, Point, Value, ValueQuery};
 use crate::{Budget, PeView, Result, Rva, Va};
 
@@ -178,7 +180,11 @@ impl Analysis<'_, '_> {
         }
         let mut read = Registers::default();
         let mut queries: Vec<ValueQuery> = Vec::new();
-        self.with_exact_flow(start, |tables, flow, cfg| {
+        // What each answer has added to it.
+        let mut added: Vec<u32> = Vec::new();
+        let image = self.image();
+        let first = session.aims.len();
+        self.with_exact_flow(start, |_, flow, cfg| {
             let flow = match flow {
                 // What such a flow lacks is in no list, but a quota that weakened it is told.
                 Err(FlowRefusal::Doubt(FlowDoubt::Weak(weakness))) if may_be_weak => {
@@ -192,9 +198,48 @@ impl Analysis<'_, '_> {
             if let (Some(first), Some(last)) = (flow.blocks.first(), flow.blocks.last()) {
                 (read.from, read.to) = (first.start_rva, last.start_rva + u32::from(last.len));
             }
+            let query = |at: u32, location| ValueQuery {
+                function: start,
+                point: Point::Before(Va(image.image_base().0 + u64::from(at))),
+                location,
+            };
+            let (mut kept, mut room) = (Vec::new(), Room::default());
+            let mut calls = flow
+                .calls
+                .iter()
+                .filter(|call| !call.target_known)
+                .peekable();
+            while let Some(call) = calls.next() {
+                cfg.parent_mut().work(search_work(flow.blocks.len()))?;
+                let starts = flow.block_starts();
+                let next = starts.partition_point(|&start| start <= call.site_rva);
+                let end = starts.get(next).map_or(u32::MAX, |&start| start);
+                let mut last = call.site_rva;
+                while let Some(call) = calls.next_if(|call| call.site_rva < end) {
+                    cfg.parent_mut().work(1)?;
+                    last = call.site_rva;
+                }
+                // Nothing of a block is before a call that starts it.
+                if let Some(at) = next.checked_sub(1)
+                    && last != starts.get(at).copied().unwrap_or(last)
+                {
+                    let block = (&flow.blocks[at], last);
+                    called_from_memory(image, flow, block, &mut room, cfg, &mut kept)?;
+                }
+            }
+            let budget = cfg.parent_mut();
+            for one in kept {
+                if one.reg == NO_REG {
+                    budget.push(&mut session.aims, Va(u64::from(one.added)))?;
+                    continue;
+                }
+                budget.push(&mut queries, query(one.at, Location::Reg(one.reg)))?;
+                budget.push(&mut added, one.added)?;
+                read.size = flow.metrics.instructions;
+            }
             for call in flow.calls.iter().filter(|call| !call.target_known) {
                 let site = Rva(call.site_rva);
-                let location = match called_through(tables.image, site, budget)? {
+                let location = match called_through(image, site, budget)? {
                     Some(Through::Known(location)) => location,
                     Some(Through::Stack) => {
                         read.by_stack = true;
@@ -202,12 +247,7 @@ impl Analysis<'_, '_> {
                     }
                     None => continue,
                 };
-                let query = ValueQuery {
-                    function: start,
-                    point: Point::Before(Va(tables.image.image_base().0 + u64::from(site.0))),
-                    location,
-                };
-                budget.push(&mut queries, query)?;
+                budget.push(&mut queries, query(site.0, location))?;
                 read.size = flow.metrics.instructions;
             }
             Ok::<_, Stop>(())
@@ -215,11 +255,12 @@ impl Analysis<'_, '_> {
         if read.size > READ_INSTRUCTIONS {
             queries.clear();
         }
-        let first = session.aims.len();
         let values = self.values(&queries)?;
         let budget = self.budget();
         budget.work(queries.len() as u64)?;
-        for answer in &values.answers {
+        // Those that were in memory come first.
+        let added = added.into_iter().chain(std::iter::repeat(0));
+        for (answer, added) in values.answers.iter().zip(added) {
             match answer.evidence() {
                 Evidence::Proven { hypotheses, .. } if hypotheses.is_empty() => {}
                 Evidence::Incomplete(cause) => {
@@ -238,6 +279,7 @@ impl Analysis<'_, '_> {
                 Some(Value::Symbol(symbol)) => symbol.va,
                 _ => continue,
             };
+            let aim = Va(u64::from((aim.0 as u32).wrapping_add(added)));
             budget.push(&mut session.aims, aim)?;
         }
         budget.sort(session.aims.len() - first)?;

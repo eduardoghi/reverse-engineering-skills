@@ -1671,6 +1671,109 @@ fn a_caller_that_calls_by_its_frame_takes_the_type_away() {
     }
 }
 
+/// EBP is only supposed to be the same after a call. What the code puts in a place and takes from
+/// there before another call is the same value anyway.
+#[test]
+fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
+    let answer = |calls: &dyn Fn(u32) -> Vec<Code<'static>>| {
+        let mut made = Passing::new();
+        let (start, site) = made.unnamed(&BODY);
+        let leaf = made.app.leaf;
+        let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
+        let number = (start - 1).to_le_bytes();
+        // push ebp; mov ebp, esp; push eax; push eax; the first call; mov ecx, number; inc ecx
+        let first = [Bytes(&[0x55, 0x8b, 0xec, 0x50, 0x50]), load, of, cast];
+        let by = [Call(start), Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41])];
+        let last = [Bytes(&[0x8b, 0xe5, 0x5d]), RET];
+        made.app
+            .function(&[&first[..], &by, &calls(leaf.cell), &last].concat());
+        let seen = made.answer(site);
+        (seen.level, seen.missing)
+    };
+    let open: [(&str, &'static [u8]); 8] = [
+        (
+            "mov [ebp-4], ecx; call [ebp-4]",
+            &[0x89, 0x4d, 0xfc, 0xff, 0x55, 0xfc],
+        ),
+        (
+            "mov [ebp-4], ecx; mov edx, [ebp-4]; call edx",
+            &[0x89, 0x4d, 0xfc, 0x8b, 0x55, 0xfc, 0xff, 0xd2],
+        ),
+        ("push ecx; pop edx; call edx", &[0x51, 0x5a, 0xff, 0xd2]),
+        (
+            "lea edx, [ebp-8]; mov [edx+4], ecx; mov [ebp-8], eax; call [ebp-4]",
+            &[
+                0x8d, 0x55, 0xf8, 0x89, 0x4a, 4, 0x89, 0x45, 0xf8, 0xff, 0x55, 0xfc,
+            ],
+        ),
+        (
+            "dec ecx; push ecx; pop edx; add edx, 1; call edx",
+            &[0x49, 0x51, 0x5a, 0x83, 0xc2, 1, 0xff, 0xd2],
+        ),
+        (
+            "push ecx; push eax; pop edx; pop edx; call edx",
+            &[0x51, 0x50, 0x5a, 0x5a, 0xff, 0xd2],
+        ),
+        (
+            "mov [ebx+8], ecx; xchg ebx, esi; call [esi+8]",
+            &[0x89, 0x4b, 8, 0x87, 0xde, 0xff, 0x56, 8],
+        ),
+        (
+            "push ebp; mov ebp, esp; mov [ebp-4], ecx; mov edx, [ebp-4]; leave; call edx",
+            &[
+                0x55, 0x8b, 0xec, 0x89, 0x4d, 0xfc, 0x8b, 0x55, 0xfc, 0xc9, 0xff, 0xd2,
+            ],
+        ),
+    ];
+    let every = ("candidate", vec!["every-caller"]);
+    for (name, calls) in open {
+        assert_eq!(answer(&|_| vec![Bytes(calls)]), every, "{name}");
+    }
+    // mov [cell], ecx; call [cell]
+    let by_cell = |cell| {
+        let put = [Bytes(&[0x89]), Address(0x0d, cell), Bytes(&[0xff])];
+        [&put[..], &[Address(0x15, cell)]].concat()
+    };
+    assert_eq!(answer(&by_cell), every);
+    let closed: [(&str, &'static [u8]); 7] = [
+        (
+            "mov [ebp-4], ecx; call [ebp-8]",
+            &[0x89, 0x4d, 0xfc, 0xff, 0x55, 0xf8],
+        ),
+        (
+            "mov [ebp-4], ecx; mov [ebp-2], eax; call [ebp-4]",
+            &[0x89, 0x4d, 0xfc, 0x89, 0x45, 0xfe, 0xff, 0x55, 0xfc],
+        ),
+        (
+            "mov [ebp-4], ecx; mov [eax], edx; call [ebp-4]",
+            &[0x89, 0x4d, 0xfc, 0x89, 0x10, 0xff, 0x55, 0xfc],
+        ),
+        (
+            "mov [ebp-4], cx; call [ebp-4]",
+            &[0x66, 0x89, 0x4d, 0xfc, 0xff, 0x55, 0xfc],
+        ),
+        (
+            "mov [ebp-4], ecx; and dword [ebp-4], 0; call [ebp-4]",
+            &[0x89, 0x4d, 0xfc, 0x83, 0x65, 0xfc, 0, 0xff, 0x55, 0xfc],
+        ),
+        (
+            "mov [ebp-4], ecx; mov ebp, eax; call [ebp-4]",
+            &[0x89, 0x4d, 0xfc, 0x8b, 0xe8, 0xff, 0x55, 0xfc],
+        ),
+        (
+            "push ecx; pop edx; cmove edx, eax; call edx",
+            &[0x51, 0x5a, 0x0f, 0x44, 0xd0, 0xff, 0xd2],
+        ),
+    ];
+    for (name, calls) in closed {
+        let seen = answer(&|_| vec![Bytes(calls)]);
+        assert_eq!(seen, ("conditional", vec![]), "{name}");
+    }
+    // mov [ebp-4], ecx; another call; call [ebp-4]
+    let called = |_| vec![Bytes(&[0x89, 0x4d, 0xfc, 0xff, 0xd0, 0xff, 0x55, 0xfc])];
+    assert_eq!(answer(&called), ("conditional", vec![]));
+}
+
 /// One that is too long to be read may call it that way. The answer is then the one without the
 /// callers, and the run says what was left unread.
 #[test]
