@@ -8,6 +8,7 @@ They need Cargo with the toolchain of the example and, on Windows, its x86_64-pc
 workflow native-tools.yml has both. `unittest discover` doesn't find this file.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -155,7 +156,7 @@ class LauncherTests(ExampleTests):
         names = ("tool", "default", "backend", "bin", "native", "source", "python", "suffix", "machine", "target", "exe",
                  "native_tool", "native_default", "native_backend", "native_bin", "native_exe", "native_python",
                  "native_program", "native_script", "refusal", "released", "reference", "build", "missing", "said",
-                 "once", "user", "native_once", *self.STARTS)
+                 "once", "user", "native_once", "only", "manifest", "line", *self.STARTS)
         env = {name: "wrong" for name in names} | {"CDPATH": str(self.root)}
         self.assertEqual(self.launch("one", **env), (0, "one\n", ""))
         status, _, text = self.launch(EXAMPLE_TOOL_BACKEND="wrong")
@@ -300,6 +301,35 @@ class LauncherTests(ExampleTests):
         for _ in range(2):
             self.assertNotIn("said once", self.in_python(place / "absent", said=1))
         self.assertFalse((place / "absent").exists())
+
+    def test_a_tool_for_other_systems_does_not_call_its_executable_damaged(self):
+        """As pe-stacks, which is for Linux only, in Git Bash on a release."""
+        manifest, header = self.root / "src" / TOOL / "Cargo.toml", b"[package.metadata.native]"
+        self.change(manifest, manifest.read_bytes().replace(header, header + b'\nsystems = ["linux"]', 1))
+        release = self.root / "bin" / "native" / "release.json"
+        release.write_bytes(b"{}\n")
+        self.addCleanup(release.unlink)
+        if os.name == "nt":
+            self.hide(self.executable)
+            # Git Bash runs the shell script, which fall_back doesn't change there.
+            script = self.root / "bin" / TOOL
+            self.change(script, script.read_bytes().replace(b"tool rust ", b"tool rust-or-python "))
+        for name in ("Windows",) if os.name == "nt" else ("MINGW64_NT-10.0", "Darwin arm64"):
+            with self.subTest(name):
+                place = self.fall_back()
+                if os.name == "nt":
+                    options = {"command": self.shells()[1]}  # launch.cmd doesn't read the systems
+                else:
+                    options = {"command": [*self.SHELLS[0], self.launcher], "PATH": self.system(name)}
+                # Git Bash names the machine as uname does, unless the launcher tells it without uname.
+                machine = r"(Windows|MINGW64_NT\S+ x86_64)" if os.name == "nt" else re.escape(name)
+                expected = rf"\A{TOOL}: this tool is only for Linux and has no executable for {machine}"
+                text = self.in_python(place, said=1, **options)
+                self.assertRegex(text, expected + r", so the Python version runs\. This is said once\n\Z")
+                self.in_python(place, said=0, **options)
+                status, out, text = self.launch("one", EXAMPLE_TOOL_BACKEND="rust", **options)
+                self.assertEqual((status, out), (127, ""))
+                self.assertRegex(text, expected + r"\. To run the Python version, set EXAMPLE_TOOL_BACKEND=python\n\Z")
 
     def test_a_fallback_without_python_says_both_reasons(self):
         self.fall_back()
