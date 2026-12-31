@@ -80,6 +80,14 @@ an executable of the system. One that has them and that the system can't start, 
 the one it was built for, is an error and never a fallback, and `<TOOL>_BACKEND=python` picks the other side without a
 message.
 
+## Interruptions
+
+A tool that hears interruptions removes the file that it was writing and ends with status 130. When its caller
+ignores one of SIGINT, SIGTERM and SIGHUP on Linux, as `nohup` does, and another one comes while the tool writes
+files, it cleans up first and then has five seconds to write its last messages. If nobody reads them in that
+time, it still ends with 130 and the messages are lost. Files that are complete stay. `interrupt.rs` has the
+reason, and each tool that includes it tests this with a pipe that nobody reads.
+
 ## Tests
 
 `tests/test_native.py` is part of the usual suite and compiles nothing. `python3 tests/native_example.py` builds the

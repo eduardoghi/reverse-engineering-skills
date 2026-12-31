@@ -552,11 +552,11 @@ listed here can't be given to the new file, `extract` stops with status 2 and th
 and macOS they are the owner, the group and the extended attributes, and on Linux the POSIX ACL too. The
 `security.*` attributes are the ones that the folder gives, and the `trusted.*` ones, which a program without
 privilege may not see, are then lost. What else the folder gives a new file, such as the compression of
-btrfs, stays. On Windows they are the ACL, the hidden and system attributes, the named streams and the
-creation time. The owner differs there. The version in Python keeps it or refuses the file. The version in
-Rust, in `src/hsp-unpack`, doesn't keep it, so the new file belongs to who extracts. That version also writes
-the new content of a restricted file to a temporary file with the ACL that the folder gives, so whoever can
-read the folder can read it until the file is in place.
+btrfs, stays. On Windows they are the owner, the ACL, the hidden and system attributes, the named
+streams and the creation time. The audit entries of the ACL aren't compared.
+
+This is what the version in Python does. The one in Rust, in `src/hsp-unpack`, still writes in place and
+follows a link that is already in the output folder.
 
 `extract` also refuses with status 2 a link, a junction, a pipe, a socket, a device or a folder with the
 name of a file, the file being read, a file that changes while its replacement is written, and a file that
@@ -570,8 +570,23 @@ The output folder is opened once, so a link put in its place later isn't followe
 `extract` exits with 2 when the folder was moved or replaced meanwhile, and the files are in the one that
 was there when it started. On Windows it holds the folder, so neither it nor the ones above it can be renamed,
 and it refuses a volume that gives no final path for the folder, as some RAM disks and network shares do.
-`extract --help` tells what a killed extraction leaves behind. A folder that another process writes in
-while `extract` runs isn't completely safe to extract into.
+
+Extract into a new folder that only you can write and that nothing else writes in meanwhile. Another program
+that writes there while `extract` runs can still get in the way:
+
+- What it changes in the old file between the last look at it and the replacement is lost, with status 0.
+  A change before that is seen by the size, the times and what else the system tells, and the old file stays.
+- It can swap the temporary file before it gets its name.
+- On Windows, what happens to a link that it puts at the name right before the replacement isn't documented.
+
+An extraction that is killed, or a loss of power, can leave files in the folder:
+
+- `.hsp-unpack-PID-N.part` is a new file that may be cut. Remove it and extract again.
+- `.hsp-unpack-PID-N.old`, only on Windows, is the old file. If nothing has its name any more, rename it back.
+  If the new file is there, compare the two before removing the old one.
+
+Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, FAT and network
+folders weren't tested.
 
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
