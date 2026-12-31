@@ -2,13 +2,15 @@
 //! checks the transfer and the fixed point against concrete executions with
 //! an adversarial callee, `transfers` checks the transfers on the lists
 //! against those of `reference`, which set one position at a time, and their
-//! payments, and `engine` checks the analysis of real flows, its evidence and
+//! payments, `origins` checks that the loads and the calls are monotone in each of
+//! their inputs, and `engine` checks the analysis of real flows, its evidence and
 //! its quotas, and `points` checks the states at points of
 //! a kept solution and their charges.
 
 mod engine;
 mod interpreter;
 mod lattice;
+mod origins;
 mod points;
 mod reference;
 mod transfers;

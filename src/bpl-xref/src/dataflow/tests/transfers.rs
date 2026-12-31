@@ -121,6 +121,7 @@ fn mem(base: u8, disp: i32, size: u8) -> Mem {
         index: NO_REG,
         scale: 1,
         size,
+        bit: NO_REG,
         segment: false,
         disp: disp as u32,
     }
@@ -143,6 +144,22 @@ fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
         Src::Reg(view(below(random, 8) as u8))
     };
     let delta = |random: &mut u64| 4 * (below(random, 160) as i32 - 40);
+    // Sometimes moved away by a bit offset in a register.
+    let moved = |random: &mut u64, place: Mem| match below(random, 4) {
+        0 => Mem {
+            bit: below(random, 8) as u8,
+            size: 0,
+            ..place
+        },
+        _ => place,
+    };
+    // A register that holds an origin which may be a frame address, whose loads keep their site.
+    let marked = (0..8u8).find(|&reg| {
+        matches!(
+            state.reg(reg).kind(),
+            domain::Kind::Origin { frame: true, .. }
+        )
+    });
     match below(random, 17) {
         0 | 1 => Op::Store { mem: place, src },
         2 | 3 => Op::Move {
@@ -156,12 +173,14 @@ fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
             conditional: 0,
             untracked: below(random, 3) == 0,
             incomplete: below(random, 20) == 0,
-            load: (below(random, 2) == 0).then_some(place),
-            store: (below(random, 2) == 0).then_some(mem(
-                base,
-                target(random, keys).wrapping_sub(at),
-                size,
-            )),
+            load: (below(random, 2) == 0).then(|| {
+                let base = marked.filter(|_| below(random, 2) == 0).unwrap_or(base);
+                moved(random, Mem { base, ..place })
+            }),
+            store: (below(random, 2) == 0).then(|| {
+                let place = mem(base, target(random, keys).wrapping_sub(at), size);
+                moved(random, place)
+            }),
         },
         5 => Op::Push {
             delta: if below(random, 4) == 0 { -2 } else { -4 },

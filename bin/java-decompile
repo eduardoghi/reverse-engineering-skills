@@ -13,6 +13,20 @@
 #
 # The entry names of the input are checked before Vineflower runs. An input added after -- isn't.
 #
+# Exit status:
+#   0  the sources were written and nothing says that they are incomplete. A line in stderr says what
+#      isn't decompiled by design, such as an archive inside the input, the classes of a multi-release
+#      JAR or the inner classes of a .class file
+#   1  error, or the output was written but is incomplete or wrong in places: a method that Vineflower
+#      couldn't decompile, code that it marks as wrong, or a class that has no source or lacks members.
+#      stderr says how many and where
+#   2  no input was given
+#   130, 143 or the status of Vineflower when it was interrupted or failed
+#
+# The members with the synthetic flag and the methods with the bridge flag are written too. To leave them
+# out, add -- --remove-synthetic=true --remove-bridge=true. When Vineflower loses whole classes, it runs once
+# more for them, without those members
+#
 # Without output-dir, the result goes to a new ${TMPDIR:-/tmp}/<input name>-src.XXXXXX
 # directory. The final path is printed at the end.
 #
@@ -86,9 +100,33 @@ check() {
     return "$status"
 }
 
-count_java() {
-    find "$1" -type f -name '*.java' | wc -l
+count_sources() {
+    find "$1" -type f \( -name '*.java' -o -name '*.kt' \) | wc -l
 }
+
+# Prints a message, quoted when a name in it has characters that a terminal acts on.
+say() {
+    case "$*" in
+        *[[:cntrl:]]*) printf '%s: %q\n' "$prog" "$*" >&2 ;;
+        *) printf '%s: %s\n' "$prog" "$*" >&2 ;;
+    esac
+}
+
+# Runs an awk program that can ask if a name is under the prefix of --only.
+filter() {
+    only=${only:+$only/} LC_ALL=C awk '
+        function under(name) { return substr(name, 1, length(ENVIRON["only"])) == ENVIRON["only"] }
+        '"$1"
+}
+
+# The number of lines and the first of them, or nothing when there are none.
+tally() {
+    LC_ALL=C sort | awk 'NR == 1 { first = $0 } END { if (NR) print NR ", such as " first }'
+}
+
+# The entries of each archive after a line with its path, and the files of a directory after a line with "/".
+# No entry starts with a slash, since those are refused.
+entries=""
 
 # Vineflower 1.12.0 joins the entry names of an archive to the output path, so one with ".." or an
 # absolute one can be written outside of it. It also drops META-INF/versions/-1 from a name, and what is
@@ -96,8 +134,23 @@ count_java() {
 # a .class and each .jar and .zip inside a directory. jar reads the names with the same Java class. unzip
 # doesn't, and can see others in the same file.
 refuse_outside_names() {
-    local archive list names folder newer
+    local archive list names folder
+    local -a archives=()
+    # The status of find is taken before anything else runs. Bash can forget it after other commands, and
+    # then wait fails for a find that ran well.
     while IFS= read -r -d '' archive; do
+        archives+=("$archive")
+    done < <(if [ -d "$1" ]; then find -L "$1" -type f \( -name '*.jar' -o -name '*.zip' \) -print0
+        else case "$1" in *.class) ;; *) printf '%s\0' "$1" ;; esac; fi)
+    # find ends with 1 for a loop of links or a folder that it can't read, and with more when it didn't run, for
+    # example when the find of Windows comes first on PATH.
+    wait "$!" || [ $? -eq 1 ] || die "find could not list the archives in $1"
+    if [ -d "$1" ]; then
+        list=$(cd -- "$1" && find -L . -type f | sed 's#^\./##') || [ $? -eq 1 ] \
+            || die "find could not list the files in $1"
+        entries+=$'/\n'$list$'\n'
+    fi
+    for archive in ${archives[@]+"${archives[@]}"}; do
         # For an archive in a subdirectory of the input, it also creates that path from the root.
         folder=${archive%/*}
         folder=${folder#"$1"}
@@ -114,31 +167,174 @@ refuse_outside_names() {
         [ -z "$names" ] || die "$archive has entries that could be written outside of the output, such as" \
             "$(printf '%q' "${names%%$'\n'*}"). To decompile it, extract it with 'jar xf' in an empty directory," \
             "which drops that part of the names, and use that directory as the input"
-        # Vineflower 1.12.0 skips the classes of a multi-release JAR without a word.
-        newer=$(printf '%s\n' "$list" | only=${only:+$only/} LC_ALL=C awk '
-            match($0, "^META-INF/versions/[0-9]+/") && /\.class$/ && !/\/module-info\.class$/ &&
-                substr($0, RLENGTH + 1, length(ENVIRON["only"])) == ENVIRON["only"] { n++ }
-            END { print n + 0 }')
-        [ "$newer" -eq 0 ] || echo "$prog: warning: $newer classes under META-INF/versions in $archive are left out, and" \
-            "newer versions of Java can run them in place of the others. To see them, extract it with 'jar xf' and" \
-            "decompile META-INF/versions/<number>" >&2
-    done < <(if [ -d "$1" ]; then find -L "$1" -type f \( -name '*.jar' -o -name '*.zip' \) -print0
-        else case "$1" in *.class) ;; *) printf '%s\0' "$1" ;; esac; fi)
-    # find ends with 1 for a loop of links or a folder that it can't read, and with more when it didn't run, for
-    # example when the find of Windows comes first on PATH.
-    wait "$!" || [ $? -eq 1 ] || die "find could not list the archives in $1"
+        entries+=$archive$'\n'$list$'\n'
+    done
+}
+
+# What the input holds and this won't decompile, one line for each kind. Vineflower 1.12.0 skips the classes
+# of a multi-release JAR without a word. It opens the .jar and .zip files of a directory, and copies any other
+# archive.
+# shellcheck disable=SC2016  # an awk program
+warn_left_out() {
+    printf '%s' "$entries" | filter '
+        /^\// { archive = $0; next }
+        archive != "/" && match($0, "^META-INF/versions/[0-9]+/") && /\.class$/ && !/\/module-info\.class$/ &&
+            under(substr($0, RLENGTH + 1)) {
+            if (!newer++) first = archive
+            if (archive != last) archives++
+            last = archive
+        }
+        tolower($0) ~ /\.(jar|war|ear)$/ && (archive != "/" || !/\.jar$/) ||
+            archive == "/" && /\.[Zz][Ii][Pp]$/ && !/\.zip$/ {
+            if (!nested++) inside = $0
+        }
+        END {
+            if (newer) print newer " classes under META-INF/versions in " \
+                (archives > 1 ? archives " archives such as " : "") first " are left out, and newer versions of" \
+                " Java can run them in place of the others. To see them, extract it with \047jar xf\047 and" \
+                " decompile META-INF/versions/<number>"
+            if (nested) print "archives inside the input that are not decompiled: " nested ", such as " inside \
+                ". To read one, extract it with \047jar xf\047 and decompile it on its own"
+        }' | while IFS= read -r line; do say "warning: $line"; done
 }
 
 # Runs in the background and waits, so INT/TERM reach the trap right away and can
-# stop Vineflower instead of waiting for the whole JAR to finish.
+# stop Vineflower instead of waiting for the whole JAR to finish. Its standard output, where it
+# logs what it failed at, is kept in $log to be read and then printed. By default Vineflower
+# leaves out the members with the synthetic flag and the methods with the bridge flag, and an obfuscator
+# can set either one on any method.
 child=""
 run_vineflower() {
     local rc=0
-    vineflower --folder --log-level=error "$@" &
+    vineflower --folder --log-level=error --remove-synthetic=false --remove-bridge=false "$@" >"$log" &
     child=$!
     wait "$child" || rc=$?
     child=""
+    cat -- "$log"
     return "$rc"
+}
+
+# True when the options of the user choose the classes or change their names.
+chooses_classes() {
+    case " ${extra[*]-} " in
+        *only=*|*cluded-classes=*|*rename-members*|*" -ren="*|*" -cfg"*) ;;
+        *) return 1 ;;
+    esac
+}
+
+is_lost() {
+    LC_ALL=C awk 'FNR > 2 { exit } /^\$ ?VF: Unable to decompile class/ { lost = 1 } END { exit !lost }' "$1"
+}
+
+# Vineflower 1.12.0 loses a whole Kotlin class when it fails on one member, such as a bridge method with
+# Function1<*, R> in its signature. This decompiles the lost classes again without the members that it leaves out
+# by default, and takes the sources of the ones that it writes now. It also writes some that failed for another
+# reason, since it doesn't look into the classes that it isn't asked for. The first log has the errors.
+recovered=""
+recover_classes() {
+    local classes file lost from=$input
+    case " ${extra[*]-} " in *remove-synthetic*|*remove-bridge*|*" -rsy="*|*" -rbr="*) return 0 ;; esac
+    ! chooses_classes || return 0
+    # A name with \E would end the quotes of the expression, and what follows could make it run forever.
+    classes=$(LC_ALL=C sed -n -e '/\\E/d' \
+        -e "s/^ERROR: Class \(.*\) couldn't be fully decompiled\.\$/\\\\Q\1\\\\E/p" "$log" | paste -s -d '|' -)
+    [ -n "$classes" ] || return 0
+    [ "${#classes}" -lt 30000 ] || classes='.*'  # more doesn't fit in the command line of every system
+    [ -z "$merged" ] || from="$tmp/classes"
+    mkdir -- "$tmp/again"
+    log="$tmp/again.log" run_vineflower --remove-synthetic=true --remove-bridge=true --skip-extra-files=true \
+        --included-classes="($classes)([$].*)?" "${extra[@]}" "$from" "$tmp/again" >/dev/null 2>&1 || return 0
+    while IFS= read -r -d '' file; do
+        lost="$output/${file#"$tmp/again/"}"
+        is_lost "$lost" || continue
+        ! is_lost "$file" || continue
+        mv -- "$file" "$lost"
+        recovered+=$lost$'\n'
+    done < <(find "$tmp/again" -type f \( -name '*.java' -o -name '*.kt' \) -print0)
+}
+
+# The comments that Vineflower leaves where the output is not the whole program, one line for each with
+# the kind and the file. "lost" is code that it did not write at all. The class of a Kotlin lambda or
+# function reference that it left out has no comment, only <unrepresentable>.INSTANCE where it is used.
+# "wrong" is code that it says it could not get right, or that lacks something that is nowhere else, as
+# the constants of a switch on an enum that it did not simplify. Its other comments, such as a finally
+# block that it did not inline, leave code that does the same. Strings are taken out of each line first,
+# so that a program which holds these words is not mistaken for one of its comments.
+# shellcheck disable=SC2016  # an awk program
+marks_program='
+!/VF:|<unrepresentable>/ { next }
+{ line = $0; gsub(/\047\\?.\047/, "", line); gsub(/"(\\.|[^"\\])*"/, "", line) }
+line ~ /\/[\/*] \$VF: (Couldn\047t be decompiled|Could not decompile lambda)/ ||
+line ~ /^[ \t]*\$ ?VF: Unable to decompile class|<unrepresentable>\.INSTANCE/ { print "lost\t" FILENAME }
+line ~ /\/\/ \$VF: (Accidentally destroyed if statement|Variable merging (failed|added a var)|One or more variable merging failures|Made invalid labels|Invalid label|Irreducible bytecode has more than|Could not properly define all variable types|Could not handle exception ranges|Couldn\047t set local class definition|Unable to simplify switch on enum|Could not create synchronized statement|Could not fully resugar string)/ { print "wrong\t" FILENAME }
+'
+
+# The classes of the input that must have a source. One with $ in its name can be inside the source of another.
+# Java loads a class from an entry with a slash after its name, which Vineflower takes for a folder. When the
+# layouts were merged, a class of BOOT-INF/classes or WEB-INF/classes is at the root.
+# shellcheck disable=SC2016  # an awk program
+wanted_classes() {
+    printf '%s' "$entries" | merged=$merged filter '
+        /^\// { folder = $0 == "/"; next }
+        !/\.class\/?$/ || /\$[^\/]*$/ || !folder && /^META-INF\/versions\/[0-9]+\// { next }
+        under($0) { print; next }
+        { name = $0; sub(/^(BOOT|WEB)-INF\/classes\//, "", name) }
+        under(name) { print ENVIRON["merged"] ? name : $0 }'
+}
+
+# The classes without a source, from the sources, the classes in $1 and the wanted ones. Those in $1 are left
+# out. Names that differ only in case need as many files, which a file system that ignores case doesn't keep.
+# jar can write another character for a letter that is not ASCII, so those are not compared.
+missing_classes() {
+    { (cd -- "$output" && find . -type f \( -name '*.java' -o -name '*.kt' \)) && printf '/\n%s\n/\n' "$1" \
+        && wanted_classes; } | LC_ALL=C awk '
+        $0 == "/" { part++; next }
+        { name = $0; sub(/^\.\//, "", name); sub(/\.(java|kt|class)$/, "", name) }
+        part == 1 { if (name != "") repeated[name]; next }
+        { key = tolower(name); gsub(/[^ -~]+/, "?", key) }
+        !part { files[key]++; next }
+        files[key]-- > 0 { next }
+        { while (!(name in repeated)) if (!sub(/^[^\/]*\//, "", name)) { print; next } }'
+}
+
+failed=0
+incomplete() {
+    say "incomplete: $*"
+    failed=1
+}
+
+# Says what of the output is missing or wrong, and fails if anything is.
+# shellcheck disable=SC2016  # an awk program
+check_output() {
+    local marks found names
+    marks=$(LC_ALL=C find "$output" -type f \( -name '*.java' -o -name '*.kt' \) -exec awk "$marks_program" {} +) \
+        || die "could not read the sources in $output, so they were not checked"
+    found=$(printf '%s\n' "$marks" | sed -n $'s/^lost\t//p' | tally)
+    [ -z "$found" ] || incomplete "methods or classes that Vineflower could not decompile: $found." \
+        "Read them with cfr, or their bytecode with javap -c -p"
+    found=$(printf '%s' "$recovered" | tally)
+    [ -z "$found" ] || incomplete "classes that Vineflower lost and that were decompiled again without their members with the" \
+        "synthetic or bridge flag: $found. Read those members with javap -c -p"
+    found=$(printf '%s\n' "$marks" | sed -n $'s/^wrong\t//p' | tally)
+    [ -z "$found" ] || incomplete "places where Vineflower marks its own code as wrong or unfinished: $found." \
+        "Check them with cfr or with javap -c -p"
+    # A class found twice, such as under two folders of a JAR, is decompiled once.
+    names=$({ wanted_classes | LC_ALL=C sort | uniq -d | sed 's/\.class$//'
+        LC_ALL=C sed -E -n 's/^ERROR: *Skipping (writing|processing) already existing class: //p' "$log" \
+            | filter 'under($0)'; } | LC_ALL=C sort -u)
+    found=$(printf '%s' "$names" | tally)
+    [ -z "$found" ] || incomplete "classes that are in the input more than once, decompiled from one copy only:" \
+        "$found. Whether the copies differ was not checked"
+    found=""
+    chooses_classes || found=$(missing_classes "$names" | tally)
+    [ -z "$found" ] || incomplete "classes that have no source in the output: $found." \
+        "Extract each one with 'unzip -p ARCHIVE NAME >X.class' and read it with cfr or javap -c -p"
+    # Its errors, such as a file that it could not copy, count when nothing above was found.
+    found=$(LC_ALL=C sed -E -n -e '/^ERROR: *Skipping (writing|processing) already existing class: /d' \
+        -e '/^(ERROR:|warn: missing )/p' "$log" | tally)
+    [ -z "$found" ] || [ "$failed" -eq 1 ] || incomplete "errors that Vineflower printed above, so the output may" \
+        "lack something: $found"
+    return "$failed"
 }
 
 # Marks a directory as output of this script. --clean only empties directories
@@ -211,6 +407,19 @@ command -v vineflower >/dev/null 2>&1 || die "vineflower is not on PATH (run $pr
 
 input=$(realpath -- "$input")
 refuse_outside_names "$input"
+warn_left_out
+
+# A class file names its inner classes, and Java keeps each of them in a file of its own.
+case "$input" in
+    *.class)
+        if [ -f "$input" ]; then
+            stem=$(basename -- "$input" .class)
+            siblings=$(find "$(dirname -- "$input")" -maxdepth 1 -type f -name "${stem//[[*?]/?}\$*.class" | wc -l)
+            [ "$siblings" -eq 0 ] || say "warning: inner classes of $input that are in files next to it are not part of" \
+                "the input, so their code is missing: $((siblings)). Decompile the directory to include them"
+        fi
+        ;;
+esac
 
 if [ -z "$output" ]; then
     # A fresh directory with a random suffix, created atomically, so nothing planted
@@ -272,6 +481,8 @@ else
 fi
 
 tmp=""
+log=""
+merged=""
 cleanup() {
     if [ -n "$child" ]; then
         kill -TERM "$child" 2>/dev/null || true
@@ -288,10 +499,11 @@ trap cleanup EXIT
 trap 'echo "$prog: interrupted, $output may be incomplete" >&3; exit 130' INT
 trap 'echo "$prog: terminated, $output may be incomplete" >&3; exit 143' TERM
 
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/java-decompile.XXXXXX")
+log="$tmp/vineflower.log"
 if [ -z "$only" ]; then
     run_vineflower "${extra[@]}" "$input" "$output"
 else
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/java-decompile.XXXXXX")
 
     # Vineflower 1.12.0 can crash here (NoSuchFileException) when the classes sit
     # under BOOT-INF/classes, so keep its errors until we know the fallback is needed.
@@ -300,7 +512,7 @@ else
     # Its --only matches the start of the path, so the slash keeps com/foo from
     # taking com/foobar too.
     if run_vineflower "${extra[@]}" --only="$only/" "$input" "$output" 2>"$tmp/vineflower.err" \
-        && [ "$(count_java "$output")" -gt 0 ]; then
+        && [ "$(count_sources "$output")" -gt 0 ]; then
         :
     elif [ -f "$input" ] && [ "${input%.class}" = "$input" ]; then
         echo "$prog: --only=$only failed or found nothing, extracting matching entries" >&2
@@ -320,14 +532,16 @@ else
         for layout in "" "BOOT-INF/classes/" "WEB-INF/classes/"; do
             if [ -d "$tmp/raw/$layout$only" ]; then
                 mkdir -p -- "$tmp/classes/$only"
-                cp -r -- "$tmp/raw/$layout$only/." "$tmp/classes/$only/"
+                cp -R -- "$tmp/raw/$layout$only/." "$tmp/classes/$only/"
                 found=1
             fi
         done
         [ "$found" -eq 1 ] && [ -n "$(find "$tmp/classes" -type f -name '*.class' -print -quit)" ] \
             || die "no classes under $only in $input (check the layout with: jar tf '$input')"
 
-        refuse_outside_names "$tmp/classes"
+        # In a subshell, since its entries are already listed.
+        (refuse_outside_names "$tmp/classes")
+        merged=1
         run_vineflower "${extra[@]}" "$tmp/classes" "$output"
     else
         cat "$tmp/vineflower.err" >&2
@@ -335,6 +549,8 @@ else
     fi
 fi
 
-n=$(count_java "$output")
-[ "$n" -gt 0 ] || die "no .java files were produced in $output"
+recover_classes
+n=$(count_sources "$output")
+[ "$n" -gt 0 ] || die "no .java or .kt files were produced in $output"
 echo "$output ($n files)"
+check_output

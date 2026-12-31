@@ -75,6 +75,7 @@ The audit can't see:
 - a division written as a shift or with an estimate of the reciprocal
 - an argument of a 32-bit function that ends by jumping to the conversion, which Ghidra may take for a function without
   parameters
+- a change more than 8 sums away from the old value, or more than 17 operations for `FEEDBACK`
 - the conversions made by `_ftol2_fast`, `_ftoul2_fast`, `_ftol2_sat`, `_ftoi2_sat` and `_ftoul2_sat` of Visual C++,
   unless imported or known to Function ID
 

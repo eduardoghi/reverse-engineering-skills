@@ -451,7 +451,7 @@ pub(crate) fn iterate(
                         .find(|(at, _)| *at == op)
                         .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
                 });
-                havoc = State::havoc(havoc_base, ebp);
+                havoc = State::havoc(havoc_base, ebp, keys);
                 &havoc
             } else {
                 &exit

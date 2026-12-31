@@ -1,0 +1,62 @@
+name: ue-export
+
+# A workflow of its own, since bin/ue-export.cs needs CUE4Parse and only a few files change what it does.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ue-export.yml
+      - bin/ue-export.cs
+      - requirements-test.txt
+      - skills/unreal-engine/SKILL.md
+      - tests/run_ci.py
+      - tests/ue_export/**
+  pull_request:
+    paths:
+      - .github/workflows/ue-export.yml
+      - bin/ue-export.cs
+      - requirements-test.txt
+      - skills/unreal-engine/SKILL.md
+      - tests/run_ci.py
+      - tests/ue_export/**
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ue-export (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+      - name: Install test dependencies
+        run: |
+          python -m pip install --only-binary=:all: -r requirements-test.txt
+      - name: Build ue-export as the unreal-engine skill says
+        shell: bash
+        env:
+          # The commit that the skill names
+          CUE4PARSE: 158f746974212528a4db518ffe7e2bbe10b30e83
+        run: |
+          cd "$RUNNER_TEMP"
+          git clone --revision="$CUE4PARSE" --depth 1 https://github.com/FabianFG/CUE4Parse
+          dotnet new console -o ue-export
+          dotnet add ue-export reference CUE4Parse/CUE4Parse/CUE4Parse.csproj
+          cp "$GITHUB_WORKSPACE/bin/ue-export.cs" ue-export/Program.cs
+          CUE4PARSE_SKIP_NATIVE=1 dotnet build -c Release ue-export -o ue-export/out -clp:ErrorsOnly
+      - name: Test ue-export
+        env:
+          UE_EXPORT: ${{ runner.temp }}/ue-export/out/ue-export${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: python tests/run_ci.py tests/ue_export

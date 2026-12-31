@@ -17,6 +17,42 @@ Use `bpl-pe-inspect --tables` to inspect individual ordinals, aliases, forwarder
 slots and base relocations. Names are hex encoded so arbitrary input bytes are preserved
 and safe to write to a terminal. The text is a development format.
 
+## Command line
+
+The first `--` ends the options of every command, so a file or a needle that starts with
+a dash can follow it, as in `bpl-xref str FILE -- -x`. It stands after the command name.
+
+When the reader of standard output leaves, as in `bpl-xref ... | head`, the command ends
+without a message and with status 141, the one a shell shows for a program that
+`SIGPIPE` ended. The Rust runtime ignores the signal, so the binary tells the case from
+the error of the write. It is of kind `BrokenPipe`, which the standard library also gives
+to `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA` on Windows, or of kind `ConnectionReset` when
+the output is a socket, as some programs give their children, and its reader closes it
+with data still unread. Any other error of the output, such as a full disk, prints
+`bpl-xref: cannot write output: ERROR` and exits with status 1, without naming the file
+that was analysed. These rules hold for the help texts too. A command that has nothing to
+write to a reader that left keeps its own status and message.
+
+A standard output that is closed, or open only for reading, takes the answer without an
+error, because the standard library puts `/dev/null` in the place of a closed one and
+ignores `EBADF`. The command then exits as if the answer had been read, with status 0
+when it succeeds.
+
+Diagnostics go to standard error under the same rules. A reader that left there, as in
+`2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a
+failed run with its status 1 or 2, and makes a run that would have succeeded exit with
+status 1, since its summary or warnings are gone. When standard output also fails, the
+status is the one of its failure, whatever happens on standard error. A full disk on
+standard output with a closed pipe on standard error gives status 1, and a closed pipe
+on standard output with a full disk on standard error gives status 141.
+
+A path or an argument in an error message is escaped, so a file name can't move the
+cursor, break a line or reorder it in a terminal. Controls, format characters and line
+separators of Unicode 16 become escapes such as `\u{1b}`, bytes that are not UTF-8
+become `\xff`, a lone surrogate of Windows included, and every other character stays
+as it is. An unknown command, address or export name is quoted with the escapes of Rust
+or of Python.
+
 ## strings
 
 `strings` prints one sorted line per literal and string table entry, without addresses or
@@ -35,12 +71,17 @@ walked when its bytes are mapped, and the anomaly marks the table as partial. Li
 spans borrow one mapped file region and are decoded only when a line is built. Reads,
 `memmem` and `memchr` scans, Unicode classification, `repr` construction, sorting and
 output buffers all charge the budget before the work. Line and label sorts also charge
-the compared width, not only the number of comparisons. Relocation targets are read
-through `Relocations::scan_highlow`, which avoids materializing one record per relocation
-in large packages. Unicode printability comes from a generated table for Python 3.14.10
-`unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid resource
-and relocation recovery is kept in the analysis result and reported on stderr, while
-stdout stays identical for valid files.
+the compared width, not only the number of comparisons. The list of the export names by
+address pays, before it visits any, one unit per name and the search of its ordinal
+among the slots without an address. Relocation targets are read through
+`Relocations::scan_highlow`, which avoids materializing one record per relocation in
+large packages. That pass checks each target against the headers or the section that
+held the previous one, and searches the section table, paying first, only for a target
+outside them. A consumer that reads the dword at a target searches the section table
+again, without paying. Unicode printability comes from a generated table for Python
+3.14.10 `unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid
+resource and relocation recovery is kept in the analysis result and reported on stderr,
+while stdout stays identical for valid files.
 
 ## Reference index, str and flags
 
@@ -69,6 +110,22 @@ The owner line says no more than the owner claim:
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
 | `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
 
+`str` places each raw match by binary search. A match inside a string table is
+left to the resourcestring lines, and one that starts past the first byte of a
+literal or PChar holding the needle is part of that text. The string tables are
+merged into disjoint ranges once, and the interiors of the holders once per
+needle, so a match costs the bits of their number and not one unit for each of
+them. A merge pays its ranges before taking them, and each comparison of its
+sort before making it, since the file chooses their order. A short needle held
+by many literals can still be refused, by memory, since the lines of its matches
+are kept until the claims are answered.
+
+The export names that `str` and `calls` read are paid too. The list of the
+exports around a site pays each name before classifying it, whether or not it is
+listed. A resourcestring line of `str` pays each search before making it, of its
+id among the texts and the records and, for each record, of its export name and
+of its references.
+
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
 site are structural, built from the literal catalog, so a query without
@@ -91,9 +148,13 @@ reference in code marked `?`, since no flow confirmed any operand, and says so
 on stderr. A partial attribution exits 0.
 
 `flags` prints no reference lines, as in the Python reference, so it does not
-use the claims. It reproduces the Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
-stderr counts. The experimental commands use a bounded memory and work floor so dense
-small packages with large relocation tables still fit, while the absolute caps remain.
+use the claims. It reproduces the Rizin flag names, import thunks, literal
+sanitization, collision suffixes, range mode and stderr counts. The two tables
+that keep the flag names unique are paid in full before each growth, from a
+bound on what the standard hash table requests, with the old table still charged
+while the entries are copied. The experimental commands use a bounded memory and
+work floor so dense small packages with large relocation tables still fit, while
+the absolute caps remain.
 
 ## calls
 
@@ -272,11 +333,16 @@ VMT targets are accepted only when `method_target` classifies them as
 file-backed code. Import slots, zero-fill, truncated regions and addresses
 outside executable code are not usable starts.
 
-Export names are classified as `Function`, `Data` or `Unknown`. Resourcestrings
-and class VMTs in CODE are kept in `exports()` with `Data` kind but are not
-promoted to function starts. Unknown names remain candidates with
-`EXPORT_UNKNOWN` evidence, and mangled `$` names stay functions even when they
-start with `@` or contain `_`.
+Export names are classified as `Function`, `Data` or `Unknown`. Resourcestrings,
+RTTI and class VMTs in CODE are kept in `exports()` with `Data` kind but are not
+promoted to function starts. A name of the form `@...@` is a VMT, that of a
+generic class too, such as `@Unit@%TList__1$i%@`, whose type arguments carry a
+`$` inside the name, and so is data. Unknown names remain candidates with
+`EXPORT_UNKNOWN` evidence, and any other mangled `$` name stays a function even
+when it starts with `@` or contains `_`. A resourcestring is recognized by the
+`_` of the component after the first `@`, or of the last component, which is
+where it falls for a unit with a dotted name, such as
+`@System@Sysconst@_SUnknown`.
 
 Every start keeps an evidence mask. Exported and published-method starts are
 metadata evidence. VMT slots, including the negative TObject slots allowed by
@@ -298,11 +364,14 @@ Queries use binary search over one sorted vector. Aliases keep separate export r
 into one start with all evidence bits.
 
 Starts are collected in a budgeted hash table and sorted once. The index charges
-memory, every export entry, per-candidate work, rejection paths, hash growth,
-transfer, comparisons and sorting. Queries by binary search are not charged by the index. Consumers
-that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
-repeat `previous_start`/`next_start` must charge their own work first. No CFG,
-block recovery, exception handler or jump-table logic is part of this stage.
+memory, every export entry and the search of its ordinal among the slots without an
+address, per-candidate work, rejection paths, hash growth, transfer, comparisons and
+sorting. The sort of the starts is charged by its worst case before it runs, since the
+order in which the table yields them changes between processes, so the work of a build
+depends only on the image. Queries by binary search are not charged by the index.
+Consumers that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
+repeat `previous_start`/`next_start` must charge their own work first. No CFG, block
+recovery, exception handler or jump-table logic is part of this stage.
 
 ## VMT and RTTI
 
@@ -356,6 +425,64 @@ function start; that needs the decoder and CFG from a later stage. `vmt` and `en
 for absent classes and types, and escape names from the file before writing. Virtual
 slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
 stage; call resolution is not implemented here.
+
+## Images and classes
+
+`ImageSet` holds the imports, the exports and the classes of the images of one analysis, all
+charged to one budget. It builds no code index and no flow, and it takes only PE32 images. An
+image given twice counts once. Its `ImageId` finds the repeated one and the bytes confirm it, so
+two files that share a digest are an error and never one image.
+
+An import names a module, which is looked up without case among the names that the images give
+themselves in their export directories. An import that leads to no address of the set says why:
+
+- no image has the name of the module, or more than one has it
+- the module does not export the symbol, which only a complete export table can say
+- the module exports the name more than once and not always at the same address
+- the module takes the symbol from another one, since forwarders are not followed
+- the export table is damaged where the symbol should be
+
+A cell is read from the file only when no import fills a byte of it, because the loader replaces
+what the file has there. When the import table is damaged, a lost import could fill any cell, so
+none is read.
+
+`ClassWorld` ties each class to its parent. A class is its VMT in its image and its name is only
+text, because two units can have a class of the same name and a search by name would join their
+descendants. The cell in `vmtParent` names the parent, in the same image or by an import. A
+published field keeps the cell that names its class for the same reason. Every link of a cycle of
+parents is cut, so the answer does not depend on where a walk starts.
+
+The files cannot prove that the image given for a module is the one that will be loaded, which can
+be another version of it. An answer that goes through an import says so in its `ProgramSet`, with
+`given-modules`, and `assert_under` gives the fact only to who accepts that. The parent, the last
+known class of a line, whether a class descends from another and the list of the classes below one
+have each their own set, with the imports on the way of that answer and no other.
+
+A list of the classes below another says why it may lack some. A class of another module names its
+parent by an import, so only a class below an exported one can be out of the images. The list is
+open when:
+
+- `exported`, the class or one known to descend from it is imported or exported, by any address of
+  its structure or by a cell with the address of its VMT, or the export table is damaged
+- `invalid-line`, a class of the images has a parent cell that names no class
+- `unseen-classes`, the relocations of an image are damaged, its file ends before the bytes that a
+  section declares, or something in it has the shape of a class that `ClassIndex` does not have and
+  a known class as its parent
+
+`ClassIndex` takes only names of printable ASCII, one VMT layout for the whole image, and only the
+relocated addresses or, without relocations, the aligned dwords. `ClassWorld` looks again without
+these conditions at every byte that the file has for the headers and the sections, in a scan of its
+own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
+open.
+
+A closed list still supposes one thing of the images, which holds for the whole tool and which the
+answers do not repeat. Every class has the shape of a VMT in one of the two layouts, with its bytes
+in the file. The shape is a first cell with the address of the VMT, a name and a field for the
+parent, each of these dwords whole in the headers or in one section. So are the cell that the field
+for the parent leads to and each exported dword that has a VMT. What has that shape but no known
+class as its parent opens nothing, since any large image has such data. Under that condition a
+class that was not found but descends from a known one opens the list all the same, because the
+first one below the known class has it as its parent.
 
 ## Borland names and Delphi signatures
 
@@ -446,7 +573,8 @@ the RVA of the target, so the cache does not implement `CallEffects` itself. The
 reads it only through `EffectCache::analyse` and `EffectCache::audit`, and `effect_of` takes
 the flow with its call, all of which refuse a flow of another image before reading any call.
 Their flows (`FlowOptions::LOCATE`), the reading of their bodies and of their names and the
-bytes of the rows are charged to the session. A refusal is classed by how its quota counts. The
+bytes of the rows are charged to the session. Each export name at a target pays one unit per
+walk of them, whatever it says. A refusal is classed by how its quota counts. The
 work of the session and of the parent, the re-decode work and the memory of the parent only
 grow (cumulative), the quotas of one flow start again with the next (per operation) and the
 temporary, retained and live memory comes back when a construction ends or a flow leaves the
@@ -516,6 +644,19 @@ site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` ma
   parsers. The per-file cap still applies, vector growth is charged cumulatively,
   and the debug listing has an output cap. These counters measure accounted work
   and do not express actual RSS or isolation.
+- A hash table is more than its entries. For `t` bytes per entry and a capacity
+  of `c`, one function bounds what the `hashbrown` of the pinned toolchain
+  allocates by `(t + 1) * (c + c / 7 + 1) + 32` bytes. The maps of the DFM event
+  index and the map of the properties of the DFM JSON charge it before the table
+  is made or grows, so the old table and the new one are both covered while both
+  live, and charge apart the text and the lists that the entries own. The sets of
+  the dataflow count their table by it, as Local dataflow describes. Counting
+  allocator tests compare the bound with the real allocations at every size up
+  to 14,337 for the entries charged, or for others of the same size. The maps
+  that are made at once, those of the functions and of the JSON properties, are
+  tested at the sizes around each growth. The layout is not one that the
+  standard library promises, so those tests are what a new toolchain has to
+  pass.
 
 Sources for the mapping policy are Microsoft's format, the Corkami samples and
 the Wine implementation, with repository fixtures and real Delphi binaries as
@@ -528,10 +669,28 @@ compatibility checks. The parser models a bounded static view of image mappings.
 
 The script uses the exact toolchain in `rust-toolchain.toml` and Cargo's locked
 resolver. `--offline` requires the toolchain and crate cache to be provisioned.
-`--verify` builds from two source trees with remapped paths and compares SHA-256
-on the same host and toolchain. CI exercises this check on Ubuntu and builds and
-tests the executable on Ubuntu and Windows. The development executable runs
-without Cargo or Python.
+
+The executables are meant to hold no path of the machine that built them, so the
+script remaps the source tree to `/bpl-xref`, the cargo home to `/cargo` and the
+standard library sources that the `rust-src` component installs to
+`/rustc/<commit>`, the name they have without it. These remaps are the only flags
+`rustc` gets. `RUSTFLAGS`,
+`CARGO_ENCODED_RUSTFLAGS` and the `rustflags` of config files are left out, so a
+flag such as `target-cpu=native` on one machine never reaches the executables. A
+different linker is set with `target.<triple>.linker`, which is not a flag and
+still applies.
+
+`--check-paths` fails if an executable holds the source tree, the cargo home, the
+rustup home, the sysroot, the home or the temporary build directory, or any path under a
+`home`, `Users`, `.cargo` or `.rustup` directory, in 8 bits or in UTF-16 and with
+either separator. The message names the kind of path and never the path. A
+directory already called `/cargo` or `/bpl-xref` is not searched, since the remaps
+write that name.
+
+`--verify` runs that check, then builds from two source trees and compares SHA-256
+on the same host and toolchain. CI runs `--verify` on Ubuntu and `--check-paths`
+on Windows, where two builds are not compared, and tests the crate on both. The
+development executable runs without Cargo or Python.
 
 ```sh
 cd src/bpl-xref
@@ -539,6 +698,25 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+## Third-party notices
+
+`THIRD-PARTY-NOTICES` carries the license of every crate in `Cargo.lock`, taken
+under MIT, and of the Unicode data behind `src/unicode_printable.rs`. It has to
+accompany a copy of the executables. The notices of the Rust standard library and
+of the C runtime are not in the file. After a change of `Cargo.lock` or of that
+table, write it again with `python src/bpl-xref/notices.py`, which reads the crate
+sources Cargo downloaded. The Python test suite compares the file with what the
+script writes.
+
+A crate gets its `LICENSE-MIT` and the lines of its `src/` that open a `//`, `///`
+or `//!` comment with `Copyright`. A crate with no legal file at all and such a line
+gets the standard MIT text with it. The script stops at a crate in any other case,
+at one that is not offered under MIT, and at one holding a file named `LICENSE*`,
+`LICENCE*`, `COPYING*`, `COPYRIGHT*`, `NOTICE*` or `UNLICENSE*`, Rust sources
+aside, other than `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING` and `UNLICENSE` at
+its root. The last three are taken to state the other licenses of the crate and are
+not read.
 
 ## CFG
 
@@ -983,20 +1161,86 @@ A site is `jmp dword ptr [index*4 + disp32]` without a base register, with an
 index other than `esp`. Its bound must dominate it on a linear chain of at most
 `MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
 No instruction of the chain after the comparison may be the target of a kept
-branch, of a structure, or the entry. The accepted bounds are these:
+branch, of a structure, or the entry, nor of a direct jump or call that leaves
+for another function. Only what the flow itself holds is checked. An address
+that a `ret` takes from the stack, a jump or a call of another function into the
+middle of the chain, and another function that starts there are ways in that do
+not refuse the bound. The accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
-- `and selector, 2^k - 1`, count `2^k`.
+- `and selector, 2^k - 1`, count `2^k`, when any value may reach the mask.
 
 Between the comparison and the jump, the selector may only be copied with a
 32-bit `mov`, zero-extended with `movzx` from an 8-bit or 16-bit register, or
 replaced by one byte read from an index table (`movzx r32, byte [r + disp32]`, or
 `mov r8, [r32 + disp32]` into the low byte of the register that addresses it). A
 comparison of a narrow register is accepted only when the jump uses its zero
-extension. Adjustments before the comparison do not matter, because the
-unsigned comparison tests the adjusted value. Signed or reversed conditions,
-other masks and any other write to the selector make the site
+extension. The width of a narrow register is no bound. So a comparison of the
+32-bit register is accepted before the extension of its low part only when
+every value that it admits fits that part, never before the extension of `ah`
+and the like, and a comparison of a narrow register with its largest value,
+which excludes none, is refused. Adjustments before the comparison do not
+matter, because the unsigned comparison tests the adjusted value. Only the
+nearest bound is read, so a table may hold entries that a tighter comparison
+farther from the jump keeps out of reach, as in
+`cmp eax, 5; ja; cmp eax, 7; ja`. The two entries past the end are the bytes
+after the table. With relocations they are read only when they are relocated too,
+as the entries of another table that follows. The flow then takes the code that
+they reach for code of the function. It may give a wrong owner, and drop a true
+site inside the bytes that it decodes there. A `div`, `idiv` or `bound` between
+the comparison and the jump may trap on more values, and it is not read either.
+
+A mask caps the selector, but a test before it may leave some of its values
+out, and the table then has fewer than `2^k` entries. So the chain goes on
+above the `and`, within the same limit, up to the entry of the flow, where a
+register is taken to hold any value. On the way the value may be copied,
+extended, negated, inverted, shifted right by a constant, or added to a constant
+(`add`, `sub`, `inc`, `dec`, and `lea` of one register and a displacement), and
+no branch, call, `bound`, `div` or `idiv` may be crossed. The last three trap on
+some values, and what they test may be a copy of this one. The value must be
+wider than the mask, which otherwise is a zero extension, and not come from
+`esp`, whose low bits are not free. Other paths into the mask do not matter,
+because it admits every value that they bring. A test that a caller makes before
+a call or a jump to the entry is not seen. The other instructions that trap
+depending on a register, as a load of a segment register, `rdmsr` and `mov` to a
+control register, do not count as a test.
+
+These are the known forms that are refused even when the table does have every
+entry that the bound admits, because the chain does not tell them from the ones
+that have fewer. None of the 5,187 table jumps measured in 21 binaries and 17
+public Delphi packages loses a right table to them:
+
+- a mask of a value read from memory, as in
+  `mov eax, [m]; and eax, 7; jmp [eax*4 + table]`, or returned by a call. It
+  includes a parameter passed on the stack, as in
+  `mov eax, [ebp+8]; and eax, 7; jmp [eax*4 + table]`, which is how a compiler
+  may write `switch (x & 7)` in a `cdecl` or `stdcall` function. The program may
+  have tested the value in memory, before it was stored there, or
+  in a called function that does not return;
+- a mask below any branch or call, even one that has nothing to do with the
+  value, as in `test edx, edx; je; and eax, 7`;
+- a mask that only a `jmp` reaches;
+- a mask below a `bound`, `div` or `idiv`, even one that has nothing to do with
+  the value;
+- a mask whose chain to the entry of the flow has more than `MAX_BOUND_CHAIN`
+  instructions, the jump included, as after a long prologue without a branch;
+- a mask below any other write to the value, as in `add eax, ecx; and eax, 3`
+  and `xor eax, ecx; and eax, 7`;
+- a mask below a tighter test, when another way into the mask brings the values
+  that the test leaves out, since only the instructions that fall into the mask
+  are read;
+- a mask that keeps every bit that an extension or a right shift leaves, as in
+  `movzx eax, cl; shr eax, 5; and eax, 7`, since the width of the value is then
+  the bound;
+- a mask in bytes that no flow covers, which show no entry;
+- 256 entries that only the width of the register bounds, as in
+  `cmp cl, 255; ja; movzx eax, cl` and `cmp ecx, 1000; ja; movzx eax, cl`;
+- a chain that a direct jump or call of the flow enters where another function
+  starts.
+
+Signed or reversed conditions, other masks, a mask that some value may not
+reach and any other write to the selector make the site
 `JumpTableAmbiguousBound` when the chain holds evidence of a bound for the
 selector, which is a conditional branch, a `cmp` or `test` of the selector or
 an `and` of it with an immediate. Without such evidence, as when a call, an
@@ -1058,8 +1302,12 @@ binaries and packages A, B and C. Parts of the frame placed after the stub
 start at the end of that instruction. The routine is identified by its export
 name, by the name of the import behind the thunk, or by the byte signature of
 the Delphi 2009 to 12 RTL. Names must be decorated
-(`@System@@HandleFinally$qqrv` and the like). A signature is accepted only for
-the complete frame shape below, and an unknown routine is `ExceptionStub`. The
+(`@System@@HandleFinally$qqrv` and the like). The code index resolves the export
+names once, keeping at each address the first in name order, and charges each
+name with the `@System@@` prefix before it reads it. Identifying a target then
+reads no export name, whatever their number, and of an import name only the
+bytes that can hold a known routine. A signature is accepted only for the
+complete frame shape below, and an unknown routine is `ExceptionStub`. The
 routine gives the kind.
 
 - `HandleFinally` (finally). The stub is followed by `jmp L` with `L` before
@@ -1357,8 +1605,9 @@ address has every examined competitor of at least its strength excluded, and
 the window left no start out. `Reached` when the start holds the address with
 exact evidence but exclusivity is unknown, with the first `Gap` (a competitor
 not analyzed, an unsettled competitor, a competitor that is not exhaustive or
-knows of code there that it does not explore, the window, or a stronger start
-that holds the address with a weak flow). `Conflict` when two candidates of the winning strength hold
+knows of code there that it does not explore, the window, a stronger start
+that holds the address with a weak flow, or a jump table that may end before
+it). `Conflict` when two candidates of the winning strength hold
 the address, with how many of the two hold it with exact evidence, since a
 broken flow that reaches the address is no less a sign of another owner.
 `Probable` when only weak flows hold it, with the weakness, the candidates
@@ -1411,7 +1660,13 @@ or table, every other examined candidate of any strength either holding the
 site the same way with an exact flow or excluded as for owners, every one
 analyzed, no flow of any quality that starts an instruction
 there, holds the site in a recognized stub or knows of code there that it
-does not explore, and no start left out of the window. Every other site is
+does not explore, and no start left out of the window. The size of a jump
+table comes from the nearest bound of the selector, which may admit entries
+past its end, so only an entry that carries a relocation drops a site. The
+bytes of an index table and those of an address table in an image without
+relocations never do. The code that entries past the end reach is not told
+apart. It stays in the flow, with the owner that the flow gives, and its
+instructions can still drop a site read inside them. Every other site is
 kept as `Unverified` with its `SiteDoubt`. The doubt is a site probably
 inside, with the instruction or table that holds it (`within`) and the gap
 that kept the omission unproven, a conflict between a
@@ -1510,7 +1765,8 @@ answers depend on the set of addresses and the budget, not on their order.
   cannot see the entry of either flow.
 - Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
-  same comparison, and its tables pass the checks of a recognized table. The
+  same comparison, and its tables pass the checks of a recognized table. A
+  mask gives no map there, since a run does not show the entry of a function. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the
   qualifier of the Python reference.
 - The arithmetic on the selector is read from the block of the comparison.
@@ -1549,8 +1805,24 @@ the Python digest (version 1); without it, the text of a function whose
 instructions are the same in both walkers hashes to the Python digest, as
 long as the renderer matches Capstone on them, which the corpus confirms and
 the forms listed under the renderer do not. The
-other output lines are those of the Python command, and an unknown name
-exits with status 1 after the lines before it.
+other output lines are those of the Python command, but for data, and an
+unknown name exits with status 1 after the lines before it.
+
+An address that only data names has no digest. That is one whose exports are
+all classified as data (resourcestrings, VMTs, RTTI), with no prologue and where
+the index of code has no start. The Python command hashes its bytes when they
+decode, and this command prints instead
+
+```text
+0xADDRESS: no function starts at 0xADDRESS (exported as data)
+```
+
+Any other sign of a function keeps the answer of the bytes. The signs are a code
+export at the same address, a published method, a virtual slot, a prologue at
+the address, wherever it stands, and a direct call to an address that the scan
+of the code index accepts as the start of a function. That call is one of the
+scan of the raw bytes, so a `call` byte inside other bytes that happens to reach
+a record at such an address keeps its digest.
 
 The instructions are those of the `FlowOptions::LOCATE` flow, read block by
 block with `visit_block`, plus the stub of each exception frame that the
@@ -1587,10 +1859,12 @@ of the queries. The evaluation uses an explicit stack. Its work grows with the
 distinct functions and keys reached, not with the paths, and the parent pays
 for the summaries, the reach sets and the memo, about 100 bytes per entry plus
 8 to 24 per address it keeps, and for each open frame, its stack entry and
-the tokens of its callees. The scan of the chain for a recursion and the
-search of the ancestors in a reach set are charged by the length of the
-chain before they run. The summary of a function reads the calls that its
-flow keeps, so every function is decoded once, by the hashing pass.
+the tokens of its callees. The search of the name of each queried address, the
+read of its prologue and the check that it is data are charged by the number of
+names, of sections and of starts before they run. The scan of the chain for a
+recursion and the search of the ancestors in a reach set are charged by the
+length of the chain before they run. The summary of a function reads the calls
+that its flow keeps, so every function is decoded once, by the hashing pass.
 
 ### Local dataflow
 
@@ -1604,15 +1878,20 @@ to four of those atoms, known bits, any value that is not a frame address
 (`Top`), or any value (`TopF`). Partial writes keep the other bits. At a loop
 head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
-its origin through arithmetic or through use as a base or an index.
+its origin through arithmetic on the value or through use as a base or an
+index. The flags carry no such mark (the known limits below).
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
 first fixed point without them and then solved with them, when there are
 any. A store through a frame address replaces the position it covers or
-makes the positions it may reach unknown. A frame address stored where no
-position follows it, given to a callee or left in arguments that the
-positions do not cover makes the frame escape. A callee receives the
+makes the positions it may reach unknown. A `bts`, `btr` or `btc` on the stack
+with its bit offset in a register may reach any of them, since the offset is
+signed and moves the access above or below the address. A `push` of a segment
+register into 32 bits gives any value, since the processor may leave the high
+half of the slot as it was. A frame address stored where no position follows
+it, given to a callee or left in arguments that the positions do not cover
+makes the frame escape. A callee receives the
 arguments it removes, and one that removes none or an unknown amount, whose
 arguments the convention does not bound, receives every position above ESP.
 The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the
@@ -1623,8 +1902,9 @@ it untracked, so the escape stays off and a later store through a pointer
 from memory keeps a position it could change, under the hypotheses of the
 count that the stack pointer after the call carries but not those of the
 positions.
-After an escape a store through an unknown pointer may reach any position
-and a load from memory may give a frame address. Before an escape a store
+After an escape a store through an unknown pointer may reach any position,
+a load from memory and the result of a call may give a frame address, and a
+load through such a value keeps only its site. Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
 the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
 starts with every register and position `TopF` and the escape on. The finally
@@ -1632,10 +1912,32 @@ body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
+Three known limits let the engine state a wrong value without a hypothesis
+that says so. All must be closed before a command relies on its values.
+
+- A write at a known position through an address that rests on a hypothesis,
+  such as an EBP that a call keeps under `AbiBodyUnderAbi`, lists that
+  hypothesis only in the positions that it overlaps. When the hypothesis is
+  false the write lands elsewhere, and a position it changed, read through an
+  address that does not rest on it (`[esp]` after a write to `[ebp-4]`),
+  keeps the old value and does not list the hypothesis.
+- A register that takes the bits of a frame address only through the flags or
+  through branches on them is not a frame address for the engine. With ECX a
+  frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated 32
+  times copy it to EAX, and the engine calls EAX no frame address. While the
+  frame has not escaped, a write through that register keeps the locals that
+  it changes, and a load through it is called no frame address even where the
+  local holds one.
+- `clzero` clears the aligned line of 64 bytes that holds its address. The
+  engine takes it for a write of the 64 bytes from the address on, so a
+  position of the line below the address keeps its old value.
+
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
-the RTL) and `NoAlias`, and `Solution::hypotheses` unites them over every
-point. A value made unknown keeps its hypotheses and takes those of the
+the RTL) and `NoAlias`. The convention (`AbiAssumed`) also supposes that a
+callee leaves the stack arguments it does not remove as they were.
+`Solution::hypotheses` unites the sets over every point. A value made
+unknown keeps its hypotheses and takes those of the
 operands that made it so, so every transfer is monotone with the hypotheses
 compared as sets. A call that may not return adds none; it marks the points
 reached only if it returns, whose reach depends on `Returns`. The result is
@@ -1649,8 +1951,13 @@ session before it runs and is bounded per analysis of a flow, both phases togeth
 searches, copies and rebuilds of the positions, proportional to their number, and
 recalibrated it), and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
-`CfgResource::Dataflow`. Each operation pays its weight, and each search, walk, copy or shift
-of the positions pays before it runs a bound on its work that the transfer computes in
+`CfgResource::Dataflow`. Besides their current buffers the sets count the table
+that the last growth of their index left behind, which also covers the buffer
+that the last growth of their list left. The sets are compared with the ceiling
+only when the entry state of a successor changes. Sets made after the last such
+change are never compared, so a flow can end `exact` while holding more than its
+ceiling. Each operation pays its weight, and each search, walk,
+copy or shift of the positions pays before it runs a bound on its work that the transfer computes in
 constant time, one unit per key or listed position, as does the copy of the entry state of a
 block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
 span, turn the search of a key into one read. The flow builds them at once for a span of at
@@ -1733,7 +2040,13 @@ blocks of its points. A
 quota that refused the effect of one of the calls of a function, before its
 target or while reading its body, makes every answer of the function
 `Incomplete`, since with more budget the call could have another effect. So a
-`Proven` answer never changes with the budget.
+`Proven` answer never changes with the budget. The answers of a function are
+formed before the proof of the registers that its body keeps, which serves
+only later callers, so for a function asked alone a larger limit on the work
+never turns a `Proven` answer into `Incomplete`. A larger limit on the memory
+may, in a range above the smallest limit that answers. In a query of several functions, one that a
+small limit refuses leaves its work to the next ones, and a larger limit may
+answer it and refuse them.
 
 The queries are deduplicated, sorted by function and by the address of the
 point, and asked in batches of `VALUE_BATCH` (128). The sorts and the linear

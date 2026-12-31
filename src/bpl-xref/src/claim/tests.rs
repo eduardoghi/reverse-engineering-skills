@@ -101,6 +101,7 @@ fn evidence(va: u64, candidates: &[Candidate], cut: bool) -> Evidence<'_> {
         place: CODE,
         refused: None,
         cut,
+        relocated: true,
         candidates,
     }
 }
@@ -112,6 +113,15 @@ fn decide_at(va: u64, candidates: &[Candidate], cut: bool) -> AddressClaim {
 
 fn claim(candidates: &[Candidate], cut: bool) -> AddressClaim {
     decide_at(SITE, candidates, cut)
+}
+
+/// The site inside a table of `kind`.
+fn table(kind: DataKind) -> Says {
+    Says::Covered(Coverage::Data {
+        start: Va(SITE - 8 * (1 + kind as u64)),
+        len: 40,
+        kind,
+    })
 }
 
 /// The stub of a frame that starts at `handler`, as a flow sees it at the
@@ -775,6 +785,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
             place: data,
             refused: None,
             cut: false,
+            relocated: true,
             candidates: &[],
         },
         None,
@@ -788,6 +799,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
             place: CODE,
             refused: Some(cause),
             cut: false,
+            relocated: true,
             candidates: &[],
         },
         None,
@@ -843,10 +855,24 @@ fn spec_holds(candidate: &Candidate) -> bool {
     matches!(candidate.says, Says::Covered(_) | Says::Stub { .. })
 }
 
+/// Whether the reading rests on where a jump table ends, which only a
+/// relocated entry shows.
+fn spec_table_end(says: Says, relocated: bool) -> bool {
+    match says {
+        Says::Covered(Coverage::Data { kind, .. }) => match kind {
+            DataKind::AddressTable => !relocated,
+            DataKind::IndexTable => true,
+            DataKind::ExceptionTable => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether the documented rules make the owner exclusive. The strongest
 /// exact holder wins, every other candidate at least as strong excludes
-/// itself, and the window left no start out.
-fn spec_exclusive(all: &[Candidate], cut: bool) -> bool {
+/// itself, the window left no start out, and the reading of the winner does
+/// not rest on where a jump table ends.
+fn spec_exclusive(all: &[Candidate], cut: bool, relocated: bool) -> bool {
     let Some(top) = all
         .iter()
         .filter(|c| spec_exact(c) && spec_holds(c))
@@ -863,12 +889,14 @@ fn spec_exclusive(all: &[Candidate], cut: bool) -> bool {
         .iter()
         .filter(|c| c.start.va != winner.start.va && strength(c) >= top)
         .all(spec_excludes)
+        && !spec_table_end(winner.says, relocated)
 }
 
 /// Whether the documented rules drop the site. One exact reading inside an
 /// instruction or table, every other candidate the same exact reading or
-/// excluded, and the window left no start out.
-fn spec_omitted(all: &[Candidate], cut: bool) -> bool {
+/// excluded, the window left no start out, and the reading does not rest on
+/// where a jump table ends.
+fn spec_omitted(all: &[Candidate], cut: bool, relocated: bool) -> bool {
     let Some(inside) = all.iter().find_map(|c| match c.says {
         Says::Covered(at @ (Coverage::Inside { .. } | Coverage::Data { .. })) if spec_exact(c) => {
             Some(at)
@@ -880,6 +908,7 @@ fn spec_omitted(all: &[Candidate], cut: bool) -> bool {
     !cut && all
         .iter()
         .all(|c| (spec_exact(c) && c.says == Says::Covered(inside)) || spec_excludes(c))
+        && !spec_table_end(Says::Covered(inside), relocated)
 }
 
 /// Over generated combinations, the claims agree with an oracle written
@@ -920,6 +949,9 @@ fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
         stub(SITE, StubStart::Undecoded(CfgResource::Redecode)),
         stub(SITE - 5, StubStart::NotStart),
         Says::Exhausted(CfgResource::Redecode),
+        table(DataKind::AddressTable),
+        table(DataKind::IndexTable),
+        table(DataKind::ExceptionTable),
     ];
     let invalid = |start: u64, bits: u8, says: Says| {
         let flow = via(
@@ -938,7 +970,8 @@ fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
     let strengths = [WEAK, MEDIUM, STRONG];
     let (mut exclusive, mut reached, mut confirmed, mut omitted, mut by_stub) = (0, 0, 0, 0, 0);
     let (mut operands, mut kept_by_open) = (0, 0);
-    for _ in 0..60_000 {
+    let (mut owners_in_table, mut sites_in_table) = (0, 0);
+    for _ in 0..120_000 {
         let count = next(5) as usize;
         let all: Vec<Candidate> = (0..count)
             .map(|slot| {
@@ -968,7 +1001,12 @@ fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
             })
             .collect();
         let cut = next(3) == 0;
-        let both = claim(&all, cut);
+        let relocated = next(2) == 0;
+        let evidence = Evidence {
+            relocated,
+            ..evidence(SITE, &all, cut)
+        };
+        let both = decide(&evidence, Some(TARGET));
         let find = |start: Va| all.iter().find(|c| c.start.va == start).unwrap();
         let any_refused = all.iter().any(|c| {
             matches!(
@@ -983,14 +1021,37 @@ fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
         assert_eq!(both.refusal.is_some(), any_refused, "{all:?}");
         assert_eq!(
             both.owner.is_exclusive(),
-            spec_exclusive(&all, cut),
-            "{all:?} {cut} {both:?}"
+            spec_exclusive(&all, cut, relocated),
+            "{all:?} {cut} {relocated} {both:?}"
         );
         assert_eq!(
             both.site.is_omitted(),
-            spec_omitted(&all, cut),
-            "{all:?} {cut} {both:?}"
+            spec_omitted(&all, cut, relocated),
+            "{all:?} {cut} {relocated} {both:?}"
         );
+        // The doubt about the table comes after every other one.
+        if matches!(
+            both.owner,
+            OwnerClaim::Reached {
+                gap: Gap::TableEnd { .. },
+                ..
+            }
+        ) {
+            assert!(!cut);
+            // No other start settles where the table ends.
+            assert_eq!(both.owner.exclusion_request(Va(SITE)), None);
+            owners_in_table += 1;
+        }
+        if let SiteClaim::Unverified(SiteDoubt::ProbablyInside {
+            within,
+            gap: Gap::TableEnd { .. },
+            ..
+        }) = both.site
+        {
+            assert!(!cut && spec_table_end(Says::Covered(within), relocated));
+            assert_eq!(both.site.exclusion_request(Va(SITE)), None);
+            sites_in_table += 1;
+        }
         if !both.site.is_omitted()
             && all
                 .iter()
@@ -1042,7 +1103,7 @@ fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
         }
         // The operand axis never drops, and confirms only an exact field
         // that encodes the target, with no exact reading against it.
-        let operand = decide_operand(&evidence(SITE, &all, cut), TARGET);
+        let operand = decide_operand(&evidence, TARGET);
         assert_eq!(operand.owner, both.owner);
         if let OperandClaim::Confirmed { start, len, by, .. } = operand.site {
             operands += 1;
@@ -1068,6 +1129,10 @@ fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
     assert!(
         operands > 500 && kept_by_open > 100,
         "{operands} {kept_by_open}"
+    );
+    assert!(
+        owners_in_table > 500 && sites_in_table > 100,
+        "{owners_in_table} {sites_in_table}"
     );
 }
 

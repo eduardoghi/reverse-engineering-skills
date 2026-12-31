@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/binfile"
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/fixtures"
 )
 
@@ -329,6 +330,20 @@ func TestInferredTextStart(t *testing.T) {
 	}
 	if r.TextStartAddr() == res.TextStartAddr() {
 		t.Errorf("the section start happens to equal runtime.text, so the test proves nothing")
+	}
+}
+
+func TestSymbolAndModuledataThatDisagree(t *testing.T) {
+	_, res := cgoFixture(t)
+	if !res.AddressesConfirmed() || res.Module == nil {
+		t.Fatal("the fixture has no confirmed addresses")
+	}
+	symbol := res.File.Symbols["runtime.text"]
+	symbol.VA = res.Module.Text + 0x40
+	res.File.Symbols = map[string]binfile.Symbol{"runtime.text": symbol}
+	res.resolveTextStart()
+	if res.AddressesConfirmed() || !strings.Contains(res.TextStart.Source, "moduledata.text contradicts") {
+		t.Errorf("text start %+v", res.TextStart)
 	}
 }
 

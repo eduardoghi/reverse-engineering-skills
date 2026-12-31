@@ -22,7 +22,9 @@
 //! its target or while reading its body, makes every answer of the function
 //! `Incomplete`, since with more budget that call could have another effect
 //! and the value another proof. So a `Proven` answer never changes with the
-//! budget.
+//! budget. The answers of a function are formed before the proof of the
+//! registers that its body keeps, which serves only later callers, so that
+//! proof never takes the work that they need.
 //!
 //! A stack position is read during the replay of its point, a position of
 //! the frame only where EBP is `Entry(ESP, c)` there, and its answer then
@@ -381,7 +383,7 @@ fn answer(
         }
         let resolve = Presenter::new(tables, flow, solution);
         let work = cfg.session_work();
-        let formed = points_into(queries, buffers, &resolve, solution, cfg, out);
+        let formed = points_into(queries, Placed::of(buffers), &resolve, solution, cfg, out);
         session.stats.answer_work += cfg.session_work() - work;
         return match formed? {
             Ok(()) => Ok(None),
@@ -494,29 +496,33 @@ fn answer(
     }
 
     let (work, redecode) = (cfg.session_work(), cfg.redecode_work());
-    let analysed = analyse(session, image, flow, cfg, buffers);
-    session.stats.analysis_work += cfg.session_work() - work;
+    let mut answer_work = 0;
+    let analysed = analyse(
+        session,
+        image,
+        flow,
+        cfg,
+        buffers,
+        |cfg, placed, solution| {
+            let work = cfg.session_work();
+            let resolve = Presenter::new(tables, flow, solution);
+            let formed = points_into(queries, placed, &resolve, solution, cfg, out);
+            answer_work = cfg.session_work() - work;
+            formed
+        },
+    );
+    session.stats.analysis_work += cfg.session_work() - work - answer_work;
+    session.stats.answer_work += answer_work;
     session.stats.analysis_redecode += cfg.redecode_work() - redecode;
-    // The answers are formed before the solution goes to the cache, which
-    // may drop it.
-    let work = cfg.session_work();
-    let (verdict, kept) = match analysed {
-        Ok(Ok(solution)) => {
-            let resolve = Presenter::new(tables, flow, &solution);
-            let formed = points_into(queries, buffers, &resolve, &solution, cfg, out);
-            let verdict = formed.map(|formed| {
-                formed.map_err(|exhaustion| Failed::Refused(exhaustion, Phase::Answers))
-            });
-            (verdict, cache.keep_fact(cfg, solution))
-        }
-        Ok(Err(failed)) => (Ok(Err(failed)), false),
-        Err(error) => (Err(error), false),
-    };
-    session.stats.answer_work += cfg.session_work() - work;
     session.stats.analyses += 1;
-    session.stats.facts_kept += u64::from(kept);
-    match verdict? {
-        Ok(()) => Ok(None),
+    match analysed? {
+        Ok((solution, formed)) => {
+            session.stats.facts_kept += u64::from(cache.keep_fact(cfg, solution));
+            match formed {
+                Ok(()) => Ok(None),
+                Err(exhaustion) => refuse(out, exhaustion, Phase::Answers),
+            }
+        }
         Err(Failed::Degraded(cause)) => {
             all(out, Evidence::Degraded(cause));
             Ok(None)
@@ -525,6 +531,10 @@ fn answer(
     }
 }
 
+/// Whether the answers of a function were formed, or the quota that refused
+/// all of them.
+type Formed = Result<(), Exhaustion>;
+
 /// Why an analysis gives no solution.
 pub(crate) enum Failed {
     Degraded(DegradeCause),
@@ -532,16 +542,21 @@ pub(crate) enum Failed {
 }
 
 /// The dataflow of the exact `flow`, with the states at the points of
-/// `buffers` and the body of the function, which the effects keep. The
-/// solution, or why there is none. The merge pays for every instruction of
-/// the flow before the analysis, which decodes each once.
+/// `buffers`, what `form` makes of them, and the body of the function, which
+/// the effects keep. The solution with what `form` gives, or why there is
+/// none. The merge pays for every instruction of the flow before the
+/// analysis, which decodes each once. The proof of the registers that the
+/// body keeps, which serves only later callers, is paid after `form`, so it
+/// never takes what the answers of this function need, and is not made when
+/// a quota refused them.
 pub(crate) fn analyse(
     session: &mut ValueSession,
     image: &PeView<'_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     buffers: &mut Buffers,
-) -> Result<Result<Solution, Failed>, CfgError> {
+    form: impl FnOnce(&mut CfgBudget<'_>, Placed<'_>, &Solution) -> Result<Formed, CfgError>,
+) -> Result<Result<(Solution, Formed), Failed>, CfgError> {
     let Buffers {
         vas,
         located,
@@ -575,7 +590,7 @@ pub(crate) fn analyse(
         flow,
         OPTIONS,
         &mut observer,
-        |budget, program, solution, observer| {
+        |budget, program, solution, observer| -> Result<Result<Formed, Exhaustion>, CfgError> {
             observer.replayed = true;
             let mut reads = Reads {
                 wanted: wanted.as_slice(),
@@ -591,10 +606,20 @@ pub(crate) fn analyse(
                 scratch,
                 &mut reads,
             );
-            if replayed.is_ok() && observer.reader.needs_dataflow() {
+            if let Err(exhaustion) = replayed {
+                return Ok(Err(exhaustion));
+            }
+            let placed = Placed {
+                vas,
+                located: observer.finder.located(),
+                states,
+                reads: reads.reads,
+            };
+            let formed = form(budget, placed, solution)?;
+            if formed.is_ok() && observer.reader.needs_dataflow() {
                 observer.proof = dataflow::kept_in_program(budget, flow, program, solution);
             }
-            replayed
+            Ok(Ok(formed))
         },
     );
     // The body is read when the analysis decoded every block, whatever it
@@ -636,8 +661,10 @@ pub(crate) fn analyse(
         }
     }
     Ok(match analysed? {
-        (DataflowResult::Exact(solution), Some(Ok(()))) => Ok(solution),
-        (DataflowResult::Exact(_), Some(Err(exhaustion))) => Err(refused(exhaustion)),
+        (DataflowResult::Exact(solution), Some(formed)) => match formed? {
+            Ok(formed) => Ok((solution, formed)),
+            Err(exhaustion) => Err(refused(exhaustion)),
+        },
         (DataflowResult::Exact(_), None) => {
             return Err(CfgError::Internal("an exact result without its points"));
         }
@@ -878,23 +905,42 @@ fn found_at(
 /// a set, paid before they are read.
 const PART_WORK: u64 = SET_ATOMS as u64;
 
+/// The points of a function once replayed, by the fields of [`Buffers`].
+#[derive(Clone, Copy)]
+pub(crate) struct Placed<'b> {
+    vas: &'b [Va],
+    located: &'b [Located],
+    states: &'b [Option<points::PointStates>],
+    reads: &'b [Read],
+}
+
+impl<'b> Placed<'b> {
+    fn of(buffers: &'b Buffers) -> Self {
+        Self {
+            vas: &buffers.vas,
+            located: &buffers.located,
+            states: &buffers.states,
+            reads: &buffers.reads,
+        }
+    }
+}
+
 /// The answers of `queries` from the states at the located points and the
 /// positions read there, each paid before it is formed. A refusal takes
 /// back the answers of the function already formed.
 fn points_into(
     queries: &[ValueQuery],
-    points: &Buffers,
+    points: Placed<'_>,
     resolve: &Presenter<'_, '_>,
     solution: &Solution,
     cfg: &mut CfgBudget<'_>,
     out: &mut Vec<ValueAnswer>,
-) -> Result<Result<(), Exhaustion>, CfgError> {
-    let Buffers {
+) -> Result<Formed, CfgError> {
+    let Placed {
         vas,
         located,
         states,
         reads,
-        ..
     } = points;
     let start = out.len();
     let mut next_read = 0usize;

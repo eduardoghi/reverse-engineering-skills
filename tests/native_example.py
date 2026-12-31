@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
@@ -119,6 +120,9 @@ class SuiteTests(ExampleTests):
 class LauncherTests(ExampleTests):
     """The launcher of the example, a shell script or, on Windows, a .cmd file."""
 
+    # What a launcher keeps after reading an executable, for the tests of the ones that it must not find.
+    STARTS = {"start": "\x7fELF", "native_start": "MZ"}
+
     def setUp(self):
         self.launcher = self.root / "bin" / (f"{TOOL}.cmd" if os.name == "nt" else TOOL)
 
@@ -151,12 +155,20 @@ class LauncherTests(ExampleTests):
         names = ("tool", "default", "backend", "bin", "native", "source", "python", "suffix", "machine", "target", "exe",
                  "native_tool", "native_default", "native_backend", "native_bin", "native_exe", "native_python",
                  "native_program", "native_script", "refusal", "released", "reference", "build", "missing", "said",
-                 "once", "user", "native_once")
+                 "once", "user", "native_once", *self.STARTS)
         env = {name: "wrong" for name in names} | {"CDPATH": str(self.root)}
         self.assertEqual(self.launch("one", **env), (0, "one\n", ""))
         status, _, text = self.launch(EXAMPLE_TOOL_BACKEND="wrong")
         self.assertEqual(status, 127)
         self.assertIn("has to be rust or python", text)
+
+    def test_only_the_launcher_says_rust_or_python(self):
+        self.fall_back()
+        for command in self.shells():
+            with self.subTest(command=command):
+                status, out, text = self.launch("one", command=command, EXAMPLE_TOOL_BACKEND="rust-or-python")
+                self.assertEqual((status, out), (127, ""))
+                self.assertIn("has to be rust or python", text)
 
     def test_python_runs_when_asked_for(self):
         # Only the Python version takes an abbreviated option.
@@ -181,12 +193,20 @@ class LauncherTests(ExampleTests):
 
     def test_a_missing_executable_is_an_error_when_nothing_replaces_it(self):
         self.hide(self.executable)
-        missing = self.launch("one")
+        missing = self.launch("one", **self.STARTS)
         self.assertEqual(missing[:2], (127, ""))
-        self.assertIn(f"{TOOL}: there is no executable for ", missing[2])
-        self.assertIn("build.py", missing[2])
+        self.assertRegex(missing[2], f"^{TOOL}: there is no working executable for [^\n]+build.py[^\n]+[.]"
+                                     " To run the Python version, set EXAMPLE_TOOL_BACKEND=python\n$")
         self.fall_back()
         self.assertEqual(self.launch("one", EXAMPLE_TOOL_BACKEND="rust"), missing)
+
+    def test_a_tool_without_a_python_version_does_not_offer_it(self):
+        self.hide(self.executable)
+        self.hide(self.root / "src" / TOOL / "reference" / TOOL)
+        status, out, text = self.launch("one")
+        self.assertEqual((status, out), (127, ""))
+        self.assertIn("build.py", text)
+        self.assertNotIn("_BACKEND", text)
 
     def test_an_installed_executable_that_is_gone_is_said_in_every_call(self):
         place = self.fall_back()
@@ -194,13 +214,69 @@ class LauncherTests(ExampleTests):
         release.write_bytes(b"{}\n")
         self.addCleanup(release.unlink)
         self.assertEqual(self.launch("one"), (0, "one\n", ""))
-        self.change(self.executable, b"")
+        self.change(self.executable, b"\n")
         self.in_python(place, said=1)
         self.hide(self.executable)
         self.assertIn(f"{TOOL}: the executable for ", self.in_python(place, said=1))
         self.in_python(place, said=1)
+        status, out, text = self.launch("one", EXAMPLE_TOOL_BACKEND="rust")
+        self.assertEqual((status, out), (127, ""))
+        self.assertIn("missing or damaged. Install the plugin again. To run the Python version, set ", text)
         self.in_python(place, said=0, EXAMPLE_TOOL_BACKEND="python")
         self.assertEqual(list(place.iterdir()), [])
+
+    def shells(self):
+        """The launcher, as each shell of this system runs it."""
+        if os.name == "nt":
+            bash = Path(os.environ["ProgramFiles"], "Git", "bin", "bash.exe")
+            return [[self.launcher], [bash, (self.root / "bin" / TOOL).as_posix()]]
+        return [[*shell, self.launcher] for shell in self.SHELLS]
+
+    def test_a_file_that_is_not_an_executable_is_not_a_success(self):
+        """A shell takes it for a script, and one of blank lines or zeros can end with 0."""
+        whole = self.executable.read_bytes()
+        for content in (b"", b"\n", b" \n\n", b"# nothing\n", bytes(4096), bytes(64) + b"\n", b"\n" + whole[1:],
+                        bytes(4096) + whole[4096:], b'"&echo planted\r\n'):
+            self.change(self.executable, content)
+            for command in self.shells():
+                with self.subTest(content[:20], command=command):
+                    status, out, text = self.launch("one", command=command, **self.STARTS)
+                    self.assertEqual((status, out), (127, ""), text)
+                    self.assertIn(f"{TOOL}: there is no working executable for ", text)
+
+    def test_an_executable_without_permission_to_read_still_runs(self):
+        if os.name == "nt":
+            icacls, everyone = ["icacls", self.executable], "*S-1-1-0"
+            subprocess.run([*icacls, "/deny", f"{everyone}:(RD)"], check=True, capture_output=True)
+            self.addCleanup(subprocess.run, [*icacls, "/remove:d", everyone], check=True, capture_output=True)
+        else:
+            self.addCleanup(self.executable.chmod, self.executable.stat().st_mode)
+            self.executable.chmod(0o111)
+        for command in self.shells():
+            with self.subTest(command=command):
+                self.assertEqual(self.launch("one", command=command), (0, "one\n", ""))
+                self.assertIn("usage: ", self.launch("--stat", "7", command=command)[2])
+
+    def test_a_directory_is_not_an_executable(self):
+        self.hide(self.executable)
+        self.executable.mkdir()
+        self.addCleanup(self.executable.rmdir)
+        for command in self.shells():
+            with self.subTest(command=command):
+                status, out, text = self.launch("one", command=command)
+                self.assertEqual((status, out), (127, ""))
+                self.assertIn(f"{TOOL}: there is no working executable for ", text)
+
+    def test_an_executable_that_the_system_cannot_start_is_an_error(self):
+        self.fall_back()
+        # On Windows cmd would wait on a message box for a longer piece.
+        self.change(self.executable, self.executable.read_bytes()[:64])
+        for command in self.shells():
+            with self.subTest(command=command):
+                status, out, text = self.launch("one", command=command)
+                self.assertNotEqual(status, 0, text)
+                self.assertEqual(out, "")
+                self.assertNotIn("Python version", text)
 
     def test_a_copy_that_is_not_a_release_says_it_once(self):
         # As a plugin that was installed from the repository, which has no .git.
@@ -234,7 +310,7 @@ class LauncherTests(ExampleTests):
                 os.symlink(shutil.which("uname"), Path(directory, "uname"))
             status, out, text = self.launch("one", PATH=path)
         self.assertEqual((status, out), (127, ""))
-        self.assertRegex(text, "there is no executable for .* is not on PATH")
+        self.assertRegex(text, "there is no working executable for .* is not on PATH")
 
     def test_an_executable_of_another_source_is_refused_in_a_clone(self):
         self.change(self.root / "src" / "native" / "common" / "text.rs", b"changed")
@@ -287,7 +363,7 @@ class LauncherTests(ExampleTests):
                     with self.subTest(shell, system=name):
                         place, options = self.fall_back(), {"command": [*shell, self.launcher], "PATH": self.system(name)}
                         text = self.in_python(place, said=1, **options)
-                        self.assertIn(f"{TOOL}: there is no executable for {name}, so", text)
+                        self.assertIn(f"{TOOL}: there is no working executable for {name}, so", text)
                         # build.py has no name for the last one.
                         self.assertEqual("build.py" in text, not name.startswith("FreeBSD"), text)
                         self.in_python(place, said=0, **options)
@@ -329,13 +405,27 @@ class LauncherTests(ExampleTests):
                         found = self.launch("one", command=command, cwd=cwd, PATH=path + os.environ["PATH"])
                         self.assertEqual(found, (0, "one\n", ""))
 
-        def test_an_empty_executable_is_not_a_success(self):
-            self.change(self.executable, b"")
-            self.assertEqual(self.launch("one")[:2], (127, ""))
+        def test_a_file_without_permission_to_run_is_refused(self):
+            self.addCleanup(self.executable.chmod, self.executable.stat().st_mode)
+            self.executable.chmod(0o644)
+            status, out, text = self.launch("one")
+            self.assertEqual((status, out), (127, ""))
+            self.assertIn("there is no working executable for ", text)
+
+        def test_an_executable_for_macos_is_left_to_the_system(self):
+            executable = self.root / "bin" / "native" / "darwin-arm64" / TOOL
+            executable.parent.mkdir()
+            self.addCleanup(shutil.rmtree, executable.parent)
+            executable.write_bytes(bytes.fromhex("cffaedfe 0c000001 00000000 02000000") + bytes(100))
+            executable.chmod(0o755)
+            path = self.system("Darwin arm64")
+            self.assertNotIn("there is no working executable", self.launch("one", PATH=path)[2])
+            executable.write_bytes(b"\n")
+            self.assertEqual(self.launch("one", PATH=path)[:2], (127, ""))
 
         def test_the_executable_takes_the_place_of_the_shell(self):
-            self.change(self.executable, b'#!/bin/sh\necho "$$"\n')
-            with subprocess.Popen([self.launcher], stdout=subprocess.PIPE, encoding="utf-8") as process:
+            self.change(self.executable, Path(shutil.which("sh")).read_bytes())
+            with subprocess.Popen([self.launcher, "-c", "echo $$"], stdout=subprocess.PIPE, encoding="utf-8") as process:
                 self.assertEqual(process.communicate(timeout=60)[0], f"{process.pid}\n")
 
     if os.name == "nt":
@@ -358,6 +448,19 @@ class LauncherTests(ExampleTests):
                                             env={**os.environ, "EXAMPLE_TOOL_BACKEND": backend})
                     self.assertEqual(result.stdout.split(), expected.split(), result.stderr)
 
+        def test_a_batch_file_sees_the_status(self):
+            path = f"{self.launcher.parent}{os.pathsep}{os.environ['PATH']}"
+            with tempfile.TemporaryDirectory() as directory:
+                script = Path(directory, "caller.bat")
+                for arguments, backend, expected in (("--status 7 one", "", 7), ("one", "", 0), ("--status 2 one", "python", 2),
+                                                     ("one", "wrong", 127)):
+                    call = f"call {TOOL} {arguments} >nul 2>nul"
+                    script.write_text(f"@echo off\n{call}\necho %ERRORLEVEL%\n{call} && echo worked || echo failed\n")
+                    with self.subTest(arguments, backend=backend):
+                        result = subprocess.run(["cmd", "/d", "/c", script], capture_output=True, encoding="utf-8", timeout=60,
+                                                env={**os.environ, "PATH": path, "EXAMPLE_TOOL_BACKEND": backend})
+                        self.assertEqual(result.stdout.split(), [str(expected), "failed" if expected else "worked"], result.stderr)
+
         def test_the_current_directory_is_not_searched(self):
             """Its files can come with what is being analyzed."""
             self.clone()
@@ -369,10 +472,40 @@ class LauncherTests(ExampleTests):
                 (place / "work" / "python.exe").write_bytes(b"planted")
                 path = f"{self.launcher.parent}{os.pathsep}{os.environ['PATH']}"
                 for name in (TOOL, f'"{TOOL}"', f'"{self.launcher}"'):
-                    with self.subTest(name):
-                        result = subprocess.run(f'cmd /d /s /c "{name} one"', capture_output=True, encoding="utf-8",
-                                                cwd=place / "work", env={**os.environ, "PATH": path}, timeout=60)
-                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
+                    for first in ("", ";", ".;", "..\\work;"):  # an empty entry of PATH is the current directory too
+                        with self.subTest(name, first=first):
+                            result = subprocess.run(f'cmd /d /s /c "{name} one"', capture_output=True, encoding="utf-8",
+                                                    cwd=place / "work", env={**os.environ, "PATH": first + path}, timeout=60)
+                            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
+
+        def test_the_python_of_path(self):
+            """It can be in quotes, or a version of pyenv-win, whose python.bat must not run."""
+            with tempfile.TemporaryDirectory() as directory:
+                pyenv, wrong, batch = Path(directory, "a (b) & 1% !c!"), Path(directory, "wrong"), Path(directory, "batch")
+                shims, versions, bad = pyenv / "shims", pyenv / "versions", wrong / "versions" / "3.0"
+                venv.create(versions)
+                (versions / "Scripts").rename(versions / "3.1")  # python.exe finds pyvenv.cfg one level above it
+                for place in (shims, wrong / "shims", bad, batch):
+                    place.mkdir(parents=True)
+                    (place / "python.bat").write_bytes(b"@echo wrong\r\n")
+                (bad / "python.exe").write_bytes(b"MZ")
+                for place, installed in ((wrong, "3.0"), (pyenv, "3.1")):  # the first one that pyenv.vbs says isn't there
+                    (place / "libexec").mkdir()
+                    (place / "libexec" / "pyenv.vbs").write_text(
+                        f'If WScript.Arguments(0) = "vname" Then WScript.Echo "2.0" & vbCrLf & "{installed}"\n')
+                real, long = Path(sys.executable).parent, ";".join([directory + "x" * 90] * 100)
+                for path in ("", ";;", '"', directory, str(batch), f"{long};{directory}"):
+                    self.assertEqual(self.launch("one", PATH=path, EXAMPLE_TOOL_BACKEND="python"),
+                                     (127, "", f"{TOOL}: python.exe is not on PATH\n"))
+                for backend in ("python", ""):
+                    if not backend:
+                        self.clone()  # there the executable needs Python too
+                    for number, path in enumerate((f"{shims}", f"{shims};{bad}", f"{real};{wrong}\\shims", f"{batch};{real};{bad}",
+                                                   f'"{shims}";{bad}', f'"{real}";{bad}', f'{batch};"{shims}"',
+                                                   f"{long};{real};{bad}", ";".join(["C:\\x"] * 900 + [str(shims)]))):
+                        with self.subTest(number, backend=backend):
+                            self.assertEqual(self.launch("--status", "7", "one", "a b", PATH=path, EXAMPLE_TOOL_BACKEND=backend),
+                                             (7, "one\na b\n", ""))
 
 
 if __name__ == "__main__":

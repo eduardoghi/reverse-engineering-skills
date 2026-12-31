@@ -310,7 +310,7 @@ impl TableSet {
 
 /// Bound proven for one site.
 struct Bound {
-    /// Selector values `0..count` reach the jump.
+    /// Every selector value that reaches the jump is in `0..count`.
     count: u64,
     default_rva: u32,
     /// Index table address and the RVA of its displacement field.
@@ -448,6 +448,8 @@ impl Builder<'_, '_, '_> {
 
     /// Instructions that some kept instruction, structure or the entry
     /// reaches by a transfer, sorted. A bound chain must not contain them.
+    /// They include the targets of the jumps and calls that leave for another
+    /// function, when they lie between the instructions of the flow.
     fn incoming(
         &mut self,
         resolution: &Resolution,
@@ -459,13 +461,17 @@ impl Builder<'_, '_, '_> {
             push_accounted(&mut targets, target, builder.budget, &mut bytes)
         };
         let mut result = push(self, self.start_rva);
+        let within = self.start_rva..=resolution.keys.last().copied().unwrap_or(0);
         for index in 0..resolution.keys.len() {
             if result.is_err() {
                 break;
             }
-            if resolution.kept[index]
-                && let Some(target) = resolution.records[index].followed_branch()
-            {
+            if !resolution.kept[index] {
+                continue;
+            }
+            let record = &resolution.records[index];
+            let left_for = || record.left_for().filter(|target| within.contains(target));
+            if let Some(target) = record.followed_branch().or_else(left_for) {
                 result = push(self, target);
             }
         }
@@ -720,7 +726,7 @@ impl Builder<'_, '_, '_> {
                             table,
                             low_byte,
                         } => {
-                            if index_table.is_some() {
+                            if index_table.is_some() || narrow.is_some_and(is_high_byte) {
                                 return self.stopped(
                                     true, resolution, previous, needed, remaining, decoder,
                                 );
@@ -731,7 +737,16 @@ impl Builder<'_, '_, '_> {
                             needed = source;
                         }
                         Transfer::Mask(mask) => {
-                            if index_table.is_some() || narrow.is_some() {
+                            if index_table.is_some()
+                                || narrow.is_some()
+                                || !self.fills_mask(
+                                    resolution,
+                                    previous,
+                                    Masked::new(needed, mask),
+                                    remaining - 1,
+                                    decoder,
+                                )?
+                            {
                                 return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
                             }
                             return Ok(Ok(Bound {
@@ -773,15 +788,12 @@ impl Builder<'_, '_, '_> {
                             return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
                         }
                         let value = mask_to_width(value, compared);
-                        let mut count = if inclusive {
+                        let count = if inclusive {
                             u64::from(value) + 1
                         } else {
                             u64::from(value)
                         };
-                        if let Some(source) = narrow {
-                            count = count.min(1u64 << (source.size() * 8));
-                        }
-                        if low_byte_load && count > 256 {
+                        if width_bounds(count, compared, narrow) || (low_byte_load && count > 256) {
                             return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
                         }
                         return Ok(Ok(Bound {
@@ -802,6 +814,50 @@ impl Builder<'_, '_, '_> {
             }
         }
         Ok(Err(UnresolvedReason::JumpTableNoBound))
+    }
+
+    /// Whether every value that the mask at `from` admits may reach it. The
+    /// fallthrough chain above the mask, for at most `steps` kept
+    /// instructions, must lead to the entry of the flow, where a register
+    /// holds any value, with nothing on the way that may exclude one. A load
+    /// or a call on the way ends it, since the program may have tested the
+    /// value in memory or in the called function. One such path is enough,
+    /// since what another path brings to the mask is among the values that it
+    /// admits.
+    fn fills_mask(
+        &mut self,
+        resolution: &Resolution,
+        from: usize,
+        mut value: Masked,
+        steps: u32,
+        decoder: &mut Decoder<'_>,
+    ) -> Result<bool, CfgStop> {
+        let mut current = from;
+        for left in (0..=steps).rev() {
+            let current_rva = resolution.keys[current];
+            if current_rva == self.start_rva {
+                return Ok(value.is_cut(4));
+            }
+            if left == 0 {
+                break;
+            }
+            let Some(previous) = resolution.previous_kept(current) else {
+                break;
+            };
+            let previous_rva = resolution.keys[previous];
+            let record = resolution.records[previous];
+            if record.end(previous_rva) != current_rva || !record.falls_through() {
+                break;
+            }
+            let Some(instruction) = self.redecode(decoder, previous_rva)? else {
+                break;
+            };
+            if !value.step_above(&instruction) {
+                break;
+            }
+            current = previous;
+        }
+        Ok(false)
     }
 
     /// The reason of a chain that stopped at `from` without a bound. After
@@ -1091,6 +1147,104 @@ fn mask_to_width(value: u32, register: Register) -> u32 {
     }
 }
 
+/// Whether the zero extension that reads the selector from `narrow` keeps it
+/// from taking each of the `count` values that the comparison of `compared`
+/// admits, or is what limits it. The extension keeps the values of a 32-bit
+/// register only while they fit the low part that it reads, and never when it
+/// reads a high byte. A comparison of `narrow` itself with its largest value
+/// excludes none.
+fn width_bounds(count: u64, compared: Register, narrow: Option<Register>) -> bool {
+    narrow.is_some_and(|narrow| {
+        let values = 1u64 << (narrow.size() * 8);
+        if compared == narrow {
+            count == values
+        } else {
+            count > values || is_high_byte(narrow)
+        }
+    })
+}
+
+/// The value that `and register, 2^k-1` cuts, followed back from the mask.
+/// The mask bounds the selector, but its count is the size of a table only
+/// when every value that it admits may reach it, which a test before the mask
+/// or a value with less than `k` free bits prevents.
+struct Masked {
+    /// 32-bit register that holds the value.
+    register: Register,
+    /// How many of its low bits decide the masked value.
+    bits: u32,
+}
+
+impl Masked {
+    fn new(register: Register, mask: u32) -> Self {
+        Self {
+            register,
+            bits: mask.count_ones(),
+        }
+    }
+
+    /// Whether the mask cuts some bit of a value of `size` bytes in the
+    /// register. A mask that keeps the whole value is a zero extension, and
+    /// the width bounds it. The low bits of the stack pointer are not free.
+    fn is_cut(&self, size: usize) -> bool {
+        self.register != Register::ESP && (self.bits as usize) < size * 8
+    }
+
+    /// Steps back over `instruction`, which runs right before. False when it
+    /// may leave out some pattern of the bits that count.
+    fn step_above(&mut self, instruction: &Instruction) -> bool {
+        // `bound` traps when a value is out of the limits in memory, and a
+        // division when the quotient does not fit. The value may be a copy,
+        // so the registers that they read do not matter.
+        if instruction.flow != FlowControl::Next
+            || matches!(
+                instruction.mnemonic,
+                Mnemonic::Bound | Mnemonic::Div | Mnemonic::Idiv
+            )
+        {
+            return false;
+        }
+        if !instruction.access.write_gpr.contains(self.register) {
+            return true;
+        }
+        let operands = instruction.operands();
+        let destination = operands.first().map(|operand| operand.kind);
+        if destination != Some(OperandKind::Register(self.register)) {
+            return false;
+        }
+        match (
+            instruction.mnemonic,
+            operands.get(1).map(|operand| operand.kind),
+        ) {
+            (
+                Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx,
+                Some(OperandKind::Register(source)),
+            ) if source.is_gpr() && !is_high_byte(source) && self.is_cut(source.size()) => {
+                self.register = source.full_register32();
+            }
+            (Mnemonic::Lea, Some(OperandKind::Memory(memory)))
+                if memory.base.is_gpr32() && memory.index == Register::None =>
+            {
+                self.register = memory.base;
+            }
+            (Mnemonic::Shr | Mnemonic::Sar, Some(OperandKind::Immediate { value, .. })) => {
+                self.bits += value & 0x1f;
+            }
+            (Mnemonic::Add | Mnemonic::Sub, Some(OperandKind::Immediate { .. }))
+            | (Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Neg | Mnemonic::Not, None) => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn is_high_byte(register: Register) -> bool {
+    matches!(
+        register,
+        Register::AH | Register::CH | Register::DH | Register::BH
+    )
+}
+
 enum Transfer {
     /// `mov needed, source`, both 32-bit registers.
     Copy(Register),
@@ -1191,10 +1345,11 @@ fn index_load(memory: crate::x86::MemoryOperand, _low_byte: bool) -> Option<(Reg
 /// Bound of a jump table read from a straight run of instructions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RunBound {
-    /// Selector values `0..count` reach the jump.
+    /// Every selector value that reaches the jump is in `0..count`.
     pub count: u32,
-    /// Target of the bound check, 0 for a mask bound.
-    pub default_va: u32,
+    /// Target of the bound check, `None` for a mask. A mask is a bound only
+    /// where every value may reach it, which a run never shows.
+    pub default_va: Option<u32>,
     /// Address of the index table and of the displacement field that holds
     /// it.
     pub index: Option<(u32, u32)>,
@@ -1300,7 +1455,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                         table,
                         low_byte,
                     } => {
-                        if index_table.is_some() {
+                        if index_table.is_some() || narrow.is_some_and(is_high_byte) {
                             return Err(stopped(true, needed));
                         }
                         index_table = Some((table, current_va.saturating_sub(4)));
@@ -1314,7 +1469,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                         }
                         break RunBound {
                             count: mask.saturating_add(1),
-                            default_va: 0,
+                            default_va: None,
                             index: None,
                             chain: previous,
                             selector: needed,
@@ -1345,15 +1500,12 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                         return Err(UnresolvedReason::JumpTableAmbiguousBound);
                     }
                     let value = mask_to_width(value, compared);
-                    let mut count = if inclusive {
+                    let count = if inclusive {
                         u64::from(value) + 1
                     } else {
                         u64::from(value)
                     };
-                    if let Some(source) = narrow {
-                        count = count.min(1u64 << (source.size() * 8));
-                    }
-                    if low_byte_load && count > 256 {
+                    if width_bounds(count, compared, narrow) || (low_byte_load && count > 256) {
                         return Err(UnresolvedReason::JumpTableAmbiguousBound);
                     }
                     if count > u64::from(MAX_TABLE_ENTRIES) {
@@ -1361,7 +1513,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                     }
                     break RunBound {
                         count: count as u32,
-                        default_va: default_rva,
+                        default_va: Some(default_rva),
                         index: index_table,
                         chain: previous,
                         selector: compared,

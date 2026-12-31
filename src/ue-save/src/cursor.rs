@@ -10,6 +10,9 @@ const MAX_NAME: usize = 64 << 10;
 pub trait Data {
     /// The `n` bytes at `pos`, which the caller has checked against the end of the data.
     fn bytes(&mut self, pos: u64, n: usize) -> Result<&[u8]>;
+
+    /// Told of each text with UTF-16 that isn't valid, by where it starts.
+    fn replaced(&mut self, _at: u64) {}
 }
 
 /// Where the next value starts and where the data that holds it ends. A copy looks ahead.
@@ -99,17 +102,24 @@ impl Cursor {
         let Some(text) = raw.strip_suffix(terminator) else {
             return Err(malformed!("string at {at} has no terminator"));
         };
-        Ok(if wide {
-            let (units, _) = text.as_chunks();
-            char::decode_utf16(units.iter().map(|&unit| u16::from_le_bytes(unit)))
-                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect()
-        } else {
-            match str::from_utf8(text) {
+        if !wide {
+            return Ok(match str::from_utf8(text) {
                 Ok(ascii) if text.is_ascii() => ascii.to_owned(),
                 _ => text.iter().map(|&byte| char::from(byte)).collect(),
-            }
-        })
+            });
+        }
+        let mut valid = true;
+        let (units, _) = text.as_chunks();
+        let text = char::decode_utf16(units.iter().map(|&unit| u16::from_le_bytes(unit)))
+            .map(|c| {
+                valid &= c.is_ok();
+                c.unwrap_or(char::REPLACEMENT_CHARACTER)
+            })
+            .collect();
+        if !valid {
+            data.replaced(at);
+        }
+        Ok(text)
     }
 }
 

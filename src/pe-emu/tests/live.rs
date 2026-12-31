@@ -1554,15 +1554,19 @@ fn the_changes_have_a_limit_and_code_that_is_closed_is_told() {
         "its protection doesn't allow it",
     );
     assert_eq!(ask(&mut live, FIVE, &[]), 5);
-    let (status, out, _) = tool(&s, "diff", &[]);
+    let (status, out, err) = tool(&s, "diff", &[]);
     assert_eq!(
         (status, out),
         (
-            0,
+            1,
             format!(
                 "no code differs\n  not compared, the process doesn't let 0x1000 bytes at {code:#x} be read\n"
             )
         )
+    );
+    assert_eq!(
+        err,
+        "pe-emu: some of the code wasn't compared, the end of the list says what\n"
     );
 }
 

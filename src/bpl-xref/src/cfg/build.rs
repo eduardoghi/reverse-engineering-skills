@@ -103,6 +103,17 @@ impl Decoded {
         }
     }
 
+    /// Target of a direct jump or call that leaves for another function. The
+    /// start of that function may still be an instruction of this flow, which
+    /// the transfer then enters.
+    fn left_for(&self) -> Option<u32> {
+        if self.call == CallClass::Local || self.issue == Some(UnresolvedReason::TargetFunction) {
+            self.target
+        } else {
+            None
+        }
+    }
+
     /// Intraprocedural successors inside the span.
     fn successors(&self, start: u32, end_rva: u32) -> [Option<u32>; 2] {
         let next = self.end(start);

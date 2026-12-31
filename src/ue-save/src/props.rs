@@ -49,6 +49,7 @@ pub fn print(
         out: &mut *out,
         line: String::new(),
         unreadable: 0,
+        fields: 0,
     };
     let listed = listing.properties(&mut at, depth, 0, 0);
     let unreadable = listing.unreadable;
@@ -162,6 +163,15 @@ fn custom_block_follows(mut at: Cursor, data: &mut impl Data) -> Result<bool> {
     class_follows(at, data)
 }
 
+/// Whether a name and the type of a property start at `at`, which bytes that aren't a list don't
+/// have.
+fn tag_starts(mut at: Cursor, data: &mut impl Data) -> Result<bool> {
+    if tried(at.name(data))?.is_none() {
+        return Ok(false);
+    }
+    Ok(tried(at.name(data))?.is_some_and(|kind| kind.ends_with("Property")))
+}
+
 /// What the bytes of a value have besides what its own line shows.
 enum Inside {
     /// Bytes that aren't read, which the line gives the number of.
@@ -181,8 +191,10 @@ struct Listing<'a, D, W> {
     out: &'a mut Output<W>,
     /// The line being made, kept to use its memory again.
     line: String,
-    /// How many values the listing only marks.
+    /// How many times the listing only marks something as unreadable.
     unreadable: u64,
+    /// How many tags were read, which shows that some bytes are a property list.
+    fields: u64,
 }
 
 impl<D: Data, W: Write> Listing<'_, D, W> {
@@ -200,9 +212,18 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
             ));
         }
         while at.left() > 0 {
-            let Some(tag) = Tag::read(at, self.data, self.versions)? else {
+            let start = *at;
+            let tag = match Tag::read(at, self.data, self.versions) {
+                Err(error @ Error::Malformed(_)) => {
+                    self.fields += u64::from(tag_starts(start, self.data)?);
+                    return Err(error);
+                }
+                tag => tag?,
+            };
+            let Some(tag) = tag else {
                 return Ok(());
             };
+            self.fields += u64::from(tag.kind.ends_with("Property"));
             let pos = at.pos;
             at.skip(tag.size)?;
             let value = Cursor { pos, end: at.pos };
@@ -254,9 +275,15 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
             Inside::Nothing => "value",
             _ => "fields",
         };
+        let soft = matches!(inside, Inside::Fields(true) | Inside::Lists(_, true));
+        let fields = self.fields;
         let note = match self.inside(&mut at, inside, depth, indent, level) {
-            // Here Unreal says that it is a list, so this isn't a wrong guess by the name of the struct.
-            Err(Error::Malformed(reason)) if tag.binary == Some(false) => {
+            // Unreal writes some structs in its own way, which doesn't read as a list. It is damaged
+            // when the tag says that it is a list, or when one of its fields was read. The names in a soft
+            // path can look like a field.
+            Err(Error::Malformed(reason))
+                if tag.binary == Some(false) || self.fields > fields && !soft =>
+            {
                 self.unreadable += 1;
                 format!("(unreadable: {reason})")
             }
@@ -392,13 +419,11 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
                 // count larger than the bytes ends here instead of looping.
                 for item in 0..count {
                     if at.left() == 0 {
+                        self.unreadable += 1;
                         let short = format!(
-                            "the array declares {count} items but its bytes end after {item}"
+                            "(unreadable: the array declares {count} items but its bytes end after {item})"
                         );
-                        if self.versions.has_complete_types() {
-                            return Err(Error::Malformed(short));
-                        }
-                        return self.out.line(indent + 1, &format!("({short})"));
+                        return self.out.line(indent + 1, &short);
                     }
                     self.line.clear();
                     push!(self.line, "[{item}]");

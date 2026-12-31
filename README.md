@@ -37,9 +37,12 @@ and game files. New skills get added as they're needed.
 
 - `bin/gem-log.c` is an `LD_PRELOAD` library for the `native-memory-tracing` skill that records the size and
   stack of each i915 buffer a program creates.
+- `bin/ue-export.cs` is the source of `ue-export`, a program over CUE4Parse for the `unreal-engine` skill that
+  lists the files in the paks of a game and exports them as JSON or as their bytes. The skill says how to build it.
 - `bin/java-decompile`: wrapper around Vineflower used by the `java-decompile` skill. It refuses a JAR or ZIP
-  with entry names that Vineflower could write outside of the output folder. Run it with `--help` for the
-  options.
+  with entry names that Vineflower could write outside of the output folder. It exits with 1 when the sources
+  are written but methods or classes are missing or marked as wrong. Run it with `--help` for the options and
+  exit statuses.
 - `bin/bpl-xref`: cross-references for 32-bit PE files, used by the `delphi-bpl` skill. Finds the code
   that uses a string literal or a resourcestring (`str`), the calls and pointers to an address
   (`calls`), prints rizin flags that name import thunks and string literals in the disassembly
@@ -76,14 +79,15 @@ and game files. New skills get added as they're needed.
   written in Rust, so build it once as described under Setup.
 - `bin/kismet-trace`: reads Unreal Engine blueprint bytecode from a CUE4Parse JSON export. Prints the
   functions as pseudocode with the start of each event marked (`list`), lists the events (`events`)
-  and follows one event through the jumps of the ubergraph, branch by branch (`follow`).
+  and follows one event through the jumps of the ubergraph, branch by branch (`follow`). It exits with
+  status 1 when something asked for couldn't be read.
 - `bin/ue-locres`: prints the strings of an Unreal Engine `.locres` file, any format version, and
   filters them by key or text. It exits with 1, after printing everything, when entries or their texts are
   missing from what the file has. It is written in Rust, and a version in Python runs where there is no
   executable, as described under Setup.
 - `bin/ue-save`: reads Unreal Engine save files (GVAS), also inside Unreal's compressed chunk format
   with zlib or Oodle, and lists the header and the properties with their values (`props`) or writes
-  the plain GVAS (`unpack`).
+  the plain GVAS (`unpack`). `props` exits with status 1 when it has to mark something as unreadable.
 - `bin/inno-unpack` reads Inno Setup 5.5.7 Unicode installers and formats from 6.0 to 7.1 without running them.
   Prints the format and how the data is stored (`info`), the files with size and hash (`list`), what the
   installer does besides copying files (`actions`), the names and strings in the compiled `[Code]`
@@ -91,7 +95,10 @@ and game files. New skills get added as they're needed.
   setup engine with the call filter undone (`engine`), and extracts the embedded files and verifies their
   hashes when supported (`extract`). `--password` decrypts formats from 6.4 on, including `Encryption=full`.
   A modified build is reported as such, and the fork of 6.4.2 that uses XXH32 is read in full. Use innoextract
-  for other formats older than 6.0 and for ARC4 encryption before 6.4.
+  for other formats older than 6.0 and for ARC4 encryption before 6.4. It exits with status 1 when `extract`
+  leaves out a file or can't check it and when nothing matches `--only`, and with status 2 when a part of the
+  installer can't be read, after showing or writing the rest. With status 0, a line in stderr says what isn't in
+  the output, such as files that Setup downloads or a program added after the end of the installer.
 - `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
@@ -99,39 +106,70 @@ and game files. New skills get added as they're needed.
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
   disassembles the bytecode (`disasm`), and writes archive files (`extract`). It reads the archive that an
   official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
-  a given offset. `extract` also exits with 2 when it had to write a file as stored, after writing all of them.
+  a given offset. Each command also exits with 2 when its output lacks something, such as a file that had to
+  be written as stored or an instruction that it couldn't read, after giving all the rest.
+  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,
   dependencies and build settings (`info`), every function of the Go function table with its
   addresses, bounds, package, file and line (`funcs`, also as JSON), and names for
   `ghidra_scripts/ApplyNames.java` at the addresses Ghidra uses (`names`), which it refuses to write
-  when they rest on an inferred text start unless told to. Reads, records, scans and output are
+  when they rest on an inferred text start unless told to. It exits with 3 when a part of the metadata
+  can't be read or the function table counts another number of functions than the program, after
+  writing what it read. Reads, records, scans and output are
   metered against budgets proportional to the size of the file, including what the standard library
-  parsers read, as the `golang-reverse` skill details. It is written in Go, so build
-  it once as described under Setup. `bin/go-inspect` runs that executable and never builds or
-  downloads anything.
+  parsers read, as the `golang-reverse` skill details. The installed plugin has it built for Linux and
+  Windows on x86-64. In a clone of the development repository, and in any copy on macOS or ARM, build it
+  as described under Setup. `bin/go-inspect` runs that executable and never builds or downloads anything.
 
 The Python scripts other than `bpl-xref` write UTF-8 on every system, unless `PYTHONIOENCODING` asks for
 another encoding, and exit with status 141 when the reader of the output, such as `head`, stops early.
 
 ## Setup
 
+There are two repositories:
+
+- [reverse-engineering-skills](https://github.com/eduardoghi/reverse-engineering-skills) is where the
+  development happens. It has the source, the tests, the issues and the pull requests, and no executables.
+- [reverse-engineering-skills-dist](https://github.com/eduardoghi/reverse-engineering-skills-dist) only holds the
+  releases. Each one has the plugin as it was in a commit of the development repository, plus the executables of
+  `go-inspect` for Linux and Windows on x86-64. Nothing is developed there.
+
+Install the plugin from the release repository, as below. A copy that was installed from the address of the
+development repository still works and gets the same releases with the same update commands, so there is no need to
+install it again. A change in development reaches an installed plugin only with the next release.
+
+In Codex, a copy from before the first release can be in a directory named after its version, such as `0.1.0`. The
+update moves it to one named `local`, so a `PATH` with the old directory has to be changed that one time.
+
+The oldest versions that installing from the release repository was tried with are Claude Code 2.1.223 and Codex
+0.131.0. From the address of the development repository, a Claude Code older than 2.1.288 with a Git older than 2.39
+can install the plugin incompletely, so update one of them or change to the release repository.
+
 ### Codex
 
-Add the GitHub marketplace and install the plugin from a terminal:
+Add the marketplace and install the plugin from a terminal:
 
 ```sh
-codex plugin marketplace add eduardoghi/reverse-engineering-skills
-codex plugin add reverse-engineering-skills@reverse-engineering-skills --json
+codex plugin marketplace add eduardoghi/reverse-engineering-skills-dist --sparse .claude-plugin --sparse plugin
+codex plugin add reverse-engineering-skills@reverse-engineering-skills
 ```
 
-To install from an existing clone, run `codex plugin marketplace add .` from the repository root
-in place of the first command.
+With `--sparse`, Codex takes only those two folders, which have the current release. Without it, it also
+downloads every earlier release.
+
+To update, run `codex plugin marketplace upgrade` and start a new session. An update that fails, or whose
+session ends in the middle of it, can leave Codex on the old version while it says that the marketplace is up
+to date. Run `codex plugin add reverse-engineering-skills@reverse-engineering-skills` again then.
+
+From an existing clone, `codex plugin marketplace add .` in the repository root takes the place of the first
+command, and installs the release that the `.claude-plugin/marketplace.json` of the clone names. `marketplace upgrade`
+doesn't update it, so after `git pull` run the `codex plugin add` command again.
 
 For skills that invoke the helper scripts by name, add the plugin's `bin/` directory to `PATH`.
-Replace the example path with the `installedPath` from the install command, or with the path to
-your clone. Set `PATH` before starting Codex from that terminal:
+Replace the example path with the `installedPath` that `codex plugin add` prints with `--json`, or
+with the path to your clone. Set `PATH` before starting Codex from that terminal:
 
 ```sh
 export PATH="/path/to/reverse-engineering-skills/bin:$PATH"
@@ -150,8 +188,14 @@ In a new Codex session, type `$` to select a skill such as `reverse-engineering-
 ### go-inspect
 
 `go-inspect` is a compiled program. Its source is in `src/go-inspect`, a Go module that uses only the
-standard library and pins its toolchain in `go.mod`. Build it once after installing or updating the
-plugin, with Go 1.21 or later on `PATH`:
+standard library and pins its toolchain in `go.mod`. The installed plugin has it built for Linux and
+Windows on x86-64, with nothing else to do. Build it, with Go 1.21 or later on `PATH`, in these cases:
+
+- in a clone of the development repository, once and again after `go-inspect` changes
+- in any copy on macOS or ARM, after installing the plugin and after each update
+
+Without the executable, `go-inspect` prints this command with the full path of the installed copy. On Windows, use
+`python` in place of `python3`:
 
 ```sh
 python3 src/go-inspect/build.py
@@ -212,17 +256,18 @@ isn't 0. With `UE_LOCRES_BACKEND=python` in the environment the version in Pytho
 
 ### Claude Code
 
-Install it as a plugin, inside Claude Code 2.1.275 or later:
+Add the marketplace and install the plugin from a terminal:
 
-```text
-/plugin install reverse-engineering-skills --marketplace eduardoghi/reverse-engineering-skills
+```sh
+claude plugin marketplace add eduardoghi/reverse-engineering-skills-dist
+claude plugin install reverse-engineering-skills@reverse-engineering-skills
 ```
 
-On older versions, add the marketplace first:
+To update, run these two, then restart Claude Code or run `/reload-plugins` in it:
 
-```text
-/plugin marketplace add eduardoghi/reverse-engineering-skills
-/plugin install reverse-engineering-skills@reverse-engineering-skills
+```sh
+claude plugin marketplace update reverse-engineering-skills
+claude plugin update reverse-engineering-skills@reverse-engineering-skills
 ```
 
 The skills show up as `reverse-engineering-skills:java-decompile` and so on, and the scripts in `bin/` are on `PATH`
@@ -278,9 +323,52 @@ foreach ($s in 'java-decompile', 'delphi-bpl', 'binary-diff', 'binary-patch', 'b
 }
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (($userPath -split ';') -notcontains "$PWD\bin") { [Environment]::SetEnvironmentVariable('Path', "$userPath;$PWD\bin", 'User') }
+python src\go-inspect\build.py
 ```
 
 Open a new terminal for the `PATH` change to take effect.
+
+### Recover an installation
+
+When an update fails or the installed copy looks damaged, remove the marketplace, which also removes the plugin,
+and install it again. This is also how to change between the two addresses, because both have the same marketplace
+name:
+
+```sh
+claude plugin marketplace remove reverse-engineering-skills
+claude plugin marketplace add eduardoghi/reverse-engineering-skills-dist
+claude plugin install reverse-engineering-skills@reverse-engineering-skills
+```
+
+```sh
+codex plugin marketplace remove reverse-engineering-skills
+codex plugin marketplace add eduardoghi/reverse-engineering-skills-dist --sparse .claude-plugin --sparse plugin
+codex plugin add reverse-engineering-skills@reverse-engineering-skills
+```
+
+When a release is bad, the usual update commands bring its replacement, which can be a newer release or an earlier
+one put back. 0.3.0 is the first release that can be installed from the release repository, so there is none before it
+to put back. If it has to be withdrawn before another one exists, the address of the development repository goes back
+to installing the files of its own `main` branch, without executables, and the usual update commands bring them to the
+copies installed from there. A copy from the release repository stays on the withdrawn release until a newer one is
+published. To leave it sooner, change to the address of the development repository. This helps only once the release is
+withdrawn there, because until then both addresses install the same one:
+
+```sh
+claude plugin marketplace remove reverse-engineering-skills
+claude plugin marketplace add eduardoghi/reverse-engineering-skills
+claude plugin install reverse-engineering-skills@reverse-engineering-skills
+```
+
+```sh
+codex plugin marketplace remove reverse-engineering-skills
+codex plugin marketplace add eduardoghi/reverse-engineering-skills
+codex plugin add reverse-engineering-skills@reverse-engineering-skills
+```
+
+While the release is withdrawn, a copy from there has no executables, so `go-inspect` has to be built on every system.
+The steps for the maintainer are in
+[src/release/README.md](https://github.com/eduardoghi/reverse-engineering-skills/blob/main/src/release/README.md).
 
 ### Skills that need Linux
 
@@ -352,7 +440,7 @@ Requirements for `installer-triage`:
 
 Requirements for `go-inspect` and `golang-reverse`:
 
-- Go 1.21 or later to build `go-inspect` once (see above), and Python 3 for `bin/go-inspect`
+- Go 1.21 or later where `go-inspect` has to be built (see above), and Python 3 for `bin/go-inspect`
 - Ghidra 12.2 or newer to read the code, with `ghidra_scripts/ApplyNames.java`
 
 Requirements for `binary-diff`:
@@ -471,6 +559,23 @@ references resolve through the AX tables. COM methods are identified by their in
 Loop back edges that depend on the active runtime loop and jumps through variables have no direct
 static target in the listing.
 
+`extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
+`start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
+prove the content of another file, so `extract` counts one as decoded only when the decoded bytes follow
+a format from the first to the last. For a PNG and an Ogg file that includes every CRC, for a BMP, a
+RIFF, a MIDI or an icon the declared sizes, and for a GIF or a JPEG the blocks that lead from one to the
+next. A key comes down to two bytes and one of two ways to apply them, 131,072 in all. Each of
+these was tried on 750 files of public programs, and no wrong one gave any of these structures. Wrong
+keys do give texts, mostly for a file with few different bytes, so a text counts only when no other key
+gives one from its first 4096 bytes. This proves the key, not that the author packed a good file. A table
+of numbers, a short text or a text that starts as one of these formats, such as with `BM`, isn't proven.
+Such a file is written as stored with `.encrypted`, and what the key gives goes beside it with
+`.unconfirmed`. An `.ax` that decodes only with a key that the program isn't known to use gives two files
+too, with `.scrambled` and `.unconfirmed`. Trying the keys takes time, so an archive has a limit of 1024
+texts, and of 65,536 keys that read the first 64 bytes of one as text. The texts after either limit are
+written as unproven. When `start.ax` isn't encrypted, nothing tells which of the two ways is right, and one
+file can follow a format in one and hold something else in the other, so none is decoded.
+
 An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
 when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7. Use
 `--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Automatic mode refuses other
@@ -483,9 +588,12 @@ A truncated token, an empty CS or a CS that doesn't start with an instruction en
 an error before printing a listing, because the token stream can't be framed. Within an instruction,
 the reader also checks parentheses, expressions and mandatory operand positions in standard
 commands. Optional positions can use the runtime's defaults. A problem there is marked on the
-instruction's row with `[problem: ...]`, the listing continues with the next instruction, and a
-warning gives the count. The official compilers accept a missing mandatory operand, which fails only
+instruction's row with `[problem: ...]` and the listing continues with the next instruction. After the
+listing, the count of these marks, of unknown opcodes and of invalid references goes to stderr and the
+status is 2. The official compilers accept a missing mandatory operand, which fails only
 if the runtime executes the instruction, so the reader doesn't decide whether the code is reachable.
+An opcode of a plug-in shows the name of the plug-in. Only its DLL tells what the opcode does, so a
+warning counts these and the status stays 0.
 A supplied expression that the runtime evaluates as a label is displayed as a dynamic target. A cut
 that leaves a legal instruction prefix can be indistinguishable if the AX section sizes are also
 rewritten. The operand rules follow the
@@ -556,6 +664,13 @@ and x64 PE files built in code and take about two minutes. With Ghidra 12.2 and 
 GHIDRA_INSTALL_DIR=/path/to/ghidra python tests/run_ci.py tests/ghidra
 ```
 
+The tests of `ue-export` are apart too, in `tests/ue_export`, and have a workflow of their own, since they need
+CUE4Parse and the .NET SDK. Build the program as the `unreal-engine` skill says and point `UE_EXPORT` at it:
+
+```sh
+UE_EXPORT=/path/to/ue-export/out/ue-export python tests/run_ci.py tests/ue_export
+```
+
 For a local run that allows skips when optional dependencies or permissions are missing:
 
 ```sh
@@ -577,6 +692,8 @@ The `ue-locres` and `ue-save` tests also read `.locres` files and saves copied f
 repositories into `tests/fixtures/ue` with their commits, hashes and licenses.
 The `bpl-xref` tests need `pefile` and are
 skipped without it, the `vcall` ones also need `capstone`, and the `inno-unpack` tests that check XXH128 digests need `xxhash`.
+The tests of the `bpl-xref` build and notices that run Cargo are skipped without the toolchain that
+`src/bpl-xref/rust-toolchain.toml` pins and, for the notices, the crates of its `Cargo.lock` already downloaded.
 
 ## License
 
@@ -584,4 +701,5 @@ The repository uses the MIT license in `LICENSE`. `src/go-inspect` follows the t
 package name rules of the Go source tree, whose BSD three-clause license is in
 `src/go-inspect/LICENSE-Go`, and the Go fixtures carry the same license in
 `tests/fixtures/go/licenses`. The HSP opcode table carries its OpenHSP
-BSD three-clause notices in `bin/hsp-opcodes.tsv`.
+BSD three-clause notices in `bin/hsp-opcodes.tsv`. The licenses of the crates `bpl-xref` links and
+of the Unicode data in its source are in `src/bpl-xref/THIRD-PARTY-NOTICES`.

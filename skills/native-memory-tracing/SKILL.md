@@ -18,20 +18,25 @@ buffers. Watch the system and the GPU counters from the start.
 the regions of a client, since i915 reports several and the last one may be 0.
 
 ```python
-import glob, re, sys
+import pathlib, re, sys
 units = {"KiB": 1 / 1024, "MiB": 1, "GiB": 1024, "": 1 / 1048576}
-clients = {}
-for path in glob.glob(f"/proc/{sys.argv[1]}/fdinfo/*"):
+clients, unknown = {}, set()
+for path in pathlib.Path(f"/proc/{sys.argv[1]}/fdinfo").iterdir():  # fails when it can't be listed
     try:
-        text = open(path).read()
-    except OSError:
+        text = path.read_text()
+    except FileNotFoundError:  # closed since it was listed
         continue
     client = re.search(r"drm-client-id:\s*(\d+)", text)
     if client:
-        clients[client.group(1)] = sum(int(v) * units[u] for v, u in
-            re.findall(r"drm-total-[\w-]+:\s*(\d+)\s*(KiB|MiB|GiB)?", text))
+        sizes = re.findall(r"drm-total-[\w-]+:\s*(\d+)\s*(KiB|MiB|GiB)?", text)
+        if sizes:
+            clients[client.group(1)] = sum(int(v) * units[u] for v, u in sizes)
+        else:
+            unknown.add(client.group(1))
 for cid, total in sorted(clients.items(), key=lambda c: -c[1]):
     print(f"{cid:>8} {total:9.1f} MB")
+if unknown:  # older kernels and some drivers give no drm-total-*
+    sys.exit(f"memory unknown, no drm-total-* keys, for clients {', '.join(sorted(unknown))}")
 ```
 
 Take two samples 30 seconds apart. A count of clients that matches the number of decoders plus one
@@ -49,9 +54,15 @@ For the stacks, `strace -k` is too slow on a busy program. `bin/gem-log.c` is a 
 `ioctl` and isn't, and it also records the size of each buffer.
 
 ```sh
-gcc -shared -fPIC -O1 -o gem-log.so "$REPO/bin/gem-log.c" -ldl
-GEMLOG=gem.txt LD_PRELOAD=./gem-log.so ./program
+gcc -shared -fPIC -O1 -pthread -o gem-log.so "$REPO/bin/gem-log.c" -ldl
+GEMLOG="$PWD/gem.txt" LD_PRELOAD="$PWD/gem-log.so" ./program
 ```
+
+Each program that creates buffers writes a log of its own, `gem.txt.<pid>`, and the logs of an earlier run stay. A
+fork that runs no other program goes on in the log that its parent already had. A stack of more than 64 frames ends in
+`...`. When something can't be recorded, the library says once, on the standard error of the program, that the log
+lacks buffers. No log and no message means that no process with the library made the two requests below through the
+`ioctl` of libc. A static, a setuid or a 32-bit program doesn't load it.
 
 Skip the first seconds, group the rest by stack and sum the sizes. Sizes can hint at what is being allocated.
 Allocations of 512 KB and 256 KB in similar numbers looked like the Y and UV planes of a 704x480 NV12 frame,

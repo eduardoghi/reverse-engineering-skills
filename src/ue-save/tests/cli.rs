@@ -460,3 +460,59 @@ fn an_unfinished_new_output_goes_away() {
     assert!(code == 1 && err.contains("can't write the output"), "{err}");
     assert_eq!(folder.names(), ["a.sav"]);
 }
+
+/// Streams that take nothing, which are a file only open for reading and, where there is one, `/dev/full`.
+fn refusing(folder: &Folder) -> Vec<File> {
+    let mut streams = vec![File::open(folder.write("read-only", b"")).unwrap()];
+    if cfg!(target_os = "linux") {
+        streams.push(File::options().write(true).open("/dev/full").unwrap());
+    }
+    streams
+}
+
+#[test]
+fn an_output_that_takes_nothing_is_a_failure() {
+    let folder = Folder::new();
+    let path = folder.write("a.sav", &save(None, &[int("Score", 42)]));
+    let path = path.to_str().unwrap();
+    for args in [&["props", path][..], &["--help"], &["--version"]] {
+        for stdout in refusing(&folder) {
+            let (code, _, err) = run(command().args(args).stdout(stdout));
+            assert!(
+                code == 1 && err.starts_with("ue-save: can't write the output: "),
+                "{args:?} {code} {err}"
+            );
+        }
+    }
+}
+
+/// What stderr says can be the only sign that something is missing, so 0 doesn't stay when it refuses a message.
+#[test]
+fn a_message_that_stderr_refuses_is_a_failure() {
+    let folder = Folder::new();
+    let mut data = chunks(&save(None, &[int("Score", 42)]), 64);
+    data.extend([0; 100]);
+    let path = folder.write("a.sav", &data);
+    let out = folder.path("out");
+    let (code, listing, err) = run(command().arg("props").arg(&path));
+    assert!(code == 0 && err.contains("aren't read"), "{err}");
+    for stderr in refusing(&folder) {
+        let props = stderr.try_clone().unwrap();
+        let (code, found, _) = run(command().arg("props").arg(&path).stderr(props));
+        assert_eq!((code, &found), (1, &listing));
+        let (code, _, _) = run(command().arg("unpack").args([&path, &out]).stderr(stderr));
+        assert_eq!(code, 1);
+    }
+    // A stream that the caller closed isn't one that refuses.
+    #[cfg(unix)]
+    {
+        let mut shell = std::process::Command::new("sh");
+        shell.args([
+            "-c",
+            "exec \"$0\" \"$@\" 2>&-",
+            env!("CARGO_BIN_EXE_ue-save"),
+        ]);
+        let (code, found, _) = run(shell.arg("props").arg(&path));
+        assert_eq!((code, found), (0, listing));
+    }
+}

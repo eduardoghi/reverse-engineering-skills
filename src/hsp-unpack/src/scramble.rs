@@ -19,7 +19,7 @@ pub struct Key {
 
 impl Key {
     /// The difference that a stored byte hides.
-    fn undo(self, value: u8) -> u8 {
+    pub fn undo(self, value: u8) -> u8 {
         if self.subtract_first {
             value.wrapping_sub(self.subtract) ^ self.xor
         } else {
@@ -27,7 +27,7 @@ impl Key {
         }
     }
 
-    fn table(self) -> Table {
+    pub fn table(self) -> Table {
         array::from_fn(|value| self.undo(value as u8))
     }
 }
@@ -53,14 +53,31 @@ pub fn runtime_keys(key: u32, data_size: u8, flag: u32) -> [Key; 2] {
 }
 
 /// The difference that each stored byte hides.
-type Table = [u8; 256];
+pub type Table = [u8; 256];
 
-fn undo(data: &mut [u8], table: &Table) {
-    let mut last = 0_u8;
+/// Undoes the transform in bytes that come after the plain byte `last`, and returns the last one.
+pub fn undo(data: &mut [u8], table: &Table, mut last: u8) -> u8 {
     for value in data {
         last = last.wrapping_add(table.get(usize::from(*value)).copied().unwrap_or_default());
         *value = last;
     }
+    last
+}
+
+/// Keys for every way that a runtime can read a file. The others, which have the high bit of both
+/// bytes flipped, read every byte like these. The Python version tries them in the same order.
+pub fn every_key() -> impl Iterator<Item = Key> {
+    let pairs = || (0..0x80).flat_map(|first| (0..=u8::MAX).map(move |second| (first, second)));
+    let older = pairs().map(|(subtract, xor)| Key {
+        xor,
+        subtract,
+        subtract_first: true,
+    });
+    older.chain(pairs().map(|(xor, subtract)| Key {
+        xor,
+        subtract,
+        subtract_first: false,
+    }))
 }
 
 /// The table of each key that turns these bytes into the ID of a script.
@@ -97,18 +114,42 @@ fn is_whole(header: &[u8; HEADER_SIZE], size: u64) -> bool {
 }
 
 fn undone(mut header: [u8; HEADER_SIZE], table: &Table) -> [u8; HEADER_SIZE] {
-    undo(&mut header, table);
+    undo(&mut header, table, 0);
     header
 }
 
-/// Whether the runtime gets a script that declares `size` bytes from an entry that starts with `stored`.
-/// It decodes a marked entry with one of `keys`, and takes any other as it is.
-pub fn runtime_reads(stored: &[u8], size: u64, keys: Option<[Key; 2]>) -> bool {
-    stored.first_chunk().is_some_and(|header| match keys {
-        Some(keys) => keys
-            .iter()
-            .any(|key| is_whole(&undone(*header, &key.table()), size)),
-        None => is_whole(header, size),
+/// Whether each key gives the runtime a script that declares `size` bytes from an entry that starts
+/// with `stored`.
+pub fn readers(stored: &[u8], size: u64, keys: [Key; 2]) -> [bool; 2] {
+    let header = stored.first_chunk();
+    keys.map(|key| header.is_some_and(|header| is_whole(&undone(*header, &key.table()), size)))
+}
+
+/// The same for an entry without a mark, which the runtime takes as it is.
+pub fn is_script(stored: &[u8], size: u64) -> bool {
+    stored
+        .first_chunk()
+        .is_some_and(|header| is_whole(header, size))
+}
+
+/// Whether the program reads as a script an .ax that decodes to one. It takes a file without the mark
+/// as stored, and `keys` are missing when the runtime doesn't show its own. `makers` tells which of
+/// the two it makes.
+pub fn is_read_as_script(
+    stored: &[u8],
+    is_marked: bool,
+    keys: Option<[Key; 2]>,
+    makers: [bool; 2],
+) -> bool {
+    if !is_marked {
+        return stored.starts_with(&SCRIPT_ID);
+    }
+    let reads = keys.map(|keys| readers(stored, stored.len() as u64, keys));
+    reads.is_some_and(|reads| {
+        reads
+            .into_iter()
+            .zip(makers)
+            .any(|pair| pair == (true, true))
     })
 }
 
@@ -154,13 +195,14 @@ pub fn decode(data: &mut [u8], keys: Option<[Key; 2]>) -> Result<(), &'static st
              runtime starts",
         );
     }
-    undo(data, table);
+    undo(data, table, 0);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     /// A script of `size` bytes, where the ones after the size go up by `step`.
     fn script(size: u8, step: u8) -> Vec<u8> {
@@ -240,13 +282,46 @@ mod tests {
             subtract_first: false,
         };
         let hidden = hide(&plain, key(7));
-        assert!(runtime_reads(&plain, 200, None));
-        assert!(runtime_reads(&hidden, 200, Some([key(8), key(7)])));
-        assert!(!runtime_reads(&hidden, 200, None));
-        assert!(!runtime_reads(&hidden, 200, Some([key(8), key(9)])));
-        assert!(!runtime_reads(&hidden, 199, Some([key(8), key(7)])));
-        assert!(!runtime_reads(&plain, 200, Some([key(8), key(7)])));
-        assert!(!runtime_reads(&plain[..79], 200, None));
+        assert!(is_script(&plain, 200) && !is_script(&hidden, 200));
+        assert!(!is_script(&plain, 199) && !is_script(&plain[..79], 200));
+        let keys = [key(8), key(7)];
+        assert_eq!(readers(&hidden, 200, keys), [false, true]);
+        assert_eq!(readers(&hidden, 200, [key(7), key(7)]), [true, true]);
+        assert_eq!(readers(&hidden, 199, keys), [false, false]);
+        assert_eq!(readers(&hidden[..79], 200, keys), [false, false]);
+        assert_eq!(readers(&plain, 200, keys), [false, false]);
+    }
+
+    #[test]
+    fn every_way_to_read_a_file_is_tried() {
+        let tables: HashSet<_> = every_key().map(Key::table).collect();
+        for (xor, subtract) in (0..=255).flat_map(|xor| [0, 1, 77, 255].map(|last| (xor, last))) {
+            for subtract_first in [false, true] {
+                let key = Key {
+                    xor,
+                    subtract,
+                    subtract_first,
+                };
+                assert!(tables.contains(&key.table()));
+            }
+        }
+    }
+
+    #[test]
+    fn keys_are_tried_in_the_order_of_the_other_version() {
+        let keys: Vec<_> = every_key().collect();
+        for (at, xor, subtract, subtract_first) in [
+            (1, 1, 0, true),
+            (256, 0, 1, true),
+            (0x8001, 0, 1, false),
+            (0x8100, 1, 0, false),
+        ] {
+            let key = &keys[at];
+            assert_eq!(
+                (key.xor, key.subtract, key.subtract_first),
+                (xor, subtract, subtract_first)
+            );
+        }
     }
 
     #[test]

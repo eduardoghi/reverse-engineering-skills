@@ -479,12 +479,43 @@ impl<'a> PeView<'a> {
         if let Some((section, delta)) = self.section_at_inner(rva)
             && delta < section.mapped_available
         {
-            let offset = section.mapped_file_offset.0 as usize;
-            return Ok(
-                &self.data[offset + delta as usize..offset + section.mapped_available as usize]
-            );
+            return Ok(&self.section_bytes(section)[delta as usize..]);
         }
         Err(Error::Malformed("RVA has no file bytes"))
+    }
+
+    fn section_bytes(&self, section: &Section) -> &'a [u8] {
+        let first = section.mapped_file_offset.0 as usize;
+        self.data
+            .get(first..first + section.mapped_available as usize)
+            .unwrap_or_default()
+    }
+
+    /// The bytes that the file has for the headers and then for each section,
+    /// with the address of the first one of each.
+    pub(crate) fn mapped_parts(&self) -> impl Iterator<Item = (Rva, &'a [u8])> {
+        let headers = (Rva(0), &self.data[..self.headers as usize]);
+        let sections = self.sections.iter();
+        std::iter::once(headers)
+            .chain(sections.map(|section| (section.rva, self.section_bytes(section))))
+    }
+
+    /// Whether the file ends before the bytes that a section declares.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.sections.iter().any(|section| {
+            crate::look();
+            section.mapped_available < section.mapped_raw
+        })
+    }
+
+    /// The bytes that the file has for the headers or the section that holds
+    /// `rva`, with the address of the first one.
+    pub(crate) fn mapped_part(&self, rva: Rva) -> Option<(Rva, &'a [u8])> {
+        if rva.0 < self.headers {
+            return Some((Rva(0), &self.data[..self.headers as usize]));
+        }
+        let (section, _) = self.section_at_inner(rva)?;
+        Some((section.rva, self.section_bytes(section)))
     }
 
     pub(crate) fn directory(&self, index: usize) -> Result<Option<Directory>> {
@@ -661,4 +692,14 @@ pub(crate) fn table<'a, T: pod::Pod>(
     let (values, _) = pod::slice_from_bytes(data, count).map_err(|_| Error::Malformed(what))?;
     budget.work(std::mem::size_of_val(values) as u64)?;
     Ok(values)
+}
+
+#[cfg(test)]
+impl PeView<'_> {
+    /// The view with the identity of `other`, as if the digests of their
+    /// bytes were equal.
+    pub(crate) fn sharing_id(mut self, other: &PeView<'_>) -> Self {
+        self.id = other.id;
+        self
+    }
 }

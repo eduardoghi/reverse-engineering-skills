@@ -3,10 +3,13 @@
 //! `dfm`, `vmt`, `enum`, `case` and `fingerprint`.
 
 #![forbid(unsafe_code)]
+// Every write handles its error, through `write_output`, `note` and `finish`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufWriter, Write};
+use std::fmt;
+use std::io::{self, BufWriter, StdoutLock, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -32,18 +35,227 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("case") => case(args.collect()),
         Some(command) if command == OsStr::new("fingerprint") => fingerprint(args.collect()),
         Some(command) if command == OsStr::new("-h") || command == OsStr::new("--help") => {
-            print!("{HELP}");
-            ExitCode::SUCCESS
+            help(HELP)
         }
-        Some(command) => {
-            eprintln!("usage: bpl-xref COMMAND ...\nbpl-xref: error: unknown command {command:?}");
-            ExitCode::from(2)
-        }
-        None => {
-            eprintln!("usage: bpl-xref COMMAND ...\nbpl-xref: error: a command is required");
-            ExitCode::from(2)
+        Some(command) => finish(
+            2,
+            format_args!(
+                "usage: bpl-xref COMMAND ...\nbpl-xref: error: unknown command {command:?}"
+            ),
+        ),
+        None => finish(
+            2,
+            format_args!("usage: bpl-xref COMMAND ...\nbpl-xref: error: a command is required"),
+        ),
+    }
+}
+
+/// The exit status when the reader of a pipe is gone, the one a shell shows
+/// for a program that `SIGPIPE` ended.
+const CLOSED_PIPE: u8 = 141;
+
+/// Whether `error` says that the reader of a stream left. The standard
+/// library gives `BrokenPipe` to `EPIPE` and, on Windows, to
+/// `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA`. A socket closed with data still
+/// unread gives `ConnectionReset` to a write that was waiting for its reader.
+fn reader_left(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Standard output, which keeps the error that stopped it, the first one. A
+/// later one comes from a new try, as the flush after a failed write. The
+/// commands of the library return the error as their own, without its kind or
+/// its source.
+struct Tracked<W> {
+    inner: W,
+    failure: Option<io::Error>,
+}
+
+impl<W: Write> Tracked<W> {
+    fn keep<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        match result {
+            // The writer above tries an interrupted call again.
+            Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+                let kind = error.kind();
+                self.failure.get_or_insert(error);
+                Err(kind.into())
+            }
+            other => other,
         }
     }
+}
+
+impl<W: Write> Write for Tracked<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.keep(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.keep(result)
+    }
+}
+
+type Output<W = StdoutLock<'static>> = BufWriter<Tracked<W>>;
+
+/// Runs `write` over standard output. Every answer goes through here.
+fn write_output<T>(write: impl FnOnce(&mut Output) -> T) -> io::Result<T> {
+    write_through(io::stdout().lock(), write)
+}
+
+/// Runs `write` over a buffer of `inner`, flushes it and returns what `write`
+/// returned. A write or flush that failed comes first, whatever `write`
+/// made of it.
+fn write_through<W: Write, T>(inner: W, write: impl FnOnce(&mut Output<W>) -> T) -> io::Result<T> {
+    let mut out = BufWriter::new(Tracked {
+        inner,
+        failure: None,
+    });
+    let result = write(&mut out);
+    let flushed = out.flush();
+    // Taking the buffer apart keeps the drop from writing again.
+    let (tracked, _unwritten) = out.into_parts();
+    match tracked.failure {
+        Some(error) => Err(error),
+        None => flushed.map(|()| result),
+    }
+}
+
+fn diagnose(message: fmt::Arguments<'_>) -> io::Result<()> {
+    writeln!(io::stderr().lock(), "{message}")
+}
+
+/// Writes a warning or a summary of a run that goes on.
+fn note(message: fmt::Arguments<'_>) -> Result<(), Failure> {
+    diagnose(message).map_err(Failure::Diagnostic)
+}
+
+/// The exit status after `error` stopped a write of a run that would end
+/// with `status`.
+fn status_after(error: &io::Error, status: u8) -> ExitCode {
+    ExitCode::from(if reader_left(error) {
+        CLOSED_PIPE
+    } else {
+        status
+    })
+}
+
+/// Writes the last message of a run and returns its exit status.
+fn finish(status: u8, message: fmt::Arguments<'_>) -> ExitCode {
+    match diagnose(message) {
+        Ok(()) => ExitCode::from(status),
+        Err(error) => status_after(&error, status),
+    }
+}
+
+/// Ends a run whose answer standard output did not take. A reader that left
+/// ends it in silence, as `SIGPIPE` would.
+fn output_failed(error: &io::Error) -> ExitCode {
+    if !reader_left(error) {
+        // The status stays that of the output, whatever stderr does.
+        let _ = diagnose(format_args!("bpl-xref: cannot write output: {error}"));
+    }
+    status_after(error, 1)
+}
+
+fn help(text: &str) -> ExitCode {
+    match write_output(|out| out.write_all(text.as_bytes())).and_then(|written| written) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => output_failed(&error),
+    }
+}
+
+/// Why a command ended before it gave its whole answer.
+enum Failure {
+    /// The file could not be read or analysed.
+    File(String),
+    /// Standard output did not take the answer.
+    Output(io::Error),
+    /// Standard error did not take a warning or a summary.
+    Diagnostic(io::Error),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::File(message)
+    }
+}
+
+impl Failure {
+    fn exit(self, path: &Path) -> ExitCode {
+        match self {
+            Self::File(message) => finish(
+                1,
+                format_args!("bpl-xref: {}: {message}", shown(path.as_os_str())),
+            ),
+            Self::Output(error) => output_failed(&error),
+            // What the run had to say is lost, so it did not succeed.
+            Self::Diagnostic(error) => status_after(&error, 1),
+        }
+    }
+}
+
+/// `text` from outside the program, a path or an argument, made safe for a
+/// terminal. Controls and format characters become escapes such as `\u{1b}`
+/// and bytes that are not UTF-8 become `\xff`, a lone surrogate of Windows
+/// included. The rest stays as it is.
+fn shown(text: &OsStr) -> String {
+    let mut out = String::new();
+    for chunk in text.as_encoded_bytes().utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if hidden(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// The controls, format characters and line separators of Unicode, which
+/// move the cursor, break or reorder a line, or show nothing.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+        )
+}
+
+/// The arguments of an error message, one space apart.
+fn listed(args: &[OsString]) -> String {
+    args.iter()
+        .map(|arg| shown(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 const HELP: &str = "\
@@ -213,40 +425,50 @@ options:
 
 const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";
 
-fn strings(mut args: Vec<OsString>) -> ExitCode {
-    if args
-        .iter()
-        .any(|arg| arg == OsStr::new("-h") || arg == OsStr::new("--help"))
-    {
-        print!("{STRINGS_HELP}");
-        return ExitCode::SUCCESS;
+/// The arguments of a command whose only option is help, `None` when help is
+/// asked. The first `--` ends the options.
+fn positionals(args: Vec<OsString>) -> Option<Vec<OsString>> {
+    let mut positional = Vec::new();
+    let mut literal = false;
+    for arg in args {
+        if !literal && arg == OsStr::new("--") {
+            literal = true;
+        } else if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
+            return None;
+        } else {
+            positional.push(arg);
+        }
     }
+    Some(positional)
+}
+
+fn strings(args: Vec<OsString>) -> ExitCode {
+    let Some(mut args) = positionals(args) else {
+        return help(STRINGS_HELP);
+    };
     let path = match args.len() {
         0 => {
-            eprintln!(
-                "usage: bpl-xref strings [-h] file\nbpl-xref: error: the following arguments are required: file"
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref strings [-h] file\nbpl-xref: error: the following arguments are required: file"
+                ),
             );
-            return ExitCode::from(2);
         }
         1 => PathBuf::from(args.remove(0)),
         _ => {
-            eprintln!(
-                "usage: bpl-xref strings [-h] file\nbpl-xref: error: unrecognized arguments: {}",
-                args[1..]
-                    .iter()
-                    .map(|arg| arg.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(" ")
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref strings [-h] file\nbpl-xref: error: unrecognized arguments: {}",
+                    listed(&args[1..])
+                ),
             );
-            return ExitCode::from(2);
         }
     };
     match run_strings(&path) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -257,39 +479,41 @@ fn str(mut args: Vec<OsString>) -> ExitCode {
         if !literal && arg == OsStr::new("--") {
             literal = true;
         } else if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{STR_HELP}");
-            return ExitCode::SUCCESS;
+            return help(STR_HELP);
         } else if !literal && arg.to_string_lossy().starts_with('-') {
-            eprintln!(
-                "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: unrecognized arguments: {}",
+                    shown(&arg)
+                ),
             );
-            return ExitCode::from(2);
         } else {
             positional.push(arg);
         }
     }
     if positional.len() < 2 {
-        eprintln!(
-            "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: the following arguments are required: file, string"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: the following arguments are required: file, string"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut needles = Vec::new();
     for needle in positional {
         let Some(needle) = needle.to_str() else {
-            eprintln!("bpl-xref: error: string is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(
+                2,
+                format_args!("bpl-xref: error: string is not valid UTF-8"),
+            );
         };
         needles.push(needle.to_owned());
     }
     match run_str(&path, &needles) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -320,10 +544,9 @@ fn calls(args: Vec<OsString>) -> ExitCode {
             Some("--") => literal = true,
             // argparse takes an unambiguous prefix of a long option.
             Some("-h" | "--help" | "--hel" | "--he" | "--h") => {
-                print!("{CALLS_HELP}");
-                return ExitCode::SUCCESS;
+                return help(CALLS_HELP);
             }
-            Some(text) if calls_option(text) => unrecognized.push(text.to_owned()),
+            Some(text) if calls_option(text) => unrecognized.push(shown(&arg)),
             _ => positional.push(arg),
         }
     }
@@ -333,101 +556,106 @@ fn calls(args: Vec<OsString>) -> ExitCode {
         _ => None,
     };
     if let Some(missing) = missing {
-        eprintln!(
-            "{CALLS_USAGE}\nbpl-xref calls: error: the following arguments are required: {missing}"
+        return finish(
+            2,
+            format_args!(
+                "{CALLS_USAGE}\nbpl-xref calls: error: the following arguments are required: {missing}"
+            ),
         );
-        return ExitCode::from(2);
     }
     // argparse reports them from the main parser, after the required ones.
     if !unrecognized.is_empty() {
-        eprintln!(
-            "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {}",
-            unrecognized.join(" ")
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {}",
+                unrecognized.join(" ")
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut targets = Vec::new();
     for target in positional {
         let Some(target) = target.to_str() else {
-            eprintln!("bpl-xref: error: addr is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(2, format_args!("bpl-xref: error: addr is not valid UTF-8"));
         };
         targets.push(target.to_owned());
     }
     match run_calls(&path, &targets) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
-fn flags(mut args: Vec<OsString>) -> ExitCode {
-    if args
-        .iter()
-        .any(|arg| arg == OsStr::new("-h") || arg == OsStr::new("--help"))
-    {
-        print!("{FLAGS_HELP}");
-        return ExitCode::SUCCESS;
-    }
+fn flags(args: Vec<OsString>) -> ExitCode {
+    let Some(mut args) = positionals(args) else {
+        return help(FLAGS_HELP);
+    };
     if args.len() > 3 {
-        eprintln!(
-            "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: unrecognized arguments: {}",
-            args[3..]
-                .iter()
-                .map(|arg| arg.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ")
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: unrecognized arguments: {}",
+                listed(&args[3..])
+            ),
         );
-        return ExitCode::from(2);
     }
     if args.is_empty() {
-        eprintln!(
-            "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: the following arguments are required: file"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: the following arguments are required: file"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(args.remove(0));
     let range = match args.len() {
         0 => None,
         1 => {
-            eprintln!(
-                "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: flags needs both START and END, or neither"
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: flags needs both START and END, or neither"
+                ),
             );
-            return ExitCode::from(2);
         }
         _ => {
             let Some(start) = args[0].to_str() else {
-                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: START and END must be hex addresses"),
+                );
             };
             let Some(end) = args[1].to_str() else {
-                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: START and END must be hex addresses"),
+                );
             };
             let Some(start) = parse_hex(start) else {
-                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: START and END must be hex addresses"),
+                );
             };
             let Some(end) = parse_hex(end) else {
-                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: START and END must be hex addresses"),
+                );
             };
             if end <= start {
-                eprintln!("bpl-xref: error: flags: END must be greater than START");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: END must be greater than START"),
+                );
             }
             Some((start, end))
         }
     };
     match run_flags(&path, range) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -449,8 +677,7 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
         if !literal {
             match arg.to_str() {
                 Some("-h") | Some("--help") => {
-                    print!("{DFM_HELP}");
-                    return ExitCode::SUCCESS;
+                    return help(DFM_HELP);
                 }
                 Some("--all") => {
                     options.all = true;
@@ -469,10 +696,13 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
                     continue;
                 }
                 Some(value) if value.starts_with('-') => {
-                    eprintln!(
-                        "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: unrecognized arguments: {value}"
+                    return finish(
+                        2,
+                        format_args!(
+                            "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: unrecognized arguments: {}",
+                            shown(&arg)
+                        ),
                     );
-                    return ExitCode::from(2);
                 }
                 _ => {}
             }
@@ -480,25 +710,26 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
         positional.push(arg);
     }
     if positional.is_empty() {
-        eprintln!(
-            "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: the following arguments are required: file"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: the following arguments are required: file"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     for form in positional {
         let Some(form) = form.to_str() else {
-            eprintln!("bpl-xref: error: form name is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(
+                2,
+                format_args!("bpl-xref: error: form name is not valid UTF-8"),
+            );
         };
         options.forms.push(form.to_owned());
     }
     match run_dfm(&path, &options) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -512,8 +743,7 @@ fn vmt(mut args: Vec<OsString>) -> ExitCode {
             continue;
         }
         if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{VMT_HELP}");
-            return ExitCode::SUCCESS;
+            return help(VMT_HELP);
         }
         if !literal && arg == OsStr::new("--names") {
             names = true;
@@ -524,36 +754,39 @@ fn vmt(mut args: Vec<OsString>) -> ExitCode {
                 .to_str()
                 .is_some_and(|value| value.starts_with('-') && value != "-")
         {
-            eprintln!(
-                "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: unrecognized arguments: {}",
+                    shown(&arg)
+                ),
             );
-            return ExitCode::from(2);
         }
         positional.push(arg);
     }
     if positional.is_empty() {
-        eprintln!(
-            "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: the following arguments are required: file"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: the following arguments are required: file"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut classes = Vec::new();
     for class in positional {
         let Some(class) = class.to_str() else {
-            eprintln!("bpl-xref: error: class name is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(
+                2,
+                format_args!("bpl-xref: error: class name is not valid UTF-8"),
+            );
         };
         classes.push(class.to_owned());
     }
     let options = VmtOptions { classes, names };
     match run_vmt(&path, &options) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -566,53 +799,57 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
             continue;
         }
         if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{ENUM_HELP}");
-            return ExitCode::SUCCESS;
+            return help(ENUM_HELP);
         }
         if !literal
             && arg
                 .to_str()
                 .is_some_and(|value| value.starts_with('-') && value != "-")
         {
-            eprintln!(
-                "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: unrecognized arguments: {}",
+                    shown(&arg)
+                ),
             );
-            return ExitCode::from(2);
         }
         positional.push(arg);
     }
     if positional.len() < 2 {
-        eprintln!(
-            "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: the following arguments are required: file, type"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: the following arguments are required: file, type"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut types = Vec::new();
     for name in positional {
         let Some(name) = name.to_str() else {
-            eprintln!("bpl-xref: error: type name is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(
+                2,
+                format_args!("bpl-xref: error: type name is not valid UTF-8"),
+            );
         };
         types.push(name.to_owned());
     }
     match run_enum(&path, &types) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
 fn fingerprint(args: Vec<OsString>) -> ExitCode {
     let usage = |message: &str| {
-        eprintln!("{FINGERPRINT_USAGE}\nbpl-xref fingerprint: error: {message}");
-        ExitCode::from(2)
+        finish(
+            2,
+            format_args!("{FINGERPRINT_USAGE}\nbpl-xref fingerprint: error: {message}"),
+        )
     };
     let mut positional = Vec::new();
-    let mut depth: Option<String> = None;
+    let mut depth: Option<OsString> = None;
     let mut literal = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -622,27 +859,31 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
         } else if text == "--" {
             literal = true;
         } else if text == "-h" || text == "--help" {
-            print!("{FINGERPRINT_HELP}");
-            return ExitCode::SUCCESS;
+            return help(FINGERPRINT_HELP);
         } else if text == "--depth" {
-            match args.next() {
-                Some(value) => depth = Some(value.to_string_lossy().into_owned()),
+            // `--` ends the options, so it is not the value of one.
+            match args.next().filter(|value| value.as_os_str() != "--") {
+                Some(value) => depth = Some(value),
                 None => return usage("argument --depth: expected one argument"),
             }
         } else if let Some(value) = text.strip_prefix("--depth=") {
-            depth = Some(value.to_owned());
+            depth = Some(value.into());
         } else {
-            eprintln!(
-                "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {text}"
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {}",
+                    shown(&arg)
+                ),
             );
-            return ExitCode::from(2);
         }
     }
     let depth = match depth {
         None => 0,
-        Some(value) => match parse_depth(&value) {
+        Some(value) => match parse_depth(&value.to_string_lossy()) {
             Some(depth) => depth,
             None if value
+                .to_string_lossy()
                 .trim()
                 .strip_prefix('-')
                 .and_then(parse_depth)
@@ -650,7 +891,10 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
             {
                 return usage("argument --depth: N must be 0 or more");
             }
-            None => return usage(&format!("argument --depth: invalid int value: '{value}'")),
+            None => {
+                let value = shown(&value);
+                return usage(&format!("argument --depth: invalid int value: '{value}'"));
+            }
         },
     };
     match positional.len() {
@@ -668,10 +912,7 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
     }
     match run_fingerprint(&path, &functions, depth) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -684,8 +925,7 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
             continue;
         }
         if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{CASE_HELP}");
-            return ExitCode::SUCCESS;
+            return help(CASE_HELP);
         }
         // As argparse, which takes an argument that looks like a negative
         // number (`-` and a digit, or `-.` and a digit) as a positional.
@@ -698,19 +938,23 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
                 })
             })
         {
-            eprintln!(
-                "{CASE_USAGE}\nbpl-xref: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "{CASE_USAGE}\nbpl-xref: error: unrecognized arguments: {}",
+                    shown(&arg)
+                ),
             );
-            return ExitCode::from(2);
         }
         positional.push(arg);
     }
     if positional.len() < 2 {
-        eprintln!(
-            "{CASE_USAGE}\nbpl-xref: error: the following arguments are required: file, addr"
+        return finish(
+            2,
+            format_args!(
+                "{CASE_USAGE}\nbpl-xref: error: the following arguments are required: file, addr"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut sites = Vec::new();
@@ -721,20 +965,19 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
             .to_str()
             .and_then(|text| Some((text, parse_site(text)?)));
         let Some((text, va)) = parsed else {
-            eprintln!(
-                "{CASE_USAGE}\nbpl-xref: error: argument addr: invalid hex address: '{}'",
-                site.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "{CASE_USAGE}\nbpl-xref: error: argument addr: invalid hex address: '{}'",
+                    shown(&site)
+                ),
             );
-            return ExitCode::from(2);
         };
         sites.push((text.to_owned(), bpl_xref::Va(va)));
     }
     match run_case_command(&path, &sites) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -754,168 +997,170 @@ fn parse_depth(text: &str) -> Option<u32> {
     valid.then(|| digits.replace('_', "").parse().unwrap_or(u32::MAX))
 }
 
-fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<ExitCode, String> {
+fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let result = fingerprint::run(&mut out, &image, functions, depth, &mut budget);
-    out.flush().map_err(|err| err.to_string())?;
+    let result = write_output(|out| fingerprint::run(out, &image, functions, depth, &mut budget))
+        .map_err(Failure::Output)?;
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(err @ fingerprint::CommandError::Unknown(_)) => {
-            eprintln!("bpl-xref: {err}");
-            Ok(ExitCode::FAILURE)
+            Ok(finish(1, format_args!("bpl-xref: {err}")))
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(err.to_string().into()),
     }
 }
 
-fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<ExitCode, String> {
+fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let mut analysis = Analysis::new(&image, &mut budget);
-    let mut out = BufWriter::new(io::stdout().lock());
-    let report = run_case(&mut out, &mut analysis, sites);
-    out.flush().map_err(|err| err.to_string())?;
-    let report = report.map_err(|err| err.to_string())?;
+    let report = write_output(|out| run_case(out, &mut analysis, sites))
+        .map_err(Failure::Output)?
+        .map_err(|err| err.to_string())?;
     if let Some((site, cause)) = report.stopped_at.filter(|_| report.not_analyzed > 0) {
-        eprintln!(
+        note(format_args!(
             "bpl-xref: case: {} of {} sites not analyzed (budget {}, stopped at site 0x{:08x})",
             report.not_analyzed,
             report.distinct,
             exhaustion_text(cause),
             site.0
-        );
+        ))?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
+fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let imports = ImportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let result = vmt_command(&mut out, &image, &imports, options, &mut budget);
-    out.flush().map_err(|err| err.to_string())?;
+    let result = write_output(|out| vmt_command(out, &image, &imports, options, &mut budget))
+        .map_err(Failure::Output)?;
     match result {
         Ok(report) => {
-            import_warnings(&imports);
-            vmt_warnings(&report);
+            import_warnings(&imports)?;
+            vmt_warnings(&report)?;
             if report.skipped_methods > 0 {
-                eprintln!(
+                note(format_args!(
                     "bpl-xref: vmt names: {} published methods with no direct code target were skipped",
                     report.skipped_methods
-                );
+                ))?;
             }
             Ok(ExitCode::SUCCESS)
         }
         Err(VmtCommandError::NoClasses(report)) => {
-            import_warnings(&imports);
-            vmt_warnings(&report);
-            eprintln!(
-                "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
-            );
-            Ok(ExitCode::FAILURE)
+            import_warnings(&imports)?;
+            vmt_warnings(&report)?;
+            Ok(finish(
+                1,
+                format_args!(
+                    "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
+                ),
+            ))
         }
         Err(VmtCommandError::NoClass(report)) => {
-            import_warnings(&imports);
-            vmt_warnings(&report);
-            eprintln!("bpl-xref: no class with that name (run without CLASS to list them)");
-            Ok(ExitCode::FAILURE)
+            import_warnings(&imports)?;
+            vmt_warnings(&report)?;
+            Ok(finish(
+                1,
+                format_args!("bpl-xref: no class with that name (run without CLASS to list them)"),
+            ))
         }
-        Err(VmtCommandError::Error(err)) => Err(err.to_string()),
+        Err(VmtCommandError::Error(err)) => Err(err.to_string().into()),
     }
 }
 
-fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, String> {
+fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let imports = ImportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let result = enum_command(&mut out, &image, &imports, types, &mut budget);
-    out.flush().map_err(|err| err.to_string())?;
+    let result = write_output(|out| enum_command(out, &image, &imports, types, &mut budget))
+        .map_err(Failure::Output)?;
     match result {
         Ok(report) => {
-            import_warnings(&imports);
-            enum_warnings(&report);
+            import_warnings(&imports)?;
+            enum_warnings(&report)?;
             Ok(ExitCode::SUCCESS)
         }
         Err(EnumCommandError::NoTypes(report)) => {
-            import_warnings(&imports);
-            enum_warnings(&report);
-            eprintln!(
-                "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)"
-            );
-            Ok(ExitCode::FAILURE)
+            import_warnings(&imports)?;
+            enum_warnings(&report)?;
+            Ok(finish(
+                1,
+                format_args!(
+                    "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)"
+                ),
+            ))
         }
-        Err(EnumCommandError::Error(err)) => Err(err.to_string()),
+        Err(EnumCommandError::Error(err)) => Err(err.to_string().into()),
     }
 }
 
-fn event_warnings(report: Option<&EventReport>) {
+fn event_warnings(report: Option<&EventReport>) -> Result<(), Failure> {
     let Some(report) = report else {
-        return;
+        return Ok(());
     };
-    warn("relocations", report.relocations, &report.relocation_issues);
-    warn("exports", report.exports.state, &report.exports.issues);
-    warn("imports", report.imports.state, &report.imports.issues);
+    warn("relocations", report.relocations, &report.relocation_issues)?;
+    warn("exports", report.exports.state, &report.exports.issues)?;
+    warn("imports", report.imports.state, &report.imports.issues)?;
     warn(
         "method tables",
         report.methods.state,
         &report.methods.issues,
-    );
-    warn("ancestry", report.ancestry.state, &report.ancestry.issues);
+    )?;
+    warn("ancestry", report.ancestry.state, &report.ancestry.issues)
 }
 
-fn vmt_warnings(report: &bpl_xref::VmtReport) {
-    warn("relocations", report.relocations, &report.relocation_issues);
+fn vmt_warnings(report: &bpl_xref::VmtReport) -> Result<(), Failure> {
+    warn("relocations", report.relocations, &report.relocation_issues)?;
     warn(
         "method tables",
         report.methods.state,
         &report.methods.issues,
-    );
-    warn("field tables", report.fields.state, &report.fields.issues);
+    )?;
+    warn("field tables", report.fields.state, &report.fields.issues)?;
     warn(
         "field class tables",
         report.field_types.state,
         &report.field_types.issues,
-    );
+    )?;
     warn(
         "interface tables",
         report.interfaces.state,
         &report.interfaces.issues,
-    );
-    warn("ancestry", report.ancestry.state, &report.ancestry.issues);
+    )?;
+    warn("ancestry", report.ancestry.state, &report.ancestry.issues)
 }
 
-fn import_warnings(imports: &ImportTable) {
+fn import_warnings(imports: &ImportTable) -> Result<(), Failure> {
     let issues = imports.status().issues().collect::<Vec<_>>();
-    warn("imports", imports.status().state(), &issues);
+    warn("imports", imports.status().state(), &issues)
 }
 
-fn enum_warnings(report: &bpl_xref::EnumReport) {
+fn enum_warnings(report: &bpl_xref::EnumReport) -> Result<(), Failure> {
     if report.ambiguous > 0 {
-        eprintln!(
+        note(format_args!(
             "bpl-xref: enum: {} structures map to more than one RVA and were skipped",
             report.ambiguous
-        );
+        ))?;
     }
     if report.unmapped > 0 {
-        eprintln!(
+        note(format_args!(
             "bpl-xref: enum: {} structures have no single mapped region and were skipped",
             report.unmapped
-        );
+        ))?;
     }
     if report.unrecovered > 0 {
-        eprintln!(
+        note(format_args!(
             "bpl-xref: enum: {} structures have no recoverable names or base type",
             report.unrecovered
-        );
+        ))?;
     }
+    Ok(())
 }
 
 fn parse_hex(text: &str) -> Option<u64> {
@@ -956,149 +1201,300 @@ fn open_image<'a>(
     Ok(image)
 }
 
-fn run_strings(path: &Path) -> Result<(), String> {
+fn run_strings(path: &Path) -> Result<(), Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 0, 0, false)?;
     let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
     let report = string_analysis(&image, &exports, &mut budget).map_err(|err| err.to_string())?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    for line in &report.lines {
-        out.write_all(line.as_bytes())
-            .map_err(|err| err.to_string())?;
-        out.write_all(b"\n").map_err(|err| err.to_string())?;
-    }
-    out.flush().map_err(|err| err.to_string())?;
-    warn("resources", report.resources, &report.resource_issues);
-    warn("relocations", report.relocations, &report.relocation_issues);
+    write_output(|out| {
+        for line in &report.lines {
+            out.write_all(line.as_bytes())?;
+            out.write_all(b"\n")?;
+        }
+        Ok(())
+    })
+    .and_then(|written| written)
+    .map_err(Failure::Output)?;
+    warn("resources", report.resources, &report.resource_issues)?;
+    warn("relocations", report.relocations, &report.relocation_issues)?;
     Ok(())
 }
 
-fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
+fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let mut analysis = Analysis::new(&image, &mut budget);
     analysis.exports().map_err(|err| err.to_string())?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let report = str_command(&mut out, &mut analysis, needles).map_err(|err| err.to_string())?;
-    out.flush().map_err(|err| err.to_string())?;
-    warn("resources", report.resources, &report.resource_issues);
-    warn("relocations", report.relocations, &report.relocation_issues);
-    warn("exports", report.exports, &report.export_issues);
+    let report = write_output(|out| str_command(out, &mut analysis, needles))
+        .map_err(Failure::Output)?
+        .map_err(|err| err.to_string())?;
+    warn("resources", report.resources, &report.resource_issues)?;
+    warn("relocations", report.relocations, &report.relocation_issues)?;
+    warn("exports", report.exports, &report.export_issues)?;
     // A partial attribution is not an error, the summary tells what the
     // budget left out.
     if let Some(summary) = &report.references {
-        eprintln!("{summary}");
+        note(format_args!("{summary}"))?;
     }
     if !report.matched {
-        eprintln!("bpl-xref: no match");
-        return Ok(ExitCode::FAILURE);
+        return Ok(finish(1, format_args!("bpl-xref: no match")));
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, String> {
+fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let result = calls_command(
-        &mut out,
-        &image,
-        targets,
-        CallsOptions::default(),
-        &mut budget,
-    );
-    out.flush().map_err(|err| err.to_string())?;
+    let result = write_output(|out| {
+        calls_command(out, &image, targets, CallsOptions::default(), &mut budget)
+    })
+    .map_err(Failure::Output)?;
     let report = match result {
         Ok(report) => report,
         Err(CallsError::Unknown(arg)) => {
-            eprintln!("bpl-xref: {arg} is neither a hex address nor an export name");
-            return Ok(ExitCode::FAILURE);
+            return Ok(finish(
+                1,
+                format_args!("bpl-xref: {arg} is neither a hex address nor an export name"),
+            ));
         }
-        Err(CallsError::Error(err)) => return Err(err.to_string()),
-        Err(CallsError::Flow(err)) => return Err(format!("flow query failed ({err:?})")),
+        Err(CallsError::Error(err)) => return Err(err.to_string().into()),
+        Err(CallsError::Flow(err)) => return Err(format!("flow query failed ({err:?})").into()),
     };
     if let Some((state, issues)) = &report.relocations {
-        warn("relocations", *state, issues);
+        warn("relocations", *state, issues)?;
     }
-    warn("exports", report.exports, &report.export_issues);
+    warn("exports", report.exports, &report.export_issues)?;
     if report.stopped_scan == Some(bpl_xref::StoppedScan::Pointers) {
-        eprintln!("bpl-xref: calls: the pointer lookup stopped, the branch scan did not");
+        note(format_args!(
+            "bpl-xref: calls: the pointer lookup stopped, the branch scan did not"
+        ))?;
     }
-    eprintln!("{}", report.summary);
+    note(format_args!("{}", report.summary))?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, String> {
+fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 512 << 20, 512 << 20, true)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    match dfm_command(&mut out, &image, options, &mut budget) {
+    let result = write_output(|out| dfm_command(out, &image, options, &mut budget))
+        .map_err(Failure::Output)?;
+    match result {
         Ok(report) => {
-            out.flush().map_err(|err| err.to_string())?;
-            warn("resources", report.resources, &report.resource_issues);
-            event_warnings(report.events.as_ref());
+            warn("resources", report.resources, &report.resource_issues)?;
+            event_warnings(report.events.as_ref())?;
             Ok(ExitCode::SUCCESS)
         }
         Err(DfmCommandError::NoForms(report)) => {
-            out.flush().map_err(|err| err.to_string())?;
-            warn("resources", report.resources, &report.resource_issues);
-            event_warnings(report.events.as_ref());
-            eprintln!("bpl-xref: no form resources (RCDATA starting with TPF0)");
-            Ok(ExitCode::FAILURE)
+            warn("resources", report.resources, &report.resource_issues)?;
+            event_warnings(report.events.as_ref())?;
+            Ok(finish(
+                1,
+                format_args!("bpl-xref: no form resources (RCDATA starting with TPF0)"),
+            ))
         }
         Err(DfmCommandError::NoSelection(report)) => {
-            out.flush().map_err(|err| err.to_string())?;
-            warn("resources", report.resources, &report.resource_issues);
-            event_warnings(report.events.as_ref());
-            eprintln!(
-                "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
-            );
-            Ok(ExitCode::FAILURE)
+            warn("resources", report.resources, &report.resource_issues)?;
+            event_warnings(report.events.as_ref())?;
+            Ok(finish(
+                1,
+                format_args!(
+                    "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
+                ),
+            ))
         }
-        Err(DfmCommandError::Error(err)) => Err(err.to_string()),
+        Err(DfmCommandError::Error(err)) => Err(err.to_string().into()),
     }
 }
 
-fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, String> {
+fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let report = match flags_command(&mut out, &image, range, &mut budget) {
+    let result = write_output(|out| flags_command(out, &image, range, &mut budget))
+        .map_err(Failure::Output)?;
+    let report = match result {
         Ok(report) => report,
         Err(CommandError::Outside(address)) => {
-            out.flush().map_err(|err| err.to_string())?;
-            eprintln!("bpl-xref: 0x{address:08x} is not inside the file");
-            return Ok(ExitCode::FAILURE);
+            return Ok(finish(
+                1,
+                format_args!("bpl-xref: 0x{address:08x} is not inside the file"),
+            ));
         }
-        Err(CommandError::Error(err)) => return Err(err.to_string()),
+        Err(CommandError::Error(err)) => return Err(err.to_string().into()),
     };
-    out.flush().map_err(|err| err.to_string())?;
-    eprintln!(
+    note(format_args!(
         "bpl-xref: {} import thunks, {} string literals",
         report.thunks, report.strings
-    );
-    warn("relocations", report.relocations, &report.relocation_issues);
+    ))?;
+    warn("relocations", report.relocations, &report.relocation_issues)?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) {
+fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) -> Result<(), Failure> {
     if !matches!(state, TableState::Partial | TableState::Invalid) {
-        return;
+        return Ok(());
     }
-    eprintln!("bpl-xref: {name}: {}", state.as_str());
+    note(format_args!("bpl-xref: {name}: {}", state.as_str()))?;
     for (issue, count) in issues {
-        eprintln!("bpl-xref: {name} {} ({count})", issue.as_str());
+        note(format_args!(
+            "bpl-xref: {name} {} ({count})",
+            issue.as_str()
+        ))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_depth;
+    use std::cell::Cell;
+    use std::io::{self, Write};
+
+    use super::{Tracked, hidden, parse_depth, reader_left, shown, write_through};
+
+    /// Fails each call with the next error of `errors`, then takes the rest.
+    struct Failing(Vec<io::ErrorKind>);
+
+    impl Write for Failing {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.flush().map(|()| buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self.0.pop() {
+                Some(kind) => Err(kind.into()),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_write_or_flush_is_kept_and_an_interrupted_one_is_not() {
+        let tracked = |kind| Tracked {
+            inner: Failing(vec![kind]),
+            failure: None,
+        };
+        let mut out = tracked(io::ErrorKind::Interrupted);
+        out.write_all(b"a").unwrap();
+        assert!(out.failure.is_none());
+        let mut out = tracked(io::ErrorKind::StorageFull);
+        assert!(out.write_all(b"a").is_err());
+        assert_eq!(out.failure.unwrap().kind(), io::ErrorKind::StorageFull);
+        let mut out = tracked(io::ErrorKind::BrokenPipe);
+        assert!(out.flush().is_err());
+        assert_eq!(out.failure.unwrap().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// Takes `accepts` bytes of each write and counts the writes. The first
+    /// one fails when `fails` is set.
+    struct Counted<'a> {
+        writes: &'a Cell<usize>,
+        accepts: usize,
+        fails: bool,
+    }
+
+    impl Write for Counted<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes.set(self.writes.get() + 1);
+            if std::mem::take(&mut self.fails) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(buf.len().min(self.accepts))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_output_is_reported_once_and_is_not_written_again() {
+        let writes = Cell::new(0);
+        let counted = |accepts, fails| Counted {
+            writes: &writes,
+            accepts,
+            fails,
+        };
+        // A writer that takes nothing fails no call of its own.
+        let taken = write_through(counted(0, false), |out| out.write_all(b"a"));
+        assert_eq!(taken.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        // The failure of the flush, with the answer still in the buffer.
+        writes.set(0);
+        let flushed = write_through(counted(9, true), |out| out.write_all(b"a"));
+        assert_eq!(flushed.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(writes.get(), 1);
+        // A command that goes on after a failed write doesn't hide it.
+        writes.set(0);
+        let long = [0; 10_000];
+        let ignored = write_through(counted(long.len(), true), |out| {
+            let _ = out.write_all(&long);
+        });
+        assert_eq!(ignored.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        writes.set(0);
+        let whole = write_through(counted(long.len(), false), |out| {
+            out.write_all(&long).map(|()| 7)
+        });
+        assert_eq!(whole.unwrap().unwrap(), 7);
+        assert_eq!(writes.get(), 1);
+    }
+
+    /// The first failure is the cause. A socket whose reader left gives
+    /// `ConnectionReset` once and then `BrokenPipe`, and a disk that filled
+    /// may give another error to the flush.
+    #[test]
+    fn of_two_failures_of_the_output_the_first_is_kept() {
+        let kinds = [io::ErrorKind::ConnectionReset, io::ErrorKind::StorageFull];
+        for [first, second] in [kinds, [kinds[1], kinds[0]]] {
+            // Longer than the buffer, so the write fails and then the flush.
+            // `Failing` takes its errors from the end.
+            let failed = write_through(Failing(vec![second, first]), |out| {
+                let _ = out.write_all(&[0; 10_000]);
+            });
+            assert_eq!(failed.unwrap_err().kind(), first);
+        }
+    }
+
+    #[test]
+    fn only_a_reader_that_left_is_a_closed_pipe() {
+        assert!(reader_left(&io::ErrorKind::BrokenPipe.into()));
+        assert!(reader_left(&io::ErrorKind::ConnectionReset.into()));
+        assert!(!reader_left(&io::ErrorKind::StorageFull.into()));
+        assert!(!reader_left(&io::ErrorKind::WriteZero.into()));
+        // `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA` of Windows, and `EPIPE`
+        // elsewhere.
+        let codes: &[i32] = if cfg!(windows) { &[109, 232] } else { &[32] };
+        for &code in codes {
+            assert!(reader_left(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // `ERROR_DISK_FULL` of Windows, `ENOSPC` elsewhere.
+        let full = if cfg!(windows) { 112 } else { 28 };
+        assert!(!reader_left(&io::Error::from_raw_os_error(full)));
+    }
+
+    /// Every control, format character and line separator of Unicode 16, and
+    /// no other character, is shown as an escape. The unknown command, which
+    /// Rust quotes, escapes them too.
+    #[test]
+    fn only_the_characters_a_terminal_would_act_on_are_escaped() {
+        let mut escaped = 0;
+        for c in '\0'..=char::MAX {
+            let text = c.to_string();
+            let out = shown(text.as_ref());
+            if hidden(c) {
+                escaped += 1;
+                assert!(out.starts_with('\\') && out.is_ascii(), "{out}");
+                let quoted = format!("{:?}", std::ffi::OsStr::new(&text));
+                assert!(!quoted.contains(c), "{quoted:?}");
+            } else {
+                assert_eq!(out, text);
+            }
+        }
+        // 65 controls and 172 format characters and separators.
+        assert_eq!(escaped, 65 + 172);
+    }
 
     #[test]
     fn a_depth_reads_as_python_int_and_saturates() {

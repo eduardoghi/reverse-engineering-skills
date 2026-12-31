@@ -13,6 +13,7 @@ use crate::commands::TableSummary;
 use crate::dfm::{
     DfmObject, DfmProp, DfmValue, FLAG_INLINE, push_str_budgeted, reserve_string, safe_text,
 };
+use crate::hash_bytes::{charge_growth, table_bytes};
 use crate::rtti::{ClassIndex, MethodTarget, method_target};
 use crate::strings::{budgeted_sort, safe_bytes, safe_len};
 use crate::symbols::{
@@ -142,19 +143,16 @@ impl<'a> EventResolver<'a> {
             report.skipped_targets = report.skipped_targets.saturating_add(1);
             let key_len = class.len() as u64 + method.len() as u64 + 2;
             budget.work(key_len)?;
-            budget.reserve(
-                key_len
-                    .saturating_add(name.name.len() as u64)
-                    .saturating_add(64 + std::mem::size_of::<usize>() as u64),
-            )?;
-            invalid_by_class
-                .entry((class, method))
-                .or_default()
-                .push(InvalidExport {
+            add_invalid(
+                &mut invalid_by_class,
+                (class, method),
+                InvalidExport {
                     name: name.name.to_vec(),
                     va,
                     label,
-                });
+                },
+                budget,
+            )?;
         }
         budgeted_sort(
             &mut functions,
@@ -373,7 +371,6 @@ impl<'a> EventResolver<'a> {
         }
         let owner_lower = lower_text(owner, budget)?;
         let mut names: HashSet<String> = HashSet::new();
-        budget.reserve(48)?;
         budget.work((owner_lower.len() + 1) as u64)?;
         if let Some(methods) = self.exported_by_class.get(&owner_lower) {
             for method in methods {
@@ -403,12 +400,8 @@ impl<'a> EventResolver<'a> {
                 }
             }
         }
-        budget.reserve(32)?;
-        let methods = Rc::new(names);
-        budget.work(owner.len() as u64)?;
-        budget.reserve(owner.len() as u64 + 64)?;
-        self.methods_cache
-            .insert(owner.to_owned(), Rc::clone(&methods));
+        let methods = share(names, budget)?;
+        keep_for_owner(&mut self.methods_cache, owner, Rc::clone(&methods), budget)?;
         Ok(methods)
     }
 
@@ -422,11 +415,8 @@ impl<'a> EventResolver<'a> {
             budget.work(1)?;
             budget.push(&mut vmts, class.vmt)?;
         }
-        budget.reserve(32)?;
-        let vmts = Rc::new(vmts);
-        budget.work(owner.len() as u64)?;
-        budget.reserve(owner.len() as u64 + 64)?;
-        self.vmts_cache.insert(owner.to_owned(), Rc::clone(&vmts));
+        let vmts = share(vmts, budget)?;
+        keep_for_owner(&mut self.vmts_cache, owner, Rc::clone(&vmts), budget)?;
         Ok(vmts)
     }
 
@@ -869,7 +859,12 @@ fn build_function_maps(
     let mut by_class: HashMap<(String, String), Vec<usize>> = HashMap::new();
     let mut by_method: HashMap<String, Vec<usize>> = HashMap::new();
     let mut exported_by_class: HashMap<String, Vec<String>> = HashMap::new();
-    budget.reserve((functions.len() as u64).saturating_mul(256))?;
+    // Each map reserves a key per function, so no insert grows one.
+    budget.reserve(
+        table_bytes::<((String, String), Vec<usize>)>(functions.len())
+            .saturating_add(table_bytes::<(String, Vec<usize>)>(functions.len()))
+            .saturating_add(table_bytes::<(String, Vec<String>)>(functions.len())),
+    )?;
     by_class
         .try_reserve(functions.len())
         .map_err(|_| Error::Allocation)?;
@@ -882,28 +877,23 @@ fn build_function_maps(
     for (index, function) in functions.iter().enumerate() {
         let key_len = function.class.len() as u64 + function.method.len() as u64 + 2;
         budget.work(key_len.saturating_mul(2))?;
+        // The copies of the class and the method that the keys and the list
+        // of methods take, whether or not the key is new.
+        let class_len = function.class.len() as u64;
+        let method_len = function.method.len() as u64;
         budget.reserve(
-            key_len
-                .saturating_add(96)
-                .saturating_add(std::mem::size_of::<usize>() as u64 * 2),
+            class_len
+                .saturating_mul(2)
+                .saturating_add(method_len.saturating_mul(3)),
         )?;
-        by_class
+        let same_method = by_class
             .entry((function.class.clone(), function.method.clone()))
-            .or_default()
-            .push(index);
-        by_method
-            .entry(function.method.clone())
-            .or_default()
-            .push(index);
-        budget.reserve(
-            key_len
-                .saturating_add(96)
-                .saturating_add(std::mem::size_of::<usize>() as u64 * 2),
-        )?;
-        exported_by_class
-            .entry(function.class.clone())
-            .or_default()
-            .push(function.method.clone());
+            .or_default();
+        budget.push(same_method, index)?;
+        let named = by_method.entry(function.method.clone()).or_default();
+        budget.push(named, index)?;
+        let of_class = exported_by_class.entry(function.class.clone()).or_default();
+        budget.push(of_class, function.method.clone())?;
     }
     Ok((by_class, by_method, exported_by_class))
 }
@@ -960,10 +950,59 @@ fn insert_address(set: &mut HashSet<u64>, address: u64, budget: &mut Budget) -> 
 }
 
 fn insert_method_name(names: &mut HashSet<String>, name: &str, budget: &mut Budget) -> Result<()> {
-    budget.work((name.len() + 1) as u64)?;
-    budget.reserve((name.len() + 48) as u64)?;
+    let lookup = (name.len() + 1) as u64;
+    budget.work(lookup)?;
+    if names.contains(name) {
+        return Ok(());
+    }
+    // `insert` looks the name up again.
+    budget.work(lookup)?;
+    charge_growth::<String>(budget, names.len(), names.capacity())?;
+    budget.reserve(name.len() as u64)?;
     names.insert(name.to_owned());
     Ok(())
+}
+
+/// Keeps `export` under `key` with the exports of the same name that have no
+/// code.
+fn add_invalid(
+    invalid: &mut HashMap<(String, String), Vec<InvalidExport>>,
+    key: (String, String),
+    export: InvalidExport,
+    budget: &mut Budget,
+) -> Result<()> {
+    if !invalid.contains_key(&key) {
+        charge_growth::<((String, String), Vec<InvalidExport>)>(
+            budget,
+            invalid.len(),
+            invalid.capacity(),
+        )?;
+    }
+    // `entry` looks the key up again, at the price the caller paid for the
+    // lookup above.
+    budget.work(key.0.len() as u64 + key.1.len() as u64 + 2)?;
+    budget.push(invalid.entry(key).or_default(), export)
+}
+
+/// Keeps `value` for `owner`, which `cache` does not hold yet.
+fn keep_for_owner<T>(
+    cache: &mut HashMap<String, T>,
+    owner: &str,
+    value: T,
+    budget: &mut Budget,
+) -> Result<()> {
+    budget.work(owner.len() as u64)?;
+    charge_growth::<(String, T)>(budget, cache.len(), cache.capacity())?;
+    budget.reserve(owner.len() as u64)?;
+    cache.insert(owner.to_owned(), value);
+    Ok(())
+}
+
+/// Puts `value` behind an `Rc`, whose allocation, two counts and the value,
+/// is charged first.
+fn share<T>(value: T, budget: &mut Budget) -> Result<Rc<T>> {
+    budget.reserve(std::mem::size_of::<(usize, usize, T)>() as u64)?;
+    Ok(Rc::new(value))
 }
 
 fn target_label(target: MethodTarget) -> &'static str {
@@ -1025,14 +1064,25 @@ fn budgeted_line(
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/table_images.rs"]
+mod table_images;
+
+#[cfg(test)]
 mod tests {
+    use super::table_images as tab;
     use super::{
-        ExportedFunction, budgeted_line, build_function_maps, insert_method_name,
-        parse_exported_method,
+        EventResolver, ExportedFunction, InvalidExport, add_invalid, budgeted_line,
+        build_function_maps, insert_address, insert_method_name, keep_for_owner,
+        parse_exported_method, share,
     };
-    use crate::{Budget, Limits, Va};
-    use std::collections::HashSet;
+    use crate::hash_bytes::assert_covers_every_size;
+    use crate::rtti::ClassIndex;
+    use crate::symbols::{ExportTable, ImportTable};
+    use crate::{Budget, Limits, PeView, Va, test_alloc};
+    use std::collections::{HashMap, HashSet};
     use std::fmt::Write as _;
+    use std::rc::Rc;
 
     #[test]
     fn parses_delphi_mangled_methods() {
@@ -1068,6 +1118,212 @@ mod tests {
             class: class.to_owned(),
             method: method.to_owned(),
         }
+    }
+
+    /// Sizes around each growth of a table, up to 14,337.
+    const SIZES: [usize; 28] = [
+        1, 2, 3, 4, 7, 8, 14, 15, 28, 29, 56, 57, 112, 113, 224, 225, 448, 449, 896, 897, 1_792,
+        1_793, 3_584, 3_585, 7_168, 7_169, 14_336, 14_337,
+    ];
+
+    fn unbounded() -> Budget {
+        Budget::new(Limits {
+            memory_bytes: u64::MAX,
+            work: u64::MAX,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn the_maps_of_the_functions_are_charged_before_they_allocate() {
+        for size in SIZES {
+            // A key and a list of its own for each function, and then one of
+            // each for all of them, so that the lists grow.
+            for shared in [false, true] {
+                let functions: Vec<_> = (0..size)
+                    .map(|at| {
+                        let at = if shared { 0 } else { at };
+                        function(&format!("t{at}"), &format!("run{at}"))
+                    })
+                    .collect();
+                let mut budget = unbounded();
+                test_alloc::start_following_budget();
+                let maps = build_function_maps(&functions, &mut budget).unwrap();
+                let report = test_alloc::stop();
+                drop(maps);
+                assert!(report.worst_excess <= 0, "{size} {shared} {report:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_method_name_is_charged_before_it_is_kept() {
+        let names: Vec<_> = (0..14_337).map(|at| format!("run{at}")).collect();
+        let mut budget = unbounded();
+        let mut set = HashSet::new();
+        for name in &names {
+            // Each call is compared with what it alone charges, twice for the
+            // same name, the second of which keeps nothing.
+            for _ in 0..2 {
+                test_alloc::start_following_budget();
+                insert_method_name(&mut set, name, &mut budget).unwrap();
+                let report = test_alloc::stop();
+                assert!(report.worst_excess <= 0, "{name} {report:?}");
+            }
+        }
+        assert_eq!(set.len(), names.len());
+    }
+
+    fn with_work(work: u64) -> Budget {
+        Budget::new(Limits {
+            memory_bytes: u64::MAX,
+            work,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn both_lookups_of_a_new_method_name_are_paid_before_they_run() {
+        // Each lookup of "Run" takes 4 units.
+        let mut names = HashSet::new();
+        assert!(insert_method_name(&mut names, "Run", &mut with_work(7)).is_err());
+        assert!(names.is_empty());
+        let mut budget = unbounded();
+        insert_method_name(&mut names, "Run", &mut budget).unwrap();
+        assert_eq!(budget.used().work, 8);
+        // A name the set holds is looked up once.
+        insert_method_name(&mut names, "Run", &mut budget).unwrap();
+        assert_eq!(budget.used().work, 12);
+    }
+
+    #[test]
+    fn the_second_lookup_of_an_export_without_code_is_paid_before_it_runs() {
+        // The caller pays the first lookup, and each takes 7 units.
+        let key = || ("TA".to_owned(), "Run".to_owned());
+        let export = || InvalidExport {
+            name: Vec::new(),
+            va: None,
+            label: "forwarder",
+        };
+        let mut invalid = HashMap::new();
+        assert!(add_invalid(&mut invalid, key(), export(), &mut with_work(6)).is_err());
+        assert!(invalid.is_empty());
+        let mut budget = unbounded();
+        add_invalid(&mut invalid, key(), export(), &mut budget).unwrap();
+        add_invalid(&mut invalid, key(), export(), &mut budget).unwrap();
+        assert_eq!(budget.used().work, 14);
+    }
+
+    #[test]
+    fn the_name_of_an_owner_is_paid_before_it_is_kept() {
+        let mut cache = HashMap::new();
+        assert!(keep_for_owner(&mut cache, "TForm1", 0u64, &mut with_work(5)).is_err());
+        assert!(cache.is_empty());
+        let mut budget = unbounded();
+        keep_for_owner(&mut cache, "TForm1", 0u64, &mut budget).unwrap();
+        assert_eq!(budget.used().work, 6);
+    }
+
+    #[test]
+    fn an_address_is_charged_before_it_is_kept() {
+        let mut budget = unbounded();
+        let mut set = HashSet::new();
+        test_alloc::start_following_budget();
+        for address in 0..14_337 {
+            insert_address(&mut set, address, &mut budget).unwrap();
+            insert_address(&mut set, address, &mut budget).unwrap();
+        }
+        let report = test_alloc::stop();
+        assert_eq!(set.len(), 14_337);
+        assert!(report.worst_excess <= 0, "{report:?}");
+    }
+
+    #[test]
+    fn what_the_resolver_keeps_for_an_owner_is_charged_before_it_is() {
+        let mut text = tab::Text::new();
+        text.at(0x1000, &[0xc3]);
+        let data = tab::image(&text, None);
+        let mut budget = unbounded();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let exports = ExportTable::parse(&view, &mut budget).unwrap();
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let index = ClassIndex::discover(&view, &mut budget).unwrap();
+        let mut resolver =
+            EventResolver::new(&view, &imports, &index, &exports, &mut budget).unwrap();
+        // Short names, so the room that the charges of the text leave stays
+        // below the allocations that are compared.
+        let owners: Vec<_> = (0..14_337).map(|at| format!("{at:x}")).collect();
+        for owner in &owners {
+            test_alloc::start_following_budget();
+            let methods = resolver.methods_of(owner, &mut budget).unwrap();
+            let report = test_alloc::stop();
+            assert!(methods.is_empty());
+            assert!(report.worst_excess <= 0, "{owner} {report:?}");
+        }
+    }
+
+    #[test]
+    fn an_export_without_code_is_charged_before_it_is_kept() {
+        for shared in [false, true] {
+            let keys: Vec<_> = (0..14_337)
+                .map(|at| {
+                    let at = if shared { 0 } else { at };
+                    (format!("t{at}"), format!("run{at}"))
+                })
+                .collect();
+            let mut budget = unbounded();
+            let mut invalid = HashMap::new();
+            for key in keys {
+                test_alloc::start_following_budget();
+                let export = InvalidExport {
+                    name: Vec::new(),
+                    va: None,
+                    label: "forwarder",
+                };
+                add_invalid(&mut invalid, key, export, &mut budget).unwrap();
+                let report = test_alloc::stop();
+                assert!(report.worst_excess <= 0, "{shared} {report:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_kept_for_an_owner_is_charged_before_it_is() {
+        let owners: Vec<_> = (0..14_337).map(|at| format!("t{at}")).collect();
+        let values: Vec<_> = owners.iter().map(|_| Rc::new(HashSet::new())).collect();
+        let mut budget = unbounded();
+        let mut cache: HashMap<String, Rc<HashSet<String>>> = HashMap::new();
+        for (owner, value) in owners.iter().zip(values) {
+            test_alloc::start_following_budget();
+            keep_for_owner(&mut cache, owner, value, &mut budget).unwrap();
+            let report = test_alloc::stop();
+            assert!(report.worst_excess <= 0, "{report:?}");
+        }
+        assert_eq!(cache.len(), owners.len());
+    }
+
+    #[test]
+    fn a_shared_value_is_charged_what_it_takes_before_it_does() {
+        let mut budget = unbounded();
+        test_alloc::start_following_budget();
+        let names = share(HashSet::<String>::new(), &mut budget).unwrap();
+        let report = test_alloc::stop();
+        assert_eq!(report.worst_excess, 0, "{report:?}");
+        test_alloc::start_following_budget();
+        let vmts = share(Vec::<Va>::new(), &mut budget).unwrap();
+        let report = test_alloc::stop();
+        assert_eq!(report.worst_excess, 0, "{report:?}");
+        drop((names, vmts));
+    }
+
+    #[test]
+    fn the_tables_of_exports_without_code_are_covered_at_every_size() {
+        assert_covers_every_size(|at| {
+            (
+                (format!("c{at}"), String::new()),
+                Vec::<InvalidExport>::new(),
+            )
+        });
     }
 
     #[test]

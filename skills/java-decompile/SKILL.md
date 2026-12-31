@@ -36,15 +36,20 @@ Run `java-decompile --check` if any of them seems to be missing.
    ```
 
    Vineflower still copies every non-class resource in the JAR (`.properties`, `.xml`, `.txt`) into the
-   output. Only the `.java` files under the prefix are decompiled.
+   output. Only the classes under the prefix are decompiled. Kotlin classes come out as `.kt` files.
 
-4. **Get a second opinion from CFR** when a method looks wrong: missing bodies, `<unknown>` types, tangled
-   control flow, or a comment saying it couldn't be decompiled. `--jarfilter` is a regex over dotted class
-   names:
+4. **Get a second opinion from CFR** when `java-decompile` exits with 1 and says that the output is
+   incomplete, and when a method looks wrong: missing bodies, `<unknown>` types or tangled control flow.
+   `--jarfilter` is a regex over dotted class names:
 
    ```sh
    cfr app.jar --outputdir /tmp/app-src-cfr --jarfilter '^com\.vendor\.product\.Foo$'
    ```
+
+   CFR also exits with 0 when it fails, so search its output. `This method has failed to decompile`,
+   `Exception decompiling`, `Decompilation failed`, `Analysis utterly failed` and `Unable to fully
+   structure code` (followed by `** GOTO` lines) mean that the method is missing or isn't valid Java. A
+   `WARNING -` comment or `** MonitorExit` says that the code may not behave like the bytecode.
 
 5. **Confirm in the bytecode** when a conclusion depends on a branch, a constant, the exact method called
    or the order of operations, and always when Vineflower and CFR disagree:
@@ -80,6 +85,42 @@ there when you need to know what a method does.
 
 ## java-decompile behaviour
 
+- The exit status says whether the output is whole. It is 1, with the sources written, when stderr says
+  `incomplete`:
+  - methods or classes that Vineflower couldn't decompile (`$VF: Couldn't be decompiled`,
+    `$VF: Unable to decompile class`), and the class of a Kotlin lambda or function reference that it left
+    out (`<unrepresentable>.INSTANCE` where it is used);
+  - classes that Vineflower lost and that were decompiled again without their members with the synthetic or
+    bridge flag. It loses a whole Kotlin class for one method with a type like `Function1<*, R>`. Read the
+    members that are missing with `javap -c -p`;
+  - code that Vineflower marks as wrong or unfinished (`$VF: Variable merging failed`,
+    `$VF: Made invalid labels!` and others of this kind);
+  - classes that are in the input more than once, of which one copy was decompiled. The copies can be the
+    same, as in a build folder that has the classes and their JAR, so compare them before you rely on one;
+  - classes that have no source in the output. Two names that differ only in case share a file on a file
+    system that ignores case. A name with a slash at the end, `p/B.class/`, is one that Java loads and
+    Vineflower, CFR and `jar xf` take for a folder, so treat the archive as hostile and extract that entry
+    with `unzip -p`;
+  - other errors in Vineflower's log, such as a file that it couldn't copy.
+
+  Don't draw a conclusion from a method that is listed there before reading it in CFR or in `javap`.
+  Other `$VF:` comments, such as `Could not inline inconsistent finally blocks`, leave code that does the
+  same and don't change the exit status.
+- A warning in stderr, with exit status 0, says what wasn't decompiled by design: archives inside the
+  input, classes under `META-INF/versions`, and the inner classes of a `.class` file given on its own,
+  which Java keeps in files next to it.
+- Some code is left out without a word and with exit status 0. On code that you don't trust, look for it:
+  - anonymous and local classes that no code creates by name. `-- --decompile-inner=false` writes every class
+    to a source of its own, such as `p/A$1.java`;
+  - constants of a string concatenation that have the characters U+0001 or U+0002, which `javap -v` shows;
+  - classes that the program keeps under another name and loads by itself, such as the `.SCL.lombok` files of
+    Lombok. They are copied like any other file.
+- Members with the synthetic flag and methods with the bridge flag are written, with a `$VF: synthetic` or
+  `$VF: bridge method` comment in Java sources, because an obfuscator can set either flag on any method.
+  Compilers add such methods too. A bridge that a compiler added calls the method of the same name with
+  other types, so `return this.getTree();` in one isn't a recursion. `javap -c` shows which method it
+  calls. For code that you trust, `-- --remove-synthetic=true --remove-bridge=true` leaves them all out.
+- The log of Vineflower is printed when it ends, so a long run shows nothing until then.
 - Without an output directory it creates a new `${TMPDIR:-/tmp}/<jar name>-src.XXXXXX` with `mktemp`
   and prints the final path. Read the path from the output instead of guessing it.
 - Every output directory it creates, or finds empty and starts using, gets a `.java-decompile-output`

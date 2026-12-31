@@ -15,6 +15,22 @@ add up to the totals, and the whole save can't expand past 1 GiB. A file
 that ends in the middle of a chunk is an error, but one cut right between
 two chunks looks complete to unpack, since the format doesn't store the
 total.
+
+props decodes numbers, booleans, texts, names, enums and the structs that
+Unreal writes as raw bytes, and counts the items of arrays. Properties of other
+types, such as ObjectProperty, SoftObjectProperty, TextProperty, MapProperty,
+SetProperty and the delegates, show only their type and size. Their values are
+in the save and aren't read, and no mark or message says it.
+
+The exit status of props is 0 when nothing had to be marked as unreadable and
+1 when a value can't be read, which includes an array with fewer items than it
+declares and a list of fields that breaks after one of them. What can't be
+read is marked (unreadable: ...) and the listing goes on. A struct that
+doesn't even start as a list of fields is marked (not a tagged property list:
+...) and doesn't change the status, since Unreal writes some structs in its
+own way. Neither does a text with UTF-16 that isn't valid, such as one cut in
+the middle of a character. It shows U+FFFD there, and a line on stderr counts
+those texts.
 """
 import argparse
 import ctypes
@@ -59,6 +75,9 @@ class Malformed(Exception):
 
 
 class Reader:
+    replaced = 0  # texts with UTF-16 that isn't valid, in all the readers
+    last_replaced = -1
+
     def __init__(self, data, pos=0, end=None):
         self.data = data
         self.pos = pos
@@ -86,7 +105,15 @@ class Reader:
         raw = self.take(-2 * n)
         if raw[-2:] != b"\0\0":
             raise Malformed(f"string at {self.pos + 2 * n - 4} has no terminator")
-        return raw[:-2].decode("utf-16-le", "replace")
+        text = raw[:-2]
+        try:
+            return text.decode("utf-16-le")
+        except UnicodeDecodeError:
+            # A text can be read twice, when what follows it decides how to go on.
+            if self.pos > Reader.last_replaced:
+                Reader.last_replaced = self.pos
+                Reader.replaced += 1
+            return text.decode("utf-16-le", "replace")
 
 
 def load_oodle(path):
@@ -277,6 +304,22 @@ def read_tag(r, h):
     return name, kind, size, extra
 
 
+class Listing(list):
+    """The lines of a property listing, with what decides the exit status."""
+    unreadable = 0  # what is only marked as unreadable
+    fields = 0  # tags read, which shows that some bytes are a property list
+
+
+def tag_starts(r):
+    """Whether a name and the type of a property start here, which bytes that aren't a list don't have."""
+    probe = Reader(r.data, r.pos, r.end)
+    try:
+        probe.fstring()
+        return probe.fstring().endswith("Property")
+    except Malformed:
+        return False
+
+
 def escape(text):
     return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)
 
@@ -317,6 +360,7 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
     v = Reader(r.data, r.pos, end)
     label = escape(kind + "".join(f" {extra[k]}" for k in ("struct", "enum", "inner", "value") if k in extra))
     value, children = "", None
+    left = 0  # bytes that a decoded value leaves
     try:
         if kind in NUMBERS:
             value = str(v.unpack(NUMBERS[kind]))
@@ -333,6 +377,7 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
             value = f"{count} items"
             if extra.get("inner") in ("StrProperty", "NameProperty") and count <= 16:
                 value += " " + repr([v.fstring() for _ in range(count)])
+                left = v.end - v.pos
             elif extra.get("inner") == "StructProperty" and depth > 0:
                 # Unreal writes a tag that repeats the array's name before the items from
                 # package version 500 on, but some games' saves leave it out, so look for it.
@@ -358,12 +403,18 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
                 value = raw
             elif depth > 0:
                 children = ("fields", None, None, v)
+        if kind in NUMBERS or kind in ("BoolProperty", "StrProperty", "NameProperty", "EnumProperty", "ByteProperty"):
+            left = v.end - v.pos
     except Malformed as e:
         value = f"(unreadable: {e})"
+        out.unreadable += 1
     index = f"[{extra['index']}]" if extra.get("index") else ""
     out.append(f"{pad}{escape(name)}{index}\t{label}\t{size} bytes\t{escape(value)}".rstrip())
+    if left:
+        out.append(f"{pad}  ({left} bytes after the value aren't read)")
     if children:
         mode, count, inner, cr = children
+        fields = out.fields
         try:
             if mode == "fields":
                 list_props(cr, h, depth - 1, indent + 1, out)
@@ -376,7 +427,8 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
                 # a count larger than the bytes ends here instead of looping.
                 for i in range(count):
                     if cr.pos >= cr.end:
-                        out.append(f"{pad}  (the array declares {count} items but its bytes end after {i})")
+                        out.append(f"{pad}  (unreadable: the array declares {count} items but its bytes end after {i})")
+                        out.unreadable += 1
                         break
                     out.append(f"{pad}  [{i}]")
                     list_props(cr, h, depth - 1, indent + 2, out)
@@ -386,16 +438,28 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
                              and cr.data[cr.pos:cr.end] in EMPTY_SOFT_PATH_RESTS):
                 out.append(f"{pad}  ({left} bytes after the fields aren't read)")
         except Malformed as e:
-            out.append(f"{pad}  (not a tagged property list: {e})")
+            # Unreal writes some structs in its own way, which doesn't read as a list. A list that
+            # breaks after one of its fields is damaged. The names in a soft path can look like a field.
+            if out.fields > fields and struct_name not in SOFT_PATHS:
+                out.append(f"{pad}  (unreadable: {e})")
+                out.unreadable += 1
+            else:
+                out.append(f"{pad}  (not a tagged property list: {e})")
     r.pos = end
 
 
 def list_props(r, h, depth, indent, out):
     """Print the properties up to the None that Unreal writes after every property list."""
     while r.pos < r.end:
-        tag = read_tag(r, h)
+        start = r.pos
+        try:
+            tag = read_tag(r, h)
+        except Malformed:
+            out.fields += tag_starts(Reader(r.data, start, r.end))
+            raise
         if tag is None:
             return
+        out.fields += tag[1].endswith("Property")
         describe(r, h, *tag, depth, indent, out)
     raise Malformed(f"the property list ends at byte {r.pos} without None")
 
@@ -432,7 +496,7 @@ def cmd_props(data, args):
           + f", class {escape(h['class'])}")
     if h["package_ue5"] is not None and h["package_ue5"] >= UE5_PROPERTY_TAG_EXTENSION:
         sys.exit("ue-save: property tags of UE 5.4 and newer aren't read")
-    out = []
+    out = Listing()
     try:
         list_props(r, h, args.depth, 0, out)
     finally:
@@ -444,6 +508,8 @@ def cmd_props(data, args):
     if r.pos < len(data):
         after = "the property list" if guid is None else "the object GUID" if guid else "the object GUID flag"
         print(f"{len(data) - r.pos} bytes after {after}, from offset {r.pos}")
+    if out.unreadable:
+        sys.exit(f"ue-save: {args.file}: the listing is incomplete, with {out.unreadable} of its values unreadable")
 
 
 def main():
@@ -462,7 +528,11 @@ def main():
                                    "structs and arrays show their type and size. With --depth N, the "
                                    "fields of structs and of arrays of structs are listed N levels deep. "
                                    "The GUID of the save object follows when it has one, and any bytes "
-                                   "after the object are counted.")
+                                   "after the object are counted. Properties of other types, such as "
+                                   "ObjectProperty, SoftObjectProperty, TextProperty, MapProperty, "
+                                   "SetProperty and the delegates, show only their type and size, and "
+                                   "their values aren't read. The exit status is 1 when a value can't "
+                                   "be read.")
     p.add_argument("file")
     p.add_argument("--oodle", metavar="LIB", help="Oodle library for Oodle-compressed blocks")
     p.add_argument("--depth", type=int, default=0, help="levels of struct fields to list (default 0)")
@@ -470,7 +540,13 @@ def main():
     args = ap.parse_args()
     try:
         data = gvas_bytes(open(args.file, "rb").read(), args.oodle)
-        args.func(data, args)
+        try:
+            args.func(data, args)
+        finally:
+            if Reader.replaced:
+                sys.stdout.flush()  # the listing comes before the message, as when it is one stream
+                print(f"ue-save: {args.file}: {Reader.replaced} texts have UTF-16 that isn't valid, shown as U+FFFD",
+                      file=sys.stderr)
     except OSError as e:
         if reader_stopped(e):
             raise

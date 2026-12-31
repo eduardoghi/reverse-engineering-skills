@@ -30,6 +30,8 @@ type Function struct {
 	EntryLine int
 	StartLine int
 	Problems  []string
+	// NameDoubtful is set when the record that gives the name is not the one of this entry.
+	NameDoubtful bool
 }
 
 // Functions decodes the function table once and returns a listing to walk. It returns nil when
@@ -75,7 +77,10 @@ func (fs *Functions) Entry(i int) uint64 { return fs.l.Funcs[i].Entry }
 func (fs *Functions) At(i int) Function {
 	res, f, r := fs.res, fs.res.File, &fs.l.Funcs[i]
 	fn := Function{Name: fs.l.Name(r), File: fs.l.File(r), EntryLine: int(r.EntryLine), StartLine: int(r.StartLine),
-		Problems: r.Problems.Messages()}
+		Problems: r.Problems.Messages(), NameDoubtful: r.Problems&pclntab.ProblemEntry != 0}
+	if r.HasName && len(fn.Name) == 0 {
+		fn.Problems = append(fn.Problems, "empty name")
+	}
 	base := uint64(0)
 	if res.Table.EntriesAreOffsets() {
 		base = res.textStart

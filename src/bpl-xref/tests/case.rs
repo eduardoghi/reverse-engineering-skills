@@ -221,12 +221,12 @@ fn a_narrow_compare_names_the_narrow_register() {
 
 #[test]
 fn a_mask_bound_has_no_default() {
-    // and eax, 3; jmp [eax*4+T]
+    // mov eax, ecx; nop; and eax, 3; jmp [eax*4+T]
     let mut pe = Pe::new();
     pe.export("Mask", 0x1100);
     pe.code(
         0x1100,
-        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xe0, 0x03],
+        &[0x55, 0x8b, 0xec, 0x8b, 0xc1, 0x90, 0x83, 0xe0, 0x03],
     );
     table_jump(&mut pe, 0x1109, 0x85, 0x1140);
     table(&mut pe, 0x1140, &[0x1150, 0x1160, 0x1150, 0x1170]);
@@ -376,7 +376,7 @@ fn bytes_that_change_the_selector_after_the_bound_give_no_map() {
 }
 
 #[test]
-fn an_unanchored_byte_table_and_mask_are_read_like_a_flow_table() {
+fn an_unanchored_byte_table_is_read_like_a_flow_table_and_a_mask_is_not() {
     let mut pe = Pe::new();
     // movzx eax, byte [esi]; cmp eax, 3; ja; movzx eax, byte [eax+B]; jmp [eax*4+T]
     pe.code(0x1200, &[0x0f, 0xb6, 0x06, 0x83, 0xf8, 0x03]);
@@ -387,8 +387,8 @@ fn an_unanchored_byte_table_and_mask_are_read_like_a_flow_table() {
     pe.code(0x1230, &[1, 0, 0, 1]);
     table(&mut pe, 0x1240, &[0x1250, 0x1260]);
     returns(&mut pe, &[0x1250, 0x1260, 0x1270]);
-    // mov eax, [esi]; and eax, 1; jmp [eax*4+T]
-    pe.code(0x1300, &[0x8b, 0x06, 0x83, 0xe0, 0x01]);
+    // mov eax, ecx; and eax, 1; jmp [eax*4+T], where nothing shows an entry
+    pe.code(0x1300, &[0x8b, 0xc1, 0x83, 0xe0, 0x01]);
     table_jump(&mut pe, 0x1305, 0x85, 0x1340);
     table(&mut pe, 0x1340, &[0x1350, 0x1360]);
     returns(&mut pe, &[0x1350, 0x1360]);
@@ -401,12 +401,7 @@ fn an_unanchored_byte_table_and_mask_are_read_like_a_flow_table() {
          \x20   0, 3 -> 0x00401260\n\
          \x20   1, 2 -> 0x00401250\n\
          \x20   above 3 -> 0x00401270 (default)\n\
-         0x00401305 case on eax (0..1), jump table 0x00401340\n\
-         \x20   evidence: unanchored, read from the bytes before the jump, since no recovered \
-         code covers it\n\
-         \x20   selector bounded by and eax, 1, without a default\n\
-         \x20   0 -> 0x00401350\n\
-         \x20   1 -> 0x00401360\n"
+         401305: no recovered code covers this address\n"
     );
 }
 
@@ -423,13 +418,40 @@ fn an_unrelocated_unanchored_table_gives_no_map() {
 }
 
 #[test]
+fn an_unanchored_entry_that_no_index_names_needs_its_relocation() {
+    for relocated in [true, false] {
+        let mut pe = Pe::new();
+        // cmp eax, 1; ja; movzx eax, byte [eax+B]; jmp [eax*4+T], with the
+        // indexes 0 and 2
+        pe.code(0x1200, &[0x0f, 0xb6, 0x06, 0x83, 0xf8, 0x01]);
+        short(&mut pe, 0x1206, 0x77, 0x1270);
+        pe.code(0x1208, &[0x0f, 0xb6, 0x80]);
+        pe.pointer(0x120b, 0x1230);
+        table_jump(&mut pe, 0x120f, 0x85, 0x1240);
+        pe.code(0x1230, &[0, 2]);
+        table(&mut pe, 0x1240, &[0x1250, 0x1260, 0x1260]);
+        returns(&mut pe, &[0x1250, 0x1260, 0x1270]);
+        if !relocated {
+            pe.relocations.retain(|&rva| rva != 0x1244);
+        }
+        let text = printed(&pe.build(), &[0x120f], None);
+        let expected = if relocated {
+            "0x0040120f case on eax (0..1)"
+        } else {
+            "40120f: no recovered code covers this address"
+        };
+        assert!(text.starts_with(expected), "{text}");
+    }
+}
+
+#[test]
 fn the_answers_do_not_depend_on_the_order_or_repetition_of_the_sites() {
     let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
     // A second function with a mask table, and a site read from the bytes.
     pe.export("Mask", 0x1400);
     pe.code(
         0x1400,
-        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xe0, 0x01],
+        &[0x55, 0x8b, 0xec, 0x8b, 0xc1, 0x90, 0x83, 0xe0, 0x01],
     );
     table_jump(&mut pe, 0x1409, 0x85, 0x1440);
     table(&mut pe, 0x1440, &[0x1450, 0x1460]);
@@ -490,7 +512,7 @@ fn every_kind() -> (Vec<u8>, Vec<Va>) {
     pe.export("Mask", 0x1400);
     pe.code(
         0x1400,
-        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xe0, 0x01],
+        &[0x55, 0x8b, 0xec, 0x8b, 0xc1, 0x90, 0x83, 0xe0, 0x01],
     );
     table_jump(&mut pe, 0x1409, 0x85, 0x1440);
     table(&mut pe, 0x1440, &[0x1450, 0x1460]);

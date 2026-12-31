@@ -16,6 +16,7 @@ fn stack(disp: i32, size: u8) -> Mem {
         index: NO_REG,
         scale: 1,
         size,
+        bit: NO_REG,
         segment: false,
         disp: disp as u32,
     }
@@ -57,6 +58,21 @@ fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
                 }
                 Err(_) => Value::top_f(hypotheses),
             }
+        }
+        Place::AnyFrame
+            if mem.index == NO_REG
+                && mem.bit == NO_REG
+                && mem.base < 8
+                && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. }) =>
+        {
+            Value::new(
+                Kind::Origin {
+                    site,
+                    kind: OriginKind::Load,
+                    frame: true,
+                },
+                hypotheses.union(state.memory),
+            )
         }
         // Any position, or a value the memory holds while the escape is off.
         Place::AnyFrame => {
@@ -183,6 +199,7 @@ fn read(state: &State, src: Src, site: u32, cx: &Cx<'_>) -> Value {
         }
         Src::Imm(value) => Value::constant(value),
         Src::Load(mem) => load(state, mem, site, cx),
+        Src::Unknown => Value::top_f(HypothesisSet::EMPTY),
     }
 }
 
@@ -582,9 +599,10 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// escape, so there the bytes no position covers do not count. When what
 /// it receives may hold a frame address, the callee may keep it, return it
 /// or store it, so the escape turns on, every position becomes unknown and
-/// the destroyed registers `TopF`. Otherwise, under H-ABI, the results are
-/// `Origin(site, CallResult)` and the other destroyed registers `Top`, and
-/// the positions above the arguments keep their values. The positions below
+/// the destroyed registers `TopF`, a result `Origin(site, CallResult, true)`.
+/// Otherwise, under H-ABI, the results are `Origin(site, CallResult, false)`
+/// and the other destroyed registers `Top`, and the positions above the
+/// arguments keep their values. The positions below
 /// ESP (the frame of the callee and the return address) and the arguments it
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
@@ -653,15 +671,15 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
             Some(hypotheses) if destroyed & (1 << reg) == 0 => {
                 before[usize::from(reg)].assuming(hypotheses)
             }
-            _ if given => Value::top_f(abi),
             _ if results & (1 << reg) != 0 => Value::new(
                 Kind::Origin {
                     site,
                     kind: OriginKind::CallResult,
-                    frame: false,
+                    frame: given,
                 },
                 abi,
             ),
+            _ if given => Value::top_f(abi),
             _ => Value::top(abi),
         };
     }

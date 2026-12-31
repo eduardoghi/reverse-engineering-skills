@@ -1,7 +1,10 @@
+use std::ops::Range;
+
 use object::endian::{LittleEndian as LE, U16};
 use object::pe;
 
 use super::{TableIssue, TableState, TableStatus, advance};
+use crate::cfg::search_work;
 use crate::image::{head, table};
 use crate::{Budget, PeView, Result, Rva};
 
@@ -113,6 +116,12 @@ fn walk(
     }
     let mut remaining = &tail[..size.min(tail.len())];
     let mut accepted = false;
+    // The region that held the last target. The targets of a table are
+    // neighbours, so one search of the section table serves many of them. A
+    // target outside it pays a search, its comparisons and the look at the
+    // section found, before the search runs.
+    let mut region = 0..0;
+    let search = search_work(image.sections().len()) + 1;
     while !remaining.is_empty() {
         let Some(block) = status.recover(
             head::<pe::ImageBaseRelocation>(remaining, budget, "base relocation block header"),
@@ -163,7 +172,11 @@ fn walk(
                 // Keep other machine-specific relocation types as raw records.
                 _ => (1, 0),
             };
-            if !image.memory_span(rva, width) {
+            if !region.contains(&rva.0) {
+                budget.work(search)?;
+                region = region_of(image, rva);
+            }
+            if !region.contains(&rva.0) || width > region.end - rva.0 {
                 status.damage(TableIssue::RelocationTarget);
                 continue;
             }
@@ -179,4 +192,197 @@ fn walk(
     }
     status.finish(accepted);
     Ok(status)
+}
+
+/// The RVAs of the headers or of the section that holds `rva`, and none where
+/// no section does. A span that starts inside is mapped, as
+/// [`PeView::memory_span`] says, when it also ends inside.
+fn region_of(image: &PeView<'_>, rva: Rva) -> Range<u32> {
+    if rva.0 < image.headers_size() {
+        return 0..image.headers_size();
+    }
+    image.section_at(rva).map_or(0..0, |section| {
+        section.rva.0..section.rva.0 + section.mapped_size
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+
+    const HEADERS: usize = 0x1000;
+    const RELOC_RAW: usize = 0x200;
+    const PAGE: u32 = 0x1000;
+
+    /// The page of section `index`. A page without a section follows each.
+    fn page(index: u16) -> u32 {
+        PAGE + 2 * PAGE * u32::from(index)
+    }
+
+    /// A PE32 with `sections` sections of one page each, the first holding the
+    /// relocation blocks, each given as its page and words. Each section states
+    /// a virtual size short of the page, which its mapping rounds up.
+    fn image(sections: u16, blocks: &[(u32, Vec<u16>)]) -> Vec<u8> {
+        let mut data = vec![0u8; HEADERS + RELOC_RAW];
+        let put16 = |data: &mut [u8], at: usize, value: u16| {
+            data[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |data: &mut [u8], at: usize, value: u32| {
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        data[..2].copy_from_slice(b"MZ");
+        put32(&mut data, 0x3c, 0x80);
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut data, 0x84, 0x14c);
+        put16(&mut data, 0x86, sections);
+        let optional = 0x98;
+        let table = optional + 96 + 16 * 8;
+        put16(&mut data, 0x94, (table - optional) as u16);
+        put16(&mut data, 0x96, 0x2102);
+        put16(&mut data, optional, 0x10b);
+        put32(&mut data, optional + 28, 0x40_0000);
+        put32(&mut data, optional + 32, PAGE);
+        put32(&mut data, optional + 36, 0x200);
+        put32(&mut data, optional + 56, page(sections));
+        put32(&mut data, optional + 60, HEADERS as u32);
+        put32(&mut data, optional + 92, 16);
+        for index in 0..sections {
+            let header = table + 40 * usize::from(index);
+            put32(&mut data, header + 8, PAGE - 0x100);
+            put32(&mut data, header + 12, page(index));
+            if index == 0 {
+                put32(&mut data, header + 16, RELOC_RAW as u32);
+                put32(&mut data, header + 20, HEADERS as u32);
+            }
+        }
+        let mut at = HEADERS;
+        for (target, words) in blocks {
+            let size = 8 + 2 * words.len();
+            put32(&mut data, at, *target);
+            put32(&mut data, at + 4, size as u32);
+            for (index, &word) in words.iter().enumerate() {
+                put16(&mut data, at + 8 + 2 * index, word);
+            }
+            at += size;
+        }
+        put32(&mut data, optional + 96 + 5 * 8, PAGE);
+        put32(&mut data, optional + 96 + 5 * 8 + 4, (at - HEADERS) as u32);
+        data
+    }
+
+    fn highlow(offset: u16) -> u16 {
+        pe::IMAGE_REL_BASED_HIGHLOW.0 << 12 | offset
+    }
+
+    fn view(data: &[u8]) -> PeView<'_> {
+        PeView::parse(data, &mut Budget::default()).unwrap()
+    }
+
+    /// Scan under `limits`, with the entries visited, the work charged and
+    /// the looks made at the section table.
+    fn scan(data: &[u8], limits: Limits) -> (Result<(usize, TableStatus)>, u64, u64) {
+        let view = view(data);
+        let mut budget = Budget::new(limits);
+        let mut entries = 0;
+        crate::LOOKED.with(|looked| looked.set(0));
+        let status = Relocations::scan_highlow(&view, &mut budget, |_, _| {
+            entries += 1;
+            Ok(())
+        });
+        let looked = crate::LOOKED.with(std::cell::Cell::get);
+        (
+            status.map(|status| (entries, status)),
+            budget.used().work,
+            looked,
+        )
+    }
+
+    /// The targets of one region pay one search of the section table, however
+    /// many they are, and a target of another region pays another, before the
+    /// search runs.
+    #[test]
+    fn a_relocation_pays_the_search_of_a_new_region() {
+        for sections in [3u16, 5, 64, 90] {
+            let search = search_work(usize::from(sections)) + 1;
+            // padding only, so that no entry is searched
+            let empty = scan(
+                &image(sections, &[(page(0), vec![0; 2])]),
+                Limits::default(),
+            );
+            for count in [1u16, 4, 100] {
+                let mut words: Vec<u16> = (0..count).map(|at| highlow(4 * at)).collect();
+                words.resize(words.len().next_multiple_of(2), 0);
+                let data = image(sections, &[(page(1), words.clone())]);
+                let (scanned, work, looked) = scan(&data, Limits::default());
+                assert_eq!(scanned.unwrap().0, usize::from(count));
+                // the block header, its words, the entries and one search
+                let block = 8 + 2 * words.len() as u64;
+                assert_eq!(work, block + u64::from(count) + search);
+                assert!(looked - empty.2 <= search, "{sections}: {looked}");
+            }
+            // each block goes to another region than the one before
+            let blocks: Vec<(u32, Vec<u16>)> = [0, 1, 2, 1, 0, 2]
+                .map(|index| (page(index), vec![highlow(0), highlow(4)]))
+                .to_vec();
+            let (scanned, work, looked) = scan(&image(sections, &blocks), Limits::default());
+            assert_eq!(scanned.unwrap().0, 12);
+            assert_eq!(work, 6 * (8 + 4 + 2 + search));
+            assert!(looked <= 6 * search + empty.2, "{sections}: {looked}");
+            // one unit short of the first search, it does not run
+            let (refused, _, looked) = scan(
+                &image(sections, &[(page(1), vec![highlow(0), 0])]),
+                Limits {
+                    work: 8 + 4 + search - 1,
+                    ..Limits::default()
+                },
+            );
+            assert!(refused.is_err());
+            assert_eq!(looked, empty.2);
+        }
+    }
+
+    /// A target without a section, or one that ends past its section, is
+    /// damage, after a target of the same region too.
+    #[test]
+    fn a_target_outside_its_region_is_damage() {
+        for (blocks, kept) in [
+            (vec![(page(1) + PAGE, vec![highlow(0), 0])], 0),
+            (vec![(page(1), vec![highlow(0), highlow(0xffc)])], 2),
+            (vec![(page(1), vec![highlow(0), highlow(0xffd)])], 1),
+            (vec![(page(3), vec![highlow(0), 0])], 0),
+        ] {
+            let (scanned, ..) = scan(&image(3, &blocks), Limits::default());
+            let (entries, status) = scanned.unwrap();
+            assert_eq!(entries, kept, "{blocks:x?}");
+            let damaged = status
+                .issues()
+                .any(|(issue, _)| issue == TableIssue::RelocationTarget);
+            assert_eq!(
+                damaged,
+                blocks[0].1.iter().filter(|&&word| word != 0).count() > kept
+            );
+        }
+    }
+
+    /// The region of an address answers for a span from it as the image does,
+    /// and is the region of every address inside it, so the region of the
+    /// last target may answer for the next one.
+    #[test]
+    fn the_region_of_an_address_answers_as_the_image() {
+        let data = image(3, &[(page(0), vec![0; 2])]);
+        let view = view(&data);
+        for rva in 0..page(3) + PAGE {
+            let region = region_of(&view, Rva(rva));
+            for width in [1, 2, 4, 8] {
+                let inside = region.contains(&rva) && width <= region.end - rva;
+                assert_eq!(inside, view.memory_span(Rva(rva), width), "{rva:x} {width}");
+            }
+            if !region.is_empty() {
+                assert!(region.contains(&rva), "{rva:x}");
+                assert_eq!(region_of(&view, Rva(region.start)), region);
+                assert_eq!(region_of(&view, Rva(region.end - 1)), region);
+            }
+        }
+    }
 }

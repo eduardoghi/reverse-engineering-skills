@@ -253,7 +253,15 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         };
         let before = cfg.stats();
         let replayed = crate::dataflow::replayed();
-        let analysed = analyse(&mut session, &indexed.view, &flow, &mut cfg, &mut buffers).unwrap();
+        let analysed = analyse(
+            &mut session,
+            &indexed.view,
+            &flow,
+            &mut cfg,
+            &mut buffers,
+            |_, _, _| Ok(Ok(())),
+        )
+        .unwrap();
         let positions = crate::dataflow::replayed() - replayed;
         let after = cfg.stats();
         assert!(analysed.is_ok());
@@ -393,7 +401,14 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
         ..Buffers::default()
     };
     assert!(matches!(
-        analyse(&mut fresh, &b.view, &flow_b, &mut cfg, &mut buffers),
+        analyse(
+            &mut fresh,
+            &b.view,
+            &flow_b,
+            &mut cfg,
+            &mut buffers,
+            |_, _, _| Ok(Ok(()))
+        ),
         Err(CfgError::ImageMismatch)
     ));
     assert_eq!(cfg.temp_bytes(), 0);
@@ -975,6 +990,7 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
     }
     assert_eq!(proven, 6, "{answers:?}");
     assert_eq!(session.stats.answer_work, expected, "{answers:?}");
+    let full = session.stats;
     let find = |location, point| {
         answers[queries
             .iter()
@@ -999,14 +1015,46 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
         Some(&Value::Top(TopCause::Any))
     );
 
-    // a session that lacks the work of the last answer
+    // a session that lacks the work of the last answer, which is paid before the proof of
+    // the body
     let mut parent = Budget::default();
     let indexed = self::indexed(&data, &mut parent);
-    let mut cache = FlowCache::new();
-    let limits = CfgLimits {
-        session_work: total - 1,
+    let within = |session_work| CfgLimits {
+        session_work,
         ..large()
     };
+    let (mut lacking, mut enough) = (0, total);
+    while enough - lacking > 1 {
+        let limit = lacking + (enough - lacking) / 2;
+        if proven_in(&answers_within(&indexed, 1 << 40, within(limit), &queries)) == proven {
+            enough = limit;
+        } else {
+            lacking = limit;
+        }
+    }
+    assert!(enough < total, "the proof is not paid after the answers");
+    // Whatever is left when the answers are refused, the proof takes none of it.
+    let analysis = full.analysis_work - (total - enough);
+    for limit in enough - full.answer_work..enough {
+        let mut parent = Budget::default();
+        let mut cfg = CfgBudget::new(&mut parent, within(limit));
+        let mut session = ValueSession::new();
+        answer_function(
+            &mut session,
+            &tables(&indexed),
+            &mut FlowCache::new(),
+            &mut cfg,
+            &queries,
+            &mut Buffers::default(),
+            &mut Vec::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(session.stats.refused_answers, 1, "{limit}");
+        assert_eq!(session.stats.analysis_work, analysis, "{limit}");
+    }
+    let mut cache = FlowCache::new();
+    let limits = within(lacking);
     let mut cfg = CfgBudget::new(&mut parent, limits);
     let mut session = ValueSession::new();
     let mut out = Vec::new();
@@ -1029,6 +1077,9 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
     for (query, answer) in queries.iter().zip(&out) {
         assert_eq!(answer, &without(query, Evidence::Incomplete(stop)));
     }
+    // the fixed point was paid, so its solution stays with the flow
+    assert_eq!(session.stats.facts_kept, 1);
+    assert!(cache.fact_bytes() > 0);
     // asked again, the function is refused with the same quota
     let mut again = Vec::new();
     answer_function(
@@ -1280,4 +1331,119 @@ fn an_answer_keeps_the_size_of_the_answers_of_registers() {
     assert_eq!(size_of::<Atom>(), 16);
     assert_eq!(size_of::<Value>(), 72);
     assert_eq!(size_of::<ValueAnswer>(), 80);
+}
+
+/// How many of `answers` are proven.
+fn proven_in(answers: &[ValueAnswer]) -> usize {
+    answers
+        .iter()
+        .filter(|answer| answer.assert().is_some())
+        .count()
+}
+
+/// The answers of `queries`, sorted, to a new session over `indexed` with a parent of
+/// `parent_work` and the session limits `limits`, one function at a time as a query asks them.
+fn answers_within(
+    indexed: &Indexed<'_>,
+    parent_work: u64,
+    limits: CfgLimits,
+    queries: &[ValueQuery],
+) -> Vec<ValueAnswer> {
+    let mut parent = Budget::new(crate::Limits {
+        work: parent_work,
+        ..crate::Limits::default()
+    });
+    let mut cache = FlowCache::new();
+    let mut cfg = CfgBudget::new(&mut parent, limits);
+    let mut session = ValueSession::new();
+    let mut buffers = Buffers::default();
+    let mut out = Vec::new();
+    let mut stopped = false;
+    for group in queries.chunk_by(|a, b| a.function == b.function) {
+        stopped |= answer_function(
+            &mut session,
+            &tables(indexed),
+            &mut cache,
+            &mut cfg,
+            group,
+            &mut buffers,
+            &mut out,
+            stopped,
+        )
+        .unwrap()
+        .is_some();
+    }
+    assert_eq!(cfg.temp_bytes(), 0);
+    out
+}
+
+/// Every limit of the work of the parent, of the session and of the decoding, one by one from
+/// nothing to more than enough. An answer that one limit gives to a function asked alone, or
+/// first, stands with every larger one, since the proof of the registers that the body keeps,
+/// which only later callers read, is paid after the answers. A function asked after another
+/// loses its answers only to the work of one before it that the smaller limit refused.
+#[test]
+fn a_larger_limit_never_takes_an_answer_back() {
+    let data = image(true);
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let caller: Vec<ValueQuery> = vec![
+        reg(CALLER, Point::Before(va(0x1106)), EAX),
+        reg(CALLER, Point::Before(va(0x1106)), EBX),
+        reg(CALLER, Point::AfterCall(va(0x1106)), EBX),
+        reg(CALLER, Point::Before(va(0x1136)), EBX),
+    ];
+    let mut all = caller.clone();
+    all.push(reg(LEAF, Point::Before(va(LEAF + 7)), EBX));
+    type Limited = (&'static str, fn(u64) -> (u64, CfgLimits));
+    let quotas: [Limited; 3] = [
+        ("parent", |work| (work, large())),
+        ("session", |session_work| {
+            (
+                u64::MAX,
+                CfgLimits {
+                    session_work,
+                    ..large()
+                },
+            )
+        }),
+        ("redecode", |redecode_work| {
+            (
+                u64::MAX,
+                CfgLimits {
+                    redecode_work,
+                    ..large()
+                },
+            )
+        }),
+    ];
+    for queries in [&caller, &all] {
+        for (quota, limits) in quotas {
+            let run = |limit: u64| {
+                let (parent_work, limits) = limits(limit);
+                answers_within(&indexed, parent_work, limits, queries)
+            };
+            let full = run(1 << 40);
+            assert_eq!(proven_in(&full), queries.len(), "{full:?}");
+            let mut last = run(0);
+            assert_eq!(proven_in(&last), 0, "{quota}");
+            let (mut enough, mut limit) = (None, 0);
+            while enough.is_none_or(|enough| limit < 2 * enough) {
+                limit += 1;
+                let now = run(limit);
+                let first = proven_in(&last[..caller.len()]) == caller.len();
+                for (at, (before, now)) in last.iter().zip(&now).enumerate() {
+                    assert!(
+                        before.assert().is_none() || before == now || at >= caller.len() && !first,
+                        "{quota} {limit}, answer {at} goes from {before:?} to {now:?}"
+                    );
+                }
+                if now == full && enough.is_none() {
+                    enough = Some(limit);
+                }
+                last = now;
+            }
+            assert_eq!(last, full, "{quota}");
+        }
+    }
 }

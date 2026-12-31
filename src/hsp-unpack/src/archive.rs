@@ -1,6 +1,7 @@
 //! The DPMX archive that the runtime opens, and its files.
 
 use std::collections::VecDeque;
+use std::fmt::{self, Display, Formatter};
 
 use memchr::memmem;
 
@@ -41,6 +42,49 @@ pub struct Entry {
     pub size: u64,
     /// What the runtime decodes the file with, when its options tell.
     pub keys: Option<[Key; 2]>,
+}
+
+/// The archive that a command reads.
+pub struct Archive {
+    pub entries: Vec<Entry>,
+    /// The names don't settle their encoding.
+    pub name_warning: Option<String>,
+    /// Why the program may not run what this archive holds.
+    pub doubt: Option<String>,
+    /// The archives left out.
+    pub others: Offsets,
+    /// How many bytes after the table no file has, and the offset of the first one.
+    pub unused: (u64, u64),
+    /// Whether the runtime is one that makes each of the two keys of an entry, which only a marked
+    /// start.ax tells.
+    pub makers: [bool; 2],
+}
+
+/// The first offsets of a list that can be long.
+#[derive(Default)]
+pub struct Offsets {
+    pub count: u64,
+    first: Vec<u64>,
+}
+
+impl Offsets {
+    fn push(&mut self, offset: u64) {
+        self.count += 1;
+        if self.first.len() < LISTED {
+            self.first.push(offset);
+        }
+    }
+}
+
+impl Display for Offsets {
+    fn fmt(&self, out: &mut Formatter) -> fmt::Result {
+        let listed: Vec<_> = self.first.iter().map(|at| format!("{at:#x}")).collect();
+        out.write_str(&listed.join(", "))?;
+        match self.count - listed.len() as u64 {
+            0 => Ok(()),
+            more => write!(out, " and {more} more"),
+        }
+    }
 }
 
 /// The archives of a file.
@@ -93,11 +137,10 @@ fn find_archives(source: &mut Source) -> Result<Found, String> {
                 }
                 continue;
             }
-            let word = |index: usize| u64::from(u32_at(&data, at + 4 * index));
-            let [first, count, third] = [1, 2, 3].map(word);
+            let [first, count, third] = words(&data, at);
             let startable = if text == ARCHIVE_ID {
                 let table = pos + HEADER_SIZE;
-                if count > 0 && first == HEADER_SIZE + count * ENTRY_SIZE && pos + first <= len {
+                if is_plain(first, count, len - pos) {
                     found.plain = Some(pos);
                 }
                 let entry = columns.get((table % ENTRY_SIZE) as usize).copied();
@@ -127,6 +170,71 @@ fn find_archives(source: &mut Source) -> Result<Found, String> {
     Ok(found)
 }
 
+/// The three words after the ID of an archive.
+fn words(data: &[u8], at: usize) -> [u64; 3] {
+    [4, 8, 12].map(|word| u64::from(u32_at(data, at + word)))
+}
+
+/// Whether the first word of a DPMX is the size of its table, which tells it from the same bytes
+/// elsewhere.
+fn is_plain(first: u64, count: u64, left: u64) -> bool {
+    count > 0 && first == HEADER_SIZE + count * ENTRY_SIZE && first <= left
+}
+
+/// The plain archives after the one at `pos` that aren't inside a file of it, since those come out
+/// with that file.
+fn other_archives(source: &mut Source, pos: u64, spans: &[Span]) -> Result<Offsets, String> {
+    let len = source.len();
+    let mut others = Offsets::default();
+    for start in (pos + 1..len).step_by(CHUNK as usize) {
+        let data = source.read(start, CHUNK + OVERLAP)?;
+        for at in memmem::find_iter(&data, ARCHIVE_ID) {
+            let pos = start + at as u64;
+            let [first, count, _] = words(&data, at);
+            let before = spans.partition_point(|span| span.0 <= pos);
+            let file = before.checked_sub(1).and_then(|index| spans.get(index));
+            let is_inside = file.is_some_and(|span| pos < span.1);
+            if at < CHUNK as usize && is_plain(first, count, len - pos) && !is_inside {
+                others.push(pos);
+            }
+        }
+    }
+    Ok(others)
+}
+
+/// Start and end of a run of bytes.
+type Span = (u64, u64);
+
+/// Each run of bytes that the files take, in order.
+fn merged_spans(entries: &[Entry]) -> Vec<Span> {
+    let spans = entries.iter().filter(|entry| entry.size > 0);
+    let mut spans: Vec<_> = spans
+        .map(|entry| (entry.offset, entry.offset + entry.size))
+        .collect();
+    spans.sort_unstable();
+    spans.dedup_by(|next, last| {
+        let touches = next.0 <= last.1;
+        if touches {
+            last.1 = last.1.max(next.1);
+        }
+        touches
+    });
+    spans
+}
+
+/// How many bytes from `start` to `end` are in none of the spans, and the offset of the first one.
+fn unused_bytes(spans: &[Span], start: u64, end: u64) -> (u64, u64) {
+    let (mut count, mut first, mut at) = (0, 0, start);
+    for &(begin, stop) in spans.iter().chain(&[(end, end)]) {
+        if begin > at {
+            first = if count == 0 { at } else { first };
+            count += begin - at;
+        }
+        at = at.max(stop);
+    }
+    (count, first)
+}
+
 /// Whether some key turns the first bytes that the entry of an archive points to into the ID of a
 /// script.
 fn leads_to_script(source: &mut Source, data: u64, entry: u64) -> Result<bool, String> {
@@ -137,20 +245,32 @@ fn leads_to_script(source: &mut Source, data: u64, entry: u64) -> Result<bool, S
     Ok(entry.len() as u64 == ENTRY_SIZE && scramble::starts_script(&stored))
 }
 
-/// The files of the archive that the runtime opens, or of the one at `chosen`, and a warning when
-/// their names don't settle the encoding, which `asked` gives.
-pub fn read_entries(
+/// The archive that the runtime opens, or the one at `chosen`. `asked` is the encoding of the names.
+pub fn read(
     source: &mut Source,
     chosen: Option<u64>,
     asked: Option<NameEncoding>,
-) -> Result<(Vec<Entry>, Option<String>)> {
-    let (pos, key) = match chosen {
+) -> Result<Archive> {
+    let (pos, runs) = match chosen {
         Some(pos) if source.read(pos, 4)? != ARCHIVE_ID => {
             return Err(format!("there is no DPMX archive at {pos:#x}").into());
         }
-        Some(pos) => (pos, runtime::key(source, pos)?),
+        Some(pos) => (pos, true),
         None => only_archive(source)?,
     };
+    let (key, mut doubt) = if runs {
+        runtime::check(source, pos)?
+    } else {
+        (None, None)
+    };
+    // The archives given by hand may be ones that no runtime opens.
+    let refused = |doubt: &Option<String>| match doubt {
+        Some(doubt) if chosen.is_none() => {
+            Err(format!("{doubt}. Look at it with --archive=OFFSET"))
+        }
+        _ => Ok(()),
+    };
+    refused(&doubt)?;
     let header = source.read(pos, HEADER_SIZE)?;
     let [data, count, names] = [4, 8, 12].map(|at| u64::from(u32_at(&header, at)));
     if pos + HEADER_SIZE + count * ENTRY_SIZE > source.len() {
@@ -165,7 +285,7 @@ pub fn read_entries(
     let data_size = source.len().wrapping_sub(before) as u8;
     let table = source.read(pos + HEADER_SIZE, count * ENTRY_SIZE)?;
     let table = table.as_chunks::<{ ENTRY_SIZE as usize }>().0;
-    let (encoding, warning) = match asked {
+    let (encoding, name_warning) = match asked {
         Some(encoding) => (encoding, None),
         None => choose_name_encoding(table.iter().map(stored_name)),
     };
@@ -186,23 +306,50 @@ pub fn read_entries(
             keys: key.map(|key| runtime_keys(key, data_size, flag)),
         });
     }
-    // The archives given by hand may be ones that no runtime opens.
-    if chosen.is_none()
-        && key.is_some()
+    let mut makers = [false; 2];
+    if doubt.is_none()
         && let Some(script) = entries.iter().find(|entry| entry.name == "start.ax")
     {
         let header = script.size.min(scramble::HEADER_SIZE as u64);
         let header = source.read(script.offset, header)?;
-        let keys = script.keys.filter(|_| script.encrypted);
-        if !scramble::runtime_reads(&header, script.size, keys) {
-            return Err(format!(
+        let runs = match script.keys.filter(|_| script.encrypted) {
+            Some(keys) => {
+                makers = scramble::readers(&header, script.size, keys);
+                makers.contains(&true)
+            }
+            None => scramble::is_script(&header, script.size),
+        };
+        if key.is_some() && !runs {
+            doubt = Some(format!(
                 "start.ax in the archive at {pos:#x} doesn't give the runtime a script of the size \
-                 that it declares, so this can't tell what the program runs. Look at it with --archive=OFFSET"
-            )
-            .into());
+                 that it declares, so this can't tell what the program runs"
+            ));
+            refused(&doubt)?;
+        } else if !script.encrypted
+            && !header.starts_with(&SCRIPT_ID)
+            && scramble::starts_script(&header)
+        {
+            doubt = Some(format!(
+                "an official runtime would read start.ax in the archive at {pos:#x} as stored and \
+                 wouldn't start it"
+            ));
         }
     }
-    Ok((entries, warning))
+    let spans = merged_spans(&entries);
+    let others = if runs {
+        Offsets::default()
+    } else {
+        other_archives(source, pos, &spans)?
+    };
+    let table_end = pos + HEADER_SIZE + count * ENTRY_SIZE;
+    Ok(Archive {
+        entries,
+        name_warning,
+        doubt,
+        others,
+        unused: unused_bytes(&spans, table_end, source.len()),
+        makers,
+    })
 }
 
 fn stored_name(entry: &[u8; ENTRY_SIZE as usize]) -> &[u8] {
@@ -210,52 +357,44 @@ fn stored_name(entry: &[u8; ENTRY_SIZE as usize]) -> &[u8] {
     name.split(|byte| *byte == 0).next().unwrap_or_default()
 }
 
-/// The only archive that the runtime can start, with the key in its options, or the first one when
-/// nothing in the file runs.
-fn only_archive(source: &mut Source) -> Result<(u64, Option<u32>), String> {
+/// The only archive that the runtime can start, or the first one when nothing in the file runs, and
+/// which of the two it is.
+fn only_archive(source: &mut Source) -> Result<(u64, bool), String> {
     let found = find_archives(source)?;
     if found.count > 1 {
-        let listed: Vec<_> = found
-            .startable
-            .iter()
-            .map(|(pos, _)| format!("{pos:#x}"))
-            .collect();
-        let more = match found.count - listed.len() as u64 {
-            0 => String::new(),
-            more => format!(" and {more} more"),
+        let listed = Offsets {
+            count: found.count,
+            first: found.startable.iter().map(|(pos, _)| *pos).collect(),
         };
-        let listed = listed.join(", ");
         return Err(format!(
             "the runtime opens one archive and this file has more than one with start.ax, so the \
              others may be decoys or belong to another program inside this one. Look at each of \
-             them with --archive=OFFSET, at {listed}{more}"
+             them with --archive=OFFSET, at {listed}"
         ));
     }
     match found.startable.front() {
-        Some(&(pos, false)) => {
-            let is_program = source.read(0, 2)? == b"MZ";
-            let key = is_program
-                .then(|| runtime::check(source, pos))
-                .transpose()?;
-            Ok((pos, key))
-        }
+        Some(&(pos, false)) => Ok((pos, true)),
         Some((_, true)) => Err(PACK2_REFUSED.to_owned()),
         // Without start.ax nothing here runs, but the files can still be listed.
-        None => found.plain.map(|pos| (pos, None)).ok_or_else(|| {
+        None => found.plain.map(|pos| (pos, false)).ok_or_else(|| {
             let missing = "no DPMX archive found, this isn't an HSP executable";
             if found.pack2 { PACK2_REFUSED } else { missing }.to_owned()
         }),
     }
 }
 
-/// The decoded script of a standalone AX or of the archive that the runtime opens.
-pub fn read_script(source: &mut Source, chosen: Option<u64>) -> Result<Vec<u8>> {
+/// The decoded script of a standalone AX or of the archive that the runtime opens, and why the
+/// program may not run it.
+pub fn read_script(source: &mut Source, chosen: Option<u64>) -> Result<(Vec<u8>, Option<String>)> {
+    let mut doubt = None;
     let (offset, size, keys) = if source.read(0, 4)? == SCRIPT_ID {
         (0, source.len(), None)
     } else {
         // dpmchk looks for the exact stored name after lowercasing the requested path.
-        let (entries, _) = read_entries(source, chosen, None)?;
-        let entry = entries
+        let archive = read(source, chosen, None)?;
+        doubt = archive.doubt;
+        let entry = archive
+            .entries
             .into_iter()
             .find(|entry| entry.name == "start.ax")
             .ok_or("the archive holds no compiled script named start.ax")?;
@@ -267,7 +406,7 @@ pub fn read_script(source: &mut Source, chosen: Option<u64>) -> Result<Vec<u8>> 
     }
     let mut data = source.read(offset, size)?;
     scramble::decode(&mut data, keys)?;
-    Ok(data)
+    Ok((data, doubt))
 }
 
 #[cfg(test)]
@@ -308,6 +447,56 @@ mod tests {
             data.resize(CHUNK as usize + 100 + archive.len() + 20, b'.');
             let pos = pos as u64;
             assert_eq!(find(data), (1, vec![pos], Some(pos)), "{shift}");
+        }
+    }
+
+    #[test]
+    fn other_archives_are_found_wherever_the_file_is_split_to_read_it() {
+        let other = archive(&[b"b.txt"]);
+        let mut data = archive(&[b"a.txt"]);
+        data.resize(CHUNK as usize - 60, b'.');
+        for pos in CHUNK - 59..CHUNK + 20 {
+            data.resize(pos as usize, b'.');
+            let whole = [&data[..], &other].concat();
+            let archive = read(&mut Source::from_bytes(whole), None, None).unwrap();
+            assert_eq!((archive.others.count, archive.others.first), (1, vec![pos]));
+            assert_eq!(archive.unused.1, HEADER_SIZE + ENTRY_SIZE);
+        }
+    }
+
+    #[test]
+    fn an_archive_inside_a_file_is_not_another_one() {
+        let entry = |offset, size| Entry {
+            name: String::new(),
+            encrypted: false,
+            offset,
+            size,
+            keys: None,
+        };
+        // The second and the third overlap, and the fourth touches them.
+        let spans = merged_spans(&[
+            entry(90, 10),
+            entry(10, 20),
+            entry(20, 5),
+            entry(30, 5),
+            entry(50, 0),
+        ]);
+        assert_eq!(spans, [(10, 35), (90, 100)]);
+        assert_eq!(unused_bytes(&spans, 8, 110), (2 + 55 + 10, 8));
+        assert_eq!(unused_bytes(&spans, 20, 100), (55, 35));
+        assert_eq!(unused_bytes(&spans, 95, 100), (0, 0));
+        let mut data = archive(&[b"a.txt"]);
+        let start = data.len() as u64;
+        data.extend(archive(&[b"b.txt"]));
+        let end = data.len() as u64;
+        let mut source = Source::from_bytes(data);
+        for (span, count) in [
+            ((start, end), 0),
+            ((start + 1, end), 1),
+            ((start - 1, start), 1),
+        ] {
+            let others = other_archives(&mut source, 0, &[span]).unwrap();
+            assert_eq!(others.count, count, "{span:?}");
         }
     }
 
@@ -373,7 +562,7 @@ mod tests {
         let mut data = archive(&[]);
         data[8..12].copy_from_slice(&(MAX_ENTRIES as u32 + 1).to_le_bytes());
         data.resize(48 + 32 * MAX_ENTRIES as usize, 0);
-        let refused = read_entries(&mut Source::from_bytes(data), Some(0), None);
+        let refused = read(&mut Source::from_bytes(data), Some(0), None);
         assert!(matches!(refused, Err(Failure::File(message)) if message.contains("1048577")));
     }
 }

@@ -68,7 +68,16 @@ pe-stacks --maps maps.txt --module app.dll --depth 1 perf.data
 ```
 
 It ends with an error when `perf script` fails, the recording has no sample, or no sample has a copy of
-the user stack, which happens with a recording made without `--call-graph=dwarf`.
+the user stack, which happens with a recording made without `--call-graph=dwarf`. It also does when none
+of the images of the maps can be read, when no sample of 32-bit code is between `--from` and `--to`, and,
+after printing the report, when no path can start at the image of `--module`, because no image of that
+name has code that was read. The name is the file name as the maps have it, and case matters.
+
+An image whose file is gone, which the maps mark as `(deleted)`, or that isn't a PE image is left out,
+and a line on stderr counts them and names one, an `.exe` before any other. Their frames are missing from
+the report even though the status is 0, so analyze where the files of the program are still the ones
+that ran. The report says how many samples ran outside the images read. When that is most of them, the
+image where the program runs is one of the missing ones.
 
 Pick the busy window for `--from` and `--to` from the samples per second it prints. `--module` starts
 each path at the innermost frame of one image, which shows the function of the program that spends the
