@@ -3468,6 +3468,13 @@ fn a_body_that_leaves_by_another_stack_gives_back_no_register_that_it_writes() {
         expected[written] = None;
         assert_eq!(values, expected, "{name}");
     }
+    // push ebx; mov ecx, 3; sub esp, 1000h; dec ecx; jne back; lea esp, [esp+3000h]; pop ebx; ret,
+    // which moves ESP only by amounts that it tells
+    let pages = [
+        0x53, 0xb9, 3, 0, 0, 0, 0x81, 0xec, 0, 0x10, 0, 0, 0x49, 0x75, 0xf7, 0x8d, 0xa4, 0x24, 0,
+        0x30, 0, 0, 0x5b, 0xc3,
+    ];
+    assert_eq!(ebx_of(&pages), assumed, "a frame reserved page by page");
     // enter 8, 0; mov [ebp-4], ebx; mov ebx, 1; mov ebx, [ebp-4]; leave; ret
     let enters = [
         0xc8, 8, 0, 0, 0x89, 0x5d, 0xfc, 0xbb, 1, 0, 0, 0, 0x8b, 0x5d, 0xfc, 0xc9, 0xc3,
