@@ -2,9 +2,6 @@
 
 On Windows each wrapper runs from a directory full of planted programs, next to a stub of its script, so
 nothing of the tool itself runs. Elsewhere only the text of the wrappers is checked.
-
-The wrapper of a tool written in Rust goes through src/native/launch.cmd, which searches PATH on its own. Here
-only its text is checked, against the one of the example, and tests/native_example.py runs that launcher.
 """
 
 import json
@@ -18,14 +15,21 @@ import venv
 from pathlib import Path
 
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
-ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / "bin"
-EXAMPLE = ROOT / "tests" / "fixtures" / "native" / "example" / "bin" / "example-tool.cmd"
-# The default backend of each launched tool.
-LAUNCHED = {"ue-locres": "rust-or-python"}
+BIN = Path(__file__).resolve().parent.parent / "bin"
+EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "native" / "example" / "bin" / "example-tool"
+# The default backend of a tool in Rust, unless it is listed here, as one that goes back to Python would be.
+DEFAULT, OTHER_DEFAULTS = "rust-or-python", {}
+
+
+def in_rust(name):
+    """Whether the wrapper is the launcher of a tool in Rust, which finds Python by the rules of src/native."""
+    return b"native_tool=" in (BIN / f"{name}.cmd").read_bytes()
+
+
 WRAPPERS = {name: "python" for name in ("bpl-xref", "go-inspect", "hsp-unpack", "inno-unpack", "kismet-trace",
-                                        "nsis-script", "pe-emu", "ue-save")}
+                                        "nsis-script", "pe-emu", "ue-locres", "ue-save")}
 WRAPPERS["java-decompile"] = "bash"
+WRAPPERS = {name: interpreter for name, interpreter in WRAPPERS.items() if not in_rust(name)}
 
 TEXT = """\
 @rem cmd looks first in the current directory, which can be under analysis.
@@ -47,7 +51,7 @@ TEXT = """\
 
 class Text(unittest.TestCase):
     def test_every_wrapper_has_the_same_text(self):
-        self.assertEqual(sorted(path.stem for path in BIN.glob("*.cmd")), sorted([*WRAPPERS, *LAUNCHED]))
+        self.assertEqual(sorted(path.stem for path in BIN.glob("*.cmd") if not in_rust(path.stem)), sorted(WRAPPERS))
         for name, interpreter in WRAPPERS.items():
             with self.subTest(name):
                 text = TEXT.format(interpreter=interpreter, name=name).replace("\n", "\r\n")
@@ -56,14 +60,19 @@ class Text(unittest.TestCase):
                 # and misses one that is cut in two.
                 self.assertLessEqual(len(text), 512)
 
-    def test_a_launched_tool_has_the_wrapper_of_the_example(self):
-        example = EXAMPLE.read_bytes().replace(b"\r\n", b"\n")
-        for name, default in LAUNCHED.items():
-            with self.subTest(name):
-                expected = (example.replace(b"example-tool", name.encode())
-                            .replace(b"EXAMPLE_TOOL", name.upper().replace("-", "_").encode())
-                            .replace(b'"native_default=rust"', f'"native_default={default}"'.encode()))
-                self.assertEqual((BIN / f"{name}.cmd").read_bytes().replace(b"\r\n", b"\n"), expected)
+    def test_a_tool_in_rust_has_the_launchers_of_the_example(self):
+        """tests/native_example.py tests those launchers. Only the names and the default backend differ."""
+        launchers = [path for path in BIN.glob("*.cmd") if in_rust(path.stem)]
+        launchers += [path for path in BIN.iterdir()
+                      if path.is_file() and not path.suffix and b"/src/native/launch.sh" in path.read_bytes()]
+        for path in launchers:
+            with self.subTest(path.name):
+                name, default = path.stem, OTHER_DEFAULTS.get(path.stem, DEFAULT)
+                expected = EXAMPLE.with_name(EXAMPLE.name + path.suffix).read_bytes()
+                expected = expected.replace(b"launch example-tool rust ", f"launch example-tool {default} ".encode())
+                expected = expected.replace(b'native_default=rust"', f'native_default={default}"'.encode())
+                expected = expected.replace(b"EXAMPLE_TOOL", name.upper().replace("-", "_").encode())
+                self.assertEqual(path.read_bytes(), expected.replace(b"example-tool", name.encode()))
 
 
 if os.name == "nt":

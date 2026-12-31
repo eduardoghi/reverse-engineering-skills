@@ -387,6 +387,9 @@ class SaveTest(Files):
     OLD = Gvas(package=500, custom_versions=False, inner_array_tag=False)
     NEW = Gvas(package=522, custom_versions=True, inner_array_tag=True)
 
+    def test_version_says_which_one_runs(self):
+        self.assertRegex(self.ok("ue-save", "--version"), r"\Aue-save (\(Python\)|[0-9.]+ \(Rust\))\n\Z")
+
     def test_header_and_values(self):
         out = self.ok("ue-save", "props", self.write("old.sav", self.OLD.build()))
         self.assertIn("save version 1, package version 500, engine 4.27.2-0 ++UE4+Release-4.27, "
