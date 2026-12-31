@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -16,7 +16,7 @@ use std::time::Duration;
 use sha2::Digest as _;
 
 use crate::TOOL;
-use crate::chunk::{Opened, Place, corrupt};
+use crate::chunk::{Decoder, ENDS_EARLY, Opened, Place};
 use crate::common::{complain, escape};
 use crate::destination::{Names, Root, STAGING, loses_name, normalized, safe_relative, shown};
 use crate::error::{Error, Result, at, fail, shorten};
@@ -268,6 +268,8 @@ fn chunks<'a>(setup: &Setup, jobs: &'a [Job]) -> Result<Vec<Chunk<'a>>> {
 enum Outcome {
     Complete {
         matches: bool,
+        /// Why the data after it can't be read, when it matches although the decoder went past the end or failed.
+        doubt: Option<Arc<str>>,
     },
     Locked,
     /// The data can't be read, for this reason.
@@ -351,6 +353,8 @@ struct Publisher<'a> {
     damaged: usize,
     /// Why the first damaged file can't be read.
     reason: Option<Arc<str>>,
+    /// Why the data after the last file that matches can't be read, in the first chunk where it is so.
+    doubt: Option<Arc<str>>,
     unwritable: usize,
     /// Why the first of them can't be written.
     refusal: Option<String>,
@@ -371,6 +375,7 @@ impl<'a> Publisher<'a> {
             kept: 0,
             damaged: 0,
             reason: None,
+            doubt: None,
             unwritable: 0,
             refusal: None,
         }
@@ -378,7 +383,12 @@ impl<'a> Publisher<'a> {
 
     fn publish(&mut self, job: &'a Job, outcome: &Outcome) -> Result<()> {
         let matches = match outcome {
-            Outcome::Complete { matches } => *matches,
+            Outcome::Complete { matches, doubt } => {
+                if let Some(doubt) = doubt {
+                    self.doubt.get_or_insert_with(|| doubt.clone());
+                }
+                *matches
+            }
             Outcome::Locked => {
                 self.skipped += job.targets.len();
                 return Ok(());
@@ -515,6 +525,14 @@ impl<'a> Publisher<'a> {
             say(
                 self.damaged,
                 &format!("files can't be read and weren't written, the first one because {reason}"),
+            );
+        }
+        if let (0, Some(doubt)) = (self.damaged, &self.doubt) {
+            complain(
+                TOOL,
+                &format!(
+                    "the data is damaged, although every file in it matches its hash, because {doubt}"
+                ),
             );
         }
         if let Some(refusal) = &self.refusal {
@@ -663,7 +681,7 @@ impl Pool<'_> {
 struct Reader<'a> {
     pool: &'a Pool<'a>,
     chunk: &'a Chunk<'a>,
-    decoder: Option<(Box<dyn Read + 'a>, Pass<'a>)>,
+    decoder: Option<(Decoder<'a>, Pass<'a>)>,
     /// How much of the chunk the decoder has given.
     position: u64,
     /// Why the rest of the chunk can't be read. The other chunks still can.
@@ -673,6 +691,9 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn read(&mut self, block: &mut [u8], job: &Job) -> Result<()> {
         self.pool.check(job.order)?;
+        if block.is_empty() && self.damage.is_some() {
+            return Ok(());
+        }
         if self.decoder.is_none() {
             let setup = self.pool.setup;
             let cipher = setup.chunk_cipher(&job.location);
@@ -682,7 +703,7 @@ impl Reader<'_> {
             self.decoder = Some((opened.start()?, pass));
         }
         if let Some((decoder, _)) = &mut self.decoder {
-            decoder.read_exact(block).map_err(corrupt)?;
+            decoder.read_exact(block)?;
         }
         self.position += block.len() as u64;
         Ok(())
@@ -706,7 +727,11 @@ impl Reader<'_> {
             return Ok(Outcome::Locked);
         }
         if let Some(reason) = &self.damage {
-            return Ok(Outcome::Damaged(reason.clone()));
+            // An empty file where the good data ends needs nothing of what comes after it.
+            let is_there = self.position > 0 && job.location.chunk_suboffset == self.position;
+            if job.location.size > 0 || !is_there {
+                return Ok(Outcome::Damaged(reason.clone()));
+            }
         }
         match self.write(job) {
             Err(Error::Installer(reason)) => {
@@ -734,7 +759,16 @@ impl Reader<'_> {
         // Even an empty file needs a chunk that can be read.
         loop {
             let piece = first(&mut block, left);
-            self.read(piece, job)?;
+            let is_last = left == piece.len() as u64;
+            if is_last {
+                // The zeros of a new block would pass for the end of a file of zeros that the decoder never gave.
+                piece.fill(0xAA);
+            }
+            let failure = match self.read(piece, job) {
+                // The end of the file can be there all the same.
+                Err(Error::Installer(reason)) if is_last && self.decoder.is_some() => Some(reason),
+                result => result.map(|()| None)?,
+            };
             if file.call_filter {
                 filter::undo(piece, address);
                 address = address.wrapping_add(piece.len() as u32);
@@ -744,7 +778,23 @@ impl Reader<'_> {
             left -= piece.len() as u64;
             if left == 0 {
                 let matches = hasher.matches(&file.digest);
-                return Ok(Outcome::Complete { matches });
+                let has_failed = failure.is_some();
+                let decoder = self.decoder.as_ref();
+                let is_past_end = decoder.is_some_and(|(decoder, _)| decoder.is_past_end());
+                let doubt = failure.or_else(|| is_past_end.then(|| ENDS_EARLY.to_owned()));
+                if let Some(reason) = &doubt
+                    && !matches
+                {
+                    // Setup ignores the hash of some files, but it installs none that it can't read.
+                    return fail(reason);
+                }
+                let doubt = doubt.map(Arc::from);
+                if has_failed {
+                    self.position = file.chunk_suboffset + file.size;
+                    self.damage = doubt.clone();
+                    self.decoder = None;
+                }
+                return Ok(Outcome::Complete { matches, doubt });
             }
         }
     }
@@ -854,7 +904,8 @@ pub fn extract(
         "{written} files written to {root}, {skipped} skipped, {failed} failed{kept}{damaged}{unwritable}"
     ))?;
     let found = only.is_empty() || only.iter().any(|only| !plan.unmatched.contains(&&**only));
-    Ok(if publisher.damaged > 0 || publisher.unwritable > 0 {
+    let is_damaged = publisher.damaged > 0 || publisher.doubt.is_some();
+    Ok(if is_damaged || publisher.unwritable > 0 {
         Extracted::Damaged
     } else if skipped == 0 && failed == 0 && found {
         Extracted::Everything
@@ -1004,7 +1055,12 @@ mod tests {
                 }
             })
             .collect();
-        let complete = || Ok(Outcome::Complete { matches: true });
+        let complete = || {
+            Ok(Outcome::Complete {
+                matches: true,
+                doubt: None,
+            })
+        };
         let (sender, results) = mpsc::channel();
         sender.send((3, complete())).unwrap();
         sender.send((1, complete())).unwrap();

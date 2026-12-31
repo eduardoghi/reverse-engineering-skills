@@ -8,6 +8,16 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use sha2::Digest as _;
+
+/// How the chunks are compressed, by the number that the metadata has for it.
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Stored = 0,
+    Lzma = 3,
+    Lzma2 = 4,
+}
+
 #[derive(Clone)]
 struct File {
     name: String,
@@ -21,7 +31,9 @@ struct File {
     /// Whether Setup installs it with a wrong hash.
     unchecked: bool,
     encrypted: bool,
-    compressed: bool,
+    method: Method,
+    /// SHA-256 of its content.
+    digest: [u8; 32],
 }
 
 fn file(name: &str, chunk: u32, size: u64) -> File {
@@ -34,7 +46,8 @@ fn file(name: &str, chunk: u32, size: u64) -> File {
         repeated: false,
         unchecked: false,
         encrypted: false,
-        compressed: false,
+        method: Method::Stored,
+        digest: [0; 32],
     }
 }
 
@@ -65,8 +78,8 @@ fn setup(files: &[File]) -> Vec<u8> {
     // The password is "a", with a salt and a nonce of zeros and one iteration.
     fixed[94..98].copy_from_slice(b"\x60\x66\x5A\x52");
     fixed[114] = 1;
-    if files.iter().any(|file| file.compressed) {
-        fixed[160] = 4; // LZMA2
+    if let Some(file) = files.iter().find(|file| file.method != Method::Stored) {
+        fixed[160] = file.method as u8;
     }
     let mut data = vec![0; 4 * (33 + 4)];
     data.extend(fixed);
@@ -90,8 +103,10 @@ fn setup(files: &[File]) -> Vec<u8> {
         for number in [file.start, file.size, file.chunk_size] {
             locations.extend(number.to_le_bytes());
         }
+        locations.extend(file.digest);
         locations.resize(start + 87, 0);
-        locations[start + 84] = u8::from(file.encrypted) << 6 | u8::from(file.compressed) << 7;
+        let is_compressed = file.method != Method::Stored;
+        locations[start + 84] = u8::from(file.encrypted) << 6 | u8::from(is_compressed) << 7;
     }
     data.extend([0; 8]); // no wizard images
     stored(&data, &locations)
@@ -1308,7 +1323,7 @@ fn damaged_data_does_not_hide_the_other_chunks() {
     let folder = Folder::new("damaged-data");
     // The compressed data of the first chunk is damaged and its mark is whole.
     let damaged = |name| File {
-        compressed: true,
+        method: Method::Lzma2,
         ..file(name, 0, 4)
     };
     let files = [
@@ -1392,4 +1407,152 @@ fn the_size_of_a_file_does_not_hide_what_was_added() {
         let expected = format!("7 bytes come after the end of the installer, from {end:#x} on");
         assert!(message.contains(&expected), "{message}");
     }
+}
+
+const TEXTS: [&str; 2] = ["first ", "second "];
+
+/// Two files in one chunk, with these texts 20 times each, and maybe a file of 5 bytes and an empty one where the data ends.
+fn two_texts(method: Method, chunk: &[u8], has_more: bool) -> Vec<u8> {
+    let mut start = 0;
+    let texts = TEXTS.map(|text| {
+        let content = text.repeat(20);
+        let file = File {
+            start,
+            size: content.len() as u64,
+            chunk_size: chunk.len() as u64,
+            method,
+            digest: sha2::Sha256::digest(&content).into(),
+            ..file(text.trim(), 0, 0)
+        };
+        start += file.size;
+        file
+    });
+    let mut files = texts.to_vec();
+    if has_more {
+        files.extend([("more", 5), ("empty", 0)].map(|(name, size)| File {
+            name: name.to_owned(),
+            start,
+            size,
+            digest: sha2::Sha256::digest([]).into(),
+            ..texts[0].clone()
+        }));
+    }
+    installer(&files, &[b"zlb\x1a", chunk].concat())
+}
+
+/// Extracts it and returns the exit code, which of the files came out right, and what was said. A file that came out wrong
+/// fails the test.
+fn extract_texts(folder: &Folder, data: &[u8]) -> (Option<i32>, [bool; 2], String) {
+    let (code, out, message) = read(folder, "extract", data);
+    let target = folder.0.join("out");
+    let found = TEXTS.map(|text| {
+        let content = fs::read_to_string(target.join(text.trim())).ok();
+        content
+            .inspect(|content| assert_eq!(*content, text.repeat(20)))
+            .is_some()
+    });
+    fs::remove_dir_all(target).unwrap();
+    (code, found, out + &message)
+}
+
+#[rustfmt::skip]
+const LZMA: &[u8] = &[
+    0x5D, 0x00, 0x00, 0x10, 0x00, 0x00, 0x33, 0x1A, 0x4A, 0xAC, 0x0C, 0x72, 0xC3, 0x58, 0x8B, 0x91, 0x40, 0x10, 0x27,
+    0x73, 0x42, 0x69, 0x42, 0x5D, 0xE0, 0x4B, 0xB7, 0xFF, 0xFE, 0x97, 0x00, 0x00,
+];
+/// The same in one block of LZMA2.
+#[rustfmt::skip]
+const LZMA2: &[u8] = &[
+    0x16, 0xE0, 0x01, 0x03, 0x00, 0x15, 0x5D, 0x00, 0x33, 0x1A, 0x4A, 0xAC, 0x0C, 0x72, 0xC3, 0x58, 0x8B, 0x91, 0x40,
+    0x10, 0x27, 0x73, 0x42, 0x69, 0x42, 0x5A, 0x96, 0xCA, 0xE0, 0x00,
+];
+
+#[test]
+fn the_files_before_the_end_of_a_cut_chunk_are_read() {
+    let folder = Folder::new("cut-chunk");
+    for (method, chunk, cut) in [(Method::Lzma, LZMA, 18), (Method::Lzma2, LZMA2, 24)] {
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, false));
+        assert_eq!((code, found), (Some(0), [true, true]), "{said}");
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, &chunk[..cut], false));
+        assert_eq!((code, found), (Some(2), [true, false]), "{said}");
+        assert!(
+            said.contains("1 files written") && said.contains(", 1 unreadable\n"),
+            "{said}"
+        );
+        assert!(
+            said.contains("because a chunk ends before the files it holds"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn damage_after_the_last_byte_of_a_file_does_not_hide_it() {
+    let folder = Folder::new("damaged-end");
+    let mut damaged = LZMA2.to_vec();
+    damaged[LZMA2.len() - 2] ^= 1;
+    for (method, chunk) in [(Method::Lzma, &LZMA[..25]), (Method::Lzma2, &damaged)] {
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, false));
+        // Both match, but Setup can't install from this.
+        assert_eq!((code, found), (Some(2), [true, true]), "{said}");
+        assert!(said.contains("2 files written"), "{said}");
+        assert!(
+            said.contains("the data is damaged, although every file in it matches"),
+            "{said}"
+        );
+        // Nothing after the damage is read, which an empty file doesn't need.
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, true));
+        assert_eq!((code, found), (Some(2), [true, true]), "{said}");
+        assert!(said.contains("3 files written"), "{said}");
+        assert!(said.contains(" 0 failed, 1 unreadable"), "{said}");
+    }
+}
+
+#[test]
+fn a_file_of_zeros_that_was_not_read_is_not_written() {
+    let folder = Folder::new("zeros");
+    let file = File {
+        size: 260,
+        chunk_size: 100,
+        digest: sha2::Sha256::digest([0; 260]).into(),
+        ..file("a", 0, 0)
+    };
+    let data = installer(&[file], &[&b"zlb\x1a"[..], &[0; 100]].concat());
+    let (code, out, _) = read(&folder, "extract", &data);
+    assert_eq!(
+        (code, out.contains(" 0 failed, 1 unreadable")),
+        (Some(2), true),
+        "{out}"
+    );
+}
+
+#[test]
+fn nothing_made_up_is_kept_for_a_file_that_setup_does_not_check() {
+    let folder = Folder::new("made-up");
+    let data = |chunk: &[u8]| {
+        let file = File {
+            // The decoder checks a block when it gave all of it, and this isn't all.
+            size: 250,
+            chunk_size: chunk.len() as u64,
+            method: Method::Lzma2,
+            unchecked: true,
+            ..file("a", 0, 0)
+        };
+        installer(&[file], &[b"zlb\x1a", chunk].concat())
+    };
+    let (code, out, _) = read(&folder, "extract", &data(LZMA2));
+    assert_eq!(
+        (code, out.contains("1 kept with a wrong hash")),
+        (Some(1), true),
+        "{out}"
+    );
+    fs::remove_dir_all(folder.0.join("out")).unwrap();
+    // The decoder gives all the bytes, because it takes others for the ones that were cut.
+    let (code, out, _) = read(&folder, "extract", &data(&LZMA2[..27]));
+    assert_eq!(
+        (code, out.contains(" 0 failed, 1 unreadable")),
+        (Some(2), true),
+        "{out}"
+    );
+    assert!(!folder.0.join("out/a").exists());
 }
