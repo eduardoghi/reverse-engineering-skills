@@ -2570,7 +2570,9 @@ class WindowsOutputFolder:
                 if not code:
                     self._check_last_moment(new.descriptor, held, security, before, shown)
                 elif code in (*NOT_SUPPORTED_ERRORS, ERROR_INVALID_PARAMETER):
-                    # As on FAT and on a network share, which don't replace a file that is open, not even here.
+                    # As on FAT and on a network share, which don't replace a file that is open, not even here. Once it is
+                    # closed nothing is known about it any more, so what changes from here on is lost and not told.
+                    self._require_unchanged(path, before, security, shown)
                     self._close(holding[0])
                     code = self._rename(new, FILE_RENAME_INFO, RENAME_REPLACE, path)
                 if code:
@@ -2794,8 +2796,10 @@ one gets what the folder gives. The extended attributes of NTFS, the object iden
 name and attributes such as archive, temporary, offline and pinned aren't kept or can change, and
 none of this is told. An owner, a SACL or content of the old file that changes right as it is
 replaced is told with status 2, and so is an old file that can't be read again then. The new file is
-in place in both. In a folder that Windows encrypts, a file that isn't encrypted is refused, since
-the new one would be.
+in place in both. FAT, exFAT, some network folders and others don't replace a file that is open, so
+there the old file is looked at for the last time right before it is closed, and a change between
+that and the replacement is lost and not told. In a folder that Windows encrypts, a file that isn't
+encrypted is refused, since the new one would be.
 
 Nothing is written through a link, a junction, a pipe, a socket, a device or a folder that has
 the name of a file. These aren't written over either: the file being read, a file that changes

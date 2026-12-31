@@ -7,6 +7,7 @@ WindowsRules run the code of the version in Python in this process, so they neve
 import contextlib
 import ctypes
 import errno
+import functools
 import io
 import os
 import shutil
@@ -1663,6 +1664,32 @@ if os.name == "nt":
             self.assertEqual(code, 0, err)
             self.assertEqual((self.file.read_bytes(), self.dacl(self.file)), (NEW, before))
             self.assert_no_leftover()
+
+        def test_change_before_the_old_file_is_closed_leaves_it(self):
+            # Where a file that is open can't be replaced, nothing can be given or told after the exchange.
+            api = hsp.windows_api()
+            icacls = functools.partial(self.command, "icacls", str(self.file))
+            for name, change in (
+                ("owner", lambda: icacls("/setowner", "*S-1-5-18")), ("access list", lambda: icacls("/grant", "*S-1-1-0:(R)")),
+                ("audit entries", lambda: self.audit(self.file, OWN_AUDIT)), ("label", lambda: icacls("/setintegritylevel", "Low")),
+                ("content", lambda: self.file.write_bytes(b"newer work")),
+            ):
+                def call(handle, information, *args):
+                    if information == hsp.FILE_RENAME_INFO_EX:
+                        change()
+                        ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
+                        return 0
+                    return api.SetFileInformationByHandle(handle, information, *args)
+
+                with self.subTest(name):
+                    self.file.unlink(missing_ok=True)
+                    self.file.write_bytes(OLD)
+                    with self.calls(SetFileInformationByHandle=call):
+                        result = self.inside()
+                    self.assert_refused(result)
+                    self.assertIn("the output changed", result[2])
+                    self.assertEqual(self.file.read_bytes(), b"newer work" if name == "content" else OLD)
+                    self.assert_no_leftover()
 
         def test_what_appears_at_a_new_name_is_not_replaced(self):
             with self.before(hsp.os, "write", lambda: self.file.write_bytes(b"newer work")):
