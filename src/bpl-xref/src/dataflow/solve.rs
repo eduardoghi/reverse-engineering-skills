@@ -37,7 +37,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::DegradeCause;
-use super::domain::{Arena, EBP, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT, Value};
+use super::domain::{
+    Arena, EAX, EBP, ECX, EDX, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT, Value,
+};
 use super::effects::CallSummary;
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::state::{Keys, MAX_KEYS, State, search_work};
@@ -121,8 +123,9 @@ impl Program {
     /// The state after the operations of `block` from `entry`, uniting into
     /// `seen` the hypotheses of the state at every point, the frame pointer
     /// that its handlers receive, under its hypothesis, and whether the return
-    /// that ends it goes elsewhere ([`is_elsewhere`]). The copy of the entry is
-    /// paid to `cx` before it runs.
+    /// that ends it goes elsewhere ([`is_elsewhere`]) or one of its calls may
+    /// ([`may_change_the_return`]). The copy of the entry is paid to `cx` before
+    /// it runs.
     pub(crate) fn exit_seen(
         &self,
         block: &Block,
@@ -141,7 +144,10 @@ impl Program {
             }
             if matches!(op, Op::Ret { .. }) && block.return_pop.is_some() {
                 let address = load(&state, Mem::stack(0, 4), site, cx)?;
-                elsewhere = is_elsewhere(address, cx.arena.sets());
+                elsewhere |= is_elsewhere(address, cx.arena.sets());
+            }
+            if matches!(op, Op::Call { .. }) {
+                elsewhere |= may_change_the_return(&state);
             }
             apply(&mut state, op, site, cx)?;
             *seen = seen.union(if touches_memory(op) {
@@ -166,6 +172,22 @@ fn is_elsewhere(address: Value, sets: &Sets) -> bool {
         known @ (Kind::Const(_) | Kind::Entry { .. } | Kind::Arg { .. }) => known != of_the_caller,
         _ => false,
     }
+}
+
+/// Whether a routine called at `state` receives an address below ESP in a register. That is where
+/// the call puts the address of its return, and nothing that the caller gives is there. The register
+/// may be one that the routine does not read, which is not looked at.
+fn may_change_the_return(state: &State) -> bool {
+    let Kind::Entry {
+        reg: ESP,
+        delta: top,
+    } = state.reg(ESP).kind()
+    else {
+        return false;
+    };
+    [EAX, ECX, EDX]
+        .into_iter()
+        .any(|reg| matches!(state.reg(reg).kind(), Kind::Entry { reg: ESP, delta } if delta < top))
 }
 
 fn regs_hypotheses(state: &State) -> HypothesisSet {
@@ -303,8 +325,8 @@ pub struct PhaseCounts {
 pub(crate) struct Fixpoint {
     pub entry: Vec<State>,
     /// ESP after the operations of each block, from its last visit, and no
-    /// value (`Value::BOT`) where the block ends with a return that goes
-    /// elsewhere ([`StackCheck::returns_elsewhere`]).
+    /// value (`Value::BOT`) where a return of the block, or one of a routine that
+    /// it calls, goes elsewhere ([`StackCheck::returns_elsewhere`]).
     pub exit_esp: Vec<Value>,
     /// Counts of phase 2.
     pub counts: Counts,
@@ -708,8 +730,8 @@ pub(crate) fn solve_with(
 pub struct StackCheck {
     /// Returns whose ESP is known and is not the entry ESP.
     pub unbalanced_returns: u32,
-    /// Returns that find a known address other than the one that the function
-    /// received.
+    /// Blocks with a return that finds a known address other than the one that
+    /// the function received, or with a call that gives an address below ESP.
     pub returns_elsewhere: u32,
     /// Blocks with two normal predecessors whose final ESP are known and
     /// differ.
@@ -752,6 +774,10 @@ pub(crate) fn check_stack(
             check.unknown_entries += 1;
         }
         let exit = fixpoint.exit_esp[at];
+        if exit == Value::BOT {
+            check.returns_elsewhere += 1;
+            continue;
+        }
         if let Some(pop) = block.return_pop {
             let at_return = Value::new(
                 super::domain::add(exit.kind(), Kind::Const((-4 - i32::from(pop)) as u32)),
@@ -759,7 +785,6 @@ pub(crate) fn check_stack(
             );
             match known_esp(at_return) {
                 Some(Kind::Entry { reg: ESP, delta: 0 }) => {}
-                _ if exit == Value::BOT => check.returns_elsewhere += 1,
                 Some(_) => check.unbalanced_returns += 1,
                 None => check.unknown_returns += 1,
             }

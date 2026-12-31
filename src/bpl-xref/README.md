@@ -3224,7 +3224,9 @@ marks the handler too. The result is
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans, traps or a jump or return to
 another code segment, and whose final states agree on the stack pointer and have no return that finds a known address
-other than the one that the function received (`ReturnsElsewhere`); a weak flow
+other than the one that the function received (`ReturnsElsewhere`), nor a call that gives in EAX,
+ECX or EDX an address below ESP, where the routine called has the address of its return and may
+write over it (the same cause); a weak flow
 is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
 rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,

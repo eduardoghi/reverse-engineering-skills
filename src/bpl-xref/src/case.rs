@@ -2101,7 +2101,8 @@ pub fn degrade_text(cause: DegradeCause) -> String {
             "two of its paths leave different stack pointers".to_owned()
         }
         DegradeCause::ReturnsElsewhere => {
-            "it returns to an address that is not the one of its caller".to_owned()
+            "it or a routine that it calls may return to another address than the one after the call"
+                .to_owned()
         }
     }
 }

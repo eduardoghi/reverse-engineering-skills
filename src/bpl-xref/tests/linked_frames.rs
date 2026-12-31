@@ -1880,6 +1880,43 @@ fn a_return_to_a_word_that_is_not_known_goes_unseen() {
     }
 }
 
+/// A call puts the address of its return below ESP, so a routine that receives an address there may
+/// write over it and come back anywhere.
+#[test]
+fn a_routine_that_receives_an_address_below_the_stack_has_no_answer_after_it() {
+    let asked = |given: &[u8]| {
+        let mut code = Code::default();
+        // mov edi, 1
+        code.place("start").put(&[0xbf, 1, 0, 0, 0]).put(given);
+        code.call("callee").place("back").put(&[0xc3]);
+        code.align().place("callee").put(&[0xc3]);
+        runtime(&mut code);
+        edi(&code)
+    };
+    let below: [&[u8]; 4] = [
+        &[0x8d, 0x44, 0x24, 0xfc],       // lea eax, [esp-4]
+        &[0x8d, 0x4c, 0x24, 0xfb],       // lea ecx, [esp-5]
+        &[0x8b, 0xd4, 0x83, 0xea, 1],    // mov edx, esp; sub edx, 1
+        &[0x54, 0x58, 0x83, 0xe8, 0x40], // push esp; pop eax; sub eax, 40h
+    ];
+    for given in below {
+        let cause = DegradeCause::ReturnsElsewhere;
+        assert_eq!(
+            asked(given).evidence(),
+            Evidence::Degraded(cause),
+            "{given:02x?}"
+        );
+    }
+    let above: [&[u8]; 3] = [
+        &[0x8b, 0xc4],             // mov eax, esp
+        &[0x8d, 0x44, 0x24, 4],    // lea eax, [esp+4]
+        &[0x8d, 0x5c, 0x24, 0xfc], // lea ebx, [esp-4], which is no parameter
+    ];
+    for given in above {
+        gives_one(asked(given));
+    }
+}
+
 /// The flow of a function shows each way back into it only when it returns to its caller.
 #[test]
 fn a_function_that_returns_elsewhere_has_no_answer() {

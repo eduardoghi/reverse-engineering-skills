@@ -177,7 +177,9 @@ pub enum DegradeCause {
     /// pointers.
     StackConflict,
     /// A return finds a known address that is not the one that the function
-    /// received, so it does not go on after the call.
+    /// received, so it does not go on after the call, or a routine that the
+    /// function calls receives an address below its stack pointer and may
+    /// change where it returns.
     ReturnsElsewhere,
 }
 

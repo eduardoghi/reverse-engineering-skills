@@ -1862,7 +1862,7 @@ fn a_call_in_an_unexplained_flow_says_what_the_flow_lacks() {
         // test ecx, ecx; je over push eax; ret
         (
             &[0x85, 0xc9, 0x74, 2, 0x50, 0xc3],
-            "(it returns to an address that is not the one of its caller)",
+            "(it or a routine that it calls may return to another address than the one after the call)",
         ),
         // test ecx, ecx; je over push [ecx]; ret
         (
