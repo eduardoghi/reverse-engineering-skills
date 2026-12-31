@@ -2373,36 +2373,56 @@ list is closed only when all of these hold.
   other flow otherwise, or may be omitted under the rule of the claims. A branch with prefixes
   is the instruction that starts at the first of them.
 - No start examined for the function or for one of the branches has a flow with an open path.
+- When the function is the first of its section, the code at the end of the section before does not
+  run into it.
 - There is at least one caller.
 - More than a call or a jump says that the function starts there (`called-only`). Without the end
   of another function, a name or a table, what comes before may run into it.
 - Nothing enters a caller past its start and goes on to the branch, because a register would then
-  have another value there than the one read from the start. An export or a published method there, the
-  entry point or a TLS callback, a relocated dword with such an address or a `call` to it leaves
-  the list open (`inside-named`, `inside-loader`, `inside-pointed` and `inside-called`). The
-  dwords of a jump table or of an exception frame that the flow of the caller recognizes do not
-  count, nor does an address that is another caller by the same branch, nor the start of a block
-  from which the edges of the flow do not lead to the branch. The function itself is held to this
-  when it goes back to its own start. The bytes of a `call` to the middle do not count inside
-  another instruction of an exact flow, which `indexed-owners` says that nothing decodes
-  otherwise.
+  have another value there than the one read from the start. An export or a published method there,
+  the entry point or a TLS callback, a relocated dword with such an address, a `call` to it or a
+  jump to it leaves the list open (`inside-named`, `inside-loader`, `inside-pointed`,
+  `inside-called` and `inside-jumped`). An export counts with any name and with none. An address in
+  the 64 bytes before a part of the caller counts as one of that part when the bytes from there on,
+  read as code, get to the part past no `jmp`, no `ret` and no instruction of the caller, as from
+  padding or from the middle of the instruction before it. Who goes farther back into the middle of
+  an instruction, and from there runs into the part, is not seen. A named or relocated address there
+  may be of data, as of a string, so it counts only when an exact flow has an instruction at it. The
+  dwords of a jump table that the flow of the caller recognizes do not count, nor do the two `push`
+  that give an address of an exception frame to the RTL, nor does an address that is another caller
+  by the same branch, nor the start of a block from which the edges of the flow do not lead to the
+  branch. Any other dword with the address of such a table than the operand of its jump leaves the
+  list open too when the table leads to the middle, since who has it, or who the caller gives it to,
+  may jump by the table. A jump counts when it is certain to be an instruction, of an exact flow or
+  of one that is not exact only because it leaves paths open. The start of that second flow has to
+  be one that the image itself tells of, and some path has to get to the jump past no call. The
+  other bytes of a jump are what `indexed-owners` speaks of. A jump does not count when the flow of
+  another caller by the same branch follows it, since the registers that it brings are read there.
+  The function itself is held to this when it goes back to its own start. The bytes of a `call` to
+  the middle do not count inside another instruction of an exact flow, which `indexed-owners` says
+  that nothing decodes otherwise.
 
-A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads
-it to accept that. `known-addresses` is that only the code of the executable sections runs, and
-that it enters a function, at its start or past it, only by a near direct branch (`call`, `jmp`,
-one with a condition, `loop` or `jecxz`) or a relocated address. Code in a section of data or in
-the headers, a far branch, `xbegin` and an address that the code computes or that no relocation
-shows, as one that `push` and `ret` go to, are not looked for. `indexed-owners` is that no code
+A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
+accept that. `known-addresses` is that only the code of the executable sections runs, and that it
+enters a function, at its start or past it, only by a near direct branch (`call`, `jmp`, one with a
+condition, `loop` or `jecxz`) or a relocated address. Code in a section of data or in the headers, a
+far branch, `xbegin` and an address that the code computes or that no relocation shows, as one that
+`push` and `ret` go to, are not looked for. Nor is a table of the function that another one reads
+from an address out of the table, as `jmp [table - 4 + eax*4]`. `indexed-owners` is that no code
 outside of the examined flows, which code that the index does not have never is, runs into the
-function or into one of its callers, whether it falls into them, jumps past their start or begins
-to decode inside an instruction. The flow of a start that only a call or a jump gives is not
-examined, so for an address that another flow holds it is one of those too.
+function or into one of its callers, whether it falls into them, jumps past their start or begins to
+decode inside an instruction. That instruction may be one of the function itself, as a `call` whose
+four bytes of distance have the ones of a `loop`. The flow of a start that only a call or a jump
+gives is not examined, so for an address that another flow holds it is one of those too. So is a
+jump of an examined flow that is not exact, unless it counts as certain above, and so is the running
+of such a flow into what comes after it.
 
-The reasons are looked for in that order, from the cheapest, and the first one ends the search,
-with the branches asked by lots of 128. So an open list has some callers, or none that were
-looked for. A quota gives `Refused` and never a shorter list, closed or open, also when it only
-weakened a flow or when another branch of the lot has a reason. An answer is kept for the
-session, unless a quota shared by the session refused it.
+The reasons are looked for in that order, from the cheapest, and the first one ends the search, with
+the branches asked by lots of 128. So an open list has some callers, or none that were looked for. A
+quota gives `Refused` and never a shorter list, closed or open, also when it only weakened a flow or
+when another branch of the lot has a reason. So does a fixed limit of one flow that the search
+reads, as the one of its blocks, which no budget changes. An answer is kept for the session, unless
+a quota shared by the session refused it.
 
 `Analysis::received` says what a function receives in EAX, EDX or ECX, by the value of the
 register before each branch of its closed list of callers. Each part names the caller and the

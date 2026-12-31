@@ -83,15 +83,22 @@ listed! {
         /// relocated address. Code in a section of data or in the headers, a far
         /// branch, `xbegin`, an address that is computed or that no relocation
         /// shows, as one that `push` and `ret` go to, or one that code outside
-        /// the image finds by itself would enter it unseen.
+        /// the image finds by itself would enter it unseen. So would code that jumps
+        /// by a table of the function that it reads from an address out of the table,
+        /// as `jmp [table - 4 + eax*4]`.
         KnownAddresses = "known-addresses",
         /// No code outside of the examined flows runs into a function or into one
         /// of its callers, whether it falls into them, jumps past their start or
-        /// begins to decode inside an instruction. A flow is examined when its
+        /// begins to decode inside an instruction, which may be one of the function
+        /// itself or of another examined flow. A flow is examined when its
         /// start is in the index of the starts and near enough before the
         /// address, so code that the index does not have is never examined. One
         /// that only a call or a jump gives ([`Supposition::CalledStart`]) is not
-        /// examined for an address that another flow holds.
+        /// examined for an address that another flow holds. Of an examined flow that
+        /// is not exact, only a jump that it gets to counts as known, when it leaves
+        /// nothing but paths open, the image itself tells of its start and some path
+        /// gets to the jump past no call. Any other jump of such a flow, and its running
+        /// into what comes after it, is code that this says does not enter.
         IndexedOwners = "indexed-owners",
         /// Each call to a routine of the RTL that clears managed values, in a `finally` of the
         /// function that goes on to its epilogue, takes whole variables, from the address given up

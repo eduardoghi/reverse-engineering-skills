@@ -508,7 +508,7 @@ impl<'a> PeView<'a> {
         Err(Error::Malformed("RVA has no file bytes"))
     }
 
-    fn section_bytes(&self, section: &Section) -> &'a [u8] {
+    pub(crate) fn section_bytes(&self, section: &Section) -> &'a [u8] {
         let first = section.mapped_file_offset.0 as usize;
         self.data
             .get(first..first + section.mapped_available as usize)

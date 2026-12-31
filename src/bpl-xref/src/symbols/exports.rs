@@ -376,6 +376,14 @@ impl<'a> ExportTable<'a> {
         self.by_rva.get(start).is_some_and(|&(key, _)| key <= last)
     }
 
+    /// The addresses of the exports from `from` up to `to`, with or without a
+    /// name, in order. The two searches are not charged.
+    pub(crate) fn addresses_between(&self, from: Rva, to: Rva) -> &[(Rva, u32)] {
+        let first = self.by_rva.partition_point(|&(key, _)| key < from);
+        let last = self.by_rva.partition_point(|&(key, _)| key < to);
+        &self.by_rva[first..last.max(first)]
+    }
+
     pub fn ordinals_at(&self, rva: Rva) -> impl Iterator<Item = u32> + '_ {
         let start = self.by_rva.partition_point(|&(key, _)| {
             crate::look();

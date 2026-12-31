@@ -121,6 +121,11 @@ impl BranchForm {
         matches!(self, Self::Call | Self::Jmp32)
     }
 
+    /// Whether the displacement has 32 bits, without `word`.
+    pub(crate) fn is_long(self) -> bool {
+        matches!(self, Self::Call | Self::Jmp32 | Self::Jcc32 { .. })
+    }
+
     /// Bytes of the encoding.
     pub fn size(self) -> u8 {
         match self {
@@ -432,6 +437,11 @@ impl EntrySite {
         Va(u64::from(self.site))
     }
 
+    /// Bytes from the opcode on.
+    pub(crate) fn size(&self) -> u8 {
+        self.form.size_as(self.word)
+    }
+
     /// `jecxz` reads ECX, and the other forms of its group change it.
     pub(crate) fn is_jecxz(&self) -> bool {
         self.form == BranchForm::Loop8 { opcode: 3 }
@@ -448,8 +458,9 @@ impl EntrySite {
 }
 
 /// Every direct branch of the executable sections of an image to a start of
-/// its code index, and every other `call` to an address of those sections, by
-/// target and then by address.
+/// its code index, and every other one with a displacement of 32 bits to an
+/// address of those sections, by target and then by address. The short ones to
+/// other addresses are near them ([`short_branches`]).
 #[derive(Clone, Debug)]
 pub struct BranchIndex {
     sites: Vec<EntrySite>,
@@ -467,7 +478,7 @@ impl BranchIndex {
         let mut sites: Vec<EntrySite> = Vec::new();
         let mut reached = None;
         let scan = Scan {
-            wanted: |target: Va, form| {
+            wanted: |target: Va, form: BranchForm| {
                 let start = starts.binary_search_by_key(&target, |start| start.va);
                 let code = || {
                     let section = image
@@ -475,7 +486,7 @@ impl BranchIndex {
                         .and_then(|rva| image.section_at(rva));
                     section.is_some_and(|section| section.executable)
                 };
-                start.is_ok() || form == BranchForm::Call && code()
+                start.is_ok() || form.is_long() && code()
             },
             lookup: search_work(starts.len()) + search_work(image.sections().len()),
             every: true,
@@ -571,10 +582,68 @@ impl BranchIndex {
         Ok(&self.sites[first..last.max(first)])
     }
 
+    /// The first target that a branch has from `from` on. The search is not
+    /// charged.
+    pub(crate) fn next_target(&self, from: Va) -> std::result::Result<Option<Va>, Exhaustion> {
+        if let Some(stop) = self.stopped {
+            return Err(stop.cause);
+        }
+        let next = self.sites.partition_point(|site| site.target() < from);
+        Ok(self.sites.get(next).map(EntrySite::target))
+    }
+
     /// Every branch, by target and then by address.
     pub fn sites(&self) -> &[EntrySite] {
         &self.sites
     }
+}
+
+/// Bytes from a short branch to the lowest target that it has, and from the
+/// end of one to the highest.
+const SHORT_BACK: u64 = 0x80;
+const SHORT_AHEAD: u64 = 0x7f;
+
+/// Adds to `sites` the bytes of every branch with a displacement of 8 bits to
+/// an address from `from` up to `to`, which are around it in this section or in
+/// another one with code, in ascending order.
+pub(crate) fn short_branches(
+    image: &PeView<'_>,
+    from: Va,
+    to: Va,
+    sites: &mut Vec<EntrySite>,
+    budget: &mut Budget,
+) -> Result<()> {
+    budget.work(image.sections().len() as u64)?;
+    if from >= to {
+        return Ok(());
+    }
+    let scan = Scan {
+        wanted: |target: Va, form: BranchForm| !form.is_long() && from <= target && target < to,
+        lookup: 1,
+        every: true,
+        words: false,
+    };
+    for section in image.sections().iter().filter(|one| one.executable) {
+        let base = image.image_base().0 + u64::from(section.rva.0);
+        let bytes = image.section_bytes(section);
+        // A branch of 2 bytes ends at its target less the displacement.
+        let first = from.0.saturating_sub(SHORT_AHEAD + 2).max(base);
+        let last = (to.0 + SHORT_BACK).min(base + bytes.len() as u64);
+        if first >= last {
+            continue;
+        }
+        let chunk = &bytes[(first - base) as usize..(last - base) as usize];
+        scan.section(Va(first), chunk, budget, &mut None, |budget, found| {
+            let site = EntrySite {
+                target: found.target.0 as u32,
+                site: found.site.0 as u32,
+                form: found.form,
+                word: found.word,
+            };
+            budget.push(sites, site)
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

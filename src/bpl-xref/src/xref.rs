@@ -140,6 +140,13 @@ impl ReferenceIndex {
         Ok(found)
     }
 
+    /// The first address from `from` on that a relocated dword has.
+    pub(crate) fn next_relocated(&self, from: Va, budget: &mut Budget) -> Result<Option<Va>> {
+        budget.work(search_work(self.entries.len()))?;
+        let next = self.entries.partition_point(|&(value, _)| value < from);
+        Ok(self.entries.get(next).map(|&(value, _)| value))
+    }
+
     pub fn prepare_targets(
         &mut self,
         image: &PeView<'_>,

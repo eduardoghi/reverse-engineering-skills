@@ -235,3 +235,36 @@ impl Pe {
         data
     }
 }
+
+/// The file `data` with one more section, of `size` bytes mapped.
+pub fn with_section(mut data: Vec<u8>, rva: u32, bytes: &[u8], size: u32, flags: u32) -> Vec<u8> {
+    let table = OPTIONAL + 96 + 16 * 8;
+    let count = usize::from(data[0x86]);
+    let word = |bytes: &[u8]| u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let mut headers: Vec<[u8; 40]> = data[table..table + 40 * count]
+        .chunks(40)
+        .map(|header| header.try_into().unwrap())
+        .collect();
+    let mut header = [0; 40];
+    header[..5].copy_from_slice(b".more");
+    let fields = [size, rva, bytes.len() as u32, data.len() as u32];
+    for (at, field) in fields.into_iter().enumerate() {
+        put32(&mut header, 8 + 4 * at, field);
+    }
+    put32(&mut header, 36, flags);
+    headers.push(header);
+    headers.sort_by_key(|header| word(header));
+    for (at, header) in headers.iter().enumerate() {
+        data[table + 40 * at..][..40].copy_from_slice(header);
+    }
+    data[0x86] += 1;
+    data.extend_from_slice(bytes);
+    let end = (rva + size).next_multiple_of(0x1000);
+    if end > IMAGE_SIZE + 0x1000 {
+        put32(&mut data, OPTIONAL + 56, end);
+    }
+    data
+}
+
+/// The flags of a section with code.
+pub const CODE: u32 = 0x6000_0020;

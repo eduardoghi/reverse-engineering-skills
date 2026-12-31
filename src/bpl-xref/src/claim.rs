@@ -158,6 +158,16 @@ pub fn budget_cause(status: FlowStatus, resolution: OverlapResolution) -> Option
     }
 }
 
+/// [`budget_cause`], or the fixed limit of a single flow that stopped this one, as the
+/// one of its blocks. No budget changes that one, but the flow was not read whole
+/// either.
+pub(crate) fn cut_cause(status: FlowStatus, resolution: OverlapResolution) -> Option<Exhaustion> {
+    match status {
+        FlowStatus::Partial(PartialReason::Resource(resource)) => Some(Exhaustion::Cfg(resource)),
+        _ => budget_cause(status, resolution),
+    }
+}
+
 /// Whether `resource` is a quota of the budget ([`crate::cfg::CfgLimits`] or
 /// the parent budget) rather than a fixed structural limit of a flow.
 fn is_budget(resource: CfgResource) -> bool {
