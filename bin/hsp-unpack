@@ -61,6 +61,7 @@ import argparse
 import contextlib
 import errno
 import functools
+import itertools
 import os
 import re
 import stat
@@ -1754,6 +1755,7 @@ def unique_name(name, taken):
 # The names that extract writes first, which no name of an archive is, since they start with a dot.
 TEMPORARY_NAME = ".hsp-unpack-{}-{}.{}"
 TEMPORARY_TRIES = 100
+DENIED_TRIES = 3  # how many temporary names Windows can deny before that is taken as the answer of the folder
 NOT_A_FILE = {stat.S_IFLNK: "a symbolic link", stat.S_IFDIR: "a folder", stat.S_IFIFO: "a pipe", stat.S_IFSOCK: "a socket",
               stat.S_IFCHR: "a device", stat.S_IFBLK: "a device"}
 
@@ -2313,6 +2315,8 @@ class WindowsOutputFolder:
 
         self.ctypes, self.msvcrt, self.api = ctypes, msvcrt, windows_api()
         self.path, self.source = path, source
+        # Each temporary file has a name of its own, since one that was removed can still hold its name for a while.
+        self.numbers = itertools.count()
         # A sharing mode only holds against who asks to read, write or delete.
         for access in (FILE_LIST_DIRECTORY, FILE_TRAVERSE):
             self.folder = self.api.CreateFileW(path, access | FILE_READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, None,
@@ -2496,31 +2500,34 @@ class WindowsOutputFolder:
     @contextlib.contextmanager
     def _temporary(self, shown, security=None, attributes=0):
         """An empty file of the folder under a name that nothing has, which nobody else can open. With security, it has
-        that owner and access from its creation, or has what the folder gives where Windows takes no descriptor, so it
-        needs _prepare before anything is written. It is removed at the end, by its handle, unless _rename gave it a
-        name."""
+        that owner and access from its creation, or has what the folder gives where Windows takes no descriptor. That
+        one can't be given another list, since who the folder lets change the list could have opened it before, so
+        _prepare refuses it unless it has the right one already. It is removed at the end, by its handle, unless _rename
+        gave it a name."""
         ctypes = self.ctypes
 
         class SecurityAttributes(ctypes.Structure):
             _fields_ = [("length", ctypes.c_uint32), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
 
-        access, given = GENERIC_READ | GENERIC_WRITE | DELETE, None
+        access = GENERIC_READ | GENERIC_WRITE | DELETE
         if security:
-            access |= WRITE_DAC
             words = self._words(descriptor_to_create(security))
-            attributes_of_security = SecurityAttributes(ctypes.sizeof(SecurityAttributes), ctypes.addressof(words), 0)
-            given = ctypes.byref(attributes_of_security)
+            given = SecurityAttributes(ctypes.sizeof(SecurityAttributes), ctypes.addressof(words), 0)
         new = SimpleNamespace(path=None, descriptor=None, renamed=[])
+        denied = 0
         with self._opened() as opened:
             try:
-                for number in range(TEMPORARY_TRIES):
-                    new.path = self.root + TEMPORARY_NAME.format(os.getpid(), number, "part")
+                for _ in range(TEMPORARY_TRIES):
+                    new.path = self.root + TEMPORARY_NAME.format(os.getpid(), next(self.numbers), "part")
                     how = dict(share=SHARE_NONE, flags=attributes | FLAG_OPEN_REPARSE_POINT, disposition=CREATE_NEW)
-                    new.descriptor, code = self._try_open(opened, new.path, access, security=given, **how)
-                    if code == ERROR_ACCESS_DENIED and given is not None:
-                        # As in a folder that denies the files in it the change of their list. The file then has what the
-                        # folder gives, which _prepare compares with the old one.
-                        given = None
+                    code = ERROR_ACCESS_DENIED
+                    if security:
+                        new.descriptor, code = self._try_open(opened, new.path, access | WRITE_DAC,
+                                                              security=ctypes.byref(given), **how)
+                    if code == ERROR_ACCESS_DENIED:
+                        # Without a descriptor, as for a new file, or where the one with it was denied, as in a folder
+                        # that denies the files in it the change of their list, or for a name whose file was just being
+                        # removed. The handle of this one has no WRITE_DAC, so nothing here can change its list.
                         new.descriptor, code = self._try_open(opened, new.path, access, **how)
                     if not code:
                         break
@@ -2528,6 +2535,9 @@ class WindowsOutputFolder:
                         raise not_kept(shown, "owner", self.ctypes.WinError(code))
                     if code == ERROR_PRIVILEGE_NOT_HELD:
                         raise not_kept(shown, "access list", self.ctypes.WinError(code))
+                    denied += code == ERROR_ACCESS_DENIED
+                    if code == ERROR_ACCESS_DENIED and denied < DENIED_TRIES:
+                        continue  # the name can be of a file that was removed and is still open somewhere
                     if code not in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
                         raise self._error(new.path, code)
                 else:

@@ -1476,6 +1476,112 @@ if os.name == "nt":
                     self.assertEqual(self.file.read_bytes(), OLD)
                     self.assert_no_leftover()
 
+        def test_file_that_gets_the_list_of_the_folder_is_never_given_another(self):
+            """Who the folder lets change the lists of its files could otherwise have opened the new one before."""
+            api, asked, denials = hsp.windows_api(), [], []
+            plain = hsp.GENERIC_READ | hsp.GENERIC_WRITE | hsp.DELETE
+
+            def create(path, access, share, security, *rest):
+                if path.endswith(".part"):
+                    asked.append((bool(security), access))
+                    if security and denials:
+                        denials.pop()
+                        ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
+                        return hsp.INVALID_HANDLE
+                return api.CreateFileW(path, access, share, security, *rest)
+
+            # Always denied, as in a folder that denies the files in it the change of their list, which here gives the
+            # list of the old file.
+            described = (True, plain | hsp.WRITE_DAC)
+            denials[:] = [True] * 2
+            self.file.write_bytes(OLD)
+            before = self.security(self.file)
+            with self.calls(CreateFileW=create):
+                code, _, err = self.inside()
+            self.assertEqual(code, 0, err)
+            self.assertEqual(asked, [described, (False, plain)])
+            self.assertEqual(self.file.read_bytes(), NEW)
+            self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+
+            # And where it gives another one.
+            asked.clear()
+            denials[:] = [True] * 2
+            self.file.write_bytes(OLD)
+            self.command("icacls", str(self.file), "/grant", "*S-1-1-0:(R)")
+            before = self.security(self.file)
+            with self.calls(CreateFileW=create), mock.patch.object(hsp, "write_all") as write_all:
+                result = self.inside()
+            self.assert_refused(result)
+            self.assertIn("keep the access list of the old one", result[2])
+            write_all.assert_not_called()
+            # The one in the middle takes nothing from the old file, and only tells who the owner is.
+            self.assertEqual(asked, [described, (False, plain), (False, plain), described, (False, plain)])
+            self.assertEqual(self.file.read_bytes(), OLD)
+            self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+            self.assert_no_leftover()
+
+            # Denied once, as for a name whose file was just being removed. The file with the list of the folder is
+            # dropped for another one, which has the list of the old file from its creation.
+            asked.clear()
+            denials[:] = [True]
+            with self.calls(CreateFileW=create):
+                code, _, err = self.inside()
+            self.assertEqual(code, 0, err)
+            self.assertEqual(asked, [described, (False, plain), (False, plain), described])
+            self.assertEqual(self.file.read_bytes(), NEW)
+            self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+
+        def test_name_of_a_removed_file_that_is_still_open_is_passed_over(self):
+            api = hsp.windows_api()
+            taken = str(self.out / f".hsp-unpack-{os.getpid()}-0.part")
+            opening = (hsp.SHARE_ALL, None, hsp.OPEN_EXISTING, 0, None)
+            for old in (OLD, None):
+                with self.subTest(old=old):
+                    self.file.unlink(missing_ok=True)
+                    if old:
+                        self.file.write_bytes(old)
+                        self.command("icacls", str(self.file), "/grant", "*S-1-1-0:(R)")
+                        before = self.security(self.file)
+                    Path(taken).write_bytes(b"")
+                    handle = api.CreateFileW(taken, hsp.DELETE, *opening)
+                    self.assertNotEqual(handle, hsp.INVALID_HANDLE)
+                    try:
+                        remove = ctypes.c_ubyte(1)
+                        self.assertTrue(api.SetFileInformationByHandle(handle, hsp.FILE_DISPOSITION_INFO,
+                                                                       ctypes.byref(remove), 1))
+                        self.assertEqual(api.CreateFileW(taken, hsp.GENERIC_READ, *opening), hsp.INVALID_HANDLE)
+                        self.assertEqual(ctypes.get_last_error(), 5)  # ERROR_ACCESS_DENIED
+                        code, _, err = self.inside()
+                    finally:
+                        api.CloseHandle(handle)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(self.file.read_bytes(), NEW)
+                    if old:
+                        self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+                    self.assert_no_leftover()
+
+        def test_folder_that_takes_no_new_file_is_told_after_a_few_names(self):
+            api, asked = hsp.windows_api(), []
+
+            def create(path, *rest):
+                if path.endswith(".part"):
+                    asked.append(path)
+                    ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
+                    return hsp.INVALID_HANDLE
+                return api.CreateFileW(path, *rest)
+
+            for old in (OLD, None):
+                with self.subTest(old=old):
+                    asked.clear()
+                    self.file.unlink(missing_ok=True)
+                    if old:
+                        self.file.write_bytes(old)
+                    with self.calls(CreateFileW=create):
+                        self.assert_refused(self.inside())
+                    self.assertEqual(len(set(asked)), hsp.DENIED_TRIES)
+                    self.assertEqual(self.file.read_bytes() if self.file.exists() else None, old)
+                    self.assert_no_leftover()
+
         def test_new_content_is_as_closed_as_the_old_file_while_it_is_written(self):
             self.command("icacls", str(self.out), "/grant", "*S-1-1-0:(OI)(CI)(R)")
             self.file.write_bytes(OLD)
