@@ -317,6 +317,23 @@ fn compressed_data_is_not_kept_in_memory() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_call_with_many_long_parameters_is_not_kept_in_memory() {
+    // Each instruction pushes the same text, longer than the installer uses, and the last one is a call that takes them all.
+    let mut entries = vec![[31, 1, 0, 0, 0, 0, 0]; 400_000];
+    entries.extend([[44, 1, 1, 0, 0, 0, 0], RETURN]);
+    let mut header = header(&entries, 97);
+    let text = header.len() - 2;
+    header.splice(text..text, [97, 0].repeat(1100));
+    let end = (header.len() as u32).to_le_bytes();
+    header[36..40].copy_from_slice(&end);
+    let path = write("calls", &stored(&header));
+    let ends = [8, 96].map(|memory| run_within(memory, &path));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(ends, ["", "1\tReturn"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_pipe_is_refused_without_waiting_for_its_writer() {
     let path = write("fifo", b"");
     std::fs::remove_file(&path).unwrap();

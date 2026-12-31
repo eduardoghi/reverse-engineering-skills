@@ -510,6 +510,15 @@ class Plugins(ToolCase):
         self.assertEqual(out.split("\n")[:3], ['CallInstDLL\tnsExec.dll\tExec\t/TIMEOUT=9\tcmd /c a.bat\t""'] +
                          ["CallInstDLL\tnsExec.dll\tExec"] * 2)
 
+    def test_long_parameters_keep_their_place_among_the_others(self):
+        first, second = "é" * 300, "b" * 256
+        pushed = ["", first, "x", "", second, second, "y", first]
+        entries = [(31, text) for text in pushed] + [(44, "a.dll", "f"), (31, second), (44, "a.dll", "g"), (RET,)]
+        code, out, err = self.run_tool(installer(header(entries), "solid"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.split("\n")[:2], ["\t".join(["CallInstDLL", "a.dll", "f", *(text or '""' for text in reversed(pushed))]),
+                                               f"CallInstDLL\ta.dll\tg\t{second}"])
+
 
 class Limits(ToolCase):
     """The limits on work, output and cache hold for any input, with small limits set on a copy of
