@@ -907,40 +907,55 @@ convention. Without a source the effect is the one of `ConservativeEffects`, whi
 EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
 and may not return.
 
-- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends
-  on another routine. The flow of a class constructor is not exact, so its callers take nothing
-  from its body. The normal `ret N` of a body give the bytes removed when they agree and the body
-  has no tail and no other exit, such as a far return. The `ret` of a finally body goes to the
-  pushed continuation and is left out. That count rests on where those `ret` find ESP
-  (`abi::ReturnStack`), which the dataflow of the body shows. It carries nothing when ESP is
-  back where the call left it, `AbiBodyUnderAbi` when that needs the convention for the calls of
-  the body, as in a frame that ends with `mov esp, ebp`, and `AbiAssumed` when the body makes
-  calls and changes ESP only by amounts that its instructions tell, so only its calls may have
-  moved it. That holds if the routines called and the body itself follow the convention, also
-  when a loop or two paths that meet left ESP unknown before a call. A body without calls gives
-  no count when the dataflow does not show where its `ret` find ESP, even if each instruction
-  tells its amount, as in a loop that reserves a large frame page by page. One that moves ESP by
-  a value, such as `sub esp, eax` with no frame to restore it, gives no count, and its name
-  gives none either, since it may reserve a block of the stack for its caller, as `StackAlloc`
-  of the `Grids` unit does. One that leaves ESP at another known place, or whose `ret` finds a
-  known address that is not the one of the call (`ReturnStack::Elsewhere`), contradicts the table
-  and the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
-  other exit. A callee-saved register it writes while it cannot give the entry value back (no
-  load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
-  on some paths only, so its old value stays possible after the call. A read and a reload prove
-  no restore. The dataflow of the body, every call of it under `ConservativeEffects`, proves a
-  register kept when every normal `ret` it reaches holds the entry value, restored from the
-  stack or from another register, with no hypothesis but `PrivateFrame` (`BodyProven`) or
-  also with the convention for its calls (`BodyProvenUnderAbi`). `CallSummary::proof` has
-  `PrivateFrame` when some register of the body rests on it, and then every one that the call keeps
-  lists it. Any other hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the
-  stack unknown a save that crosses a call is not proven. A body that writes none of the four, nor
-  the word at ESP, nor ESP but by its calls and returns, and has no exception handler keeps them
-  without the dataflow, under the convention when it makes calls. This dataflow has the ceilings of
-  a flow of its own, apart from those of the analysis of the function, so a function whose body
-  needs it may pay both. A body with an instruction that gives the control to other code (Local
-  dataflow) proves no register kept. A quota that stops it refuses the whole body, the bytes removed
-  included, and the callers take the default effect with that quota as its cause.
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends on
+  another routine. The flow of a class constructor is not exact, so its callers take nothing from
+  its body. The normal `ret N` of a body give the bytes removed when they agree and the body has no
+  tail and no other exit, such as a far return. The `ret` of a finally body goes to the pushed
+  continuation and is left out. That count rests on where those `ret` find ESP (`abi::ReturnStack`),
+  which the dataflow of the body shows. It carries nothing when ESP is back where the call left it,
+  `AbiBodyUnderAbi` when that needs the convention for the calls of the body, as in a frame that
+  ends with `mov esp, ebp`, and `AbiAssumed` when the body makes calls and changes ESP only by
+  amounts that its instructions tell, so only its calls may have moved it. That holds if the
+  routines called and the body itself follow the convention, also when a loop or two paths that meet
+  left ESP unknown before a call. A body without calls gives no count when the dataflow does not
+  show where its `ret` find ESP, even if each instruction tells its amount, as in a loop that
+  reserves a large frame page by page. One that moves ESP by a value, such as `sub esp, eax` with no
+  frame to restore it, gives no count, and its name gives none either, since it may reserve a block
+  of the stack for its caller, as `StackAlloc` of the `Grids` unit does. One that leaves ESP at
+  another known place, or whose `ret` finds a known address that is not the one of the call
+  (`ReturnStack::Elsewhere`), contradicts the table and the name too. The body proves `NoReturn`
+  only when it has no `ret`, tail, unresolved call or other exit. A callee-saved register it writes
+  while it cannot give the entry value back (no load or `pop` writes it, or nothing in the body
+  reads it) is destroyed. The body may write it on some paths only, so its old value stays possible
+  after the call. A read and a reload prove no restore. They deny one only when nothing that goes
+  into what each reached `ret` has in the register can bring its old value, as when the body saves
+  it and then loads another one, and the register is destroyed then too. A load from memory out of
+  the frame of the body is taken as another value, although the caller may have left the old one
+  there before the call, which is not seen. The register stays under the convention when the body
+  may choose what it leaves there by the old value, as in `cmp ebx, 5` before a `cmovne` or a `jne`,
+  unless it only chooses from where to load and does not write there, when the old value may choose
+  where the body writes and it then loads what it leaves, when the body may have put it there
+  itself, when it makes a call and loads or calculates the value, when it gives the register back on
+  some of its paths, and when the value comes from a calculation with the old one, with a flag or in
+  another block than the one of the `ret`, from an instruction that may not write or from a handler
+  of an exception, and when it holds only under a hypothesis. It stays so in a body with a `pushad`
+  too. The dataflow of the body, every call of it under `ConservativeEffects`, proves a register
+  kept when every normal `ret` it reaches holds the entry value, restored from the stack or from
+  another register, with no hypothesis but `PrivateFrame` (`BodyProven`) or also with the convention
+  for its calls (`BodyProvenUnderAbi`). `CallSummary::proof` has `PrivateFrame` when some register
+  of the body rests on it, and then every one that the call keeps lists it. Any other hypothesis,
+  such as `NoAlias`, proves nothing, and since those calls leave the stack unknown a save that
+  crosses a call is not proven. A body without a count because it moves ESP by a value, or calls
+  nothing and does not show where its `ret` find it, proves none of the four kept, and destroys only
+  the ones that it writes and does not read. It may leave by another stack, as the switch of a fiber
+  does, and give the registers that it saved back when the other side switches again. A body that
+  writes none of the four, nor the word at ESP, nor ESP but by its calls and returns, and has no
+  exception handler keeps them without the dataflow, under the convention when it makes calls. This
+  dataflow has the ceilings of a flow of its own, apart from those of the analysis of the function,
+  so a function whose body needs it may pay both. A body with an instruction that gives the control
+  to other code (Local dataflow) proves no register kept. A quota that stops it refuses the whole
+  body, the bytes removed included, and the callers take the default effect with that quota as its
+  cause.
 - A body that uses the EBP it receives works in the frame of its caller
   (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
   A use is the received value in an address, a copy, a store or a result that depends on it, on

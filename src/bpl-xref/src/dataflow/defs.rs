@@ -260,6 +260,7 @@ impl Effect {
                 partial,
                 conditional: _,
                 untracked: _,
+                flags: _,
                 incomplete,
                 adds: _,
                 load: _,

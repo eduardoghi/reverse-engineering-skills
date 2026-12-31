@@ -268,6 +268,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             partial,
             conditional,
             untracked,
+            flags: _,
             incomplete,
             adds,
             load: loaded,

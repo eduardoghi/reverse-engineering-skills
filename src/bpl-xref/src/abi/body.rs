@@ -27,7 +27,13 @@
 //!   reads the register at all, so the body never kept its value anywhere. It is evidence
 //!   against the convention. A read and a reload are needed for a restore but prove none. An
 //!   instruction that reads the register and loads from memory in one step, such as
-//!   `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret` is not in `unrestored`.
+//!   `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret` is not in `unrestored` by this
+//!   alone. The dataflow below adds the registers that every reached `ret` has with a value that
+//!   nothing brings from the entry (`dataflow::KeptAtReturns::replaced`), such as the EBX of a
+//!   body that saves it and then loads another one. When the body does not show where its `ret`
+//!   find ESP and its calls do not explain it, they may leave by another stack, as the switch of a
+//!   fiber does, and other code may give the registers back later. Then the dataflow proves none
+//!   kept and only the ones that no instruction reads (`unread`) are in `unrestored`.
 //! - `caller_frame` tells that some path from the entry uses the EBP that the body receives,
 //!   so the body works by the frame pointer of its caller, as a routine written in assembly
 //!   to share the code of others does. That is a read of EBP before the whole register is
@@ -155,8 +161,12 @@ pub struct BodyFacts {
     /// control to other code ([`Instruction::hands_over`]), which may write a register that
     /// `written` lacks.
     pub incomplete_accesses: u32,
-    /// EBX, ESI, EDI and EBP written while the body cannot give their entry value back.
+    /// EBX, ESI, EDI and EBP written while the body cannot give their entry value back, or that
+    /// its returns have with a value that nothing brings from the entry.
     pub unrestored: GprMask,
+    /// The ones of `unrestored` that no instruction reads, so the body has their entry value
+    /// nowhere.
+    pub unread: GprMask,
     /// EBX, ESI, EDI and EBP that every reached normal return gives back, with no hypothesis.
     pub kept: GprMask,
     /// The same, resting only on the convention for the calls of the body.
@@ -298,7 +308,16 @@ pub(crate) fn with_proof(
                 Some(_) => ReturnStack::Unknown,
                 None => unproven,
             };
-            for (register, kept) in SAVED.into_iter().zip(found.kept) {
+            if facts.stack == ReturnStack::Unknown {
+                // The `ret` may leave by another stack, as the switch of a fiber does. Then the
+                // caller goes on when other code comes back, which may give it what this saved.
+                facts.unrestored = facts.unread;
+                return facts;
+            }
+            for (at, (register, kept)) in SAVED.into_iter().zip(found.kept).enumerate() {
+                if found.replaced >> at & 1 != 0 {
+                    facts.unrestored.insert(register);
+                }
                 match kept.map(&mut rest) {
                     Some(hypotheses) if hypotheses.is_empty() => facts.kept.insert(register),
                     Some(hypotheses) if hypotheses.is_subset(convention) => {
@@ -716,6 +735,7 @@ impl<'f> BodyReader<'f> {
         facts.incomplete_accesses = self.incomplete;
         // a reload may restore only a value the body read, and even then nothing is proven
         facts.unrestored = GprMask(self.written & !(self.restorable & self.read));
+        facts.unread = GprMask(self.written & !self.read);
         Ok(Ok(self.facts))
     }
 }

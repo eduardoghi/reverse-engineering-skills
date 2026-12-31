@@ -67,6 +67,7 @@ mod effects;
 pub(crate) mod frame;
 mod hypotheses;
 pub(crate) mod points;
+mod replaced;
 mod solve;
 mod state;
 mod transfer;
@@ -108,6 +109,7 @@ use crate::{PeView, Rva, Va};
 use domain::Arena;
 #[cfg(test)]
 pub(crate) use domain::with_test_sets;
+use replaced::{KEPT, Replaced};
 pub(crate) use solve::Program;
 #[cfg(test)]
 pub(crate) use solve::STEP_WORK;
@@ -792,6 +794,10 @@ pub struct KeptAtReturns {
     /// reached normal return holds the entry value of the register, `None`
     /// when one may hold another.
     pub kept: [Option<HypothesisSet>; 4],
+    /// The ones that every reached return has with a value that nothing brings
+    /// from the entry, by the rules of `replaced`, bit `n` for the register `n`
+    /// of `kept`.
+    pub replaced: u8,
     /// The hypotheses under which every reached normal return finds its
     /// return address where the call left it, `None` when ESP may be
     /// elsewhere.
@@ -956,8 +962,9 @@ fn nothing_kept(cause: DegradeCause) -> Option<KeptAtReturns> {
 }
 
 /// The registers that every reached normal return of `program` gives back,
-/// from the entry states of its fixed point. The replay of each block that
-/// returns is charged as dataflow work before it runs.
+/// and the ones that they replace, from the entry states of its fixed point.
+/// The replay of each block that returns is charged as dataflow work before it
+/// runs.
 fn returns_kept(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -969,9 +976,11 @@ fn returns_kept(
     let mut out = KeptAtReturns {
         reached: 0,
         kept: [Some(HypothesisSet::EMPTY); 4],
+        replaced: 0,
         stack: Some(HypothesisSet::EMPTY),
         elsewhere: false,
     };
+    let mut replaced = Replaced::default();
     for (at, block) in program.blocks.iter().enumerate() {
         let entry = &states[at];
         let Some(pop) = block.return_pop.filter(|_| entry.reached()) else {
@@ -1003,8 +1012,9 @@ fn returns_kept(
             .stack
             .filter(|_| esp.kind() == left)
             .map(|hypotheses| hypotheses.union(esp.hypotheses()));
-        for (kept, reg) in out.kept.iter_mut().zip([EBX, ESI, EDI, EBP]) {
+        for (which, (kept, reg)) in out.kept.iter_mut().zip(KEPT).enumerate() {
             let value = state.reg(reg);
+            replaced.see(budget, which, value, sets)?;
             *kept = match (*kept, value.kind()) {
                 (
                     Some(hypotheses),
@@ -1017,6 +1027,7 @@ fn returns_kept(
             };
         }
     }
+    out.replaced = replaced.finish(budget, program, states, keys, sets, summaries)?;
     Ok(out)
 }
 

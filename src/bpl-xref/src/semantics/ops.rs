@@ -187,7 +187,9 @@ pub(crate) enum Op {
     /// full writes, `partial` the writes of 8 or 16 bits, `conditional` the
     /// writes that may not happen. `untracked` when the instruction reads a
     /// register outside the general registers or more memory than `load`,
-    /// so a written value may be a frame address. `incomplete` when the
+    /// so a written value may be a frame address. `flags` when it reads a
+    /// flag that a calculation leaves, so what it writes may have a bit of
+    /// another value. `incomplete` when the
     /// decoder could not list every access, or the instruction gives the
     /// control to other code, which destroys every register and position.
     /// `load` is the memory it reads and `store` the memory it writes, with a
@@ -199,6 +201,7 @@ pub(crate) enum Op {
         partial: u8,
         conditional: u8,
         untracked: bool,
+        flags: bool,
         incomplete: bool,
         adds: i8,
         load: Option<Mem>,
@@ -608,6 +611,7 @@ fn generic(instruction: &Instruction) -> Op {
         partial: writes & !full,
         conditional: access.conditional_write_gpr.0 as u8 | kept,
         untracked: more_loads || other_read || reads_unlisted_state(instruction.mnemonic),
+        flags: access.read_flags & !iced_x86::RflagsBits::DF != 0,
         incomplete: !instruction.lists_its_changes(),
         adds: i8::try_from(adds).unwrap_or(0),
         load,
