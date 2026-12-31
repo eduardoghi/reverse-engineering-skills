@@ -555,12 +555,13 @@ privilege may not see, are then lost. What else the folder gives a new file, suc
 btrfs, stays.
 
 On Windows the other things are the owner, the ACL, the hidden and system attributes, the named streams and
-the creation time. Windows only lets a file belong to who extracts or to a group that can own files, so a file of someone
-else is refused there even when it can be written to. The new content is written to a temporary file that
-has the owner and the ACL of the old one from the start, so nobody who is kept out of the old one can read
-it meanwhile. The audit entries of the ACL and the extended attributes of NTFS aren't kept or compared. The
-version in Rust, in `src/hsp-unpack`, also keeps the primary group, the integrity label and the resource
-attributes or refuses the file, and it refuses one that Windows encrypts (EFS).
+the creation time. Windows only lets a file belong to who extracts or to a group that can own files, so a
+file of someone else is refused there even when it can be written to, and so is one of `Administrators`
+without elevation. The new content is written to a temporary file that has the owner and the ACL of the old
+one from the start, so nobody who is kept out of the old one can read it meanwhile. The audit entries of the
+ACL and the extended attributes of NTFS aren't kept or compared. The version in Rust, in `src/hsp-unpack`,
+also keeps the primary group, the integrity label and the resource attributes or refuses the file, and it
+refuses one that Windows encrypts (EFS). Its `extract --help` lists what else Windows changes or refuses.
 
 `extract` also refuses with status 2 a link, a junction, a pipe, a socket, a device or a folder with the
 name of a file, the file being read, a file that changes while its replacement is written, and a file that

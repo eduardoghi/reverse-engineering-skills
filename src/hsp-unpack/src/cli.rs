@@ -75,16 +75,20 @@ On Windows, a replaced file keeps its owner, group, ACL, integrity label, hidden
 indexed attributes, streams and creation time, or isn't replaced. Its new content is written to a
 temporary file that has that owner and ACL from the start, so nobody who is kept out of the old one
 can read it meanwhile. Windows only lets a file belong to who extracts or to a group that can own
-files, as an elevated administrator has, so a file of someone else is refused even when it can be
-written to. A file that Windows encrypts (EFS) is refused too. The audit entries are the ones that
-the folder gives, and the extended attributes of NTFS are lost, both without a word. DIR and the
-folders above it can't be renamed while extract runs, and a folder for which Windows gives no final
-path, as on some RAM disks and network shares, is refused.
+files, so a file of someone else is refused even when it can be written to, and so is a file of
+Administrators without elevation. A file can also be refused when its ACL has an entry of CREATOR
+OWNER or one marked for what is inside a folder (OI, CI), which Windows doesn't give to a new file
+as they are. A file that Windows encrypts (EFS) is refused too. The audit entries are the ones that
+the folder gives. The process trust labels, the access filters, the extended attributes of NTFS and
+attributes such as archive, temporary, offline and pinned aren't kept or can change. None of this
+is told. DIR and the folders above it can't be renamed while extract runs, and a folder for which
+Windows gives no final path, as on some RAM disks and network shares, is refused.
 
 After SIGKILL or a loss of power, a .hsp-unpack-*.part file can be left where a file was being
 replaced, and for a new file too where the system has no file without a name. On Windows the
 replacement isn't atomic, so one killed during it can leave the old content only in a
-.hsp-unpack-*.old file, which can be renamed back. Both are as closed as the file that was there.
+.hsp-unpack-*.old file, which can be renamed back. The .part file is as closed as the old one was
+when the writing began, so it can be open to someone who lost access after that.
 Another program that writes in DIR can still get in the way, so the safe place is a new folder that
 only you can write. Nothing is flushed to the disk, so a power failure can also lose what was just
 written.
