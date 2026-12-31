@@ -3428,42 +3428,54 @@ fn a_register_chosen_by_its_old_value_is_not_replaced() {
 }
 
 /// The switch of a fiber saves the registers in one stack and leaves by the `ret` of another, and
-/// they come back when the other one switches again. A `ret` that is not shown to find ESP where the
-/// call left it proves no register kept, and denies only one that the body does not save.
+/// they come back only if the other one switches again. A `ret` that is not shown to find ESP where
+/// the call left it proves no register kept, and one of a body that calls nothing gives back none
+/// of those that the body writes.
 #[test]
-fn a_body_that_leaves_by_another_stack_tells_nothing_of_the_registers() {
+fn a_body_that_leaves_by_another_stack_gives_back_no_register_that_it_writes() {
     let load = with_cell(0x8b, 0x05); // mov eax, [CELL]
     let save = [vec![0xa3], (BASE as u32 + CELL).to_le_bytes().to_vec()].concat(); // mov [CELL], eax
     // each one ends with mov [CELL], eax; ret
-    let cases: [(&str, &[u8]); 4] = [
+    let cases: [(&str, &[u8], usize); 5] = [
         // push ebx; xchg eax, esp; pop ebx
-        ("one register", &[0x53, 0x94, 0x5b]),
-        // push ebp; xchg eax, esp; pop ebp, which does not write the others
-        ("the frame pointer", &[0x55, 0x94, 0x5d]),
+        ("one register", &[0x53, 0x94, 0x5b], 0),
+        // push esi; xchg eax, esp; pop esi
+        ("another register", &[0x56, 0x94, 0x5e], 1),
+        // push ebp; xchg eax, esp; pop ebp
+        ("the frame pointer", &[0x55, 0x94, 0x5d], 3),
         // push ebx; mov ebx, 1; xchg eax, esp
         (
             "a register of the other side",
             &[0x53, 0xbb, 1, 0, 0, 0, 0x94],
+            0,
         ),
         // push ebx; mov ebx, [eax]; lea ecx, [eax+4]; mov eax, esp; mov esp, ecx
         (
             "a load",
             &[0x53, 0x8b, 0x18, 0x8d, 0x48, 4, 0x8b, 0xc4, 0x8b, 0xe1],
+            0,
         ),
     ];
-    for (name, bytes) in cases {
+    let assumed = Some(Preservation::Assumed);
+    for (name, bytes, written) in cases {
         let bytes = [&load[..], bytes, &save, &[0xc3]].concat();
         let effect = one(&mut Pe::new(), CALLEE, &bytes);
         let values = effect.fields.preserved.map(|field| field.value);
-        assert_eq!(values, [Some(Preservation::Assumed); 4], "{name}");
+        let mut expected = [assumed; 4];
+        expected[written] = None;
+        assert_eq!(values, expected, "{name}");
     }
-    // push esi; xchg eax, esp; pop esi; mov ebx, [CELL], and the EBX of the caller is nowhere
-    let other = with_cell(0x8b, 0x1d);
-    let bytes = [&load[..], &[0x56, 0x94, 0x5e], &other, &save, &[0xc3]].concat();
-    let effect = one(&mut Pe::new(), CALLEE, &bytes);
+    // enter 8, 0; mov [ebp-4], ebx; mov ebx, 1; mov ebx, [ebp-4]; leave; ret
+    let enters = [
+        0xc8, 8, 0, 0, 0x89, 0x5d, 0xfc, 0xbb, 1, 0, 0, 0, 0x8b, 0x5d, 0xfc, 0xc9, 0xc3,
+    ];
+    assert_eq!(ebx_of(&enters), assumed, "an enter, which is not followed");
+    // push ebx; push esi; the call; sub esp, eax; pop esi; mov ebx, 1; mov edi, 2; ret, where what
+    // was saved may come back, and nothing reads EDI
+    let moved = [0x2b, 0xe0, 0x5e, 0xbb, 1, 0, 0, 0, 0xbf, 2, 0, 0, 0, 0xc3];
+    let effect = with_call(&[0x53, 0x56], &moved);
     let values = effect.fields.preserved.map(|field| field.value);
-    let assumed = Some(Preservation::Assumed);
-    assert_eq!(values, [None, assumed, assumed, assumed]);
+    assert_eq!(values, [assumed, assumed, None, assumed]);
 }
 
 /// What goes into a value that the domain does not follow, by each operand that can bring it.
@@ -3732,11 +3744,11 @@ fn a_body_that_saves_all_the_registers_keeps_what_it_gives_back() {
         ),
         // pushad; push eax; popad; pop ecx; ret, where each register gets the word of another
         ("one word more", &[0x60, 0x50, 0x61, 0x59, 0xc3], [None; 4]),
-        // pushad; sub esp, eax; popad; add esp, eax; ret
+        // pushad; sub esp, eax; popad; add esp, eax; ret, which nobody shows to find ESP
         (
             "moved by a value",
             &[0x60, 0x2b, 0xe0, 0x61, 0x03, 0xe0, 0xc3],
-            [assumed; 4],
+            [None; 4],
         ),
         // pushad; mov [esp+eax], ecx; popad; ret
         (

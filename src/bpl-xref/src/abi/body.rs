@@ -32,8 +32,9 @@
 //!   nothing brings from the entry (`dataflow::KeptAtReturns::replaced`), such as the EBX of a
 //!   body that saves it and then loads another one. When the body does not show where its `ret`
 //!   find ESP and its calls do not explain it, they may leave by another stack, as the switch of a
-//!   fiber does, and other code may give the registers back later. Then the dataflow proves none
-//!   kept and only the ones that no instruction reads (`unread`) are in `unrestored`.
+//!   fiber does, and other code may give the registers back later or not. Then the dataflow proves
+//!   none kept. A body that calls nothing has every register that it writes in `unrestored`
+//!   (`ReturnStack::Moved`), and one with calls only the ones that no instruction reads (`unread`).
 //! - `caller_frame` tells that some path from the entry uses the EBP that the body receives,
 //!   so the body works by the frame pointer of its caller, as a routine written in assembly
 //!   to share the code of others does. That is a read of EBP before the whole register is
@@ -322,8 +323,12 @@ pub(crate) fn with_proof(
             facts.left = found.left;
             if matches!(facts.stack, ReturnStack::Unknown | ReturnStack::Moved) {
                 // The `ret` may leave by another stack, as the switch of a fiber does. Then the
-                // caller goes on when other code comes back, which may give it what this saved.
-                facts.unrestored = facts.unread;
+                // caller goes on when other code comes back, with what that code leaves.
+                facts.unrestored = if facts.stack == ReturnStack::Moved {
+                    facts.written
+                } else {
+                    facts.unread
+                };
                 return facts;
             }
             for (at, (register, kept)) in SAVED.into_iter().zip(found.kept).enumerate() {
