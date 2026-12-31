@@ -88,7 +88,7 @@ class SkillText(unittest.TestCase):
         self.assertEqual(mu.reg_read(x86_const.UC_X86_REG_EDX), 0xBAD1BAD1)
 
     def test_the_harness_rejects_a_cave_that_breaks_a_rule(self):
-        self.assertRegex(block("def fake(uc"), r"emu_start\(.*(count|timeout)=")     # or the last case never ends
+        self.assertRegex(block("def fake(uc"), r"emu_start\(.*count=")     # or the last case never ends
         for register, reason, code in (("ESP", "ret 4 leaves the stack off", "c20400"),
                                        ("EBX", "ebx changes", "bb01000000 c3"),
                                        ("EIP", "count stops a loop", ENDLESS)):
@@ -142,10 +142,12 @@ class SkillText(unittest.TestCase):
         self.run_code(mu, COUNTDOWN, count=100)
         self.assertFalse(self.returned(mu))
 
-    def test_count_and_timeout_stop_without_an_error(self):
+    def test_count_stops_without_an_error_and_timeout_lets_code_end(self):
+        # unicorn can lose the stop of a timeout, and a count doesn't help beside the hook of the harness, so only code that ends has one.
         for code, limits, finishes in ((COUNTDOWN, {"count": 100}, False),
+                                       (COUNTDOWN, {"count": 1_000_000}, True),
                                        (COUNTDOWN, {"timeout": 60_000_000}, True),
-                                       (ENDLESS, {"timeout": 1000}, False)):
+                                       (ENDLESS, {"count": 1_000_000}, False)):
             with self.subTest(code=code, limits=limits):
                 mu = self.harness(RETURN)["mu"]
                 self.run_code(mu, code, **limits)
