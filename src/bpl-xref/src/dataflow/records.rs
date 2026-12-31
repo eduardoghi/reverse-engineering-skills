@@ -525,13 +525,21 @@ impl<'a> Lot<'a> {
         };
         meter.charge(self.records.len() as u64 + ops as u64 * (1 + each))?;
         self.edi = None;
+        // The record that the last operation links, and the one of a constructor.
+        let own = {
+            let mut own = self.linked_by(at).map(|(index, record)| (record.op, index));
+            let two = [own.next(), own.next()];
+            debug_assert!(own.next().is_none());
+            two
+        };
         walk(code, at, meter, |index, site, state, pay| {
             let op = program.ops[index as usize];
             let esp = match state.reg(ESP).kind() {
                 Kind::Entry { reg: ESP, delta } => Some(i64::from(delta)),
                 _ => linked.low,
             };
-            let links = self.records.iter().position(|record| record.op == index);
+            let links = own.iter().flatten().find(|&&(op, _)| op == index);
+            let links = links.map(|&(_, own)| own);
             if linked.records != 0 {
                 match look {
                     Look::Nothing => {}
@@ -577,13 +585,19 @@ impl<'a> Lot<'a> {
                     unlinks |= transfer::place(state, mem, sets).0 == Place::Thread(Some(0));
                 });
                 if unlinks {
+                    pay(linked.records.count_ones().into())?;
                     // The one that goes out is above ESP by then.
                     let up = match op {
                         Op::Pop { delta, .. } => i64::from(delta),
                         _ => 0,
                     };
-                    for (index, record) in self.records.iter().enumerate() {
-                        if esp.zip(record.at).is_none_or(|(esp, at)| at < esp + up) {
+                    let mut left = linked.records;
+                    while left != 0 {
+                        spend(1);
+                        let index = left.trailing_zeros();
+                        left &= left - 1;
+                        let at = self.records[index as usize].at;
+                        if esp.zip(at).is_none_or(|(esp, at)| at < esp + up) {
                             linked.records &= !(1 << index);
                         }
                     }

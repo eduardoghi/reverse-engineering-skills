@@ -78,6 +78,28 @@ fn found_in(
     records::search(&program, None, &fixpoint, &sets, meter)
 }
 
+/// The units and the work of the search over a function that goes to one of `records` blocks, which
+/// open a record each and all go on with `text`. Every callee leaves `left`, and nothing is found.
+fn joined(records: usize, text: &str, left: Left) -> (u64, u64) {
+    let mut paid = Paid::default();
+    join(records, text, left, &mut paid);
+    (paid.units, SPENT.with(|spent| spent.get()))
+}
+
+/// The search of [`joined`], paid to `meter`.
+fn join(records: usize, text: &str, left: Left, meter: &mut dyn Meter) {
+    let body = records as u32 + 1;
+    let mut texts = vec!["FRAME"];
+    texts.extend(vec!["OPEN"; records]);
+    texts.push(text);
+    texts.extend(vec!["90"; records]);
+    let mut edges = vec![(1..body).map(|to| (to, false)).collect::<Vec<_>>()];
+    edges.extend((1..body).map(|at| vec![(body, false), (body + at, true)]));
+    edges.resize(texts.len(), Vec::new());
+    let found = found_in(&texts, &edges, left, meter).unwrap();
+    assert!(found.handler.is_none() && found.frames.is_empty());
+}
+
 /// Each payment, with the work done before it.
 #[derive(Default)]
 struct Log(Vec<(u64, u64)>);
@@ -306,15 +328,6 @@ fn a_callee_writes_over_every_record_that_may_be_the_one_of_the_thread() {
 #[test]
 fn a_callee_that_writes_by_one_of_many_records_pays_for_each() {
     let of = |records: usize, count: usize| {
-        // The first block goes to one that opens each record, and they all go to the call.
-        let call = records as u32 + 1;
-        let mut texts = vec!["FRAME"];
-        texts.extend(vec!["OPEN"; records]);
-        texts.push("known");
-        texts.extend(vec!["90"; records]);
-        let mut edges = vec![(1..call).map(|to| (to, false)).collect::<Vec<_>>()];
-        edges.extend((1..call).map(|at| vec![(call, false), (call + at, true)]));
-        edges.resize(texts.len(), Vec::new());
         let writes: Vec<_> = (0..count as i32)
             .map(|at| Write {
                 disp: 12 + 4 * at,
@@ -324,10 +337,7 @@ fn a_callee_that_writes_by_one_of_many_records_pays_for_each() {
             })
             .collect();
         let left = Left::of(Received::Record, &writes, false);
-        let mut paid = Paid::default();
-        let found = found_in(&texts, &edges, left, &mut paid).unwrap();
-        assert!(found.handler.is_none() && found.frames.is_empty());
-        (paid.units, SPENT.with(|spent| spent.get()))
+        joined(records, "known", left)
     };
     for records in [2, 8, 32] {
         let (few, many) = (of(records, 4), of(records, 32));
@@ -335,6 +345,41 @@ fn a_callee_that_writes_by_one_of_many_records_pays_for_each() {
         assert_eq!(many.1 - few.1, more, "{records}");
         assert!(many.0 - few.0 >= 2 * more, "{records}");
     }
+}
+
+/// `xor eax, eax; mov fs:[eax], edx`, for which a block is read, and `count` times `text`.
+fn after_a_write(text: &str, count: usize) -> String {
+    format!("31c0 648910 {}", text.repeat(count))
+}
+
+/// Each write to `fs:[0]` looks once at the records that are linked there, and pays one unit for
+/// each. Any other operation costs the same whatever the records are.
+#[test]
+fn a_write_to_the_first_record_pays_for_the_linked_ones() {
+    for records in [2, 8, 32] {
+        // mov fs:[eax], edx; and mov ecx, edx
+        let [first, other] = ["648910 ", "8bca "].map(|text| {
+            let of = |count| joined(records, &after_a_write(text, count), Left::NOTHING);
+            let (few, many) = (of(50), of(200));
+            (many.0 - few.0, many.1 - few.1)
+        });
+        assert!(first.1 >= 150 * records as u64, "{records}");
+        assert_eq!(other.1, 0, "{records}");
+        assert_eq!(first.0 - other.0, first.1, "{records}");
+    }
+}
+
+/// The looks of a write to `fs:[0]` are paid for before them.
+#[test]
+fn a_write_to_the_first_record_pays_before() {
+    let (records, count) = (7, 50);
+    let mut log = Log::default();
+    let text = after_a_write("648910 ", count);
+    join(records, &text, Left::NOTHING, &mut log);
+    // The block is read once with all the records linked.
+    let looks = records as u64;
+    let paid = |pair: &&[(u64, u64)]| pair[0].0 == looks && pair[1].1 == pair[0].1 + looks;
+    assert_eq!(log.0.windows(2).filter(paid).count(), count + 1);
 }
 
 /// Each write of a callee is looked at against every record, and what it received is looked for.
