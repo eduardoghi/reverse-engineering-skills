@@ -2465,6 +2465,56 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
     assert_eq!(costs, [291, 577]);
 }
 
+/// The returns have in EAX what the body received there only when each of them shows it.
+#[test]
+fn a_body_tells_that_it_gives_back_what_it_received_in_eax() {
+    let number = [0xb8, 5, 0, 0, 0]; // mov eax, 5
+    // push ebp; mov ebp, esp; the code; pop ebp; ret
+    let framed = |code: &[u8]| [&[0x55, 0x8b, 0xec][..], code, &[0x5d, 0xc3]].concat();
+    // test edx, edx; je over the number
+    let branch = [&[0x85, 0xd2, 0x74, 5][..], &number].concat();
+    let cases: [(&str, &[u8], bool); 12] = [
+        ("nothing", &[], true),
+        ("a number", &number, false),
+        ("a number by ecx", &[0xb9, 5, 0, 0, 0, 0x8b, 0xc1], false),
+        ("a number by the stack", &[0x6a, 5, 0x58], false),
+        ("an address", &[0x8d, 0x05, 5, 0, 0, 0], false),
+        ("on one path", &branch, false),
+        // mov ecx, eax; xor eax, eax; mov eax, ecx
+        ("kept in ecx", &[0x8b, 0xc8, 0x33, 0xc0, 0x8b, 0xc1], true),
+        // push eax; mov al, 1; pop eax
+        ("kept in the stack", &[0x50, 0xb0, 1, 0x58], true),
+        ("a part", &[0xb0, 1], false),              // mov al, 1
+        ("a load", &[0x8b, 0x00], false),           // mov eax, [eax]
+        ("another register", &[0x8b, 0xc2], false), // mov eax, edx
+        ("a sum", &[0x83, 0xc0, 4], false),         // add eax, 4
+    ];
+    for (name, code, gives) in cases {
+        let plain = [code, &[0xc3]].concat();
+        for body in [plain, framed(code)] {
+            let found = one(&mut Pe::new(), CALLEE, &body).summary().gives_eax;
+            assert_eq!(found, gives, "{name}, {body:02x?}");
+        }
+    }
+    let after = |code: &[u8]| {
+        with_call(&[], &[code, &[0xc3]].concat())
+            .summary()
+            .gives_eax
+    };
+    assert!(!after(&[]));
+    assert!(!after(&number));
+    // push eax; the call, which may have changed the word by the convention only; pop eax; ret
+    assert!(!with_call(&[0x50], &[0x58, 0xc3]).summary().gives_eax);
+    // push ebp; mov ebp, esp; push eax; and mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
+    let (open, close) = (
+        [0x55, 0x8b, 0xec, 0x50],
+        [0x8b, 0x45, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3],
+    );
+    let alone = one(&mut Pe::new(), CALLEE, &[&open[..], &close].concat());
+    assert!(alone.summary().gives_eax);
+    assert!(!with_call(&open, &close).summary().gives_eax);
+}
+
 /// What a body leaves for certain is told by what it received, and what may change it hides it.
 #[test]
 fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {

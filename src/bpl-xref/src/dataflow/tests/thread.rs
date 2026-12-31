@@ -287,6 +287,7 @@ fn walked(top: &[&[u8]], callee: bool) -> Value {
         proof: HypothesisSet::EMPTY,
         left: crate::dataflow::Left::NOTHING,
         moves_stack: false,
+        gives_eax: false,
     };
     let sample = build(
         &[

@@ -536,7 +536,8 @@ fn each_register_says_whether_a_caller_may_be_missing() {
 #[test]
 fn a_missing_caller_is_told_when_the_callers_are_not_named() {
     let mut made = Passing::new();
-    let create = made.app.package.method();
+    // mov eax, [eax]; ret
+    let create = made.app.package.put(&[0x8b, 0x00, 0xc3]);
     made.app.package.export("@App@TOther@$bctr$qqrv", create);
     for (times, skipped) in [(3, false), (4, false), (4, true)] {
         // The constructor keeps the object. Each call is xor edx, edx; call create
@@ -999,7 +1000,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [76_363, 141_701]);
+    assert_eq!(spent, [76_371, 142_405]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

@@ -70,7 +70,7 @@ fn reads(origin: Origin) -> Vec<(Option<Gpr>, Reaching)> {
     match origin {
         Origin::Load { base, .. } => vec![(None, base)],
         Origin::Call {
-            arguments: Some(Arguments { eax, edx }),
+            arguments: Some(Arguments { eax, edx, .. }),
             ..
         } => vec![(Some(EAX), eax), (Some(EDX), edx)],
         _ => Vec::new(),

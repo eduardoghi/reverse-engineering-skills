@@ -395,6 +395,7 @@ fn summary(random: &mut Random) -> CallSummary {
         },
         left: Left::NOTHING,
         moves_stack: false,
+        gives_eax: false,
     }
 }
 
@@ -1915,6 +1916,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         proof: HypothesisSet::EMPTY,
         left: Left::NOTHING,
         moves_stack: false,
+        gives_eax: false,
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
     let mut sets = Sets::default();

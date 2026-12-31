@@ -29,6 +29,8 @@ pub(super) struct Kind {
     pub(super) cleans: bool,
     /// Methods that `TSquare` has besides the two, or fewer.
     pub(super) more: i32,
+    /// The code of the constructor of `TOther`, which without it does not say what it gives back.
+    pub(super) create: Option<&'static [u8]>,
 }
 
 /// The name of the method whose code the tests write.
@@ -65,7 +67,9 @@ fn layout(
     let mut package = Package::new("app.bpl");
     let first = package.method();
     let draws = [(); 3].map(|()| package.method());
-    let [create, cast] = [(); 2].map(|()| package.method());
+    // mov eax, [eax]; ret
+    let create = package.put(kind.create.unwrap_or(&[0x8b, 0x00, 0xc3]));
+    let cast = package.method();
     let [clear, finally] = [(); 2].map(|()| if kind.cleans { package.method() } else { 0 });
     let (start, site) = put(&mut package, &code(cells));
     let described = Method {
@@ -361,6 +365,68 @@ fn the_slot_of_an_exact_class_needs_a_relocation() {
         assert_eq!(after.rows, before.rows);
         assert_eq!(after.assumed, before.assumed);
     }
+}
+
+/// A constructor whose body shows that it gives back a number, or the class that it received, made
+/// no object. One that keeps the object that it received gives it back.
+#[test]
+fn a_constructor_that_gives_back_the_class_gives_no_type() {
+    const RECEIVED: &str = ", a constructor that gives back what it received in eax\n";
+    const MADE: &str = ", a constructor\n";
+    /// The level and what is said, for a new object and for one that is kept.
+    type Expected = [(&'static str, &'static str); 2];
+    let cases: [(&[u8], Expected); 5] = [
+        (&[0xc3], [("candidate", RECEIVED), ("conditional", MADE)]),
+        // mov eax, 5; ret, where an object may be
+        (&[0xb8, 5, 0, 0, 0, 0xc3], [("conditional", MADE); 2]),
+        // test edx, edx; je over mov eax, 5; ret
+        (
+            &[0x85, 0xd2, 0x74, 5, 0xb8, 5, 0, 0, 0, 0xc3],
+            [("conditional", MADE); 2],
+        ),
+        // mov eax, [eax]; ret
+        (&[0x8b, 0x00, 0xc3], [("conditional", MADE); 2]),
+        // mov eax, edx; ret
+        (&[0x8b, 0xc2, 0xc3], [("conditional", MADE); 2]),
+    ];
+    for &(create, expected) in &cases {
+        let kind = Kind {
+            create: Some(create),
+            ..Kind::default()
+        };
+        // mov dl, 1; mov eax, [cell]
+        let new = shapes(kind, |cells| {
+            let class = Address(EAX_CELL, cells.other);
+            vec![
+                Bytes(&[0xb2, 1]),
+                class,
+                Call(cells.create),
+                TABLE,
+                BY_EDX,
+                RET,
+            ]
+        });
+        // xor edx, edx, with the object that the method received
+        let kept = shapes(kind, |cells| {
+            vec![Bytes(&[0x33, 0xd2]), Call(cells.create), TABLE, BY_EDX, RET]
+        });
+        for (made, (level, said)) in [new, kept].iter().zip(expected) {
+            let text = made.text(false);
+            assert_eq!(made.answer(&VcallOptions::default()).level, level, "{text}");
+            assert_eq!(text.matches(said).count(), 1, "{said} in {text}");
+        }
+    }
+    // mov eax, [edx]; mov dl, 1; the constructor of mov eax, 5, so nothing says why there is no type
+    let kind = Kind {
+        create: Some(cases[1].0),
+        ..Kind::default()
+    };
+    let load = Bytes(&[0x8b, 0x02, 0xb2, 1]);
+    let made = shapes(kind, |cells| {
+        vec![load, Call(cells.create), TABLE, BY_EDX, RET]
+    });
+    let text = made.text(false);
+    assert!(!text.contains(" gives back "), "{text}");
 }
 
 /// The relocations are those of the image with the class, which each quota may

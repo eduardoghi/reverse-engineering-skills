@@ -108,6 +108,9 @@ pub struct CallSummary {
     /// does not show where its returns find it. Then nothing is supposed of where the caller
     /// writes by the stack after the call.
     pub moves_stack: bool,
+    /// Its body shows that it gives back in EAX what it received there, so a constructor made no
+    /// object.
+    pub gives_eax: bool,
 }
 
 impl CallSummary {
@@ -176,6 +179,7 @@ impl ConservativeEffects {
         proof: HypothesisSet::EMPTY,
         left: Left::NOTHING,
         moves_stack: false,
+        gives_eax: false,
     };
 }
 
@@ -200,4 +204,5 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     proof: HypothesisSet::EMPTY,
     left: Left::NOTHING,
     moves_stack: false,
+    gives_eax: false,
 };

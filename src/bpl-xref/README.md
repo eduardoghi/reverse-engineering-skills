@@ -785,6 +785,7 @@ at the function:
 | a load at the offset of a published field | `nil` or an object of the class of the field, supposing `published-field` |
 | a constructor called with a class reference in EAX and 1 to 0x7F in DL | an object of that class, exact when the reference is |
 | the same with 0 in DL | what EAX had |
+| a constructor whose body shows that it made no object (see Call effects) | none, and the answer names it |
 | in a class constructor, its call of `@ClassCreate` | an object of the class of the constructor or of one below it, supposing `plain-new-instance` |
 | the cast of `as` | an object of the class in EDX, or `nil` |
 | a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
@@ -1013,6 +1014,13 @@ and may not return.
   more than 512 places, has a summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an
   answer that needs a position of the caller after the call is `Incomplete` with the quota of the
   dataflow.
+- The body also shows when every `ret` that it reaches has in EAX what the routine received there
+  (`CallSummary::gives_eax`), with no hypothesis. A constructor that receives a class reference and
+  gives it back made no object, so it gives no type, and a step of the answer says why. The caller
+  has to pass the address of a VMT, since a constructor may also receive an object. One that gives
+  back a number of its code may have an object there that was made before, so its answer does not
+  change. The constructors of the compiler create the object by a call and their flow is not exact,
+  so this takes nothing from them.
 - The constructor of a record has the name form of the one of a class and takes no flag in DL,
   so with two parameters or more it removes 4 bytes less than the name of the other says. When
   the two readings of a name differ, its count is used only if the image shows that the owner is

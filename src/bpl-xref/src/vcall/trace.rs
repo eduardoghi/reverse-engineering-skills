@@ -918,6 +918,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 definition,
                 object,
                 typed: left.typed.as_ref(),
+                gives_eax: left.gives_eax,
             });
         }
         facts.form = match &ways[..] {
@@ -1064,6 +1065,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         let sources = typed.map(|(_, sources)| sources);
         let origins = Origins {
             sources,
+            gives_eax: way.gives_eax,
             said,
             others: sources.map_or(Others::No, |sources| said.others(sources)),
         };
@@ -1211,6 +1213,9 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             found.find(|&&(source, _)| source == site)
         });
         Ok(match found {
+            None if origins.gives_eax == Some(site) => {
+                ", a constructor that gives back what it received in eax".to_owned()
+            }
             None => String::new(),
             Some((site, Source::Received)) => {
                 let said = origins.said;
@@ -1607,12 +1612,16 @@ struct Way<'f> {
     object: Option<Object>,
     /// The type of what it left, with what says so.
     typed: Option<&'f (Type, Sources)>,
+    /// [`Left::gives_eax`].
+    gives_eax: Option<DefSite>,
 }
 
 /// What gives the type of what a definition left.
 struct Origins<'f> {
     /// `None` without a type.
     sources: Option<&'f Sources>,
+    /// [`Left::gives_eax`].
+    gives_eax: Option<DefSite>,
     said: &'f Said<'f>,
     others: Others,
 }

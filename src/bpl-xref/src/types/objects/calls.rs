@@ -161,6 +161,10 @@ impl ObjectReader<'_, '_, '_> {
                     let exact = false;
                     made.proven(Type::of(Alt::Instance { class, exact }), ProgramSet::EMPTY);
                 }
+                // The class comes back, and no object of it.
+                (Role::Constructor(_), Alt::Meta { exact: true, .. }, _) if arguments.gives_eax => {
+                    made.stop(Unknown::NoResult);
+                }
                 (Role::Constructor(_), Alt::Meta { class, exact }, Some(Flag::Create)) => {
                     let object = Type::of(Alt::Instance { class, exact });
                     made.proven(object, self.new_instance(class, exact, budget)?);

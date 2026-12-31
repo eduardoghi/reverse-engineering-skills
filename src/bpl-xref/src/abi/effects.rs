@@ -160,6 +160,8 @@ pub struct Fields {
     /// The body does not show where it leaves ESP and no call of it explains that, and no source
     /// tells the count.
     pub moves_stack: bool,
+    /// The body gives back in EAX what it received there.
+    pub gives_eax: bool,
 }
 
 /// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
@@ -180,6 +182,7 @@ impl Fields {
         private: false,
         left: Left::NOTHING,
         moves_stack: false,
+        gives_eax: false,
     };
 
     /// The same when `limit` left a part of the body out, which may change EBX, ESI and EDI and
@@ -225,6 +228,7 @@ impl Fields {
             proof,
             left: self.left,
             moves_stack: self.moves_stack,
+            gives_eax: self.gives_eax,
         }
     }
 
@@ -265,6 +269,7 @@ impl Fields {
                 Left::NOTHING
             },
             moves_stack: self.moves_stack || other.moves_stack,
+            gives_eax: self.gives_eax && other.gives_eax,
         }
     }
 
@@ -285,6 +290,7 @@ impl Fields {
             && (other.caller_frame.value || self.caller_frame == other.caller_frame)
             && (other.left.is_empty() || self.left == other.left)
             && (other.moves_stack || !self.moves_stack)
+            && (self.gives_eax || !other.gives_eax)
     }
 }
 
@@ -534,6 +540,7 @@ pub fn combine(
         ),
         (None, None, _) => unknown,
     };
+    fields.gives_eax = body.is_some_and(|facts| facts.gives_eax);
     fields.moves_stack =
         stack == Some(ReturnStack::Moved) && fields.stack.value == StackDelta::Unknown;
     // a count the name does not admit, a range or an exact one, is a conflict with the name

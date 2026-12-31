@@ -338,6 +338,7 @@ pub(super) fn summaries() -> Vec<CallSummary> {
             proof: HypothesisSet::EMPTY,
             left: crate::dataflow::Left::NOTHING,
             moves_stack: false,
+            gives_eax: false,
         },
         CallSummary {
             stack: StackDelta::CalleePops(0),
@@ -572,6 +573,7 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         proof: HypothesisSet::EMPTY,
         left: crate::dataflow::Left::NOTHING,
         moves_stack: false,
+        gives_eax: false,
     };
     for (stack, caller_pops) in [
         (StackDelta::CalleePops(0), true),

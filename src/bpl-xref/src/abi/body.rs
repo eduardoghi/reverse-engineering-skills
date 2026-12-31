@@ -186,6 +186,13 @@ pub struct BodyFacts {
     pub leaves: bool,
     /// The values that every reached normal return leaves for certain by what the body received.
     pub left: Left,
+    /// The body moves a register or a word of the stack into EAX, so whether its returns have there
+    /// what it received needs the dataflow.
+    pub sets_result: bool,
+    /// Some instruction of it writes a part of EAX.
+    pub writes_result: bool,
+    /// Every reached normal return has in EAX what the body received there.
+    pub gives_eax: bool,
     pub instructions: u64,
 }
 
@@ -312,6 +319,7 @@ pub(crate) fn with_proof(
         Plan::Direct { kept, under_abi } => {
             facts.kept = kept;
             facts.kept_under_abi = under_abi;
+            facts.gives_eax = !calls && !facts.writes_result;
             facts.stack = if calls {
                 ReturnStack::Assumed
             } else {
@@ -350,6 +358,7 @@ pub(crate) fn with_proof(
                 None => ReturnStack::Moved,
             };
             facts.left = found.left;
+            facts.gives_eax = found.gives_eax;
             if matches!(facts.stack, ReturnStack::Unknown | ReturnStack::Moved) {
                 // The `ret` may leave by another stack, as the switch of a fiber does. Then the
                 // caller goes on when other code comes back, with what that code leaves.
@@ -402,7 +411,7 @@ pub(crate) fn plan(flow: &Flow, facts: &BodyFacts) -> Plan {
         facts,
         facts.incomplete_accesses,
         facts.written.0,
-        facts.leaves,
+        facts.leaves || facts.needs_result(),
     )
 }
 
@@ -681,6 +690,8 @@ impl<'f> BodyReader<'f> {
             self.writes[usize::from(!number)] = true;
         }
         self.numbers |= gives_a_number(instruction);
+        self.facts.writes_result |= instruction.access.write_gpr.contains(Register::EAX);
+        self.facts.sets_result |= sets_result(instruction);
         // ESP only gets above the entry when some block raises it more than it lowers it.
         let pushes = matches!(
             instruction.mnemonic,
@@ -752,7 +763,7 @@ impl<'f> BodyReader<'f> {
                 &self.facts,
                 self.incomplete,
                 self.written,
-                self.leaves(),
+                self.leaves() || self.facts.needs_result(),
             ) == Plan::Dataflow
     }
 
@@ -1094,6 +1105,27 @@ fn gives_a_number(instruction: &Instruction) -> bool {
         (M::Lea, [_, address]) => matches!(address.kind, OperandKind::Memory(memory)
             if memory.base == Register::None && memory.index == Register::None),
         (M::Mov | M::Push | M::And | M::Or, _) => has_immediate(instruction),
+        _ => false,
+    }
+}
+
+impl BodyFacts {
+    /// Whether what the returns have in EAX needs the dataflow. Nothing says it of a body that ends
+    /// in other code.
+    fn needs_result(&self) -> bool {
+        self.sets_result && self.tails == 0
+    }
+}
+
+/// Whether `instruction` moves another register or a word of the stack into EAX.
+fn sets_result(instruction: &Instruction) -> bool {
+    use Mnemonic as M;
+    if !instruction.access.write_gpr32.contains(Register::EAX) {
+        return false;
+    }
+    match (instruction.mnemonic, instruction.operands()) {
+        (M::Mov, [_, from]) => matches!(from.kind, OperandKind::Register(_)),
+        (M::Pop | M::Popad | M::Xchg, _) => true,
         _ => false,
     }
 }

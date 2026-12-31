@@ -418,6 +418,7 @@ fn a_proof_that_reaches_no_return_proves_nothing() {
             elsewhere: false,
             replaced: 0,
             left: crate::dataflow::Left::NOTHING,
+            gives_eax: false,
         };
         let facts = crate::abi::with_proof(flow, facts, Some(found));
         assert_eq!((facts.stack, facts.kept.0.count_ones()), (stack, kept));

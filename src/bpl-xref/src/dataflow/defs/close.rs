@@ -57,6 +57,8 @@ impl Reaching {
 pub struct Arguments {
     pub eax: Reaching,
     pub edx: Reaching,
+    /// The callee gives back what is in EAX, by its body.
+    pub gives_eax: bool,
 }
 
 /// What a definition put in its register.
@@ -472,6 +474,7 @@ impl Read<'_> {
                         None => Unfollowed::Clobbered,
                     });
                 }
+                let gives_eax = call.is_some_and(|call| call.gives_eax);
                 let links = call.is_some_and(|call| call.stack == StackDelta::LinksFrame);
                 if links && self.solution.makes_self {
                     return Ok(Origin::Created);
@@ -482,7 +485,11 @@ impl Read<'_> {
                 let target = target_of(call);
                 let arguments = if wants(target, meter.budget.parent_mut())? {
                     let [eax, edx] = self.reads(op, closing, meter)?;
-                    Some(Arguments { eax, edx })
+                    Some(Arguments {
+                        eax,
+                        edx,
+                        gives_eax,
+                    })
                 } else {
                     None
                 };

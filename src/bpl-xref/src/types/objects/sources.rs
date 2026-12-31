@@ -164,6 +164,18 @@ impl Objects<'_> {
         self.nodes[at].created
     }
 
+    /// Whether `site`, a definition of `trace`, is the call of a constructor whose body gives back
+    /// what it received in EAX.
+    pub fn gives_eax(&self, trace: &Trace, site: DefSite, budget: &mut Budget) -> Result<bool> {
+        let place = trace.position(site, budget)?;
+        Ok(match (&trace.origins()[place].1, self.nodes[place].role) {
+            (Origin::Call { arguments, .. }, Role::Constructor(_)) => {
+                arguments.as_ref().is_some_and(|given| given.gives_eax)
+            }
+            _ => false,
+        })
+    }
+
     /// The cell of the first variable whose uses are of more than one class,
     /// among those that leave `asked`, a place in [`Trace::asked`], without a
     /// type.

@@ -861,6 +861,8 @@ pub struct KeptAtReturns {
     /// A return finds a known address that is not the one of the caller, and
     /// the other fields say nothing.
     pub elsewhere: bool,
+    /// Every reached return has in EAX what the function received there, with no hypothesis.
+    pub gives_eax: bool,
 }
 
 /// [`KeptAtReturns`] of `flow`, `None` when a return or a join of its paths
@@ -1040,6 +1042,7 @@ fn returns_kept(
         left: Left::NOTHING,
         stack: Some(HypothesisSet::EMPTY),
         elsewhere: false,
+        gives_eax: true,
     };
     let mut replaced = Replaced::default();
     for (at, block) in program.blocks.iter().enumerate() {
@@ -1063,6 +1066,8 @@ fn returns_kept(
             transfer::apply(&mut state, op, *site, &mut cx)?;
         }
         out.reached += 1;
+        let received = Value::new(Kind::Entry { reg: EAX, delta: 0 }, HypothesisSet::EMPTY);
+        out.gives_eax &= state.reg(EAX) == received;
         // the return itself removes its address and `pop` bytes
         let esp = state.reg(ESP);
         let left = Kind::Entry {
