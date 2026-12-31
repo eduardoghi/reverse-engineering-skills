@@ -39,7 +39,8 @@ use crate::{Budget, Va};
 
 mod writes;
 
-pub use writes::{Reader, Written, WrittenValue};
+pub(crate) use writes::FirstDwords;
+pub use writes::{Reader, TableSource, Written, WrittenValue};
 use writes::{Room, Touch};
 
 /// The definitions of a register where an instruction reads it.
@@ -153,7 +154,7 @@ pub enum Unfollowed {
 #[derive(Clone, Copy, Debug)]
 struct Recorded {
     op: u32,
-    /// The base of a load or of a `lea`, twice, the base of a write and the register that it
+    /// The base of a load or of an addition, twice, the base of a write and the register that it
     /// writes, or EAX and EDX at a call.
     regs: [Held; 2],
 }
@@ -282,6 +283,8 @@ pub(crate) struct Closing {
     room: Room,
     /// The last writes of what the list reads.
     pub(crate) written: Vec<Written>,
+    /// Where a value written there that is not known can come from.
+    pub(crate) sources: Vec<TableSource>,
 }
 
 const UNREAD: (u32, u32) = (u32::MAX, 0);
@@ -319,6 +322,7 @@ impl Closing {
         self.lost.clear();
         self.touches.clear();
         self.written.clear();
+        self.sources.clear();
         budget.allocate(&mut self.seen, words)?;
         budget.allocate(&mut self.parts, program.blocks.len())?;
         budget.allocate(&mut self.replayed, program.blocks.len())?;
@@ -326,6 +330,10 @@ impl Closing {
         self.parts.resize(program.blocks.len(), UNREAD);
         self.replayed.resize(program.blocks.len(), UNREAD);
         Ok(())
+    }
+
+    fn has(&self, id: Id) -> bool {
+        self.seen[id as usize / 64] & 1 << (id % 64) != 0
     }
 
     /// Puts `id` in the list, with its origin still to be found.
@@ -388,8 +396,21 @@ pub(super) fn close(
         });
         (asked(at), read)
     }));
-    read.match_writes(&questions, closing, meter)?;
-    read.follow(&mut at, false, closing, wants, meter)
+    let mut asked = &questions[..];
+    let mut from = 0;
+    loop {
+        let known = closing.origins.len();
+        read.match_writes(from, asked, closing, meter)?;
+        read.follow(&mut at, false, closing, wants, meter)?;
+        // What a write leaves can have been read from an object too.
+        meter.charge((closing.origins.len() - known) as u64)?;
+        let mut added = closing.origins[known..].iter();
+        if !added.any(|(_, origin)| matches!(origin, Origin::Load { .. })) {
+            break;
+        }
+        (asked, from) = (&[], known);
+    }
+    read.list_sources(closing, meter)
 }
 
 impl Read<'_> {
@@ -942,28 +963,7 @@ impl Read<'_> {
         let first = closing.recorded.len() as u32;
         let mut effect = Effect::NONE;
         for (op, id) in self.program.ops(block).iter().zip(block.first_op..) {
-            let regs = match *op {
-                Op::Move {
-                    src: Src::Load(mem),
-                    ..
-                } => match address(&mem) {
-                    Address::Register(base, _) => Some([base, base]),
-                    _ => None,
-                },
-                Op::Call { .. } => Some([EAX, EDX]),
-                Op::Lea {
-                    base,
-                    index: NO_REG,
-                    ..
-                } if u32::from(base) < PLACES => Some([base, base]),
-                _ => match writes::write_of(op) {
-                    Some((mem, src)) => writes::based(&mem).map(|(base, _)| match src {
-                        Some(Src::Reg(from)) => [base, from.reg],
-                        _ => [base, base],
-                    }),
-                    None => None,
-                },
-            };
+            let regs = reads_of(op);
             meter.charge(step_work(op) + u64::from(regs.is_some()))?;
             spend(1);
             if let Some(regs) = regs {
@@ -999,6 +999,31 @@ impl Read<'_> {
                 self.relocations.relocated(end.wrapping_sub(4))
             }
         })
+    }
+}
+
+/// The registers that the list needs of `op`, the one of an address first.
+fn reads_of(op: &Op) -> Option<[Gpr; 2]> {
+    match *op {
+        Op::Move {
+            src: Src::Load(mem),
+            ..
+        } => match address(&mem) {
+            Address::Register(base, _) => Some([base, base]),
+            _ => None,
+        },
+        Op::Call { .. } => Some([EAX, EDX]),
+        _ if let Some((base, _)) = writes::addition(op) => Some([base; 2]),
+        _ => match writes::write_of(op) {
+            Some((mem, src)) => match (writes::based(&mem), src) {
+                (Some((base, _)), Some(Src::Reg(from))) => Some([base, from.reg]),
+                (Some((base, _)), _) => Some([base; 2]),
+                // What a load of the same address can get.
+                (None, Some(Src::Reg(from))) if mem.base == NO_REG => Some([from.reg; 2]),
+                _ => None,
+            },
+            None => None,
+        },
     }
 }
 

@@ -65,6 +65,11 @@ const DELPHI_2009_OR_LATER: Offsets = Offsets {
 };
 
 impl VmtLayout {
+    /// Where a class has its own address, from there.
+    pub(crate) fn own_offset(self) -> i32 {
+        self.offsets().self_
+    }
+
     fn offsets(self) -> Offsets {
         match self {
             Self::Delphi2To2007 => DELPHI_2_TO_2007,

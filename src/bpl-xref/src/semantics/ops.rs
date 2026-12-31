@@ -164,6 +164,8 @@ pub(crate) enum Also {
     ReadsFlag,
     /// It is a `rep stosd`, which writes EAX as many times as ECX says.
     Fills,
+    /// Its write to memory may not happen. No instruction does this and reads such a flag.
+    MayStore,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -548,6 +550,7 @@ fn generic(instruction: &Instruction) -> Op {
     let mut store = None;
     let mut more_loads = false;
     let mut more_stores = false;
+    let mut may_store = false;
     let mut add = |mem: Mem, access: OpAccess| {
         if reads(access) {
             match load {
@@ -556,6 +559,7 @@ fn generic(instruction: &Instruction) -> Op {
             }
         }
         if writes(access) {
+            may_store |= matches!(access, OpAccess::CondWrite | OpAccess::ReadCondWrite);
             match store {
                 None => store = Some(mem),
                 Some(_) => more_stores = true,
@@ -625,6 +629,8 @@ fn generic(instruction: &Instruction) -> Op {
             Also::Fills
         } else if access.read_flags & !iced_x86::RflagsBits::DF != 0 {
             Also::ReadsFlag
+        } else if may_store {
+            Also::MayStore
         } else {
             Also::Nothing
         },

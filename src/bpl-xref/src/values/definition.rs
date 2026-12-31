@@ -315,9 +315,12 @@ pub(crate) fn trace_function(
         form(queries, points, program, answers)?;
         let asked = answers.iter().map(DefinitionAnswer::listed);
         let Closing {
-            origins, written, ..
+            origins,
+            written,
+            sources,
+            ..
         } = &mut buffers.closing;
-        run = (buffers.trace).refill(first.function, asked, origins, written, budget);
+        run = (buffers.trace).refill(first.function, asked, origins, (written, sources), budget);
     }
     Ok(
         run.map_err(|error| {

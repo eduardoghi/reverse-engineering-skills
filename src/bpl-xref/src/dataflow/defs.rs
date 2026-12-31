@@ -92,11 +92,14 @@ use crate::sorting::sort_held;
 use crate::x86::Instruction;
 use crate::{PeView, Va};
 
+pub(crate) use close::FirstDwords;
 #[cfg(test)]
 pub(crate) use close::LOST_AS_LOADS;
 #[cfg(test)]
 pub(super) use close::agrees;
-pub use close::{Arguments, Origin, Reaching, Reader, Unfollowed, Written, WrittenValue};
+pub use close::{
+    Arguments, Origin, Reaching, Reader, TableSource, Unfollowed, Written, WrittenValue,
+};
 pub(crate) use close::{Closing, Past, Positions, Wants};
 
 /// Most definitions that an answer lists. With more of them the register is unknown. Every

@@ -12,7 +12,9 @@ use super::NotAnalyzed;
 use super::definition::{DefEvidence, DefinitionQuery};
 use crate::abi::Target;
 use crate::cfg::search_work;
-use crate::dataflow::{DefSite, DegradeCause, HypothesisSet, Origin, Reaching, Reader, Written};
+use crate::dataflow::{
+    DefSite, DegradeCause, HypothesisSet, Origin, Reaching, Reader, TableSource, Written,
+};
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
 use crate::sorting::sort_by_key;
@@ -48,6 +50,7 @@ pub struct Trace {
     origins: Vec<(DefSite, Origin)>,
     /// By what reads there.
     written: Vec<Written>,
+    sources: Vec<TableSource>,
 }
 
 /// What there is of one function, lent to a [`TraceReader`].
@@ -85,17 +88,18 @@ impl Trace {
             asked: Vec::new(),
             origins: Vec::new(),
             written: Vec::new(),
+            sources: Vec::new(),
         }
     }
 
     /// Takes the place of the list before with `origins`, one for each definition in it, and
-    /// `written`.
+    /// `written` with `sources`.
     pub(super) fn refill(
         &mut self,
         function: Va,
         asked: impl ExactSizeIterator<Item = std::result::Result<AskedValue, Refusal>>,
         origins: &mut Vec<(DefSite, Origin)>,
-        written: &mut Vec<Written>,
+        (written, sources): (&mut Vec<Written>, &mut Vec<TableSource>),
         budget: &mut Budget,
     ) -> Result<()> {
         budget.sort(origins.len())?;
@@ -107,6 +111,7 @@ impl Trace {
         std::mem::swap(&mut self.origins, origins);
         sort_by_key(&mut self.origins, budget, |&(site, _)| site)?;
         std::mem::swap(&mut self.written, written);
+        std::mem::swap(&mut self.sources, sources);
         budget.sort(self.written.len())?;
         sort_by_key(&mut self.written, budget, |one| (one.to, one.at))?;
         Ok(())
@@ -126,7 +131,7 @@ impl Trace {
             function,
             asked.into_iter().map(Ok),
             &mut origins,
-            &mut Vec::new(),
+            (&mut Vec::new(), &mut Vec::new()),
             budget,
         )?;
         trace.check(budget)?;
@@ -206,6 +211,11 @@ impl Trace {
             one.to == to
         });
         Ok(&self.written[first..first + count])
+    }
+
+    /// Where a table that was written and is not known can come from.
+    pub(crate) fn sources(&self) -> &[TableSource] {
+        &self.sources
     }
 
     /// The place of `site` in [`Trace::origins`].

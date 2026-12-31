@@ -386,8 +386,10 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         for reason in 0..self.stopped.len() {
             self.spread(reason, budget)?;
         }
-        if trace.writes_any() {
-            // Only now does each object have every type that it can have.
+        // Only now does each object have every type that it can have. A table that was read from an
+        // object can be what is written in another one, so each denial is followed by a new look.
+        let mut looks = trace.writes_any();
+        while std::mem::take(&mut looks) {
             for (at, &(site, origin)) in trace.origins().iter().enumerate() {
                 budget.work(1)?;
                 let Origin::Load { base, .. } = origin else {
@@ -402,6 +404,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     let id = self.answers.keep(stop, budget)?;
                     budget.push(&mut self.stopped, (id, at as u32))?;
                     self.spread(self.stopped.len() - 1, budget)?;
+                    looks = true;
                 }
             }
         }

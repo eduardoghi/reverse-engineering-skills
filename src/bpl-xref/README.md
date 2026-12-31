@@ -873,20 +873,30 @@ a call only because it defines EAX, nor from the field that some other code writ
   undeclared, unchanged, and the rest. `vcall` asks them.
 
 What the files declare is not used when the function itself denies it (`Unknown::Overwritten`). That
-is so when the last table that it writes in the object before the read, on every way to it, is that
-of a class that the object cannot be of. The list has these writes (`Trace::written`), and only of a
-flow that shows every way. What is not known denies nothing, and neither does what holds only under
-a hypothesis, since one supposition cannot deny another. So the type stays when one way has no such
-write or one of a value that is not known, as the table that was there before, what a register has
-after a call or the dword of a section that can be written, when the address is no table of the
-files, and when something after the write may have changed the table. A call may, and so may a write
-of less than a dword there, one that may not happen, and one through an address that is not known to
-be of another part of the object or of the frame of the function, below ESP at its entry. A `push`
-is a write as the others. The object of the write is that of the read when one definition gives
-both, straight or through a place of the frame, with one `lea` added or not, or when both were
-loaded from one place that nothing changed between. What a routine that the function calls writes is
-not seen. An object that the function puts in a published field does not deny the class of the
-field, since the table of that object may have been changed before.
+is so when what it writes last in the first dword of the object before the read, on every way to it,
+can be the table of no class that the object may have. A number or an address says by itself whether
+it can. A value that is not known does not, but correct code puts there only a table that it has at
+hand. So it denies the class when nothing in the function gives the table of one that the object may
+have, which is its address in the code, a dword of the file that has it, or a load of the first
+dword of another object before the write. A write of part of the dword counts as one of a value that
+is not known. The list has these writes (`Trace::written` and `Trace::sources`), and only of a flow
+that shows every way.
+
+What holds only under a hypothesis denies nothing, since one supposition cannot deny another. So the
+type stays when one way has no such write, when the address may be the table of a class that was not
+read, and when something after the write may have changed the dword. A call may, and so may a write
+that may not happen and one through an address that is not known to be of another part of the object
+or of the frame of the function, below ESP at its entry. A write in the frame is passed over only
+when the object is not in it. That is known of an object that the function received, and of any
+other while no address of the frame may have left the function. A `push` is never the write in the
+object, even after ESP got its address.
+
+The object of the write is that of the read when one definition gives both, straight or through a
+place of the frame, with a number added once or not, or when both were loaded from one place that
+nothing changed between. A store in a dword of the file and the load of the same dword right after
+it have one value. A write at an address with an index, a write in a field and what a routine that
+the function calls writes are not seen. An object that the function puts in a published field does
+not deny the class of the field, since the table of that object may have been changed before.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
@@ -2513,12 +2523,12 @@ enters a function, at its start, past it or in the 64 bytes before it, only by a
 image gives to who loads it, as an export, the entry point or a TLS callback. Code in a section of
 data or in the headers, a far branch, `xbegin` and an address that the code computes or that no
 relocation shows, as one that `push` and `ret` go to, are not looked for, but for the calls by a
-register of the function and of its callers. Nor is a table of the function that another one reads
-from an address out of the table, as `jmp [table - 4 + eax*4]`. Nor is code that begins inside an
-instruction, one of the function too, more than 64 bytes before a part of the function and runs from
-there into the part. Nor is code that no flow examines and that takes the `jmp` or the `ret` that
-guards the part for bytes of another instruction. It also has the conditions of what runs inside a
-function:
+register or a place of the frame of the function and of its callers. Nor is a table of the function
+that another one reads from an address out of the table, as `jmp [table - 4 + eax*4]`. Nor is code
+that begins inside an instruction, one of the function too, more than 64 bytes before a part of the
+function and runs from there into the part. Nor is code that no flow examines and that takes the
+`jmp` or the `ret` that guards the part for bytes of another instruction. It also has the conditions
+of what runs inside a function:
 
 - no handler goes on inside a function after a fault or an exception, except where the flow of the
   function shows, nor gives it back with anything changed in its registers, flags or frame;
@@ -2904,10 +2914,10 @@ interface of the files, so such a call has candidates and no target.
   another call comes before the load. The answer is then a `candidate` with every class that has the
   slot, and `missing` has `object-type`. An object that stays in a register through the call keeps
   its class.
-- An object keeps the class that it was created with, unless the table that the function itself last
-  writes in it, on every way to the call, is that of another class ([Objects of a
-  function](#objects-of-a-function)). The answer is then a `candidate` with every class that has the
-  slot. A write in a routine that the function calls is not seen.
+- An object keeps the class that it was created with, unless what the function itself last writes in
+  place of its table, on every way to the call, can be the table of no class that it may have
+  ([Objects of a function](#objects-of-a-function)). The answer is then a `candidate` with every
+  class that has the slot. A write in a routine that the function calls is not seen.
 - The class that a routine declares for what it receives is taken from the routine, and no caller is
   asked whether it passes another one. A test of the table before the call is not read either, so
   the classes that it excludes are still in the answer.

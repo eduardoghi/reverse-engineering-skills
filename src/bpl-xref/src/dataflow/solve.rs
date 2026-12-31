@@ -37,6 +37,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::DegradeCause;
+use super::defs::FirstDwords;
 use super::domain::{
     Arena, EAX, EBP, ECX, EDX, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT, Value,
 };
@@ -96,7 +97,8 @@ pub(crate) struct Succ {
 }
 
 /// The micro-operations and successors of one flow. `sites` holds the RVA of
-/// the instruction of each operation.
+/// the instruction of each operation, and `first_dwords` says which ones can
+/// write the table of an object.
 #[derive(Debug, Default)]
 pub(crate) struct Program {
     pub blocks: Vec<Block>,
@@ -105,6 +107,7 @@ pub(crate) struct Program {
     pub succs: Vec<Succ>,
     pub entry: u32,
     pub summaries: Vec<CallSummary>,
+    pub first_dwords: FirstDwords,
 }
 
 impl Program {

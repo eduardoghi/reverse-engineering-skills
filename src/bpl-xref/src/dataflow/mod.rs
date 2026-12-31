@@ -77,15 +77,17 @@ mod transfer;
 mod tests;
 
 pub use census::Census;
+
 #[cfg(test)]
 pub(crate) use defs::LOST_AS_LOADS;
 pub use defs::{
     Arguments, DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite,
-    DefSites, DefinitionStats, Definitions, Origin, Reaching, Reader, Unfollowed, Written,
-    WrittenValue, definition_ceiling,
+    DefSites, DefinitionStats, Definitions, Origin, Reaching, Reader, TableSource, Unfollowed,
+    Written, WrittenValue, definition_ceiling,
 };
 pub(crate) use defs::{
-    Asked, Closing, Defined, DefinitionBuffers, Listing, Past, Positions, Wants, most_loads,
+    Asked, Closing, Defined, DefinitionBuffers, FirstDwords, Listing, Past, Positions, Wants,
+    most_loads,
 };
 pub use domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, SET_ATOMS, SetId,
@@ -676,6 +678,7 @@ fn program(
         succs: Vec::with_capacity(flow.edges.len()),
         entry: 0,
         summaries: Vec::with_capacity(flow.calls.len()),
+        first_dwords: FirstDwords::default(),
     };
     program
         .summaries
@@ -685,15 +688,18 @@ fn program(
     for (at, block) in flow.blocks.iter().enumerate() {
         let first_op = index(program.ops.len())?;
         let ops = &mut program.ops;
+        let first_dwords = &mut program.first_dwords;
         let sites = &mut program.sites;
         let walk =
             meter
                 .budget
                 .visit_block(image, flow, block, RedecodeKind::Semantic, |instruction| {
                     observer.instruction(at, instruction);
-                    ops.push(transfer::lower(instruction, || {
+                    let op = transfer::lower(instruction, || {
                         summary_index(flow, base, instruction.address)
-                    }));
+                    });
+                    first_dwords.note(ops.len() as u32, &op);
+                    ops.push(op);
                     sites.push(site_of(base, instruction.address));
                     Visit::Continue
                 });

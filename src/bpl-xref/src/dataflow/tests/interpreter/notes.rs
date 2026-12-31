@@ -4,6 +4,7 @@
 use super::*;
 use crate::semantics::notes::note;
 use crate::semantics::ops::{EBX, EDI, ESI};
+use crate::x86::OpAccess;
 
 /// A string instruction, sometimes repeated and sometimes at addresses of 16 bits.
 pub(super) fn string_instruction(random: &mut Random) -> Vec<u8> {
@@ -192,10 +193,7 @@ fn a_base_is_a_value_only_when_something_else_reads_it() {
                     continue;
                 }
                 let bit = 1u16 << index[usize::from(base)];
-                let unused = matches!(
-                    access,
-                    crate::x86::OpAccess::None | crate::x86::OpAccess::NoMemAccess
-                );
+                let unused = matches!(access, OpAccess::None | OpAccess::NoMemAccess);
                 let read = one.access.read_gpr.0 & bit != 0;
                 let elsewhere = two.access.read_gpr.0 & bit != 0;
                 let written = one.access.write_gpr.0 & bit != 0;
@@ -217,6 +215,31 @@ fn a_base_is_a_value_only_when_something_else_reads_it() {
     for mnemonic in [Mnemonic::Cmpxchg8b, Mnemonic::Mulx, Mnemonic::Pcmpestri] {
         assert!(alone.contains(&mnemonic), "{mnemonic:?}");
     }
+}
+
+/// An operation says one of the two, so no instruction may ask for both, in any encoding.
+#[test]
+fn no_instruction_that_reads_a_flag_may_leave_the_memory_unwritten() {
+    let mut seen = [0u32; 2];
+    for modrm in (0..8).map(|reg| 0x41 | reg << 3) {
+        encodings(modrm, |bytes| {
+            let Some(one) = decode(bytes) else {
+                return;
+            };
+            let operands = one.operands().iter();
+            let implicit = one.access.implicit_memory().iter();
+            let may_store = operands
+                .filter(|operand| matches!(operand.kind, OperandKind::Memory(_)))
+                .map(|operand| operand.access)
+                .chain(implicit.map(|memory| memory.access))
+                .any(|access| matches!(access, OpAccess::CondWrite | OpAccess::ReadCondWrite));
+            let reads_flag = one.access.read_flags & !iced_x86::RflagsBits::DF != 0;
+            assert!(!(may_store && reads_flag), "{one:?}");
+            seen[0] += u32::from(may_store);
+            seen[1] += u32::from(reads_flag);
+        });
+    }
+    assert!(seen[0] > 50 && seen[1] > 500, "{seen:?}");
 }
 
 fn decode(bytes: &[u8]) -> Option<Instruction> {

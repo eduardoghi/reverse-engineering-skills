@@ -427,10 +427,12 @@ pub(super) fn build(
             let instruction = decode_bytes(bytes, Va(address)).expect("valid instruction");
             assert_eq!(usize::from(instruction.len), bytes.len(), "{bytes:02x?}");
             address += bytes.len() as u64;
-            program.ops.push(transfer::lower(&instruction, || {
+            let op = transfer::lower(&instruction, || {
                 calls += 1;
                 calls - 1
-            }));
+            });
+            program.first_dwords.note(program.ops.len() as u32, &op);
+            program.ops.push(op);
             program
                 .sites
                 .push((address - bytes.len() as u64 - 0x40_0000) as u32);

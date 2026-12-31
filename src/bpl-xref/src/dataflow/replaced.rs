@@ -498,7 +498,7 @@ fn saves(state: &State, op: &Op, sets: &Sets) -> u8 {
             store: Some(mem),
             reads,
             untracked: false,
-            also: Also::Nothing | Also::Fills,
+            also: Also::Nothing | Also::Fills | Also::MayStore,
             load,
             ..
         } if load.is_none_or(|load| load == mem) => (0..8)
