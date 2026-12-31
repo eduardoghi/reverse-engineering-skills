@@ -790,6 +790,7 @@ fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
         let size = || fs::metadata(&staged).map_or(0, |data| data.len());
         // It runs in short steps until the first file has its name and the second one is on the way. While it is
         // stopped, a slow disk can finish the first file and the second one doesn't grow.
+        let start = std::time::Instant::now();
         let is_ready = loop {
             send("-STOP", id);
             if wait_until(&mut child, || is_stopped(id)).is_some() {
@@ -805,6 +806,12 @@ fn signalled(test: &str, trap: &str, signals: &[&str]) -> Left {
             if has_first && size() > 0 {
                 break true;
             }
+            let late = start.elapsed().as_secs() > 120;
+            if late {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            assert!(!late, "the program is stuck");
             send("-CONT", id);
         };
         if !is_ready {
