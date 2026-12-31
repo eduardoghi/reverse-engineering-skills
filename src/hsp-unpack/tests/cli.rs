@@ -290,14 +290,14 @@ fn what_is_in_the_output_and_is_not_a_file_is_refused() {
                 .args([&path, &outside])
                 .output();
             assert!(made.unwrap().status.success(), "mklink failed");
-            "a link or a junction"
+            "a link to a folder or a junction"
         } else {
             fs::create_dir(&path).unwrap();
             "a folder"
         };
         let (code, listed, err) = run(tool(&["extract"], &file).arg(&out));
         assert_eq!((code, &*listed), (Some(2), ""), "{err}");
-        let message = format!("b: this is {kind}, which extract doesn't replace\n");
+        let message = format!("b: {kind} is there, which extract doesn't write over\n");
         assert!(err.ends_with(&message), "{err}");
         assert_eq!(fs::read(out.join("first")).unwrap(), b"new");
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);

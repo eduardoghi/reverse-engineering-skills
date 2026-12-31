@@ -16,6 +16,8 @@ use std::path::Path;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, XattrFlags};
 use rustix::io::Errno;
 
+use super::changed;
+
 /// The attribute that holds the ACL of a file on Linux.
 const ACL: &CStr = c"system.posix_acl_access";
 
@@ -148,7 +150,7 @@ impl Folder {
                 Ok(()) => return Ok(()),
                 // The file system doesn't have this kind of rename.
                 Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
-                Err(Errno::EXIST) => return Err(appeared()),
+                Err(Errno::EXIST) => return Err(changed()),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -158,11 +160,11 @@ impl Folder {
     fn link_new(&self, temporary: &str, name: &str) -> io::Result<()> {
         match rustix::fs::linkat(&self.0, temporary, &self.0, name, AtFlags::empty()) {
             Ok(()) => self.remove(temporary),
-            Err(Errno::EXIST) => Err(appeared()),
+            Err(Errno::EXIST) => Err(changed()),
             // Nor hard links. A file that appears from here on is replaced.
             Err(Errno::PERM | Errno::NOSYS | Errno::NOTSUP) => {
                 if self.stat(name)?.is_some() {
-                    return Err(appeared());
+                    return Err(changed());
                 }
                 Ok(rustix::fs::renameat(&self.0, temporary, &self.0, name)?)
             }
@@ -175,12 +177,11 @@ impl Folder {
     }
 }
 
-fn changed() -> io::Error {
-    io::Error::other("the file that was there changed while the new one was written")
-}
-
-fn appeared() -> io::Error {
-    io::Error::other("a file appeared under this name while the new one was written")
+/// The failure of a piece of the old file that the new one can't have.
+fn not_kept(what: &str, error: io::Error) -> io::Error {
+    let message =
+        format!("a new file can't keep the {what} of the old one ({error}), so the old one stays");
+    io::Error::new(error.kind(), message)
 }
 
 /// Whether two are the same file.
@@ -200,9 +201,9 @@ fn check_is_file(found: &Stat) -> io::Result<()> {
         FileType::Fifo => "a pipe",
         FileType::Socket => "a socket",
         FileType::CharacterDevice | FileType::BlockDevice => "a device",
-        FileType::Unknown => "not a regular file",
+        FileType::Unknown => "something that isn't a file",
     };
-    let message = format!("this is {kind}, which extract doesn't replace");
+    let message = format!("{kind} is there, which extract doesn't write over");
     Err(io::Error::other(message))
 }
 
@@ -261,38 +262,39 @@ fn attributes(file: &File) -> io::Result<Vec<(CString, Vec<u8>)>> {
 /// Gives the new file what the old one had. It only gets more open as the last steps, and never
 /// more than the old one was.
 fn keep(file: &File, kept: &Kept) -> io::Result<()> {
-    let failed = |what: &str, error: io::Error| {
-        let message = format!("can't keep {what} of the file that is there: {error}");
-        io::Error::new(error.kind(), message)
-    };
     let now = file.metadata()?;
     let owner = (now.uid() != kept.owner).then_some(kept.owner);
     let group = (now.gid() != kept.group).then_some(kept.group);
     if owner.is_some() || group.is_some() {
-        fchown(file, owner, group).map_err(|error| failed("the owner and group", error))?;
+        fchown(file, owner, group).map_err(|error| not_kept("owner and group", error))?;
     }
     let has = attributes(file)?;
-    for attribute in &kept.attributes {
+    let is_acl = |(name, _): &&(CString, Vec<u8>)| name.as_c_str() == ACL;
+    // The ACL comes last, since it can take the write access that the other attributes ask for.
+    let others = kept
+        .attributes
+        .iter()
+        .filter(|attribute| !is_acl(attribute));
+    for attribute in others.chain(kept.attributes.iter().filter(is_acl)) {
         if !has.contains(attribute) {
             let (name, value) = attribute;
             rustix::fs::fsetxattr(file, name.as_c_str(), value, XattrFlags::empty()).map_err(
                 |error| {
-                    let what = format!("the attribute {}", name.to_string_lossy());
-                    failed(&what, error.into())
+                    let what = format!("extended attribute {}", name.to_string_lossy());
+                    not_kept(&what, error.into())
                 },
             )?;
         }
     }
     // A default ACL of the folder gave the new file one that the old file doesn't have.
-    let is_acl = |(name, _): &(CString, Vec<u8>)| name.as_c_str() == ACL;
-    if has.iter().any(is_acl) && !kept.attributes.iter().any(is_acl) {
+    if has.iter().find(is_acl).is_some() && kept.attributes.iter().find(is_acl).is_none() {
         rustix::fs::fremovexattr(file, ACL)
-            .map_err(|error| failed("the access list", error.into()))?;
+            .map_err(|error| not_kept("extended attributes", error.into()))?;
     }
     // A file system without permissions, such as FAT, can refuse to set them, even the same ones.
     if file.metadata()?.mode() & 0o7777 != kept.mode {
         file.set_permissions(Permissions::from_mode(kept.mode))
-            .map_err(|error| failed("the permissions", error))?;
+            .map_err(|error| not_kept("permissions", error))?;
     }
     Ok(())
 }
@@ -507,7 +509,7 @@ mod tests {
             ("folder", "a folder"),
         ] {
             let done = scratch.publish_with(name, |_| panic!("{name} was written"));
-            let message = format!("this is {kind}, which extract doesn't replace");
+            let message = format!("{kind} is there, which extract doesn't write over");
             assert_eq!(error(done), message, "{name}");
         }
         assert_eq!(scratch.names(), there);
@@ -630,7 +632,10 @@ mod tests {
             fs::write(temporary(number), "of someone").unwrap();
         }
         let done = scratch.publish("more", "more");
-        assert_eq!(error(done), "no free name for a temporary file");
+        assert_eq!(
+            error(done),
+            "every name tried for the temporary file is taken"
+        );
         assert_eq!(scratch.names().len(), 101);
     }
 
@@ -706,17 +711,16 @@ mod tests {
         let link = |path: &Path| symlink(&outside, path);
         let file = |path: &Path| fs::write(path, "someone");
         let pipe = |path: &Path| Ok(mknodat(CWD, path, FileType::Fifo, Mode::RUSR, 0)?);
-        let appeared = "a file appeared under this name while the new one was written";
-        let changed = "the file that was there changed while the new one was written";
+        let changed = changed().to_string();
         type Put<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
-        let cases: [(&str, bool, Put, &str); 5] = [
-            ("new-link", false, &link, appeared),
-            ("new-file", false, &file, appeared),
-            ("old-link", true, &link, changed),
-            ("old-file", true, &file, changed),
-            ("old-pipe", true, &pipe, changed),
+        let cases: [(&str, bool, Put); 5] = [
+            ("new-link", false, &link),
+            ("new-file", false, &file),
+            ("old-link", true, &link),
+            ("old-file", true, &file),
+            ("old-pipe", true, &pipe),
         ];
-        for (name, replaces, put, expected) in cases {
+        for (name, replaces, put) in cases {
             if replaces {
                 scratch.old(name, 0o644);
             }
@@ -728,7 +732,7 @@ mod tests {
                 }
                 put(&path)
             });
-            assert_eq!(error(done), expected, "{name}");
+            assert_eq!(error(done), changed, "{name}");
             let kind = fs::symlink_metadata(&path).unwrap().file_type();
             assert_eq!(kind.is_symlink(), name.ends_with("link"), "{name}");
         }
@@ -772,7 +776,7 @@ mod tests {
         let folder = super::Folder::open(&scratch.out, &Cell::new(0)).unwrap();
         fs::write(scratch.out.join("temporary"), "new").unwrap();
         let done = folder.link_new("temporary", "taken");
-        assert!(error(done).starts_with("a file appeared"));
+        assert_eq!(error(done), changed().to_string());
         folder.link_new("temporary", "free").unwrap();
         assert_eq!(scratch.names(), ["free", "taken"]);
         assert_eq!(text(&taken), "old");
@@ -802,8 +806,8 @@ mod tests {
         let done = scratch.publish_with("old", |file| {
             file.set_permissions(Permissions::from_mode(0o400))
         });
-        let message = "can't keep the attribute user.note of the file that is there: Permission \
-                       denied (os error 13)";
+        let message = "a new file can't keep the extended attribute user.note of the old one \
+                       (Permission denied (os error 13)), so the old one stays";
         assert_eq!(error(done), message);
         assert_eq!((scratch.names(), &*text(&old)), (vec!["old".into()], "old"));
         assert_eq!(attribute(&old, "user.note").as_deref(), Some(&b"kept"[..]));
@@ -873,7 +877,7 @@ mod tests {
         };
         // The system says why in its own way, such as in a container without that user.
         let message = error(keep(&file, &kept));
-        let start = "can't keep the owner and group of the file that is there: ";
+        let start = "a new file can't keep the owner and group of the old one (";
         assert!(message.starts_with(start), "{message}");
     }
 }

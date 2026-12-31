@@ -10,12 +10,12 @@
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use winsafe::{HFILE, MoveFileEx, ReplaceFile, co};
 
-use super::create_free;
+use super::{changed, create_free};
 
 const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
 const FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -132,9 +132,7 @@ impl Folder {
             Err(error) => return Err(error),
         };
         if !is_unchanged {
-            return Err(io::Error::other(
-                "the file that was there changed while the new one was written",
-            ));
+            return Err(changed());
         }
         self.replace(temporary, name, next)
     }
@@ -145,7 +143,7 @@ impl Folder {
         // Without the flag that replaces, a name that is taken is refused.
         MoveFileEx(from, Some(to), co::MOVEFILE::default()).map_err(|error| {
             if error == co::ERROR::ALREADY_EXISTS || error == co::ERROR::FILE_EXISTS {
-                io::Error::other("a file appeared under this name while the new one was written")
+                changed()
             } else {
                 system_error(error)
             }
@@ -216,16 +214,18 @@ fn hold(path: &Path) -> io::Result<File> {
 }
 
 fn check_is_file(found: &fs::Metadata) -> io::Result<()> {
-    let kind = if found.is_symlink() {
-        "a link or a junction"
+    let kind = if found.file_type().is_symlink_dir() {
+        "a link to a folder or a junction"
+    } else if found.is_symlink() {
+        "a symbolic link"
     } else if found.is_dir() {
         "a folder"
     } else if found.is_file() {
         return Ok(());
     } else {
-        "not a regular file"
+        "something that isn't a file"
     };
-    let message = format!("this is {kind}, which extract doesn't replace");
+    let message = format!("{kind} is there, which extract doesn't write over");
     Err(io::Error::other(message))
 }
 
@@ -410,13 +410,13 @@ mod tests {
         link(&scratch.out.join("dangling"), &scratch.root.join("nothing"));
         fs::create_dir(scratch.out.join("folder")).unwrap();
         for (name, kind) in [
-            ("junction", "a link or a junction"),
-            ("symbolic", "a link or a junction"),
-            ("dangling", "a link or a junction"),
+            ("junction", "a link to a folder or a junction"),
+            ("symbolic", "a symbolic link"),
+            ("dangling", "a symbolic link"),
             ("folder", "a folder"),
         ] {
             let done = scratch.publish_with(name, |_| panic!("{name} was written"));
-            let message = format!("this is {kind}, which extract doesn't replace");
+            let message = format!("{kind} is there, which extract doesn't write over");
             assert_eq!(error(done), message, "{name}");
         }
         assert_eq!(text_of(&outside), "outside");
@@ -505,11 +505,10 @@ mod tests {
         let scratch = Scratch::new("changes");
         let new = scratch.out.join("new");
         let done = scratch.publish_with("new", |_| fs::write(&new, "someone"));
-        let appeared = "a file appeared under this name while the new one was written";
-        assert_eq!(error(done), appeared);
+        let changed = changed().to_string();
+        assert_eq!(error(done), changed);
         assert_eq!(text_of(&new), "someone");
 
-        let changed = "the file that was there changed while the new one was written";
         let old = scratch.old("old");
         let done = scratch.publish_with("old", |_| {
             fs::rename(&old, scratch.root.join("aside"))?;

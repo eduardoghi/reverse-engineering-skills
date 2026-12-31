@@ -109,5 +109,12 @@ fn create_free<T>(
             done => return done.map(|file| (name, file)),
         }
     }
-    Err(io::Error::other("no free name for a temporary file"))
+    Err(io::Error::other(
+        "every name tried for the temporary file is taken",
+    ))
+}
+
+/// The destination isn't what it was when the file began to be written.
+fn changed() -> io::Error {
+    io::Error::other("the output changed while it was written, so nothing was replaced")
 }
