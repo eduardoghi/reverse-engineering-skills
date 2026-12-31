@@ -24,7 +24,7 @@ from unittest import mock
 
 from test_hsp_unpack import TOOL, ToolCase, hsp, program
 
-
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 OLD = b"the file that the user had, longer than the new one\n"
 NEW = bytes(range(256)) * 16
 
