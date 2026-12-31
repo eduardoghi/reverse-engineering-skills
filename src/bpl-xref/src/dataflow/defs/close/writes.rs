@@ -21,7 +21,9 @@
 //! gets.
 //!
 //! What is written under a hypothesis that the object does not rest on is given apart
-//! ([`WrittenValue::Supposed`]), since the answer does not name it. After a
+//! ([`WrittenValue::Supposed`]), since the answer does not name it. When something is written there
+//! anyway and only a hypothesis says which number, the object loses its table either way, so that
+//! counts, with what gives the number ([`Written::rests`]). After a
 //! call that is only supposed to keep a register, a write through it is of the object of the reader
 //! when nothing changed the register between the two. Both have the same value then, whatever it
 //! is. For the place that an object was loaded from, that is only looked for in one block. A value
@@ -343,6 +345,8 @@ pub(super) struct Touch {
     place: Option<Place>,
     /// Whether it certainly writes there, and not something that is known only under a hypothesis.
     sure: bool,
+    /// Whether that only fails for what it writes in a whole dword.
+    is_kept: bool,
     /// The definition whose value it writes, when that is one.
     puts: Option<DefSite>,
 }
@@ -504,6 +508,26 @@ fn number_stored(op: &Op, state: &State) -> Option<(u32, u8)> {
     (1..=4).contains(&size).then_some((number, size))
 }
 
+/// Whether what `op` writes over a whole dword is a number that only holds under a hypothesis.
+fn number_supposed(op: &Op, state: &State) -> bool {
+    let (src, size) = match *op {
+        Op::Store { mem, src } => (src, mem.size),
+        Op::Push {
+            delta: -4,
+            src: Some(src),
+        } => (src, 4),
+        _ => return false,
+    };
+    let Src::Reg(view) = src else {
+        return false;
+    };
+    let value = state.reg(view.reg);
+    size == 4
+        && view.part == Part::Full
+        && matches!(value.kind(), Kind::Const(_))
+        && !value.hypotheses().is_of_the_frame()
+}
+
 /// The number of `value`, when no hypothesis but the one of the frame gives it.
 fn number_of(value: Value) -> Option<u32> {
     match value.kind() {
@@ -598,6 +622,8 @@ struct Apart {
     is_own: bool,
     /// The number that it writes and in how many bytes, when the code gives it.
     number: Option<(u32, u8)>,
+    /// It writes a dword that is a number only under a hypothesis.
+    is_supposed: bool,
 }
 
 /// The values of the registers in one block, a number for each. The first ones are of the entry of
@@ -812,10 +838,11 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<bool, Stop> {
-        let Some(Touch { place, sure, .. }) = self.touch_of(op, closing, meter)? else {
+        let Some(touch) = self.touch_of(op, closing, meter)? else {
             return Ok(false);
         };
-        let Some(place) = place.filter(|_| sure) else {
+        let place = touch.place;
+        let Some(place) = place.filter(|_| touch.sure || touch.is_kept) else {
             let index = self.lost_index(op, place.is_some(), closing, meter)?;
             return match index {
                 Some(index) => self.may_be_object(index, closing, meter),
@@ -952,6 +979,7 @@ impl Read<'_> {
             op: op as u32,
             place: None,
             sure: false,
+            is_kept: false,
             puts: None,
         };
         let what = &self.program.ops[op];
@@ -1014,9 +1042,9 @@ impl Read<'_> {
             (Some(Src::Reg(view)), Definitions::One(site)) if view.part == Part::Full => Some(site),
             _ => None,
         };
-        touch.sure = mem.size != 0
-            && happens(what)
-            && (!matches!(src, Some(Src::Reg(_))) || stored.values.is_of_the_frame());
+        let is_known = !matches!(src, Some(Src::Reg(_))) || stored.values.is_of_the_frame();
+        touch.sure = mem.size != 0 && happens(what) && is_known;
+        touch.is_kept = mem.size == 4 && happens(what) && !is_known;
         Ok(Some(touch))
     }
 
@@ -1216,7 +1244,7 @@ impl Read<'_> {
             Some(Src::Reg(view)) if is_whole && view.part == Part::Full => Some(view.reg),
             _ => return Ok(Some((WrittenValue::Unknown, ALONE))),
         };
-        if from.is_some() {
+        if from.is_some() && touch.sure {
             let [_, stored] = self.look(op, closing, meter)?;
             if self.is_told(&stored, meter)? {
                 return Ok(Some((WrittenValue::Register(stored), stored.values)));
@@ -1238,6 +1266,10 @@ impl Read<'_> {
         let is_number = |value: &Value| matches!(value.kind(), Kind::Const(_));
         Ok(value.and_then(|value| match value.kind() {
             Kind::Const(number) if value.hypotheses().is_of_the_frame() => {
+                Some((WrittenValue::Address(number), value.hypotheses()))
+            }
+            // Something is written there, whatever the number is.
+            Kind::Const(number) if !touch.sure => {
                 Some((WrittenValue::Address(number), value.hypotheses()))
             }
             // It comes from outside of the function, and can be any table.
@@ -1777,7 +1809,9 @@ impl Ways<'_, '_> {
         for at in 0..self.touches.len() {
             meter.charge(1)?;
             let touch = self.touches[at];
-            if let Some(place) = touch.place.filter(|place| touch.sure && !place.is_apart(0)) {
+            if let Some(place) = touch.place.filter(|place| !place.is_apart(0))
+                && self.puts_something(&touch, meter)?
+            {
                 let base = self.root(place.base, meter)?;
                 self.room.aims.push(base);
                 if let Some((from, _)) = self.loaded(base, meter)? {
@@ -1838,6 +1872,16 @@ impl Ways<'_, '_> {
             found.is_ok()
         };
         Ok(found.is_ok() || from.is_some_and(is_loaded))
+    }
+
+    /// Whether `touch` certainly writes, and a number of the code when what it writes is known only
+    /// under a hypothesis.
+    fn puts_something(
+        &mut self,
+        touch: &Touch,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<bool, Stop> {
+        Ok(touch.sure || touch.is_kept && self.apart(touch.op, meter)?.is_supposed)
     }
 
     fn find_blocks_before(&mut self, meter: &mut FlowMeter<'_, '_>) -> Result<(), Stop> {
@@ -2261,10 +2305,11 @@ impl Ways<'_, '_> {
             if place.is_apart(0) {
                 return Ok(true);
             }
-            if touch.sure {
+            let is_found = self.puts_something(touch, meter)?;
+            if is_found {
                 meter.budget.parent_mut().push(&mut self.room.found, at)?;
             }
-            return Ok(touch.sure);
+            return Ok(is_found);
         }
         let Some((from, from_disp, _)) = object.from else {
             return Ok(false);
@@ -2395,8 +2440,9 @@ impl Ways<'_, '_> {
             let apart = Apart {
                 is_own: mem.is_some_and(|mem| transfer::is_own(state, mem, sets)),
                 number: number_stored(op, state),
+                is_supposed: number_supposed(op, state),
             };
-            if apart.is_own || apart.number.is_some() {
+            if apart.is_own || apart.number.is_some() || apart.is_supposed {
                 own.push((index as u32, apart));
             }
             Ok(())

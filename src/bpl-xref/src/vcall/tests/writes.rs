@@ -285,6 +285,41 @@ fn a_known_value_denies_the_class_with_the_own_table_at_hand() {
     });
 }
 
+/// The object is made after the call that is supposed to keep the number, so nothing else in its
+/// answer rests on that.
+#[test]
+fn a_number_that_a_call_is_supposed_to_keep_denies_the_class() {
+    let made = |put: Code<'static>, class: usize| {
+        method(|cells| {
+            // push ebx; mov ebx, address; call; the object; put; the call; pop ebx
+            let number = [Bytes(&[0x53]), Address(0xbb, cells.vmts[class])];
+            let new = [NEW, Address(EAX_CELL, cells.shape), Call(cells.create)];
+            let last = [put, TABLE, BY_EDX, Bytes(&[0x5b]), RET];
+            [&number[..], &[Call(cells.start)], &new, &last].concat()
+        })
+    };
+    // mov [eax], ebx
+    let put = Bytes(&[0x89, 0x18]);
+    // mov ecx, ebx
+    let copy = Bytes(&[0x8b, 0xcb]);
+    let options = [VcallOptions::default(), refusing(&["abi-assumed"])];
+    for options in &options {
+        let denied = made(put, 2).answer(options);
+        assert_eq!((denied.level, denied.form), ("candidate", "object"));
+        assert_eq!(denied.missing, ["object-type"]);
+        // What gives the number cannot hold with what gives the class.
+        let [(names, _)] = &denied.conflicts[..] else {
+            panic!("{denied:?}");
+        };
+        assert_eq!(*names, ["abi-assumed", "declared-types"]);
+        for (put, class) in [(copy, 2), (put, 0)] {
+            let kept = made(put, class).answer(options);
+            assert_eq!((kept.level, kept.form), ("conditional", "object"));
+            assert!(!kept.assumed.contains(&"abi-assumed"), "{kept:?}");
+        }
+    }
+}
+
 /// A value that comes from outside of the function can be any table.
 #[test]
 fn a_value_from_outside_keeps_the_answer() {
@@ -1617,7 +1652,8 @@ fn a_write_by_another_register_after_a_call_keeps_the_answer() {
             &[load, Address(1, cells.vmts[0]), Bytes(&[0x8b, 0x46, 8])],
         )
     });
-    assert_kept("the table", &["declared-types"], &[1], |cells| {
+    // The write is in the object whatever the call keeps, which only says what it leaves.
+    assert_denied("the table", |cells| {
         // push ebx; mov ebx, address; call; a new object; mov [eax], ebx
         let table = Address(0xbb, cells.vmts[2]);
         let first = [Bytes(&[0x53]), table, Call(cells.start), NEW];

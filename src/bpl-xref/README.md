@@ -888,15 +888,18 @@ that calculations give back as it was, as two `bswap` do. An object whose own ta
 way may lose its class. The list has these writes (`Trace::written` and `Trace::sources`), and only
 of a flow that shows every way.
 
-The type stays when one way has no such write, when the address may be the table of a class that was
-not read, and when something after the write may have changed the dword. A call may, unless the body of
-the routine was read and writes nothing in memory (`CallSummary::writes_nothing`). So may a write
-that may not happen and one through an address that is not known to be of another part of the object
-or of the frame of the function, below ESP at its entry. When such a write puts a number that the
-code gives, its bytes say which tables it can leave there at any distance from the start of the
-object. If none of them is of a class that the object may have, the class is denied all the same. A
-write in the frame is passed over only when the object is not in it. That is known of an object that
-the function received, and of any other while no address of the frame may have left the function. A
+A write that is in the object anyway denies the class also when only a hypothesis says which number
+it leaves, as one that a call is supposed to keep in a register. The object does not keep its table
+either way, and what gives the number is among the names that cannot hold together. The type stays
+when one way has no such write, when the address may be the table of a class that was not read, and
+when something after the write may have changed the dword. A call may, unless the body of the
+routine was read and writes nothing in memory (`CallSummary::writes_nothing`). So may a write that
+may not happen and one through an address that is not known to be of another part of the object or
+of the frame of the function, below ESP at its entry. When such a write puts a number that the code
+gives, its bytes say which tables it can leave there at any distance from the start of the object.
+If none of them is of a class that the object may have, the class is denied all the same. A write in
+the frame is passed over only when the object is not in it. That is known of an object that the
+function received, and of any other while no address of the frame may have left the function. A
 `push` is a write in the object when ESP got an address there from another register, EBP too when
 that has more than the frame.
 
