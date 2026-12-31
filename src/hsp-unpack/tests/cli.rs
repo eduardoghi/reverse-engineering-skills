@@ -261,6 +261,50 @@ fn a_write_that_fails_names_the_output_and_leaves_the_old_file() {
     assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
 }
 
+/// A link would send the content outside of DIR, and a pipe would hold the tool until it is read.
+#[cfg(any(unix, windows))]
+#[test]
+fn what_is_in_the_output_and_is_not_a_file_is_refused() {
+    let folder = folder("refused");
+    let file = folder.join("a.dpm");
+    fs::write(&file, archive(&[("first", b"new"), ("b", b"content")])).unwrap();
+    let outside = folder.join("outside");
+    fs::create_dir(&outside).unwrap();
+    for case in ["link", "special"] {
+        let out = folder.join(case);
+        fs::create_dir(&out).unwrap();
+        let path = out.join("b");
+        #[cfg(unix)]
+        let kind = if case == "link" {
+            std::os::unix::fs::symlink(outside.join("target"), &path).unwrap();
+            "a symbolic link"
+        } else {
+            let made = Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            "a pipe"
+        };
+        #[cfg(windows)]
+        let kind = if case == "link" {
+            let made = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&path, &outside])
+                .output();
+            assert!(made.unwrap().status.success(), "mklink failed");
+            "a link or a junction"
+        } else {
+            fs::create_dir(&path).unwrap();
+            "a folder"
+        };
+        let (code, listed, err) = run(tool(&["extract"], &file).arg(&out));
+        assert_eq!((code, &*listed), (Some(2), ""), "{err}");
+        let message = format!("b: this is {kind}, which extract doesn't replace\n");
+        assert!(err.ends_with(&message), "{err}");
+        assert_eq!(fs::read(out.join("first")).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+}
+
 /// The tool as a shell starts it after `trap`.
 #[cfg(unix)]
 fn shell(trap: &str) -> Command {

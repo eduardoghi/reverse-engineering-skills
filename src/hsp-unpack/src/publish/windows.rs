@@ -257,3 +257,334 @@ fn text(path: &Path) -> io::Result<&str> {
 fn system_error(error: co::ERROR) -> io::Error {
     io::Error::from_raw_os_error(error.raw() as i32)
 }
+
+/// These only run on Windows. They check what the module says that the handles and `ReplaceFileW`
+/// do, which its documentation alone doesn't prove.
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::windows::fs::{FileTimesExt, symlink_file};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::publish::Folder as Output;
+
+    /// A folder of one test, with an input and an output folder, which is removed at the end.
+    struct Scratch {
+        root: PathBuf,
+        input: PathBuf,
+        out: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(test: &str) -> Self {
+            let name = format!("publish-{}-{test}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            let (input, out) = (root.join("input"), root.join("parent").join("out"));
+            fs::create_dir_all(&out).unwrap();
+            fs::write(&input, "input").unwrap();
+            Self { root, input, out }
+        }
+
+        fn publish_with(
+            &self,
+            name: &str,
+            fill: impl FnOnce(&File) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let output = Output::open(&self.out)?;
+            output.publish(name, &self.input, |error| error, fill)
+        }
+
+        fn publish(&self, name: &str, text: &str) -> io::Result<()> {
+            self.publish_with(name, |mut file| file.write_all(text.as_bytes()))
+        }
+
+        fn old(&self, name: &str) -> PathBuf {
+            let path = self.out.join(name);
+            fs::write(&path, "old").unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let entries = fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn text_of(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn error(done: io::Result<()>) -> String {
+        done.unwrap_err().to_string()
+    }
+
+    /// Runs a program of Windows and returns what it printed.
+    fn run(program: &str, args: &[&std::ffi::OsStr]) -> String {
+        let done = Command::new(program).args(args).output().unwrap();
+        let out = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert!(done.status.success(), "{program} failed: {out}");
+        out
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let args = ["/C", "mklink", "/J"].map(std::ffi::OsStr::new);
+        let paths = [link.as_os_str(), target.as_os_str()];
+        run("cmd", &[&args[..], &paths].concat());
+    }
+
+    fn link(path: &Path, target: &Path) {
+        symlink_file(target, path).unwrap_or_else(|error| {
+            panic!("making a symbolic link needs developer mode or an administrator: {error}")
+        });
+    }
+
+    #[test]
+    fn the_folder_and_those_above_can_not_be_moved_while_it_is_open() {
+        let scratch = Scratch::new("held");
+        let parent = scratch.root.join("parent");
+        let output = Output::open(&scratch.out).unwrap();
+        for folder in [&scratch.out, &parent, &scratch.root] {
+            let moved = folder.with_extension("moved");
+            let done = fs::rename(folder, &moved);
+            assert!(done.is_err(), "{} was moved while held", folder.display());
+        }
+        let held = names(&scratch.out);
+        assert!(held.len() == 1 && held[0].ends_with(".lock"), "{held:?}");
+        let guard = scratch.out.join(&held[0]);
+        assert!(fs::remove_file(&guard).is_err(), "the guard was removed");
+        assert!(fs::remove_dir(&scratch.out).is_err(), "DIR was removed");
+        drop(output);
+        assert_eq!(names(&scratch.out), [""; 0]);
+        fs::rename(&parent, parent.with_extension("moved")).unwrap();
+    }
+
+    #[test]
+    fn a_junction_on_the_way_that_is_swapped_does_not_send_the_file_elsewhere() {
+        let scratch = Scratch::new("swap");
+        let elsewhere = scratch.root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("name"), "victim").unwrap();
+        let way = scratch.root.join("way");
+        junction(&way, &scratch.out);
+        let output = Output::open(&way).unwrap();
+        output
+            .publish(
+                "name",
+                &scratch.input,
+                |error| error,
+                |mut file| {
+                    fs::remove_dir(&way)?;
+                    junction(&way, &elsewhere);
+                    file.write_all(b"new")
+                },
+            )
+            .unwrap();
+        drop(output);
+        assert_eq!(names(&scratch.out), ["name"]);
+        assert_eq!(text_of(&scratch.out.join("name")), "new");
+        assert_eq!(names(&elsewhere), ["name"]);
+        assert_eq!(text_of(&elsewhere.join("name")), "victim");
+    }
+
+    #[test]
+    fn only_a_regular_file_is_replaced() {
+        let scratch = Scratch::new("kinds");
+        let outside = scratch.root.join("outside");
+        fs::write(&outside, "outside").unwrap();
+        let other = scratch.root.join("other");
+        fs::create_dir(&other).unwrap();
+        junction(&scratch.out.join("junction"), &other);
+        link(&scratch.out.join("symbolic"), &outside);
+        link(&scratch.out.join("dangling"), &scratch.root.join("nothing"));
+        fs::create_dir(scratch.out.join("folder")).unwrap();
+        for (name, kind) in [
+            ("junction", "a link or a junction"),
+            ("symbolic", "a link or a junction"),
+            ("dangling", "a link or a junction"),
+            ("folder", "a folder"),
+        ] {
+            let done = scratch.publish_with(name, |_| panic!("{name} was written"));
+            let message = format!("this is {kind}, which extract doesn't replace");
+            assert_eq!(error(done), message, "{name}");
+        }
+        assert_eq!(text_of(&outside), "outside");
+        assert_eq!(names(&other), [""; 0]);
+        assert!(!scratch.root.join("nothing").exists());
+        assert_eq!(names(&scratch.out).len(), 4);
+    }
+
+    #[test]
+    fn what_can_not_be_written_over_is_refused() {
+        let scratch = Scratch::new("refused");
+        let read_only = scratch.old("read-only");
+        run("attrib", &["+R".as_ref(), read_only.as_os_str()]);
+        let done = scratch.publish("read-only", "new");
+        assert_eq!(done.unwrap_err().raw_os_error(), Some(5), "read only");
+        assert_eq!(text_of(&read_only), "old");
+        run("attrib", &["-R".as_ref(), read_only.as_os_str()]);
+
+        // 32 is ERROR_SHARING_VIOLATION.
+        let open = scratch.old("open");
+        let held = File::open(&open).unwrap();
+        let done = scratch.publish("open", "new");
+        assert_eq!(done.unwrap_err().raw_os_error(), Some(32), "open");
+        drop(held);
+        assert_eq!(text_of(&open), "old");
+
+        let running = scratch.out.join("running.exe");
+        fs::copy(r"C:\Windows\System32\PING.EXE", &running).unwrap();
+        let mut child = Command::new(&running)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let done = scratch.publish("running.exe", "new");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(done.is_err(), "a program that runs was replaced");
+
+        // The input is open while it is read, under each of its names.
+        fs::hard_link(&scratch.input, scratch.out.join("linked")).unwrap();
+        let held = File::open(&scratch.input).unwrap();
+        let done = scratch.publish("linked", "new");
+        assert_eq!(done.unwrap_err().raw_os_error(), Some(32), "the input");
+        drop(held);
+        assert_eq!(text_of(&scratch.input), "input");
+        assert_eq!(names(&scratch.out).len(), 4);
+    }
+
+    #[test]
+    fn the_other_names_of_a_replaced_file_keep_the_old_content() {
+        let scratch = Scratch::new("hard");
+        let old = scratch.old("old");
+        let other = scratch.root.join("other");
+        fs::hard_link(&old, &other).unwrap();
+        scratch.publish("old", "new").unwrap();
+        assert_eq!((&*text_of(&old), &*text_of(&other)), ("new", "old"));
+    }
+
+    #[test]
+    fn a_failure_leaves_the_old_file_and_nothing_else() {
+        let scratch = Scratch::new("failure");
+        let old = scratch.old("old");
+        for name in ["old", "new"] {
+            let done = scratch.publish_with(name, |mut file| {
+                file.write_all(b"half")?;
+                Err(io::Error::other("the input ended"))
+            });
+            assert_eq!(error(done), "the input ended");
+        }
+        // A handle that doesn't let the file be renamed makes `ReplaceFileW` fail.
+        let mut held = None;
+        let done = scratch.publish_with("old", |mut file| {
+            let mut options = OpenOptions::new();
+            options.read(true).share_mode(SHARE_READ_AND_WRITE);
+            held = Some(options.open(&old)?);
+            file.write_all(b"new")
+        });
+        assert!(done.is_err(), "a file that can't be renamed was replaced");
+        drop(held);
+        assert_eq!(text_of(&old), "old");
+        assert_eq!(names(&scratch.out), ["old"]);
+    }
+
+    #[test]
+    fn a_destination_that_changes_while_written_is_left_alone() {
+        let scratch = Scratch::new("changes");
+        let new = scratch.out.join("new");
+        let done = scratch.publish_with("new", |_| fs::write(&new, "someone"));
+        let appeared = "a file appeared under this name while the new one was written";
+        assert_eq!(error(done), appeared);
+        assert_eq!(text_of(&new), "someone");
+
+        let changed = "the file that was there changed while the new one was written";
+        let old = scratch.old("old");
+        let done = scratch.publish_with("old", |_| {
+            fs::rename(&old, scratch.root.join("aside"))?;
+            fs::write(&old, "someone")
+        });
+        assert_eq!(error(done), changed);
+        assert_eq!(text_of(&old), "someone");
+
+        let gone = scratch.old("gone");
+        let done = scratch.publish_with("gone", |_| fs::remove_file(&gone));
+        assert_eq!(error(done), changed);
+        assert!(!gone.exists(), "a removed file was put back");
+        assert_eq!(names(&scratch.out), ["new", "old"]);
+    }
+
+    /// The last look at the destination comes before `ReplaceFileW`, which has its own way to open
+    /// it.
+    #[test]
+    fn a_link_that_comes_at_the_last_moment_is_not_followed() {
+        let scratch = Scratch::new("last");
+        let outside = scratch.root.join("outside");
+        fs::write(&outside, "outside").unwrap();
+        let next = Cell::new(0);
+        let folder = super::Folder::open(&scratch.out, &next).unwrap();
+        for name in ["new", "old"] {
+            link(&scratch.out.join(name), &outside);
+            let temporary = format!("temporary-{name}");
+            fs::write(scratch.out.join(&temporary), "new").unwrap();
+            let done = match name {
+                "new" => folder.place_new(&temporary, name),
+                _ => folder.replace(&temporary, name, &next),
+            };
+            assert_eq!(
+                text_of(&outside),
+                "outside",
+                "the target of the link was changed, {done:?}"
+            );
+            assert!(outside.is_file(), "the target of the link was moved");
+            assert!(name == "old" || done.is_err(), "a taken name was given");
+        }
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_what_windows_holds_about_it() {
+        let scratch = Scratch::new("kept");
+        let old = scratch.old("old");
+        let stream = |name: &str| {
+            let mut path = old.clone().into_os_string();
+            path.push(":");
+            path.push(name);
+            PathBuf::from(path)
+        };
+        let zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        fs::write(stream("Zone.Identifier"), zone).unwrap();
+        fs::write(stream("note"), "kept").unwrap();
+        let grant = [old.as_os_str(), "/grant".as_ref(), "*S-1-1-0:(R)".as_ref()];
+        run("icacls", &grant);
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let times = fs::FileTimes::new().set_created(long_ago);
+        let file = OpenOptions::new().write(true).open(&old).unwrap();
+        file.set_times(times).unwrap();
+        drop(file);
+        run("attrib", &["+H".as_ref(), "+S".as_ref(), old.as_os_str()]);
+        let access = run("icacls", &[old.as_os_str()]);
+        assert!(access.contains("Everyone") || access.contains("(R)"));
+
+        scratch.publish("old", "new").unwrap();
+
+        assert_eq!(text_of(&old), "new");
+        let found = fs::metadata(&old).unwrap();
+        assert_eq!(found.created().unwrap(), long_ago, "creation time");
+        assert_eq!(found.file_attributes() & 0x6, 0x6, "hidden and system");
+        assert_eq!(text_of(&stream("Zone.Identifier")), zone);
+        assert_eq!(text_of(&stream("note")), "kept");
+        assert_eq!(run("icacls", &[old.as_os_str()]), access, "access list");
+        assert_eq!(names(&scratch.out), ["old"]);
+    }
+}
