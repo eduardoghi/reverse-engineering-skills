@@ -505,7 +505,8 @@ fn limit_behind(weakness: Weakness) -> Option<Exhaustion> {
     weakness.limit().filter(|&limit| limit != span)
 }
 
-/// The first limit that no budget changes that ended `flow` or a reference of it.
+/// The first limit that no budget changes that ended `flow` or a reference of it. The
+/// caller pays for the references.
 fn limit_in(flow: &Flow) -> Option<Exhaustion> {
     flow.first_limit().map(Exhaustion::Cfg)
 }
@@ -539,7 +540,7 @@ pub struct CaseReport {
     pub cut_short: u64,
     pub cut_short_at: Option<(Va, Exhaustion)>,
     /// Distinct sites with a map whose ways in were not searched for in the
-    /// image, and the quota that stopped it.
+    /// image, and the quota or the limit that stopped it.
     pub unsearched: u64,
     pub unsearched_cause: Option<Exhaustion>,
 }
@@ -669,12 +670,28 @@ fn answer_sites(
                 }
                 _ => None,
             };
+            // So is the limit of a weak one.
+            let limit = match flow {
+                Some(flow) if group.iter().any(|site| matches!(site.1, Hold::Weak(_))) => {
+                    match cfg.charge_work(flow.unresolved.len() as u64, WorkKind::Query) {
+                        Ok(()) => limit_in(flow),
+                        Err(error) => match CfgError::from(error) {
+                            CfgError::Exhausted(resource) => {
+                                halt(&mut stop, sites[order[group[0].2]], resource);
+                                None
+                            }
+                            error => return Err(error),
+                        },
+                    }
+                }
+                _ => None,
+            };
             for entry in group {
                 let (_, hold, position) = *entry;
                 let (site, claim) = (sites[order[position]], &claims[order[position]]);
                 let outcome = match (stop, flow) {
                     (None, Some(flow)) => {
-                        match with_flow(flows, flow, cfg, site, start, hold, claim) {
+                        match with_flow(flows, flow, cfg, site, hold, claim, limit) {
                             Ok((outcome, since)) => {
                                 if let Some(since) = since {
                                     entry.0 = since;
@@ -1376,16 +1393,16 @@ fn prepare(
     Ok(Prepared::Flow { start, hold })
 }
 
-/// The answer of a site from the flow of `start` that its claim names, and
-/// where the reading of its arithmetic begins, for a map that has one.
+/// The answer of a site from the flow that its claim names, and where the reading of
+/// its arithmetic begins, for a map that has one. `limit` is the one in a weak flow.
 fn with_flow(
     flows: &Flows<'_, '_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     site: Va,
-    start: Va,
     hold: Hold,
     claim: &AddressClaim,
+    limit: Option<Exhaustion>,
 ) -> Result<(CaseOutcome, Option<Va>), CfgError> {
     // The claim saw no flow that the budget weakened. Built again under a
     // spent quota this one may be, and then nothing is analyzed.
@@ -1399,21 +1416,20 @@ fn with_flow(
             "the flow of an exact claim is not exact when built again",
         ));
     }
-    from_flow(flows, flow, cfg, site, start, hold, claim)
+    from_flow(flows, flow, cfg, site, hold, claim, limit)
 }
 
-/// The answer that the flow of `start` gives for the jump at `site`, as
-/// [`with_flow`] returns it.
+/// The answer that `flow` gives for the jump at `site`, as [`with_flow`] returns it.
 fn from_flow(
     flows: &Flows<'_, '_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     site: Va,
-    start: Va,
     hold: Hold,
     claim: &AddressClaim,
+    limit: Option<Exhaustion>,
 ) -> Result<(CaseOutcome, Option<Va>), CfgError> {
-    let image = flows.image;
+    let (image, start) = (flows.image, flow.key.start);
     let base = image.image_base().0;
     let rva = (site.0 - base) as u32;
     if let Ok(at) = flow
@@ -1426,7 +1442,7 @@ fn from_flow(
             Hold::Weak(weakness) => CaseEvidence::PartialFlow {
                 start,
                 weakness,
-                limit: limit_in(flow),
+                limit,
             },
         };
         return flow_map(image, flow, cfg, site, flow.jump_tables[at], evidence)

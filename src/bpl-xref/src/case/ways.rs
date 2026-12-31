@@ -41,7 +41,7 @@ pub enum Ways {
     },
     /// The image shows this one.
     Shown(WayIn),
-    /// A quota ended before the image was searched.
+    /// A quota or a limit ended before the image was searched.
     NotSearched {
         stretch: Vec<Range<Va>>,
         cause: Exhaustion,
@@ -67,8 +67,13 @@ impl Place {
     }
 }
 
-/// The maps whose search a quota stopped, and the quota.
+/// The maps whose search a quota or a limit stopped, and the first one that did.
 pub(super) type Unsearched = Option<(u64, Exhaustion)>;
+
+/// Counts in `unsearched` one more map, that `cause` stopped.
+fn count(unsearched: &mut Unsearched, cause: Exhaustion) {
+    unsearched.get_or_insert((0, cause)).0 += 1;
+}
 
 /// Searches the image for the ways into each map of `distinct` that an exact
 /// flow gives, and says in it what was found. A map whose bound comes from every
@@ -76,6 +81,10 @@ pub(super) type Unsearched = Option<(u64, Exhaustion)>;
 /// `accepted`. Once a quota whose count only grows stops one search the others are
 /// not made, and what was found before it stands. A limit of one flow leaves open
 /// only the maps that need that flow.
+///
+/// A map of a flow that is not exact supposes more than this, and its evidence says so.
+/// It is searched after the others and only for the branches that a quota or a limit
+/// left open ([`left_open`]).
 pub(super) fn search(
     analysis: &mut Analysis<'_, '_>,
     distinct: &mut [Option<CaseOutcome>],
@@ -84,7 +93,7 @@ pub(super) fn search(
     let mut ended = None;
     let mut unsearched: Unsearched = None;
     let mut read = Read::default();
-    for outcome in distinct {
+    for outcome in &mut *distinct {
         let Some(CaseOutcome::Map(map)) = outcome else {
             continue;
         };
@@ -100,8 +109,10 @@ pub(super) fn search(
         map.ways = match (ways, stopped) {
             (Some(ways), _) => ways,
             (None, Some(cause)) => {
-                let (count, first) = unsearched.unwrap_or((0, cause));
-                unsearched = Some((count + 1, ended.unwrap_or(first)));
+                count(&mut unsearched, cause);
+                if let (Some((_, first)), Some(cause)) = (&mut unsearched, ended) {
+                    *first = cause;
+                }
                 Ways::NotSearched { stretch, cause }
             }
             (None, None) => unreachable!("a search ends with an answer or by a quota"),
@@ -118,7 +129,71 @@ pub(super) fn search(
             });
         }
     }
+    for outcome in distinct {
+        let Some(CaseOutcome::Map(map)) = outcome else {
+            continue;
+        };
+        // The answer already tells a limit of its own flow.
+        let CaseEvidence::PartialFlow {
+            start, limit: None, ..
+        } = map.evidence
+        else {
+            continue;
+        };
+        let mut stretch = Vec::new();
+        let open = match ended {
+            Some(_) => ended,
+            None => left_open(analysis, &mut read, map, start, &mut stretch)?,
+        };
+        if let Some(cause) = open {
+            ended = ended.or(open.filter(|cause| cause.kind() == QuotaKind::Cumulative));
+            count(&mut unsearched, cause);
+            map.ways = Ways::NotSearched { stretch, cause };
+        }
+    }
     Ok(unsearched)
+}
+
+/// The quota or the limit that left open whether a branch goes into the code between the
+/// tests of `map` and its jump, past what bounds it. `start` is the one of its flow, which
+/// is not exact. Only the bytes of a branch to that code count, since a flow that was cut
+/// short with none of them may still lead anywhere. A branch that is certain is not told,
+/// for the map proves nothing of who else gets to its jump.
+fn left_open(
+    analysis: &mut Analysis<'_, '_>,
+    read: &mut Read,
+    map: &CaseMap,
+    start: Va,
+    stretch: &mut Vec<Range<Va>>,
+) -> Result<Option<Exhaustion>, AnalysisError> {
+    if let Err(error) = stretch_of(analysis, map, stretch) {
+        return quota(error).map(Some);
+    }
+    // Most maps have none, and a flow that is not exact is built again to be read.
+    match analysis.is_branched_into(stretch)? {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(cause) => return Ok(Some(cause)),
+    }
+    let mut found = Vec::new();
+    if let Err(error) = places_of(analysis, read, map, start, false) {
+        return quota(error).map(Some);
+    }
+    if let Err(cause) = analysis.ways_in_session(&read.places, stretch, &mut found)? {
+        return Ok(Some(cause));
+    }
+    let ranges = (found.len() as u64).saturating_mul(stretch.len() as u64);
+    if let Err(error) = analysis.budget().work(ranges) {
+        return quota(error.into()).map(Some);
+    }
+    let goes_in = |way: &WayIn| {
+        let within = |from| stretch.iter().any(|range| range.contains(&from));
+        matches!(way.kind, WayKind::Called | WayKind::Jumped)
+            && way.at == way.into
+            && !way.from.is_some_and(within)
+    };
+    let mut cuts = (found.iter().filter(|way| goes_in(way))).filter_map(|way| way.cut);
+    Ok(cuts.next())
 }
 
 /// The start whose exact flow gives the map, the first one when there are
@@ -352,17 +427,13 @@ fn spent(doubt: FlowDoubt) -> CfgError {
 }
 
 /// Adds to `stretch` the code between the tests and the jump of `map`, which has
-/// one start, and reads the places of its flow, unless they are the last ones
-/// that were read.
-fn place(
+/// one start.
+fn stretch_of(
     analysis: &mut Analysis<'_, '_>,
-    read: &mut Read,
     map: &CaseMap,
-    start: Va,
     stretch: &mut Vec<Range<Va>>,
 ) -> Result<(), AnalysisError> {
-    let Place { extended, parts } = &map.place;
-    let extended = *extended;
+    let parts = &map.place.parts;
     let image = analysis.image();
     let found = analysis.with_session(|cfg| {
         if parts.is_empty() {
@@ -372,25 +443,52 @@ fn place(
             region(image, cfg, parts, stretch)
         }
     });
-    found.map_err(AnalysisError::Flow)?;
+    found.map_err(AnalysisError::Flow)
+}
+
+/// [`stretch_of`], and reads the places of the exact flow of `map`.
+fn place(
+    analysis: &mut Analysis<'_, '_>,
+    read: &mut Read,
+    map: &CaseMap,
+    start: Va,
+    stretch: &mut Vec<Range<Va>>,
+) -> Result<(), AnalysisError> {
+    stretch_of(analysis, map, stretch)?;
+    places_of(analysis, read, map, start, true)
+}
+
+/// Reads the places of the flow of `start`, which gives `map`, unless they are the last
+/// ones that were read. A quota under which it gives less than it gave to the map stops
+/// this, as when it is no longer `exact`.
+fn places_of(
+    analysis: &mut Analysis<'_, '_>,
+    read: &mut Read,
+    map: &CaseMap,
+    start: Va,
+    exact: bool,
+) -> Result<(), AnalysisError> {
+    let extended = map.place.extended;
     if read.of == Some((start, extended)) {
         return Ok(());
     }
+    let image = analysis.image();
     read.of = None;
-    let exact = analysis.with_flows(|flows, cache, cfg| {
+    let placed = analysis.with_flows(|flows, cache, cfg| {
         let flow = if extended {
             flows.get_extended(cache, cfg, start)?.0
         } else {
             flows.get(cache, cfg, start)?
         };
         cfg.charge_work(flow.unresolved.len() as u64 + 1, WorkKind::Query)?;
-        if let Some(doubt) = flow_doubt(flow) {
+        let of_the_map = |doubt: &FlowDoubt| exact || matches!(doubt, FlowDoubt::Budget(_));
+        if let Some(doubt) = flow_doubt(flow).filter(of_the_map) {
             return Err(spent(doubt));
         }
         let places = read.places.read(image, flow, cfg.parent_mut());
         places.map_err(|error| parent_error(&error))
     })?;
-    exact.map_err(AnalysisError::Flow)?;
+    placed.map_err(AnalysisError::Flow)?;
     read.of = Some((start, extended));
     Ok(())
 }

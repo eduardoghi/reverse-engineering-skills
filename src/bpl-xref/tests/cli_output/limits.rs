@@ -408,6 +408,86 @@ fn a_block_that_a_limit_splits_among_the_steps_names_that_limit() {
     }
 }
 
+/// A function jumps past the test of another one, whose flow alone is not exact and bounds the
+/// table. A limit that hides that jump leaves the map open, and only when the bytes of the jump
+/// go between the test and the table.
+#[test]
+fn a_map_of_a_partial_flow_that_a_limit_may_let_others_into_says_it() {
+    let program = |bound: &str, nops: u32, code: &str, entries: u32| {
+        format!(
+            "F: {bound}; ja D; nop {nops}; table ecx TA; C: {code}; O: ret; D: ret; int3 7;
+             N: cmp eax, 1; ja D; P: nop 1; S: table eax TB; A: ret; B: ret; E: ret; G: ret;
+             TB: dd A B E G; TA: dd {entries} C"
+        )
+    };
+    let few = "cmp ecx, 1";
+    let (one, four, open) = (
+        "case on eax (0..1)",
+        "case on eax (0..3)",
+        "ended before the image was searched for other ways into 0x",
+    );
+    let owners = "owners disagree";
+    let search = Some("BoundSearch");
+    for (bound, nops, code, entries, says, limit) in [
+        (few, 20, "jmp S", 2, owners, None),
+        (few, 32, "jmp S", 2, open, search),
+        (few, 32, "jmp P", 2, open, search),
+        (few, 32, "short S", 2, open, search),
+        (few, 20, "cmp eax, 3; ja D; jmp S", 2, four, None),
+        (few, 32, "cmp eax, 3; ja D; jmp S", 2, open, search),
+        (few, 32, "cmp eax, 3; jz S; ret", 2, open, search),
+        (
+            "cmp ecx, 4095",
+            0,
+            "cmp eax, 3; ja D; jmp S",
+            4096,
+            four,
+            None,
+        ),
+        (
+            "cmp ecx, 4096",
+            0,
+            "cmp eax, 3; ja D; jmp S",
+            4097,
+            open,
+            Some("TableEntries"),
+        ),
+        // The test bounds who goes to it, and the others go nowhere near.
+        (few, 32, "jmp N", 2, one, None),
+        (few, 32, "jmp O", 2, one, None),
+        (few, 32, "ret", 2, one, None),
+    ] {
+        let program = program(bound, nops, code, entries);
+        check("let in", &program, &["F", "N"], &[("S", says, limit)]);
+    }
+}
+
+/// What the limit hides counts only for the map that it may reach, and only when it goes into
+/// the code of the map itself. The bytes at `X`, that no flow has, go there and are under no
+/// limit.
+#[test]
+fn a_limit_that_lets_no_one_into_a_map_of_a_partial_flow_is_not_told() {
+    let one = "case on eax (0..1)";
+    let open = "ended before the image was searched for other ways into 0x";
+    for (code, before, within, says, limit) in [
+        ("jmp S", "", "", open, Some("BoundSearch")),
+        // `mov eax, imm32`, and from `Q` on three `nop` and a `cmp eax, imm32` that has the first
+        // bytes of the test.
+        ("jmp Q", "db b8; Q: db 90 90 90 3d", "", one, None),
+        // `mov edx, imm32` with the bytes of a jump inside the code of the map.
+        ("ret", "", "db ba eb 00 00 00", one, None),
+    ] {
+        let program = format!(
+            "X: jmp S; int3 16; F: cmp ecx, 1; ja D; nop 32; table ecx TA; C: {code}; D: ret;
+             int3 7; N: {before}; cmp eax, 1; ja D; {within}; S: table eax TB; A: ret; B: ret;
+             int3 7; E: ret; int3 7; O: cmp eax, 1; ja E; T: table eax TB;
+             TB: dd A B; TA: dd 2 C"
+        );
+        let sites = [("S", says, limit), ("T", one, None)];
+        check("let no one in", &program, &["F", "N", "O"], &sites);
+    }
+}
+
 /// The quota of the process may end while the command looks for how far the starts
 /// are. The site is then not analyzed for that quota, and the command goes on.
 #[test]

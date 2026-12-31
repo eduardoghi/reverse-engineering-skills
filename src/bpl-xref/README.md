@@ -2542,6 +2542,13 @@ answers depend on the set of addresses and the budget, not on their order.
   maps, and the exit status is 2. A budget of the whole command leaves the maps after it
   unsearched too, and a limit or the work of one flow only the maps that need that flow.
   A way in that is certain and was found before the budget ended still counts.
+- A map under `evidence: flow is partial` is searched after those, and only for the bytes
+  of a near branch that go to that code and that a quota or a limit left open, as a jump
+  past a table that a limit refused. The code there may go into the jump without the test,
+  so the line of `evidence:`, the count and the status are the same ones. A flow that a
+  limit cut and that has no such bytes counts for nothing, and neither does a branch that
+  is certain, since that map proves nothing of who else gets to its jump. A map that
+  already names a limit of its own flow is not searched.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every
@@ -2670,7 +2677,8 @@ limit that ended the search for the jump itself, or else of the first limit met:
   the site is farther than a flow goes.
 
 The limit may be of the flow of another start than the one that holds the site,
-since past the limit that flow could reach it. A jump beyond the span counts. One to
+since past the limit that flow could reach it. When the site has a map, that counts as
+[who else goes into its code](#case) does. A jump beyond the span counts. One to
 before the start of its flow or to another section does not, since no span takes a
 flow there.
 

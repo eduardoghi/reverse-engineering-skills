@@ -1429,9 +1429,9 @@ fn looking_for_what_a_flow_does_not_follow_pays_a_search_of_the_calls_for_each_r
         let ret = [0xc3];
         let searches = paid(calls, &ret) - paid(0, &ret);
         assert_eq!(searches, calls as u64 * (search + 2), "{calls}");
-        // A weak flow is not asked.
+        // A weak flow is not asked. Its limit is looked for in the references.
         let inside = far(0xea, START + 1);
         let read = paid(calls, &inside) - paid(0, &inside);
-        assert_eq!(read, calls as u64, "{calls}");
+        assert_eq!(read, calls as u64 * 2, "{calls}");
     }
 }

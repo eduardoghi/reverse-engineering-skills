@@ -510,7 +510,7 @@ struct FrameAddress {
     body: u32,
 }
 
-/// What the exact flow of a function has at its addresses, as RVAs.
+/// What the flow of a function has at its addresses, as RVAs.
 #[derive(Default)]
 pub(crate) struct FlowPlaces {
     /// Its instructions, without what is between them, in order.
@@ -1507,6 +1507,50 @@ impl Analysis<'_, '_> {
             Err(Stop::Quota(cause)) => Ok(Err(cause)),
             Err(Stop::Failed(error)) => Err(error),
         }
+    }
+
+    /// Whether the bytes of some near branch outside `stretch` go into it. A quota that
+    /// stopped it is given apart from any other failure.
+    pub(crate) fn is_branched_into(
+        &mut self,
+        stretch: &[Range<Va>],
+    ) -> Result<Result<bool, Exhaustion>, AnalysisError> {
+        let mut sites = std::mem::take(&mut self.callers.sites);
+        let found = self.find_branch_into(stretch, &mut sites);
+        self.callers.sites = sites;
+        match found {
+            Ok(found) => Ok(Ok(found)),
+            Err(Stop::Quota(cause)) => Ok(Err(cause)),
+            Err(Stop::Failed(error)) => Err(error),
+        }
+    }
+
+    fn find_branch_into(
+        &mut self,
+        stretch: &[Range<Va>],
+        sites: &mut Vec<EntrySite>,
+    ) -> Result<bool, Stop> {
+        let image = self.image();
+        let comes = |site: &EntrySite| !stretch.iter().any(|one| one.contains(&site.site()));
+        for range in stretch {
+            let (branches, budget) = self.branches_and_budget()?;
+            budget.work(2 * search_work(branches.sites().len()))?;
+            let long = branches
+                .between(range.start, range.end)
+                .map_err(Stop::Quota)?;
+            budget.work((long.len() as u64).saturating_mul(stretch.len() as u64))?;
+            let wanted = |form: BranchForm| form == BranchForm::Call || form.is_long();
+            if long.iter().any(|site| wanted(site.form) && comes(site)) {
+                return Ok(true);
+            }
+            sites.clear();
+            short_branches(image, range.start, range.end, sites, budget)?;
+            budget.work((sites.len() as u64).saturating_mul(stretch.len() as u64))?;
+            if sites.iter().any(comes) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Adds to `found` what the file shows entering `stretch` by no edge of the

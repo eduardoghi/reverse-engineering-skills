@@ -444,6 +444,71 @@ fn the_quota_that_ends_while_a_flow_is_read_again_is_the_one_told() {
     }
 }
 
+/// The flow of a map that is not exact is read again only when the bytes of a branch from out
+/// of its code go there. When a quota ends then, the map says so.
+#[test]
+fn a_map_of_a_partial_flow_is_searched_only_for_a_branch_into_its_code() {
+    let from = G + 0x400;
+    // `inner` are the last bytes of `mov edx, imm32` before the jump.
+    let image = |inner: &[u8], outside: bool| {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Switch$qqrv", G);
+        // `mov eax, [esp + 4]; cmp eax, 3; ja exit; mov edx, imm32`.
+        pe.code(
+            G,
+            &[0x8b, 0x44, 0x24, 4, 0x83, 0xf8, 3, 0x77, 0x30 - 9, 0xba],
+        );
+        pe.code(G + 10, inner);
+        pe.code(G + 14, &[0xff, 0x24, 0x85]).pointer(G + 17, TABLE);
+        // `jmp ecx`
+        pe.code(G + 0x30, &[0xff, 0xe1]);
+        for entry in 0..4 {
+            pe.pointer(TABLE + 4 * entry, G + 0x30);
+        }
+        if outside {
+            pe.code(from, &near(&[0xe9], from, G + 14));
+        }
+        pe.build()
+    };
+    let ask = |data: &[u8], session_work: Option<u64>| {
+        let mut budget = Budget::default();
+        let view = PeView::parse(data, &mut budget).unwrap();
+        let mut limits = CfgLimits::for_budget(&budget, u64::from(view.image_size()));
+        // The flow does not stay in the cache.
+        limits.cache_live_bytes = 5_000;
+        limits.session_work = session_work.unwrap_or(limits.session_work);
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let sites = [("site".to_owned(), Va(BASE + u64::from(G + 14)))];
+        let options = CaseOptions::default();
+        let report = run_case_with(&mut Vec::new(), &mut analysis, &sites, options).unwrap();
+        let ways = match report.outcomes().next() {
+            Some(CaseOutcome::Map(map)) => Some(map.ways.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            report.unsearched,
+            u64::from(matches!(ways, Some(Ways::NotSearched { .. })))
+        );
+        (ways, analysis.session_stats().unwrap().0.construction_work)
+    };
+    let none = ask(&image(&[0; 4], false), None);
+    assert!(matches!(none.0, Some(Ways::Unproven)), "{:?}", none.0);
+    // `jmp` to the next byte.
+    assert_eq!(ask(&image(&[0xeb, 0, 0, 0], false), None), none);
+    let data = image(&[0; 4], true);
+    let whole = ask(&data, None);
+    assert_eq!(whole.0, none.0);
+    assert!(whole.1 > none.1);
+    let mut told = 0;
+    for session_work in (0..12_000).step_by(20) {
+        if let Some(Ways::NotSearched { cause, .. }) = ask(&data, Some(session_work)).0 {
+            assert_eq!(cause, Exhaustion::Cfg(CfgResource::SessionWork));
+            told += 1;
+        }
+    }
+    assert!(told > 10, "{told}");
+}
+
 /// A damaged table may have a name there.
 #[test]
 fn a_damaged_table_of_exports_adds_what_is_assumed() {
