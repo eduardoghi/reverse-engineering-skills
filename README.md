@@ -84,6 +84,8 @@ and game files. New skills get added as they're needed.
 - `bin/ue-locres`: prints the strings of an Unreal Engine `.locres` file, any format version, and
   filters them by key or text. It exits with 1, after printing everything, when entries or their texts are
   missing from what the file has.
+  It is written in Rust, as a crate without dependencies in `src/ue-locres`, and a version in Python runs where
+  there is no executable, as described under Setup.
 - `bin/ue-save`: reads Unreal Engine save files (GVAS), also inside Unreal's compressed chunk format
   with zlib or Oodle, and lists the header and the properties with their values (`props`) or writes
   the plain GVAS (`unpack`). `props` exits with status 1 when it has to mark something as unreadable.
@@ -237,6 +239,19 @@ code. It was studied before `pe-emu` was written, and none of its code is here.
 
 [i76-everywhere](https://github.com/therealjkvalentine/i76-everywhere) also looks for code that depends on the frame
 rate, in the assembly of one game. It was studied before `AuditTimestep.java` was written, and none of its code is here.
+
+### Tools with an executable
+
+The tools above that say that a version in Python runs where there is no executable are compiled programs, with
+their sources in `src/`. A release of the plugin has them built for Linux and Windows on x86-64, or only for Linux
+where the tool says so, from the first release that runs each one in Rust. An older installed copy has the version
+in Python. In a clone, build one with `rustup` and `python3 src/native/build.py NAME`, and again when its source
+changes, because an old one is refused. Where there is no executable, which is macOS, Linux on ARM and any copy of
+this repository where nothing was built, the version in Python runs in its place, `src/NAME/reference/NAME`. The
+first call says so on stderr, and `NAME --version` always tells which one runs. Windows 11 on ARM runs the
+executable for x86-64. The one of a release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on
+an older system, and the status there isn't 0. With the name of the tool in capitals, `_` for `-` and
+`_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in Python runs, there or on any other system.
 
 ### Claude Code
 
@@ -397,7 +412,7 @@ Requirements for `delphi-bpl`:
 Requirements for `unreal-engine`:
 
 - The .NET 10 SDK to build CUE4Parse and the small exporter the skill shows
-- `ue-locres`, which needs only Python 3
+- `ue-locres`, which needs nothing where its executable runs and Python 3 elsewhere (see Setup)
 - `kismet-trace`, below
 - `ue-save`, which needs only Python 3, and the Oodle library the exporter downloads for Oodle-compressed saves
 
