@@ -1,12 +1,9 @@
 //! The GVAS data of a save, decompressed a block at a time when the file holds Unreal's chunks.
 
-use std::ffi::OsString;
-
 use crate::cursor::{Cursor, Data};
 use crate::error::{Error, Result, malformed};
 use crate::inflate::{Inflater, is_zlib};
 use crate::input::{Input, Window};
-use crate::oodle::Oodle;
 
 const GVAS: &[u8] = b"GVAS";
 const PACKAGE_FILE_TAG: u64 = 0x9E2A_83C1;
@@ -45,8 +42,6 @@ pub struct Save {
     /// Decompressed data.
     window: Window,
     zlib: Inflater,
-    library: Option<OsString>,
-    oodle: Option<Oodle>,
     /// How many texts have UTF-16 that isn't valid, and where the last of them starts.
     pub replaced: u64,
     last_replaced: u64,
@@ -55,15 +50,13 @@ pub struct Save {
 impl Save {
     /// Finds the GVAS data and checks every block before any of it is used. `warn` gets a message
     /// about bytes that aren't read.
-    pub fn open(input: Input, library: Option<OsString>, warn: impl FnOnce(&str)) -> Result<Self> {
+    pub fn open(input: Input, warn: impl FnOnce(&str)) -> Result<Self> {
         let mut save = Self {
             len: input.len(),
             input,
             blocks: Vec::new(),
             window: Window::default(),
             zlib: Inflater::default(),
-            library,
-            oodle: None,
             replaced: 0,
             last_replaced: 0,
         };
@@ -187,16 +180,10 @@ impl Save {
                 .inflate(packed, out, size as usize)
                 .map_err(|reason| malformed!("zlib block at {at} {reason}"));
         }
-        let oodle = match (&self.oodle, &self.library) {
-            (Some(oodle), _) => oodle,
-            (None, Some(library)) => self.oodle.insert(Oodle::load(library)?),
-            (None, None) => {
-                return Err(malformed!(
-                    "the blocks are compressed with Oodle, pass --oodle with the library"
-                ));
-            }
-        };
-        oodle.decompress(packed, out, size as usize)
+        // A call with --oodle never gets here, since the Python version takes it.
+        Err(malformed!(
+            "the blocks are compressed with Oodle, pass --oodle with the library"
+        ))
     }
 
     /// Moves the window so that it has the bytes from `pos` to `end`.

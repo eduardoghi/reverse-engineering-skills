@@ -34,13 +34,6 @@ pub unsafe extern "system" fn OodleLZ_Decompress(
     memory_size: isize,
     thread_phase: i32,
 ) -> isize {
-    #[cfg(needs_another)]
-    {
-        unsafe extern "C" {
-            safe fn not_in_any_library() -> isize;
-        }
-        return not_in_any_library();
-    }
     let nulls = [window, callback, callback_data, memory];
     let numbers = [fuzz_safe, check_crc, verbosity, thread_phase];
     if nulls != [ptr::null(); 4] || numbers != [1, 0, 0, 3] || (window_size, memory_size) != (0, 0)
@@ -59,11 +52,6 @@ pub unsafe extern "system" fn OodleLZ_Decompress(
         b'=' => raw_size,
         b'-' => raw_size - 1,
         b'+' => raw_size + 1,
-        // Eight bytes too many, and the size that was asked for.
-        b'>' => {
-            unsafe { ptr::write_bytes(raw.offset(raw_size), 0, 8) };
-            raw_size
-        }
         _ => 0,
     }
 }
