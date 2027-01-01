@@ -4,6 +4,7 @@
 mod common;
 mod cursor;
 mod error;
+mod inflate;
 mod input;
 mod native;
 mod oodle;

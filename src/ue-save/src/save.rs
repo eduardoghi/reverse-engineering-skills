@@ -2,14 +2,9 @@
 
 use std::ffi::OsString;
 
-use miniz_oxide::inflate::TINFLStatus;
-use miniz_oxide::inflate::core::inflate_flags::{
-    TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
-};
-use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
-
 use crate::cursor::{Cursor, Data};
 use crate::error::{Error, Result, malformed};
+use crate::inflate::{Inflater, is_zlib};
 use crate::input::{Input, Window};
 use crate::oodle::Oodle;
 
@@ -32,10 +27,6 @@ const MAX_BLOCKS: usize = 1 << 20;
 /// again as it is read.
 const MAX_KEPT: u64 = 16 << 20;
 
-/// The room for a zlib block starts at this and doubles as the data comes, so that a size that the
-/// stream doesn't hold is never filled.
-const FIRST_ROOM: usize = LEGACY_BLOCK as usize;
-
 #[derive(Clone, Copy)]
 struct Block {
     /// Where it is in the file, and how many bytes it takes there.
@@ -53,7 +44,7 @@ pub struct Save {
     len: u64,
     /// Decompressed data.
     window: Window,
-    zlib: Box<DecompressorOxide>,
+    zlib: Inflater,
     library: Option<OsString>,
     oodle: Option<Oodle>,
     /// How many texts have UTF-16 that isn't valid, and where the last of them starts.
@@ -70,7 +61,7 @@ impl Save {
             input,
             blocks: Vec::new(),
             window: Window::default(),
-            zlib: Box::default(),
+            zlib: Inflater::default(),
             library,
             oodle: None,
             replaced: 0,
@@ -191,7 +182,10 @@ impl Save {
         let packed = self.input.bytes(at, packed as usize)?;
         let out = &mut self.window.data;
         if is_zlib(packed) {
-            return inflate(&mut self.zlib, packed, out, size as usize, at);
+            return self
+                .zlib
+                .inflate(packed, out, size as usize)
+                .map_err(|reason| malformed!("zlib block at {at} {reason}"));
         }
         let oodle = match (&self.oodle, &self.library) {
             (Some(oodle), _) => oodle,
@@ -255,110 +249,5 @@ impl Data for Save {
             self.last_replaced = at;
             self.replaced += 1;
         }
-    }
-}
-
-/// Whether `block` starts with a zlib header, deflate with a window of at most 32 KiB and the check
-/// bits that make the first two bytes a multiple of 31.
-fn is_zlib(block: &[u8]) -> bool {
-    let Some(&[method, flags]) = block.first_chunk() else {
-        return false;
-    };
-    method & 0x0F == 8 && method >> 4 <= 7 && u16::from_be_bytes([method, flags]) % 31 == 0
-}
-
-/// Adds to `out` the `size` bytes of the zlib stream in `block`, which has to end with its checksum
-/// right where the block ends.
-fn inflate(
-    zlib: &mut DecompressorOxide,
-    block: &[u8],
-    out: &mut Vec<u8>,
-    size: usize,
-    at: u64,
-) -> Result<()> {
-    let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-    zlib.init();
-    let start = out.len();
-    let (mut read, mut written, mut room) = (0, 0, size.min(FIRST_ROOM));
-    let status = loop {
-        out.resize(start + room, 0);
-        // A slice of its own, because a block can't refer to the data of the one before.
-        let (_, data) = out.split_at_mut(start);
-        let rest = block.get(read..).unwrap_or_default();
-        let (status, taken, added) = decompress(zlib, rest, data, written, flags);
-        read += taken;
-        written += added;
-        if status != TINFLStatus::HasMoreOutput || room == size {
-            break status;
-        }
-        let more = size.min(2 * room) - room;
-        // Not one byte further than the size of the block, which a Vec that grows by itself can pass
-        // by almost as much again.
-        out.reserve_exact(more);
-        room += more;
-    };
-    Err(match status {
-        TINFLStatus::Done if written == size && read == block.len() => return Ok(()),
-        TINFLStatus::Done | TINFLStatus::FailedCannotMakeProgress if written == size => {
-            malformed!("zlib block at {at} isn't one complete stream")
-        }
-        TINFLStatus::Done | TINFLStatus::FailedCannotMakeProgress | TINFLStatus::HasMoreOutput => {
-            malformed!("zlib block at {at} doesn't hold the {size} bytes the table gives")
-        }
-        TINFLStatus::Adler32Mismatch => malformed!("zlib block at {at} doesn't match its checksum"),
-        _ => malformed!("zlib block at {at} is corrupt"),
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use miniz_oxide::deflate::compress_to_vec_zlib;
-
-    use super::*;
-
-    /// Inflates a block after the data of another one, and gives the error and the room made for it.
-    fn read(packed: &[u8], size: usize) -> (Result<()>, Vec<u8>) {
-        let mut out = vec![1; 100];
-        let done = inflate(&mut Box::default(), packed, &mut out, size, 0);
-        (done, out.split_off(100))
-    }
-
-    #[test]
-    fn room_is_made_only_for_data_that_comes() {
-        for (held, room) in [(4, 128 << 10), ((128 << 10) + 1, 256 << 10)] {
-            let (done, out) = read(&compress_to_vec_zlib(&vec![7; held], 1), 64 << 20);
-            let error = done.unwrap_err();
-            assert!(matches!(&error, Error::Malformed(reason) if reason.contains("doesn't hold")));
-            assert_eq!(out.len(), room, "{held}");
-        }
-    }
-
-    #[test]
-    fn a_block_larger_than_the_first_room_is_read_whole() {
-        // Neither the data nor the stream repeats, so each step has to go on from where the last one
-        // stopped in both.
-        let mut state = 1u32;
-        let data: Vec<u8> = std::iter::repeat_with(|| {
-            state = state.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
-            (state >> 26) as u8
-        })
-        .take(1 << 20)
-        .collect();
-        let mut packed = compress_to_vec_zlib(&data, 1);
-        let (done, out) = read(&packed, data.len());
-        assert!(done.is_ok() && out == data);
-        for size in [data.len() - 1, data.len() + 1] {
-            assert!(read(&packed, size).0.is_err(), "{size}");
-        }
-        packed.push(0);
-        assert!(read(&packed, data.len()).0.is_err());
-    }
-
-    #[test]
-    fn a_block_takes_no_more_memory_than_its_size() {
-        let size = 3 * (128 << 10);
-        let (packed, mut out) = (compress_to_vec_zlib(&vec![7; size], 1), Vec::new());
-        inflate(&mut Box::default(), &packed, &mut out, size, 0).unwrap();
-        assert_eq!(out.capacity(), size);
     }
 }
