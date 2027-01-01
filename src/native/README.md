@@ -71,6 +71,7 @@ the tool, and its tests and lints need `--workspace`.
 ```toml
 [package.metadata.native]
 tests = ["test_ue_data.LocresTest"]   # modules, classes or tests, from tests/
+windows-tests = ["test_ue_data.Drives"]  # the ones that are only there on Windows
 systems = ["linux"]                   # when it doesn't run on every one of linux, windows and darwin
 inputs = ["bin/table.tsv"]            # files outside of the crate that it includes, from the root
 
@@ -114,8 +115,8 @@ message.
 ## Interruptions
 
 `extract` of `inno-unpack` and of `hsp-unpack` hears interruptions. It then ends with status 130, and the files that
-are complete stay. `inno-unpack` removes its temporary folder. `hsp-unpack` removes a new file that it was writing,
-and one that it was writing over stays cut. The other commands that write a file, such as `engine` of `inno-unpack`
+are complete stay. `inno-unpack` removes its temporary folder. `hsp-unpack` removes the file that it was writing, and
+one that it was to replace stays as it was. The other commands that write a file, such as `engine` of `inno-unpack`
 and `script --dump` of `hsp-unpack`, don't hear interruptions.
 
 When the caller ignores one of SIGINT, SIGTERM and SIGHUP on Linux, as `nohup` does, and another one comes while

@@ -1,8 +1,8 @@
 """Tests of what extract of hsp-unpack does to a folder that isn't empty.
 
-The classes that run the tool hold for the version in Rust too. src/hsp-unpack/Cargo.toml doesn't name this module
-among the tests of its executable, which has to behave the same first. StepCase and the classes made of it, Rules and
-WindowsRules run the code of the version in Python in this process, so they never tell anything about the executable.
+src/hsp-unpack/Cargo.toml names this module among the tests of the version in Rust, for the classes that run the tool.
+StepCase and the classes made of it, Rules and WindowsRules run the code of the version in Python in this process, so
+they never tell anything about the executable.
 """
 import contextlib
 import ctypes

@@ -108,10 +108,11 @@ def main():
     if args.test:
         differs = {name: reason for name, reason in differs.items()
                    if any(f"{name}.".startswith(f"{chosen}.") for chosen in args.test)}
+    named = tool.settings["tests"] + (tool.settings.get("windows-tests", []) if os.name == "nt" else [])
     with tempfile.TemporaryDirectory(prefix="native-suite-") as directory:
         place = Path(directory).resolve()
         calls = prepare(tool, executable.resolve(), place)
-        result, made = run(args.test or tool.settings["tests"], place / "tests", calls)
+        result, made = run(args.test or named, place / "tests", calls)
     found = verdict(result, made, differs)
     print(f"{tool.name}: {len(made)} tests, {sum(map(bool, made.values()))} of them ran the executable and "
           f"{len(differs)} listed as different", file=sys.stderr)
