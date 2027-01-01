@@ -35,6 +35,9 @@ output says where it stops and the exit status 2 says too. The status is also 2 
 prints and the code of the installer is packed or isn't a usual one, since how it reads its
 header and where its sections start can't be checked.
 
+What this keeps in memory depends on the header, of up to 64 MiB, and not on the size of the file. What isn't a regular file,
+such as a pipe, is read whole first.
+
 When its first header says that it is an uninstaller, the program starts by copying itself and
 running a command. No instruction has the two texts, which print before the instructions as
 CopyAndRunItself.
@@ -46,9 +49,11 @@ Everything in the file is treated as untrusted. Strings are escaped before print
 """
 import argparse
 import contextlib
+import io
 import lzma
 import os
 import re
+import stat
 import struct
 import sys
 import zlib
@@ -61,7 +66,13 @@ FIRST_HEADER = 28
 HEADER_ALIGN = 512
 FH_FLAGS_MASK = 15
 COMPRESSED_FLAG = 0x80000000
+# The longest header this tool unpacks. What it keeps in memory depends on the header and not on the size of the file.
 MAX_HEADER = 1 << 26
+# How much of the file is in memory at a time while the first header is looked for. Compressed data longer than twice the header
+# plus INPUT_ROOM only wastes time.
+CHUNK, INPUT_ROOM = 1 << 20, 1 << 16
+# How many characters of a text are apart from each other at a time while it is decoded or escaped.
+TEXT_PIECE = 1 << 12
 ENTRY_SIZE = 28
 PAGES_BLOCK, SECTIONS_BLOCK, ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK, COLORS_BLOCK = 0, 1, 2, 3, 4, 5
 # The colors of a control, where the installer keeps the brush that it makes for them (Ui.c).
@@ -109,6 +120,8 @@ MULTIPLY = re.compile(rb"(?=\x69[\xc0-\xff](..\0\0))", re.DOTALL)
 # NSIS_MAX_STRLEN of the official build with the shortest strings, in characters.
 SHORTEST_LIMIT = 1024
 LANGTABLE_TOP = 10
+# A LANGID has 16 bits, and makensis writes one table for each language.
+MAX_LANGUAGES = 1 << 16
 # Limits of this tool, which reads hostile files: what language strings add to one text, the
 # nesting of language strings, which also stops a loop, the characters it decodes in all, which
 # bounds the work on every text before it is grouped, escaped or kept, the characters it prints in
@@ -230,9 +243,17 @@ class Text(str):
         return value
 
 
-def escape(text):
-    """Keep strings from the file from reaching the terminal as control sequences."""
-    return "".join(char if char == "\\" or char.isprintable() else f"\\u{ord(char):04x}" for char in text)
+def escaped(text):
+    """The pieces of a text as it is printed, which keeps strings from the file from reaching the terminal as control
+    sequences."""
+    for start in range(0, len(text), TEXT_PIECE):
+        piece = text[start:start + TEXT_PIECE]
+        yield piece if piece.isprintable() else "".join(
+            char if char.isprintable() else f"\\u{ord(char):04x}" for char in piece)
+
+
+def escaped_length(text):
+    return len(text) if text.isprintable() else sum(map(len, escaped(text)))
 
 
 def lzma_stream(data, limit):
@@ -248,7 +269,8 @@ def lzma_stream(data, limit):
     decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[
         {"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": min(dictionary, max(limit, 4096))}])
     # The installer ignores the first byte of the range coder, which liblzma wants to be zero.
-    return decoder.decompress(b"\0" + data[6:], max_length=limit)
+    decoder.decompress(b"\0")
+    return decoder.decompress(memoryview(data)[6:], max_length=limit)
 
 
 def reads_its_output(data, limit):
@@ -278,10 +300,11 @@ def reads_its_output(data, limit):
     return False
 
 
-def unpack(method, data, limit, solid):
-    """The first bytes that data gives, all of them or an error."""
+def unpack(source, at, packed, limit, method, solid):
+    """The first bytes that a part of the file gives, all of them or an error."""
     if method == BZIP2:
         raise NsisError("the header is compressed with bzip2, which this doesn't read")
+    data = read_at(source, at, min(packed, INPUT_ROOM + 2 * limit))
     try:
         plain = lzma_stream(data, limit) if method == LZMA else zlib.decompressobj(-15).decompress(data, limit)
         if method == DEFLATE and solid and reads_its_output(data, limit):
@@ -294,41 +317,56 @@ def unpack(method, data, limit, solid):
     return plain
 
 
-def first_header(data):
-    """Offset of the first header the installer itself would use."""
-    for start in range(HEADER_ALIGN, len(data) - FIRST_HEADER + 1, HEADER_ALIGN):
-        if data[start + 4:start + 4 + len(MAGIC)] == MAGIC:
-            flags = struct.unpack_from("<I", data, start)[0]
-            if flags & ~FH_FLAGS_MASK == 0:
-                return start
-    pos = data.find(MAGIC, HEADER_ALIGN)
-    if pos >= 4:
-        if (pos - 4) % HEADER_ALIGN == 0:
-            raise NsisError(f"the NSIS header at {pos - 4:#x} has flags this doesn't know, "
-                            f"{struct.unpack_from('<I', data, pos - 4)[0]:#x}, so it isn't of an official build")
-        # Anything else, such as a header hidden in a resource, is never run.
-        raise NsisError(f"the only NSIS header, at {pos - 4:#x}, isn't at a multiple of {HEADER_ALIGN}, "
-                        "where the installer looks for it")
-    raise NsisError("no NSIS header found")
+def read_at(source, at, length):
+    """The bytes of the file from an offset on, fewer than length when it ends before."""
+    source.seek(at)
+    return source.read(length)
 
 
-def read_header(data, start, build):
+def first_header(source, total):
+    """The first header that the installer itself would use, with its offset."""
+    elsewhere = None
+    for base in range(HEADER_ALIGN, total, CHUNK):
+        chunk = read_at(source, base, CHUNK + FIRST_HEADER)
+        found = chunk.find(MAGIC)
+        if found < 0:
+            continue
+        for start in range(0, len(chunk) - FIRST_HEADER + 1, HEADER_ALIGN):
+            first = chunk[start:start + FIRST_HEADER]
+            if first[4:4 + len(MAGIC)] == MAGIC and struct.unpack_from("<I", first)[0] & ~FH_FLAGS_MASK == 0:
+                return base + start, first
+        if elsewhere is None:
+            elsewhere = base + found - 4
+    if elsewhere is None:
+        raise NsisError("no NSIS header found")
+    if elsewhere % HEADER_ALIGN == 0:
+        flags = struct.unpack("<I", read_at(source, elsewhere, 4))[0]
+        raise NsisError(f"the NSIS header at {elsewhere:#x} has flags this doesn't know, {flags:#x}, so it isn't of an official "
+                        "build")
+    # Anything else, such as a header hidden in a resource, is never run.
+    raise NsisError(f"the only NSIS header, at {elsewhere:#x}, isn't at a multiple of {HEADER_ALIGN}, "
+                    "where the installer looks for it")
+
+
+def read_header(source, start, total, first, build):
     """Return the header block, from a stored, a compressed or a solid installer."""
-    _, _, size, following = struct.unpack_from("<I16sII", data, start)
-    if following > len(data) - start:
+    size, following = struct.unpack_from("<II", first, 20)
+    if following > total - start:
         raise NsisError("the first header declares more data than the file holds, so the installer refuses it")
-    if not 0 < size <= MAX_HEADER:
+    if not size:
         raise NsisError("header size makes no sense")
-    body = data[start + FIRST_HEADER:]
+    if size > MAX_HEADER:
+        raise NsisError(f"the header has {size} bytes, more than the {MAX_HEADER} that this reads")
+    at = start + FIRST_HEADER
     if build.method:
-        return header_block(body, size, build.method, build.solid)
+        return header_block(source, at, total, size, build.method, build.solid)
     # Every way is tried, since the start of the data doesn't tell them apart. The first bytes of a solid LZMA stream,
     # 5d 00 00 80, also read as the compressed flag.
     readings = set()
     for method in (LZMA, DEFLATE):
         for solid in (True, False):
             with contextlib.suppress(NsisError):
-                readings.add(header_block(body, size, method, solid))
+                readings.add(header_block(source, at, total, size, method, solid))
     if len(readings) > 1:
         raise NsisError("the header reads in more than one way, and the code of the installer, which is packed or isn't the "
                         "usual one, doesn't say which one it uses, so this may be a decoy")
@@ -337,17 +375,17 @@ def read_header(data, start, build):
     return readings.pop()
 
 
-def header_block(body, size, method, solid):
+def header_block(source, at, end, size, method, solid):
     """The header at the start of the data of an installer with the code of this method."""
     if solid:
-        plain = unpack(method, body, size + 4, solid)
+        plain = unpack(source, at, end - at, size + 4, method, solid)
         inside, plain = struct.unpack_from("<I", plain)[0], plain[4:]
     else:
-        inside = struct.unpack_from("<I", body)[0] if len(body) >= 4 else 0
+        inside = int.from_bytes(read_at(source, at, 4), "little")
         packed = inside & ~COMPRESSED_FLAG
-        if inside & COMPRESSED_FLAG and packed <= len(body) - 4:
-            return unpack(method, body[4:4 + packed], size, solid)
-        plain = body[4:4 + size]
+        if inside & COMPRESSED_FLAG and packed <= end - at - 4:
+            return unpack(source, at + 4, packed, size, method, solid)
+        plain = read_at(source, at + 4, size)
     if inside != size or len(plain) < size:
         raise NsisError("the header is cut or isn't of the size that the first header declares, which no compiler writes")
     return plain
@@ -449,18 +487,16 @@ class Script:
         return max(starts) >= 0 and struct.unpack_from("<I", self.header, strings[0] - ENTRY_SIZE)[0] != RETURN
 
     def language_tables(self, offset, count):
-        """The LANGID and the string offsets of each language table, or none if they don't fit."""
-        if len(self.header) < LANGTABLE_SIZE_AT + 4:
+        """The LANGID of each language table and where its string offsets start, or none if they don't fit or there are
+        too many."""
+        if len(self.header) < LANGTABLE_SIZE_AT + 4 or count > MAX_LANGUAGES:
             return []
         size = struct.unpack_from("<I", self.header, LANGTABLE_SIZE_AT)[0]
         if size < LANGTABLE_TOP or (size - LANGTABLE_TOP) % 4 or offset + count * size > len(self.header):
             return []
-        tables = []
-        for index in range(count):
-            start = offset + index * size
-            strings = struct.unpack_from(f"<{(size - LANGTABLE_TOP) // 4}i", self.header, start + LANGTABLE_TOP)
-            tables.append((struct.unpack_from("<H", self.header, start)[0], strings))
-        return tables
+        self.language_strings = (size - LANGTABLE_TOP) // 4
+        return [(struct.unpack_from("<H", self.header, start)[0], start + LANGTABLE_TOP)
+                for start in range(offset, offset + count * size, size)]
 
     def string(self, offset, transform=None):
         """The text of a parameter, with variables spelled out and language strings resolved as the
@@ -520,9 +556,13 @@ class Script:
         pos = offset * 2
         if pos >= len(self.table):
             return ""
-        out = []
+        out, pieces = [], []
         high = False
         while pos + 2 <= len(self.table) and (not nested or budget[0] > 0):
+            if len(out) >= TEXT_PIECE:
+                # The last one can be half of a pair.
+                pieces.append("".join(out[:-1]))
+                del out[:-1]
             unit = struct.unpack_from("<H", self.table, pos)[0]
             pos += 2
             if unit == 0:
@@ -566,7 +606,7 @@ class Script:
             self.charge(len(out[-1]))
             if nested:
                 budget[0] -= len(out[-1])
-        return "".join(out)
+        return "".join([*pieces, *out])
 
     def charge(self, characters):
         """Count text lookups, decodes and characters against MAX_WORK."""
@@ -582,8 +622,10 @@ class Script:
         # counts against the limit, since that is what can repeat. A placeholder is work too, and
         # a text decoded below charges its own characters.
         placeholder = f"$LANG({index})"
-        strings = self.languages[language][1] if language is not None else ()
-        listed = index < len(strings) and 0 <= strings[index] * 2 < len(self.table)
+        offset = -1
+        if language is not None and index < self.language_strings:
+            offset = struct.unpack_from("<i", self.header, self.languages[language][1] + 4 * index)[0]
+        listed = 0 <= offset * 2 < len(self.table)
         self.hidden += language is not None and not listed
         # The installer repeats one that holds itself until its buffer is full, and then uses that text.
         stops = index in nested or len(nested) >= MAX_NESTING
@@ -591,7 +633,7 @@ class Script:
         if not listed or stops or budget[0] <= 0:
             self.charge(len(placeholder))
             return placeholder
-        return self.decode(strings[index], language, budget, nested + (index,))
+        return self.decode(offset, language, budget, nested + (index,))
 
     def action(self, entry, text=None, pushed=()):
         """The name of an instruction that touches the system and its texts, or None when it is
@@ -728,15 +770,17 @@ def main():
     args = parser.parse_args()
     try:
         with open(args.file, "rb") as source:
-            data = source.read()
-        start = first_header(data)
-        build = read_build(data[:min(start, MAX_STUB)])
-        if build.ansi:
-            raise NsisError("the code of this installer is of an ANSI build, only Unicode ones can be read")
-        if build.fork:
-            raise NsisError(FORK)
-        script = Script(read_header(data, start, build), build.logs, bool(data[start] & FH_FLAGS_UNINSTALL),
-                        build.loads_image)
+            # A pipe can't go back to what it already gave, and on Windows it says that it can.
+            source = source if stat.S_ISREG(os.fstat(source.fileno()).st_mode) else io.BytesIO(source.read())
+            total = source.seek(0, os.SEEK_END)
+            start, first = first_header(source, total)
+            build = read_build(read_at(source, 0, min(start, MAX_STUB)))
+            if build.ansi:
+                raise NsisError("the code of this installer is of an ANSI build, only Unicode ones can be read")
+            if build.fork:
+                raise NsisError(FORK)
+            header = read_header(source, start, total, first, build)
+        script = Script(header, build.logs, bool(first[0] & FH_FLAGS_UNINSTALL), build.loads_image)
         # Packed code doesn't tell the fork, but the texts do.
         if not build.method and any(code.start() % 2 == 0 for code in FORK_CODE.finditer(script.table)):
             raise NsisError(FORK)
@@ -751,13 +795,22 @@ def main():
     left = MAX_OUTPUT - STOP_ROOM
     stopped = None
 
-    def emit(line):
-        """Print a line while it fits in the output, or return False."""
+    def emit(line, texts=(), notes=""):
+        """Print a line, with texts of the file after it, while it fits in the output, or return False."""
         nonlocal left
-        if len(line) + 1 > left:
+        length = len(line) + len(notes) + 1
+        for text in texts:
+            length += 1 + escaped_length(text)
+            if length > left:
+                break
+        if length > left:
             return False
-        left -= len(line) + 1
-        print(line)
+        left -= length
+        sys.stdout.write(line)
+        for text in texts:
+            sys.stdout.write("\t")
+            sys.stdout.writelines(escaped(text))
+        print(notes)
         return True
 
     pushed = []
@@ -780,18 +833,18 @@ def main():
         counts[name.split(" ")[0]] += 1
         if stopped is not None:
             continue
-        # The length is known before anything is escaped, and escaping at most grows it sixfold.
+        # The length without the escapes is known before anything is escaped.
         if sum(len(text) + 1 for text in texts) + len(name) > left:
             stopped = (index, f"the actions reached the {MAX_OUTPUT} characters this tool prints")
             continue
-        lines = ["\t".join([name] + [escape(text) for text in Script.fields(texts, *keep)])]
+        notes = []
         for number, text in enumerate(texts, 1):
             known = getattr(text, "known", 0)
             if known > RUNTIME_STRLEN:
-                lines.append(f"  (parameter {number} has at least {known} characters, and the installer uses no more "
+                notes.append(f"\n  (parameter {number} has at least {known} characters, and the installer uses no more "
                              f"than its first {RUNTIME_STRLEN}, or {LARGE_RUNTIME_STRLEN} with the large-strings build "
                              "of NSIS)")
-        if not emit("\n".join(lines)):
+        if not emit(name, Script.fields(texts, *keep), "".join(notes)):
             stopped = (index, f"the actions reached the {MAX_OUTPUT} characters this tool prints")
     if stopped is not None:
         print(f"[output stopped before instruction {max(stopped[0], 0)} of {script.entries_count}, since {stopped[1]}, "
@@ -815,7 +868,7 @@ def main():
         emit("[Strings]")
         try:
             for offset, text in script.strings():
-                if len(text) + 12 > left or not emit(f"{offset}\t{escape(text)}"):
+                if len(text) + 12 > left or not emit(str(offset), [text]):
                     print(f"[the strings stop at {offset}, past the characters this tool prints]")
                     complete = False
                     break

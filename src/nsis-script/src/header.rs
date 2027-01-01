@@ -1,7 +1,7 @@
 //! Finds the header of an installer and unpacks it with the method that its code has, reading only what it needs of the file.
 
 use std::fs::File;
-use std::io::{self, BufRead, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 use crate::unpack;
 
@@ -33,6 +33,8 @@ pub const SECTION_CODE: usize = 12;
 pub const SECTION_NAME: usize = 24;
 /// How much of the file is in memory at a time while the first header is looked for.
 const CHUNK: usize = 1 << 20;
+/// How much of the compressed data is in memory at a time.
+const INPUT_BUFFER: usize = 1 << 16;
 /// How much of what comes before the first header is looked at. The code of the official builds is in the first MiB.
 const MAX_STUB: u64 = 1 << 24;
 /// The sections with the code and the texts of the installer in every build.
@@ -66,6 +68,11 @@ pub const FORK: &str =
 /// An error that says why the file isn't an installer this tool reads.
 pub fn refuse<T>(text: impl Into<String>) -> io::Result<T> {
     Err(io::Error::other(text.into()))
+}
+
+/// Whether an error is about the machine, such as a disk that fails or too little memory, and not about the file.
+fn is_of_the_system(error: &io::Error) -> bool {
+    error.raw_os_error().is_some() || error.kind() == io::ErrorKind::OutOfMemory
 }
 
 pub fn u16_at(data: &[u8], at: usize) -> Option<u16> {
@@ -162,8 +169,13 @@ pub fn read(file: &mut File) -> io::Result<(Vec<u8>, Build)> {
             "the first header declares more data than the file holds, so the installer refuses it",
         );
     }
-    if size == 0 || size > MAX_HEADER {
+    if size == 0 {
         return refuse("header size makes no sense");
+    }
+    if size > MAX_HEADER {
+        return refuse(format!(
+            "the header has {size} bytes, more than the {MAX_HEADER} that this reads"
+        ));
     }
     let header = read_header(file, start + FIRST_HEADER, total, size, &build)?;
     Ok((header, build))
@@ -235,7 +247,7 @@ fn read_header(
                     );
                 }
                 Ok(plain) => found = Some(plain),
-                Err(error) if error.raw_os_error().is_some() => return Err(error),
+                Err(error) if is_of_the_system(&error) => return Err(error),
                 Err(_) => {}
             }
         }
@@ -257,9 +269,10 @@ fn header_block(
 ) -> io::Result<Vec<u8>> {
     let length = size as usize;
     let (inside, plain) = if solid {
-        let mut whole = decode(file, at, end - at, length + 4, method, true)?;
-        let plain = whole.split_off(4);
-        (u32_at(&whole, 0).unwrap_or(0), plain)
+        let mut plain = decode(file, at, end - at, length + 4, method, true)?;
+        let inside = u32_at(&plain, 0).unwrap_or(0);
+        plain.drain(..4);
+        (inside, plain)
     } else {
         let inside = u32_at(&read_at(file, at, 4)?, 0).unwrap_or(0);
         let packed = u64::from(inside & !COMPRESSED_FLAG);
@@ -285,17 +298,23 @@ fn decode(
     method: Method,
     solid: bool,
 ) -> io::Result<Vec<u8>> {
-    let data = read_at(file, at, packed.min(INPUT_ROOM + 2 * length as u64))?;
+    file.seek(SeekFrom::Start(at))?;
+    let data = file.take(packed.min(INPUT_ROOM + 2 * length as u64));
     let plain = match method {
-        Method::Lzma => unpack::lzma(&data, length),
-        Method::Deflate => unpack::deflate(&data, length, solid),
+        Method::Lzma => unpack::lzma(data, length),
+        Method::Deflate => {
+            unpack::deflate(BufReader::with_capacity(INPUT_BUFFER, data), length, solid)
+        }
         Method::Bzip2 => {
             return refuse("the header is compressed with bzip2, which this doesn't read");
         }
     };
-    let unreadable =
-        "the header is corrupt, or only the installer can unpack it, so this may be a decoy";
-    plain.map_or_else(|| refuse(unreadable), Ok)
+    match plain {
+        Err(error) if !is_of_the_system(&error) => refuse(
+            "the header is corrupt, or only the installer can unpack it, so this may be a decoy",
+        ),
+        plain => plain,
+    }
 }
 
 /// What Windows loads of the sections that hold the code and the texts in every build. Anything else, such as the resources,
