@@ -1214,10 +1214,7 @@ pub(crate) fn call(
     }
     cx.changed += written.may.len() as u32;
     for one in &written.may {
-        let (from, to) = (
-            one.at.saturating_sub(3),
-            one.at.saturating_add(i32::from(one.size)),
-        );
+        let (from, to) = (one.at.saturating_sub(3), one.end);
         let near = below(from)..below(to);
         (cx.pay)(work(from) + work(to))?;
         state.rewrite(keys, near, &mut cx.pay, |index, old| {

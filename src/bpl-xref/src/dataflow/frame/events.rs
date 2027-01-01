@@ -60,6 +60,8 @@ pub(crate) enum Spot {
     At(i32),
     /// At one of two offsets, the lower one first.
     Either(i32, i32),
+    /// At any offset from the first one to before the second, by a callee.
+    Between(i32, i32),
     /// Through an address that the dataflow does not place in the frame.
     Through {
         /// The registers that make the address, none for a fixed one.
@@ -1007,7 +1009,11 @@ impl Reader<'_> {
                         Some((_, Put::Received(Base::Register(reg), 0))) => Written::Register(reg),
                         _ => Written::Changed,
                     };
-                    self.write(Spot::At(one.at), one.size, value, false, state, one.rests);
+                    let (spot, size) = match u8::try_from(i64::from(one.end) - i64::from(one.at)) {
+                        Ok(size) => (Spot::At(one.at), size),
+                        Err(_) => (Spot::Between(one.at, one.end), 0),
+                    };
+                    self.write(spot, size, value, false, state, one.rests);
                 }
                 if summary.stack == StackDelta::LinksFrame {
                     let sets = cx.arena.sets();

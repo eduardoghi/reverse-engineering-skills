@@ -147,7 +147,11 @@ pub(super) fn offsets(spot: Spot) -> impl Iterator<Item = i32> {
     let (first, second) = match spot {
         Spot::At(offset) => (Some(offset), None),
         Spot::Either(low, high) => (Some(low), Some(high)),
-        Spot::Through { .. } | Spot::Thread(_) | Spot::OtherSegment | Spot::Unknown => (None, None),
+        Spot::Between(..)
+        | Spot::Through { .. }
+        | Spot::Thread(_)
+        | Spot::OtherSegment
+        | Spot::Unknown => (None, None),
     };
     first.into_iter().chain(second)
 }
@@ -177,8 +181,8 @@ fn load<V: Values>(
             }
         }
         Spot::Unknown if shared => return values.class(Class::Own),
-        // Every other address in the memory left.
-        Spot::Through { .. } | Spot::Unknown => {}
+        // Every other address in the memory left. Nothing reads between two offsets.
+        Spot::Between(..) | Spot::Through { .. } | Spot::Unknown => {}
         // `gs:` may be the segment of all memory.
         Spot::OtherSegment => return values.class(Class::Own),
         Spot::Thread(at) => {

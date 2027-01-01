@@ -133,6 +133,9 @@ impl Step<'_> {
         };
         match spot {
             Spot::At(offset) => at(offset),
+            Spot::Between(start, end) => {
+                access.address >= self.entry(start) && access.address < self.entry(end)
+            }
             Spot::Either(low, high) => at(low) || at(high),
             Spot::Through {
                 regs,
@@ -296,7 +299,7 @@ impl Step<'_> {
                     Spot::Through { outside: true, .. } => seen.outside += 1,
                     Spot::Through { .. } => seen.through += 1,
                     Spot::Thread(_) => seen.thread += 1,
-                    Spot::OtherSegment | Spot::Unknown => {}
+                    Spot::Between(..) | Spot::OtherSegment | Spot::Unknown => {}
                 }
                 if let Spot::At(offset) = spot {
                     let mut here = accesses.iter().filter(|access| access.write == write);
@@ -547,6 +550,7 @@ fn touches(kind: EventKind, key: i32) -> bool {
     match kind {
         EventKind::Write { spot, size, .. } => match spot {
             Spot::At(offset) => over(offset, size),
+            Spot::Between(start, end) => i64::from(start) < i64::from(key) + 4 && key < end,
             // The dataflow does not know the two offsets.
             Spot::Either(..) => true,
             Spot::Through { outside, .. } => !outside,

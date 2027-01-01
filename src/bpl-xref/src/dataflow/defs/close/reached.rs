@@ -752,15 +752,15 @@ fn own_writes(
         site,
     };
     let has_index = mem.index != NO_REG;
+    // One that does not go by whole dwords may leave parts of the value in two.
+    let moved = MayWrite {
+        extent: Extent::Anywhere,
+        value: if mem.scale < 4 { Put::Made } else { value },
+        ..one
+    };
     match base_of(&Mem { bit: NO_REG, ..mem }) {
         None if mem.base != NO_REG => NONE,
-        None if has_index => [
-            Some(MayWrite {
-                extent: Extent::Anywhere,
-                ..one
-            }),
-            None,
-        ],
+        None if has_index => [Some(moved), None],
         None => [Some(one), None],
         Some(base) if !has_index => [
             Some(MayWrite {
@@ -789,8 +789,7 @@ fn own_writes(
             (None, None) => {
                 let any = |reg| MayWrite {
                     base: Base::Register(reg),
-                    extent: Extent::Anywhere,
-                    ..one
+                    ..moved
                 };
                 [Some(any(from)), (mem.scale == 1).then(|| any(mem.index))]
             }
@@ -2915,6 +2914,13 @@ impl Read<'_> {
                         let at = own.disp.wrapping_sub(name.disp);
                         own.any || name.any || at == 0 || at > 0 && at <= past
                     })
+                })
+            }
+            // It is over each dword from where it starts on, and a part of any other one.
+            (Extent::From, Hit::Same) if !store.names.made && place.cut_with(store) == Cut::No => {
+                !store.names.iter().any(|name| {
+                    let mut own = place.names.iter().filter(|own| own.path == name.path);
+                    own.any(|own| own.any || own.disp.wrapping_sub(name.disp) % 4 == 0)
                 })
             }
             _ => false,

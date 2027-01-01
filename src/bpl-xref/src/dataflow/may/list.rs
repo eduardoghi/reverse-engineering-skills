@@ -36,9 +36,32 @@ enum Root {
 /// A root and the distance from it.
 type Place = (Root, i32);
 
-/// A place that a write may be in, how much of what is from there on it may change, and whether it is
-/// one that every caller has.
-type Reach = (Place, Extent, bool);
+/// Where a write may be.
+#[derive(Clone, Copy, Debug)]
+struct Reach {
+    place: Place,
+    /// How much of what is from there on it may change.
+    extent: Extent,
+    /// The same in bytes, when the code tells them.
+    bytes: Option<u32>,
+    /// Whether the place is one that every caller has.
+    is_exact: bool,
+    /// Whether an index may take it to a part of a dword, and of the one after it.
+    is_apart: bool,
+}
+
+impl Reach {
+    /// By an address that no index moves.
+    fn plain(place: Place, bytes: Option<u32>, is_exact: bool) -> Self {
+        Self {
+            place,
+            extent: extent(bytes),
+            bytes,
+            is_exact,
+            is_apart: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stored {
@@ -137,6 +160,34 @@ fn limits(kind: Kind, sets: &Sets) -> Option<(u32, u32)> {
     (most <= i32::MAX as u32).then_some((least, most))
 }
 
+/// What is told of a write in `bytes`.
+fn extent(bytes: Option<u32>) -> Extent {
+    let bytes = bytes.and_then(|bytes| u8::try_from(bytes).ok());
+    bytes.map_or(Extent::From, Extent::Bytes)
+}
+
+/// Whether any two numbers that `kind` can be, `scale` times each, are a multiple of four apart.
+fn by_dwords(kind: Kind, scale: u8, sets: &Sets) -> bool {
+    // The bits of the number that say where in a dword it is.
+    let low = 4_u32.div_ceil(scale.into()) - 1;
+    match kind {
+        _ if low == 0 => true,
+        Kind::Const(_) => true,
+        Kind::Bits { mask, .. } => mask & low == low,
+        Kind::Set(set) => {
+            let mut atoms = sets.atoms(set).iter().map(|atom| match atom.kind() {
+                Kind::Const(number) => Some(number & low),
+                _ => None,
+            });
+            atoms
+                .next()
+                .flatten()
+                .is_some_and(|first| atoms.all(|one| one == Some(first)))
+        }
+        _ => false,
+    }
+}
+
 /// Where what the routine received put `kind`, or what a load gave.
 fn root_of(state: &State, near: &Near, reg: u8) -> Option<Place> {
     if usize::from(reg) >= GPRS {
@@ -218,7 +269,12 @@ impl Listing {
                 _ => Stored::Unknown,
             };
             let places = self.places(state, near, op, mem, sets);
-            for (place, extent, is_exact) in places.into_iter().flatten() {
+            for one in places.into_iter().flatten() {
+                let (place, extent, is_exact) = (one.place, one.extent, one.is_exact);
+                let value = match one.is_apart {
+                    true => Stored::Made,
+                    false => value,
+                };
                 self.events.push(Event {
                     block,
                     op: at,
@@ -250,44 +306,52 @@ impl Listing {
         let whole = match (mem.size, op) {
             (0, &Op::Generic { also, .. }) if also.step() != 0 => {
                 let most = limits(state.reg(ECX).kind(), sets).map(|(_, most)| most);
-                let bytes = most.and_then(|most| most.checked_mul(also.step().into()));
-                match bytes.map(u8::try_from) {
-                    Some(Ok(0)) => return [None; 2],
-                    Some(Ok(bytes)) => Extent::Bytes(bytes),
-                    _ => Extent::From,
-                }
+                most.and_then(|most| most.checked_mul(also.step().into()))
             }
-            (0, _) => Extent::From,
-            (size, _) => Extent::Bytes(size),
+            (0, _) => None,
+            (size, _) => Some(size.into()),
         };
+        if whole == Some(0) {
+            return [None; 2];
+        }
+        let plain = |place, is_exact| Reach::plain(place, whole, is_exact);
         let found = match transfer::address(state, mem, sets) {
             Some((Kind::Const(at), rests)) => {
                 let place = (Root::Given(Base::Fixed), at as i32);
-                [Some((place, whole, rests.is_subset(SHARED))), None]
+                [Some(plain(place, rests.is_subset(SHARED))), None]
             }
             Some((kind, rests)) if let Some(place) = given(kind) => {
-                [Some((place, whole, rests.is_subset(SHARED))), None]
+                [Some(plain(place, rests.is_subset(SHARED))), None]
             }
             _ => match self.moved {
                 Some(((root, disp), by)) if mem.base == EDI && mem.index == NO_REG => {
                     let disp = disp.wrapping_add_unsigned(mem.disp);
-                    let extent = match (whole, u8::try_from(2 * u64::from(by))) {
-                        (Extent::Bytes(size), Ok(more)) => size.checked_add(more),
-                        _ => None,
+                    let more = by.checked_mul(2);
+                    let bytes = whole
+                        .zip(more)
+                        .and_then(|(size, more)| size.checked_add(more));
+                    let extent = match extent(bytes) {
+                        Extent::Bytes(size) => Extent::Bytes(size),
+                        _ => Extent::Anywhere,
                     };
-                    let extent = extent.map_or(Extent::Anywhere, Extent::Bytes);
                     let start = (root, disp.saturating_sub_unsigned(by));
-                    [Some((start, extent, false)), None]
+                    let one = Reach {
+                        extent,
+                        bytes,
+                        ..plain(start, false)
+                    };
+                    [Some(one), None]
                 }
                 _ => indexed(state, near, mem, whole, sets),
             },
         };
         // Below the return address it is of the routine.
-        let is_own = |&((root, disp), extent, _): &Reach| {
+        let is_own = |one: &Reach| {
+            let (root, disp) = one.place;
             root == Root::Given(Base::Frame)
-                && match extent {
-                    Extent::Bytes(size) => disp.saturating_add(size.into()) <= 4,
-                    Extent::From | Extent::Anywhere => disp < 4,
+                && match one.bytes {
+                    Some(bytes) => i64::from(disp) + i64::from(bytes) <= 4,
+                    None => disp < 4,
                 }
         };
         found.map(|one| one.filter(|one| !is_own(one)))
@@ -543,34 +607,44 @@ fn stored(value: Value) -> Stored {
 
 /// The places of `mem` when a register of it has an address that the routine received or loaded, and
 /// what the other one adds is not known. Two such registers may each have the address.
-fn indexed(state: &State, near: &Near, mem: Mem, whole: Extent, sets: &Sets) -> [Option<Reach>; 2] {
+fn indexed(
+    state: &State,
+    near: &Near,
+    mem: Mem,
+    whole: Option<u32>,
+    sets: &Sets,
+) -> [Option<Reach>; 2] {
     let past = |(root, disp): Place, more: u32| (root, disp.wrapping_add_unsigned(more));
     let root = |reg: u8| root_of(state, near, reg).map(|place| past(place, mem.disp));
     if mem.index == NO_REG && mem.bit == NO_REG {
-        return [root(mem.base).map(|place| (place, whole, false)), None];
+        let plain = |place| Reach::plain(place, whole, false);
+        return [root(mem.base).map(plain), None];
     }
     let reach = |place: Option<Place>, index: u8, scale: u8| {
         let place = place?;
-        let ends = match usize::from(index) < GPRS {
-            true => limits(state.reg(index).kind(), sets),
-            false => Some((0, 0)),
+        let kind = match usize::from(index) < GPRS {
+            true => state.reg(index).kind(),
+            false => Kind::Const(0),
         };
-        let ends = ends
+        let is_apart = mem.bit == NO_REG && !by_dwords(kind, scale.max(1), sets);
+        let ends = limits(kind, sets)
             .filter(|_| mem.bit == NO_REG)
             .and_then(|(least, most)| {
                 let scaled = |one: u32| one.checked_mul(scale.max(1).into());
                 Some((scaled(least)?, scaled(most)?))
             });
         let Some((least, most)) = ends else {
-            return Some((place, Extent::Anywhere, false));
+            return Some(Reach {
+                extent: Extent::Anywhere,
+                is_apart,
+                ..Reach::plain(place, None, false)
+            });
         };
-        let more = u8::try_from(most - least);
-        let extent = match (whole, more) {
-            (Extent::Bytes(size), Ok(more)) => size.checked_add(more),
-            _ => None,
-        };
-        let extent = extent.map_or(Extent::From, Extent::Bytes);
-        Some((past(place, least), extent, false))
+        let bytes = whole.and_then(|size| size.checked_add(most - least));
+        Some(Reach {
+            is_apart,
+            ..Reach::plain(past(place, least), bytes, false)
+        })
     };
     let of_index = root(mem.index).filter(|_| mem.scale <= 1);
     [

@@ -458,6 +458,12 @@ impl<'a> Frame<'a> {
                 {
                     return LocalSite::Left(at.0 as u32, event.hypotheses.bits());
                 }
+                EventKind::Write {
+                    spot: Spot::Between(start, end),
+                    ..
+                } if i64::from(start) < i64::from(position) + 4 && position < end => {
+                    return LocalSite::Left(at.0 as u32, event.hypotheses.bits());
+                }
                 EventKind::Call { cut: Some(by), .. } => {
                     site = LocalSite::Cut(at.0 as u32, by);
                 }
@@ -589,7 +595,10 @@ impl Point<'_> {
                 Spot::Either(low, high) if covers(low, size) || covers(high, size) => {
                     Change::Define(0, own)
                 }
-                Spot::At(_) | Spot::Either(..) => Change::Keep(own),
+                Spot::Between(start, end) if i64::from(start) < at + 4 && position < end => {
+                    Change::Define(0, own)
+                }
+                Spot::At(_) | Spot::Either(..) | Spot::Between(..) => Change::Keep(own),
                 Spot::Through { .. } if pushed => keep(self.above(position), Change::Keep),
                 Spot::Through {
                     outside: true,

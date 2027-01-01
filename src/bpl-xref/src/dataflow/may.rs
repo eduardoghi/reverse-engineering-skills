@@ -92,13 +92,24 @@ pub(crate) enum Read {
 }
 
 impl MayWrite {
-    /// The end of the bytes that it is taken to change when its index is not known.
+    /// The end of the bytes that it may change from its base on.
     fn end(&self) -> i64 {
-        let size = match self.extent {
-            Extent::Bytes(size) => size,
-            Extent::From | Extent::Anywhere => DWORD,
-        };
-        i64::from(self.disp) + i64::from(size)
+        match self.extent {
+            Extent::Bytes(size) => i64::from(self.disp) + i64::from(size),
+            Extent::From | Extent::Anywhere => i64::MAX,
+        }
+    }
+
+    /// The end, from its base, of what it is taken to change in the frame of the caller. Past an
+    /// address that the caller gives, [`super::frame::exposure`] says how far one that left gets. By
+    /// the ESP of the routine the caller gave none.
+    fn told_end(&self) -> i64 {
+        match self.extent {
+            Extent::From | Extent::Anywhere if self.base != Base::Frame => {
+                (i64::from(self.disp) + i64::from(DWORD)).max(0)
+            }
+            _ => self.end(),
+        }
     }
 
     /// The order of a list, first by all but the instruction.
@@ -180,7 +191,8 @@ impl Writes {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Changed {
     pub at: i32,
-    pub size: u8,
+    /// Before which position it ends, [`i32::MAX`] for all from there on.
+    pub end: i32,
     /// What every path leaves there, when the caller has it.
     pub value: Option<(Value, Put)>,
     /// Whether what it puts there may be an address of the frame of the caller.
@@ -189,16 +201,11 @@ pub(crate) struct Changed {
     pub rests: HypothesisSet,
 }
 
-impl Changed {
-    fn end(&self) -> i32 {
-        self.at.saturating_add(self.size.into())
-    }
-}
-
 /// Adds to `out`, which has what the callee of `summary` leaves for certain, what the writes of
-/// `list` may change in the frame of the caller that calls it in `state`. An index that the code does
-/// not bound is taken to stay at the place where it starts. The writes by what is no address of the
-/// frame are passed over together, and the places have no value when one of those may be over them.
+/// `list` may change in the frame of the caller that calls it in `state`. A write whose end is not told
+/// may be anywhere from where it starts up to the address that the routine got. The writes by what is
+/// no address of the frame are passed over together, and the places have no value when one of those may
+/// be over them.
 pub(super) fn in_frame(
     state: &State,
     summary: &CallSummary,
@@ -259,19 +266,15 @@ pub(super) fn in_frame(
             let Some(at) = from.checked_add(write.disp) else {
                 continue;
             };
-            let size = match write.extent {
-                Extent::Bytes(size) => size,
-                Extent::From | Extent::Anywhere => DWORD,
-            };
             let mut one = Changed {
                 at,
-                size,
+                end: (i64::from(from) + write.told_end()).min(i32::MAX.into()) as i32,
                 value: None,
                 is_frame: !matches!(write.value, Put::Number(_)),
                 rests,
             };
             while told.next_if(|(_, end)| *end <= at).is_some() {}
-            let is_over = |(start, end): &&(i32, i32)| *start <= at && *end >= one.end();
+            let is_over = |(start, end): &&(i32, i32)| *start <= at && *end >= one.end;
             if is_left && told.peek().is_some_and(is_over) {
                 continue;
             }
@@ -292,9 +295,9 @@ pub(super) fn in_frame(
             may.push(one);
         }
     }
-    if !may.is_sorted_by_key(|one| (one.at, one.size)) {
+    if !may.is_sorted_by_key(|one| (one.at, one.end)) {
         pay(sort_work(may.len()))?;
-        may.sort_unstable_by_key(|one| (one.at, one.size));
+        may.sort_unstable_by_key(|one| (one.at, one.end));
     }
     if is_loose {
         may.iter_mut().for_each(|one| one.value = None);
@@ -313,31 +316,30 @@ fn apart(may: &mut Vec<Changed>, left: &Told) {
     for at in 0..may.len() {
         let one = may[at];
         while told.next_if(|(_, end)| *end <= one.at).is_some() {}
-        if told.peek().is_some_and(|(start, _)| *start < one.end()) {
+        if told.peek().is_some_and(|(start, _)| *start < one.end) {
             may[at].value = None;
         }
         if let Some(before) = before
-            && one.at < may[before].end()
+            && one.at < may[before].end
         {
             may[at].value = None;
             may[before].value = None;
         }
-        if before.is_none_or(|before| may[before].end() < one.end()) {
+        if before.is_none_or(|before| may[before].end < one.end) {
             before = Some(at);
         }
     }
     may.dedup_by(|one, last| {
-        let end = one.end().max(last.end());
-        let size = u8::try_from(end.saturating_sub(last.at));
+        let end = one.end.max(last.end);
+        // One that is longer than a size tells has no class of its own.
+        let is_told = end == last.end || u8::try_from(i64::from(end) - i64::from(last.at)).is_ok();
         let is_one = (one.value, last.value) == (None, None)
             && (one.is_frame, one.rests) == (last.is_frame, last.rests);
-        match size {
-            Ok(size) if is_one && one.at <= last.end() => {
-                last.size = size;
-                true
-            }
-            _ => false,
+        let is_joined = is_told && is_one && one.at <= last.end;
+        if is_joined {
+            last.end = end;
         }
+        is_joined
     });
 }
 

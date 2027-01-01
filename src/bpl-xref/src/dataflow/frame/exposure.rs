@@ -426,6 +426,9 @@ fn first_bits(count: usize) -> u64 {
 
 /// Whether `size` bytes at `spot` are over the dword at `offset`.
 fn over(spot: Spot, size: u8, offset: i32) -> bool {
+    if let Spot::Between(start, end) = spot {
+        return i64::from(start) < i64::from(offset) + 4 && offset < end;
+    }
     super::classes::offsets(spot).any(|at| {
         let from = i64::from(offset) - i64::from(at);
         from > -4 && from < i64::from(size)

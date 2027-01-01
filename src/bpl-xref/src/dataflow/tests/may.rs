@@ -122,6 +122,46 @@ fn a_write_is_told_by_what_the_routine_received() {
     one(few, (IN_EAX, None, 8), Extent::Bytes(16), EDX_THERE, false);
 }
 
+/// An index that may leave parts of the value in two dwords puts there what nobody knows, and one that
+/// goes past the bytes that a size tells has none.
+#[test]
+fn an_index_says_what_it_leaves_and_how_far() {
+    let put = |index: &[&[u8]], store: &[u8]| {
+        let [(IN_EAX, None, 8, extent, value, false)] = line(&[index, &[store]].concat())[..]
+        else {
+            panic!("{index:02x?}");
+        };
+        (extent, value)
+    };
+    // mov [eax+ecx*scale+8], edx
+    let [by_1, by_2, by_4] = [0x08, 0x48, 0x88].map(|sib| [0x89, 0x54, sib, 8]);
+    // and ecx, 3Fh; and ecx, 3Eh; and ecx, 3Ch; movzx ecx, cl
+    let [any, twos, fours] = [0x3f, 0x3e, 0x3c].map(|mask| [0x83, 0xe1, mask]);
+    let byte: &[u8] = &[0x0f, 0xb6, 0xc9];
+    assert_eq!(put(&[&any], &by_1), (Extent::Bytes(67), Put::Made));
+    assert_eq!(put(&[&any], &by_2), (Extent::Bytes(130), Put::Made));
+    assert_eq!(put(&[&twos], &by_1), (Extent::Bytes(66), Put::Made));
+    assert_eq!(put(&[&twos], &by_2), (Extent::Bytes(128), EDX_THERE));
+    assert_eq!(put(&[&fours], &by_1), (Extent::Bytes(64), EDX_THERE));
+    assert_eq!(put(&[byte], &by_1), (Extent::From, Put::Made));
+    assert_eq!(put(&[byte], &by_4), (Extent::From, EDX_THERE));
+    assert_eq!(put(&[], &by_2), (Extent::Anywhere, Put::Made));
+    assert_eq!(put(&[], &by_4), (Extent::Anywhere, EDX_THERE));
+}
+
+/// A write by an index in the frame of the routine is of its caller when it may get there.
+#[test]
+fn an_index_in_the_routine_may_get_to_its_caller() {
+    // and ecx, 7Fh; mov [esp+ecx*4+disp], edx
+    let from = |disp: i32| {
+        let store = [&[0x89, 0x94, 0x8c][..], &disp.to_le_bytes()].concat();
+        line(&[&[0x83, 0xe1, 0x7f], &store])
+    };
+    assert_eq!(from(-0x1fc), []);
+    let past = (Base::Frame, None, -0x1f8, Extent::From, EDX_THERE, false);
+    assert_eq!(from(-0x1f8), [past]);
+}
+
 /// The frame of the routine is not of who calls it, and a place of the image is only when it is known.
 #[test]
 fn a_write_in_the_routine_or_anywhere_in_the_image_is_not_told() {

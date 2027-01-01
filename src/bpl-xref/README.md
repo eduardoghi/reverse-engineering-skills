@@ -995,7 +995,9 @@ back by a load or a sum, or from a stack argument, which is not followed.
 Whether a write is in the place is told by where its address comes from. Each address has names,
 which are what it came from (an entry, a stack argument, a call, a fixed address or a load of one of
 these) with a displacement. Two addresses with one name are of one object, so a write with an index,
-a count or a displacement that is not known may be anywhere in it. A write by an address that the
+a count or a displacement that is not known may be anywhere in it. When such an index has a scale
+below four, or what is known of it in a routine called lets it stop inside a dword, the write may
+leave a part of its value there, which is no table and no object. A write by an address that the
 function only calculates may be anywhere, and so may one by an address that `movd` brings from
 another kind of register or that `movbe` makes of what it loads. One that a `mov` loads by a pointer
 to one place of the frame has the names of what the frame has there. So has one that a `push` and a
@@ -1254,8 +1256,14 @@ and may not return.
   leaves out the bytes at each end of a write that every path from it to the return, the ones of the
   exception handlers included, writes again for certain, for up to 64 places. It leaves out the
   write that puts back what a load read from the same place too, with the ones between the load and
-  it. An index is taken to stay within what its known bits allow, and one of no known bits at the
-  element where it starts. After a string instruction the next one is as far as the count tells, in
+  it. An index is taken to stay within what its known bits allow. A write by one of no known bits,
+  one that may change more than 255 bytes, and a repeated one whose count is not known may change
+  every position from where they start up to the address that the routine received. Past it they get
+  as far as anyone who has that address (see `upward-blocks` and `cleanup-bounds`). One by an index
+  that starts in the frame of the routine may change every position of the caller when what is known
+  of the index lets it get past the return address, and is taken to stay in the routine when nothing
+  is known of it, as a repeated one of an unknown count is. An index that does not go by whole dwords may leave parts of what is put in two of
+  them, so nothing is known of what is there. After a string instruction the next one is as far as the count tells, in
   either direction. A write by an address that the routine calculates in another way, one by ESP after
   it moved it in a loop, and what the routines that it calls write are not in the list, and leave the
   convention in the answer.
