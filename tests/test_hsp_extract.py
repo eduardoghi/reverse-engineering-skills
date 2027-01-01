@@ -476,6 +476,14 @@ class WindowsRules(unittest.TestCase):
         self.assertEqual((found.labels, found.auditable), ((label,), True))
         self.assertEqual((found.owner, found.group, found.access), (b"", b"", None))
 
+    def test_path_of_a_share_is_not_local(self):
+        for root, is_local in (("\\\\?\\C:\\out\\", True), ("\\\\?\\z:\\", True),
+                               ("\\\\?\\Volume{7e7c2b2a-0000-0000-0000-100000000000}\\out\\", True),
+                               ("\\\\?\\UNC\\server\\share\\", False), ("\\\\?\\UNC\\C:\\share\\", False),
+                               ("\\\\server\\share\\", False), ("C:\\out\\", False), ("", False)):
+            with self.subTest(root):
+                self.assertIs(hsp.is_local_root(root), is_local)
+
     def test_name_of_a_rename_is_laid_out_as_windows_reads_it(self):
         target = "\\\\?\\C:\\out\\\U0001F600.bin"
         info, size = hsp.rename_info(target, 3)
@@ -1846,6 +1854,21 @@ if os.name == "nt":
                     return hsp.INVALID_HANDLE
                 return api.CreateFileW(path, access, share, security, disposition, *rest)
 
+            def not_supported(*args):
+                ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
+                return 0
+
+            def unknown(*args):
+                """As Samba answers what it doesn't know of a file system."""
+                ctypes.set_last_error(1)  # ERROR_INVALID_FUNCTION
+                return 0
+
+            def denied(path, access, share, security, *rest):
+                if path.endswith(".audit"):
+                    ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
+                    return hsp.INVALID_HANDLE
+                return api.CreateFileW(path, access, share, security, *rest)
+
             def denied_but_made(path, access, share, security, disposition, *rest):
                 """As a share of Samba with access lists does."""
                 is_denied = security and path.endswith(".audit")
@@ -1857,7 +1880,10 @@ if os.name == "nt":
                 return made
 
             for reason, call in (("", {"GetKernelObjectSecurity": as_samba}), ("", {"GetKernelObjectSecurity": with_the_label}),
-                                 (" (", {"CreateFileW": no_label}), (" (", {"CreateFileW": denied_but_made})):
+                                 ("", {"GetKernelObjectSecurity": as_samba, "DeviceIoControl": unknown}),
+                                 ("", {"GetKernelObjectSecurity": not_supported, "DeviceIoControl": unknown}),
+                                 (" (", {"CreateFileW": no_label}), (" (", {"CreateFileW": denied_but_made}),
+                                 (" (", {"CreateFileW": denied})):
                 with self.subTest(call), self.calls(**call):
                     self.file.write_bytes(OLD)
                     before = self.security(self.file)
@@ -1871,6 +1897,57 @@ if os.name == "nt":
                     self.file.unlink()
                     code, _, err = self.inside()
                     self.assertEqual((code, self.file.read_bytes()), (0, NEW), err)
+
+        def test_udf_is_only_believed_on_a_volume_of_this_machine(self):
+            def as_udf(handle, code, *rest):
+                if code == hsp.FSCTL_QUERY_ON_DISK_VOLUME_INFO:
+                    return 1
+                ctypes.set_last_error(1)  # ERROR_INVALID_FUNCTION
+                return 0
+
+            def not_supported(*args):
+                ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
+                return 0
+
+            for is_local in (True, False):
+                with self.subTest(is_local=is_local), mock.patch.object(hsp, "is_local_root", return_value=is_local), \
+                        self.calls(DeviceIoControl=as_udf, GetKernelObjectSecurity=not_supported):
+                    self.file.write_bytes(OLD)
+                    code, _, err = self.inside()
+                    self.assertEqual((code, self.file.read_bytes()), (0, NEW) if is_local else (2, OLD), err)
+                    self.assert_no_leftover()
+
+        def test_name_of_the_question_that_is_denied_for_a_while_is_not_an_answer(self):
+            api, denied = hsp.windows_api(), []
+
+            def create(path, *rest):
+                if path.endswith(".audit") and len(denied) < 2:
+                    # Once for the file itself, and once for the look at whether it was left.
+                    denied.append(path)
+                    ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
+                    return hsp.INVALID_HANDLE
+                return api.CreateFileW(path, *rest)
+
+            self.file.write_bytes(OLD)
+            with self.calls(CreateFileW=create):
+                code, _, err = self.inside()
+            self.assertEqual((code, self.file.read_bytes(), len(denied)), (0, NEW, 2), err)
+            self.assert_no_leftover()
+
+        def test_file_of_the_question_has_to_be_in_the_folder(self):
+            self.file.write_bytes(OLD)
+            real = hsp.WindowsOutputFolder._check_in_folder
+
+            def check(folder, descriptor, shown):
+                if folder._final_path(folder._handle(descriptor)).endswith(".audit"):
+                    raise hsp.changed_meanwhile(shown)
+                return real(folder, descriptor, shown)
+
+            with mock.patch.object(hsp.WindowsOutputFolder, "_check_in_folder", check):
+                result = self.inside()
+            self.assert_refused(result)
+            self.assertEqual(self.file.read_bytes(), OLD)
+            self.assert_no_leftover()
 
         def test_folder_is_asked_once_whether_a_hidden_sacl_shows(self):
             api, asked = hsp.windows_api(), []
@@ -2154,6 +2231,16 @@ if os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
                 # diskpart can crash as it ends, with the disk already detached, so its status isn't looked at here.
                 subprocess.run(self.script(f'select vdisk file="{disk}"', "detach vdisk"), capture_output=True)
                 self.assertNotIn(f"{letter}:\\", os.listdrives())
+
+        def test_udf_has_no_audit_entries_to_lose(self):
+            with self.volume("udf") as folder:
+                file = folder / "b.bin"
+                for content in (None, OLD):
+                    if content:
+                        file.write_bytes(content)
+                    code, _, err = self.extract(target=folder)
+                    self.assertEqual((code, file.read_bytes()), (0, NEW), err)
+                self.assertEqual(os.listdir(folder), ["b.bin"])
 
         def test_fat_and_exfat_get_new_files_and_keep_what_they_hold_of_a_replaced_one(self):
             for kind in ("fat32", "exfat"):

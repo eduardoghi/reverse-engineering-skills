@@ -2215,7 +2215,7 @@ FILE_BASIC_INFO, FILE_RENAME_INFO, FILE_DISPOSITION_INFO, FILE_STREAM_INFO = 0, 
 FILE_ATTRIBUTE_TAG_INFO, FILE_RENAME_INFO_EX = 9, 22
 RENAME_REPLACE, RENAME_POSIX = 1, 2
 VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT = 0, 1, 2
-FSCTL_SET_COMPRESSION, FSCTL_FILESYSTEM_GET_STATISTICS = 0x9C040, 0x90060
+FSCTL_SET_COMPRESSION, FSCTL_FILESYSTEM_GET_STATISTICS, FSCTL_QUERY_ON_DISK_VOLUME_INFO = 0x9C040, 0x90060, 0x9013C
 FILE_SYSTEMS_WITHOUT_SACL = (2, 3)  # FILESYSTEM_STATISTICS_TYPE_FAT and _EXFAT, the first field of the statistics
 ERROR_INVALID_FUNCTION, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_NOT_SUPPORTED = 1, 5, 38, 50
 ERROR_FILE_EXISTS, ERROR_INVALID_PARAMETER, ERROR_INSUFFICIENT_BUFFER, ERROR_ALREADY_EXISTS = 80, 87, 122, 183
@@ -2396,7 +2396,14 @@ def may_be_audited(path, security):
 def audit_not_told(path, reason=""):
     """The refusal of a file that shows no SACL where one wouldn't be shown either."""
     return HspError(f"{escape(path)}: this folder doesn't tell whether the old one has audit entries{reason}, as a Samba "
-                    "server doesn't, and a new file can't keep them, so the old one stays. Extract into another folder")
+                    "server and some other file systems don't, and a new file can't keep them, so the old one stays. "
+                    "Extract into another folder")
+
+
+def is_local_root(root):
+    """Whether the final path of a folder is on a volume of this machine. Windows gives the one of a share as \\\\?\\UNC\\, also
+    when it has a letter, whatever its server says."""
+    return bool(re.match(r"\\\\\?\\(?:[a-z]:|volume\{[0-9a-f-]+\})\\", root, re.IGNORECASE))
 
 
 def parse_streams(data):
@@ -2662,7 +2669,7 @@ class WindowsOutputFolder:
                     denied += code == ERROR_ACCESS_DENIED
                     if code == ERROR_ACCESS_DENIED and denied < DENIED_TRIES:
                         continue  # the name can be of a file that was removed and is still open somewhere
-                    if code == ERROR_ACCESS_DENIED and given:
+                    if code == ERROR_ACCESS_DENIED and security:
                         raise not_created(shown, self.ctypes.WinError(code))
                     if code not in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
                         raise self._error(new.path, code)
@@ -2739,7 +2746,7 @@ class WindowsOutputFolder:
                 raise not_kept(shown, "access list", error) from error
             if security and security.auditable:
                 raise may_be_audited(shown, security)
-            self._check_absence(held, shown)
+            self._check_absence(held, security, shown)
             with self._prepared(shown, security, before.attributes) as new:
                 write_all(new.descriptor, data)
                 self._copy_streams(path, new, held, before, shown)
@@ -2758,10 +2765,11 @@ class WindowsOutputFolder:
                 if code:
                     raise self._error(path, code)
 
-    def _check_absence(self, held, shown):
+    def _check_absence(self, held, security, shown):
         """Refuse an old file that shows no SACL where that doesn't prove that it has none, as on a Samba server. What
         decides is a file of the folder that has a SACL for sure, with an integrity label, when all but the label is asked.
-        Whoever then gives an empty list gives one for audit entries too. It is asked once, since the folder is held."""
+        A descriptor has one list for the label and the audit entries (MS-DTYP, 2.4.6), so whoever then gives an empty one
+        is taken to give it for audit entries too. It is asked once, since the folder is held."""
         if self.is_told:
             return
         reason = ""
@@ -2771,17 +2779,29 @@ class WindowsOutputFolder:
             self.is_told = bool(found and found.auditable and not found.labels)
         except OSError as error:
             reason = f" ({error.strerror})"
+            if error.winerror == ERROR_ACCESS_DENIED:
+                # A folder can deny each file that is to have a descriptor, which has a message of its own.
+                with self._temporary(shown, security):
+                    pass
         if not self.is_told:
-            self.is_told = self._file_system(held) in FILE_SYSTEMS_WITHOUT_SACL
+            self.is_told = self._has_no_sacl(held)
         if not self.is_told:
             raise audit_not_told(shown, reason)
 
-    def _file_system(self, descriptor):
-        """The kind of file system that holds an open file, or None when that isn't told."""
+    def _has_no_sacl(self, descriptor):
+        """Whether an open file is on a file system that has no such thing, as FAT, exFAT or UDF."""
+        if self._ask_file_system(descriptor, FSCTL_FILESYSTEM_GET_STATISTICS) in FILE_SYSTEMS_WITHOUT_SACL:
+            return True
+        # Only UDF answers this one. On a share it would be the server that does, so it isn't asked there.
+        return (is_local_root(self.root)
+                and self._ask_file_system(descriptor, FSCTL_QUERY_ON_DISK_VOLUME_INFO) is not None)
+
+    def _ask_file_system(self, descriptor, code):
+        """The first word of what the file system of an open file answers, or None when it doesn't know the question."""
         found, returned = self.structures.Statistics(), self.ctypes.c_uint32()
-        if (self.api.DeviceIoControl(self._handle(descriptor), FSCTL_FILESYSTEM_GET_STATISTICS, None, 0, found,
-                                     self.ctypes.sizeof(found), self.ctypes.byref(returned), None)
-                or self.ctypes.get_last_error() == ERROR_MORE_DATA):  # of more processors, whose kind is the same
+        if (self.api.DeviceIoControl(self._handle(descriptor), code, None, 0, found, self.ctypes.sizeof(found),
+                                     self.ctypes.byref(returned), None)
+                or self.ctypes.get_last_error() == ERROR_MORE_DATA):  # the statistics of more processors
             return found[0]
         return None
 
@@ -3029,9 +3049,10 @@ file denies its change to the owner too, the empty new file first lets its owner
 it when it is a group, change the DACL for an instant, and who opens it then can still do that
 later. A file with a SACL is refused, since its entries, such as audit entries, can't be read
 without a privilege. That is also one with an integrity label, as in AppData\\LocalLow and each that
-a process of low integrity made, and one with the audit entries that the folder gives. Every file is
-refused in a folder that doesn't tell whether a file has a SACL, as on a Samba server, which an empty
-file of extract finds out. FAT and exFAT have none. Deleting such a file lets extract write it, but
+a process of low integrity made, and one with the audit entries that the folder gives. Every
+replacement is refused in a folder that doesn't tell whether a file has a SACL, as on a Samba server,
+which an empty file of extract finds out, while new files are still written there. FAT, exFAT and a
+UDF volume of this machine have none. Deleting such a file lets extract write it, but
 the new one only gets what the folder gives, which can open a restricted file to others, and the
 owner, DACL and named streams of the old one are gone. The extended attributes of NTFS, the object identifier, the
 short name and attributes such as archive, temporary, offline and pinned aren't kept or can change,
@@ -3057,7 +3078,8 @@ gives no final path, as on some RAM disks and network shares, is refused.
 
 A killed extraction, also by SIGTERM or SIGHUP, can leave a .hsp-unpack-*.part file where a file
 was being replaced, and for a new file too where the system has no file without a name. On Windows
-it has the owner and ACL that the old file had when the writing began, so it can be open to someone
+an empty .hsp-unpack-*.audit file can be left too, which can be deleted. There the .part file
+has the owner and ACL that the old file had when the writing began, so it can be open to someone
 who lost access after that. Nothing is flushed to the disk, so a power failure can still lose what
 was just written."""
 
