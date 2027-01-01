@@ -953,14 +953,8 @@ impl Read<'_> {
                 continue;
             };
             // Both ways can go to one block.
-            let mut targets = self.program.succs(last).iter();
-            if targets
-                .clone()
-                .filter(|succ| succ.target == to.target)
-                .count()
-                != 1
-                || targets.any(|succ| succ.exceptional)
-            {
+            let targets = self.program.succs(last).iter();
+            if targets.filter(|succ| succ.target == to.target).count() != 1 {
                 continue;
             }
             let write = MayWrite {
@@ -1566,10 +1560,7 @@ impl Read<'_> {
             None if mem.base == NO_REG && mem.index == NO_REG => Names::one(Root::Fixed, 0),
             None => return Ok(own),
         };
-        Ok(match own.all[0].path.root {
-            _ if from.made => own,
-            root => from.loaded(mem.disp as i32, root),
-        })
+        Ok(from.loaded(mem.disp as i32, own.all[0].path.root))
     }
 
     /// The names of a value that the states tell, none when they do not say where it comes from.
@@ -1956,7 +1947,7 @@ impl Read<'_> {
             let op = reaches.stores[at].op;
             // What the operation makes is not what it wrote through.
             turn = cross(&reaches.turns, turn, op, &mut way);
-            if way.names == 0 && !reaches.stores[at].names.made {
+            if way.names == 0 {
                 return Ok(());
             }
             // The writes of one operation are together.

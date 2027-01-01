@@ -16,7 +16,7 @@ const KEEP: Code<'static> = Bytes(&[0xb2, 0]);
 
 pub(super) type Part = Vec<Code<'static>>;
 
-fn size(part: &[Code<'_>]) -> u32 {
+pub(super) fn size(part: &[Code<'_>]) -> u32 {
     let each = part.iter().map(|code| match code {
         Bytes(bytes) | Site(bytes) => bytes.len() as u32,
         Address(..) | Call(_) | Jump(_) => 5,

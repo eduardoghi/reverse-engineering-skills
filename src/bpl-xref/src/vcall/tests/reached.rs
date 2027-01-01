@@ -2,6 +2,7 @@
 //!
 //! Each case that takes the answer away has a twin that keeps it.
 
+use super::changed::size;
 use super::typed::{Cells, Kind, Shapes, shapes};
 use super::*;
 
@@ -61,6 +62,14 @@ fn assert_kept(name: &str, is_field: bool, first: &dyn Fn(&Cells) -> Part) {
     let classes: &[usize] = if is_field { &[2] } else { &[0, 1] };
     let rows: Vec<_> = classes.iter().map(|&at| made.row(at)).collect();
     assert_eq!(seen.rows, rows, "{name}");
+}
+
+/// The object comes in EAX as what was in the field, a `TOther` here.
+fn assert_kept_as(class: usize, name: &str, first: &dyn Fn(&Cells) -> Part) {
+    let made = made(false, first);
+    let seen = made.answer(&VcallOptions::default());
+    assert_eq!((seen.level, seen.form), ("conditional", "object"), "{name}");
+    assert_eq!(seen.rows, [made.row(class)], "{name}");
 }
 
 /// `mov dword [eax], address`, in 6 bytes.
@@ -212,6 +221,104 @@ fn a_write_at_a_place_that_is_not_known_counts_by_where_its_address_comes_from()
     }
 }
 
+/// One register that is added has the object as well as the other one.
+#[test]
+fn an_index_can_be_the_object() {
+    for is_field in PLACES {
+        // mov dword [ecx+eax], 5
+        assert_gone("the index", is_field, &|_| {
+            vec![Bytes(&[0xc7, 0x04, 0x01, 5, 0, 0, 0])]
+        });
+        // mov dword [ecx+edx], 5
+        assert_kept("two others", is_field, &|_| {
+            vec![Bytes(&[0xc7, 0x04, 0x11, 5, 0, 0, 0])]
+        });
+    }
+    // add ecx, eax; mov ecx, [ecx+8]; mov dword [ecx], 5
+    assert_kept("what is at a sum", true, &|_| {
+        vec![Bytes(&[0x03, 0xc8, 0x8b, 0x49, 8, 0xc7, 0x01, 5, 0, 0, 0])]
+    });
+    // Eight times test edx, edx; je past; inc ecx. Then shl ecx, 2; mov dword [ecx], 5
+    assert_kept("too many values", false, &|_| {
+        let way = Bytes(&[0x85, 0xd2, 0x74, 1, 0x41]);
+        let store = Bytes(&[0xc1, 0xe1, 2, 0xc7, 0x01, 5, 0, 0, 0]);
+        [&[way; 8][..], &[store]].concat()
+    });
+}
+
+/// The object is in `[ebp-8]`, whose value the dataflow loses by the call. `stores` are before it.
+/// `put` is what the function does then by ECX, which has that value.
+fn lost(stores: &[Code<'static>], put: Code<'static>) -> Part {
+    // push ebx; push ebp; mov ebp, esp; add esp, -32; mov ebx, eax; mov [ebp-8], edx
+    let first = Bytes(&[
+        0x53, 0x55, 0x8b, 0xec, 0x83, 0xc4, 0xe0, 0x8b, 0xd8, 0x89, 0x55, 0xf8,
+    ]);
+    // lea edx, [ebp-4]; the call; mov ecx, [ebp-8]; the write; mov eax, ebx
+    let call = [Bytes(&[0x8d, 0x55, 0xfc]), UNKNOWN_CALL];
+    let store = [Bytes(&[0x8b, 0x4d, 0xf8]), put];
+    let last = Bytes(&[0x8b, 0xc3, 0x8b, 0xe5, 0x5d, 0x5b]);
+    [&[first][..], stores, &call, &store, &[last]].concat()
+}
+
+/// `mov [ecx+8], ebx`, which puts the object in its own field, and `mov dword [ecx+8], 0`.
+const ITSELF: Code<'static> = Bytes(&[0x89, 0x59, 8]);
+const NO_OBJECT: Code<'static> = Bytes(&[0xc7, 0x41, 8, 0, 0, 0, 0]);
+
+/// What the function put there by EBP can be there still.
+#[test]
+fn a_place_of_the_frame_that_was_lost_can_have_what_was_stored_there() {
+    // mov [ebp-8], eax, or edx, or al, and test edx, edx; je to what comes next
+    let [object, other, part] = [[0x89, 0x45], [0x89, 0x55], [0x88, 0x45]];
+    let store = |[op, reg]: [u8; 2]| Bytes(vec![op, reg, 0xf8].leak());
+    const NEXT: Code<'static> = Bytes(&[0x85, 0xd2, 0x74, 0]);
+    let gone: [(&str, Part); 3] = [
+        ("the object", vec![store(object)]),
+        ("in a block before", vec![store(object), NEXT]),
+        (
+            "on one way",
+            vec![Bytes(&[0x85, 0xd2, 0x74, 3]), store(object)],
+        ),
+    ];
+    for (name, stores) in gone {
+        assert_gone(name, true, &|_| lost(&stores, ITSELF));
+        assert_kept(name, true, &|_| lost(&stores, NO_OBJECT));
+    }
+    let kept: [(&str, Part); 5] = [
+        ("another", vec![]),
+        ("another after it", vec![store(object), store(other)]),
+        ("in the next block", vec![store(object), NEXT, store(other)]),
+        ("both before", vec![store(object), store(other), NEXT]),
+        ("a part of it", vec![store(part)]),
+    ];
+    for (name, stores) in kept {
+        assert_kept(name, true, &|_| lost(&stores, ITSELF));
+    }
+}
+
+/// What a loop puts there after the load is there in the next turn.
+#[test]
+fn a_loop_can_have_what_it_stores_after_the_load() {
+    let turns = |store: &'static [u8]| {
+        // push ebx; push esi; push ebp; mov ebp, esp; add esp, -32; mov ebx, eax; mov esi, edx;
+        // mov [ebp-8], edx
+        let first = Bytes(&[
+            0x53, 0x56, 0x55, 0x8b, 0xec, 0x83, 0xc4, 0xe0, 0x8b, 0xd8, 0x8b, 0xf2, 0x89, 0x55,
+            0xf8,
+        ]);
+        let call = [Bytes(&[0x8d, 0x55, 0xfc]), UNKNOWN_CALL];
+        let put = [Bytes(&[0x8b, 0x4d, 0xf8]), ITSELF];
+        let back = (size(&call) + size(&put) + 3 + 3) as u8;
+        // dec esi; jne to the lea
+        let again = Bytes(vec![0x4e, 0x75, back.wrapping_neg()].leak());
+        // mov eax, ebx; mov esp, ebp; pop ebp; pop esi; pop ebx
+        let last = Bytes(&[0x8b, 0xc3, 0x8b, 0xe5, 0x5d, 0x5e, 0x5b]);
+        [&[first][..], &call, &put, &[Bytes(store), again, last]].concat()
+    };
+    // mov [ebp-8], ebx, or esi
+    assert_gone("the object", true, &|_| turns(&[0x89, 0x5d, 0xf8]));
+    assert_kept("another", true, &|_| turns(&[0x89, 0x75, 0xf8]));
+}
+
 /// What comes after the write does not bring the answer back, but a certain write there does.
 #[test]
 fn a_certain_write_on_every_path_brings_the_answer_back() {
@@ -237,18 +344,173 @@ fn a_certain_write_on_every_path_brings_the_answer_back() {
     });
 }
 
+/// A write is certain by the value of its register, or by a name of the object that does not go
+/// through memory.
+#[test]
+fn what_makes_a_write_certain() {
+    let put = |reg: u8, table: u32| [Bytes(&[0xc7]), Address(reg, table)];
+    // mov ecx, [eax+8]; mov [ecx], another; mov [ecx], its own; test edx, edx; je to the next
+    // one; mov eax, ecx
+    assert_kept_as(2, "one value in two blocks", &|cells| {
+        let last = Bytes(&[0x85, 0xd2, 0x74, 0, 0x8b, 0xc1]);
+        let puts = [put(1, cells.vmts[0]), put(1, cells.vmts[2])].concat();
+        [&[Bytes(&[0x8b, 0x48, 8])][..], &puts, &[last]].concat()
+    });
+    // mov ecx, eax; mov eax, [ecx+8]; test edx, edx; je over mov eax, [ecx+8]; and the two
+    assert_kept_as(2, "the same values in a block", &|cells| {
+        let first = Bytes(&[
+            0x8b, 0xc8, 0x8b, 0x41, 8, 0x85, 0xd2, 0x74, 3, 0x8b, 0x41, 8,
+        ]);
+        let puts = [put(0, cells.vmts[0]), put(0, cells.vmts[2])].concat();
+        [&[first][..], &puts].concat()
+    });
+    // push ebx; mov ecx, [eax+8]; mov [eax+8], edx; mov ebx, [eax+8]; mov [ebx], another;
+    // mov [ecx], its own; pop ebx. The field has another object by then.
+    assert_taken("what the field had", true, 10, &|cells| {
+        let first = Bytes(&[0x53, 0x8b, 0x48, 8, 0x89, 0x50, 8, 0x8b, 0x58, 8]);
+        let puts = [put(3, cells.vmts[0]), put(1, cells.vmts[2])].concat();
+        [&[first][..], &puts, &[Bytes(&[0x5b])]].concat()
+    });
+    // mov [eax], another; push ebx; mov ebx, eax; mov ecx, its own; cmpxchg [ebx], ecx; mov eax,
+    // ebx; pop ebx
+    assert_taken("one that may not happen", false, 0, &|cells| {
+        let change = [
+            Bytes(&[0x53, 0x8b, 0xd8]),
+            Address(0xb9, cells.vmts[0]),
+            Bytes(&[0x0f, 0xb1, 0x0b, 0x8b, 0xc3, 0x5b]),
+        ];
+        [&put(0, cells.vmts[2])[..], &change].concat()
+    });
+    // push ebx; mov ebx, eax; test edx, edx; je over mov dword [ebx], another; call [ecx]; mov
+    // dword [ebx], its own; mov eax, ebx; pop ebx
+    assert_kept("one after a call", false, &|cells| {
+        let first = Bytes(&[0x53, 0x8b, 0xd8, 0x85, 0xd2, 0x74, 6]);
+        let puts = [put(3, cells.vmts[2]), put(3, cells.vmts[0])];
+        let last = Bytes(&[0x8b, 0xc3, 0x5b]);
+        [&[first][..], &puts[0], &[UNKNOWN_CALL], &puts[1], &[last]].concat()
+    });
+}
+
+/// A register that gets another object in each turn of a loop has the one of the last turn.
+#[test]
+fn a_write_to_the_object_of_another_turn_counts_by_how_it_was_named() {
+    // push ebx; push esi; mov esi, eax; the start of a turn, mov ebx, [esi+8]; test edx, edx;
+    // je out; mov ecx, [esi+8]; mov [ecx], another; mov [ebx], its own; jmp to the start; out,
+    // mov eax, ebx; pop esi; pop ebx
+    assert_taken("by what the field had", false, 14, &|cells| {
+        let first = Bytes(&[
+            0x53, 0x56, 0x8b, 0xf0, 0x8b, 0x5e, 8, 0x85, 0xd2, 0x74, 17, 0x8b, 0x4e, 8, 0xc7,
+        ]);
+        let puts = [Address(1, cells.vmts[0]), Bytes(&[0xc7])];
+        let last = [Address(3, cells.vmts[2]), Bytes(&[0xeb, 0xe8])];
+        let out = Bytes(&[0x8b, 0xc3, 0x5e, 0x5b]);
+        [&[first][..], &puts, &last, &[out]].concat()
+    });
+}
+
+/// A new object of each turn of a loop is not the one of the turn before.
+#[test]
+fn what_is_written_before_the_object_is_made_is_in_another_one() {
+    let turns = |is_before: bool| {
+        let made = shapes(Kind::default(), |cells| {
+            let new = [
+                Bytes(&[0xb2, 1]),
+                Address(0xa1, cells.square),
+                Call(cells.create),
+            ];
+            let put = [Bytes(&[0xc7]), Address(0, cells.vmts[2])];
+            // push ebx; mov ebx, edx; the start of a turn, the new one; dec ebx; je out; the
+            // write; jmp to the start; out, pop ebx. Or the write before the dec.
+            let first = Bytes(&[0x53, 0x8b, 0xda]);
+            let back = 0u8.wrapping_sub(size(&new) as u8 + 3 + 6 + 2);
+            let (out, again) = (Bytes(&[0x4b, 0x74, 8]), Bytes(vec![0xeb, back].leak()));
+            let ways = match is_before {
+                true => vec![out, put[0], put[1], again],
+                false => vec![out, Bytes(&[0x90; 6]), again, put[0], put[1]],
+            };
+            let last = [TABLE, BY_EDX, Bytes(&[0x5b]), RET];
+            [&[first][..], &new, &ways, &last].concat()
+        });
+        made.answer(&VcallOptions::default()).level
+    };
+    assert_eq!([true, false].map(turns), ["conditional", "candidate"]);
+}
+
+/// A routine that leaves eight bytes that are not known can have put an object in the field.
+#[test]
+fn a_part_of_what_a_routine_leaves_can_be_the_object() {
+    let made = |routine: &'static [u8]| {
+        super::changed::made(&|_| {
+            // push ebx; mov ebx, eax; the call; mov eax, ebx; mov eax, [eax+8]; the other call
+            let last = vec![Bytes(&[0x8b, 0xc3]), FIELD, TABLE, BY_EDX, Bytes(&[0x5b])];
+            [vec![Bytes(&[0x53, 0x8b, 0xd8])], vec![Bytes(routine)], last]
+        })
+    };
+    let level = |routine| made(routine).answer(&VcallOptions::default()).level;
+    // fistp qword [eax+4], or mov byte [eax+9], 5; ret
+    assert_eq!(level(&[0xdf, 0x78, 4, 0xc3]), "conditional");
+    assert_eq!(level(&[0xc6, 0x40, 9, 5, 0xc3]), "candidate");
+}
+
+/// What the function takes from the place and puts back is what the place had.
+#[test]
+fn a_value_put_back_is_the_one_from_before() {
+    // mov ecx, [ecx]; mov [eax], ecx
+    assert_taken("of another object", false, 2, &|_| {
+        vec![Bytes(&[0x8b, 0x09, 0x89, 0x08])]
+    });
+    // The maybe, mov [eax], another; push ebx; push esi; mov ebx, eax; mov esi, [eax]; call [ecx];
+    // mov [ebx], esi; mov eax, ebx; pop esi; pop ebx
+    assert_gone("kept over a call", false, &|cells| {
+        let first = Bytes(&[0x53, 0x56, 0x8b, 0xd8, 0x8b, 0x30]);
+        let last = Bytes(&[0x89, 0x33, 0x8b, 0xc3, 0x5e, 0x5b]);
+        let put = [&[MAYBE][..], &put(cells.vmts[2])].concat();
+        [&put[..], &[first, UNKNOWN_CALL, last]].concat()
+    });
+    // mov ecx, address - 4; add ecx, 4; mov [eax], ecx
+    let sum = |address: u32| {
+        let last = Bytes(&[0x83, 0xc1, 4, 0x89, 0x08]);
+        vec![Address(0xb9, address.wrapping_sub(4)), last]
+    };
+    assert_kept("its own by a sum", false, &|cells| sum(cells.vmts[0]));
+    assert_gone("another by a sum", false, &|cells| sum(cells.vmts[2]));
+    // lea ecx, [edx+4]; push ecx; pop ecx; mov [eax+8], ecx
+    assert_gone("a part of what was received", true, &|_| {
+        vec![Bytes(&[0x8d, 0x4a, 4, 0x51, 0x59, 0x89, 0x48, 8])]
+    });
+    // push edx; pop ecx; mov [eax+8], ecx
+    assert_kept("what was received", true, &|_| {
+        vec![Bytes(&[0x52, 0x59, 0x89, 0x48, 8])]
+    });
+}
+
+/// A push is a write in the object where ESP has its address.
+#[test]
+fn a_push_on_one_path_can_be_in_the_object() {
+    // test edx, edx; je over mov ecx, esp; lea esp, [eax+4]; push address; mov esp, ecx
+    let push = |cells: &Cells, class: usize| {
+        let first = Bytes(&[0x85, 0xd2, 0x74, 12, 0x8b, 0xcc, 0x8d, 0x60, 4]);
+        vec![
+            first,
+            Address(0x68, cells.vmts[class]),
+            Bytes(&[0x8b, 0xe1]),
+        ]
+    };
+    assert_taken("another", false, 9, &|cells| push(cells, 2));
+    assert_kept("its own", false, &|cells| push(cells, 0));
+}
+
+/// `cmp dword [eax], address`, and a jump over the next `past` bytes.
+fn test(cells: &Cells, class: usize, jump: u8, past: u8) -> Part {
+    let jump = Bytes(vec![jump, past].leak());
+    vec![Bytes(&[0x81]), Address(0x38, cells.vmts[class]), jump]
+}
+
 /// The jump goes past the call.
 #[test]
 fn a_test_of_the_table_says_what_the_object_has() {
-    // cmp dword [eax], address; jne past the call
-    let test = |cells: &Cells, class: usize, jump: u8| -> Part {
-        let jump: &'static [u8] = vec![jump, 5].leak();
-        vec![
-            Bytes(&[0x81]),
-            Address(0x38, cells.vmts[class]),
-            Bytes(jump),
-        ]
-    };
+    // jne past the call
+    let test = |cells: &Cells, class: usize, jump: u8| test(cells, class, jump, 5);
     const JNE: u8 = 0x75;
     assert_taken("another", false, 0, &|cells| test(cells, 2, JNE));
     assert_kept("its own", false, &|cells| test(cells, 0, JNE));
@@ -266,6 +528,51 @@ fn a_test_of_the_table_says_what_the_object_has() {
             last,
         ]
     });
+}
+
+/// The flags of the jump have to be the ones of the comparison, and the number a fixed one.
+#[test]
+fn a_jump_by_anything_else_says_nothing_of_the_table() {
+    // cmp dword [eax], address; inc ecx; jne past the call
+    assert_kept("other flags", false, &|cells| {
+        let last = Bytes(&[0x41, 0x75, 5]);
+        vec![Bytes(&[0x81]), Address(0x38, cells.vmts[2]), last]
+    });
+    // cmp dword [eax], 0; jne past the call
+    assert_kept("no address", false, &|_| {
+        vec![Bytes(&[0x83, 0x38, 0, 0x75, 5])]
+    });
+    // cmp dword [eax], address; jne to what comes next
+    assert_kept("the same place by both ways", false, &|cells| {
+        test(cells, 2, 0x75, 0)
+    });
+    // mov ecx, [eax]; xor ecx, address; test the register with itself; jne past the call
+    let changed = |test: &'static [u8]| {
+        move |cells: &Cells| {
+            let first = Bytes(&[0x8b, 0x08, 0x81]);
+            vec![first, Address(0xf1, cells.vmts[2]), Bytes(test)]
+        }
+    };
+    assert_taken(
+        "zero when equal",
+        false,
+        2,
+        &changed(&[0x85, 0xc9, 0x75, 5]),
+    );
+    assert_kept("another zero", false, &changed(&[0x85, 0xd2, 0x75, 5]));
+    // mov ecx, [cell]; cmp [eax], ecx; jne past the call
+    let cell = |place: u32| {
+        let compare = Bytes(&[0x39, 0x08, 0x75, 5]);
+        vec![Bytes(&[0x8b]), Address(0x0d, place), compare]
+    };
+    assert_taken("a fixed cell", false, 6, &|cells| cell(cells.other));
+    // The same cell, in a section that the program can write.
+    let (seen, _) = made(false, &|cells| cell(cells.other)).with(|_, file| {
+        let pe = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+        let sections = pe + 24 + usize::from(file[pe + 20]);
+        file[sections + 39] |= 0x80;
+    });
+    assert_eq!((seen.level, seen.form), ("conditional", "object"));
 }
 
 /// The object of the file may be the one that the function received or the one of its field.
@@ -289,6 +596,22 @@ fn an_object_of_the_file_with_another_table_may_be_the_one_of_the_answer() {
             change(cells, other, other)
         });
     }
+    // The write has the address in it and a value that is not known, mov [object], ecx.
+    let received = |cells: &Cells, class: usize| {
+        let object = Address(0, cells.vmts[class]);
+        let store = [Bytes(&[0x89]), Address(0x0d, cells.start + 3)];
+        [&[Bytes(&[0xeb, 5]), object][..], &store].concat()
+    };
+    assert_taken("one not known", false, 7, &|cells| received(cells, 0));
+    assert_kept("one not known in another", false, &|cells| {
+        received(cells, 2)
+    });
+    // mov ecx, object-16; mov [ecx+16], edx
+    assert_taken("past a register", false, 12, &|cells| {
+        let object = Address(0, cells.vmts[0]);
+        let near = Address(0xb9, (cells.start + 3).wrapping_sub(16));
+        vec![Bytes(&[0xeb, 5]), object, near, Bytes(&[0x89, 0x51, 16])]
+    });
     // The field of an object of the file, 8 bytes past its table.
     let field = |cells: &Cells, class: usize| {
         let object = [Address(0, cells.vmts[class]), Bytes(&[0; 8])];
