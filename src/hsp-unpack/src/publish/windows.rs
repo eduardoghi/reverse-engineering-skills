@@ -11,7 +11,9 @@
 //!
 //! The audit entries take a privilege to read and to give, which isn't asked for. Without it, NTFS, ReFS
 //! and a share of Windows still tell that a file has a list for them. An old file with one is left as it
-//! was, since a new one only gets the audit entries of the folder. Samba doesn't tell.
+//! was, since a new one only gets the audit entries of the folder. Samba doesn't tell, so an old file
+//! without one is only replaced where a file that has one for sure shows it, or on FAT and exFAT, which
+//! have none.
 //!
 //! The temporary file stays open and shared with nobody until it has its name, and it is renamed and
 //! removed by its handle. So nobody opens it before it is in place, and no other file is taken for
@@ -32,7 +34,8 @@ use std::path::{Path, PathBuf};
 
 use win_security::{
     Identity, Over, Security, compress, create_new, discard, give_access, has_no_security,
-    identity, is_not_supported, rename, security, set_attributes, streams,
+    identity, is_not_supported, is_on_fat, rename, security, set_attributes, streams,
+    tells_of_hidden_entries,
 };
 
 use super::{changed, create_free, not_kept};
@@ -63,6 +66,8 @@ pub struct Folder {
     _guard: File,
     /// DIR and the folders above it.
     _held: Vec<File>,
+    /// Whether a file of DIR that shows no list for audit entries is known to have none.
+    is_told: Cell<bool>,
 }
 
 /// The regular file that is replaced.
@@ -110,6 +115,7 @@ impl Folder {
             path,
             _guard: guard,
             _held: held,
+            is_told: Cell::new(false),
         })
     }
 
@@ -165,6 +171,9 @@ impl Folder {
     /// Creates a temporary file. One that is for the place of `old` has its access from the start.
     pub fn create(&self, name: &str, old: Option<&Old>) -> io::Result<(File, Made)> {
         let path = self.path.join(name);
+        if let Some(old) = old {
+            self.check_absence(&path, old)?;
+        }
         let security = old.and_then(|old| old.security.as_ref());
         let attributes = old.map_or(0, |old| old.found.attributes & KEPT_ATTRIBUTES);
         let mut file = create_temporary(&path, security, attributes)?;
@@ -200,6 +209,39 @@ impl Folder {
                 Err(error)
             }
         }
+    }
+
+    /// Refuses an old file, which shows no list for audit entries, where that doesn't prove that it has none.
+    /// A file beside `temporary` is made to find out. It is asked once, since DIR is held.
+    fn check_absence(&self, temporary: &Path, old: &Old) -> io::Result<()> {
+        if self.is_told.get() {
+            return Ok(());
+        }
+        // Another name, since Windows can hold the one of a file that is gone for a while.
+        let asked = temporary.with_extension("audit");
+        let told = tells_of_hidden_entries(&asked);
+        #[cfg(test)]
+        let told = tests::tell_if_asked(told, &asked);
+        let reason = match told {
+            Err(error) if is_denied(&error) && discard_denied(&asked) => format!(" ({error})"),
+            // As for the temporary file, another name is tried, and a folder that denies each is told so.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists || is_denied(&error) => {
+                return Err(error);
+            }
+            Err(error) => format!(" ({error})"),
+            Ok(is_told) => {
+                self.is_told.set(is_told);
+                String::new()
+            }
+        };
+        if self.is_told.get() || is_on_fat(&old.held) {
+            self.is_told.set(true);
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "this folder doesn't tell whether the old one has audit entries{reason}, as a Samba server \
+             doesn't, and a new file can't keep them, so the old one stays. Extract into another folder"
+        )))
     }
 
     /// Gives the temporary file its name while it is still open. The inner error is of a file that
@@ -267,6 +309,26 @@ fn create_guard(folder: &Path, next: &Cell<u32>) -> io::Result<File> {
             .open(folder.join(name))
     })?;
     Ok(guard)
+}
+
+/// Removes a file whose creation was denied, and tells whether there was one. A Samba server denies the
+/// integrity label only after it made the file, and leaves it. Windows can answer from what it remembers
+/// of a network folder that there is none, so both calls are ones that can create a file, which the server
+/// has to answer.
+fn discard_denied(path: &Path) -> bool {
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .access_mode(DELETE)
+        .share_mode(0)
+        .custom_flags(FLAG_DELETE_ON_CLOSE | FLAG_OPEN_REPARSE_POINT);
+    let made = options.clone().create_new(true).open(path);
+    let was_left = made.is_err_and(|error| error.kind() == io::ErrorKind::AlreadyExists);
+    if was_left {
+        // It is empty, and there is nothing more to do about a file that can't be removed.
+        let _ = options.create(true).open(path);
+    }
+    was_left
 }
 
 /// Whether this is the answer of Windows itself, and not a refusal of the tool.
@@ -589,6 +651,11 @@ mod tests {
         static CREATED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// How many of the next temporary files are denied.
         static DENIALS: Cell<u32> = const { Cell::new(0) };
+        /// What is told in this test about whether a hidden list shows, and how often it was asked.
+        static TOLD: Cell<Option<Result<bool, i32>>> = const { Cell::new(None) };
+        static ASKED: Cell<u32> = const { Cell::new(0) };
+        /// Whether the file that asks is there although its creation was denied.
+        static LEFT: Cell<bool> = const { Cell::new(false) };
         /// The call that is to fail once in this test, and with which error.
         static FAILURE: Cell<Option<(&'static str, i32)>> = const { Cell::new(None) };
     }
@@ -609,6 +676,18 @@ mod tests {
                 Err(io::Error::from_raw_os_error(code))
             }
             _ => done,
+        }
+    }
+
+    /// Counts the question, and answers as the server that a test asks for.
+    pub(super) fn tell_if_asked(told: io::Result<bool>, path: &Path) -> io::Result<bool> {
+        ASKED.set(ASKED.get() + 1);
+        if LEFT.get() {
+            fs::write(path, "").unwrap();
+        }
+        match TOLD.get() {
+            Some(told) => told.map_err(io::Error::from_raw_os_error),
+            None => told,
         }
     }
 
@@ -1467,6 +1546,57 @@ mod tests {
         }
         let left = names(&scratch.out);
         assert_eq!(left.len(), olds.len() + 3, "{left:?}");
+    }
+
+    /// As on a Samba server, which shows no list whatever the file has.
+    #[test]
+    fn a_file_is_not_replaced_where_a_hidden_list_would_not_show() {
+        let scratch = Scratch::new("untold");
+        let path = scratch.old("name");
+        let denied = Err(ERROR_ACCESS_DENIED);
+        for (told, reason, is_left) in [
+            (Ok(false), "", false),
+            (Err(1314), " (", false),
+            (denied, " (", true),
+        ] {
+            TOLD.set(Some(told));
+            LEFT.set(is_left);
+            let message = error(scratch.publish("name", "new"));
+            let start = "this folder doesn't tell whether the old one has audit entries";
+            assert!(
+                message.starts_with(&format!("{start}{reason}")),
+                "{message}"
+            );
+            assert!(
+                message.ends_with("so the old one stays. Extract into another folder"),
+                "{message}"
+            );
+            assert_eq!(text_of(&path), "old");
+            // A new file has nothing to keep.
+            scratch.publish("new", "new").unwrap();
+            assert_eq!(names(&scratch.out), ["name", "new"]);
+            fs::remove_file(scratch.out.join("new")).unwrap();
+        }
+        // It is denied as the temporary file is, by a folder that takes no descriptor.
+        LEFT.set(false);
+        TOLD.set(Some(denied));
+        assert_not_created(&error(scratch.publish("name", "new")));
+        assert_eq!(names(&scratch.out), ["name"]);
+        // Windows itself tells, and is asked once for a folder.
+        TOLD.set(None);
+        ASKED.set(0);
+        let output = Output::open(&scratch.out).unwrap();
+        for name in ["name", "other", "last"] {
+            scratch.old(name);
+            let fill = |mut file: &File| file.write_all(b"new");
+            output
+                .publish(name, &scratch.input, |error| error, fill)
+                .unwrap();
+            assert_eq!(text_of(&scratch.out.join(name)), "new");
+        }
+        assert_eq!(ASKED.get(), 1);
+        drop(output);
+        assert_eq!(names(&scratch.out), ["last", "name", "other"]);
     }
 
     #[test]

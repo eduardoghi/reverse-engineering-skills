@@ -95,7 +95,8 @@ impl Security {
     /// Who asks only for the labels gets the list of the file without the entries that it can't read, and
     /// no list when the file has none, as [MS-FSA] 2.1.5.14 says and NTFS, ReFS and a share of Windows
     /// do. So an empty list hides something, but for one without entries that ReFS can keep, and one with
-    /// a label can. Samba gives no list to who can't read all of it.
+    /// a label can. Samba gives no list to who can't read all of it, so no list only proves that there are
+    /// no audit entries where `tells_of_hidden_entries` is true.
     pub fn can_be_audited(&self) -> bool {
         self.has_system_list
     }
@@ -103,6 +104,11 @@ impl Security {
     /// Whether the entries that can be read are any, as an integrity label.
     pub fn has_labels(&self) -> bool {
         self.labels.is_some()
+    }
+
+    /// Whether the list shows, and none of its entries does.
+    pub(crate) fn is_only_told_of(&self) -> bool {
+        self.has_system_list && self.labels.is_none()
     }
 
     /// Whether both say the same but for whether they can be audited, which the folder decides for a
@@ -156,6 +162,19 @@ impl Security {
         }
         write(control, &[], &[], &to_bytes(&self.access))
     }
+}
+
+/// A descriptor that only has an integrity label, for medium integrity, which a file without a label counts
+/// as too.
+pub(crate) fn of_a_label() -> Vec<u8> {
+    const MEDIUM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
+    // A mandatory label, with no flags, its size, and SYSTEM_MANDATORY_LABEL_NO_WRITE_UP.
+    let label = [&[0x11, 0, 20, 0, 1, 0, 0, 0][..], &MEDIUM].concat();
+    let (revision, entries) = (2, vec![label]);
+    let list = List { revision, entries }.to_bytes();
+    let control = (SELF_RELATIVE | SACL_PRESENT).to_le_bytes();
+    let places = [0, 0, HEADER as u32, 0].map(u32::to_le_bytes);
+    [&[REVISION, 0], &control[..], places.as_flattened(), &list].concat()
 }
 
 /// A descriptor with an owner, a group and an access list, and without a list for labels and audit
@@ -352,6 +371,23 @@ pub(crate) mod tests {
 
     fn parse(bytes: &[u8]) -> Security {
         Security::parse(bytes).unwrap()
+    }
+
+    #[test]
+    fn the_label_of_the_question_is_read_as_one() {
+        let medium = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
+        let labels = list(&[entry(0x11, 0, 1, &medium)]);
+        let bytes = of_a_label();
+        assert_eq!(bytes, descriptor(SACL_PRESENT, [&[], &[], &labels, &[]]));
+        let found = Security::parse(&bytes).unwrap();
+        assert!(found.can_be_audited() && found.has_labels());
+        // What the answer has to be, which neither a label that shows nor no list is.
+        let told = |control, labels: &[u8]| {
+            let bytes = descriptor(control, [&[], &[], labels, &[]]);
+            Security::parse(&bytes).unwrap().is_only_told_of()
+        };
+        assert!(told(SACL_PRESENT, &list(&[])));
+        assert!(!told(SACL_PRESENT, &labels) && !told(SACL_PRESENT, &[]) && !told(0, &[]));
     }
 
     #[test]

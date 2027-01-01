@@ -90,11 +90,11 @@ refused.
 
 A file with a SACL is refused, since its entries, such as audit entries, can't be read without a
 privilege. That is also one with an integrity label, as in AppData\\LocalLow and each that a process
-of low integrity made, and one with the audit entries that the folder gives. The SACL is seen on NTFS,
-on ReFS and on a share of Windows, while a Samba server doesn't show it, so there the audit entries
-are lost and not told. Deleting such a file lets extract write it, but the new one only gets what the
-folder gives, which can open a restricted file to others, and the owner, DACL and streams of the old
-one are gone.
+of low integrity made, and one with the audit entries that the folder gives. Every file is refused in
+a folder that doesn't tell whether a file has a SACL, as on a Samba server, which an empty file of
+extract finds out. FAT and exFAT have none. Deleting such a file lets extract write it, but the new one
+only gets what the folder gives, which can open a restricted file to others, and the owner, DACL and
+streams of the old one are gone.
 
 An owner, a SACL or content of the old file that changes right before the replacement ends extract
 with 2, with the new file in place, and so does an old file that Windows doesn't tell about any more

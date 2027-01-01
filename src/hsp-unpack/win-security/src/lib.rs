@@ -32,5 +32,6 @@ pub use streams::Stream;
 #[cfg(windows)]
 pub use system::{
     Identity, Over, compress, create_new, discard, give_access, has_no_security, identity,
-    is_not_supported, rename, security, set_attributes, streams,
+    is_not_supported, is_on_fat, rename, security, set_attributes, streams,
+    tells_of_hidden_entries,
 };

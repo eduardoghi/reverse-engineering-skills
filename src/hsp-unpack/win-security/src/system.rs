@@ -21,16 +21,19 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CREATE_NEW,
-    CreateFileW, DELETE, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-    FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FileBasicInfo, FileDispositionInfo, FileIdInfo,
-    FileRenameInfo, FileRenameInfoEx, FileStreamInfo, GetFileInformationByHandle,
+    CreateFileW, DELETE, FILE_BASIC_INFO, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FileBasicInfo, FileDispositionInfo,
+    FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStreamInfo, GetFileInformationByHandle,
     GetFileInformationByHandleEx, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
+use windows_sys::Win32::System::Ioctl::{
+    FILESYSTEM_STATISTICS_TYPE_EXFAT, FILESYSTEM_STATISTICS_TYPE_FAT,
+    FSCTL_FILESYSTEM_GET_STATISTICS, FSCTL_SET_COMPRESSION,
+};
 use windows_sys::core::BOOL;
 
-use crate::{Security, Stream, streams as list};
+use crate::{Security, Stream, descriptor::of_a_label, streams as list};
 
 /// What `READ_CONTROL` lets a program read. The rest of the SACL takes a privilege.
 const READABLE: u32 = OWNER_SECURITY_INFORMATION
@@ -71,6 +74,38 @@ enum Number {
 /// The security of a file that was opened with `READ_CONTROL`, or `None` when its file system says
 /// that it has no such thing.
 pub fn security(file: &File) -> io::Result<Option<Security>> {
+    ask_security(file, READABLE)
+}
+
+/// Whether who can't read an entry of a SACL is told that the list is there, as for an audit entry. Without that, a
+/// file that shows no list may still have audit entries, as on a Samba server.
+///
+/// What tells is a file with an integrity label, which takes no privilege to give, when all but the label is
+/// asked. Whoever gives an empty list then gives one for the audit entries too. The file is made at `path`, where
+/// there is none, and goes away.
+pub fn tells_of_hidden_entries(path: &Path) -> io::Result<bool> {
+    let rights = GENERIC_READ | GENERIC_WRITE | DELETE;
+    let file = create(path, Some(&of_a_label()), rights, FILE_FLAG_DELETE_ON_CLOSE)?;
+    let found = ask_security(&file, READABLE & !LABEL_SECURITY_INFORMATION)?;
+    Ok(found.is_some_and(|found| found.is_only_told_of()))
+}
+
+/// Whether a file is on FAT or exFAT, which have no security at all, as the file system itself tells.
+pub fn is_on_fat(file: &File) -> bool {
+    // The statistics of each processor, all of which start with the kind of the file system.
+    let mut found = vec![0_u64; 1 << 13];
+    match control(file, FSCTL_FILESYSTEM_GET_STATISTICS, &[], &mut found) {
+        Err(error) if !is(&error, ERROR_MORE_DATA) => false,
+        // There are more processors than room, and what fits is there.
+        _ => found.first().is_some_and(|first| {
+            let [low, high, ..] = first.to_ne_bytes();
+            let kind = u16::from_ne_bytes([low, high]);
+            kind == FILESYSTEM_STATISTICS_TYPE_FAT || kind == FILESYSTEM_STATISTICS_TYPE_EXFAT
+        }),
+    }
+}
+
+fn ask_security(file: &File, asked: u32) -> io::Result<Option<Security>> {
     // Windows wants a descriptor aligned as a pointer.
     let mut buffer = vec![0_u64; 64];
     loop {
@@ -81,7 +116,7 @@ pub fn security(file: &File) -> io::Result<Option<Security>> {
         let done = unsafe {
             GetKernelObjectSecurity(
                 file.as_raw_handle(),
-                READABLE,
+                asked,
                 buffer.as_mut_ptr().cast(),
                 size,
                 &mut needed,
@@ -122,25 +157,32 @@ pub fn has_no_security(error: &io::Error) -> bool {
 /// It may still not get them, as on a file system without them, so what it got has to be read back.
 /// Windows also takes only some attributes here, and `set_attributes` gives the others.
 pub fn create_new(path: &Path, security: Option<&Security>, attributes: u32) -> io::Result<File> {
-    let path = wide(path)?;
-    let mut descriptor = security.map(|security| aligned(&security.for_new_file()));
-    let pointer = descriptor.as_mut().map(|words| words.as_mut_ptr().cast());
-    let given = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: pointer.unwrap_or(ptr::null_mut()),
-        bInheritHandle: 0,
-    };
     // Windows grants what is asked for in the call that creates a file even when its access list
     // doesn't allow it, so nothing has to be opened again later. It can leave `WRITE_DAC` out when an
     // entry of the list denies it, as where another one is for OWNER RIGHTS, without which the owner
     // of a file can change its list all the same.
     let rights = GENERIC_READ | GENERIC_WRITE | DELETE;
     let rights = rights | if security.is_some() { WRITE_DAC } else { 0 };
+    let descriptor = security.map(Security::for_new_file);
+    create(path, descriptor.as_deref(), rights, attributes & ATTRIBUTES)
+}
+
+/// Creates a file that isn't there and shares it with nobody. `descriptor` is one that `descriptor`, the
+/// module, wrote, whose offsets and sizes don't lead out of it. `flags` also has the attributes.
+fn create(path: &Path, descriptor: Option<&[u8]>, rights: u32, flags: u32) -> io::Result<File> {
+    let path = wide(path)?;
+    let mut descriptor = descriptor.map(aligned);
+    let pointer = descriptor.as_mut().map(|words| words.as_mut_ptr().cast());
+    let given = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: pointer.unwrap_or(ptr::null_mut()),
+        bInheritHandle: 0,
+    };
     // A link that is there is a name that is taken, and not one to create the target of.
-    let flags = attributes & ATTRIBUTES | FILE_FLAG_OPEN_REPARSE_POINT;
+    let flags = flags | FILE_FLAG_OPEN_REPARSE_POINT;
     // SAFETY: `path` ends in a zero. `given` has its own size, and its descriptor is null or points
     // to `descriptor`, which is aligned, stays there until the end of the function and, as
-    // `for_new_file` makes it, has no offset or size that leads out of it.
+    // `for_new_file` and `of_a_label` make it, has no offset or size that leads out of it.
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
@@ -328,18 +370,26 @@ pub fn compress(file: &File, is_compressed: bool) -> io::Result<()> {
     } else {
         COMPRESSION_FORMAT_NONE
     };
+    control(file, FSCTL_SET_COMPRESSION, &format.to_ne_bytes(), &mut [])
+}
+
+/// Asks the file system of an open file for what `code` stands for, with `given` and with room for
+/// what it answers.
+fn control(file: &File, code: u32, given: &[u8], found: &mut [u64]) -> io::Result<()> {
+    let words = aligned(given);
     let mut returned = 0;
     // SAFETY: the handle is open and wasn't opened for overlapped calls, so the last pointer can be
-    // null. `format` can be read for its size, nothing is written back but `returned`, and both stay
-    // there during the call.
+    // null. `words` is aligned to 8 bytes, which is the most that a structure asks for, and has at least
+    // the bytes that the call is told to read. `found` can be written for the size that it is told, and
+    // `returned` too. All of them stay there during the call.
     check(unsafe {
         DeviceIoControl(
             file.as_raw_handle(),
-            FSCTL_SET_COMPRESSION,
-            (&raw const format).cast(),
-            size_of_val(&format) as u32,
-            ptr::null_mut(),
-            0,
+            code,
+            words.as_ptr().cast(),
+            given.len() as u32,
+            found.as_mut_ptr().cast(),
+            size_of_val(found) as u32,
             &mut returned,
             ptr::null_mut(),
         )
@@ -592,6 +642,31 @@ mod tests {
             let error = io::Error::from_raw_os_error(code);
             assert_eq!(has_no_security(&error), is_none, "{error}");
         }
+    }
+
+    #[test]
+    fn a_list_shows_that_it_is_there_without_its_entries_and_leaves_no_file() {
+        let folder = Folder::new("told");
+        let path = folder.0.join("asked");
+        assert!(tells_of_hidden_entries(&path).unwrap());
+        assert!(!path.exists());
+        // Another file stays as it is.
+        let taken = folder.file("taken");
+        let kind = tells_of_hidden_entries(&taken).unwrap_err().kind();
+        assert_eq!(kind, io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"taken");
+        // The tests run on NTFS or ReFS.
+        assert!(!is_on_fat(&open(&taken)));
+        // The label itself is there, and is what isn't asked for.
+        let rights = GENERIC_READ | GENERIC_WRITE | DELETE;
+        let file = create(&path, Some(&of_a_label()), rights, 0).unwrap();
+        assert!(security_of(&file).has_labels());
+        let hidden = ask_security(&file, READABLE & !LABEL_SECURITY_INFORMATION);
+        let hidden = hidden.unwrap().unwrap();
+        assert!(
+            hidden.can_be_audited() && !hidden.has_labels(),
+            "{hidden:?}"
+        );
     }
 
     #[test]

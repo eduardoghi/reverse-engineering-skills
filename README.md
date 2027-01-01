@@ -578,8 +578,14 @@ over, not even by who wrote them:
 - a file in `AppData\LocalLow` or another folder that gives an integrity label
 - a file made by a process of low integrity, as some sandboxes are, since Windows gives it a label
 
-A Samba server, by its source code, doesn't show the list to who can't read it, so there the audit entries of a
-replaced file are lost without a message. Other servers weren't tried.
+A Samba server keeps the list and doesn't tell who can't read it that it is there. So where a file shows no
+list, `extract` first makes an empty file in the folder with an integrity label, once, and looks at whether its
+list shows. Where it doesn't, every replacement is refused, also of a file without audit entries, with a
+message that says that the folder doesn't tell. Files that aren't there yet are still written. FAT and exFAT
+have no such list, so files are replaced there.
+
+On Linux and macOS `extract` doesn't ask about the audit entries of Windows, so on a mounted share or NTFS
+volume the ones of a replaced file can be lost without a message.
 
 Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
 could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and
