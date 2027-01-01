@@ -40,13 +40,15 @@ from collections import namedtuple
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from tools import python_tool
+
 try:
     import xxhash
 except ImportError:
     xxhash = None
 
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
-TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "inno-unpack")
+TOOL = python_tool("inno-unpack")
 loader = importlib.machinery.SourceFileLoader("inno_unpack", TOOL)
 spec = importlib.util.spec_from_loader("inno_unpack", loader)
 inno = importlib.util.module_from_spec(spec)

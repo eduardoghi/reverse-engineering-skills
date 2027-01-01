@@ -89,6 +89,8 @@ and game files. New skills get added as they're needed.
   the plain GVAS (`unpack`). `props` exits with status 1 when it has to mark something as unreadable.
   An interruption that comes while `unpack` writes over a file takes effect once the file is whole.
 - `bin/inno-unpack` reads Inno Setup 5.5.7 Unicode installers and formats from 6.0 to 7.1 without running them.
+  It is written in Rust, as a crate in `src/inno-unpack`, and a version in Python runs where there is no
+  executable, as described under Setup.
   Prints the format and how the data is stored (`info`), the files with size and hash (`list`), what the
   installer does besides copying files (`actions`), the names and strings in the compiled `[Code]`
   script (`code`) and its disassembly with every external function it can reach (`disasm`), writes the
@@ -237,6 +239,19 @@ code. It was studied before `pe-emu` was written, and none of its code is here.
 
 [i76-everywhere](https://github.com/therealjkvalentine/i76-everywhere) also looks for code that depends on the frame
 rate, in the assembly of one game. It was studied before `AuditTimestep.java` was written, and none of its code is here.
+
+### Tools with an executable
+
+The tools above that say that a version in Python runs where there is no executable are compiled programs, with
+their sources in `src/`. A release of the plugin has them built for Linux and Windows on x86-64, or only for Linux
+where the tool says so, from the first release that runs each one in Rust. An older installed copy has the version
+in Python. In a clone, build one with `rustup` and `python3 src/native/build.py NAME`, and again when its source
+changes, because an old one is refused. Where there is no executable, which is macOS, Linux on ARM and any copy of
+this repository where nothing was built, the version in Python runs in its place, `src/NAME/reference/NAME`. The
+first call says so on stderr, and `NAME --version` always tells which one runs. Windows 11 on ARM runs the
+executable for x86-64. The one of a release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on
+an older system, and the status there isn't 0. With the name of the tool in capitals, `_` for `-` and
+`_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in Python runs, there or on any other system.
 
 ### Claude Code
 
@@ -415,11 +430,11 @@ Requirements for `kismet-trace`:
 
 Requirements for `inno-unpack`:
 
-- Python 3, standard library only
-- Optional, `pycryptodome` to decrypt large installers, since plain Python manages about half a megabyte
-  per second
-- Optional, `xxhash` to verify the files of a modified build, which are otherwise written but reported
-  as not verified
+- Nothing where its executable runs, and Python 3, standard library only, elsewhere (see Setup)
+- Optional, for the version in Python, `pycryptodome` to decrypt large installers, since plain Python manages
+  about half a megabyte per second
+- Optional, for the version in Python, `xxhash` to verify the files of a modified build, which are otherwise
+  written but reported as not verified
 
 Requirements for `nsis-script`:
 
