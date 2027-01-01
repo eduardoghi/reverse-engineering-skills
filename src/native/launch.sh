@@ -58,11 +58,13 @@ is_executable() {
 # Whether the crate of the tool names the systems that it runs on and leaves this one out. It then sets `only` to the
 # names of those. Without the line it runs on all of them. The line is read here, because a shell has no TOML parser.
 other_system() {
-    only='' manifest=$source/$tool/Cargo.toml
+    only='' manifest=$source/$tool/Cargo.toml system=${target%%-*}
+    # A Linux on another machine, which has no target.
+    case $machine in 'Linux '*) system=linux ;; esac
     [ -f "$manifest" ] || return 1
     while IFS= read -r line; do
         case $line in
-            'systems = '*"\"${target%%-*}\""*) return 1 ;;
+            'systems = '*"\"$system\""*) return 1 ;;
             'systems = '*)
                 case $line in *'"linux"'*) only=Linux ;; esac
                 case $line in *'"windows"'*) only="${only:+$only and }Windows" ;; esac
