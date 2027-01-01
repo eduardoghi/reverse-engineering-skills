@@ -185,45 +185,43 @@ fn a_write_replaces_the_handler_of_a_record_that_is_linked() {
     assert!(replaces(&["FRAME OPEN", "90"], OVER_THE_FIRST).is_none());
 }
 
-/// A write under a hypothesis is over a record whose place, or what is there after a call, rests on
-/// it too.
+/// A write whose address rests on a hypothesis counts as any other, and says what it rests on.
 #[test]
-fn a_write_rests_on_no_more_than_the_record() {
+fn a_write_says_what_its_address_rests_on() {
     let of = |parts: &[&str]| replaces(parts, "90");
     let abi = Some(HypothesisSet::of(Hypothesis::AbiAssumed));
+    let nothing = Some(HypothesisSet::EMPTY);
     // The record is opened after a call that may leave ESP at another place.
     assert_eq!(of(&["FRAME guessed OPEN", OVER]), abi);
     // mov dword ptr [ebx+4], 0, by lea ebx, [esp] before a call that may change EBX
     let by_ebx = "c7430400000000";
     let after = format!("8d1c24 known {by_ebx}");
     assert_eq!(of(&["FRAME OPEN", &after, "CLOSE"]), abi);
-    // The same by lea ebx, [esp-12], with the record after the call.
-    let certain = "FRAME 8d5c24f4 known OPEN";
-    assert_eq!(of(&[certain, by_ebx, "CLOSE"]), None);
+    // The same by lea ebx, [esp] and by lea ebx, [esp+12], with the record after the call, where the
+    // 12 bytes below ESP were.
+    let certain = |lea: &str| format!("FRAME 83ec0c {lea} known 83c40c OPEN");
+    assert_eq!(of(&[&certain("8d1c24"), by_ebx, "CLOSE"]), abi);
+    assert_eq!(of(&[&certain("8d5c240c"), by_ebx, "CLOSE"]), None);
     // mov ebx, number; mov [esp+4], ebx, with the number of the handler
     let same = |before: &str| of(&[&format!("FRAME bb00404000 {before} OPEN"), "895c2404"]);
     assert_eq!(same(""), None);
-    assert_eq!(same("known"), Some(HypothesisSet::EMPTY));
+    assert_eq!(same("known"), nothing);
     // mov ebx, 2; mov ecx, ebx; lea edi, [esp]; rep stosd, with a count that is not certain
     let times = |between: &str| format!("bb02000000 {between} 89d9 8d3c24 f3ab");
-    assert_eq!(of(&["FRAME OPEN", &times("")]), Some(HypothesisSet::EMPTY));
+    assert_eq!(of(&["FRAME OPEN", &times("")]), nothing);
     assert_eq!(of(&["FRAME OPEN", &times("known")]), None);
     // and esi, 1; mov [esp+4*esi], eax, and the same with a call between them that may change ESI
-    assert_eq!(
-        of(&["FRAME OPEN", "83e601 8904b4"]),
-        Some(HypothesisSet::EMPTY)
-    );
-    assert_eq!(of(&["FRAME OPEN", "83e601 known 8904b4"]), None);
+    assert_eq!(of(&["FRAME OPEN", "83e601 8904b4"]), nothing);
+    assert_eq!(of(&["FRAME OPEN", "83e601 known 8904b4"]), abi);
     // mov esi, 1; mov [esp+4*esi], eax, with the call between them, or before the record
     let index = "be01000000";
     let write = |between: &str| format!("{index} {between} 8904b4");
-    assert_eq!(of(&["FRAME OPEN", &write("")]), Some(HypothesisSet::EMPTY));
+    assert_eq!(of(&["FRAME OPEN", &write("")]), nothing);
     assert_eq!(of(&["FRAME OPEN", &write("known")]), abi);
     let before = format!("FRAME {index} known OPEN");
-    assert_eq!(of(&[&before, "8904b4"]), None);
+    assert_eq!(of(&[&before, "8904b4"]), abi);
     // The first write rests on nothing.
     let both = format!("8d1c24 {OVER} known {by_ebx}");
-    let nothing = Some(HypothesisSet::EMPTY);
     assert_eq!(of(&["FRAME OPEN", &both, "CLOSE"]), nothing);
 }
 
