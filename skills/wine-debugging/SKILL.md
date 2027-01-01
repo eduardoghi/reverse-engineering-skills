@@ -82,6 +82,15 @@ name has code that was read. The name is the file name as the maps have it, and 
 The compiled program doesn't read a recording made with `--threads`. When `perf record` didn't finish one, such
 as when it was killed, the program reads it up to where it stops, says so in the report and ends with status 1.
 
+Record to a file with `-o`, as above, whenever you can. That file says where it ends, so a cut one is never read
+as whole. What `perf record -o -` writes, whether the program reads it from standard input, given as `-`, or from
+the file it was redirected to, doesn't say it. Its report has the line `the input ended after N samples`, and
+status 0 then means that all that came was read, not that the recording is complete. A recording that was cut after
+the mark that perf leaves after each pass, as when `perf record` is killed while it waits, reads the same as a
+finished one. In `perf record ... -o - | pe-stacks --maps maps.txt -`, look at the status of `perf` too, with
+`PIPESTATUS` in bash. A status of 0 says that it finished. Anything else needs a look at its messages, since a `perf record`
+that was stopped with Ctrl+C also ends by the signal, and one that ran a command ends with the status of it.
+
 An image whose file is gone, which the maps mark as `(deleted)`, or that isn't a PE image is left out,
 and a line on stderr counts them and names one, an `.exe` before any other. Their frames are missing from
 the report even though the status is 0, so analyze where the files of the program are still the ones
