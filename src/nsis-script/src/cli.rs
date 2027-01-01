@@ -28,16 +28,20 @@ itself and running a command, which print first as CopyAndRunItself.
 
 Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not
 compressed. ANSI and 64-bit installers, bzip2 and the Unicode fork of NSIS 2 are
-refused. The logging distribution, built with NSIS_CONFIG_LOG, numbers some
-opcodes differently, and a text in the code of its installers tells them from
-the others. An opcode without a name prints with its number in the standard
-distribution.
+refused. So is an installer whose code or texts aren't all before its data and in
+the first 16 MiB of the file, which is all that is looked at, or whose program has
+the texts of NSIS and isn't laid out as the NSIS compiler writes it, or has what
+tells how the installer reads itself outside its code, headers and resources. The
+logging distribution, built with NSIS_CONFIG_LOG, numbers some opcodes
+differently, and a text in the code of its installers tells them from the others.
+An opcode without a name prints with its number in the standard distribution.
 
 An installer has the code of one method of compression, and its data could read
 as something else with another. This reads the header with the method that the
 code of the installer has, which it tells from a few texts and numbers of each
 build. It doesn't compare that code with an official one, so an installer whose
-code was changed can still run something else.
+code was changed, also by putting in or taking out one of those, can still run
+something else.
 
 Each instruction prints its parameters in the order of the script, separated by
 tabs, with \"\" for an empty one followed by others. A plug-in takes its
@@ -57,11 +61,12 @@ Exit codes:
 The checksum of the installer isn't verified. One that is wrong prints as usual,
 although the installer would refuse to run.
 
-Limits: a file of 4 GiB, whose first 16 MiB are searched for the code of the
-installer, a header of 64 MiB with 65,536 languages, compressed data of 64 KiB
-plus twice the header, 8 Mi characters of text to resolve, 8192 characters that
-language strings add to a text, and 32 Mi characters of output. The memory it
-takes depends on the header and not on the size of the file.
+Limits: a file of 4 GiB, with the code of the installer before its data and in
+its first 16 MiB, a header of 64 MiB with 65,536 languages, compressed data of
+64 KiB plus twice the header, a deflate block for each 64 bytes of the header
+plus 16,384, 8 Mi characters of text to resolve, 8191 characters that language
+strings add to a text, and 32 Mi characters of output. The memory it takes
+depends on the header and not on the size of the file.
 ";
 
 #[derive(Debug, PartialEq)]

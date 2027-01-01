@@ -19,7 +19,8 @@ it also rules out reading the target with an interpreter started from inside its
 
 ## Setup
 
-- `bin/nsis-script`, Python 3 standard library only
+- `bin/nsis-script`, a compiled program on Linux and Windows on x86-64, and Python 3 standard library only
+  elsewhere
 - `bin/inno-unpack`, Python 3 standard library only
 - `bin/hsp-unpack`, Python 3 standard library only
 - `pefile` for the checks on binaries
@@ -79,6 +80,11 @@ it also rules out reading the target with an interpreter started from inside its
 
    A signature covers the EXE and nothing beside it. An installer from the vendor can be driven by a
    config file in the same folder, so read those too.
+
+   `nsis-script` is a compiled program, and where there is no executable a version in Python runs.
+   `nsis-script --version` tells which one it is. Only the first call says on stderr that Python runs, and that
+   can have been in another session. If it doesn't start, as on Alpine or on a Linux with a glibc older than
+   2.28, set `NSIS_SCRIPT_BACKEND=python`.
 
    `nsis-script` exits with 2 when it refuses an installer, such as one of the Unicode fork of NSIS 2 or one
    whose header only the installer can unpack, and when the script it printed may not be what runs, because
