@@ -1567,6 +1567,58 @@ fn an_empty_file_that_was_asked_for_in_damaged_data_is_not_a_success() {
     }
 }
 
+/// A block takes many calls of the decoder, and a cut loses only the blocks that it reaches.
+#[test]
+fn bzip2_blocks_larger_than_a_read_are_whole() {
+    use std::io::Read as _;
+
+    let folder = Folder::new("bzip2");
+    // Every second byte doesn't compress, and there are no long runs, so a block holds 900 kB.
+    let contents = [1, 2, 3].map(|seed: u32| {
+        (0..350_000 / 32)
+            .flat_map(|index: u32| {
+                sha2::Sha256::digest([seed.to_le_bytes(), index.to_le_bytes()].concat())
+            })
+            .flat_map(|noise| [noise, seed as u8])
+            .collect::<Vec<u8>>()
+    });
+    let mut stream = Vec::new();
+    bzip2::read::BzEncoder::new(&contents.concat()[..], bzip2::Compression::best())
+        .read_to_end(&mut stream)
+        .unwrap();
+    for (size, code, whole) in [
+        (stream.len(), 0, 3),
+        (stream.len() - 10, 0, 3),
+        (stream.len() / 2, 2, 1),
+    ] {
+        let mut start = 0;
+        let files = ["a", "b", "c"].map(|name| {
+            let content = &contents[usize::from(name.as_bytes()[0] - b'a')];
+            let file = File {
+                start,
+                chunk_size: size as u64,
+                method: Method::Bzip2,
+                digest: sha2::Sha256::digest(content).into(),
+                ..file(name, 0, content.len() as u64)
+            };
+            start += file.size;
+            file
+        });
+        let data = installer(&files, &[b"zlb\x1a", &stream[..size]].concat());
+        let (found, out, message) = read(&folder, "extract", &data);
+        assert_eq!(found, Some(code), "{size} {out} {message}");
+        let target = folder.0.join("out");
+        assert_eq!(names_in(&target), ["a", "b", "c"][..whole], "{size}");
+        for (name, content) in ["a", "b", "c"].iter().zip(&contents).take(whole) {
+            assert!(
+                fs::read(target.join(name)).unwrap() == *content,
+                "{size} {name}"
+            );
+        }
+        fs::remove_dir_all(target).unwrap();
+    }
+}
+
 #[test]
 fn a_file_of_zeros_that_was_not_read_is_not_written() {
     let folder = Folder::new("zeros");

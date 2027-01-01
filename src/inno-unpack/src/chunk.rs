@@ -382,6 +382,26 @@ mod tests {
     }
 
     #[test]
+    fn bzip2_ends_where_its_stream_does() {
+        let mut stream = Vec::new();
+        bzip2::read::BzEncoder::new(&b"some text"[..], bzip2::Compression::best())
+            .read_to_end(&mut stream)
+            .unwrap();
+        let read = |data: &[u8]| {
+            let mut plain = Vec::new();
+            let result = Bzip2Reader::new(data).read_to_end(&mut plain);
+            (plain, result.map_err(|error| error.kind()))
+        };
+        assert_eq!(read(&stream), (b"some text".to_vec(), Ok(9)));
+        // What comes after the end is not for the decoder.
+        let more = [&stream[..], b"more"].concat();
+        assert_eq!(read(&more), (b"some text".to_vec(), Ok(9)));
+        // Without the end, the data could go on.
+        let (_, result) = read(&stream[..stream.len() - 1]);
+        assert_eq!(result, Err(io::ErrorKind::UnexpectedEof));
+    }
+
+    #[test]
     fn a_short_chunk_is_reported() {
         let zip = [0x78, 0x9C, 0x01, 5, 0, 0xFA, 0xFF, b'a'];
         let lzma = [&[0x5D, 0, 0, 1, 0], &ZEROS[..40]].concat();
