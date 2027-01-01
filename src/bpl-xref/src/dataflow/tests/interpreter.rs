@@ -1801,6 +1801,7 @@ impl Machine {
                 .iter()
                 .any(|&atom| self.contains(atom, concrete, frame, sets)),
             Kind::Bits { mask, value } => concrete & mask == value && !frame,
+            Kind::Byte => concrete < 1 << 8,
             Kind::Top => !frame,
             Kind::TopF => true,
         }

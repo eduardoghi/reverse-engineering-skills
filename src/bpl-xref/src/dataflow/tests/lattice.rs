@@ -1083,7 +1083,7 @@ fn frame_arithmetic_is_exact_or_any_value() {
             "{bytes:02x?}"
         );
     }
-    let any: [&[u8]; 14] = [
+    let any: [&[u8]; 13] = [
         &[0x83, 0xe0, 0xfc],             // and eax, -4
         &[0x83, 0xc8, 0x01],             // or eax, 1
         &[0x83, 0xf0, 0x03],             // xor eax, 3
@@ -1092,7 +1092,6 @@ fn frame_arithmetic_is_exact_or_any_value() {
         &[0xc1, 0xe0, 0x01],             // shl eax, 1
         &[0xc1, 0xe8, 0x01],             // shr eax, 1
         &[0x0f, 0xaf, 0xc3],             // imul eax, ebx
-        &[0x0f, 0xb6, 0xc0],             // movzx eax, al
         &[0x8d, 0x04, 0x00],             // lea eax, [eax+eax]
         &[0x8d, 0x04, 0x85, 0, 0, 0, 0], // lea eax, [eax*4]
         &[0x01, 0xd8],                   // add eax, ebx
@@ -1109,6 +1108,84 @@ fn frame_arithmetic_is_exact_or_any_value() {
         state(&[(EAX, Value::entry(ESP, -8)), (EBX, Value::entry(ESP, -20))]),
     );
     assert_eq!(out.reg(EAX).kind(), Kind::Const(12));
+}
+
+/// A byte of a frame address is a number that leads nowhere, until it is put together with another.
+#[test]
+fn a_byte_of_a_frame_address_is_bounded() {
+    for start in [Value::entry(ESP, -8), Value::top_f(HypothesisSet::EMPTY)] {
+        let after = |code: &[&[u8]]| run(code, state(&[(EAX, start)])).reg(EAX).kind();
+        for (code, expected) in [
+            (&[&[0x25, 0xff, 0, 0, 0][..]][..], Kind::Byte), // and eax, 0xff
+            (&[&[0x83, 0xe0, 0x1f]], Kind::Byte),            // and eax, 31
+            (&[&[0x25, 0xff, 1, 0, 0]], Kind::TopF),         // and eax, 0x1ff
+            (&[&[0x0f, 0xb6, 0xc0]], Kind::Byte),            // movzx eax, al
+            (&[&[0x0f, 0xb6, 0xc4]], Kind::Byte),            // movzx eax, ah
+            (&[&[0x0f, 0xb7, 0xc0]], Kind::TopF),            // movzx eax, ax
+            (&[&[0x0f, 0xbe, 0xc0]], Kind::TopF),            // movsx eax, al
+            // mov ecx, 0xff; and ecx, eax; mov eax, ecx
+            (
+                &[&[0xb9, 0xff, 0, 0, 0], &[0x23, 0xc8], &[0x8b, 0xc1]],
+                Kind::Byte,
+            ),
+            // mov ecx, eax; xor eax, eax; mov al, cl, and the same with mov ah, cl
+            (&[&[0x8b, 0xc8], &[0x33, 0xc0], &[0x8a, 0xc1]], Kind::Byte),
+            (&[&[0x8b, 0xc8], &[0x33, 0xc0], &[0x8a, 0xe1]], Kind::TopF),
+            // movzx eax, al, and then shl eax, 8, add eax, ecx, and or eax, 1
+            (&[&[0x0f, 0xb6, 0xc0], &[0xc1, 0xe0, 8]], Kind::TopF),
+            (&[&[0x0f, 0xb6, 0xc0], &[0x03, 0xc1]], Kind::TopF),
+            (&[&[0x0f, 0xb6, 0xc0], &[0x83, 0xc8, 1]], Kind::TopF),
+        ] {
+            assert_eq!(after(code), expected, "{start:?} {code:02x?}");
+        }
+    }
+    let byte = Value::new(Kind::Byte, HypothesisSet::EMPTY);
+    assert!(byte.may_be_frame());
+    // At the head of a loop `Bits` is `Top`, which is not below a byte.
+    assert_eq!(domain::alpha(byte).kind(), Kind::TopF);
+    for (other, expected) in [
+        (Value::constant(0xff), Kind::Byte),
+        (Value::constant(0x100), Kind::TopF),
+        (Value::new(bits(!0x7f, 0), HypothesisSet::EMPTY), Kind::Byte),
+        (Value::entry(EBX, 0), Kind::TopF),
+        (Value::top(HypothesisSet::EMPTY), Kind::TopF),
+    ] {
+        assert_eq!(byte.join(other).kind(), expected, "{other:?}");
+        assert_eq!(other.leq(byte), expected == Kind::Byte, "{other:?}");
+    }
+}
+
+/// A bit offset of a byte stays out of the frame only from an address that the function received.
+#[test]
+fn a_bit_offset_of_a_byte_stays_near_what_was_received() {
+    let none = HypothesisSet::EMPTY;
+    let loaded = Kind::Origin {
+        site: 0x1000,
+        kind: OriginKind::Load,
+        frame: false,
+    };
+    let (received, passed) = (
+        Value::entry(EBX, 8),
+        Kind::Arg {
+            offset: 4,
+            delta: 0,
+        },
+    );
+    for (base, bit, expected) in [
+        (received, Kind::Byte, Place::Other),
+        (Value::new(passed, none), Kind::Byte, Place::Other),
+        (received, Kind::TopF, Place::AnyFrame),
+        (received, Kind::Top, Place::Other),
+        (Value::new(loaded, none), Kind::Byte, Place::AnyFrame),
+        (Value::constant(0x40_2000), Kind::Byte, Place::AnyFrame),
+        (Value::top(none), Kind::Byte, Place::AnyFrame),
+        (Value::entry(ESP, -40), Kind::Byte, Place::AnyFrame),
+    ] {
+        let start = state(&[(EBX, base), (ECX, Value::new(bit, none))]);
+        let mem = transfer::stored(&op(&[0x0f, 0xab, 0x0b])).unwrap(); // bts [ebx], ecx
+        let place = domain::with_test_sets(|sets| transfer::place(&start, mem, sets).0);
+        assert_eq!(place, expected, "{base:?} {bit:?}");
+    }
 }
 
 /// Base and index operands. A frame address as index, scaled or not, and as

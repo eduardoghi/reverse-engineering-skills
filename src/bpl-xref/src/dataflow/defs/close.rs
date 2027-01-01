@@ -897,7 +897,7 @@ impl Read<'_> {
                     values: value.hypotheses(),
                     reach: state.reach_hypotheses(),
                 }),
-                Kind::Origin { .. } | Kind::Set(_) | Kind::Top | Kind::TopF => {
+                Kind::Origin { .. } | Kind::Set(_) | Kind::Byte | Kind::Top | Kind::TopF => {
                     let (place, _) = transfer::place(state, mem, &self.solution.sets);
                     matches!(place, Place::Frame(_)).then_some(Finds::Lost(value))
                 }

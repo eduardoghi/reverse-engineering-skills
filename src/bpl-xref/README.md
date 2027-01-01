@@ -1247,33 +1247,35 @@ and may not return.
   it had. The parts of a dword that each path writes are of one dword of the caller when what the
   routine received is a multiple of four. With another pointer they may be of two, and a caller that has the
   object in one that only some paths change loses the class without need.
-- What a routine may write is a list of its own (`dataflow/may.rs`), with every write by an address
-  of what it received, or at a fixed one, that some path makes, whatever it puts there. Each one has
-  the register or the argument that brings the address and the distance from it, or the fixed
-  address, how many bytes may change and what they get. A position of the frame of the caller where
-  one of them falls has no known value after the call, except in two cases. It stays as it was when
-  the write puts there what the caller already has in it. When every path makes the write and no
-  other of the list may be over it, which takes that the caller knows where the other ones are, the
-  position has what the routine put there, a number or the value that the caller passed, and an
-  object that is passed keeps its class. The list leaves out the bytes at each end of a write that
-  every path from it to the return, the ones of the exception handlers included, writes again for
-  certain, for up to 64 places. The certain writes in any other place take none out and count as
-  ones that some path does not make, so the class may go away and no limit is told. In the requests
-  to real files that were measured, some routines write in up to 278 places, and with 512 places
-  every answer stays the same. It leaves out the write that puts back what a load read from the same
-  place too, with the ones between the load and it. An index is taken to stay within what its known
-  bits allow. A write by one of no known bits, one that may change more than 255 bytes, and a
-  repeated one whose count is not known may change every position from where they start up to the
-  address that the routine received. Past it they get as far as anyone who has that address (see
-  `upward-blocks` and `cleanup-bounds`). One by an index that starts in the frame of the routine may
-  change every position of the caller when what is known of the index lets it get past the return
-  address, and is taken to stay in the routine when nothing is known of it, as a repeated one of an
-  unknown count is. No limit is told for what this takes of the frame. An index that does not go by
-  whole dwords may leave parts of what is put in two of them, so nothing is known of what is there.
-  After a string instruction the next one is as far as the count tells, in either direction. A write
-  by an address that the routine calculates in another way, one by ESP after it moved it in a loop,
-  and what the routines that it calls write are not in the list, and leave the convention in the
-  answer.
+- What a routine may write is a list of its own (`dataflow/may.rs`), with every write by an
+  address of what it received, or at a fixed one, that some path makes, whatever it puts there.
+  Each one has the register or the argument that brings the address and the distance from it, or
+  the fixed address, how many bytes may change and what they get. A position of the frame of the
+  caller where one of them falls has no known value after the call, except in two cases. It stays
+  as it was when the write puts there what the caller already has in it. When every path makes the
+  write and no other of the list may be over it, which takes that the caller knows where the other
+  ones are, the position has what the routine put there, a number or the value that the caller
+  passed, and an object that is passed keeps its class. The list leaves out the bytes at each end
+  of a write that every path from it to the return, the ones of the exception handlers included,
+  writes again for certain, for up to 64 places. The certain writes in any other place take none
+  out and count as ones that some path does not make, so the class may go away and no limit is
+  told. In the requests to real files that were measured, some routines write in up to 278 places,
+  and with 512 places every answer stays the same. It leaves out the write that puts back what a
+  load read from the same place too, with the ones between the load and it. An index is taken to
+  stay within what its known bits allow. So is the bit offset of a `bts`, `btr` or `btc`, which
+  moves the write by whole dwords. With an offset of a byte, as in a routine that takes an element
+  out of a set, the write is in the 32 bytes from the address on. A write by an index of no known
+  bits, one that may change more than 255 bytes, and a repeated one whose count is not known may
+  change every position from where they start up to the address that the routine received. Past it
+  they get as far as anyone who has that address (see `upward-blocks` and `cleanup-bounds`). One
+  by an index that starts in the frame of the routine may change every position of the caller when
+  what is known of the index lets it get past the return address, and is taken to stay in the
+  routine when nothing is known of it, as a repeated one of an unknown count is. No limit is told
+  for what this takes of the frame. An index that does not go by whole dwords may leave parts of
+  what is put in two of them, so nothing is known of what is there. After a string instruction the
+  next one is as far as the count tells, in either direction. A write by an address that the
+  routine calculates in another way, one by ESP after it moved it in a loop, and what the routines
+  that it calls write are not in the list, and leave the convention in the answer.
 - The summary of a routine has 32 parts (`dataflow::MOST_LEFT`). The bytes that change to nobody
   knows what take one for each run of up to 255 bytes, whatever is put over them, and each dword
   with a value takes one. So a routine that clears what is around a dword of the caller, which is
@@ -3632,11 +3634,16 @@ the entry value of a register plus a delta (for ESP, a frame address), an
 incoming stack argument plus a delta, some value that one load or one call
 gave (`Origin`, which says whether it may be a frame address), a set of two
 to four of those atoms, known bits, any value that is not a frame address
-(`Top`), or any value (`TopF`). Partial writes keep the other bits. At a loop
-head a set or known bits become `Top`, which bounds the iterations, and a
-frame address joined with any other value becomes `TopF`, so it never loses
-its origin through arithmetic on the value or through use as a base or an
-index. The flags carry no such mark (the first condition of `PrivateFrame`, below).
+(`Top`), a byte that may be of one (`Byte`), or any value (`TopF`). Partial
+writes keep the other bits. At a loop head a set or known bits become `Top`,
+which bounds the iterations, and a frame address joined with any other value
+becomes `TopF`, so it never loses its origin through arithmetic on the value or
+through use as a base or an index. A `Byte` keeps the origin too, since the
+bytes may be put together again, and only the bit offset below takes it as the
+small number that it is. It is what an `and` with a mask of up to eight bits
+gives, as in a routine that reads the low byte of a place of the stack whose
+other bytes are not known. The flags carry no such mark (the first condition of
+`PrivateFrame`, below).
 
 An instruction that gives the control to other code and goes on after it makes
 every register and position `TopF` and the escape on, since the decoder does
@@ -3663,65 +3670,66 @@ bytes that the engine does not see.
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
-first fixed point without them and then solved with them, when there are
-any. An access that finds the frame only under `EbpHandler` names none. A
-store through a frame address replaces the position it covers or
-makes the positions it may reach unknown. When the address rests on a
-hypothesis, such as an EBP that a call keeps under `AbiBodyUnderAbi`, every
-other position takes that hypothesis, since the write lands elsewhere if it
-is false. The pushes and the return address of a call count too, through
-ESP. A `bts`, `btr` or `btc` on the stack
-with its bit offset in a register may reach any of them, since the offset is
-signed and moves the access above or below the address. So may `clzero`
-through any pointer, since it clears the aligned line of 64 bytes that holds
-its address and not the 64 bytes from it on. A `push` of a segment
-register into 32 bits gives any value, since the processor may leave the high
-half of the slot as it was. A frame address stored where no position follows
-it, given to a callee or left in arguments that the positions do not cover
-makes the frame escape. So does a call to a routine that works in the frame of
-its caller, after which every position is unknown. A callee receives the
-arguments it removes, and one that removes none or an unknown amount, whose
-arguments the convention does not bound, receives every position above ESP.
-The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the
-hypothesis that `n` is the real count, which the body, a row of the table or
-a decorated name gives (`stack_hypotheses` when not proven). A wrong `n`
-from an incomplete signature leaves a frame address the callee reads above
-it untracked, so the escape stays off and a later store through a pointer
-from memory keeps a position it could change. That position lists
-`AbiAssumed` and the hypotheses of the count, which the pointer carries. The
-results, the destroyed registers and the memory after every call list both,
-also with `n` zero, since a callee that removes more reads bytes that no
-position covers.
-After an escape a store through an unknown pointer may reach any position,
-a load from memory and the result of a call may give a frame address, and a
-load through such a value keeps only its site. A load through `fs:` is such a
-value too, before any escape, since the block of the thread holds the limits
-of the stack, the last exception record and its own address. Only a load that
-stays in the four bytes at `fs:[2Ch]`, the pointer to the thread variables,
-at an offset proven without a hypothesis, is as any other load from memory. A
-store through `fs:` at a proven offset below 1000h stays in that block and
-changes no position. Any other store through `fs:`, and every access through
-`gs:`, whose segment is flat on a 64-bit Windows, may reach any position.
-Before an escape a store
-through a pointer that is not a frame address keeps the locals, and keeps
-the incoming arguments under `NoAlias`. A function that calls itself with the
-address of an argument of that call, and writes through it, has no value where
-one would list `NoAlias`, and the search of `vcall` in the callers compares that
-address with the arguments that the type rests on. It tells apart the addresses
-from 32 bytes below the first argument to 92 above it. Positions left below ESP become unknown. Which ones those are
-rests on the hypotheses of ESP, and the value of a position that stays does
-not list them. If the real ESP is above it, only the system writes there on
-its own, for an exception or an asynchronous call, since the next `push` or
-`call` makes every position list the hypotheses of ESP. An exception handler
-starts with every register and position `TopF` and the escape on. Only EBP
-may be known there. The finally body, the except body, each `on` handler and
-the safecall body receive the word that the function pushed as its EBP when
+first fixed point without them and then solved with them, when there are any.
+An access that finds the frame only under `EbpHandler` names none. A store
+through a frame address replaces the position it covers or makes the positions
+it may reach unknown. When the address rests on a hypothesis, such as an EBP
+that a call keeps under `AbiBodyUnderAbi`, every other position takes that
+hypothesis, since the write lands elsewhere if it is false. The pushes and the
+return address of a call count too, through ESP. A `bts`, `btr` or `btc` on the
+stack with its bit offset in a register may reach any of them, since the offset
+is signed and moves the access above or below the address. Through a pointer
+that is not a frame address it stays out of the stack, as any other store,
+unless the offset may itself be made of a frame address. A `Byte` from an
+address that the function received does not count as such, and one from any
+other address does. A `clzero` may reach any position through any pointer,
+since it clears the aligned line of 64 bytes that holds its address and not the
+64 bytes from it on. A `push` of a segment register into 32 bits gives any
+value, since the processor may leave the high half of the slot as it was. A
+frame address stored where no position follows it, given to a callee or left in
+arguments that the positions do not cover makes the frame escape. So does a
+call to a routine that works in the frame of its caller, after which every
+position is unknown. A callee receives the arguments it removes, and one that
+removes none or an unknown amount, whose arguments the convention does not
+bound, receives every position above ESP. The bound `[ESP, ESP+n)` of one that
+removes `n > 0` bytes holds under the hypothesis that `n` is the real count,
+which the body, a row of the table or a decorated name gives
+(`stack_hypotheses` when not proven). A wrong `n` from an incomplete signature
+leaves a frame address the callee reads above it untracked, so the escape stays
+off and a later store through a pointer from memory keeps a position it could
+change. That position lists `AbiAssumed` and the hypotheses of the count, which
+the pointer carries. The results, the destroyed registers and the memory after
+every call list both, also with `n` zero, since a callee that removes more
+reads bytes that no position covers. After an escape a store through an unknown
+pointer may reach any position, a load from memory and the result of a call may
+give a frame address, and a load through such a value keeps only its site. A
+load through `fs:` is such a value too, before any escape, since the block of
+the thread holds the limits of the stack, the last exception record and its own
+address. Only a load that stays in the four bytes at `fs:[2Ch]`, the pointer to
+the thread variables, at an offset proven without a hypothesis, is as any other
+load from memory. A store through `fs:` at a proven offset below 1000h stays in
+that block and changes no position. Any other store through `fs:`, and every
+access through `gs:`, whose segment is flat on a 64-bit Windows, may reach any
+position. Before an escape a store through a pointer that is not a frame
+address keeps the locals, and keeps the incoming arguments under `NoAlias`. A
+function that calls itself with the address of an argument of that call, and
+writes through it, has no value where one would list `NoAlias`, and the search
+of `vcall` in the callers compares that address with the arguments that the
+type rests on. It tells apart the addresses from 32 bytes below the first
+argument to 92 above it. Positions left below ESP become unknown. Which ones
+those are rests on the hypotheses of ESP, and the value of a position that
+stays does not list them. If the real ESP is above it, only the system writes
+there on its own, for an exception or an asynchronous call, since the next
+`push` or `call` makes every position list the hypotheses of ESP. An exception
+handler starts with every register and position `TopF` and the escape on. Only
+EBP may be known there. The finally body, the except body, each `on` handler
+and the safecall body receive the word that the function pushed as its EBP when
 it opened the frame, under `EbpHandler`, when `CallEffects::handler_ebp` gives
 the evidence of `EbpHandler` and the block of the edge holds that `push ebp`.
-The hypothesis also covers that nothing changed the word on the stack, and
-that the function reaches `TryFinallyExit` with the EBP that the frame saved,
-since that routine runs the finally body with the EBP of its caller. A
-handler that serves more than one frame joins what each of them saved.
+The hypothesis also covers that nothing changed the word on the stack, and that
+the function reaches `TryFinallyExit` with the EBP that the frame saved, since
+that routine runs the finally body with the EBP of its caller. A handler that
+serves more than one frame joins what each of them saved.
 
 `dataflow/records.rs` looks for the code that shows the contrary, over the
 fixed point. A write of the function over the EBP of a record that is linked,

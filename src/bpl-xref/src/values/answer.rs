@@ -286,7 +286,7 @@ pub(crate) fn present(
         }
         Kind::Bits { mask, value } => Value::Bits { mask, value },
         Kind::Top => Value::Top(TopCause::NotFrame),
-        Kind::TopF => Value::Top(TopCause::Any),
+        Kind::Byte | Kind::TopF => Value::Top(TopCause::Any),
     };
     Some((found, hypotheses))
 }

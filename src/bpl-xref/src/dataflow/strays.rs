@@ -154,7 +154,7 @@ fn gives_return(state: &State, op: &Op, src: Option<Src>) -> bool {
 fn may_be_own(value: Value) -> bool {
     match value.kind() {
         Kind::Entry { reg: ESP, .. } => true,
-        Kind::TopF => value.hypotheses().is_empty(),
+        Kind::Byte | Kind::TopF => value.hypotheses().is_empty(),
         _ => false,
     }
 }

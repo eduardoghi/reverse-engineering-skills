@@ -146,6 +146,7 @@ fn limits(kind: Kind, sets: &Sets) -> Option<(u32, u32)> {
     let (least, most) = match kind {
         Kind::Const(number) => (number, number),
         Kind::Bits { mask, value } => (value, value | !mask),
+        Kind::Byte => (0, 0xff),
         Kind::Set(set) => {
             let mut numbers = sets.atoms(set).iter().map(|atom| match atom.kind() {
                 Kind::Const(number) => Some(number),
@@ -620,19 +621,28 @@ fn indexed(
         let plain = |place| Reach::plain(place, whole, false);
         return [root(mem.base).map(plain), None];
     }
+    // The dwords from the address to the ones of the bit, whose offset has a sign, in 16 bits for an
+    // operand of 16.
+    let (whole, bits) = match usize::from(mem.bit) < GPRS {
+        true => {
+            let bits = limits(state.reg(mem.bit).kind(), sets);
+            let bits = bits.filter(|&(_, most)| most <= i16::MAX as u32);
+            let dwords = bits.map(|(least, most)| (least / 32 * 4, most / 32 * 4));
+            (Some(DWORD.into()), dwords)
+        }
+        false => (whole, Some((0, 0))),
+    };
     let reach = |place: Option<Place>, index: u8, scale: u8| {
         let place = place?;
         let kind = match usize::from(index) < GPRS {
             true => state.reg(index).kind(),
             false => Kind::Const(0),
         };
-        let is_apart = mem.bit == NO_REG && !by_dwords(kind, scale.max(1), sets);
-        let ends = limits(kind, sets)
-            .filter(|_| mem.bit == NO_REG)
-            .and_then(|(least, most)| {
-                let scaled = |one: u32| one.checked_mul(scale.max(1).into());
-                Some((scaled(least)?, scaled(most)?))
-            });
+        let is_apart = !by_dwords(kind, scale.max(1), sets);
+        let ends = limits(kind, sets).zip(bits).and_then(|(index, bits)| {
+            let sum = |one: u32, bits: u32| one.checked_mul(scale.max(1).into())?.checked_add(bits);
+            Some((sum(index.0, bits.0)?, sum(index.1, bits.1)?))
+        });
         let Some((least, most)) = ends else {
             return Some(Reach {
                 extent: Extent::Anywhere,

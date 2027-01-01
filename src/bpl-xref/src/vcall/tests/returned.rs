@@ -63,23 +63,55 @@ fn a_register_that_a_routine_may_lose_brings_no_object() {
     }
 }
 
+/// A method that keeps its object in its frame while the routine of `code` runs, and pushes after it.
+fn kept_in_frame(code: &[u8]) -> Shapes {
+    let code: &'static [u8] = code.to_vec().leak();
+    made(&|_| {
+        // push ecx
+        let last = vec![
+            Bytes(&[0x51]),
+            TAKE,
+            TABLE,
+            BY_EDX,
+            Bytes(&[0x8b, 0xe5, 0x5d]),
+        ];
+        [vec![ENTER, KEEP], with_return(&[Bytes(code)]), last]
+    })
+}
+
+/// A routine that takes an element out of a set of the object writes in the dwords of the set. With
+/// any other offset the bit may be of the table of the object, or of the EBP that the routine saved.
+#[test]
+fn a_routine_that_changes_a_bit_of_the_object_keeps_it() {
+    // push ebp; mov ebp, esp; add esp, -8; mov [ebp-5], dl; mov [ebp-4], eax; mov al, [ebp-5]
+    const START: &[u8] = &[
+        0x55, 0x8b, 0xec, 0x83, 0xc4, 0xf8, 0x88, 0x55, 0xfb, 0x89, 0x45, 0xfc, 0x8a, 0x45, 0xfb,
+    ];
+    // mov edx, [ebp-4], and lea edx, [ebp-8]
+    const OBJECT: &[u8] = &[0x8b, 0x55, 0xfc];
+    const FRAME: &[u8] = &[0x8d, 0x55, 0xf8];
+    // and eax, 0xff
+    const BYTE: &[u8] = &[0x25, 0xff, 0, 0, 0];
+    // btr [edx+4], eax, and btr [edx], eax
+    const AFTER: &[u8] = &[0x0f, 0xb3, 0x42, 4];
+    const TABLE_TOO: &[u8] = &[0x0f, 0xb3, 0x02];
+    // pop ecx; pop ecx; pop ebp
+    const END: &[u8] = &[0x59, 0x59, 0x5d];
+    let routine = |parts: [&[u8]; 3]| kept_in_frame(&[START, &parts.concat(), END].concat());
+    assert_kept("a set", &[0, 1], &routine([OBJECT, BYTE, AFTER]));
+    for (name, parts) in [
+        ("an offset with no bound", [OBJECT, &[], AFTER]),
+        ("a set over the table", [OBJECT, BYTE, TABLE_TOO]),
+        ("a set in the frame of the routine", [FRAME, BYTE, AFTER]),
+    ] {
+        assert_untyped(name, &routine(parts));
+    }
+}
+
 /// After a routine whose returns leave the stack at two places, a write by the stack may be over the
 /// place of an object.
 #[test]
 fn a_routine_with_two_counts_leaves_no_object_in_the_frame() {
-    let kept_in_frame = |code: &'static [u8]| {
-        made(&|_| {
-            // push ecx
-            let last = vec![
-                Bytes(&[0x51]),
-                TAKE,
-                TABLE,
-                BY_EDX,
-                Bytes(&[0x8b, 0xe5, 0x5d]),
-            ];
-            [vec![ENTER, KEEP], with_return(&[Bytes(code)]), last]
-        })
-    };
     // test ecx, ecx; je past ret 4
     let counts = &[0x85, 0xc9, 0x74, 3, 0xc2, 4, 0];
     assert_untyped("two counts", &kept_in_frame(counts));

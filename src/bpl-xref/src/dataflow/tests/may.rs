@@ -280,6 +280,43 @@ fn a_write_that_no_return_follows_is_not_told() {
 
 /// A string instruction is told however the direction flag is, by as much as the ones before it
 /// moved EDI.
+/// A bit offset goes on in the dwords after the address, up to the one of the most that it can be,
+/// and in the ones before it unless a mask leaves it no sign.
+#[test]
+fn a_write_of_a_bit_is_told_by_the_most_that_its_offset_can_be() {
+    // btr [eax+4], edx
+    const BTR: &[u8] = &[0x0f, 0xb3, 0x50, 4];
+    let told = |before: &[&[u8]], write| {
+        let found = line(&[before, &[write]].concat());
+        assert!(found.len() == 1, "{found:?}");
+        assert_eq!(found[0].0, IN_EAX);
+        (found[0].2, found[0].3)
+    };
+    for (before, expected) in [
+        (&[][..], (4, Extent::Anywhere)),
+        // and edx, 0xff, 0x1f and 0x7fff
+        (&[&[0x81, 0xe2, 0xff, 0, 0, 0][..]], (4, Extent::Bytes(32))),
+        (&[&[0x83, 0xe2, 0x1f]], (4, Extent::Bytes(4))),
+        (&[&[0x81, 0xe2, 0xff, 0x7f, 0, 0]], (4, Extent::Past)),
+        // and edx, 0xffff, which is a negative number for an operand of 16 bits
+        (&[&[0x81, 0xe2, 0xff, 0xff, 0, 0]], (4, Extent::Anywhere)),
+        // mov edx, 69 and mov edx, -1
+        (&[&[0xba, 69, 0, 0, 0]], (12, Extent::Bytes(4))),
+        (&[&[0xba, 0xff, 0xff, 0xff, 0xff]], (4, Extent::Anywhere)),
+        // mov edx, esp; and edx, 0xff
+        (
+            &[&[0x8b, 0xd4], &[0x81, 0xe2, 0xff, 0, 0, 0]],
+            (4, Extent::Bytes(32)),
+        ),
+    ] {
+        assert_eq!(told(before, BTR), expected, "{before:02x?}");
+    }
+    // and ecx, 3; and edx, 0xff; btr [eax+4*ecx+4], edx
+    let indexed: [&[u8]; 2] = [&[0x83, 0xe1, 3], &[0x81, 0xe2, 0xff, 0, 0, 0]];
+    let write = &[0x0f, 0xb3, 0x54, 0x88, 4];
+    assert_eq!(told(&indexed, write), (4, Extent::Bytes(44)));
+}
+
 #[test]
 fn a_string_instruction_goes_either_way() {
     // lea edi, [eax+16]; movsd four times

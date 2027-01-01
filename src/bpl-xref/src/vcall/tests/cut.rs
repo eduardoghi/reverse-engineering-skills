@@ -551,11 +551,18 @@ fn a_routine_past_a_size_leaves_the_refusal_of_a_write() {
         ]
         .concat()
     };
+    // and ecx, mask; btc [eax+16], ecx; ret
+    let changed = |mask: u32| {
+        let mask = mask.to_le_bytes();
+        [&[0x81, 0xe1][..], &mask, &[0x0f, 0xbb, 0x48, 16, 0xc3]].concat()
+    };
     for (name, routine, alone) in [
         ("252 bytes", indexed(0x3e), KEPT),
         ("256 bytes", indexed(0x3f), LIMITED),
         ("a fill of 252 bytes", filled(63), KEPT),
         ("a fill of 300 bytes", filled(75), LIMITED),
+        ("a bit of 252 bytes", changed(0x7df), KEPT),
+        ("a bit of 4096 bytes", changed(0x7fff), LIMITED),
     ] {
         assert_eq!(called(&routine, &[]), alone, "{name}");
         // mov [eax+8], eax, and the same past test edx, edx; je

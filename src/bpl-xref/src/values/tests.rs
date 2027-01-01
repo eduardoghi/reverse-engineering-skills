@@ -902,7 +902,9 @@ fn the_presentation_keeps_every_hypothesis_and_is_paid_for_what_it_asks() {
             Value::Top(TopCause::NotFrame) => {
                 assert!(matches!(kind, Kind::Top | Kind::Set(_)), "{kind:?}")
             }
-            Value::Top(TopCause::Any) => assert_eq!(kind, Kind::TopF),
+            Value::Top(TopCause::Any) => {
+                assert!(matches!(kind, Kind::Byte | Kind::TopF), "{kind:?}")
+            }
         }
     }
     assert!(

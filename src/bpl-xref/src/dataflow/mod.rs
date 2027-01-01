@@ -1293,7 +1293,7 @@ fn returns_kept(
             Kind::Entry { reg: EAX, delta: 0 } if asks.constructs || is_told(value) => {
                 GivesBack::Received
             }
-            Kind::Top | Kind::TopF if asks.constructs => GivesBack::Received,
+            Kind::Byte | Kind::Top | Kind::TopF if asks.constructs => GivesBack::Received,
             Kind::Const(at) => match put {
                 Some((place, table)) if place == at => GivesBack::Object(table),
                 _ => GivesBack::Number(at),
@@ -2045,8 +2045,9 @@ pub(crate) mod sample {
     pub(crate) fn value(random: &mut u64) -> Value {
         let hypotheses = HypothesisSet::from_bits((xorshift(random) >> 7) as u8 & 0x3f);
         let small = (xorshift(random) % 6) as u32;
-        let kind = match xorshift(random) % 9 {
+        let kind = match xorshift(random) % 10 {
             0 => Kind::Top,
+            9 => Kind::Byte,
             1 => Kind::TopF,
             2 => Kind::Const(small << (8 * (xorshift(random) % 4))),
             3 => Kind::Entry {

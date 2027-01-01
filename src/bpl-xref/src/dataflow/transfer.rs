@@ -328,6 +328,11 @@ fn sum(state: &State, mem: Mem, sets: &Sets) -> (Kind, HypothesisSet, Value) {
     (sum, hypotheses, bit)
 }
 
+/// Whether the bit offset `bit` stays near the address `kind`, one that the function received.
+fn is_near(kind: Kind, bit: Value) -> bool {
+    matches!(kind, Kind::Entry { .. } | Kind::Arg { .. }) && bit.kind() == Kind::Byte
+}
+
 /// Where `mem` points in `state`, with the hypotheses of its address.
 pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisSet) {
     if mem.base == UNKNOWN_BASE || mem.segment == Segment::Gs {
@@ -344,8 +349,13 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
         }
         _ if mem.segment == Segment::Fs => Place::Thread(None),
         // The bit offset moves the access to an offset the analysis does not
-        // know, as an index that may be a frame address does.
-        kind if mem.bit != NO_REG && (domain::is_frame(kind) || bit.may_be_frame()) => {
+        // know, as an index that may be a frame address does. One of a byte
+        // leads nowhere near the frame from an address that the function
+        // received, which the list of its writes tells (`may/list.rs`). Of a
+        // write by any other address nothing is told.
+        kind if mem.bit != NO_REG
+            && (domain::is_frame(kind) || bit.may_be_frame() && !is_near(kind, bit)) =>
+        {
             Place::AnyFrame
         }
         Kind::Entry { reg: ESP, delta } => Place::Frame(delta),
