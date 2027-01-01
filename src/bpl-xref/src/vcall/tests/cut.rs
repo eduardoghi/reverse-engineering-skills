@@ -73,6 +73,8 @@ fn sums(count: usize) -> Part {
 /// `mov ecx, [ecx+8]`, and `inc ecx`.
 const LOAD: &[u8] = &[0x8b, 0x49, 8];
 const STEP: &[u8] = &[0x41];
+/// `test edx, edx`, and a jump over `inc ecx`, which is one more definition of it.
+const OVER: &[u8] = &[0x85, 0xd2, 0x74, 1, 0x41];
 /// `lea ecx, [ecx]`, which adds nothing.
 const SAME: &[u8] = &[0x8d, 0x09];
 
@@ -87,11 +89,12 @@ fn pushes(count: usize) -> Part {
 
 /// What gives ECX, with the most of it that is followed.
 type Limit = (&'static str, usize, fn(usize) -> Part);
-const LIMITS: [Limit; 4] = [
+const LIMITS: [Limit; 5] = [
     ("loads", 3, |count| times(LOAD, count)),
     ("followed", 32, |count| times(STEP, count)),
     ("names", 7, sums),
     ("pushed", 31, pushes),
+    ("defined", 3, |count| times(OVER, count)),
 ];
 
 #[test]
@@ -102,10 +105,6 @@ fn an_answer_lost_past_a_limit_names_it() {
             assert_eq!(write(last), KEPT, "{name} {is_field}");
             assert_eq!(write(last + 1), LIMITED, "{name} {is_field}");
         }
-        // test edx, edx and a jump over inc ecx. A register has four definitions at most, which is no
-        // limit of this search.
-        let many = |_: &Cells| [times(&[0x85, 0xd2, 0x74, 1, 0x41], 4), by_ecx(5)].concat();
-        assert_eq!(told(is_field, &many), GONE, "{is_field}");
     }
 }
 
@@ -147,6 +146,55 @@ fn a_value_past_a_limit_names_it() {
     };
     assert_eq!(value(16), KEPT);
     assert_eq!(value(17), LIMITED);
+    // mov ecx, [edx], and a jump over the same again, some times, and mov [eax+8], ecx, or
+    // lea edi, [ecx] and mov [eax+8], edi
+    let many = |count: usize, is_copied: bool| {
+        let store: &[u8] = match is_copied {
+            false => &[0x89, 0x48, 8],
+            true => &[0x8d, 0x39, 0x89, 0x78, 8],
+        };
+        told(true, &|_| {
+            let again = times(&[0x85, 0xd2, 0x74, 2, 0x8b, 0x0a], count);
+            [times(&[0x8b, 0x0a], 1), again, vec![Bytes(store)]].concat()
+        })
+    };
+    for is_copied in [false, true] {
+        assert_eq!(many(3, is_copied), KEPT, "{is_copied}");
+        assert_eq!(many(4, is_copied), LIMITED, "{is_copied}");
+    }
+}
+
+/// So can what a comparison past the last one that is read says, unless a write denies the class.
+#[test]
+fn a_comparison_past_a_limit_names_it() {
+    for is_field in PLACES {
+        // cmp dword [eax], its table; jne to what comes next
+        let compared =
+            |count: usize, first: &dyn Fn(&Cells) -> Part, last: &dyn Fn(&Cells) -> Part| {
+                told(is_field, &|cells| {
+                    let one = [
+                        Bytes(&[0x81]),
+                        Address(0x38, cells.vmts[0]),
+                        Bytes(&[0x75, 0]),
+                    ];
+                    let all = (0..count).flat_map(|_| one).collect();
+                    [first(cells), all, last(cells)].concat()
+                })
+            };
+        let none = |_: &Cells| vec![];
+        assert_eq!(compared(16, &none, &none), KEPT, "{is_field}");
+        assert_eq!(compared(17, &none, &none), LIMITED, "{is_field}");
+        // mov [eax+8], eax, or another table
+        let write = |cells: &Cells| match is_field {
+            true => times(&[0x89, 0x40, 8], 1),
+            false => put(cells.vmts[2]),
+        };
+        for count in [1, 17] {
+            assert_eq!(compared(count, &write, &none), GONE, "before, {is_field}");
+            let after = compared(count, &none, &write);
+            assert_eq!(after, GONE, "after, {is_field}");
+        }
+    }
 }
 
 /// The other write may be before, after or on another path, and may have what the object cannot or what
@@ -314,6 +362,29 @@ fn an_object_that_a_caller_passes_past_a_limit_names_it() {
         made.app.function(&[UNKNOWN_CALL, Call(to), RET]);
     };
     assert_eq!(ask(33, &other), GONE);
+}
+
+/// A routine that gives back an object of the file does not say which one.
+#[test]
+fn an_address_that_a_routine_gives_back_names_none() {
+    // mov eax, the start of the code; mov dword [eax], 5; ret
+    let kind = Kind {
+        create: Some(&[0xb8, 0, 0x10, 0x40, 0, 0xc7, 0x00, 5, 0, 0, 0, 0xc3]),
+        ..Kind::default()
+    };
+    // mov ebx, eax; the call; mov ecx, eax; the write, or nothing; mov eax, ebx
+    let given = |write: Part| {
+        told_of(kind, false, &|cells| {
+            let call = [
+                Bytes(&[0x8b, 0xd8]),
+                Call(cells.create),
+                Bytes(&[0x8b, 0xc8]),
+            ];
+            [&call[..], &write, &[Bytes(&[0x8b, 0xc3])]].concat()
+        })
+    };
+    assert_eq!(given(vec![]), KEPT);
+    assert_eq!(given(by_ecx(5)), GONE);
 }
 
 /// What a limit took in a function says nothing of the next one.

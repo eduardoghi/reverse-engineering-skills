@@ -63,7 +63,8 @@ pub enum PlaceBy {
     Code,
     /// The code, but only past a write that [may end](Reached::may_end) the path.
     CodePast,
-    /// Only that a limit ended the search for what one of the two addresses comes from.
+    /// Only that a limit ended the search for what one of the two addresses comes from, or for the
+    /// comparisons that say what the place has.
     Limit,
 }
 
@@ -98,7 +99,8 @@ const LOADS: usize = 3;
 /// The most names of one address.
 const NAMES: usize = 8;
 /// The most definitions that are followed for the names of one address, or for one value. An address
-/// with more than one of these limits allows is [cut](Cut::Limit), and so is a value.
+/// with more than one of these limits allows is [cut](Cut::Limit), and so is a value. So is one that
+/// comes from a register with more than [`DEFINITIONS`](super::super::DEFINITIONS).
 const FOLLOWED: u32 = 32;
 
 /// Where an address starts.
@@ -386,6 +388,9 @@ struct Place {
 enum Look {
     /// An address that one of them cut can be any other.
     All,
+    /// The same, and the writes that the code says are noted on the way, which is the one of
+    /// [`Look::Told`] when the address of the place is whole.
+    Both,
     /// It is only what was found, so only the writes that the code says are left.
     Told,
     /// The same, and a write ends the way where it would if its address were that of the place.
@@ -486,8 +491,12 @@ pub(super) struct Reaches {
     seen: Vec<[u8; WAYS]>,
     marked: Vec<u32>,
     open: Vec<Turn>,
-    /// How many of the stores that can be in the place of now no way came to yet.
+    /// How many of the stores that can be in the place of now no way came to yet, and of those that
+    /// the code says, which only [`Look::Both`] counts apart.
     left: usize,
+    untold: usize,
+    /// The store of each of the last ones of [`Closing::reached`], the ones of the place of now.
+    owners: Vec<u32>,
     /// The operations that make again something that a place depends on.
     turns: Vec<(usize, Way)>,
     /// The blocks that end in a test, with the one where both sides are the same.
@@ -503,7 +512,7 @@ pub(super) struct Near {
 }
 
 /// The most tests of a program that are read. With one more, every place of the list can have what
-/// is not known.
+/// is not known, by [a limit](PlaceBy::Limit).
 const TESTS: usize = 16;
 
 /// The comparisons of a program that can tell which table an object has where a jump goes.
@@ -1033,9 +1042,10 @@ impl Read<'_> {
                         at: Va(self.base + u64::from(self.program.sites[past as usize])),
                         fixed: None,
                         value: ReachedValue::Made,
-                        place: PlaceBy::Code,
+                        place: PlaceBy::Limit,
                         may_end: false,
                     };
+                    closing.is_cut = true;
                     let budget = meter.budget.parent_mut();
                     budget.push(&mut closing.reached, reached)?;
                 }
@@ -1530,7 +1540,11 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
-        let mut names = Names::NONE.or_cut(untold_if(reached.from == Definitions::Unknown));
+        let mut names = Names::NONE;
+        // There are more than the solver keeps.
+        if reached.from == Definitions::Unknown {
+            names.cut = Cut::Limit;
+        }
         for &site in reached.sites() {
             names.join(&self.names_of_site(site, followed, closing, meter)?);
         }
@@ -2323,7 +2337,7 @@ impl Place {
     /// Whether it can be at any address too.
     fn is_open(&self) -> bool {
         match self.look {
-            Look::All => self.names.cut != Cut::No,
+            Look::All | Look::Both => self.names.cut != Cut::No,
             Look::Told | Look::Ending => self.names.cut == Cut::Untold,
         }
     }
@@ -2359,7 +2373,7 @@ impl Place {
             }
         }
         let counts = match self.look {
-            Look::All => Cut::Limit,
+            Look::All | Look::Both => Cut::Limit,
             Look::Told | Look::Ending => Cut::Untold,
         };
         if self.cut_with(store) >= counts {
@@ -2372,6 +2386,15 @@ impl Place {
             }
             _ => None,
         }
+    }
+
+    /// Whether the code says that `store` can be in the place by the names of `way`.
+    fn told(&self, store: &Store, way: Way) -> bool {
+        let told = Place {
+            look: Look::Told,
+            ..*self
+        };
+        told.hit(store, way).is_some()
     }
 
     /// What the two addresses lack.
@@ -2419,7 +2442,7 @@ impl Place {
 
 impl Read<'_> {
     /// Gives what each path may leave in `place`. Where a limit cut an address, what the code says by
-    /// itself is found first.
+    /// itself is found too, and a write that is not of that is there only by the limit.
     fn go_back(
         &self,
         place: &Place,
@@ -2432,26 +2455,38 @@ impl Read<'_> {
             Cut::Limit => true,
             Cut::Untold => false,
         };
-        reaches.may_end = false;
-        if reaches.is_cut {
-            let told = Place {
-                look: Look::Told,
-                ..*place
-            };
-            self.look_back(&told, reaches, closing, meter)?;
-            if reaches.may_end {
-                let ending = Place {
-                    look: Look::Ending,
-                    ..*place
-                };
-                self.look_back(&ending, reaches, closing, meter)?;
-            }
+        if !reaches.is_cut {
+            return self.look_back(place, reaches, closing, meter);
         }
-        self.look_back(place, reaches, closing, meter)
+        reaches.may_end = false;
+        reaches.owners.clear();
+        let as_found = |look| Place { look, ..*place };
+        if place.names.cut == Cut::No {
+            self.look_back(&as_found(Look::Both), reaches, closing, meter)?;
+        } else {
+            self.look_back(&as_found(Look::Told), reaches, closing, meter)?;
+            self.look_back(place, reaches, closing, meter)?;
+        }
+        if reaches.may_end {
+            self.look_back(&as_found(Look::Ending), reaches, closing, meter)?;
+        }
+        let owners = &reaches.owners;
+        meter.charge(owners.len() as u64)?;
+        let first = closing.reached.len() - owners.len();
+        for (one, &owner) in closing.reached[first..].iter_mut().zip(owners) {
+            one.place = match reaches.stores[owner as usize].told {
+                Some((to, by)) if to == place.to => match reaches.may_end {
+                    true => by,
+                    false => PlaceBy::Code,
+                },
+                _ => PlaceBy::Limit,
+            };
+            closing.is_cut |= one.place != PlaceBy::Code;
+        }
+        Ok(())
     }
 
-    /// Goes back from `place` by every path. Once that was done for what the code says by itself, a
-    /// write that was not found then is there only by a limit.
+    /// Goes back from `place` by every path.
     fn look_back(
         &self,
         place: &Place,
@@ -2461,9 +2496,17 @@ impl Read<'_> {
     ) -> Result<(), Stop> {
         let all = place.all_ways();
         meter.charge(reaches.stores.len() as u64)?;
-        let hits = reaches.stores.iter();
-        let hits = hits.filter(|store| place.hit(store, all).is_some());
-        reaches.left = hits.count();
+        (reaches.left, reaches.untold) = (0, 0);
+        for store in &reaches.stores {
+            if place.hit(store, all).is_some() {
+                reaches.left += 1;
+                // What the code says is among them.
+                if place.look == Look::Both {
+                    meter.charge(1)?;
+                    reaches.untold += usize::from(place.told(store, all));
+                }
+            }
+        }
         if reaches.left == 0 {
             return Ok(());
         }
@@ -2490,7 +2533,7 @@ impl Read<'_> {
         };
         budget.push(&mut reaches.open, first)?;
         // Once each one that can be in the place was seen, the ways say nothing more.
-        while reaches.left != 0
+        while (reaches.left, reaches.untold) != (0, 0)
             && let Some(turn) = reaches.open.pop()
         {
             self.go_through(turn, place, reaches, closing, meter)?;
@@ -2630,9 +2673,21 @@ impl Read<'_> {
                 if store.to.is_some_and(|to| by != By::Test(to)) {
                     continue;
                 }
-                if place.look != Look::All && by != By::Exception && place.may_be_certain(&store) {
+                // Past the last write that the code says there is none to hide.
+                let looks = match place.look {
+                    Look::All => false,
+                    Look::Both => reaches.untold != 0,
+                    Look::Told | Look::Ending => true,
+                };
+                if looks && by != By::Exception && place.may_be_certain(&store) {
                     reaches.may_end = true;
                     is_over |= place.look == Look::Ending;
+                }
+                if place.look == Look::Both && place.told(&store, way) {
+                    let told = &mut reaches.stores[next].told;
+                    let is_new = told.replace((place.to, PlaceBy::CodePast))
+                        != Some((place.to, PlaceBy::CodePast));
+                    reaches.untold -= usize::from(is_new);
                 }
                 let Some(hit) = place.hit(&store, way) else {
                     continue;
@@ -2818,7 +2873,7 @@ impl Read<'_> {
     ) -> Result<(), Stop> {
         meter.charge(1)?;
         let by = match place.look {
-            Look::All => None,
+            Look::All | Look::Both => None,
             Look::Told => Some((place.to, PlaceBy::CodePast)),
             Look::Ending => Some((place.to, PlaceBy::Code)),
         };
@@ -2868,12 +2923,6 @@ impl Read<'_> {
             Hit::Same => None,
             Hit::Fixed(at) => Some(at),
         };
-        let by = match store.told {
-            _ if !reaches.is_cut => PlaceBy::Code,
-            Some((to, _)) if to == place.to && !reaches.may_end => PlaceBy::Code,
-            Some((to, by)) if to == place.to => by,
-            _ => PlaceBy::Limit,
-        };
         let may_end = place.may_be_certain(store);
         for value in first..last {
             let value = match is_part {
@@ -2889,12 +2938,15 @@ impl Read<'_> {
                 at: Va(self.base + u64::from(store.write.site)),
                 fixed,
                 value,
-                place: by,
+                place: PlaceBy::Code,
                 may_end,
             };
-            closing.is_cut |= by != PlaceBy::Code || value == ReachedValue::Cut;
+            closing.is_cut |= value == ReachedValue::Cut;
             let budget = meter.budget.parent_mut();
             budget.push(&mut closing.reached, reached)?;
+            if reaches.is_cut {
+                budget.push(&mut reaches.owners, at as u32)?;
+            }
         }
         Ok(())
     }
@@ -2923,7 +2975,7 @@ impl Read<'_> {
             Base::Register(reg) => {
                 let from = self.held_before(store.op, reg, closing, meter)?;
                 if from.reached.from == Definitions::Unknown {
-                    let value = ReachedValue::Made;
+                    let value = ReachedValue::Cut;
                     return Ok(meter.budget.parent_mut().push(values, value)?);
                 }
                 if from.reached.sites().is_empty() {
@@ -3003,7 +3055,7 @@ impl Read<'_> {
                 let from = self.held_before(op, from, closing, meter)?;
                 if from.reached.sites().is_empty() {
                     let value = match from.reached.from {
-                        Definitions::Unknown => ReachedValue::Made,
+                        Definitions::Unknown => ReachedValue::Cut,
                         _ => ReachedValue::Unknown.plus(disp),
                     };
                     meter.budget.parent_mut().push(values, value)?;

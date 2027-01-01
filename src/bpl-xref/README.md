@@ -1045,19 +1045,18 @@ when that is in the block of the load.
 An address has at most eight names, with at most three loads each, at most 32 definitions are
 followed for it, and a register has at most four of them. One that goes past any of these may be of
 any object, so a write by it may be in every place, and every write may be in the place that it is
-of. What a loop adds to an address is a displacement that is not known, and no limit. A value of
-more than 32 definitions can be any, and another one that is not followed to where it comes from
-counts as one that the function calculates. At most 16 comparisons of a function are read, and with
-one more the class goes away.
+of. What a loop adds to an address is a displacement that is not known, and no limit. A value past
+one of the two limits of definitions can be any, and another one that is not followed to where it
+comes from counts as one that the function calculates. At most 16 comparisons of a function are
+read, and with one more the class goes away.
 
-`Objects::is_by_limit` says when the class goes away only by one of three of these limits, which are
-the eight names, the three loads and the 32 definitions, and `vcall` then gives the limit
-`AddressSearch`. It asks whether the class would stay with what was found until there. A write that
-denies it by what the code shows takes the class by itself, in any order, and no limit is told. One
-exception is a write that comes before one by an address past a limit, when that one leaves what the
-object can have and may be certain to be in the same place. It would hide the first one, so the limit
-is told. The class also goes away by the four definitions of a register and by the comparisons, and
-those are not told.
+`Objects::is_by_limit` says when the class goes away only by one of these limits, which are the eight
+names, the three loads, the 32 definitions, the four of a register and the 16 comparisons, and `vcall`
+then gives the limit `AddressSearch`. It asks whether the class would stay with what was found until
+there. A write that denies it by what the code shows takes the class by itself, in any order, and no
+limit is told, though a comparison that is not read could end the path to it. One exception is a write
+that comes before one by an address past a limit, when that one leaves what the object can have and
+may be certain to be in the same place. It would hide the first one, so the limit is told.
 
 What this rests on is not told apart. The class goes away also when the path holds only by something
 that the answer does not name, and `--without` never brings it back. Its `Denial` is never certain,
