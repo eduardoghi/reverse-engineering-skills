@@ -580,13 +580,19 @@ fn a_value_past_a_limit_is_not_known_to_be_of_the_field() {
 /// The object is in `[ebp-8]`, whose value the dataflow loses by the call. `stores` are before it.
 /// `put` is what the function does then by ECX, which has that value.
 fn lost(stores: &[Code<'static>], put: Code<'static>) -> Part {
+    // mov ecx, [ebp-8]
+    lost_by(Bytes(&[0x8b, 0x4d, 0xf8]), stores, put)
+}
+
+/// The same with the load of ECX by `load`.
+fn lost_by(load: Code<'static>, stores: &[Code<'static>], put: Code<'static>) -> Part {
     // push ebx; push ebp; mov ebp, esp; add esp, -32; mov ebx, eax; mov [ebp-8], edx
     let first = Bytes(&[
         0x53, 0x55, 0x8b, 0xec, 0x83, 0xc4, 0xe0, 0x8b, 0xd8, 0x89, 0x55, 0xf8,
     ]);
-    // lea edx, [ebp-4]; the call; mov ecx, [ebp-8]; the write; mov eax, ebx
+    // lea edx, [ebp-4]; the call; the load; the write; mov eax, ebx
     let call = [Bytes(&[0x8d, 0x55, 0xfc]), UNKNOWN_CALL];
-    let store = [Bytes(&[0x8b, 0x4d, 0xf8]), put];
+    let store = [load, put];
     let last = Bytes(&[0x8b, 0xc3, 0x8b, 0xe5, 0x5d, 0x5b]);
     [&[first][..], stores, &call, &store, &[last]].concat()
 }
@@ -631,6 +637,27 @@ fn a_place_of_the_frame_that_was_lost_can_have_what_was_stored_there() {
     };
     assert_kept("followed", true, &|_| lost(&others(31), ITSELF));
     assert_gone("followed", true, &|_| lost(&others(32), ITSELF));
+}
+
+/// What a pointer to the frame reads is what the frame has there.
+#[test]
+fn a_load_by_a_pointer_to_the_frame_can_give_the_object() {
+    for is_field in PLACES {
+        // push eax or push edx; mov ecx, esp; mov ecx, [ecx]; mov [ecx+at], eax; pop ecx
+        let by = |push: u8| {
+            let at = if is_field { 8 } else { 0 };
+            let code = [push, 0x8b, 0xcc, 0x8b, 0x09, 0x89, 0x41, at, 0x59];
+            move |_: &Cells| vec![Bytes(code.to_vec().leak())]
+        };
+        assert_gone("the object", is_field, &by(0x50));
+        assert_kept("another", is_field, &by(0x52));
+    }
+    // lea ecx, [ebp-8]; mov ecx, [ecx], after the call that loses it, and mov [ebp-8], eax before
+    let load = Bytes(&[0x8d, 0x4d, 0xf8, 0x8b, 0x09]);
+    let object = [Bytes(&[0x89, 0x45, 0xf8]), Bytes(&[0x85, 0xd2, 0x74, 0])];
+    assert_gone("lost", true, &|_| lost_by(load, &object, ITSELF));
+    assert_kept("lost", true, &|_| lost_by(load, &object, NO_OBJECT));
+    assert_kept("another lost", true, &|_| lost_by(load, &[], ITSELF));
 }
 
 /// What a loop puts there after the load is there in the next turn.

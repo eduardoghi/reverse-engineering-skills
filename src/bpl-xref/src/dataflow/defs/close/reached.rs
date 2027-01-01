@@ -1651,7 +1651,8 @@ impl Read<'_> {
             return Ok(names);
         }
         if let Some(mem) = loaded_by(what, reg) {
-            return self.names_loaded(op, &mem, own, followed, closing, meter);
+            let names = self.names_loaded(op, &mem, own, followed, closing, meter)?;
+            return self.names_pointed(op, &mem, names, site, followed, closing, meter);
         }
         if let Some(given) = self.given_by(op, reg) {
             let mut names = match given.value {
@@ -1810,6 +1811,48 @@ impl Read<'_> {
             None => return Ok(own),
         };
         Ok(from.loaded(mem.disp as i32, own.all[0].path.root))
+    }
+
+    /// `names`, which `op` loads at `mem` and are of `site`, or the ones of what the frame has there
+    /// when the address is one of the frame.
+    #[expect(clippy::too_many_arguments)]
+    fn names_pointed(
+        &self,
+        op: usize,
+        mem: &Mem,
+        names: Names,
+        site: DefSite,
+        followed: &mut Followed,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Names, Stop> {
+        let of_frame = |name: &Name| match name.path {
+            Path {
+                root: Root::Site(DefSite::Entry(ESP)),
+                count: 1,
+                loads: [at, ..],
+            } => Some(at),
+            _ => None,
+        };
+        let Some(at) = names.iter().find_map(of_frame) else {
+            return Ok(names);
+        };
+        let Some(value) = self.told(op, Told::Memory(*mem), meter)? else {
+            return Ok(names);
+        };
+        let found = self.names_told(value, followed, closing, meter)?;
+        if found.iter().any(|name| name.path.root != Root::Site(site)) {
+            return Ok(found);
+        }
+        // The states have lost the place, where what the function stores by EBP can be.
+        let ebp = self.told(op, Told::Register(EBP), meter)?;
+        match ebp.map(|ebp| ebp.kind()) {
+            Some(Kind::Entry { reg: ESP, delta }) => {
+                let disp = at.wrapping_sub(delta);
+                self.names_put(op, disp, names, followed, closing, meter)
+            }
+            _ => Ok(names),
+        }
     }
 
     /// The names of a value that the states tell, none when they do not say where it comes from.
