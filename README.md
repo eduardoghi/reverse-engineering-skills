@@ -414,8 +414,9 @@ Requirements for `unreal-engine`:
 - The .NET 10 SDK to build CUE4Parse and the small exporter the skill shows
 - `ue-locres`, which needs only Python 3
 - `kismet-trace`, below
-- `ue-save`, which needs nothing where its executable runs and Python 3 elsewhere (see Setup). For Oodle-compressed
-  saves it needs Python 3 everywhere and the Oodle library that the exporter downloads
+- `ue-save`, which needs nothing where the executable of a release runs and Python 3 elsewhere, including a clone (see
+  Setup). For Oodle-compressed saves it needs Python 3 everywhere, as `python.exe` or pyenv-win on Windows, and the
+  Oodle library that the exporter downloads
 
 Requirements for `dotnet-decompile`:
 
