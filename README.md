@@ -614,19 +614,22 @@ refused in the same way, and new files are written. Files are replaced on:
   `nouser_xattr` or `noxattr` the disk can have some that it hides. ZFS hides ACLs unless the dataset has
   `acltype=posixacl`, which isn't the default
 - tmpfs, ramfs and overlay, which is the root of most containers
-- FAT and exFAT (`vfat`, `msdos` and `exfat`), which have neither. The hidden and system marks of a replaced file are
-  lost there, as `chattr` flags are elsewhere
+- FAT and exFAT on Linux (`vfat`, `msdos` and `exfat`), which have neither there. The hidden and system marks of a
+  replaced file are lost, as `chattr` flags are elsewhere
 - NFS that shows both the ACL and the `user.*` attributes of the file, which takes version 4.2
-- APFS and HFS+ on macOS
+- APFS and HFS+ on macOS. A volume that ignores ownership (`noowners`), as an external disk can, doesn't show the
+  owner that the disk has for a file, and a replacement loses it without a message
 
 So they aren't on a share (`cifs`, `smbfs`), an NTFS volume, a drive of Windows in WSL, any mount of FUSE, such as
 `sshfs` or `fuse-overlayfs`, NFS before 4.2, nor in a folder of the host in a virtual machine or container when it
-comes by `9p`, `virtiofs`, `vboxsf` or `fakeowner`, as with Docker Desktop. An ordinary bind mount of Linux has the
-file system of the folder that it shows.
+comes by `9p`, `virtiofs`, `vboxsf` or `fakeowner`, as with Docker Desktop. Nor are they on FAT and exFAT on macOS,
+which keeps the attributes of a file there in another one, `._NAME`, and it wasn't tested whether a new file gets
+them. An ordinary bind mount of Linux has the file system of the folder that it shows.
 
 Linux tells the mount in `/proc`. Without it, every replacement is refused. In a `chroot` whose root isn't a mount
-point, only `/proc/1/mountinfo` tells it, which usually only root can read, and the others are refused. An overlay
-shows what its folders show, so one over a folder on a share, or on a disk that hides ACLs, isn't noticed.
+point, only `/proc/1/mountinfo` can tell it, which takes a first process that is in the same mount namespace and
+that `/proc` shows. Otherwise the replacement is refused. An overlay shows what its folders show, so one over a
+folder on a share, or on a disk that hides ACLs, isn't noticed.
 
 Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
 could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and

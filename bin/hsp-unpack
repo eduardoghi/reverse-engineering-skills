@@ -1821,6 +1821,8 @@ SHOWN_MOUNTS = {"tmpfs", "ramfs", "overlay", "vfat", "msdos", "exfat"}
 # These can keep an ACL or attributes that the options of the mount hide.
 DISK_MOUNTS = {"ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "bcachefs", "zfs"}
 HIDING_OPTIONS = {"nouser_xattr", "noxattr"}
+# Not FAT and exFAT, where macOS keeps the attributes of a file in another one, ._NAME. Nobody has seen whether those of
+# a replaced file are kept.
 SHOWN_MOUNTS_OF_MAC = {"apfs", "hfs"}
 NO_ATTRIBUTES = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
 Mount = namedtuple("Mount", "kind options")
@@ -3045,10 +3047,11 @@ these can't be kept, the old file stays. Other hard links to the old file keep i
 
 On Linux and macOS a file is only replaced on a file system that is known to show all that it has,
 and new files are written on any. Those are ext2 to ext4, btrfs, xfs, f2fs, bcachefs and zfs, unless
-mounted without ACLs or attributes, tmpfs, ramfs, overlay, FAT and exFAT, NFS that shows the ACL and
-the user.* attributes, which takes 4.2, and APFS and HFS+ on macOS. Every other one refuses, such as
-a share, an NTFS volume, any mount of FUSE, and a folder of the host in a container or virtual
-machine, and so does a folder whose mount Linux doesn't tell, as without /proc.
+mounted without ACLs or attributes, tmpfs, ramfs, overlay, FAT and exFAT on Linux, NFS that shows the
+ACL and the user.* attributes, which takes 4.2, and APFS and HFS+ on macOS. Every other one refuses,
+such as a share, an NTFS volume, any mount of FUSE, FAT and exFAT on macOS, and a folder of the host in
+a container or virtual machine, and so does a folder whose mount Linux doesn't tell, as without /proc.
+A macOS volume that ignores ownership doesn't show the owner that the disk has, which is then lost.
 
 On Windows a replaced file keeps its owner, group, DACL, hidden, system, not content indexed and
 compressed attributes, named streams and creation time, or isn't replaced. The new content is

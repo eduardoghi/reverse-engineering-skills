@@ -234,14 +234,15 @@ class Rules(unittest.TestCase):
             *((kind, "rw", [acl, "user.a"], shown, False) for kind in (
                 "cifs", "smb3", "smbfs", "ntfs", "ntfs3", "fuseblk", "drvfs", "vboxsf", "9p", "virtiofs", "fakeowner", "fuse",
                 "fuse.sshfs", "fuse.smbnetfs", "fuse.mergerfs", "ceph", "gpfs", "lustre", "afs", "ecryptfs", "ext", "apfs",
-                "a file system of tomorrow", "")),
+                "a file system of tomorrow", "", "overlayx", "tmpfs2", "ext4x", "xfsx", "nfs4x")),
         ):
             with self.subTest(kind=kind, options=options, answers=answers), \
                     mock.patch.object(hsp.os, "listxattr", create=True, side_effect=[names]), \
                     mock.patch.object(hsp.os, "getxattr", create=True, side_effect=lambda file, name: self.answer(answers[name])):
                 self.assertIs(hsp.is_told(hsp.Mount(kind, options), 0), told)
-        for kind, told in (("apfs", True), ("hfs", True), ("smbfs", False), ("nfs", False), ("macfuse", False), ("webdav", False),
-                           ("ufsd_NTFS", False), ("virtiofs", False), ("ext4", False), ("", False)):
+        for kind, told in (("apfs", True), ("hfs", True), ("msdos", False), ("exfat", False), ("smbfs", False), ("nfs", False), ("macfuse", False), ("webdav", False),
+                           ("ufsd_NTFS", False), ("virtiofs", False), ("ext4", False), ("", False), ("apfsx", False),
+                           ("hfs2", False)):
             with self.subTest(mac=kind):
                 self.assertIs(hsp.is_told(hsp.Mount(kind, ""), 0, is_mac=True), told)
         for kind, broken in (("nfs", "list"), ("nfs", acl), ("nfs", user), ("ext4", acl)):
