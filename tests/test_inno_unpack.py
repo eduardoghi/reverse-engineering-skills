@@ -891,6 +891,18 @@ class Destinations(ToolCase):
                           "folders", err)
             self.assertEqual(self.read("app", *["a"] * 255, "deep"), b"deep")
 
+    def test_folders_that_are_already_there_count(self):
+        # With app, the file is inside 257 folders, and all of them are made before.
+        made = os.path.join(self.folder.name, "out", "app", *["b"] * 256)
+        try:
+            os.makedirs(made)
+        except OSError:
+            self.skipTest("this system doesn't make a folder this deep")
+        _, code, _, err = self.extract(build(files=[FileSpec("{app}\\" + "b\\" * 256 + "deeper", b"deep")]))
+        self.assertEqual(code, 2, err)
+        self.assertIn("inside more than 256 folders", err)
+        self.assertEqual(os.listdir(made), [])
+
     def test_paths_stay_inside_the_output(self):
         files = [FileSpec("{app}\\..\\..\\..\\evil.txt", b"1"), FileSpec("C:\\Windows\\System32\\evil.dll", b"2"),
                  FileSpec("\\\\server\\share\\evil.txt", b"3"), FileSpec("/etc/evil", b"4"),
