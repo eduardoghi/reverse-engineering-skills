@@ -7,7 +7,9 @@
 They need Cargo with the toolchain of the example and, on Windows, its x86_64-pc-windows-gnu target. The
 workflow native-tools.yml has both. `unittest discover` doesn't find this file.
 """
+import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -155,7 +157,7 @@ class LauncherTests(ExampleTests):
         names = ("tool", "default", "backend", "bin", "native", "source", "python", "suffix", "machine", "target", "exe",
                  "native_tool", "native_default", "native_backend", "native_bin", "native_exe", "native_python",
                  "native_program", "native_script", "refusal", "released", "reference", "build", "missing", "said",
-                 "once", "user", "native_once", *self.STARTS)
+                 "once", "user", "native_once", "only", "manifest", "line", "system", *self.STARTS)
         env = {name: "wrong" for name in names} | {"CDPATH": str(self.root)}
         self.assertEqual(self.launch("one", **env), (0, "one\n", ""))
         status, _, text = self.launch(EXAMPLE_TOOL_BACKEND="wrong")
@@ -301,6 +303,48 @@ class LauncherTests(ExampleTests):
             self.assertNotIn("said once", self.in_python(place / "absent", said=1))
         self.assertFalse((place / "absent").exists())
 
+    def test_a_tool_for_other_systems_does_not_call_its_executable_damaged(self):
+        """As pe-stacks, which is for Linux only, in Git Bash on a release."""
+        manifest, header = self.root / "src" / TOOL / "Cargo.toml", b"[package.metadata.native]"
+        self.change(manifest, manifest.read_bytes().replace(header, header + b'\nsystems = ["linux"]', 1))
+        release = self.root / "bin" / "native" / "release.json"
+        release.write_bytes(b"{}\n")
+        self.addCleanup(release.unlink)
+        if os.name == "nt":
+            self.hide(self.executable)
+            # Git Bash runs the shell script, which fall_back doesn't change there.
+            script = self.root / "bin" / TOOL
+            self.change(script, script.read_bytes().replace(b"tool rust ", b"tool rust-or-python "))
+        for name in ("Windows",) if os.name == "nt" else ("MINGW64_NT-10.0", "Darwin arm64"):
+            with self.subTest(name):
+                place = self.fall_back()
+                if os.name == "nt":
+                    options = {"command": self.shells()[1]}  # launch.cmd doesn't read the systems
+                else:
+                    options = {"command": [*self.SHELLS[0], self.launcher], "PATH": self.system(name)}
+                # Git Bash names the machine as uname does, unless the launcher tells it without uname.
+                machine = r"(Windows|MINGW64_NT\S+ x86_64)" if os.name == "nt" else re.escape(name)
+                expected = rf"\A{TOOL}: this tool is only for Linux and has no executable for {machine}"
+                text = self.in_python(place, said=1, **options)
+                self.assertRegex(text, expected + r", so the Python version runs\. This is said once\n\Z")
+                self.in_python(place, said=0, **options)
+                status, out, text = self.launch("one", EXAMPLE_TOOL_BACKEND="rust", **options)
+                self.assertEqual((status, out), (127, ""))
+                self.assertRegex(text, expected + r"\. To run the Python version, set EXAMPLE_TOOL_BACKEND=python\n\Z")
+
+    @unittest.skipIf(os.name == "nt", "Git Bash runs on no Linux")
+    def test_a_linux_on_another_machine_is_not_taken_for_another_system(self):
+        manifest, header = self.root / "src" / TOOL / "Cargo.toml", b"[package.metadata.native]"
+        self.change(manifest, manifest.read_bytes().replace(header, header + b'\nsystems = ["linux"]', 1))
+        place = self.fall_back()
+        options = {"command": [*self.SHELLS[0], self.launcher], "PATH": self.system("Linux armv7l")}
+        expected = rf"\A{TOOL}: there is no working executable for Linux armv7l"
+        text = self.in_python(place, said=1, **options)
+        self.assertRegex(text, expected + r", so the Python version runs\. This is said once\n\Z")
+        status, out, text = self.launch("one", EXAMPLE_TOOL_BACKEND="rust", **options)
+        self.assertEqual((status, out), (127, ""))
+        self.assertRegex(text, expected + r"\. To run the Python version, set EXAMPLE_TOOL_BACKEND=python\n\Z")
+
     def test_a_fallback_without_python_says_both_reasons(self):
         self.fall_back()
         self.hide(self.executable)
@@ -435,6 +479,14 @@ class LauncherTests(ExampleTests):
             self.clone()
             self.assertEqual(self.launch("", "a b", command=command), (0, "\na b\n", ""))
 
+        def test_git_bash_substitutes_no_command(self):
+            """Each one is a process, which there costs more CPU than the launcher and a short call together."""
+            bash = Path(os.environ["ProgramFiles"], "Git", "bin", "bash.exe")
+            status, out, trace = self.launch("one", command=[bash, "-x", (self.root / "bin" / TOOL).as_posix()])
+            self.assertEqual((status, out), (0, "one\n"), trace)
+            # xtrace marks what runs in a substitution with a second +.
+            self.assertEqual([line for line in trace.splitlines() if line.startswith("++")], [], trace)
+
         def test_powershell_passes_the_arguments_and_the_status(self):
             command = ["powershell", "-NoProfile", "-Command", "& $env:LAUNCHER --status 7 'a b' 100% x; exit $LASTEXITCODE"]
             self.assertEqual(self.launch(command=command, LAUNCHER=str(self.launcher)), (7, "a b\n100%\nx\n", ""))
@@ -461,6 +513,11 @@ class LauncherTests(ExampleTests):
                                                 env={**os.environ, "PATH": path, "EXAMPLE_TOOL_BACKEND": backend})
                         self.assertEqual(result.stdout.split(), [str(expected), "failed" if expected else "worked"], result.stderr)
 
+        def test_it_runs_with_command_extensions_off(self):
+            result = subprocess.run(f'cmd /d /e:off /s /c ""{self.launcher}" one"', capture_output=True, encoding="utf-8",
+                                    timeout=60)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
+
         def test_the_current_directory_is_not_searched(self):
             """Its files can come with what is being analyzed."""
             self.clone()
@@ -477,6 +534,24 @@ class LauncherTests(ExampleTests):
                             result = subprocess.run(f'cmd /d /s /c "{name} one"', capture_output=True, encoding="utf-8",
                                                     cwd=place / "work", env={**os.environ, "PATH": first + path}, timeout=60)
                             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
+
+        def test_a_folder_mounted_as_in_a_container(self):
+            """There cmd says that a file exists with a backslash at the end. A bind link is what mounts it."""
+            try:
+                api = ctypes.WinDLL("bindfltapi.dll")
+                create, remove = api.CreateBindLink, api.RemoveBindLink
+            except (OSError, AttributeError):
+                self.skipTest("this Windows has no bind links")
+            with tempfile.TemporaryDirectory() as directory:
+                mounted = Path(directory).resolve()
+                status = create(ctypes.c_wchar_p(str(mounted)), ctypes.c_wchar_p(str(self.root)), 0, 0, None)
+                if status:
+                    self.skipTest(f"CreateBindLink gave {status & 0xffffffff:#x}, and it needs an administrator")
+                try:
+                    launcher = mounted / "bin" / self.launcher.name
+                    self.assertEqual(self.launch("one", command=[launcher]), (0, "one\n", ""))
+                finally:
+                    remove(ctypes.c_wchar_p(str(mounted)))
 
         def test_the_python_of_path(self):
             """It can be in quotes, or a version of pyenv-win, whose python.bat must not run."""

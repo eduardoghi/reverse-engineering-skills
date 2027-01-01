@@ -7,8 +7,8 @@
 # or empty. launch.cmd does the same on cmd and PowerShell.
 #
 # Python in place of an executable is always said, on one line of stderr. Where nobody expects an executable, only
-# the first call says it. That is a copy that isn't a release, which has bin/native/release.json, or a system that
-# the releases don't have.
+# the first call says it. That is a copy that isn't a release, which has bin/native/release.json, a system that the
+# releases don't have, or one that the tool isn't for.
 #
 # The executable replaces the shell, so signals and the exit status are the ones of the tool. The status is 127
 # when nothing ran, because the tools use 1 and 2 for what they found in a file. When the system can't start the
@@ -55,6 +55,27 @@ is_executable() {
     esac
 }
 
+# Whether the crate of the tool names the systems that it runs on and leaves this one out. It then sets `only` to the
+# names of those. Without the line it runs on all of them. The line is read here, because a shell has no TOML parser.
+other_system() {
+    only='' manifest=$source/$tool/Cargo.toml system=${target%%-*}
+    # A Linux on another machine, which has no target.
+    case $machine in 'Linux '*) system=linux ;; esac
+    [ -f "$manifest" ] || return 1
+    while IFS= read -r line; do
+        case $line in
+            'systems = '*"\"$system\""*) return 1 ;;
+            'systems = '*)
+                case $line in *'"linux"'*) only=Linux ;; esac
+                case $line in *'"windows"'*) only="${only:+$only and }Windows" ;; esac
+                case $line in *'"darwin"'*) only="${only:+$only and }macOS" ;; esac
+                return 0
+                ;;
+        esac
+    done <"$manifest"
+    return 1
+}
+
 launch() {
     # Everything used below is set here, so nothing of the same name in the environment counts.
     # shellcheck disable=SC2154 # the launcher sets it
@@ -67,14 +88,16 @@ launch() {
     esac
 
     # A release has the executables of the systems with released=yes.
-    python=python3 suffix='' released='' machine=$(uname -sm)
+    python=python3 suffix='' released=''
+    # Git Bash is told by its library, without a process. There each one costs more than the rest of this launcher.
+    if [ -e /usr/bin/msys-2.0.dll ]; then machine=Windows; else machine=$(uname -sm); fi
     case $machine in
         'Linux x86_64') target=linux-amd64 released=yes ;;
         'Linux aarch64') target=linux-arm64 ;;
         'Darwin x86_64') target=darwin-amd64 ;;
         'Darwin arm64') target=darwin-arm64 ;;
         # Git Bash and Cygwin. Windows on ARM runs x86-64 executables.
-        MINGW* | MSYS* | CYGWIN*) target=windows-amd64 released=yes python=python suffix=.exe ;;
+        Windows | MINGW* | MSYS* | CYGWIN*) target=windows-amd64 released=yes python=python suffix=.exe ;;
         *) target=unknown ;;
     esac
     reference=$source/$tool/reference/$tool
@@ -94,7 +117,10 @@ launch() {
             exec "$exe" "$@"
         fi
         missing="there is no working executable for $machine" damaged=''
-        if [ -n "$released" ] && [ -e "$native/release.json" ]; then
+        if other_system; then
+            # build.py refuses it too.
+            missing="this tool is only for $only and has no executable for $machine" build=''
+        elif [ -n "$released" ] && [ -e "$native/release.json" ]; then
             damaged=yes missing="the executable for $machine is missing or damaged" build='. Install the plugin again'
         fi
         if [ "$backend" = rust ]; then

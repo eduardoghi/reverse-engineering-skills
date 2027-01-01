@@ -33,7 +33,12 @@ use crate::output::Output;
 use crate::save::Save;
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
-const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_NAME"),
+    " ",
+    env!("CARGO_PKG_VERSION"),
+    " (Rust)\n"
+);
 const FAILURE: u8 = 1;
 const INTERRUPTED: u8 = 130;
 /// Enough for the deepest nesting that props accepts, on systems whose main thread has less.

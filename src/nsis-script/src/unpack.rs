@@ -3,13 +3,16 @@
 //! The installer goes on after some errors that the libraries stop at, such as a distance that goes past the start, and
 //! then what it gives can depend on memory that the file doesn't tell. No compiler writes such a stream, so it gives
 //! nothing here.
+//!
+//! Every error that doesn't come from the system or from too little memory is about the stream.
 
-use std::io::Read;
+use std::io::{self, BufRead, Read};
 
 use lzma_rust2::LzmaReader;
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::{
-    TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY,
+    TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
 };
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
@@ -17,9 +20,15 @@ use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 const INPUT_PIECE: usize = 1 << 14;
 const OUTPUT_PIECE: usize = 1 << 15;
 
+fn unreadable() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
 /// The first `length` bytes that LZMA gives, from a stream with its header of 5 bytes.
-pub fn lzma(data: &[u8], length: usize) -> Option<Vec<u8>> {
-    let (&[properties, a, b, c, d, _], coded) = data.split_first_chunk()?;
+pub fn lzma(mut data: impl Read, length: usize) -> io::Result<Vec<u8>> {
+    let mut start = [0; 6];
+    data.read_exact(&mut start)?;
+    let [properties, a, b, c, d, _] = start;
     let [lc, lp, pb] = [properties % 9, properties / 9 % 5, properties / 45].map(u32::from);
     let dictionary = u32::from_le_bytes([a, b, c, d]) as usize;
     // The installer makes the table of literals for lc + pb bits, so with a larger lp it goes on to the memory after it. It
@@ -27,41 +36,49 @@ pub fn lzma(data: &[u8], length: usize) -> Option<Vec<u8>> {
     // when it is under 4096 bytes or not a multiple of 16.
     let wraps = dictionary < length && (dictionary < 4096 || !dictionary.is_multiple_of(16));
     if lp > pb || wraps {
-        return None;
+        return Err(unreadable());
     }
     // The installer ignores the first byte of the range coder, which the library wants to be zero.
-    let input = [0].as_slice().chain(coded);
+    let input = [0].as_slice().chain(data);
     let dictionary = dictionary.min(length.max(4096)) as u32;
-    let mut stream = LzmaReader::new(input, u64::MAX, lc, lp, pb, dictionary, None).ok()?;
+    let mut stream = LzmaReader::new(input, u64::MAX, lc, lp, pb, dictionary, None)?;
     let mut plain = vec![0; length];
-    stream.read_exact(&mut plain).ok()?;
-    Some(plain)
+    stream.read_exact(&mut plain)?;
+    Ok(plain)
 }
 
 /// The first `length` bytes that deflate gives, from the data of a solid installer or from a part of it.
-pub fn deflate(data: &[u8], length: usize, solid: bool) -> Option<Vec<u8>> {
-    let flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
+pub fn deflate(mut data: impl BufRead, length: usize, solid: bool) -> io::Result<Vec<u8>> {
+    let flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
+        | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY
+        | TINFL_FLAG_HAS_MORE_INPUT;
     let mut plain = vec![0; length];
     let mut state = DecompressorOxide::new();
     let (mut read, mut written) = (0, 0);
     // A block takes time even when it gives nothing, and the ones of a compiler give thousands of bytes.
     let mut blocks = length / 64 + (1 << 14);
     while written < length {
-        let rest = data.get(read..)?;
-        let (status, used, given) = decompress(&mut state, rest, &mut plain, written, flags);
+        let piece = data.fill_buf()?;
+        let ended = piece.is_empty();
+        let (status, used, given) = decompress(&mut state, piece, &mut plain, written, flags);
+        data.consume(used);
         read += used;
         written += given;
-        if status == TINFLStatus::BlockBoundary {
-            blocks = blocks.checked_sub(1)?;
-            let left = usize::from(state.block_boundary_state()?.num_bits);
-            if solid && written < length && goes_back(8 * read - left, written) {
-                return None;
+        match status {
+            TINFLStatus::BlockBoundary => {
+                blocks = blocks.checked_sub(1).ok_or_else(unreadable)?;
+                let boundary = state.block_boundary_state().ok_or_else(unreadable)?;
+                let left = usize::from(boundary.num_bits);
+                if solid && written < length && goes_back(8 * read - left, written) {
+                    return Err(unreadable());
+                }
             }
-        } else if written < length {
-            return None;
+            TINFLStatus::NeedsMoreInput if !ended => {}
+            _ if written < length => return Err(unreadable()),
+            _ => {}
         }
     }
-    Some(plain)
+    Ok(plain)
 }
 
 /// Whether a solid installer may read the last byte of its output as data after a block that ends here.
@@ -78,6 +95,20 @@ fn goes_back(bits: usize, written: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lzma(data: &[u8], length: usize) -> Option<Vec<u8>> {
+        super::lzma(data, length).ok()
+    }
+
+    /// The same whether the data comes whole or in pieces of any size.
+    fn deflate(data: &[u8], length: usize, solid: bool) -> Option<Vec<u8>> {
+        let whole = super::deflate(data, length, solid).ok();
+        for size in [1, 7, INPUT_PIECE] {
+            let pieces = io::BufReader::with_capacity(size, data);
+            assert_eq!(super::deflate(pieces, length, solid).ok(), whole, "{size}");
+        }
+        whole
+    }
 
     #[test]
     fn deflate_that_only_the_installer_unpacks_is_refused() {

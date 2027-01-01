@@ -873,6 +873,34 @@ class Destinations(ToolCase):
                 inno.command_extract(installer, args)
         self.assertEqual(os.listdir(out), [])
 
+    def test_a_destination_with_more_new_folders_than_python_allows_calls(self):
+        depth = 1100
+        files = [FileSpec("{app}" + "\\a" * depth + "\\deep", b"1"), FileSpec("{app}\\near", b"2")]
+        folders = [os.path.join(self.folder.name, "out", "app")]
+        for _ in range(depth):
+            folders.append(os.path.join(folders[-1], "a"))
+        deep = os.path.join(folders[-1], "deep")
+
+        @self.addCleanup
+        def remove():
+            # From the bottom, since some versions of Python can't remove a tree this deep.
+            with contextlib.suppress(OSError):
+                os.remove(deep)
+            for folder in reversed(folders):
+                with contextlib.suppress(OSError):
+                    os.rmdir(folder)
+
+        _, code, stdout, err = self.extract(build(files=files))
+        if code == 2 and sys.platform == "win32":
+            # Windows without long paths takes neither the folders nor the file.
+            self.assertIn("1 files can't be written under their names", err)
+        else:
+            self.assertEqual(code, 0, err)
+            self.assertIn("2 files written", stdout)
+            with open(deep, "rb") as source:
+                self.assertEqual(source.read(), b"1")
+        self.assertEqual(self.read("app", "near"), b"2")
+
     def test_paths_stay_inside_the_output(self):
         files = [FileSpec("{app}\\..\\..\\..\\evil.txt", b"1"), FileSpec("C:\\Windows\\System32\\evil.dll", b"2"),
                  FileSpec("\\\\server\\share\\evil.txt", b"3"), FileSpec("/etc/evil", b"4"),

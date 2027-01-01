@@ -3,8 +3,9 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::rc::Rc;
 
-use crate::actions::{Action, action, count_name};
+use crate::actions::{Action, Field, action, count_name};
 use crate::script::{MAX_WORK, OutOfWork, Script};
 
 /// The characters this tool prints, and the room it keeps for the lines that say where it stopped, each well under 300
@@ -15,6 +16,12 @@ const STOP_ROOM: usize = 1024;
 /// writing a text there, nested language strings included, so the installer uses no more of what the file stores.
 const RUNTIME_STRLEN: usize = 1024;
 const LARGE_RUNTIME_STRLEN: usize = 8192;
+/// The bytes of a text that is never copied to its line, and of a line that no longer takes a copy of a text that the cache has
+/// too.
+const LONG_TEXT: usize = 256;
+const LONG_LINE: usize = 4096;
+/// Holds the place in a line of a text that is kept apart from it. No text has it, since it prints as an escape.
+const PLACE: char = '\0';
 /// The instruction that pushes a text or pops one.
 const PUSH_POP: i64 = 31;
 
@@ -25,6 +32,11 @@ struct Output<W> {
 }
 
 impl<W: Write> Output<W> {
+    /// Whether a line of this many characters fits.
+    fn has_room(&self, characters: usize) -> bool {
+        characters < self.left
+    }
+
     /// Takes the room of a line that the caller then writes, or returns false when it doesn't fit.
     fn take(&mut self, characters: usize) -> bool {
         let left = self.left.checked_sub(characters.saturating_add(1));
@@ -54,26 +66,33 @@ fn print_action(
     action: Action,
     out: &mut Output<impl Write>,
 ) -> io::Result<Result<(), Stop>> {
-    let mut parameters = Vec::with_capacity(action.fields.len());
-    for field in action.fields {
-        match script.resolve(field) {
-            Ok(parameter) => parameters.push(parameter),
-            Err(OutOfWork) => return Ok(Err(Stop::Work)),
+    // An instruction can have millions of parameters, so a text that nothing else has goes into the line, which takes less than
+    // to keep each one. One that the cache has too can come again and again, so in a long line it stays apart.
+    let mut apart = Vec::new();
+    let (mut line, mut notes) = (String::with_capacity(256), String::new());
+    line.push_str(&action.name);
+    let mut characters = line.len();
+    // The bytes and the characters of the line up to the last parameter that it prints.
+    let mut printed = (line.len(), characters);
+    let mut fits = true;
+    let pushed = action.pushed.iter().rev();
+    let fields = action.fields.into_iter();
+    let fields = fields.chain(pushed.map(|&offset| Field::Text(offset)));
+    for (field, number) in fields.zip(1..) {
+        let Ok(parameter) = script.resolve(field) else {
+            return Ok(Err(Stop::Work));
+        };
+        // The texts of the rest are still work.
+        if !fits {
+            continue;
         }
-    }
-    let used = parameters
-        .iter()
-        .rposition(|parameter| !parameter.text.is_empty());
-    let printed = used.map_or(0, |last| last + 1).max(action.keep);
-    let shown = parameters
-        .iter()
-        .take(printed)
-        .map(|parameter| match parameter.text.shown() {
-            "" => "\"\"",
-            text => text,
-        });
-    let mut notes = String::new();
-    for (parameter, number) in parameters.iter().zip(1..) {
+        let empty = parameter.text.is_empty();
+        let shown = if empty {
+            "\"\""
+        } else {
+            parameter.text.shown()
+        };
+        characters += 1 + shown.chars().count();
         if parameter.known > RUNTIME_STRLEN {
             notes += &format!(
                 "\n  (parameter {number} has at least {} characters, and the installer uses no more than its first \
@@ -81,14 +100,33 @@ fn print_action(
                 parameter.known
             );
         }
+        let prints = !empty || number <= action.keep;
+        if prints && !out.has_room(characters + notes.len()) {
+            fits = false;
+            continue;
+        }
+        line.push('\t');
+        let is_shared = Rc::strong_count(&parameter) > 1 && shown.len() > size_of_val(&parameter);
+        if shown.len() >= LONG_TEXT || is_shared && line.len() >= LONG_LINE {
+            line.push(PLACE);
+            apart.push(Rc::clone(&parameter));
+        } else {
+            line.push_str(shown);
+        }
+        if prints {
+            printed = (line.len(), characters);
+        }
     }
-    let characters: usize = shown.clone().map(|text| 1 + text.chars().count()).sum();
-    if !out.take(action.name.len() + characters + notes.len()) {
+    let (end, characters) = printed;
+    line.truncate(end);
+    if !fits || !out.take(characters + notes.len()) {
         return Ok(Err(Stop::Room));
     }
-    write!(out.out, "{}", action.name)?;
-    for text in shown {
-        write!(out.out, "\t{text}")?;
+    let mut pieces = line.split(PLACE);
+    out.out
+        .write_all(pieces.next().unwrap_or_default().as_bytes())?;
+    for (parameter, piece) in apart.iter().zip(pieces) {
+        write!(out.out, "{}{piece}", parameter.text.shown())?;
     }
     writeln!(out.out, "{notes}")?;
     Ok(Ok(()))
