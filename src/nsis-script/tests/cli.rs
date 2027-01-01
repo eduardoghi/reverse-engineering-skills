@@ -276,6 +276,8 @@ fn code_past_what_is_looked_at_is_refused() {
         let mut moved = far.clone();
         let from = end - length;
         moved[at + 20..at + 24].copy_from_slice(&(from as u32).to_le_bytes());
+        // The marks would be outside the code where they were.
+        moved[0x400..0x400 + length].fill(0);
         moved[from..end].copy_from_slice(&marks);
         let file = installer(&moved, header.len(), &data);
         if status == Some(0) {
