@@ -7,7 +7,8 @@
 use std::cmp::Ordering;
 
 use super::{Assumptions, Missing, Solved, unless_spent};
-use crate::cfg::search_work;
+use crate::case::exhaustion_text;
+use crate::cfg::{CfgResource, search_work};
 use crate::denial::{Contrary, Denial};
 use crate::locate::Exhaustion;
 use crate::sorting::sort_by_key;
@@ -68,9 +69,16 @@ pub(super) fn missing(denial: &Denial) -> Missing {
     told(denial.what, "").0
 }
 
-/// The step that tells of `denial`, whose address is `place`.
-pub(super) fn step(denial: &Denial, place: &str) -> String {
+/// The step that tells of `denial`, whose address is `place`, and of the `limit` without which the
+/// answer would have none.
+pub(super) fn step(denial: &Denial, place: &str, limit: Option<Exhaustion>) -> String {
     let (_, mut text) = told(denial.what, place);
+    if let Some(limit) = limit {
+        text = format!(
+            "the search for where an address or a value comes from stopped at the limit {}, so {text}",
+            exhaustion_text(limit)
+        );
+    }
     if !denial.is_certain {
         text.push_str(" (possible, not certain on every way)");
     }
@@ -106,6 +114,12 @@ impl<'t> Denials<'t> {
     pub fn shown(self) -> impl Iterator<Item = &'t Denial> {
         let others = self.of(false).iter().take(SHOWN).map(|(_, one)| one);
         self.certain().chain(others)
+    }
+
+    /// The limit that alone gives them, `None` when one of them does not need it.
+    pub fn limit(self) -> Option<Exhaustion> {
+        let is_by_limit = !self.0.is_empty() && self.0.iter().all(|(_, one)| one.by_limit);
+        is_by_limit.then_some(Exhaustion::Cfg(CfgResource::AddressSearch))
     }
 
     /// How many contradictions and how many of the others are not shown.
@@ -205,14 +219,17 @@ impl Denied {
                 first = kept;
             }
             budget.work((kept - first) as u64 + 1)?;
-            let is_told = self.all[first..kept].iter().any(|(_, other)| {
+            let told = self.all[first..kept].iter_mut().find(|(_, other)| {
                 let has_all = assumptions(other).is_subset(assumptions(&one));
                 // The certain ones come first, so the other one is certain too.
-                other == &one || (one.is_certain && has_all)
+                *other == one.only_by_limit(other.by_limit) || (one.is_certain && has_all)
             });
-            if !is_told {
-                self.all[kept] = (site, one);
-                kept += 1;
+            match told {
+                Some((_, other)) => other.by_limit &= one.by_limit,
+                None => {
+                    self.all[kept] = (site, one);
+                    kept += 1;
+                }
             }
         }
         self.all.truncate(kept);

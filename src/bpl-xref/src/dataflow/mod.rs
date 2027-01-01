@@ -84,8 +84,8 @@ pub use census::Census;
 
 pub use defs::{
     Arguments, DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite,
-    DefSites, DefinitionStats, Definitions, Origin, Reached, ReachedValue, Reaching, Reader,
-    TableSource, Unfollowed, Written, WrittenValue, definition_ceiling,
+    DefSites, DefinitionStats, Definitions, Origin, PlaceBy, Reached, ReachedValue, Reaching,
+    Reader, TableSource, Unfollowed, Written, WrittenValue, definition_ceiling,
 };
 pub(crate) use defs::{
     Asked, Closing, Defined, DefinitionBuffers, FirstDwords, Listing, Past, Positions, Wants,

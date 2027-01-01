@@ -843,12 +843,14 @@ impl Place<'_, '_, '_> {
         self.lists.of(self.traced, self.at, facts).err()
     }
 
-    /// The limit that cut the flow that could say more of it.
+    /// The limit that cut the flow that could say more of it, or the search that left it without
+    /// a class.
     fn limit(&self) -> Option<Exhaustion> {
-        match &self.traced.sites[self.at].1.facts {
+        let limit = match &self.traced.sites[self.at].1.facts {
             Ok(facts) => facts.limit,
             Err(limit) => *limit,
-        }
+        };
+        limit.or(self.denials.limit())
     }
 }
 

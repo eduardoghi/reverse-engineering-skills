@@ -6,7 +6,7 @@ use super::changed::{BACK, POP, SAVE, assert_untyped, size, with_return};
 use super::typed::{Cells, Kind, Shapes, shapes};
 use super::*;
 
-type Part = Vec<Code<'static>>;
+pub(super) type Part = Vec<Code<'static>>;
 
 /// `mov eax, [eax+8]`, a field that is declared as `TOther`.
 const FIELD: Code<'static> = Bytes(&[0x8b, 0x40, 8]);
@@ -14,11 +14,15 @@ const FIELD: Code<'static> = Bytes(&[0x8b, 0x40, 8]);
 const MAYBE: Code<'static> = Bytes(&[0x85, 0xd2, 0x74, 6]);
 
 /// What the object has as its table, and what its field has.
-const PLACES: [bool; 2] = [false, true];
+pub(super) const PLACES: [bool; 2] = [false, true];
 
 /// `first`, and then the call by the object or by what is in its field.
-fn made(is_field: bool, first: &dyn Fn(&Cells) -> Part) -> Shapes {
-    shapes(Kind::default(), |cells| {
+pub(super) fn made(is_field: bool, first: &dyn Fn(&Cells) -> Part) -> Shapes {
+    made_of(Kind::default(), is_field, first)
+}
+
+pub(super) fn made_of(kind: Kind, is_field: bool, first: &dyn Fn(&Cells) -> Part) -> Shapes {
+    shapes(kind, |cells| {
         let load: &[Code<'static>] = match is_field {
             true => &[FIELD],
             false => &[],
@@ -73,12 +77,12 @@ fn assert_kept_as(class: usize, name: &str, first: &dyn Fn(&Cells) -> Part) {
 }
 
 /// `mov dword [eax], address`, in 6 bytes.
-fn put(address: u32) -> Part {
+pub(super) fn put(address: u32) -> Part {
     vec![Bytes(&[0xc7]), Address(0, address)]
 }
 
 /// `mov dword [eax+8], address`, in 7 bytes.
-fn put_field(address: u32) -> Part {
+pub(super) fn put_field(address: u32) -> Part {
     vec![Bytes(&[0xc7, 0x40]), Address(8, address)]
 }
 

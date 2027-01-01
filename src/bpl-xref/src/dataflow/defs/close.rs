@@ -46,7 +46,7 @@ mod writes;
 use reached::Reaches;
 #[cfg(test)]
 pub(crate) use reached::{LISTED as LISTED_FRAME, WORK as REACHED_WORK};
-pub use reached::{Reached, ReachedValue};
+pub use reached::{PlaceBy, Reached, ReachedValue};
 pub(crate) use writes::FirstDwords;
 use writes::{Changed, Counts, Room, Touch};
 pub use writes::{Reader, TableSource, Written, WrittenValue};
@@ -317,9 +317,11 @@ pub(crate) struct Closing {
     words: Vec<[reached::Word; 2]>,
     /// What some path may leave in the places that the list reads.
     pub(crate) reached: Vec<Reached>,
-    /// The tables that the function writes at fixed addresses, by the address, when it may put one
-    /// of those in a field.
-    pub(crate) objects: Vec<(u32, u32)>,
+    /// The tables that the function writes at fixed addresses, after the address, when it may put one
+    /// of those in a field. A limit that ended the search for one of the two leaves `None`.
+    pub(crate) objects: Vec<(Option<u32>, Option<u32>)>,
+    /// Whether a limit says part of what these two have.
+    pub(crate) is_cut: bool,
 }
 
 const UNREAD: (u32, u32) = (u32::MAX, 0);
@@ -366,6 +368,7 @@ impl Closing {
         self.sources.clear();
         self.reached.clear();
         self.objects.clear();
+        self.is_cut = false;
         self.frame = None;
         self.words.clear();
         self.counts.forget();

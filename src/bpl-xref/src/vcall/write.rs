@@ -381,7 +381,8 @@ fn address(denial: &Denial, lists: &Lists<'_, '_>) -> String {
 /// The steps that tell what the code shows against an answer, and that some of it is not shown.
 fn denied_steps(denials: Denials<'_>, lists: &Lists<'_, '_>) -> impl Iterator<Item = String> {
     let steps = denials.shown();
-    let steps = steps.map(|denial| denied::step(denial, &address(denial, lists)));
+    let limit = denials.limit();
+    let steps = steps.map(move |denial| denied::step(denial, &address(denial, lists), limit));
     let [certain, others] = denials.left_out();
     let more = (certain + others > 0)
         .then(|| format!("{certain} more contradictions and {others} more possible ones"));
@@ -971,7 +972,7 @@ pub(super) fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Re
     write!(out, "{}", answer.lacking())?;
     key(out, "quota")?;
     let unentered = entered::unread(place.entry);
-    match answer.stopped.or(unread).or(unentered).or(facts.limit) {
+    match answer.stopped.or(unread).or(unentered).or(place.limit()) {
         None => write!(out, "null")?,
         Some(cause) => quoted(out, &exhaustion_text(cause))?,
     }

@@ -51,6 +51,20 @@ pub struct Reached {
     /// of the reader.
     pub fixed: Option<u32>,
     pub value: ReachedValue,
+    pub place: PlaceBy,
+    /// Whether a limit left open that it is certain to be in the place, where it would end the path.
+    pub may_end: bool,
+}
+
+/// What says that a write can be in the place of a reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaceBy {
+    /// The code.
+    Code,
+    /// The code, but only past a write that [may end](Reached::may_end) the path.
+    CodePast,
+    /// Only that a limit ended the search for what one of the two addresses comes from.
+    Limit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +78,8 @@ pub enum ReachedValue {
     Unknown,
     /// A value that the code makes by a calculation or in parts.
     Made,
+    /// One that a limit ended the search for. It can be any.
+    Cut,
 }
 
 impl ReachedValue {
@@ -82,8 +98,7 @@ const LOADS: usize = 3;
 /// The most names of one address.
 const NAMES: usize = 8;
 /// The most definitions that are followed for the names of one address, or for one value. An address
-/// with more than one of these limits allows is [cut](Names::cut), and a value is one that the code
-/// makes.
+/// with more than one of these limits allows is [cut](Cut::Limit), and so is a value.
 const FOLLOWED: u32 = 32;
 
 /// Where an address starts.
@@ -110,6 +125,8 @@ struct Name {
     disp: i32,
     /// Whether something that is not known is added too.
     any: bool,
+    /// Whether it is only where a limit ended the search, so it can also be another one.
+    stopped: bool,
 }
 
 impl Name {
@@ -119,6 +136,17 @@ impl Name {
     }
 }
 
+/// Whether an address can have other names than the ones that were found. It may then be the same as
+/// any other address.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Cut {
+    No,
+    /// A limit ended the search for them.
+    Limit,
+    /// Nothing tells them, whatever the limits are.
+    Untold,
+}
+
 /// The names that one address can have.
 #[derive(Clone, Copy, Debug)]
 struct Names {
@@ -126,9 +154,7 @@ struct Names {
     count: u8,
     /// Whether it can be one that comes from nowhere, only calculated.
     made: bool,
-    /// Whether it can have others, since a limit ended the search for them. It may then be the same
-    /// as any other address.
-    cut: bool,
+    cut: Cut,
     /// The place in [`Followed::open`] of the earliest definition that these came back to, and
     /// whether something was added on the way, as in a loop.
     turn: Option<(u8, bool)>,
@@ -152,6 +178,14 @@ impl Followed {
     }
 }
 
+/// What an address lacks when nothing tells the others only if `is_untold`.
+fn untold_if(is_untold: bool) -> Cut {
+    match is_untold {
+        true => Cut::Untold,
+        false => Cut::No,
+    }
+}
+
 impl Names {
     const NONE: Names = Names {
         all: [Name {
@@ -162,10 +196,11 @@ impl Names {
             },
             disp: 0,
             any: false,
+            stopped: false,
         }; NAMES],
         count: 0,
         made: false,
-        cut: false,
+        cut: Cut::No,
         turn: None,
     };
 
@@ -184,20 +219,30 @@ impl Names {
     /// The only one, when there are no others.
     fn single(&self) -> Option<&Name> {
         match self.count {
-            1 if !self.made && !self.cut => self.all.first(),
+            1 if !self.made && self.cut == Cut::No => self.all.first(),
             _ => None,
         }
     }
 
-    /// The same, and with others when `cut`.
-    fn or_cut(mut self, cut: bool) -> Self {
-        self.cut |= cut;
+    /// The only one that they can be for a write to be certain by it, `None` when there can be none.
+    /// It is not known, `Some(None)`, where a limit ended the search before the first one.
+    fn possible(&self) -> Option<Option<&Name>> {
+        let mut found = self.iter().filter(|name| !name.stopped);
+        let first = found.next();
+        let is_told = first.is_none_or(|name| !name.any && name.path.count == 0);
+        let can_be = is_told && found.next().is_none() && !self.made && self.cut != Cut::Untold;
+        can_be.then_some(first)
+    }
+
+    /// The same, and with the others of `cut`.
+    fn or_cut(mut self, cut: Cut) -> Self {
+        self.cut = self.cut.max(cut);
         self
     }
 
     /// The same, as far from all of them as `other`, whose own ones are not taken.
     fn with(mut self, other: &Names) -> Self {
-        self.cut |= other.cut;
+        self.cut = self.cut.max(other.cut);
         self.turn = match (self.turn, other.turn) {
             (Some((one, adds)), Some((two, other))) => Some((one.min(two), adds || other)),
             (one, two) => one.or(two),
@@ -244,7 +289,7 @@ impl Names {
         let mut same = self.all[..count]
             .iter_mut()
             .filter(|own| own.path == name.path);
-        if same.any(|own| own == name || own.any) {
+        if same.any(|own| own.any || own.disp == name.disp && own.any == name.any) {
             return;
         }
         if let Some(slot) = self.all.get_mut(count) {
@@ -253,7 +298,7 @@ impl Names {
         } else if let Some(own) = self.all.iter_mut().find(|own| own.path == name.path) {
             own.any = true;
         } else {
-            self.cut = true;
+            self.cut = self.cut.max(Cut::Limit);
         }
     }
 
@@ -272,7 +317,10 @@ impl Names {
     /// The names of what is at `disp` from these addresses, which `site` loads.
     fn loaded(&self, disp: i32, site: Root) -> Self {
         // Each turn of a loop that loads what the next one loads from has a name of its own.
-        let cut = self.cut || self.turn.is_some();
+        let cut = match self.turn {
+            Some(_) => Cut::Untold,
+            None => self.cut,
+        };
         let own = Self::one(site, 0).or_cut(cut);
         if self.count == 0 {
             return own;
@@ -281,7 +329,7 @@ impl Names {
         for name in self.iter() {
             let count = usize::from(name.path.count);
             if name.any || count == LOADS {
-                names.join(&own.or_cut(!name.any));
+                names.join(&own.or_cut(if name.any { Cut::No } else { Cut::Limit }));
                 continue;
             }
             let mut path = name.path;
@@ -307,6 +355,8 @@ struct Store {
     values: Option<(u32, u32)>,
     /// The last reader that has them.
     given: Option<Reader>,
+    /// The last reader whose place the code says that it can be in, and by what.
+    told: Option<(Reader, PlaceBy)>,
     /// It is no write. The place has the value only where the block goes on to this one.
     to: Option<u32>,
 }
@@ -328,6 +378,18 @@ struct Place {
     disp: i32,
     names: Names,
     from: From,
+    look: Look,
+}
+
+/// What a way back to the writes of a place takes from the limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Look {
+    /// An address that one of them cut can be any other.
+    All,
+    /// It is only what was found, so only the writes that the code says are left.
+    Told,
+    /// The same, and a write ends the way where it would if its address were that of the place.
+    Ending,
 }
 
 /// What a way back still looks for.
@@ -409,6 +471,12 @@ pub(super) struct Reaches {
     /// In the order of the operations.
     stores: Vec<Store>,
     places: Vec<Place>,
+    /// Whether a limit cut the address of one of the stores.
+    cuts_store: bool,
+    /// Whether it cut the address of the place of now or of a store that can be there by that.
+    is_cut: bool,
+    /// Whether the way back from that place passed a store that [may end](Reached::may_end) it.
+    may_end: bool,
     values: Vec<ReachedValue>,
     /// The block that an edge goes to, the one that it leaves and how.
     before: Vec<(u32, u32, By)>,
@@ -934,6 +1002,7 @@ impl Read<'_> {
         reaches.stores.clear();
         reaches.values.clear();
         reaches.seen.clear();
+        reaches.cuts_store = false;
         let mut from = 0;
         if !closing.origins.is_empty() && self.may_store() {
             self.list_stores(&mut reaches, closing, meter)?;
@@ -964,6 +1033,8 @@ impl Read<'_> {
                         at: Va(self.base + u64::from(self.program.sites[past as usize])),
                         fixed: None,
                         value: ReachedValue::Made,
+                        place: PlaceBy::Code,
+                        may_end: false,
                     };
                     let budget = meter.budget.parent_mut();
                     budget.push(&mut closing.reached, reached)?;
@@ -1046,6 +1117,7 @@ impl Read<'_> {
                     if is_near && let Some(store) = self.store(id, write, given, closing, meter)? {
                         let budget = meter.budget.parent_mut();
                         budget.push(&mut reaches.stores, store)?;
+                        reaches.cuts_store |= store.names.cut == Cut::Limit;
                     }
                 }
                 if op.written() & 1 << EBP != 0 {
@@ -1134,6 +1206,7 @@ impl Read<'_> {
                 };
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut reaches.stores, store)?;
+                reaches.cuts_store |= store.names.cut == Cut::Limit;
                 budget.push(&mut reaches.tested, (block as u32, to.target))?;
             }
         }
@@ -1241,7 +1314,7 @@ impl Read<'_> {
                 }
             )
         };
-        if names.count != 0 && !names.made && !names.cut && names.iter().all(is_frame) {
+        if names.count != 0 && !names.made && names.cut == Cut::No && names.iter().all(is_frame) {
             return Ok(None);
         }
         Ok(Some(Store {
@@ -1251,6 +1324,7 @@ impl Read<'_> {
             from,
             values: None,
             given: None,
+            told: None,
             to: None,
         }))
     }
@@ -1304,7 +1378,10 @@ impl Read<'_> {
     ) -> Result<(), Stop> {
         meter.charge(closing.reached.len() as u64)?;
         let has_field = closing.reached.iter().any(|one| {
-            let is_address = !matches!(one.value, ReachedValue::Unknown | ReachedValue::Made);
+            let is_address = !matches!(
+                one.value,
+                ReachedValue::Unknown | ReachedValue::Made | ReachedValue::Cut
+            );
             is_address && matches!(one.to, Reader::Field(_))
         });
         if !has_field {
@@ -1323,16 +1400,22 @@ impl Read<'_> {
             let Some(store) = self.store(op, write, None, closing, meter)? else {
                 continue;
             };
-            let Some(name) = store.names.single().filter(|name| name.is_fixed()) else {
-                continue;
+            let at = match store.names.single() {
+                Some(name) if name.is_fixed() => Some(name.disp as u32),
+                None if store.names.cut == Cut::Limit => None,
+                _ => continue,
             };
             let first = reaches.values.len();
             self.list_values(&store, reaches, closing, meter)?;
-            for at in first..reaches.values.len() {
-                if let ReachedValue::Number(table) = reaches.values[at]
-                    && self.is_vmt(table, meter)?
-                {
-                    let one = (name.disp as u32, table);
+            for value in first..reaches.values.len() {
+                let table = match reaches.values[value] {
+                    ReachedValue::Number(table) if self.is_vmt(table, meter)? => Some(table),
+                    ReachedValue::Cut => None,
+                    _ => continue,
+                };
+                if at.is_some() || table.is_some() {
+                    closing.is_cut |= at.is_none() || table.is_none();
+                    let one = (at, table);
                     let budget = meter.budget.parent_mut();
                     budget.push(&mut closing.objects, one)?;
                 }
@@ -1447,7 +1530,7 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
-        let mut names = Names::NONE.or_cut(reached.from == Definitions::Unknown);
+        let mut names = Names::NONE.or_cut(untold_if(reached.from == Definitions::Unknown));
         for &site in reached.sites() {
             names.join(&self.names_of_site(site, followed, closing, meter)?);
         }
@@ -1675,7 +1758,7 @@ impl Read<'_> {
                 continue;
             }
             let Some(left) = followed.left.checked_sub(place.is_none().into()) else {
-                names.cut = true;
+                names.cut = names.cut.max(Cut::Limit);
                 break;
             };
             followed.left = left;
@@ -1829,7 +1912,9 @@ impl Read<'_> {
             return Ok(names);
         }
         let Some(left) = followed.left.checked_sub(1) else {
-            return Ok(own.or_cut(true));
+            let mut own = own.or_cut(Cut::Limit);
+            own.all[0].stopped = true;
+            return Ok(own);
         };
         followed.left = left;
         followed.open[depth] = Some(site);
@@ -1880,7 +1965,7 @@ impl Read<'_> {
             let mut names = match given.value {
                 Some(ReachedValue::Number(number)) => Names::one(Root::Fixed, number as i32),
                 // Which address it is, is not told.
-                value => Names::NONE.or_cut(value.is_some()),
+                value => Names::NONE.or_cut(untold_if(value.is_some())),
             };
             if given.is_received {
                 let from = self.held_before(op, EAX, closing, meter)?;
@@ -1927,13 +2012,13 @@ impl Read<'_> {
             // from what it loads, as by `movd` and `movbe`.
             Op::Generic {
                 untracked: true, ..
-            } => return Ok(own.or_cut(true)),
+            } => return Ok(own.or_cut(Cut::Untold)),
             Op::Generic {
                 load: Some(_),
                 store: None,
                 writes,
                 ..
-            } => return Ok(own.or_cut(writes == 1 << reg)),
+            } => return Ok(own.or_cut(untold_if(writes == 1 << reg))),
             Op::Generic { load: Some(_), .. } => return Ok(own),
             _ => {}
         }
@@ -2161,6 +2246,7 @@ impl Read<'_> {
             disp: 0,
             names,
             from,
+            look: Look::All,
         };
         let budget = meter.budget.parent_mut();
         budget.push(&mut reaches.places, table)?;
@@ -2203,6 +2289,7 @@ impl Read<'_> {
             disp: 0,
             names: self.names_of(&reached, &mut Followed::new(), closing, meter)?,
             from,
+            look: Look::All,
         };
         let budget = meter.budget.parent_mut();
         Ok(budget.push(&mut reaches.places, place)?)
@@ -2233,6 +2320,26 @@ impl Place {
         }
     }
 
+    /// Whether it can be at any address too.
+    fn is_open(&self) -> bool {
+        match self.look {
+            Look::All => self.names.cut != Cut::No,
+            Look::Told | Look::Ending => self.names.cut == Cut::Untold,
+        }
+    }
+
+    /// The way before anything was made again. One that can be at any address can have no name at
+    /// all, and is looked for as the others are.
+    fn all_ways(&self) -> Way {
+        Way {
+            names: match self.is_open() {
+                true => u8::MAX,
+                false => ((1u32 << self.names.count) - 1) as u8,
+            },
+            crossed: false,
+        }
+    }
+
     /// How `store` can be in the place by the names of `way`, `None` when nothing says so.
     fn hit(&self, store: &Store, way: Way) -> Option<Hit> {
         if store.names.made {
@@ -2251,7 +2358,11 @@ impl Place {
                 return Some(Hit::Same);
             }
         }
-        if store.names.cut || self.names.cut {
+        let counts = match self.look {
+            Look::All => Cut::Limit,
+            Look::Told | Look::Ending => Cut::Untold,
+        };
+        if self.cut_with(store) >= counts {
             return Some(Hit::Same);
         }
         // One with a known address is that one.
@@ -2261,6 +2372,21 @@ impl Place {
             }
             _ => None,
         }
+    }
+
+    /// What the two addresses lack.
+    fn cut_with(&self, store: &Store) -> Cut {
+        self.names.cut.max(store.names.cut)
+    }
+
+    /// Whether a limit left open that `store`, which can be in the place, is certain to be.
+    fn may_be_certain(&self, store: &Store) -> bool {
+        let is_whole = store.write.always && store.write.extent == Extent::Bytes(4);
+        let is_same = match (self.names.possible(), store.names.possible()) {
+            (Some(Some(own)), Some(Some(name))) => own == name,
+            (own, name) => own.is_some() && name.is_some(),
+        };
+        is_whole && is_same && self.cut_with(store) == Cut::Limit
     }
 
     /// Whether `store`, that can be in the place, is certain to be, and leaves a whole dword there.
@@ -2292,7 +2418,8 @@ impl Place {
 }
 
 impl Read<'_> {
-    /// Gives what each path may leave in `place`.
+    /// Gives what each path may leave in `place`. Where a limit cut an address, what the code says by
+    /// itself is found first.
     fn go_back(
         &self,
         place: &Place,
@@ -2300,14 +2427,39 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
-        // One that is cut can have no name at all, and is looked for as the others are.
-        let all = Way {
-            names: match place.names.cut {
-                true => u8::MAX,
-                false => ((1u32 << place.names.count) - 1) as u8,
-            },
-            crossed: false,
+        reaches.is_cut = match place.names.cut {
+            Cut::No => reaches.cuts_store,
+            Cut::Limit => true,
+            Cut::Untold => false,
         };
+        reaches.may_end = false;
+        if reaches.is_cut {
+            let told = Place {
+                look: Look::Told,
+                ..*place
+            };
+            self.look_back(&told, reaches, closing, meter)?;
+            if reaches.may_end {
+                let ending = Place {
+                    look: Look::Ending,
+                    ..*place
+                };
+                self.look_back(&ending, reaches, closing, meter)?;
+            }
+        }
+        self.look_back(place, reaches, closing, meter)
+    }
+
+    /// Goes back from `place` by every path. Once that was done for what the code says by itself, a
+    /// write that was not found then is there only by a limit.
+    fn look_back(
+        &self,
+        place: &Place,
+        reaches: &mut Reaches,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        let all = place.all_ways();
         meter.charge(reaches.stores.len() as u64)?;
         let hits = reaches.stores.iter();
         let hits = hits.filter(|store| place.hit(store, all).is_some());
@@ -2415,8 +2567,8 @@ impl Read<'_> {
             };
             add(site, way, meter)?;
         }
-        // The names that are not known of one that is cut may be from before any of these.
-        let names = place.names.iter().filter(|_| !place.names.cut);
+        // The names that are not known may be from before any of these.
+        let names = place.names.iter().filter(|_| !place.is_open());
         for (at, name) in names.enumerate() {
             if let Root::Site(site) = name.path.root {
                 let way = Way {
@@ -2477,6 +2629,10 @@ impl Read<'_> {
                 let store = reaches.stores[next];
                 if store.to.is_some_and(|to| by != By::Test(to)) {
                     continue;
+                }
+                if place.look != Look::All && by != By::Exception && place.may_be_certain(&store) {
+                    reaches.may_end = true;
+                    is_over |= place.look == Look::Ending;
                 }
                 let Some(hit) = place.hit(&store, way) else {
                     continue;
@@ -2661,7 +2817,18 @@ impl Read<'_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
         meter.charge(1)?;
-        if reaches.stores[at].given.replace(place.to) == Some(place.to) {
+        let by = match place.look {
+            Look::All => None,
+            Look::Told => Some((place.to, PlaceBy::CodePast)),
+            Look::Ending => Some((place.to, PlaceBy::Code)),
+        };
+        let store = &mut reaches.stores[at];
+        if by.is_some() {
+            reaches.left -= usize::from(store.told != by);
+            store.told = by;
+            return Ok(());
+        }
+        if store.given.replace(place.to) == Some(place.to) {
             return Ok(());
         }
         reaches.left -= 1;
@@ -2679,7 +2846,7 @@ impl Read<'_> {
         let store = &reaches.stores[at];
         let is_part = match (store.write.extent, hit) {
             (Extent::Bytes(size), Hit::Same)
-                if !(store.names.made || store.names.cut || place.names.cut) =>
+                if !store.names.made && place.cut_with(store) == Cut::No =>
             {
                 // One that is not known can be of more than the dword.
                 let past = match store.write.value {
@@ -2701,6 +2868,13 @@ impl Read<'_> {
             Hit::Same => None,
             Hit::Fixed(at) => Some(at),
         };
+        let by = match store.told {
+            _ if !reaches.is_cut => PlaceBy::Code,
+            Some((to, _)) if to == place.to && !reaches.may_end => PlaceBy::Code,
+            Some((to, by)) if to == place.to => by,
+            _ => PlaceBy::Limit,
+        };
+        let may_end = place.may_be_certain(store);
         for value in first..last {
             let value = match is_part {
                 true => ReachedValue::Made,
@@ -2715,7 +2889,10 @@ impl Read<'_> {
                 at: Va(self.base + u64::from(store.write.site)),
                 fixed,
                 value,
+                place: by,
+                may_end,
             };
+            closing.is_cut |= by != PlaceBy::Code || value == ReachedValue::Cut;
             let budget = meter.budget.parent_mut();
             budget.push(&mut closing.reached, reached)?;
         }
@@ -2792,7 +2969,7 @@ impl Read<'_> {
             return push(whole, meter);
         };
         let Some(left) = fuel.checked_sub(1) else {
-            return push(ReachedValue::Made, meter);
+            return push(ReachedValue::Cut, meter);
         };
         *fuel = left;
         let what = &self.program.ops[op];
@@ -2957,6 +3134,7 @@ mod tests {
             },
             values: None,
             given: None,
+            told: None,
             to: None,
         }
     }
@@ -2968,6 +3146,7 @@ mod tests {
             disp: 0,
             names,
             from: store(names).from,
+            look: Look::All,
         }
     }
 
@@ -2980,15 +3159,15 @@ mod tests {
     fn the_only_name_is_one_with_no_other_possible() {
         let one = from(EAX, 4);
         assert!(one.single().is_some());
-        assert!(one.or_cut(true).single().is_none());
+        assert!(one.or_cut(Cut::Limit).single().is_none());
         assert!(Names { made: true, ..one }.single().is_none());
         let mut two = one;
         two.join(&from(EAX, 8));
         assert!(two.single().is_none());
         // Of one that can have others nothing is certain.
         assert!(place(one).is_certain(&store(one), WAY));
-        assert!(!place(one).is_certain(&store(one.or_cut(true)), WAY));
-        assert!(!place(one.or_cut(true)).is_certain(&store(one), WAY));
+        assert!(!place(one).is_certain(&store(one.or_cut(Cut::Limit)), WAY));
+        assert!(!place(one.or_cut(Cut::Limit)).is_certain(&store(one), WAY));
     }
 
     #[test]
@@ -3024,10 +3203,78 @@ mod tests {
         let (one, other) = (from(EAX, 0), from(ECX, 0));
         assert_eq!(place(one).hit(&store(other), WAY), None);
         for (own, name) in [
-            (Names::NONE.or_cut(true), other),
-            (one, Names::NONE.or_cut(true)),
+            (Names::NONE.or_cut(Cut::Limit), other),
+            (one, Names::NONE.or_cut(Cut::Limit)),
         ] {
             assert_eq!(place(own).hit(&store(name), WAY), Some(Hit::Same));
+        }
+    }
+
+    /// Without what a limit says, an address that it cut is only what was found. One that nothing tells
+    /// is any other still.
+    #[test]
+    fn an_address_that_a_limit_cut_is_only_what_was_found_past_it() {
+        let (one, other) = (from(EAX, 0), from(ECX, 0));
+        for look in [Look::Told, Look::Ending] {
+            let hit = |own: Names, name: Names| {
+                let own = Place { look, ..place(own) };
+                own.hit(&store(name), own.all_ways())
+            };
+            let same = Some(Hit::Same);
+            for (cut, expected) in [(Cut::No, None), (Cut::Limit, None), (Cut::Untold, same)] {
+                assert_eq!(hit(one.or_cut(cut), other), expected, "{look:?} {cut:?}");
+                assert_eq!(hit(one, other.or_cut(cut)), expected, "{look:?} {cut:?}");
+                assert_eq!(hit(one, one.or_cut(cut)), same, "{look:?} {cut:?}");
+            }
+        }
+    }
+
+    /// Only an address with one name at most can be certain, and one where the search ended may have
+    /// another.
+    #[test]
+    fn a_limit_leaves_open_that_a_write_is_certain_unless_its_names_say_no() {
+        let limit = |names: Names| names.or_cut(Cut::Limit);
+        let (one, other) = (from(EAX, 0), from(ECX, 0));
+        let mut two = one;
+        two.join(&other);
+        let mut stopped = limit(other);
+        stopped.all[0].stopped = true;
+        let mut with_stopped = one;
+        with_stopped.join(&stopped);
+        let mut loaded = one.loaded(0, Root::Argument(4));
+        loaded.cut = Cut::Limit;
+        let made = Names { made: true, ..one };
+        for (own, name, expected) in [
+            (one, one, false),
+            (one, limit(one), true),
+            (limit(one), one, true),
+            (one, limit(other), false),
+            (one, stopped, true),
+            (one, with_stopped, true),
+            (other, with_stopped, false),
+            (one, limit(two), false),
+            (limit(two), one, false),
+            (one, limit(one.any()), false),
+            (loaded, loaded, false),
+            (one, limit(made), false),
+            (one, one.or_cut(Cut::Untold), false),
+            (one.or_cut(Cut::Untold), stopped, false),
+        ] {
+            let found = place(own).may_be_certain(&store(name));
+            assert_eq!(found, expected, "{own:?} {name:?}");
+        }
+        let certain = store(limit(one));
+        for write in [
+            MayWrite {
+                always: false,
+                ..certain.write
+            },
+            MayWrite {
+                extent: Extent::Bytes(2),
+                ..certain.write
+            },
+        ] {
+            assert!(!place(one).may_be_certain(&Store { write, ..certain }));
         }
     }
 }

@@ -321,6 +321,7 @@ pub(crate) fn trace_function(
             changers,
             reached,
             objects,
+            is_cut,
             ..
         } = &mut buffers.closing;
         run = buffers.trace.refill(
@@ -335,6 +336,7 @@ pub(crate) fn trace_function(
                 sources,
                 reached,
                 objects,
+                is_cut: *is_cut,
             },
             budget,
         );

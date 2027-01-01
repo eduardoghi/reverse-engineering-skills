@@ -99,8 +99,8 @@ pub(crate) use close::FirstDwords;
 #[cfg(test)]
 pub(super) use close::agrees;
 pub use close::{
-    Arguments, Origin, Reached, ReachedValue, Reaching, Reader, TableSource, Unfollowed, Written,
-    WrittenValue,
+    Arguments, Origin, PlaceBy, Reached, ReachedValue, Reaching, Reader, TableSource, Unfollowed,
+    Written, WrittenValue,
 };
 pub(crate) use close::{Closing, Past, Positions, Wants};
 #[cfg(test)]

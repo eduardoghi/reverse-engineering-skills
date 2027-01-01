@@ -2,7 +2,8 @@
 
 use super::{Alt, JOIN_WORK, ObjectReader, Role, TypeAnswer, TypeEvidence, Unknown, needed};
 use crate::dataflow::{
-    DefSite, HypothesisSet, Origin, Part, ReachedValue, Reaching, Reader, TableSource, WrittenValue,
+    DefSite, HypothesisSet, Origin, Part, PlaceBy, ReachedValue, Reaching, Reader, TableSource,
+    WrittenValue,
 };
 use crate::denial::{Contrary, Denial};
 use crate::images::ImageVa;
@@ -225,6 +226,9 @@ impl ObjectReader<'_, '_, '_> {
             return Ok(None);
         }
         let is_field = matches!(to, Reader::Field(_));
+        // The first one that is found only past a write that may end the path, and whether one of
+        // those may leave what denies nothing.
+        let (mut past, mut may_hold) = (None, false);
         for one in reached {
             budget.work(1)?;
             // The object of the reader can be this one only when the file has it of that class.
@@ -237,6 +241,7 @@ impl ObjectReader<'_, '_, '_> {
             }
             let is_admitted = match (one.value, is_field) {
                 (ReachedValue::Made, _) => false,
+                (ReachedValue::Cut, _) => self.is_past_limits,
                 (ReachedValue::Unknown, is_field) => is_field,
                 // The address of an object is no table.
                 (ReachedValue::Object(table), is_field) => {
@@ -255,17 +260,23 @@ impl ObjectReader<'_, '_, '_> {
                     self.can_be_held(image, trace, site, alts, budget)?
                 }
             };
-            if !is_admitted {
-                let at = ImageVa { image, va: one.at };
-                let what = match is_field {
-                    true => Contrary::OtherObject,
-                    false => Contrary::OtherTable,
-                };
-                let denied = denies(of, HypothesisSet::EMPTY, at, what);
-                return Ok(Some(denied.only_if(false)));
+            if is_admitted {
+                may_hold |= one.may_end;
+                continue;
+            }
+            let at = ImageVa { image, va: one.at };
+            let what = match is_field {
+                true => Contrary::OtherObject,
+                false => Contrary::OtherTable,
+            };
+            let denied = denies(of, HypothesisSet::EMPTY, at, what).only_if(false);
+            match one.place {
+                PlaceBy::Limit if self.is_past_limits => {}
+                PlaceBy::CodePast if self.is_past_limits => past = past.or(Some(denied)),
+                _ => return Ok(Some(denied)),
             }
         }
-        Ok(None)
+        Ok(past.filter(|_| !may_hold))
     }
 
     /// Whether what `site` left is certain to be the table of a class that is one of `alts`.
@@ -319,7 +330,15 @@ impl ObjectReader<'_, '_, '_> {
         }
         for &(at, table) in trace.objects() {
             budget.work(1)?;
-            if at == number && self.is_table(image, table, alts, budget)? {
+            let can_be = match (at, table) {
+                (Some(at), Some(table)) => {
+                    at == number && self.is_table(image, table, alts, budget)?
+                }
+                _ if !self.is_past_limits => false,
+                (None, Some(table)) => self.is_table(image, table, alts, budget)?,
+                (at, None) => at == Some(number),
+            };
+            if can_be {
                 return Ok(true);
             }
         }

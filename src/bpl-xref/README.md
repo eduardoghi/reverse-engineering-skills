@@ -1045,9 +1045,19 @@ when that is in the block of the load.
 An address has at most eight names, with at most three loads each, at most 32 definitions are
 followed for it, and a register has at most four of them. One that goes past any of these may be of
 any object, so a write by it may be in every place, and every write may be in the place that it is
-of. What a loop adds to an address is a displacement that is not known, and no limit. A value that
-is not followed to where it comes from counts as one that the function calculates. At most 16
-comparisons of a function are read, and with one more the class goes away.
+of. What a loop adds to an address is a displacement that is not known, and no limit. A value of
+more than 32 definitions can be any, and another one that is not followed to where it comes from
+counts as one that the function calculates. At most 16 comparisons of a function are read, and with
+one more the class goes away.
+
+`Objects::is_by_limit` says when the class goes away only by one of three of these limits, which are
+the eight names, the three loads and the 32 definitions, and `vcall` then gives the limit
+`AddressSearch`. It asks whether the class would stay with what was found until there. A write that
+denies it by what the code shows takes the class by itself, in any order, and no limit is told. One
+exception is a write that comes before one by an address past a limit, when that one leaves what the
+object can have and may be certain to be in the same place. It would hide the first one, so the limit
+is told. The class also goes away by the four definitions of a register and by the comparisons, and
+those are not told.
 
 What this rests on is not told apart. The class goes away also when the path holds only by something
 that the answer does not name, and `--without` never brings it back. Its `Denial` is never certain,
@@ -3452,13 +3462,19 @@ interface of the files, so such a call has candidates and no target.
   a jump, whose level is `unknown`, or a flow that leaves
   open who calls a function. A limit found after another reason is named only when the code, as a
   `jmp eax`, does not keep that flow from being exact as well.
+- `quota` is `AddressSearch` when the search for where an address or a value comes from ended at a
+  limit of its own, and only that took the class of the object, in the function of the call or in one
+  that passes the object to it ([Objects of a function](#objects-of-a-function)). The call keeps its
+  level, which is a `candidate` that lacks `object-type`. A step says the limit too, with the
+  instruction that may have written there. For an object of a caller the line of the evidence has it.
 - A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
-  is counted on standard error with the limit, and the exit status is 2. The limit is the span
-  when every known start before a call is farther than a flow goes. Fewer sites in a run do not
-  change that. So is one whose answer could be narrower if a limit did not leave open who calls a
-  function. A routine called whose flow a limit cut leaves the answer `incomplete` ([Local
-  dataflow](#local-dataflow)). Neither the text nor the JSON says which calls without a function
-  are in that count, and the line gives only the lowest address of all that it counts.
+  is counted on standard error with the limit, and the exit status is 2. The limit is the span when
+  every known start before a call is farther than a flow goes. Fewer sites in a run do not change
+  that. So is one whose answer could be narrower if a limit did not leave open who calls a function,
+  or if `AddressSearch` did not take its class. A routine called whose flow a limit cut leaves the
+  answer `incomplete` ([Local dataflow](#local-dataflow)). Neither the text nor the JSON says which
+  calls without a function are in that count, and the line gives only the lowest address of all that
+  it counts.
 - After all of that, the second examination ([Location queries](#location-queries)) looks for the
   function of each
   site that has none, and what it finds goes through all of the above. It supposes `called-start`,

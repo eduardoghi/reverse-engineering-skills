@@ -111,6 +111,9 @@ pub enum CfgResource {
     BlockInstructions,
     /// Entries of the `on` table of one exception frame (`MAX_ON_ENTRIES`).
     OnEntries,
+    /// How far the search for what an address or a value comes from goes, when a function may write it
+    /// over the class of an object (the constants of `crate::dataflow::defs::close::reached`).
+    AddressSearch,
 }
 
 /// How a quota behaves once it refused a charge, by how its budget counts
@@ -153,7 +156,8 @@ impl CfgResource {
             | Self::TableEntries
             | Self::OverlapRepairs
             | Self::BlockInstructions
-            | Self::OnEntries => QuotaKind::PerOperation,
+            | Self::OnEntries
+            | Self::AddressSearch => QuotaKind::PerOperation,
         }
     }
 }

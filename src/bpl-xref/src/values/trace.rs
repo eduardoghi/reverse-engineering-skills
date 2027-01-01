@@ -58,8 +58,8 @@ pub struct Trace {
     sources: Vec<TableSource>,
     /// By what reads there.
     reached: Vec<Reached>,
-    /// By the address.
-    objects: Vec<(u32, u32)>,
+    objects: Vec<(Option<u32>, Option<u32>)>,
+    is_cut: bool,
 }
 
 /// What there is of one function, lent to a [`TraceReader`].
@@ -94,7 +94,8 @@ pub(super) struct Lists<'l> {
     pub written: &'l mut Vec<Written>,
     pub sources: &'l mut Vec<TableSource>,
     pub reached: &'l mut Vec<Reached>,
-    pub objects: &'l mut Vec<(u32, u32)>,
+    pub objects: &'l mut Vec<(Option<u32>, Option<u32>)>,
+    pub is_cut: bool,
 }
 
 impl Trace {
@@ -111,6 +112,7 @@ impl Trace {
             sources: Vec::new(),
             reached: Vec::new(),
             objects: Vec::new(),
+            is_cut: false,
         }
     }
 
@@ -146,6 +148,7 @@ impl Trace {
         std::mem::swap(&mut self.written, lists.written);
         std::mem::swap(&mut self.sources, lists.sources);
         std::mem::swap(&mut self.objects, lists.objects);
+        self.is_cut = lists.is_cut;
         budget.sort(self.written.len())?;
         sort_by_key(&mut self.written, budget, |one| (one.to, one.at))?;
         std::mem::swap(&mut self.reached, lists.reached);
@@ -176,6 +179,7 @@ impl Trace {
                 sources: &mut Vec::new(),
                 reached: &mut Vec::new(),
                 objects: &mut Vec::new(),
+                is_cut: false,
             },
             budget,
         )?;
@@ -285,6 +289,12 @@ impl Trace {
         !self.reached.is_empty()
     }
 
+    /// Whether a limit of the search for the writes says part of [`Trace::reached`] or of
+    /// [`Trace::objects`].
+    pub(crate) fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+
     /// What some path may leave in the place that `to` reads, in the order of the instructions.
     pub(crate) fn reached(&self, to: Reader, budget: &mut Budget) -> Result<&[Reached]> {
         if self.reached.is_empty() {
@@ -302,9 +312,10 @@ impl Trace {
         Ok(&self.reached[first..first + count])
     }
 
-    /// The tables that the function writes at fixed addresses, by the address, when
-    /// [`Trace::reached`] has an address put in a field.
-    pub(crate) fn objects(&self) -> &[(u32, u32)] {
+    /// The tables that the function writes at fixed addresses, after the address, when
+    /// [`Trace::reached`] has an address put in a field. A limit that ended the search for one of the
+    /// two leaves `None`.
+    pub(crate) fn objects(&self) -> &[(Option<u32>, Option<u32>)] {
         &self.objects
     }
 

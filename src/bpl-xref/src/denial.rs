@@ -21,6 +21,9 @@ pub struct Denial {
     /// Whether it is so on every way to the call, by an exact flow and with all that it rests on
     /// read to the end. Without that it only keeps the answer from stating, and is no contradiction.
     pub is_certain: bool,
+    /// Whether the class would stay if the search for what may be written over it had no limit that
+    /// ended it ([`crate::cfg::CfgResource::AddressSearch`]), as far as what was found says.
+    pub by_limit: bool,
 }
 
 /// What the code does there.
@@ -57,7 +60,13 @@ impl Denial {
             at,
             what,
             is_certain: true,
+            by_limit: false,
         }
+    }
+
+    /// The same when `by_limit` says whether only a limit gives it.
+    pub(crate) fn only_by_limit(self, by_limit: bool) -> Self {
+        Self { by_limit, ..self }
     }
 
     /// The same, resting on `program` too.
@@ -85,6 +94,7 @@ impl Denial {
             values: self.values.union(other.values),
             program: self.program.union(other.program),
             is_certain: self.is_certain && other.is_certain,
+            by_limit: self.by_limit && other.by_limit,
             ..first
         }
     }
@@ -120,6 +130,11 @@ mod tests {
         for (one, other) in [(near, far), (far, near)] {
             assert!(!one.only_if(false).or(other).is_certain);
             assert!(!one.or(other.only_if(false)).is_certain);
+        }
+        // One that does not need the limit is enough.
+        for (one, other) in [(true, true), (true, false), (false, true), (false, false)] {
+            let both = near.only_by_limit(one).or(far.only_by_limit(other));
+            assert_eq!(both.by_limit, one && other);
         }
         // What the flow rests on is told only when it is what the code denies.
         assert!(!both.under(ProgramSet::of(known)).program.contains(known));

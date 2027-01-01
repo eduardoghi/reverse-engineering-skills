@@ -438,6 +438,7 @@ fn denial(names: &[&str], at: ImageVa, is_certain: bool) -> Denial {
         at,
         what: Contrary::Table(None),
         is_certain,
+        by_limit: false,
     }
 }
 
@@ -451,6 +452,33 @@ fn by_hand(list: &[Denial]) -> Denied {
 /// The first answer of `solved` with what `denied` has against it.
 fn denied_by<'t, 's, 'a>(solved: &'t Solved<'s, 'a>, denied: &'t Denied) -> Place<'t, 's, 'a> {
     solved.with(0, denied.of(0))
+}
+
+/// The limit is the one of the answer only when each of them needs it, and the same one found twice, with
+/// it and without it, does not.
+#[test]
+fn a_limit_is_told_when_nothing_else_denies_the_class() {
+    let at = |va| ImageVa {
+        image: 0,
+        va: Va(va),
+    };
+    let one = |va, by_limit| denial(&[], at(va), false).only_by_limit(by_limit);
+    let limit = Some(Exhaustion::Cfg(crate::cfg::CfgResource::AddressSearch));
+    for (list, count, expected) in [
+        (&[][..], 0, None),
+        (&[one(1, true)], 1, limit),
+        (&[one(1, false)], 1, None),
+        (&[one(1, true), one(2, true)], 2, limit),
+        (&[one(1, true), one(2, false)], 2, None),
+        (&[one(1, false), one(2, true)], 2, None),
+        (&[one(1, true), one(1, true)], 1, limit),
+        (&[one(1, true), one(1, false)], 1, None),
+        (&[one(1, false), one(1, true)], 1, None),
+    ] {
+        let denied = by_hand(list);
+        assert_eq!(denied.list().len(), count, "{list:?}");
+        assert_eq!(denied.of(0).limit(), expected, "{list:?}");
+    }
 }
 
 /// Whatever finds one, an answer with it names no target, says all of it and says how many are not

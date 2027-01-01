@@ -303,11 +303,13 @@ impl Objects<'_> {
             return Ok(None);
         };
         budget.work(search_work(self.denied_asked.len()))?;
+        let by_limit = self.is_by_limit(asked, budget)?;
         let own = self
             .denied_asked
             .binary_search_by_key(&asked, |&(at, _)| at);
         if let Ok(own) = own {
-            return Ok(Some(self.denied_asked[own].1.under(value.program)));
+            let denial = self.denied_asked[own].1.under(value.program);
+            return Ok(Some(denial.only_by_limit(by_limit)));
         }
         let mut denial: Option<Denial> = None;
         let mut is_every = true;
@@ -333,7 +335,19 @@ impl Objects<'_> {
                 None => is_every &= matches!(origin, Origin::Constant { value: 0, .. }),
             }
         }
-        Ok(denial.map(|denial| denial.only_if(is_every).under(value.program)))
+        let denial = denial.map(|denial| denial.only_if(is_every).under(value.program));
+        Ok(denial.map(|denial| denial.only_by_limit(by_limit)))
+    }
+
+    /// Whether only a limit of the search for the writes of the function took the class of `asked`, a
+    /// place in [`Trace::asked`].
+    pub fn is_by_limit(&self, asked: usize, budget: &mut Budget) -> Result<bool> {
+        if self.held.is_empty() {
+            return Ok(false);
+        }
+        budget.work(search_work(self.held.len()))?;
+        let why = TypeEvidence::Unknown(Unknown::Overwritten);
+        Ok(self.get(asked).evidence() == why && self.held.binary_search(&asked).is_ok())
     }
 
     /// What denies the definition at `place` itself, and not one that it needs.

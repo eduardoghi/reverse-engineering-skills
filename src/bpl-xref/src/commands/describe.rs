@@ -750,7 +750,8 @@ pub(crate) fn quota(cause: Exhaustion) -> &'static str {
             | CfgResource::TableEntries
             | CfgResource::OverlapRepairs
             | CfgResource::BlockInstructions
-            | CfgResource::OnEntries,
+            | CfgResource::OnEntries
+            | CfgResource::AddressSearch,
         ) => "flow limit",
         Exhaustion::BatchFlows => "batch limit",
     }

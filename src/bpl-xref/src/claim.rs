@@ -209,7 +209,8 @@ fn is_budget(resource: CfgResource) -> bool {
         | CfgResource::TableEntries
         | CfgResource::OverlapRepairs
         | CfgResource::BlockInstructions
-        | CfgResource::OnEntries => false,
+        | CfgResource::OnEntries
+        | CfgResource::AddressSearch => false,
     }
 }
 

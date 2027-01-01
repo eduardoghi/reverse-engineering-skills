@@ -39,6 +39,8 @@ pub(super) struct Kind {
     pub(super) cast: Option<fn(&mut Package) -> u32>,
     /// How far past 8 the field of `TShape` is.
     pub(super) far: u32,
+    /// `TShape` also has an object of its own class, 12 bytes from its start.
+    pub(super) is_linked: bool,
 }
 
 /// The name of the method whose code the tests write.
@@ -103,7 +105,11 @@ fn layout(
         true => package.method_table(&[(start, "Paint")], &[described]),
         false => 0,
     };
-    let fields = package.fields(&[(8 + kind.far, "Other", cells.other)]);
+    let fields = [
+        (8 + kind.far, "Other", cells.other),
+        (12, "Next", cells.shape),
+    ];
+    let fields = package.fields(&fields[..1 + usize::from(kind.is_linked)]);
     // `TOther` allocates its objects by a routine of its own, which calls the one of `TObject`.
     let allocate = put(&mut package, &[Call(first), RET]).0;
     let mut class = |name: &[u8], parent, methods: &[u32], fields, method_table| {

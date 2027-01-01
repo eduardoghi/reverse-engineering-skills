@@ -26,7 +26,7 @@ use super::flows::{Flows, Open};
 use crate::abi::Target;
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::{CLOSED, Caller, CallerState, EdgeKind, Param};
-use crate::cfg::search_work;
+use crate::cfg::{CfgResource, search_work};
 use crate::dataflow::{EAX, ESP, Gpr, HypothesisSet, Pointed};
 use crate::denial::Denial;
 use crate::images::ImageVa;
@@ -547,6 +547,9 @@ impl TraceReader for PassReader<'_, '_, '_, '_> {
                         let found = &handed.found;
                         let through = objects.through(trace, from, asked, found, budget)?;
                         Passes::Handed(handed, through)
+                    }
+                    None if objects.is_by_limit(at, budget)? => {
+                        Passes::Stopped(Exhaustion::Cfg(CfgResource::AddressSearch))
                     }
                     None => Passes::Unknown,
                 },

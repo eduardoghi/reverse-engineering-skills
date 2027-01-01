@@ -75,6 +75,10 @@ pub struct ObjectReader<'w, 's, 'a> {
     asked: Vec<Id>,
     /// The same against the questions themselves, by their places, in order.
     denied_asked: Vec<(usize, Denial)>,
+    /// Whether what only a limit of the search for the writes says is left out.
+    is_past_limits: bool,
+    /// The questions whose value has a class when it is, by their places, in order.
+    held: Vec<usize>,
     wants_created: bool,
     /// That of the [`Origin::Created`] of the list, when it is wanted.
     created: Option<DefSite>,
@@ -106,6 +110,7 @@ pub struct Objects<'r> {
     stopped: &'r [(Id, u32)],
     denied: &'r [Denial],
     denied_asked: &'r [(usize, Denial)],
+    held: &'r [usize],
     created: Option<DefSite>,
 }
 
@@ -206,6 +211,8 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             denied: Vec::new(),
             asked: Vec::new(),
             denied_asked: Vec::new(),
+            is_past_limits: false,
+            held: Vec::new(),
             wants_created: true,
             created: None,
         })
@@ -287,21 +294,19 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             let answer = match asked {
                 Ok(asked) => {
                     program = program.union(asked.program);
-                    let answer = self.answer(trace, asked, budget)?;
-                    let to = Reader::Asked(at as u32);
-                    let denial = match self.overwritten(image, trace, to, &answer, budget)? {
-                        None => self.denied(image, trace, to, &answer, &answer, budget)?,
-                        denial => denial,
-                    };
+                    let (answer, denial) = self.ask(image, trace, (at, asked), budget)?;
                     match denial {
                         Some(denial) => {
                             budget.push(&mut self.denied_asked, (at, denial))?;
                             TypeAnswer::unknown(Unknown::Overwritten)
                         }
-                        None => answer.under(Basis {
-                            values: self.supposed(image, trace, to, &answer, budget)?,
-                            ..Basis::FILES
-                        }),
+                        None => {
+                            let to = Reader::Asked(at as u32);
+                            answer.under(Basis {
+                                values: self.supposed(image, trace, to, &answer, budget)?,
+                                ..Basis::FILES
+                            })
+                        }
                     }
                 }
                 Err(why) => TypeAnswer::refused(*why),
@@ -320,8 +325,26 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             stopped: &self.stopped,
             denied: &self.denied,
             denied_asked: &self.denied_asked,
+            held: &self.held,
             created: self.created,
         })
+    }
+
+    /// The type of the value of `asked`, at `at` in [`Trace::asked`], and what denies it there.
+    fn ask(
+        &self,
+        image: usize,
+        trace: &Trace,
+        (at, asked): (usize, &AskedValue),
+        budget: &mut Budget,
+    ) -> Result<(TypeAnswer, Option<Denial>)> {
+        let answer = self.answer(trace, asked, budget)?;
+        let to = Reader::Asked(at as u32);
+        let denial = match self.overwritten(image, trace, to, &answer, budget)? {
+            None => self.denied(image, trace, to, &answer, &answer, budget)?,
+            denial => denial,
+        };
+        Ok((answer, denial))
     }
 
     /// Puts no value in every definition and finds which one reads which.
@@ -333,6 +356,8 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         self.users.clear();
         self.stopped.clear();
         self.denied.clear();
+        self.is_past_limits = false;
+        self.held.clear();
         self.supposed.clear();
         self.pending.clear();
         self.created = None;
@@ -438,38 +463,82 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         // Only now does each object have every type that it can have. A table that was read from an
         // object can be what is written in another one, so each denial is followed by a new look.
         // What holds on every path comes first, since what one path may do would hide it.
-        for (by_path, mut looks) in [(false, trace.writes_any()), (true, trace.reaches_any())] {
-            while std::mem::take(&mut looks) {
-                for (at, &(site, origin)) in trace.origins().iter().enumerate() {
-                    budget.work(1)?;
-                    let Origin::Load { base, .. } = origin else {
-                        continue;
-                    };
-                    if self.nodes[at].reason.is_some() {
-                        continue;
-                    }
-                    let object = self.found(trace, &base, budget)?;
-                    let to = Reader::Load(site);
-                    let mut denial = self.overwritten(image, trace, to, &object, budget)?;
-                    if denial.is_none() {
-                        denial = self.changed_field(image, trace, at, budget)?;
-                    }
-                    if by_path && denial.is_none() {
-                        denial = self.denied(image, trace, to, &object, &object, budget)?;
-                    }
-                    if by_path && denial.is_none() {
-                        let field = *self.answers.get(self.nodes[at].found);
-                        let to = Reader::Field(site);
-                        denial = self.denied(image, trace, to, &field, &object, budget)?;
-                    }
-                    if let Some(denial) = denial {
-                        budget.push(&mut self.denied, denial)?;
-                        let stop = TypeAnswer::unknown(Unknown::Overwritten);
-                        let id = self.answers.keep(stop, budget)?;
-                        budget.push(&mut self.stopped, (id, at as u32))?;
-                        self.spread(self.stopped.len() - 1, budget)?;
-                        looks = true;
-                    }
+        if trace.writes_any() {
+            self.look(image, trace, false, budget)?;
+        }
+        if trace.is_cut() {
+            self.look_past_limits(image, trace, budget)?;
+        }
+        if trace.reaches_any() {
+            self.look(image, trace, true, budget)?;
+        }
+        Ok(())
+    }
+
+    /// Notes which questions have a class when no limit of the search for the writes denies it, and
+    /// leaves the rest as it was.
+    fn look_past_limits(&mut self, image: usize, trace: &Trace, budget: &mut Budget) -> Result<()> {
+        let (stopped, denied) = (self.stopped.len(), self.denied.len());
+        self.is_past_limits = true;
+        self.look(image, trace, true, budget)?;
+        for (at, asked) in trace.asked().iter().enumerate() {
+            if let Ok(asked) = asked
+                && let (answer, None) = self.ask(image, trace, (at, asked), budget)?
+                && answer.hint().is_some()
+            {
+                budget.push(&mut self.held, at)?;
+            }
+        }
+        self.is_past_limits = false;
+        self.stopped.truncate(stopped);
+        self.denied.truncate(denied);
+        budget.work(self.nodes.len() as u64)?;
+        for node in &mut self.nodes {
+            node.reason = node.reason.filter(|&reason| (reason as usize) < stopped);
+        }
+        Ok(())
+    }
+
+    /// Takes the type from each definition that what the function writes denies, by what some path
+    /// may leave too when `by_path`.
+    fn look(
+        &mut self,
+        image: usize,
+        trace: &Trace,
+        by_path: bool,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let mut looks = true;
+        while std::mem::take(&mut looks) {
+            for (at, &(site, origin)) in trace.origins().iter().enumerate() {
+                budget.work(1)?;
+                let Origin::Load { base, .. } = origin else {
+                    continue;
+                };
+                if self.nodes[at].reason.is_some() {
+                    continue;
+                }
+                let object = self.found(trace, &base, budget)?;
+                let to = Reader::Load(site);
+                let mut denial = self.overwritten(image, trace, to, &object, budget)?;
+                if denial.is_none() {
+                    denial = self.changed_field(image, trace, at, budget)?;
+                }
+                if by_path && denial.is_none() {
+                    denial = self.denied(image, trace, to, &object, &object, budget)?;
+                }
+                if by_path && denial.is_none() {
+                    let field = *self.answers.get(self.nodes[at].found);
+                    let to = Reader::Field(site);
+                    denial = self.denied(image, trace, to, &field, &object, budget)?;
+                }
+                if let Some(denial) = denial {
+                    budget.push(&mut self.denied, denial)?;
+                    let stop = TypeAnswer::unknown(Unknown::Overwritten);
+                    let id = self.answers.keep(stop, budget)?;
+                    budget.push(&mut self.stopped, (id, at as u32))?;
+                    self.spread(self.stopped.len() - 1, budget)?;
+                    looks = true;
                 }
             }
         }
