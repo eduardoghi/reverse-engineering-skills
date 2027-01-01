@@ -32,6 +32,16 @@ const HANDLE_FINALLY: &str = "@System@@HandleFinally$qqrv";
 /// What the reading of the routine of `code` says when the parent budget has `work`. `named` is
 /// the offset and the name of another function that the image exports.
 fn read_naming(code: &[u8], named: Option<(u32, &str)>, work: u64) -> Result<bool, CfgError> {
+    read_by(&mut Walk::default(), code, named, work)
+}
+
+/// [`read_naming`] with the buffers of `walk`.
+fn read_by(
+    walk: &mut Walk,
+    code: &[u8],
+    named: Option<(u32, &str)>,
+    work: u64,
+) -> Result<bool, CfgError> {
     let mut pe = Pe::new();
     pe.code(TEXT_RVA, code);
     pe.export("@Unit1@Start$qqrv", TEXT_RVA);
@@ -52,12 +62,85 @@ fn read_naming(code: &[u8], named: Option<(u32, &str)>, work: u64) -> Result<boo
     });
     let mut budget = CfgBudget::new(&mut parent, limits);
     let start = Va(u64::from(START));
-    let walk = &mut Walk::default();
     may_link(&mut budget, &image, &index, &imports, start, false, walk)
 }
 
 fn says(parts: &[&[u8]]) -> bool {
     read_naming(&parts.concat(), None, Limits::default().work).unwrap()
+}
+
+/// The bytes that the returns remove are told when all of them agree and no way leaves by other
+/// code, or by a stack that the routine takes from elsewhere.
+#[test]
+fn a_reading_tells_what_the_returns_remove() {
+    const RET_8: [u8; 3] = [0xc2, 8, 0];
+    // test eax, eax; je over what follows
+    let either = |one: &[u8], other: &[u8]| {
+        let over = [0x85, 0xc0, 0x74, one.len() as u8];
+        [&over[..], one, other].concat()
+    };
+    let far_jump = [0xe9, 0, 0, 0x10, 0];
+    let cases: [(&str, Vec<u8>, Option<u16>); 18] = [
+        ("ret", RET.to_vec(), Some(0)),
+        ("ret 8", RET_8.to_vec(), Some(8)),
+        ("two equal returns", either(&RET_8, &RET_8), Some(8)),
+        ("two that differ", either(&RET_8, &RET), None),
+        ("a jump out on one way", either(&far_jump, &RET_8), None),
+        // push ebp; mov ebp, esp; add esp, -8; mov esp, ebp; pop ebp
+        (
+            "a frame",
+            [
+                &[0x55, 0x8b, 0xec, 0x83, 0xc4, 0xf8, 0x8b, 0xe5, 0x5d][..],
+                &RET_8,
+            ]
+            .concat(),
+            Some(8),
+        ),
+        // push ebp; mov ebp, esp; push ebx; lea esp, [ebp-4]; pop ebx; leave
+        (
+            "a frame that lea gives back",
+            [
+                &[0x55, 0x8b, 0xec, 0x53, 0x8d, 0x65, 0xfc, 0x5b, 0xc9][..],
+                &RET_8,
+            ]
+            .concat(),
+            Some(8),
+        ),
+        ("jmp ecx", vec![0xff, 0xe1], None),
+        ("jmp ecx on one way", either(&[0xff, 0xe1], &RET), None),
+        (
+            "a call that is not followed",
+            [&[0xff, 0xd1][..], &RET].concat(),
+            Some(0),
+        ),
+        ("jmp to itself", vec![0xeb, 0xfe], None),
+        ("mov esp, eax", [&[0x8b, 0xe0][..], &RET].concat(), None),
+        ("xchg esp, eax", [&[0x94][..], &RET].concat(), None),
+        ("sub esp, eax", [&[0x2b, 0xe0][..], &RET].concat(), None),
+        ("pop esp", [&[0x5c][..], &RET].concat(), None),
+        // pop ecx; pop edx; push ecx
+        (
+            "an argument taken by pop",
+            [&[0x59, 0x5a, 0x51][..], &RET].concat(),
+            None,
+        ),
+        (
+            "lea esp, [eax+4]",
+            [&[0x8d, 0x60, 4][..], &RET].concat(),
+            None,
+        ),
+        (
+            "lea esp, [esp+eax]",
+            [&[0x8d, 0x24, 0x04][..], &RET].concat(),
+            None,
+        ),
+    ];
+    // the buffers keep nothing of the routine read before
+    let walk = &mut Walk::default();
+    for (name, code, removed) in cases {
+        let linked = read_by(walk, &code, None, Limits::default().work).unwrap();
+        assert_eq!((linked, walk.removed()), (false, removed), "{name}");
+    }
 }
 
 #[test]

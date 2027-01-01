@@ -1056,8 +1056,13 @@ convention. Without a source the effect is the one of `ConservativeEffects`, whi
 EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
 and may not return.
 
-- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends on
-  another routine. The flow of a class constructor is not exact, so its callers take nothing from
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1. The only fact of another
+  routine that it takes is how many bytes the returns of each routine that it calls remove, when a
+  reading of up to 1,024 instructions sees them all and they agree. That rests on `AbiAssumed`, since
+  the reading does not show where they find ESP. A jump out of the code read, also of a routine that
+  is only a jump, a move of ESP by an amount that no instruction tells and a first instruction that
+  takes the return address by `pop` leave it unknown. When the body would then return elsewhere than
+  to its caller, it is read again with none of those counts. The flow of a class constructor is not exact, so its callers take nothing from
   its body. The normal `ret N` of a body give the bytes removed when they agree and the body has no
   tail and no other exit, such as a far return. The `ret` of a finally body goes to the pushed
   continuation and is left out. That count rests on where those `ret` find ESP (`abi::ReturnStack`),
@@ -1095,8 +1100,8 @@ and may not return.
   stack or from another register, with no hypothesis but `PrivateFrame` (`BodyProven`) or also with
   the convention for its calls (`BodyProvenUnderAbi`). `CallSummary::proof` has `PrivateFrame` when
   some register of the body rests on it, and then every one that the call keeps lists it. Any other
-  hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack unknown a
-  save that crosses a call is not proven. A body whose `ret` are not shown to find ESP where the
+  hypothesis, such as `NoAlias`, proves nothing, and a save that crosses a call is proven only when
+  the returns of the routine called tell what they remove. A body whose `ret` are not shown to find ESP where the
   call left it, and whose calls do not explain it, may leave by another stack, as the switch of a
   fiber does. It proves none of the four kept. A body that calls nothing, moves ESP by a value that
   its instructions do not tell and returns by a stack that nobody can tell, or by a known place that
@@ -1188,7 +1193,9 @@ and may not return.
   `Incomplete` too, when it is between the numbers left out that can be an address and the summary
   does not say what is there. The load of another object is too.
 - The body also shows when every `ret` that it reaches has in EAX what the routine received there
-  (`CallSummary::gives_eax`), or one number, whatever hypotheses it rests on. A constructor that
+  (`CallSummary::gives_eax`), or one number, whatever hypotheses it rests on. What was received and
+  comes back from the stack after a call is not told, since the routine called may write over it as
+  its argument. A constructor that
   receives a class reference and gives it back made no object, so it gives no type, and a step of
   the answer says why. The caller has to pass what is known to be a class reference, since a
   constructor may also receive an object. The same holds for one that gives back the address of a
@@ -3852,11 +3859,12 @@ Per function, the flow comes from the cache of the session, the targets of its
 calls not prepared yet are prepared with the same cache and session (the flow
 is asked again only when they did that), and one decoding of the flow serves
 the program of the dataflow, the placement of the points and the reading of
-the body of the function, whose registers kept the same program proves with
-the effects of `ConservativeEffects` when the body needs the dataflow. A body
+the body of the function, whose registers kept the same program proves when
+the body needs the dataflow and has no calls or handlers that it supposes less of. A body
 is kept for its callers only with that proof, which is the one that it gets when
 it is read for a caller, the search of the records and the second fixed point
-included, so what a session was asked before changes no answer. The exact solution stays with
+included, so what a session was asked before changes no answer. Any other is
+read when a caller asks for it. The exact solution stays with
 its flow in the cache, so a later query of the function decodes only the
 blocks of its points. A
 quota that refused the effect of one of the calls of a function, before its

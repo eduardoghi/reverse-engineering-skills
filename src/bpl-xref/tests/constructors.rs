@@ -441,9 +441,9 @@ fn the_caller_of_a_constructor_takes_nothing_from_its_body() {
                     .iter()
                     .all(|read| read.unwrap().program.is_empty())
             );
-            // The body kept is that of the caller.
+            // No body is kept of a function that makes calls.
             let effect = analysis.effect_stats();
-            assert_eq!((effect.bodies_kept, effect.bodies_reused), (1, 0));
+            assert_eq!((effect.bodies_kept, effect.bodies_reused), (0, 0));
             let work = analysis.session_budget().unwrap().session_work();
             seen.push((answers, (found, told(&listed)), (effect, work)));
         });

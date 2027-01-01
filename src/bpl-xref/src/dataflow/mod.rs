@@ -107,9 +107,9 @@ pub use state::{MAX_KEYS, State, StateView};
 
 use crate::abi::ConstructorFrame;
 use crate::cfg::{
-    BLOCK_FINALLY_RETURN, CfgBudget, CfgError, CfgResource, CfgSessionHandle, EDGE_EXC_HANDLER,
-    FaultSite, Flow, FlowKey, FlowStatus, PartialReason, RedecodeKind, Visit, WorkKind,
-    search_work,
+    BLOCK_FINALLY_RETURN, CallRef, CfgBudget, CfgError, CfgResource, CfgSessionHandle,
+    EDGE_EXC_HANDLER, FaultSite, Flow, FlowKey, FlowStatus, PartialReason, RedecodeKind, Visit,
+    WorkKind, search_work,
 };
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
@@ -882,7 +882,7 @@ pub fn analyse_census(
 }
 
 /// What the dataflow of a body shows about ESP, EBX, ESI, EDI and EBP at
-/// its normal returns, every call of the body under [`ConservativeEffects`].
+/// its normal returns, every call of the body under the effects of [`kept_at_returns`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct KeptAtReturns {
     /// Normal returns that some path reaches.
@@ -924,13 +924,15 @@ pub(crate) struct Asks {
 /// [`KeptAtReturns`] of `flow`, `None` when a return or a join of its paths
 /// has two known stack pointers. The
 /// calls of the body keep the callee-saved registers only under the
-/// convention and leave the stack unknown, so no fact depends on another
+/// convention, and `removed` gives the bytes that the routine called by one takes out of the
+/// stack, when its returns tell. No other fact depends on another
 /// routine. The analysis is charged as [`analyse`] is, and the replay of
 /// the blocks that return as dataflow work before it runs.
 pub(crate) fn kept_at_returns(
     budget: &mut CfgBudget<'_>,
     image: &PeView<'_>,
     flow: &Flow,
+    removed: &dyn Fn(&CallRef) -> Option<u16>,
     asks: Asks,
 ) -> Result<Result<Option<KeptAtReturns>, Exhaustion>, CfgError> {
     let (result, replay) = analyse_under(
@@ -939,7 +941,7 @@ pub(crate) fn kept_at_returns(
         image,
         flow,
         None,
-        &ConservativeEffects,
+        &Removing(removed),
         DataflowOptions {
             diagnostics: false,
             order: VisitOrder::ReversePostorder,
@@ -979,34 +981,37 @@ pub(crate) fn kept_at_returns(
     })
 }
 
+/// The conservative effect of every call, but for the bytes that it removes when they are known.
+struct Removing<'r>(&'r dyn Fn(&CallRef) -> Option<u16>);
+
+impl CallEffects for Removing<'_> {
+    fn effect(&self, site: &CallRef) -> CallSummary {
+        let Some(bytes) = (self.0)(site) else {
+            return ConservativeEffects::SUMMARY;
+        };
+        CallSummary {
+            stack: StackDelta::CalleePops(bytes),
+            stack_hypotheses: HypothesisSet::of(Hypothesis::AbiAssumed),
+            ..ConservativeEffects::SUMMARY
+        }
+    }
+}
+
 /// [`kept_at_returns`] of the exact `flow` on `program`, which an exact
-/// analysis of it with other call effects decoded, so its blocks are not
-/// decoded again. `solution` is that analysis. When each of its calls has
-/// the conservative effect and no handler has or had the frame pointer of
-/// `EbpHandler`, it is the one of [`kept_at_returns`] and only the returns
-/// are replayed. Otherwise the program gets the conservative effects and is
-/// solved as there ([`solve_whole`]), and the work is charged as
-/// [`kept_at_returns`] charges it, the setup of the program included, so
-/// both meet the ceilings of the flow alike. The temporary bytes of the
-/// solver are reserved before it runs. The program is of no use after it.
+/// analysis of it decoded and solved as `solution`, so only the returns are replayed. `None` for a
+/// flow with calls or with a handler that has the frame pointer of `EbpHandler`, which that
+/// analysis solves with more than [`kept_at_returns`] supposes.
 pub(crate) fn kept_in_program(
     budget: &mut CfgBudget<'_>,
     flow: &Flow,
-    program: &mut Program,
+    program: &Program,
     solution: &Solution,
     asks: Asks,
-) -> Result<Option<KeptAtReturns>, Exhaustion> {
-    let calls = solution.summaries.len();
+) -> Option<Result<KeptAtReturns, Exhaustion>> {
     let handlers =
         solution.unframed || program.blocks.iter().any(|block| block.saves_ebp.is_some());
-    if !handlers
-        && solution
-            .summaries
-            .iter()
-            .zip(&flow.calls)
-            .all(|(summary, call)| *summary == ConservativeEffects::SUMMARY.at(call))
-    {
-        return returns_kept(
+    (flow.calls.is_empty() && !handlers).then(|| {
+        returns_kept(
             budget,
             program,
             &solution.states,
@@ -1015,59 +1020,7 @@ pub(crate) fn kept_in_program(
             &solution.summaries,
             asks,
         )
-        .map(Some);
-    }
-    let instructions = program.ops.len() as u64;
-    let blocks = program.blocks.len() as u64;
-    let mut meter = FlowMeter {
-        budget,
-        ceiling: work_ceiling(instructions),
-        spent: 0,
-        memory: memory_ceiling(instructions).saturating_sub(solve::state_bytes(blocks)),
-    };
-    meter.charge(SETUP_WORK * (flow.unresolved.len() as u64 + 1))?;
-    if solve::state_bytes(blocks) > memory_ceiling(instructions) {
-        return Err(Exhaustion::Cfg(CfgResource::Dataflow));
-    }
-    let temp = memory_ceiling(instructions)
-        .saturating_add((calls * (size_of::<CallSummary>() + size_of::<solve::Pointed>())) as u64)
-        .saturating_add(solve::solver_bytes(blocks));
-    meter
-        .budget
-        .reserve_temp(temp)
-        .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
-    let mut sets = Sets::default();
-    let run = (|| {
-        meter.charge(setup_work(flow))?;
-        program.summaries = Vec::with_capacity(calls);
-        let effects = flow.calls.iter();
-        let effects = effects.map(|call| ConservativeEffects::SUMMARY.at(call));
-        program.summaries.extend(effects);
-        program.changes = solve::Changes::new();
-        for block in &mut program.blocks {
-            block.saves_ebp = None;
-        }
-        let order = VisitOrder::ReversePostorder;
-        let solved = solve_whole(&mut meter, flow, program, None, order, &mut sets)?;
-        if let Some(cause) = solved.stack.conflict() {
-            return Ok(nothing_kept(cause));
-        }
-        returns_kept(
-            meter.budget,
-            program,
-            &solved.fixpoint.entry,
-            &solved.fixpoint.keys,
-            &sets,
-            &program.summaries,
-            asks,
-        )
-        .map(Some)
-    })();
-    program.summaries = Vec::new();
-    program.changes = solve::Changes::new();
-    drop(sets);
-    meter.budget.release_temp(temp, FaultSite::DataflowTemp);
-    run
+    })
 }
 
 /// [`kept_at_returns`] of a flow that `cause` refuses once it is solved.
@@ -1127,8 +1080,11 @@ fn returns_kept(
             }
             transfer::apply(&mut state, op, *site, &mut cx)?;
         }
+        // A routine called may write in its stack arguments, so what is read from the stack after a
+        // call, which rests on both, may be something else.
+        let is_told = |value: Value| !left::SHARED.is_subset(value.hypotheses());
         let gives = |value: Value| match value.kind() {
-            Kind::Entry { reg: EAX, delta: 0 } => GivesBack::Received,
+            Kind::Entry { reg: EAX, delta: 0 } if is_told(value) => GivesBack::Received,
             Kind::Const(at) => match put {
                 Some((place, table)) if place == at => GivesBack::Object(table),
                 _ => GivesBack::Number(at),

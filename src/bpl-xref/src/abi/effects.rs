@@ -77,7 +77,7 @@
 use std::collections::BTreeMap;
 
 use super::body::{
-    BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, left_before_jumps, read_body,
+    BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, left_before_jumps, read_calling,
     read_work,
 };
 use super::constructor::ConstructorFrame;
@@ -632,6 +632,9 @@ pub struct EffectCache {
     /// What is known of the routine at an RVA about the frames that it returns with, for the
     /// targets and the callees of the bodies read.
     links: BTreeMap<u32, Link>,
+    /// The bytes that every return of the routine at an RVA removes, by the reading of its
+    /// instructions, for the callees of the bodies read.
+    removed: BTreeMap<u32, Option<u16>>,
     /// What the code at an RVA leaves to the callers of the routines that only jump there.
     jumps: BTreeMap<Jump, Result<Left, BodyRefusal>>,
     /// The code at an RVA read as the one of the routines that are only a jump there ([`elsewhere`]).
@@ -702,16 +705,17 @@ pub struct EffectStats {
     pub measured_body_exhausted: u64,
 }
 
-/// [`read_body`] of `flow`. When the flow is not exact, `left` says what it leaves before its
+/// [`read_calling`] of `flow`. When the flow is not exact, `left` says what it leaves before its
 /// jumps to other code, unless a limit cut a part of it, which refuses the body.
 fn read_what_it_leaves<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,
     flow: &Flow,
+    removed: &dyn Fn(&CallRef) -> Option<u16>,
     links_frame: bool,
     left: &mut Left,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
-    let body = read_body(budget, image, flow)?;
+    let body = read_calling(budget, image, flow, removed)?;
     // the part that is not read may do anything to the caller
     if let Err(BodyRefusal::NotExact(_)) = body {
         if let Some(cut) = cut_before_jumps(budget, flow)? {
@@ -719,7 +723,7 @@ fn read_what_it_leaves<'a>(
         }
         // nothing is asked of a function that calls one that returns with a frame linked
         if !links_frame {
-            match left_before_jumps(budget, image, flow)? {
+            match left_before_jumps(budget, image, flow, removed)? {
                 Ok(found) => *left = found,
                 Err(refusal) => return Ok(Err(refusal)),
             }
@@ -1421,9 +1425,8 @@ impl EffectCache {
             return Ok(Err(exhaustion));
         }
         self.stats.bodies += 1;
-        let redecode = budget.redecode_work();
-        let mut body = read_what_it_leaves(budget, image, flow, read.links_frame, &mut read.left)?;
-        self.stats.body_redecode += budget.redecode_work() - redecode;
+        let (links, left) = (read.links_frame, &mut read.left);
+        let mut body = self.read_body_of(image, index, imports, budget, flow, links, left)?;
         if let Some(to) = only_jump(flow) {
             let jump = Jump {
                 to,
@@ -1689,19 +1692,20 @@ impl EffectCache {
         {
             return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
         }
+        // the jump makes no calls, so the ones that count are those of the other code
+        let calls_out = calls_what_is_no_code(flow);
+        if let Err(exhaustion) = self.list_callees(flow, budget) {
+            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+        }
         let mut left = Left::NOTHING;
-        match read_what_it_leaves(budget, image, flow, jump.links_frame, &mut left)? {
+        let links = jump.links_frame;
+        match self.read_body_of(image, index, imports, budget, flow, links, &mut left)? {
             Ok(facts) => left = facts.left,
             Err(BodyRefusal::NotExact(_)) => {}
             Err(refusal) => return Ok(Err(refusal)),
         }
         if !jump.exact && left.is_empty() {
             return Ok(Ok(left));
-        }
-        // the jump makes no calls, so the ones that count are those of the other code
-        let calls_out = calls_what_is_no_code(flow);
-        if let Err(exhaustion) = self.list_callees(flow, budget) {
-            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
         }
         let refused = self.refuse_a_linker(image, index, imports, flows, budget, calls_out)?;
         Ok(refused.map(|()| left))
@@ -1771,6 +1775,84 @@ impl EffectCache {
         Ok(())
     }
 
+    /// Reads the body of `flow` ([`read_what_it_leaves`]) with what the returns of its `callees`
+    /// remove.
+    #[allow(clippy::too_many_arguments)]
+    fn read_body_of<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        budget: &mut CfgBudget<'_>,
+        flow: &Flow,
+        links_frame: bool,
+        left: &mut Left,
+    ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
+        if let Err(exhaustion) = self.read_removed(image, index, imports, budget)? {
+            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+        }
+        // the dataflow asks once for each call
+        let search = crate::values::search_work(self.removed.len());
+        if let Err(stop) = budget.charge_work(search * flow.calls.len() as u64, WorkKind::Query) {
+            let exhaustion = Exhaustion::Cfg(stop.resource());
+            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+        }
+        let removed = |call: &CallRef| match target_of(call) {
+            Target::Local(rva) => self.removed.get(&rva).copied().flatten(),
+            _ => None,
+        };
+        let redecode = budget.redecode_work();
+        let body = read_what_it_leaves(budget, image, flow, &removed, links_frame, left)?;
+        self.stats.body_redecode += budget.redecode_work() - redecode;
+        Ok(body)
+    }
+
+    /// Reads what the returns of each of `callees` remove, once for each routine. The same reading
+    /// tells whether it may link a frame.
+    fn read_removed<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<Result<(), Exhaustion>, CfgError> {
+        for at in 0..self.callees.len() {
+            let rva = self.callees[at];
+            let search = crate::values::search_work(self.removed.len());
+            if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
+                return Ok(Err(Exhaustion::Cfg(stop.resource())));
+            }
+            if self.removed.contains_key(&rva) {
+                continue;
+            }
+            let va = Va(image.image_base().0 + u64::from(rva));
+            let may = may_link(budget, image, index, imports, va, false, &mut self.walk);
+            self.stats.bytes += std::mem::take(&mut self.walk.charged);
+            let may = match may {
+                Ok(may) => may,
+                Err(CfgError::Exhausted(resource)) => return Ok(Err(Exhaustion::Cfg(resource))),
+                Err(error) => return Err(error),
+            };
+            // a reading that says that it may link one does not go to the end
+            let removed = self.walk.removed().filter(|_| !may);
+            if let Err(exhaustion) = self.pay_entry::<(u32, Option<u16>)>(budget) {
+                return Ok(Err(exhaustion));
+            }
+            self.removed.insert(rva, removed);
+            // the one of a routine that only jumps to its code is asked there
+            if self.walk.elsewhere.is_none() {
+                let told = Link {
+                    read: Some(may),
+                    flow: None,
+                };
+                if let Err(exhaustion) = self.keep_link(rva, told, budget) {
+                    return Ok(Err(exhaustion));
+                }
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// Whether one of `callees` returns with a frame that it links, which both the reading of
     /// its instructions and its flow have to say, so that the answer of a body does not depend
     /// on which of the two was asked for before. The quota that refused one of them is the
@@ -1791,7 +1873,8 @@ impl EffectCache {
             }
             let known = self.links.get(&rva).copied();
             // a body is kept of an exact flow only
-            if known.is_none() && self.bodies.contains_key(&rva) {
+            let is_told = known.is_some_and(|known| known.flow.is_some());
+            if !is_told && self.bodies.contains_key(&rva) {
                 continue;
             }
             let known = known.unwrap_or_default();

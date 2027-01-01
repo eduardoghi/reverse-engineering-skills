@@ -567,6 +567,75 @@ fn a_routine_that_calls_another_leaves_a_number_after_the_call() {
     }
 }
 
+/// The answer after a routine that calls the one of `inner` between `before` and `after`.
+fn nested(inner: &[u8], before: &[u8], last: &[u8]) -> (Seen, String, u64) {
+    let routine = |package: &mut Package| {
+        let inner = package.put(inner);
+        apart(package);
+        let code = [Bytes(before), Call(inner), Bytes(last)];
+        super::put(package, &code).0
+    };
+    calling(&routine, &|routine, _| {
+        [ENTER, KEEP, Call(routine), TAKE, TABLE, BY_EDX, LEAVE].to_vec()
+    })
+}
+
+/// A routine knows its ESP after a call of one whose returns all remove the same bytes, so it leaves
+/// what it puts by ESP in the frame of its caller. It leaves nothing by an ESP that they do not
+/// tell.
+#[test]
+fn a_routine_knows_its_stack_after_one_whose_returns_tell_what_they_remove() {
+    const PUSH: [u8; 1] = [0x52]; // push edx
+    let pop = |at: u32| [&[0x5a][..], &stores([(at, 5)])].concat(); // pop edx
+    let ret_4 = [0xc2, 4, 0];
+    // test eax, eax; je over the first return
+    let either = |one: &[u8], other: &[u8]| {
+        let over = [0x85, 0xc0, 0x74, one.len() as u8];
+        [&over[..], one, other].concat()
+    };
+    for (name, inner, before, last, level) in [
+        ("ret", vec![0xc3], &PUSH[..], pop(KEPT), "candidate"),
+        (
+            "the place above",
+            vec![0xc3],
+            &PUSH,
+            pop(KEPT + 4),
+            "conditional",
+        ),
+        (
+            "ret 4",
+            ret_4.to_vec(),
+            &PUSH,
+            stores([(KEPT, 5)]),
+            "candidate",
+        ),
+        (
+            "ret 4, a place above",
+            ret_4.to_vec(),
+            &PUSH,
+            pop(KEPT),
+            "conditional",
+        ),
+        (
+            "two equal returns",
+            either(&[0xc3], &[0xc3]),
+            &PUSH,
+            pop(KEPT),
+            "candidate",
+        ),
+        (
+            "two that differ",
+            either(&[0xc3], &ret_4),
+            &PUSH,
+            pop(KEPT),
+            "conditional",
+        ),
+    ] {
+        let (seen, text, cut) = nested(&inner, before, &last);
+        assert_eq!((seen.level, cut), (level, 0), "{name}: {text}");
+    }
+}
+
 /// A routine that calls nothing and leaves ESP where nobody can tell may leave it over the frame of
 /// its caller, where the caller writes next. That takes away only what a write by the stack may
 /// change.
@@ -1189,5 +1258,5 @@ fn the_cost_of_a_number_of_the_frame() {
         let file = made.app.package.build();
         spent(&[&file], &[site], false, Budget::default().limits()).1
     });
-    assert_eq!(costs, [22_703, 25_355]);
+    assert_eq!(costs, [22_209, 24_861]);
 }

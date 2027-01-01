@@ -45,7 +45,7 @@ const PLACES: usize = 512;
 const CEILING: CfgResource = CfgResource::Dataflow;
 /// What a caller supposes of every position of its frame after the call too. An address or a value may
 /// rest on it, since without it the caller has no answer to deny.
-const SHARED: HypothesisSet =
+pub(super) const SHARED: HypothesisSet =
     HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame);
 /// How many of them each search follows.
 const BATCH: usize = u64::BITS as usize;

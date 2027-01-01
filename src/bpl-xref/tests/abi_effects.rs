@@ -440,6 +440,9 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         EffectEvidence::BodyUnderAbi,
         HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
     ));
+    // What the body takes back from its stack may be changed by the routine that it calls.
+    let under_abi_and_private =
+        under_abi.map(|(source, rests)| (source, rests.with(Hypothesis::PrivateFrame)));
     let assumed = Some((
         EffectEvidence::AbiAssumed,
         HypothesisSet::of(Hypothesis::AbiAssumed),
@@ -486,20 +489,20 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "push ebx, a call and pop ebx",
             [&[0x90, 0x90, 0x53], &call[..], &[0x5b], ret].concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi_and_private,
         ),
         (
             "a call in a frame",
             [frame, &call[..], leave].concat(),
             ReturnStack::UnderAbi,
-            under_abi,
+            under_abi_and_private,
         ),
         (
             "a frame after a call",
             [&[0x90, 0x90, 0x90], &call[..], &[0x55, 0x8b, 0xec], leave].concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         (
             "lea esp, [esp+8] after a call",
@@ -510,22 +513,22 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "a frame that a leave ends, after a call",
             [&[0x90; 3], &call[..], &[0x55, 0x8b, 0xec, 0xc9], ret].concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         // the call, push ebp; mov ebp, eax; pop ebp
         (
             "a call and another value of EBP that ESP does not take",
             [&[0x90; 3], &call[..], &[0x55, 0x8b, 0xe8, 0x5d], ret].concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         // test eax, eax; je +14, the frame with the call, then the short path
         (
             "a call in a frame on one path",
             [&[0x85, 0xc0, 0x74, 14], frame, &far[..], leave, ret].concat(),
             ReturnStack::UnderAbi,
-            under_abi,
+            under_abi_and_private,
         ),
         // the call, push ebp; mov ebp, esp; lea esp, [ebp+0]; pop ebp
         (
@@ -537,8 +540,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
                 ret,
             ]
             .concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         // the call, push ebp; lea ebp, [esp]; mov esp, ebp; pop ebp
         (
@@ -550,8 +553,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
                 ret,
             ]
             .concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         // out dx, al, whose accesses are not described
         (
@@ -2424,8 +2427,13 @@ const INNER: u32 = CALLEE + 0x80;
 
 /// The effect of a callee made of `before`, a call to [`INNER`] and `after`.
 fn with_call(before: &[u8], after: &[u8]) -> CallEffect {
+    with_call_of(&[0xc3], before, after)
+}
+
+/// A body that calls the routine with the code `inner` after `before`.
+fn with_call_of(inner: &[u8], before: &[u8], after: &[u8]) -> CallEffect {
     let mut pe = Pe::new();
-    pe.code(INNER, &[0xc3]);
+    pe.code(INNER, inner);
     let mut bytes = before.to_vec();
     bytes.extend(call(CALLEE + before.len() as u32, INNER));
     bytes.extend_from_slice(after);
@@ -3789,13 +3797,17 @@ fn the_body_proves_a_register_kept_only_when_every_return_gives_it_back() {
     for (name, bytes, expected) in cases {
         assert_eq!(ebx_of(bytes), expected, "{name}");
     }
-    // push ebx; mov ebx, eax; call; pop ebx; ret. The calls of the body leave the stack
-    // unknown, so the reload proves nothing.
-    let effect = with_call(&[0x53, 0x8b, 0xd8], &[0x5b, 0xc3]);
-    assert_eq!(
-        effect.fields.preserved[0].value, assumed,
-        "save across a call"
-    );
+    // push ebx; mov ebx, eax; call; pop ebx; ret. The reload proves something only when the routine
+    // called tells what it takes out of the stack.
+    for (inner, expected) in [
+        (&[0xc3][..], Some(Preservation::BodyProvenUnderAbi)),
+        (&[0xff, 0xe1], assumed), // jmp ecx
+        (&[0xc2, 4, 0], assumed), // ret 4, past the save
+    ] {
+        let effect = with_call_of(inner, &[0x53, 0x8b, 0xd8], &[0x5b, 0xc3]);
+        let found = effect.fields.preserved[0].value;
+        assert_eq!(found, expected, "save across a call of {inner:x?}");
+    }
 }
 
 /// A cell of the image, out of every frame.

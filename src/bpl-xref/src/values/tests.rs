@@ -186,24 +186,25 @@ fn caller_queries() -> Vec<ValueQuery> {
 
 /// The analysis of a function charges, beyond the dataflow of the same flow
 /// with the same effects, the merge of every instruction decoded apart and
-/// every point, the reading of its body, the dataflow that proves the
-/// registers it keeps and the replay of the steps up to the last point of
-/// each block.
+/// every point and the replay of the steps up to the last point of each block.
+/// One that calls nothing pays the reading of its body and the proof of the
+/// registers that it keeps too.
 #[test]
 fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
     let data = image(true);
     let instructions = caller_instructions();
-    for points in [
-        vec![0x1101u32],
-        vec![0x1100, 0x110b, 0x1110],
-        vec![0x1100, 0x1106, 0x1121, 0x1136, 0x1137],
+    for (function, points) in [
+        (CALLER, vec![0x1101u32]),
+        (CALLER, vec![0x1100, 0x110b, 0x1110]),
+        (CALLER, vec![0x1100, 0x1106, 0x1121, 0x1136, 0x1137]),
+        (LEAF, vec![LEAF]),
     ] {
         let mut parent = Budget::default();
         let indexed = indexed(&data, &mut parent);
         let mut cache = FlowCache::new();
         let mut cfg = CfgBudget::new(&mut parent, large());
         let mut session = ValueSession::new();
-        let flow = lease(&indexed, &mut cfg, CALLER);
+        let flow = lease(&indexed, &mut cfg, function);
         session
             .effects
             .prepare(
@@ -216,6 +217,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
                 &flow.calls,
             )
             .unwrap();
+        let is_kept = flow.calls.is_empty();
 
         // the dataflow alone
         let before = cfg.stats();
@@ -227,13 +229,14 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         drop(alone);
         let dataflow_alone = cfg.stats().dataflow_work - before.dataflow_work;
 
-        // the proof of the registers that the body keeps, the only dataflow
-        // work of reading a body
+        // the proof of the registers that the body keeps, which reads the same
+        // dataflow when the body calls nothing
         let before = cfg.stats();
         crate::abi::read_body(&mut cfg, &indexed.view, &flow)
             .unwrap()
             .unwrap();
-        let proof = cfg.stats().dataflow_work - before.dataflow_work;
+        let read = cfg.stats().dataflow_work - before.dataflow_work;
+        let proof = if is_kept { read - dataflow_alone } else { 0 };
 
         // the oracle
         let vas: Vec<Va> = points.iter().map(|&rva| va(rva)).collect();
@@ -250,8 +253,9 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             1,
             "one block, so the steps run from its start"
         );
-        let steps = last.map_or(0, |last| last as u64 + 1);
-        let merge = instructions.len() as u64 + vas.len() as u64;
+        // the only point of the leaf is its first instruction
+        let steps = last.map_or(1, |last| last as u64 + 1);
+        let merge = u64::from(flow.blocks[0].instruction_count) + vas.len() as u64;
 
         let mut buffers = Buffers {
             vas: vas.clone(),
@@ -275,10 +279,11 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         let positions = crate::dataflow::replayed() - replayed;
         let after = cfg.stats();
         assert!(analysed.is_ok());
-        assert_eq!(session.effects.stats().bodies_kept, 1);
+        assert_eq!(session.effects.stats().bodies_kept, u64::from(is_kept));
+        let body = if is_kept { read_work(&flow) } else { 0 };
         assert_eq!(
             after.query_work - before.query_work,
-            merge + read_work(&flow),
+            merge + body,
             "{points:x?}"
         );
         assert_eq!(
@@ -410,17 +415,17 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
 
     // the bodies kept by each session are those of its image, and the
     // proof that the analysis made on its own program (the leaf that writes
-    // EBX, the caller that saves it) gives what a new reading gives
+    // EBX) gives what a new reading gives
     let body = |session: &ValueSession| *session.effects.kept_body(LEAF).unwrap();
     assert_ne!(body(&session_a), body(&session_b));
     for (session, indexed) in [(&session_a, &a), (&session_b, &b)] {
-        for rva in [LEAF, CALLER] {
-            let flow = lease(indexed, &mut cfg, rva);
-            let read = crate::abi::read_body(&mut cfg, &indexed.view, &flow)
-                .unwrap()
-                .unwrap();
-            assert_eq!(*session.effects.kept_body(rva).unwrap(), read, "{rva:x}");
-        }
+        let flow = lease(indexed, &mut cfg, LEAF);
+        let read = crate::abi::read_body(&mut cfg, &indexed.view, &flow)
+            .unwrap()
+            .unwrap();
+        assert_eq!(body(session), read);
+        // what the calls of a body remove is not of its analysis
+        assert!(session.effects.kept_body(CALLER).is_none());
     }
     assert!(!body(&session_b).kept.contains(crate::x86::Register::EBX));
 
@@ -1087,8 +1092,8 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
         Some(&Value::Top(TopCause::Any))
     );
 
-    // a session that lacks the work of the last answer, which is paid before the proof of
-    // the body
+    // a session that lacks the work of the last answer, after which a function with calls
+    // has nothing to pay
     let mut parent = Budget::default();
     let indexed = self::indexed(&data, &mut parent);
     let within = |session_work| CfgLimits {
@@ -1104,9 +1109,8 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
             lacking = limit;
         }
     }
-    assert!(enough < total, "the proof is not paid after the answers");
-    // Whatever is left when the answers are refused, the proof takes none of it.
-    let analysis = full.analysis_work - (total - enough);
+    assert_eq!(enough, total);
+    let analysis = full.analysis_work;
     for limit in enough - full.answer_work..enough {
         let mut parent = Budget::default();
         let mut cfg = CfgBudget::new(&mut parent, within(limit));

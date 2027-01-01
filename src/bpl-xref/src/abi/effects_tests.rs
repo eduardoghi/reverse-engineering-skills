@@ -11,9 +11,7 @@ use crate::{Budget, ClassIndex, ExportTable};
 #[path = "../../tests/support/exception_images.rs"]
 mod exception_images;
 
-use exception_images::{
-    BASE, Code, IDATA_RVA, Mode, Rtl, Terminal, except, finally, image, nop, on_clauses,
-};
+use exception_images::{Code, Mode, Rtl, Terminal, except, finally, image, nop, on_clauses};
 
 const FRAME: u32 = 0x1200;
 /// Where the exception frame starts, after `push ebp; mov ebp, esp`.
@@ -457,19 +455,12 @@ fn what_a_body_proves_says_that_its_frame_is_supposed_private() {
     assert_eq!(assumed.stack_hypotheses, abi);
 }
 
-/// Effects of callees that are read, which remove nothing, return and leave another EBX, with the
-/// handlers of the frames given their EBP.
-struct Read;
+/// The effects of an analysis that gives the handlers of the frames their EBP.
+struct Handled;
 
-impl CallEffects for Read {
+impl CallEffects for Handled {
     fn effect(&self, _: &CallRef) -> CallSummary {
-        let mut summary = CallSummary {
-            stack: StackDelta::CalleePops(0),
-            flow: CallFlow::Returns,
-            ..ConservativeEffects::SUMMARY
-        };
-        summary.clobbers.0 |= 1 << EBX;
-        summary
+        ConservativeEffects::SUMMARY
     }
 
     fn handler_ebp(&self, _: &Flow, _: &ExceptionFrame) -> bool {
@@ -477,12 +468,11 @@ impl CallEffects for Read {
     }
 }
 
-/// What a body is proven to keep is the same by its own flow and by the program of an analysis that
-/// knows more of what it calls.
+/// What a body is proven to keep is the same by its own flow and by the program of an analysis of
+/// it, which only gives it when the analysis supposes no more than the proof does.
 #[test]
-fn the_proof_of_a_body_is_the_same_by_a_program_of_other_effects() {
+fn the_proof_of_a_body_is_the_same_by_the_program_of_its_analysis() {
     const OTHER: u32 = 0x1300;
-    const VARIABLE: [u8; 4] = (BASE + IDATA_RVA + 0x1c0).to_le_bytes();
     let guarded = |body: fn(&mut Code, u32) -> u32| {
         let mut code = Code::new(Mode::Name);
         code.at(FRAME, &[0x55, 0x8b, 0xec]);
@@ -491,66 +481,36 @@ fn the_proof_of_a_body_is_the_same_by_a_program_of_other_effects() {
         code.at(layout.cont, &[0x8b, 0xe5, 0x5d, 0xc3]);
         code
     };
-    let plain = |body: fn(&mut Code, u32) -> u32| {
+    let plain = |bytes: &[u8]| {
         let mut code = Code::new(Mode::Name);
-        body(&mut code, FRAME);
+        code.at(FRAME, bytes);
         code
     };
-    let cases = [
-        // mov ebx, esp; call; mov [ebx+4], eax, which the convention puts over the handler
+    let mut calls = plain(&[]);
+    // push ebx; the call; pop ebx; ret
+    let at = code_after(&mut calls, &[0x53], OTHER);
+    calls.at(at, &[0x5b, 0xc3]);
+    for (name, mut code, is_given) in [
+        // push ebx; mov ebx, 5; mov [edx], ebx; pop ebx; ret 4
         (
-            "a handler",
-            guarded(|code, at| {
-                let at = code.at(at, &[0x8b, 0xdc]);
-                let at = code.rel32(at, 0xe8, OTHER);
-                code.at(at, &[0x89, 0x43, 4])
-            }),
-            false,
-        ),
-        // call, and the handler comes back with the EBP that the RTL gives it
-        (
-            "an EBP that a handler receives",
-            guarded(|code, at| code.rel32(at, 0xe8, OTHER)),
+            "a register that it saves",
+            plain(&[0x53, 0xbb, 5, 0, 0, 0, 0x89, 0x1a, 0x5b, 0xc2, 4, 0]),
             true,
         ),
+        // mov ebx, 5; ret
+        (
+            "one that it does not",
+            plain(&[0xbb, 5, 0, 0, 0, 0xc3]),
+            true,
+        ),
+        ("a call", calls, false),
         // mov [esp+8], eax
         (
-            "the EBP of a record",
+            "the EBP that a handler receives",
             guarded(|code, at| code.at(at, &[0x89, 0x44, 0x24, 8])),
-            true,
+            false,
         ),
-        // mov [variable], esp; mov eax, [variable]; sub eax, 4; call; ret
-        (
-            "an address below ESP",
-            plain(|code, at| {
-                let at = code.at(
-                    at,
-                    &[&[0x89, 0x25][..], &VARIABLE, &[0xa1], &VARIABLE].concat(),
-                );
-                let at = code.at(at, &[0x83, 0xe8, 4]);
-                let at = code.rel32(at, 0xe8, OTHER);
-                code.at(at, &[0xc3])
-            }),
-            true,
-        ),
-        // push ebp; mov ebp, esp; mov [ebp+8], eax; mov dword ptr [edx], 5; mov eax, [ebp+8]
-        // test ecx, ecx; je over the next ones; call; push 1; lea edx, [esp]; call itself; jmp $
-        // mov esp, ebp; pop ebp; ret
-        (
-            "an argument that it changes",
-            plain(|code, at| {
-                let at = code.at(at, &[0x55, 0x8b, 0xec, 0x89, 0x45, 8]);
-                let at = code.at(at, &[0xc7, 2, 5, 0, 0, 0, 0x8b, 0x45, 8]);
-                let at = code.at(at, &[0x85, 0xc9, 0x74, 17]);
-                let at = code.rel32(at, 0xe8, OTHER);
-                let at = code.at(at, &[0x6a, 1, 0x8d, 0x14, 0x24]);
-                let at = code.rel32(at, 0xe8, FRAME);
-                code.at(at, &[0xeb, 0xfe, 0x8b, 0xe5, 0x5d, 0xc3])
-            }),
-            true,
-        ),
-    ];
-    for (name, mut code, proven) in cases {
+    ] {
         // ret
         code.at(OTHER, &[0xc3]);
         with_flow(&image(&code, None), |image, flow, cfg| {
@@ -558,15 +518,15 @@ fn the_proof_of_a_body_is_the_same_by_a_program_of_other_effects() {
                 leaves: true,
                 switches: true,
             };
-            let own = dataflow::kept_at_returns(cfg, image, flow, asks);
+            let own = dataflow::kept_at_returns(cfg, image, flow, &|_| None, asks);
             let own = own.unwrap().unwrap();
-            assert_eq!(own.is_some(), proven, "{name}");
+            assert!(own.is_some(), "{name}");
             let (result, found) = dataflow::analyse_with(
                 cfg,
                 image,
                 flow,
                 None,
-                &Read,
+                &Handled,
                 DataflowOptions::default(),
                 &mut dataflow::Unobserved,
                 |cfg, program, solution, _| {
@@ -575,7 +535,14 @@ fn the_proof_of_a_body_is_the_same_by_a_program_of_other_effects() {
             )
             .unwrap();
             let found = found.unwrap_or_else(|| panic!("{name} {result:?}"));
-            assert_eq!(found.unwrap(), own, "{name}");
+            let own = own.filter(|_| is_given);
+            assert_eq!(found.map(|found| found.unwrap()), own, "{name}");
         });
     }
+}
+
+/// Puts `first` and a call of `target` at `FRAME`, and gives where they end.
+fn code_after(code: &mut Code, first: &[u8], target: u32) -> u32 {
+    let at = code.at(FRAME, first);
+    code.rel32(at, 0xe8, target)
 }

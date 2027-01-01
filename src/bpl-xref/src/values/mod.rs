@@ -203,7 +203,7 @@ struct Fused<'v, 'f> {
     replayed: bool,
     /// The proof of the registers the body keeps, on the program of the
     /// analysis, when the body needs its dataflow.
-    proof: Option<Result<Option<KeptAtReturns>, Exhaustion>>,
+    proof: Option<Result<KeptAtReturns, Exhaustion>>,
 }
 
 impl Observe for Fused<'_, '_> {
@@ -704,8 +704,7 @@ pub(crate) fn analyse(
                 && let Some(reader) = reader.filter(|reader| reader.needs_dataflow())
             {
                 let asks = reader.asks();
-                let proof = dataflow::kept_in_program(budget, flow, program, solution, asks);
-                observer.proof = Some(proof);
+                observer.proof = dataflow::kept_in_program(budget, flow, program, solution, asks);
             }
             Ok(Ok(formed))
         },
@@ -740,12 +739,9 @@ pub(crate) fn analyse(
         Some(reader) if reader.complete() => {
             let needs_dataflow = reader.needs_dataflow();
             let facts = reader.finish(cfg)?;
-            let found = match proof {
-                Some(Ok(found)) => found,
-                _ => None,
-            };
+            let found = proof.and_then(|proof| proof.ok());
             if let Ok(facts) = facts
-                && (!needs_dataflow || proof.is_some_and(|proof| proof.is_ok()))
+                && (!needs_dataflow || found.is_some())
             {
                 let facts = crate::abi::with_proof(flow, facts, found);
                 session.effects.keep_body(image, flow, facts, cfg);

@@ -160,8 +160,66 @@ pub(crate) struct Walk {
     /// Where the code of the routine that [`may_link`] read last is, when it starts with a jump to
     /// code that no flow of it reaches and that starts no function.
     pub(super) elsewhere: Option<u32>,
+    /// What the returns of the routine that [`may_link`] read last remove.
+    removed: Removed,
     /// The memory that the walks charged for the buffers since who asks last took it.
     pub(crate) charged: u64,
+}
+
+/// The bytes that the returns of a routine remove from the stack besides its return address.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Removed {
+    /// No return was read.
+    #[default]
+    Nothing,
+    Bytes(u16),
+    /// Two returns differ, a way leaves by a jump that the reading does not follow, or the routine
+    /// moves ESP by more than its instructions tell.
+    Unknown,
+}
+
+impl Walk {
+    /// The bytes that every return of the routine that [`may_link`] read last, to its end, removes
+    /// besides the return address.
+    pub(super) fn removed(&self) -> Option<u16> {
+        match self.removed {
+            Removed::Bytes(bytes) => Some(bytes),
+            Removed::Nothing | Removed::Unknown => None,
+        }
+    }
+
+    fn remove(&mut self, bytes: Option<u16>) {
+        self.removed = match (self.removed, bytes) {
+            (Removed::Nothing, Some(bytes)) => Removed::Bytes(bytes),
+            (Removed::Bytes(one), Some(other)) if one == other => self.removed,
+            _ => Removed::Unknown,
+        };
+    }
+}
+
+/// Whether `instruction` may put in ESP something else than the ESP before it moved by an amount
+/// that it tells, or the frame of the routine.
+fn switches_stack(instruction: &Instruction) -> bool {
+    use Mnemonic as M;
+    let mut operands = instruction.operands().iter();
+    let Some(first) = operands.next() else {
+        return false;
+    };
+    let is_esp =
+        |kind| matches!(kind, OperandKind::Register(one) if one.full_register32() == Register::ESP);
+    let source = operands.next().map(|operand| operand.kind);
+    if !is_esp(first.kind) || !writes(first.access) {
+        return instruction.mnemonic == M::Xchg && source.is_some_and(is_esp);
+    }
+    match (instruction.mnemonic, source) {
+        (M::Add | M::Sub | M::And, Some(OperandKind::Immediate { .. })) => false,
+        (M::Mov, Some(OperandKind::Register(from))) => from != Register::EBP,
+        (M::Lea, Some(OperandKind::Memory(from))) => {
+            !matches!(from.base, Register::EBP | Register::ESP) || from.index != Register::None
+        }
+        (M::Inc | M::Dec, None) => false,
+        _ => true,
+    }
 }
 
 /// What the registers hold on every way to a point.
@@ -344,7 +402,8 @@ fn writes(access: OpAccess) -> bool {
 /// for a routine that is only a jump to code out of its flow and says where ([`Walk::elsewhere`]),
 /// unless it `follows` such a jump, and then the routine is the code there.
 /// Each reading is charged to the parent budget before it is decoded, and each look for the routine
-/// of a handler before it is made.
+/// of a handler before it is made. A reading that ends with `false` has passed by every return, so it
+/// also says what they remove ([`Walk::removed`]).
 pub(crate) fn may_link<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,
@@ -367,6 +426,7 @@ pub(crate) fn may_link<'a>(
     walk.seen.clear();
     walk.open.clear();
     walk.elsewhere = None;
+    walk.removed = Removed::Nothing;
     let mut reading = Reading {
         image,
         index,
@@ -397,6 +457,7 @@ pub(crate) fn may_link<'a>(
             if state.linked > 0 {
                 return Ok(true);
             }
+            reading.walk.remove(None);
             continue;
         };
         if !reading.follow(budget, &instruction, rva, state)? {
@@ -490,6 +551,11 @@ impl Reading<'_, '_> {
         if table_form(instruction).is_some() || is_trap(instruction.flow) || far {
             return Ok(false);
         }
+        // a routine that first takes its return address may take its arguments by `pop` too
+        let takes_return = rva == self.entry && instruction.mnemonic == Mnemonic::Pop;
+        if takes_return || switches_stack(instruction) {
+            self.walk.remove(None);
+        }
         let next = rva.checked_add(u32::from(instruction.len));
         match state.registers.chain_write(instruction) {
             None => {}
@@ -575,7 +641,22 @@ impl Reading<'_, '_> {
                     }
                 }
                 None if state.linked > 0 => return Ok(false),
-                None => {}
+                None => self.walk.remove(None),
+            }
+        }
+        // the end of a finally body goes on in the routine
+        if state.pushed == Pushed::Nothing {
+            match instruction.flow {
+                FlowControl::Return => {
+                    let bytes = instruction.operands().first().map(|operand| operand.kind);
+                    self.walk.remove(match bytes {
+                        None => Some(0),
+                        Some(OperandKind::Immediate { value, .. }) => u16::try_from(value).ok(),
+                        Some(_) => None,
+                    });
+                }
+                FlowControl::IndirectBranch => self.walk.remove(None),
+                _ => {}
             }
         }
         Ok(match next {

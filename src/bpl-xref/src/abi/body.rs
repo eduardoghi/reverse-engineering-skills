@@ -54,8 +54,9 @@
 //! - `uses` holds the registers of EAX, ECX and EDX whose entry value the block of the entry reads,
 //!   which every execution of the body does. A `push` may only make room, and does not count.
 //! - `kept` and `kept_under_abi` come from the dataflow of the body, every call of it under
-//!   `ConservativeEffects`, which [`read_body`] runs and an analysis of the flow itself runs on
-//!   the program it already decoded (`with_proof`). The facts are the same either way. A
+//!   `ConservativeEffects`, with the bytes that it removes when a reading of the returns of the
+//!   routine called tells them (`linked_frame::Walk::removed`), which rest on `AbiAssumed`. An
+//!   analysis of the flow itself gives the same facts for a body without calls (`with_proof`). A
 //!   register is kept when every normal `ret` that some path reaches holds its entry value,
 //!   `kept` when that value rests on no hypothesis and `kept_under_abi` when it rests only on
 //!   `AbiAssumed`, the convention for the calls of the body. Any other hypothesis, such as
@@ -74,7 +75,7 @@
 
 use crate::PeView;
 use crate::cfg::{
-    BLOCK_FINALLY_RETURN, BLOCK_NORETURN_CALL, BasicBlock, CallKind, CfgBudget, CfgError,
+    BLOCK_FINALLY_RETURN, BLOCK_NORETURN_CALL, BasicBlock, CallKind, CallRef, CfgBudget, CfgError,
     CfgResource, EDGE_EXC_HANDLER, FaultSite, Flow, RedecodeKind, Visit, WorkKind, search_work,
 };
 use crate::dataflow::{
@@ -232,9 +233,19 @@ pub fn read_body<'a>(
     image: &'a PeView<'a>,
     flow: &Flow,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
+    read_calling(budget, image, flow, &|_| None)
+}
+
+/// [`read_body`] when `removed` gives the bytes that the routine of a call takes out of the stack.
+pub(crate) fn read_calling<'a>(
+    budget: &mut CfgBudget<'_>,
+    image: &'a PeView<'a>,
+    flow: &Flow,
+    removed: &dyn Fn(&CallRef) -> Option<u16>,
+) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     match flow_evidence(flow) {
         FlowEvidence::Exact => match read_facts(budget, image, flow)? {
-            Ok(facts) => prove_kept(budget, image, flow, facts),
+            Ok(facts) => prove_kept(budget, image, flow, removed, facts),
             Err(refusal) => Ok(Err(refusal)),
         },
         FlowEvidence::Degraded(cause) => Ok(Err(BodyRefusal::NotExact(cause))),
@@ -255,6 +266,7 @@ pub(crate) fn left_before_jumps<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,
     flow: &Flow,
+    removed: &dyn Fn(&CallRef) -> Option<u16>,
 ) -> Result<Result<Left, BodyRefusal>, CfgError> {
     if let Err(stop) = budget.charge_work(flow.blocks.len() as u64, WorkKind::Query) {
         return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(
@@ -268,7 +280,7 @@ pub(crate) fn left_before_jumps<'a>(
     Ok(match read_facts(budget, image, flow)? {
         // the registers that it keeps are not told
         Ok(facts) if !facts.leaves => Ok(Left::NOTHING),
-        Ok(facts) => prove_kept(budget, image, flow, facts)?.map(|facts| facts.left),
+        Ok(facts) => prove_kept(budget, image, flow, removed, facts)?.map(|facts| facts.left),
         Err(refusal) => Err(refusal),
     })
 }
@@ -315,13 +327,31 @@ pub(crate) fn prove_kept(
     budget: &mut CfgBudget<'_>,
     image: &PeView<'_>,
     flow: &Flow,
+    removed: &dyn Fn(&CallRef) -> Option<u16>,
     facts: BodyFacts,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     let found = match plan(flow, &facts) {
-        Plan::Dataflow => match kept_at_returns(budget, image, flow, facts.asks())? {
-            Ok(found) => found,
-            Err(exhaustion) => return Ok(Err(BodyRefusal::Exhausted(exhaustion))),
-        },
+        Plan::Dataflow => {
+            let mut found = kept_at_returns(budget, image, flow, removed, facts.asks())?;
+            // what the calls are supposed to remove does not say that the body returns elsewhere
+            let is_denied = match &found {
+                Ok(found) => found.as_ref().is_none_or(|found| found.elsewhere),
+                Err(_) => false,
+            };
+            if is_denied {
+                if let Err(stop) = budget.charge_work(flow.calls.len() as u64, WorkKind::Query) {
+                    let exhaustion = Exhaustion::Cfg(stop.resource());
+                    return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+                }
+                if flow.calls.iter().any(|call| removed(call).is_some()) {
+                    found = kept_at_returns(budget, image, flow, &|_| None, facts.asks())?;
+                }
+            }
+            match found {
+                Ok(found) => found,
+                Err(exhaustion) => return Ok(Err(BodyRefusal::Exhausted(exhaustion))),
+            }
+        }
         _ => None,
     };
     Ok(Ok(with_proof(flow, facts, found)))

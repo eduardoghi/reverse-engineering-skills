@@ -1010,7 +1010,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [82_854, 181_221]);
+    assert_eq!(spent, [83_816, 204_329]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

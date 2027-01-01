@@ -1009,8 +1009,8 @@ fn a_body_read_by_the_analysis_of_its_function_is_not_read_again() {
     analysis.values(&leaf).unwrap();
     let got = analysis.values(&callers).unwrap().answers;
     let effects = analysis.effect_stats();
-    // the bodies of the leaf and of the caller
-    assert_eq!(effects.bodies_kept, 2);
+    // the body of the leaf, and not the one of the caller, which makes a call
+    assert_eq!(effects.bodies_kept, 1);
     assert_eq!(effects.bodies_reused, 1);
     assert_eq!(effects.bodies, 0);
     // the caller asked alone reads the body in the preparation
@@ -1092,31 +1092,10 @@ fn a_second_function_with_only_exception_frames_prepares_its_stub() {
     }
 }
 
-/// A body with a handler that receives its frame pointer. The analysis of the
-/// function knows it there, and the facts it keeps of the body are those of
-/// `read_body`, which supposes nothing of the RTL.
-#[test]
-fn the_kept_body_of_a_function_with_a_handler_does_not_rest_on_its_frame_pointer() {
-    use exception_images::{Code, Mode, Rtl, except, image, nop};
-    let start = 0x1200;
-    let mut code = Code::new(Mode::Name);
-    code.at(start, &[0x55, 0x8b, 0xec, 0x53, 0x33, 0xdb]);
-    let layout = except(&mut code, start + 6, Rtl::HandleAnyException, nop, nop);
-    // pop ebx; mov esp, ebp; pop ebp; ret
-    code.at(layout.cont, &[0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
-    let data = image(&code, None);
+/// The facts that [`read_body`] gives of the function at `start`.
+fn facts_of(data: &[u8], start: u32) -> bpl_xref::abi::BodyFacts {
     let mut budget = Budget::new(generous());
-    let view = PeView::parse(&data, &mut budget).unwrap();
-    let mut analysis = Analysis::new(&view, &mut budget);
-    let query = [reg(start, Point::Before(va(layout.body)), EBP)];
-    let got = analysis.values(&query).unwrap().answers;
-    let Evidence::Proven { hypotheses, .. } = got[0].evidence() else {
-        panic!("{got:?}");
-    };
-    assert!(hypotheses.contains(Hypothesis::EbpHandler));
-    let kept = *analysis.effects().kept_body(start).unwrap();
-    let mut budget = Budget::new(generous());
-    let image = PeView::parse(&data, &mut budget).unwrap();
+    let image = PeView::parse(data, &mut budget).unwrap();
     let exports = ExportTable::parse(&image, &mut budget).unwrap();
     let imports = ImportTable::parse(&image, &mut budget).unwrap();
     let classes = ClassIndex::discover(&image, &mut budget).unwrap();
@@ -1128,7 +1107,40 @@ fn the_kept_body_of_a_function_with_a_handler_does_not_rest_on_its_frame_pointer
     let flow = flows
         .get(&image, &index, &imports, va(start), options, &mut cfg)
         .unwrap();
-    assert_eq!(kept, read_body(&mut cfg, &image, flow).unwrap().unwrap());
+    read_body(&mut cfg, &image, flow).unwrap().unwrap()
+}
+
+/// The analysis of a function knows the frame pointer that its handler receives, which
+/// [`read_body`] does not suppose. So it keeps no facts of the body, as it does of one without a
+/// handler.
+#[test]
+fn the_body_of_a_function_with_a_handler_is_not_kept_from_its_analysis() {
+    use exception_images::{Code, Mode, Rtl, except, image, nop};
+    let start = 0x1200;
+    let mut code = Code::new(Mode::Name);
+    code.at(start, &[0x55, 0x8b, 0xec, 0x53, 0x33, 0xdb]);
+    let layout = except(&mut code, start + 6, Rtl::HandleAnyException, nop, nop);
+    // pop ebx; mov esp, ebp; pop ebp; ret
+    code.at(layout.cont, &[0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+    // the same without the handler
+    let plain = 0x1300;
+    code.at(plain, &[0x55, 0x8b, 0xec, 0x53, 0x33, 0xdb]);
+    code.at(plain + 6, &[0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+    let data = image(&code, None);
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let query = [reg(start, Point::Before(va(layout.body)), EBP)];
+    let got = analysis.values(&query).unwrap().answers;
+    let Evidence::Proven { hypotheses, .. } = got[0].evidence() else {
+        panic!("{got:?}");
+    };
+    assert!(hypotheses.contains(Hypothesis::EbpHandler));
+    assert_eq!(analysis.effects().kept_body(start), None);
+    let query = [reg(plain, Point::Before(va(plain + 6)), EBP)];
+    analysis.values(&query).unwrap();
+    let kept = *analysis.effects().kept_body(plain).unwrap();
+    assert_eq!(kept, facts_of(&data, plain));
 }
 
 /// Two images with the same RVAs and leaves that remove different counts.
@@ -2438,7 +2450,7 @@ fn a_function_that_runs_its_finally_body_by_a_call_keeps_no_register_that_it_doe
             leaves,
             "{answer:?}"
         );
-        let facts = *analysis.effects().kept_body(CALLER).unwrap();
+        let facts = facts_of(&data, CALLER);
         assert_eq!(facts.returns, 1);
         assert!(!facts.kept.contains(Register::EBX), "{facts:?}");
         let kept = facts.kept_under_abi.contains(Register::EBX);
