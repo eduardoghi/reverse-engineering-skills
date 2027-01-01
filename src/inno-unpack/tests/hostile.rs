@@ -8,6 +8,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use sha2::Digest as _;
+
+/// How the chunks are compressed, by the number that the metadata has for it.
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Stored = 0,
+    Bzip2 = 2,
+    Lzma = 3,
+    Lzma2 = 4,
+}
+
 #[derive(Clone)]
 struct File {
     name: String,
@@ -21,7 +32,9 @@ struct File {
     /// Whether Setup installs it with a wrong hash.
     unchecked: bool,
     encrypted: bool,
-    compressed: bool,
+    method: Method,
+    /// SHA-256 of its content.
+    digest: [u8; 32],
 }
 
 fn file(name: &str, chunk: u32, size: u64) -> File {
@@ -34,7 +47,8 @@ fn file(name: &str, chunk: u32, size: u64) -> File {
         repeated: false,
         unchecked: false,
         encrypted: false,
-        compressed: false,
+        method: Method::Stored,
+        digest: [0; 32],
     }
 }
 
@@ -65,8 +79,8 @@ fn setup(files: &[File]) -> Vec<u8> {
     // The password is "a", with a salt and a nonce of zeros and one iteration.
     fixed[94..98].copy_from_slice(b"\x60\x66\x5A\x52");
     fixed[114] = 1;
-    if files.iter().any(|file| file.compressed) {
-        fixed[160] = 4; // LZMA2
+    if let Some(file) = files.iter().find(|file| file.method != Method::Stored) {
+        fixed[160] = file.method as u8;
     }
     let mut data = vec![0; 4 * (33 + 4)];
     data.extend(fixed);
@@ -90,10 +104,15 @@ fn setup(files: &[File]) -> Vec<u8> {
         for number in [file.start, file.size, file.chunk_size] {
             locations.extend(number.to_le_bytes());
         }
+        locations.extend(file.digest);
         locations.resize(start + 87, 0);
-        locations[start + 84] = u8::from(file.encrypted) << 6 | u8::from(file.compressed) << 7;
+        let is_compressed = file.method != Method::Stored;
+        locations[start + 84] = u8::from(file.encrypted) << 6 | u8::from(is_compressed) << 7;
     }
     data.extend([0; 8]); // no wizard images
+    if files.iter().any(|file| file.method == Method::Bzip2) {
+        data.extend([0; 4]); // an empty DLL that decompresses
+    }
     stored(&data, &locations)
 }
 
@@ -994,7 +1013,6 @@ fn two_wrong_hashes() -> Vec<u8> {
 }
 
 /// The names in a folder.
-#[cfg(unix)]
 fn names_in(folder: &std::path::Path) -> Vec<String> {
     let entries = fs::read_dir(folder).unwrap();
     let mut names: Vec<_> = entries
@@ -1308,7 +1326,7 @@ fn damaged_data_does_not_hide_the_other_chunks() {
     let folder = Folder::new("damaged-data");
     // The compressed data of the first chunk is damaged and its mark is whole.
     let damaged = |name| File {
-        compressed: true,
+        method: Method::Lzma2,
         ..file(name, 0, 4)
     };
     let files = [
@@ -1392,4 +1410,460 @@ fn the_size_of_a_file_does_not_hide_what_was_added() {
         let expected = format!("7 bytes come after the end of the installer, from {end:#x} on");
         assert!(message.contains(&expected), "{message}");
     }
+}
+
+const TEXTS: [&str; 2] = ["first ", "second "];
+
+/// Two files in one chunk, with these texts 20 times each, and maybe a file of 5 bytes where the data ends and an empty
+/// one after it.
+fn two_texts(method: Method, chunk: &[u8], has_more: bool) -> Vec<u8> {
+    let files = two_texts_files(method, chunk, has_more);
+    installer(&files, &[b"zlb\x1a", chunk].concat())
+}
+
+fn two_texts_files(method: Method, chunk: &[u8], has_more: bool) -> Vec<File> {
+    let mut start = 0;
+    let texts = TEXTS.map(|text| {
+        let content = text.repeat(20);
+        let file = File {
+            start,
+            size: content.len() as u64,
+            chunk_size: chunk.len() as u64,
+            method,
+            digest: sha2::Sha256::digest(&content).into(),
+            ..file(text.trim(), 0, 0)
+        };
+        start += file.size;
+        file
+    });
+    let mut files = texts.to_vec();
+    if has_more {
+        files.extend(
+            [("more", 0, 5), ("empty", 5, 0)].map(|(name, after, size)| File {
+                name: name.to_owned(),
+                start: start + after,
+                size,
+                digest: sha2::Sha256::digest([]).into(),
+                ..texts[0].clone()
+            }),
+        );
+    }
+    files
+}
+
+/// Extracts it and returns the exit code, which of the files came out right, and what was said. A file that came out wrong
+/// fails the test.
+fn extract_texts(folder: &Folder, data: &[u8]) -> (Option<i32>, [bool; 2], String) {
+    let (code, out, message) = read(folder, "extract", data);
+    let target = folder.0.join("out");
+    let found = TEXTS.map(|text| {
+        let content = fs::read_to_string(target.join(text.trim())).ok();
+        content
+            .inspect(|content| assert_eq!(*content, text.repeat(20)))
+            .is_some()
+    });
+    fs::remove_dir_all(target).unwrap();
+    (code, found, out + &message)
+}
+
+#[rustfmt::skip]
+const LZMA: &[u8] = &[
+    0x5D, 0x00, 0x00, 0x10, 0x00, 0x00, 0x33, 0x1A, 0x4A, 0xAC, 0x0C, 0x72, 0xC3, 0x58, 0x8B, 0x91, 0x40, 0x10, 0x27,
+    0x73, 0x42, 0x69, 0x42, 0x5D, 0xE0, 0x4B, 0xB7, 0xFF, 0xFE, 0x97, 0x00, 0x00,
+];
+/// The same in one block of LZMA2.
+#[rustfmt::skip]
+const LZMA2: &[u8] = &[
+    0x16, 0xE0, 0x01, 0x03, 0x00, 0x15, 0x5D, 0x00, 0x33, 0x1A, 0x4A, 0xAC, 0x0C, 0x72, 0xC3, 0x58, 0x8B, 0x91, 0x40,
+    0x10, 0x27, 0x73, 0x42, 0x69, 0x42, 0x5A, 0x96, 0xCA, 0xE0, 0x00,
+];
+
+#[test]
+fn the_files_before_the_end_of_a_cut_chunk_are_read() {
+    let folder = Folder::new("cut-chunk");
+    for (method, chunk, cut) in [(Method::Lzma, LZMA, 18), (Method::Lzma2, LZMA2, 24)] {
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, false));
+        assert_eq!((code, found), (Some(0), [true, true]), "{said}");
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, &chunk[..cut], false));
+        assert_eq!((code, found), (Some(2), [true, false]), "{said}");
+        assert!(
+            said.contains("1 files written") && said.contains(", 1 unreadable\n"),
+            "{said}"
+        );
+        assert!(
+            said.contains("because a chunk ends before the files it holds"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn damage_after_the_last_byte_of_a_file_does_not_hide_it() {
+    let folder = Folder::new("damaged-end");
+    let mut damaged = LZMA2.to_vec();
+    damaged[LZMA2.len() - 2] ^= 1;
+    for (method, chunk) in [(Method::Lzma, &LZMA[..25]), (Method::Lzma2, &damaged)] {
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, false));
+        // Both match, but Setup can't install from this.
+        assert_eq!((code, found), (Some(2), [true, true]), "{said}");
+        assert!(said.contains("2 files written"), "{said}");
+        let doubt =
+            "1 files are in damaged data, although they match their hash, the first one because ";
+        assert!(said.contains(doubt), "{said}");
+        // Nothing after the damage is read, which an empty file doesn't need.
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, true));
+        assert_eq!((code, found), (Some(2), [true, true]), "{said}");
+        assert!(said.contains("3 files written"), "{said}");
+        assert!(said.contains(" 0 failed, 1 unreadable"), "{said}");
+    }
+}
+
+/// The hashes of the other files weren't checked, so nothing is said about them.
+#[test]
+fn an_empty_file_that_was_asked_for_in_damaged_data_is_not_a_success() {
+    let folder = Folder::new("only-empty");
+    let target = folder.0.join("out");
+    let extract = |data: &[u8]| {
+        let path = folder.write("setup.exe", data);
+        let output = run(&[
+            "extract".as_ref(),
+            path.as_os_str(),
+            target.as_os_str(),
+            "--only".as_ref(),
+            "*empty".as_ref(),
+        ]);
+        let said = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        let left = names_in(&target);
+        fs::remove_dir_all(&target).unwrap();
+        (output.status.code(), left, said)
+    };
+    for (method, chunk) in [(Method::Lzma, &LZMA[..18]), (Method::Lzma2, &LZMA2[..24])] {
+        let cut = two_texts(method, chunk, true);
+        let (code, left, said) = extract(&cut);
+        assert_eq!(
+            (code, &left[..]),
+            (Some(2), &["empty".to_owned()][..]),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "1 files are in damaged data, although they match their hash, the first one because a chunk ends \
+                 before the files it holds"
+            ),
+            "{said}"
+        );
+        // No chunk there, and a file whose hash isn't the one of an empty file.
+        let mut without_chunk = cut.clone();
+        let at = cut.len() - chunk.len() - 1;
+        without_chunk[at] ^= 1;
+        let mut files = two_texts_files(method, chunk, true);
+        files.last_mut().unwrap().digest = [7; 32];
+        let other_hash = installer(&files, &[b"zlb\x1a", chunk].concat());
+        for data in [without_chunk, other_hash] {
+            let (code, left, said) = extract(&data);
+            assert_eq!((code, left.len()), (Some(2), 0), "{said}");
+            assert!(said.contains(", 1 unreadable"), "{said}");
+        }
+    }
+}
+
+/// A block takes many calls of the decoder, and a cut loses only the blocks that it reaches.
+#[test]
+fn bzip2_blocks_larger_than_a_read_are_whole() {
+    use std::io::Read as _;
+
+    let folder = Folder::new("bzip2");
+    // Every second byte doesn't compress, and there are no long runs, so a block holds 900 kB.
+    let contents = [1, 2, 3].map(|seed: u32| {
+        (0..350_000 / 32)
+            .flat_map(|index: u32| {
+                sha2::Sha256::digest([seed.to_le_bytes(), index.to_le_bytes()].concat())
+            })
+            .flat_map(|noise| [noise, seed as u8])
+            .collect::<Vec<u8>>()
+    });
+    let mut stream = Vec::new();
+    bzip2::read::BzEncoder::new(&contents.concat()[..], bzip2::Compression::best())
+        .read_to_end(&mut stream)
+        .unwrap();
+    for (size, code, whole) in [
+        (stream.len(), 0, 3),
+        (stream.len() - 10, 0, 3),
+        (stream.len() / 2, 2, 1),
+    ] {
+        let mut start = 0;
+        let files = ["a", "b", "c"].map(|name| {
+            let content = &contents[usize::from(name.as_bytes()[0] - b'a')];
+            let file = File {
+                start,
+                chunk_size: size as u64,
+                method: Method::Bzip2,
+                digest: sha2::Sha256::digest(content).into(),
+                ..file(name, 0, content.len() as u64)
+            };
+            start += file.size;
+            file
+        });
+        let data = installer(&files, &[b"zlb\x1a", &stream[..size]].concat());
+        let (found, out, message) = read(&folder, "extract", &data);
+        assert_eq!(found, Some(code), "{size} {out} {message}");
+        let target = folder.0.join("out");
+        assert_eq!(names_in(&target), ["a", "b", "c"][..whole], "{size}");
+        for (name, content) in ["a", "b", "c"].iter().zip(&contents).take(whole) {
+            assert!(
+                fs::read(target.join(name)).unwrap() == *content,
+                "{size} {name}"
+            );
+        }
+        fs::remove_dir_all(target).unwrap();
+    }
+}
+
+#[test]
+fn a_file_of_zeros_that_was_not_read_is_not_written() {
+    let folder = Folder::new("zeros");
+    let file = File {
+        size: 260,
+        chunk_size: 100,
+        digest: sha2::Sha256::digest([0; 260]).into(),
+        ..file("a", 0, 0)
+    };
+    let data = installer(&[file], &[&b"zlb\x1a"[..], &[0; 100]].concat());
+    let (code, out, _) = read(&folder, "extract", &data);
+    assert_eq!(
+        (code, out.contains(" 0 failed, 1 unreadable")),
+        (Some(2), true),
+        "{out}"
+    );
+}
+
+#[test]
+fn nothing_made_up_is_kept_for_a_file_that_setup_does_not_check() {
+    let folder = Folder::new("made-up");
+    let data = |chunk: &[u8]| {
+        let file = File {
+            // The decoder checks a block when it gave all of it, and this isn't all.
+            size: 250,
+            chunk_size: chunk.len() as u64,
+            method: Method::Lzma2,
+            unchecked: true,
+            ..file("a", 0, 0)
+        };
+        installer(&[file], &[b"zlb\x1a", chunk].concat())
+    };
+    let (code, out, _) = read(&folder, "extract", &data(LZMA2));
+    assert_eq!(
+        (code, out.contains("1 kept with a wrong hash")),
+        (Some(1), true),
+        "{out}"
+    );
+    fs::remove_dir_all(folder.0.join("out")).unwrap();
+    // The decoder gives all the bytes, because it takes others for the ones that were cut.
+    let (code, out, _) = read(&folder, "extract", &data(&LZMA2[..27]));
+    assert_eq!(
+        (code, out.contains(" 0 failed, 1 unreadable")),
+        (Some(2), true),
+        "{out}"
+    );
+    assert!(!folder.0.join("out/a").exists());
+}
+
+/// An installer with this many files of this size, each in a chunk of its own, that Setup installs without checking. Their
+/// hashes don't match, so a run that extracts them all ends with 1.
+#[cfg(target_os = "linux")]
+fn many(count: u32, size: usize) -> Vec<u8> {
+    let chunk = [&b"zlb\x1a"[..], &vec![7; size]].concat();
+    let files: Vec<_> = (0..count)
+        .map(|number| File {
+            unchecked: true,
+            ..file(
+                &number.to_string(),
+                number * chunk.len() as u32,
+                size as u64,
+            )
+        })
+        .collect();
+    // A file without PE headers would be read whole, which takes memory of its own.
+    program_with(&files, &chunk.repeat(count as usize), false, &[], 0)
+}
+
+/// Extracts under a limit that the words before the program set, and returns the exit code, the last line of stderr and
+/// what is in the output.
+#[cfg(target_os = "linux")]
+fn extract_under(
+    test: &str,
+    limit: &[&str],
+    data: &[u8],
+    threads: &str,
+) -> (Option<i32>, String, Vec<String>) {
+    let folder = Folder::new(test);
+    let path = folder.write("setup.exe", data);
+    let out = folder.0.join("out");
+    let output = Command::new(limit[0])
+        .args(&limit[1..])
+        .arg(env!("CARGO_BIN_EXE_inno-unpack"))
+        .args(["extract".as_ref(), path.as_os_str(), out.as_os_str()])
+        .args(["--threads", threads])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let last = said.lines().last().unwrap_or_default().to_owned();
+    // The program can end before it creates the output.
+    let left = if out.exists() {
+        names_in(&out)
+    } else {
+        Vec::new()
+    };
+    (output.status.code(), last, left)
+}
+
+/// Words that run a program after `ulimit`. The descriptors that the tests may hand down are closed, so that a limit on
+/// them means the same everywhere.
+#[cfg(target_os = "linux")]
+fn ulimit(limit: &str) -> [String; 3] {
+    let script =
+        format!("exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ulimit {limit} && exec \"$0\" \"$@\"");
+    ["sh".to_owned(), "-c".to_owned(), script]
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_past_the_size_limit_is_an_error_that_leaves_no_temporary_folder() {
+    let limit = ulimit("-f 8");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(4, 1 << 16);
+    let (code, message, left) = extract_under("file-size", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert!(message.contains("File too large"), "{message}");
+    assert_eq!(left, [""; 0]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn threads_that_cannot_start_leave_the_work_to_the_program() {
+    let limit = ["prlimit", "--nproc=1"];
+    let data = many(8, 8);
+    let (code, message, left) = extract_under("processes", &limit, &data, "4");
+    assert_eq!(code, Some(1), "{message}");
+    assert_eq!(left.len(), 8);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptors_that_threads_run_out_of_are_enough_for_one() {
+    // The output, the installer and one file at a time.
+    let limit = ulimit("-n 6");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(64, 1 << 16);
+    let (code, message, left) = extract_under("descriptors", &limit, &data, "64");
+    assert_eq!(code, Some(1), "{message}");
+    assert_eq!(left.len(), 64);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_descriptor_for_a_file_leaves_no_temporary_folder() {
+    // The installer takes the last ones, so no file can be written.
+    let limit = ulimit("-n 5");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(4, 1 << 16);
+    let (code, message, left) = extract_under("no-descriptor", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert_eq!(left, Vec::<String>::new(), "{message}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_on_the_address_space_takes_threads_away() {
+    let data = many(64, 1 << 16);
+    // In KiB. The first leaves no room for a thread, and the second for a few.
+    for space in ["-v 200000", "-v 600000"] {
+        let limit = ulimit(space);
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, left) = extract_under("space", &limit, &data, "64");
+        assert_eq!(code, Some(1), "{space} {message}");
+        assert_eq!(left.len(), 64, "{space}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+const NO_MEMORY: &str = "inno-unpack: not enough memory for this installer";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_the_system_refuses_is_not_damage_in_the_installer() {
+    const SIZE: usize = 1 << 25;
+    // Stored pieces of 64 KiB in LZMA2, after the property for a dictionary of 32 MiB.
+    let mut stream = vec![26];
+    for index in 0..SIZE >> 16 {
+        stream.extend([if index == 0 { 1 } else { 2 }, 0xFF, 0xFF]);
+        stream.resize(stream.len() + (1 << 16), 7);
+    }
+    stream.push(0);
+    let files = [File {
+        method: Method::Lzma2,
+        chunk_size: stream.len() as u64,
+        ..file("a", 0, SIZE as u64)
+    }];
+    let chunks = [&b"zlb\x1a"[..], &stream].concat();
+    let data = program_with(&files, &chunks, false, &[], 0);
+    let limit = ulimit("-v 30000");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let (code, message, left) = extract_under("memory", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert_eq!(message, NO_MEMORY);
+    assert_eq!(left, [""; 0]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_bzip2_does_not_get_is_not_damage_in_the_installer() {
+    use std::io::Read as _;
+
+    let content = [7; 1 << 16];
+    let mut stream = b"zlb\x1a".to_vec();
+    bzip2::read::BzEncoder::new(&content[..], bzip2::Compression::best())
+        .read_to_end(&mut stream)
+        .unwrap();
+    let files = [File {
+        method: Method::Bzip2,
+        chunk_size: stream.len() as u64 - 4,
+        digest: sha2::Sha256::digest(content).into(),
+        ..file("a", 0, content.len() as u64)
+    }];
+    let data = installer(&files, &stream);
+    // In KiB. The decoder takes 3.6 MB at once, so some of these only leave room for what comes before that.
+    let mut refused = 0;
+    for space in (1000..=8000).step_by(500) {
+        let limit = ulimit(&format!("-d {space}"));
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, _) = extract_under("bzip2-memory", &limit, &data, "1");
+        assert!(!message.contains("can't decompress"), "{space} {message}");
+        refused += u32::from((code, &*message) == (Some(2), NO_MEMORY));
+    }
+    assert!(refused > 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_the_metadata_does_not_get_is_not_damage_in_the_installer() {
+    // LZMA that declares a dictionary of 256 MiB. The zeros are about 4 MiB of literals, and the dictionary grows with them.
+    let packed = [&[0x5D, 0, 0, 0, 0x10][..], &[0; 100_000]].concat();
+    let pieces: Vec<u8> = packed.chunks(4096).flat_map(checked).collect();
+    let head = [&(pieces.len() as u32).to_le_bytes()[..], &[1]].concat();
+    let block = [checked(&head), pieces].concat();
+    let mut setup = stored(&[], &[]);
+    setup.splice(64.., block);
+    let whole = [table(64, 64 + setup.len()), setup].concat();
+    let size = whole.len();
+    let data = announce(whole, 0, size);
+    let mut refused = 0;
+    for space in (1000..=6000).step_by(500) {
+        let limit = ulimit(&format!("-d {space}"));
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, _) = extract_under("metadata-memory", &limit, &data, "1");
+        assert!(!message.contains("corrupt LZMA"), "{space} {message}");
+        refused += u32::from((code, &*message) == (Some(2), NO_MEMORY));
+    }
+    assert!(refused > 0);
 }

@@ -1030,6 +1030,32 @@ def temporary_output(directory):
             os.remove(partial)
 
 
+def make_folders(folder):
+    """os.makedirs with exist_ok, without a call inside another for each folder that is missing, since a destination
+    can have more of them than Python allows calls."""
+    missing = []
+    while True:
+        try:
+            os.mkdir(folder)
+            break
+        except FileNotFoundError:
+            parent = os.path.dirname(folder)
+            if parent == folder:
+                raise
+            missing.append(folder)
+            folder = parent
+        except OSError:
+            if not os.path.isdir(folder):
+                raise
+            break
+    for folder in reversed(missing):
+        try:
+            os.mkdir(folder)
+        except OSError:
+            if not os.path.isdir(folder):
+                raise
+
+
 def write_copy(source, target):
     with temporary_output(os.path.dirname(target)) as (descriptor, partial):
         with os.fdopen(descriptor, "wb") as output, open(source, "rb") as data:
@@ -1073,7 +1099,7 @@ def extract_location(stream, location, directory, targets, unchecked):
         os.chmod(partial, 0o644)
         for target in targets:
             try:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
+                make_folders(os.path.dirname(target))
                 # Replace every directory entry so an existing hard link keeps its original contents.
                 if written:
                     write_copy(written[0], target)

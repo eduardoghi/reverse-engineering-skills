@@ -1,39 +1,46 @@
 //! The command `extract`. Chunks are decompressed at the same time on several threads, but files are published in the
 //! order of the installer, one at a time. An interruption therefore leaves the same files that a single thread would have
-//! left up to there. So does a failure to write, except on a full disk, because the files that are being prepared fill it
-//! too. A chunk that can't be read doesn't stop the others.
+//! left up to there. So does a failure to write or to get memory, because what failed with several threads is done again
+//! by one. A chunk that can't be read doesn't stop the others.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use std::iter;
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use chacha20::XChaCha20;
 use sha2::Digest as _;
 
 use crate::TOOL;
-use crate::chunk::{Opened, Place, corrupt};
+use crate::chunk::{Decoder, ENDS_EARLY, Opened, Place};
 use crate::common::{complain, escape};
-use crate::destination::{
-    Names, Root, STAGING, glob, loses_name, normalized, safe_relative, shown,
-};
+use crate::destination::{Names, Root, STAGING, loses_name, normalized, safe_relative, shown};
 use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
+use crate::glob::{Folded, Glob};
 use crate::interrupt::{self, Hold};
 use crate::layout::Method;
-use crate::output::{Output, fold_char, utf16};
+use crate::limits;
+use crate::output::{Output, utf16};
 use crate::report::{
     FILE_DEST, FILE_DONTVERIFY, complain_after_end, complain_unused, is_uninstaller,
 };
 use crate::setup::{Digest, Location, Setup};
+use crate::source::Source;
 
 pub const MAX_THREADS: usize = 64;
-/// More of them rarely help, because a solid installer has a single chunk.
-const THREADS: usize = 4;
+/// The largest dictionary for each thread when their number isn't asked for. The first takes any, and the others together
+/// add up to 20 MiB, so more threads never take much more memory than one. A thread can keep the memory of the largest
+/// dictionary that it had, which a limit on the ones in use wouldn't count. More threads rarely help, because a solid
+/// installer has a single chunk.
+const SHARES: [u64; 4] = [u64::MAX, 1 << 23, 1 << 23, 1 << 22];
 /// The compiler filters files in pieces of this size.
 const PIECE: usize = 1 << 16;
 /// Bytes that may be read or decompressed again because files or chunks overlap, which no compiler makes them do.
@@ -100,25 +107,10 @@ fn unchecked_data(setup: &Setup) -> Result<HashSet<usize>> {
 
 /// Decides what goes where, in the order of the data, before anything is written.
 fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'a>> {
-    let folded = |char| {
-        let separator = |char| {
-            if cfg!(windows) && char == '/' {
-                '\\'
-            } else {
-                char
-            }
-        };
-        fold_char(char).map(separator)
-    };
-    // Half of a pair stays what it is, because no pattern can ask for it.
-    let folded_unit = |char: std::result::Result<char, u16>| {
-        let half = char.err().map(u32::from);
-        char.into_iter().flat_map(folded).map(u32::from).chain(half)
-    };
-    let mut patterns: Vec<(&str, Vec<char>, bool)> = Vec::new();
+    let mut patterns: Vec<(&str, Glob, bool)> = Vec::new();
     for only in only {
         if patterns.iter().all(|(known, ..)| known != only) {
-            patterns.push((only, only.chars().flat_map(folded).collect(), false));
+            patterns.push((only, Glob::new(only), false));
         }
     }
     let mut external = 0;
@@ -141,10 +133,10 @@ fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'
             ));
         }
         if !patterns.is_empty() {
-            let name = utf16(entry.raw(FILE_DEST)).flat_map(folded_unit);
+            let name = Folded::new(entry.raw(FILE_DEST));
             let mut selected = false;
             for (_, pattern, matched) in &mut patterns {
-                if glob(pattern, name.clone()) {
+                if pattern.matches(name) {
                     (selected, *matched) = (true, true);
                 }
             }
@@ -284,6 +276,8 @@ fn chunks<'a>(setup: &Setup, jobs: &'a [Job]) -> Result<Vec<Chunk<'a>>> {
 enum Outcome {
     Complete {
         matches: bool,
+        /// Why the data after it can't be read, when it matches although the decoder went past the end or failed.
+        doubt: Option<Arc<str>>,
     },
     Locked,
     /// The data can't be read, for this reason.
@@ -355,6 +349,8 @@ struct Publisher<'a> {
     staging: &'a Path,
     root: &'a Path,
     folders: HashSet<PathBuf>,
+    /// How many jobs, from the first one, need nothing else.
+    published: usize,
     written: HashSet<Arc<Path>>,
     numbered: HashSet<Arc<Path>>,
     changed: HashSet<Arc<Path>>,
@@ -367,6 +363,10 @@ struct Publisher<'a> {
     damaged: usize,
     /// Why the first damaged file can't be read.
     reason: Option<Arc<str>>,
+    /// Why the data after the last file that matches can't be read, in the first chunk where it is so.
+    doubt: Option<Arc<str>>,
+    /// The files that match their hash in such data.
+    doubtful: usize,
     unwritable: usize,
     /// Why the first of them can't be written.
     refusal: Option<String>,
@@ -378,6 +378,7 @@ impl<'a> Publisher<'a> {
             staging,
             root: staging.parent().unwrap_or(staging),
             folders: HashSet::new(),
+            published: 0,
             written: HashSet::new(),
             numbered: HashSet::new(),
             changed: HashSet::new(),
@@ -387,14 +388,28 @@ impl<'a> Publisher<'a> {
             kept: 0,
             damaged: 0,
             reason: None,
+            doubt: None,
+            doubtful: 0,
             unwritable: 0,
             refusal: None,
         }
     }
 
     fn publish(&mut self, job: &'a Job, outcome: &Outcome) -> Result<()> {
+        self.add(job, outcome)?;
+        self.published = job.order + 1;
+        Ok(())
+    }
+
+    fn add(&mut self, job: &'a Job, outcome: &Outcome) -> Result<()> {
+        let is_doubtful = matches!(outcome, Outcome::Complete { doubt: Some(_), .. });
         let matches = match outcome {
-            Outcome::Complete { matches } => *matches,
+            Outcome::Complete { matches, doubt } => {
+                if let Some(doubt) = doubt {
+                    self.doubt.get_or_insert_with(|| doubt.clone());
+                }
+                *matches
+            }
             Outcome::Locked => {
                 self.skipped += job.targets.len();
                 return Ok(());
@@ -410,6 +425,9 @@ impl<'a> Publisher<'a> {
             .iter()
             .partition(|target| matches || target.unchecked);
         let kept = self.place(&self.staging.join(job.order.to_string()), &kept)?;
+        if is_doubtful {
+            self.doubtful += job.targets.len();
+        }
         if !matches {
             self.failed += 1;
             self.kept += kept.len();
@@ -437,6 +455,8 @@ impl<'a> Publisher<'a> {
     fn place<'t>(&mut self, staged: &Path, targets: &[&'t Target]) -> Result<Vec<&'t Target>> {
         let mut placed = Vec::new();
         let mut moved = false;
+        // Counted at the end, since a failure on a later name has the whole job done again.
+        let mut refused = 0;
         // Each name gets a file of its own, so that changing one of them later doesn't change the others.
         let copy = self.staging.join("copy");
         let mut left = targets.len();
@@ -455,7 +475,7 @@ impl<'a> Publisher<'a> {
                     moved = left == 0;
                 }
                 Err(error) if is_about_the_name(&error) => {
-                    self.unwritable += 1;
+                    refused += 1;
                     self.refusal.get_or_insert_with(|| {
                         let text = error.to_string();
                         let end = text.find(" (os error").unwrap_or(text.len());
@@ -468,6 +488,7 @@ impl<'a> Publisher<'a> {
         if !moved {
             fs::remove_file(staged).map_err(at(staged))?;
         }
+        self.unwritable += refused;
         Ok(placed)
     }
 
@@ -531,6 +552,14 @@ impl<'a> Publisher<'a> {
             say(
                 self.damaged,
                 &format!("files can't be read and weren't written, the first one because {reason}"),
+            );
+        }
+        if let (0, Some(doubt)) = (self.damaged, &self.doubt) {
+            say(
+                self.doubtful,
+                &format!(
+                    "files are in damaged data, although they match their hash, the first one because {doubt}"
+                ),
             );
         }
         if let Some(refusal) = &self.refusal {
@@ -631,18 +660,70 @@ impl Hasher {
     }
 }
 
+/// Chunks that can go to any thread that takes dictionaries this large.
+struct Queue<'a> {
+    share: u64,
+    chunks: Vec<&'a Chunk<'a>>,
+    next: AtomicUsize,
+}
+
+/// Puts each chunk in the queue of the smallest share where the memory of its decoder fits. They go from the largest share,
+/// which has to fit everything, to the smallest.
+fn queues<'a>(
+    source: &Source,
+    chunks: &'a [Chunk<'a>],
+    cipher: impl Fn(&Location) -> Option<XChaCha20>,
+    shares: &[u64],
+) -> Vec<Queue<'a>> {
+    let memory = |chunk: &Chunk| {
+        let cipher = chunk.jobs.first().and_then(|job| cipher(&job.location));
+        // What is wrong with it is said when it is extracted.
+        Opened::new(source, &chunk.place, cipher).map_or(0, |opened| opened.memory())
+    };
+    let mut queues: Vec<Queue> = Vec::new();
+    for &share in shares {
+        if queues.last().is_none_or(|last| last.share != share) {
+            queues.push(Queue {
+                share,
+                chunks: Vec::new(),
+                next: AtomicUsize::new(0),
+            });
+        }
+    }
+    for chunk in chunks {
+        // A single thread takes them all.
+        let memory = if shares.len() > 1 { memory(chunk) } else { 0 };
+        if let Some(queue) = queues.iter_mut().rfind(|queue| queue.share >= memory) {
+            queue.chunks.push(chunk);
+        }
+    }
+    queues.retain(|queue| !queue.chunks.is_empty());
+    queues
+}
+
+/// Takes the chunks that fit in a share until there are none left. The ones that fewer threads can take go first.
+fn take<'q, 'a>(queues: &'q [Queue<'a>], share: u64) -> impl Iterator<Item = &'a Chunk<'a>> + 'q {
+    let queues = queues.iter().filter(move |queue| queue.share <= share);
+    queues.flat_map(|queue| {
+        iter::from_fn(|| {
+            let next = queue.next.fetch_add(1, Ordering::Relaxed);
+            queue.chunks.get(next).copied()
+        })
+    })
+}
+
 /// What the threads share.
 struct Pool<'a> {
     setup: &'a Setup,
     staging: &'a Path,
     chunks: &'a [Chunk<'a>],
-    next: AtomicUsize,
+    queues: Vec<Queue<'a>>,
     /// The earliest file that failed. Work on later ones is useless.
     stop: AtomicUsize,
     gate: Gate,
 }
 
-impl Pool<'_> {
+impl<'a> Pool<'a> {
     fn check(&self, order: usize) -> Result<()> {
         // An earlier error is the one that gets reported.
         if order > self.stop.load(Ordering::Relaxed) {
@@ -651,16 +732,58 @@ impl Pool<'_> {
         stop_when_interrupted()
     }
 
-    /// Takes chunks until there are none left, and sends what became of each file.
-    fn work(&self, results: &mpsc::Sender<(usize, Result<Outcome>)>) {
-        while let Some(chunk) = self.chunks.get(self.next.fetch_add(1, Ordering::Relaxed)) {
-            let mut reader = Reader {
-                pool: self,
-                chunk,
-                decoder: None,
-                position: 0,
-                damage: None,
-            };
+    /// Extracts on several threads and publishes on this one.
+    fn share(&self, shares: &[u64], jobs: &'a [Job], publisher: &mut Publisher<'a>) -> Result<()> {
+        thread::scope(|scope| {
+            let (sender, results) = mpsc::channel();
+            for &share in shares {
+                if self.queues.iter().all(|queue| queue.share > share) {
+                    continue;
+                }
+                let sender = sender.clone();
+                // With fewer threads than asked for, the ones that started do the work that fits in their share, and
+                // what is left goes to this thread.
+                let _ =
+                    thread::Builder::new().spawn_scoped(scope, move || self.work(share, &sender));
+            }
+            drop(sender);
+            let done = publish(jobs, &results, publisher);
+            // After an error, what the threads still do is useless.
+            self.stop.store(0, Ordering::Relaxed);
+            done
+        })
+    }
+
+    /// Extracts and publishes on this thread the files that weren't published yet, one at a time.
+    fn alone(&self, publisher: &mut Publisher<'a>) -> Result<()> {
+        let chunks: &'a [Chunk<'a>] = self.chunks;
+        for chunk in chunks {
+            let mut reader = Reader::new(self, chunk);
+            for job in chunk.jobs {
+                if job.order >= publisher.published {
+                    let outcome = reader.extract(job)?;
+                    stop_when_interrupted()?;
+                    publisher.publish(job, &outcome)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes away what the threads left, and goes on without them. They may be why it failed, since the files that they
+    /// prepare fill the disk, and they take descriptors and memory.
+    fn again_alone(&self, publisher: &mut Publisher<'a>) -> Result<()> {
+        stop_when_interrupted()?;
+        fs::remove_dir_all(self.staging).map_err(at(self.staging))?;
+        fs::create_dir(self.staging).map_err(at(self.staging))?;
+        self.stop.store(usize::MAX, Ordering::Relaxed);
+        self.alone(publisher)
+    }
+
+    /// Extracts the chunks that fit in this share, and sends what became of each file.
+    fn work(&self, share: u64, results: &mpsc::Sender<(usize, Result<Outcome>)>) {
+        for chunk in take(&self.queues, share) {
+            let mut reader = Reader::new(self, chunk);
             for job in chunk.jobs {
                 let result = reader.extract(job);
                 let failed = result.is_err();
@@ -679,14 +802,26 @@ impl Pool<'_> {
 struct Reader<'a> {
     pool: &'a Pool<'a>,
     chunk: &'a Chunk<'a>,
-    decoder: Option<(Box<dyn Read + 'a>, Pass<'a>)>,
+    decoder: Option<(Decoder<'a>, Pass<'a>)>,
+    has_started: bool,
     /// How much of the chunk the decoder has given.
     position: u64,
     /// Why the rest of the chunk can't be read. The other chunks still can.
     damage: Option<Arc<str>>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(pool: &'a Pool<'a>, chunk: &'a Chunk<'a>) -> Self {
+        Reader {
+            pool,
+            chunk,
+            decoder: None,
+            has_started: false,
+            position: 0,
+            damage: None,
+        }
+    }
+
     fn read(&mut self, block: &mut [u8], job: &Job) -> Result<()> {
         self.pool.check(job.order)?;
         if self.decoder.is_none() {
@@ -696,9 +831,10 @@ impl Reader<'_> {
             let gate = &self.pool.gate;
             let pass = gate.enter(opened.memory(), || self.pool.check(job.order))?;
             self.decoder = Some((opened.start()?, pass));
+            self.has_started = true;
         }
         if let Some((decoder, _)) = &mut self.decoder {
-            decoder.read_exact(block).map_err(corrupt)?;
+            decoder.read_exact(block)?;
         }
         self.position += block.len() as u64;
         Ok(())
@@ -721,46 +857,82 @@ impl Reader<'_> {
         if job.location.encrypted && !self.pool.setup.is_unlocked() {
             return Ok(Outcome::Locked);
         }
-        if let Some(reason) = &self.damage {
-            return Ok(Outcome::Damaged(reason.clone()));
-        }
-        match self.write(job) {
-            Err(Error::Installer(reason)) => {
-                let reason: Arc<str> = reason.into();
-                self.damage = Some(reason.clone());
-                self.decoder = None;
-                // What came out of it only takes space.
-                let _ = fs::remove_file(self.pool.staging.join(job.order.to_string()));
-                Ok(Outcome::Damaged(reason))
+        let path = self.pool.staging.join(job.order.to_string());
+        let reason = if let Some(reason) = &self.damage {
+            reason.clone()
+        } else {
+            match self.write(job, &path) {
+                Err(Error::Installer(reason)) => {
+                    let reason: Arc<str> = reason.into();
+                    self.damage = Some(reason.clone());
+                    self.decoder = None;
+                    // What came out of it only takes space.
+                    let _ = fs::remove_file(&path);
+                    reason
+                }
+                result => return result,
             }
-            result => result,
+        };
+        let file = &job.location;
+        // An empty file needs none of the data that can't be read, only a chunk that is one.
+        if self.has_started && file.size == 0 && Hasher::new(file.digest_kind).matches(&file.digest)
+        {
+            File::create_new(&path).map_err(at(&path))?;
+            return Ok(Outcome::Complete {
+                matches: true,
+                doubt: Some(reason),
+            });
         }
+        Ok(Outcome::Damaged(reason))
     }
 
     /// Writes a file under a temporary name, restoring its bytes, and checks its hash.
-    fn write(&mut self, job: &Job) -> Result<Outcome> {
+    fn write(&mut self, job: &Job, path: &Path) -> Result<Outcome> {
         let file = &job.location;
         let mut block = vec![0; PIECE];
         self.seek(&mut block, job)?;
-        let path = self.pool.staging.join(job.order.to_string());
-        let mut output = File::create_new(&path).map_err(at(&path))?;
+        let mut output = File::create_new(path).map_err(at(path))?;
         let mut hasher = Hasher::new(file.digest_kind);
         let mut address = 0u32;
         let mut left = file.size;
         // Even an empty file needs a chunk that can be read.
         loop {
             let piece = first(&mut block, left);
-            self.read(piece, job)?;
+            let is_last = left == piece.len() as u64;
+            if is_last {
+                // The zeros of a new block would pass for the end of a file of zeros that the decoder never gave.
+                piece.fill(0xAA);
+            }
+            let failure = match self.read(piece, job) {
+                // The end of the file can be there all the same.
+                Err(Error::Installer(reason)) if is_last && self.decoder.is_some() => Some(reason),
+                result => result.map(|()| None)?,
+            };
             if file.call_filter {
                 filter::undo(piece, address);
                 address = address.wrapping_add(piece.len() as u32);
             }
             hasher.update(piece);
-            output.write_all(piece).map_err(at(&path))?;
+            output.write_all(piece).map_err(at(path))?;
             left -= piece.len() as u64;
             if left == 0 {
                 let matches = hasher.matches(&file.digest);
-                return Ok(Outcome::Complete { matches });
+                let has_failed = failure.is_some();
+                let decoder = self.decoder.as_ref();
+                let is_past_end = decoder.is_some_and(|(decoder, _)| decoder.is_past_end());
+                let doubt = failure.or_else(|| is_past_end.then(|| ENDS_EARLY.to_owned()));
+                if let Some(reason) = &doubt
+                    && !matches
+                {
+                    // Setup ignores the hash of some files, but it installs none that it can't read.
+                    return fail(reason);
+                }
+                let doubt = doubt.map(Arc::from);
+                if has_failed {
+                    self.damage = doubt.clone();
+                    self.decoder = None;
+                }
+                return Ok(Outcome::Complete { matches, doubt });
             }
         }
     }
@@ -819,13 +991,14 @@ pub fn extract(
     }
     // Without a handler, an interruption would leave the temporary directory behind.
     interrupt::listen(&INTERRUPTED);
-    let threads = threads.unwrap_or_else(|| {
-        let available = thread::available_parallelism();
-        available.map_or(1, |count| count.get().min(THREADS))
-    });
+    let mut shares = threads.map_or(SHARES.to_vec(), |threads| vec![u64::MAX; threads]);
+    if threads.is_none() {
+        shares.truncate(thread::available_parallelism().map_or(1, NonZero::get));
+    }
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
     let plan = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &plan.jobs)?;
+    shares.truncate(limits::threads(shares.len().min(chunks.len()), MEMORY));
     // Until the staging folder is gone, a signal doesn't end the program by itself.
     let held = Hold::new(&INTERRUPTED);
     let staging = staging_folder(&root.path).map_err(at(&root.path))?;
@@ -833,25 +1006,29 @@ pub fn extract(
         setup,
         staging: &staging,
         chunks: &chunks,
-        next: AtomicUsize::new(0),
+        queues: queues(
+            &setup.source,
+            &chunks,
+            |location| setup.chunk_cipher(location),
+            &shares,
+        ),
         stop: AtomicUsize::new(usize::MAX),
         gate: Gate::new(),
     };
     let mut publisher = Publisher::new(&staging);
-    let done = thread::scope(|scope| {
-        let (sender, results) = mpsc::channel();
-        for _ in 0..threads.min(chunks.len()) {
-            let (sender, pool) = (sender.clone(), &pool);
-            // With fewer threads than asked for, the ones that started do all the work.
-            let _ = thread::Builder::new().spawn_scoped(scope, move || pool.work(&sender));
+    let done = if !shares.is_empty() {
+        match pool.share(&shares, &plan.jobs, &mut publisher) {
+            // Only what fails again, with one thread, is a failure.
+            Err(Error::Other(_)) => pool.again_alone(&mut publisher),
+            done => done,
         }
-        drop(sender);
-        let done = publish(&plan.jobs, &results, &mut publisher);
-        // After an error, what the threads still do is useless.
-        pool.stop.store(0, Ordering::Relaxed);
-        done
-    });
-    let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
+    } else {
+        pool.alone(&mut publisher)
+    };
+    // An empty folder goes without a free descriptor, which remove_dir_all needs.
+    let cleaned = fs::remove_dir(&staging)
+        .or_else(|_| fs::remove_dir_all(&staging))
+        .map_err(at(&staging));
     // What is left to say can wait for a reader, so a signal ends that too.
     let end = release(&held, done.and(cleaned));
     publisher.report_mismatches();
@@ -870,7 +1047,8 @@ pub fn extract(
         "{written} files written to {root}, {skipped} skipped, {failed} failed{kept}{damaged}{unwritable}"
     ))?;
     let found = only.is_empty() || only.iter().any(|only| !plan.unmatched.contains(&&**only));
-    Ok(if publisher.damaged > 0 || publisher.unwritable > 0 {
+    let is_damaged = publisher.damaged > 0 || publisher.doubt.is_some();
+    Ok(if is_damaged || publisher.unwritable > 0 {
         Extracted::Damaged
     } else if skipped == 0 && failed == 0 && found {
         Extracted::Everything
@@ -882,6 +1060,7 @@ pub fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::with_file;
 
     /// Runs itself again after a shell that ignores SIGHUP, since a test can't do that to itself.
     #[cfg(target_os = "linux")]
@@ -957,6 +1136,80 @@ mod tests {
         fs::remove_dir_all(&staging).unwrap();
     }
 
+    /// A job that fails is done again, so the names that it was refused until then must not be counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_that_fails_counts_no_refused_name() {
+        let name = format!("inno-unpack-refused-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        let staging = staging_folder(&root).unwrap();
+        // The system takes neither the first name nor the second, and only the first is about the name.
+        let targets = [&"a".repeat(300), "loop/x/b", "c"].map(|path| Target {
+            path: Path::new(path).into(),
+            unchecked: false,
+            numbered: false,
+            changed: false,
+        });
+        let staged = staging.join("0");
+        fs::write(&staged, "new").unwrap();
+        let mut publisher = Publisher::new(&staging);
+        assert!(publisher.place(&staged, &targets.each_ref()).is_err());
+        assert_eq!(publisher.unwritable, 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_one_thread_takes_large_dictionaries() {
+        const MIB: u64 = 1 << 20;
+        let sizes = [64, 0, 8, 4, 32, 9, 6, 64, 1].map(|size| size * MIB);
+        // LZMA that declares each dictionary, or data that needs none.
+        let data: Vec<u8> = sizes
+            .iter()
+            .flat_map(|&size| [b"zlb\x1a\x5D", &(size as u32).to_le_bytes()[..]].concat())
+            .collect();
+        let mut pos = 0;
+        let chunks = sizes.map(|size| {
+            let place = Place {
+                pos,
+                compressed_size: 5,
+                method: if size > 0 {
+                    Method::Lzma
+                } else {
+                    Method::Stored
+                },
+                total: u64::MAX,
+            };
+            pos = place.end();
+            Chunk { place, jobs: &[] }
+        });
+        // What a thread with the second share takes, and then one with the first.
+        let taken = |shares: &[u64], first: u64, second: u64| {
+            let queues = with_file(&data, |source| queues(source, &chunks, |_| None, shares));
+            [first, second].map(|share| {
+                let chunks = take(&queues, share).map(|chunk| {
+                    let index = chunks.iter().position(|other| std::ptr::eq(chunk, other));
+                    sizes[index.unwrap()] / MIB
+                });
+                chunks.collect::<Vec<_>>()
+            })
+        };
+        let all = sizes.map(|size| size / MIB).to_vec();
+        assert_eq!(
+            taken(&SHARES, SHARES[3], SHARES[0]),
+            [vec![0, 4, 1], vec![64, 32, 9, 64, 8, 6]]
+        );
+        assert_eq!(
+            taken(&SHARES, SHARES[1], SHARES[0]),
+            [vec![8, 6, 0, 4, 1], vec![64, 32, 9, 64]]
+        );
+        assert_eq!(taken(&SHARES[..1], u64::MAX, 0), [all.clone(), vec![]]);
+        // The number of threads that was asked for shares everything.
+        assert_eq!(taken(&[u64::MAX; 3], u64::MAX, u64::MAX), [all, vec![]]);
+        assert!(SHARES[1..].iter().sum::<u64>() <= 20 * MIB);
+    }
+
     #[test]
     fn a_file_is_copied_to_another_file_system() {
         let name = format!("inno-unpack-copy-{}", std::process::id());
@@ -1020,7 +1273,12 @@ mod tests {
                 }
             })
             .collect();
-        let complete = || Ok(Outcome::Complete { matches: true });
+        let complete = || {
+            Ok(Outcome::Complete {
+                matches: true,
+                doubt: None,
+            })
+        };
         let (sender, results) = mpsc::channel();
         sender.send((3, complete())).unwrap();
         sender.send((1, complete())).unwrap();

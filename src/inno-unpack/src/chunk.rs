@@ -1,17 +1,21 @@
 //! A chunk of file data, decompressed on demand, since a solid one can hold gigabytes.
 
-use std::io::{self, BufReader, Read};
+use std::cell::Cell;
+use std::io::{self, BufRead, BufReader, Read};
+use std::rc::Rc;
 
 use chacha20::XChaCha20;
 use chacha20::cipher::StreamCipher;
 use lzma_rust2::{Lzma2Reader, LzmaReader};
 
-use crate::error::{Error, Result, fail};
+use crate::error::{Error, NOT_ENOUGH_MEMORY, Result, fail};
 use crate::layout::Method;
 use crate::source::Source;
 
 const CHUNK_ID: &[u8] = b"zlb\x1a";
 const BUFFER: usize = 1 << 18;
+/// The largest block of LZMA2, compressed.
+const LZMA2_BLOCK: usize = 1 << 16;
 /// Real chunks do use windows of hundreds of MiB, so a lower limit would break them.
 const MAX_DICTIONARY: u64 = 1 << 31;
 
@@ -38,10 +42,26 @@ struct Input<'a> {
     pos: u64,
     end: u64,
     cipher: Option<XChaCha20>,
+    /// Made-up bytes still to give after the end.
+    padding: usize,
+    /// Whether it gave any of them.
+    padded: Rc<Cell<bool>>,
 }
 
 impl Read for Input<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.pos == self.end && self.padding > 0 {
+            let size = buffer.len().min(self.padding);
+            for part in buffer.get_mut(..size).unwrap_or_default().chunks_mut(8) {
+                let made_up = noise(self.padding);
+                part.iter_mut()
+                    .zip(made_up)
+                    .for_each(|(byte, value)| *byte = value);
+                self.padding -= part.len();
+            }
+            self.padded.set(self.padded.get() || size > 0);
+            return Ok(size);
+        }
         let left = usize::try_from(self.end - self.pos).unwrap_or(usize::MAX);
         let size = buffer.len().min(left);
         let piece = buffer.get_mut(..size).unwrap_or_default();
@@ -52,6 +72,13 @@ impl Read for Input<'_> {
         self.pos += read as u64;
         Ok(read)
     }
+}
+
+/// Bytes that look random. The decoder soon finds an impossible distance in them, while zeros can be a valid stream, in which
+/// five bytes of a chunk are enough for 2 MiB of output.
+fn noise(place: usize) -> [u8; 8] {
+    let value = (place as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (value ^ value >> 32).to_le_bytes()
 }
 
 /// A chunk whose properties were read, before its decoder takes any memory.
@@ -73,6 +100,8 @@ impl<'a> Opened<'a> {
             // The files before the end of a cut chunk are still good, and their hashes prove it.
             end: place.end().min(source.len),
             cipher,
+            padding: 0,
+            padded: Rc::default(),
         };
         let mut raw = [0; 5];
         let size = match place.method {
@@ -113,26 +142,106 @@ impl<'a> Opened<'a> {
         }
     }
 
-    pub fn start(self) -> Result<Box<dyn Read + 'a>> {
+    pub fn start(mut self) -> Result<Decoder<'a>> {
         let (props, dictionary) = (self.props, self.dictionary);
+        if let Method::Lzma2 = self.method {
+            // The decoder reads each block whole, so without the end of one it would give none of the files in it.
+            self.input.padding = LZMA2_BLOCK;
+        }
+        let padded = self.input.padded.clone();
         let input = BufReader::with_capacity(BUFFER, self.input);
-        Ok(match self.method {
+        let reader: Box<dyn Read + 'a> = match self.method {
             Method::Stored => Box::new(input.into_inner()),
             Method::Zip => Box::new(flate2::bufread::ZlibDecoder::new(input)),
-            Method::Bzip2 => Box::new(bzip2::bufread::BzDecoder::new(input)),
+            Method::Bzip2 => Box::new(Bzip2Reader::new(input)),
             Method::Lzma => {
                 let decoder = LzmaReader::new_with_props(input, u64::MAX, props, dictionary, None);
                 Box::new(decoder.map_err(corrupt)?)
             }
             Method::Lzma2 => Box::new(Lzma2Reader::new(input, dictionary, None)),
+        };
+        Ok(Decoder { reader, padded })
+    }
+}
+
+/// Decompresses bzip2. The reader of the crate goes on when memory is refused, and the library then takes what comes next
+/// for damage.
+struct Bzip2Reader<R> {
+    input: R,
+    data: bzip2::Decompress,
+    is_done: bool,
+}
+
+impl<R: BufRead> Bzip2Reader<R> {
+    fn new(input: R) -> Self {
+        Bzip2Reader {
+            input,
+            data: bzip2::Decompress::new(false),
+            is_done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for Bzip2Reader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while !self.is_done && !buffer.is_empty() {
+            let input = self.input.fill_buf()?;
+            let has_ended = input.is_empty();
+            let (taken, given) = (self.data.total_in(), self.data.total_out());
+            let status = self.data.decompress(input, buffer);
+            let taken = (self.data.total_in() - taken) as usize;
+            let given = (self.data.total_out() - given) as usize;
+            self.input.consume(taken);
+            match status.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))? {
+                bzip2::Status::MemNeeded => return Err(io::ErrorKind::OutOfMemory.into()),
+                bzip2::Status::StreamEnd => self.is_done = true,
+                _ if has_ended && given == 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                _ => {}
+            }
+            if given > 0 {
+                return Ok(given);
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// The data of a chunk.
+pub struct Decoder<'a> {
+    reader: Box<dyn Read + 'a>,
+    padded: Rc<Cell<bool>>,
+}
+
+impl Decoder<'_> {
+    /// Whether the decoder asked for more than the chunk has. What it gave since then can be made up, so only a hash tells
+    /// whether it is the data.
+    pub fn is_past_end(&self) -> bool {
+        self.padded.get()
+    }
+
+    /// Fills the block, or fails. The decoders write what they have before they fail, and all of it can be there when the
+    /// damage only comes after it, which again only a hash tells.
+    pub fn read_exact(&mut self, block: &mut [u8]) -> Result<()> {
+        let read = self.reader.read_exact(block);
+        read.map_err(|error| {
+            if self.is_past_end() && error.kind() != io::ErrorKind::OutOfMemory {
+                Error::Installer(ENDS_EARLY.to_owned())
+            } else {
+                corrupt(error)
+            }
         })
     }
 }
 
-/// What a decoder says about bad data.
-pub fn corrupt(error: io::Error) -> Error {
+pub const ENDS_EARLY: &str = "a chunk ends before the files it holds";
+
+/// What a decoder says about bad data, or about memory that it didn't get, which says nothing about the data.
+fn corrupt(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return Error::Other(NOT_ENOUGH_MEMORY.to_owned());
+    }
     Error::Installer(if error.kind() == io::ErrorKind::UnexpectedEof {
-        "a chunk ends before the files it holds".to_owned()
+        ENDS_EARLY.to_owned()
     } else {
         format!("can't decompress a chunk: {error}")
     })
@@ -152,6 +261,13 @@ mod tests {
         0x59, 0x18, 0xC5, 0x75, 0x8A, 0xE2, 0x77, 0xF8, 0xB6, 0x94, 0x7F, 0x0C, 0x6A, 0xC0, 0xDE, 0x74, 0x49, 0x64,
         0x5C, 0xA3, 0xCD, 0xE7,
     ];
+
+    fn message(result: Result<()>) -> String {
+        match result {
+            Err(Error::Installer(message)) => message,
+            other => panic!("{other:?}"),
+        }
+    }
 
     fn opened<T>(
         data: &[u8],
@@ -217,7 +333,8 @@ mod tests {
                 let mut data = Vec::new();
                 let read = match Opened::new(source, &place, None) {
                     Ok(opened) => {
-                        opened.start().unwrap().read_to_end(&mut data).unwrap();
+                        let mut chunk = opened.start().unwrap();
+                        chunk.reader.read_to_end(&mut data).unwrap();
                         Ok(&data[..])
                     }
                     Err(Error::Installer(message)) if message == "no chunk at 0x0" => {
@@ -241,9 +358,47 @@ mod tests {
                 chunk.read_exact(piece).unwrap();
             }
             assert_eq!(plain, vec![0; 1 << 16]);
-            let error = chunk.read_exact(&mut [0; 4096]).unwrap_err();
-            assert_ne!(error.kind(), io::ErrorKind::UnexpectedEof);
+            let error = message(chunk.read_exact(&mut [0; 4096]));
+            assert!(error.starts_with("can't decompress a chunk: "), "{error}");
         });
+    }
+
+    #[test]
+    fn little_is_made_up_after_the_end() {
+        // A block that announces 2 MiB from 64 KiB, with only its first bytes. More zeros would be a valid rest.
+        let head = [24, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x5D];
+        for size in 5..80 {
+            let data = [&head[..], &vec![0; size]].concat();
+            opened(&data, Method::Lzma2, 1 << 21, |opened| {
+                let mut chunk = opened.unwrap().start().unwrap();
+                let mut given = 0;
+                while chunk.read_exact(&mut [0; 1 << 12]).is_ok() {
+                    given += 1 << 12;
+                }
+                assert!(chunk.is_past_end());
+                assert!(given <= 1 << 14, "{given} bytes from {size}");
+            });
+        }
+    }
+
+    #[test]
+    fn bzip2_ends_where_its_stream_does() {
+        let mut stream = Vec::new();
+        bzip2::read::BzEncoder::new(&b"some text"[..], bzip2::Compression::best())
+            .read_to_end(&mut stream)
+            .unwrap();
+        let read = |data: &[u8]| {
+            let mut plain = Vec::new();
+            let result = Bzip2Reader::new(data).read_to_end(&mut plain);
+            (plain, result.map_err(|error| error.kind()))
+        };
+        assert_eq!(read(&stream), (b"some text".to_vec(), Ok(9)));
+        // What comes after the end is not for the decoder.
+        let more = [&stream[..], b"more"].concat();
+        assert_eq!(read(&more), (b"some text".to_vec(), Ok(9)));
+        // Without the end, the data could go on.
+        let (_, result) = read(&stream[..stream.len() - 1]);
+        assert_eq!(result, Err(io::ErrorKind::UnexpectedEof));
     }
 
     #[test]
@@ -261,8 +416,8 @@ mod tests {
         ] {
             opened(data, method, 1 << 16, |opened| {
                 let mut chunk = opened.unwrap().start().unwrap();
-                let error = chunk.read_exact(&mut vec![0; 1 << 16]).unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{method:?}");
+                let error = message(chunk.read_exact(&mut vec![0; 1 << 16]));
+                assert_eq!(error, ENDS_EARLY, "{method:?}");
             });
         }
     }
