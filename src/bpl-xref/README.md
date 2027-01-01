@@ -986,8 +986,11 @@ goes when the place cannot have that:
 
 What the body of a routine shows that it gives back in EAX (see Call effects) is that, for a value
 and for an address. It is what the routine received there, a number, or an object that it puts at a
-fixed address, whose table is known and whose address may be any. What a body gives back by a load
-or a sum is not followed, and counts as a value that comes from outside.
+fixed address, whose table is known and whose address may be any. The value is followed through a
+variable of the frame too, as long as the dataflow says what that has. After another call, or a
+write that may be in the frame, what the function puts from there in a field counts as a value that
+comes from outside, also when the body shows that it is of another class. So does what a body gives
+back by a load or a sum, which is not followed.
 
 Whether a write is in the place is told by where its address comes from. Each address has names,
 which are what it came from (an entry, a stack argument, a call, a fixed address or a load of one of

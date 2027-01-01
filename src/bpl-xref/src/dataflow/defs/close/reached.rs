@@ -2818,6 +2818,14 @@ impl Read<'_> {
         if let Some(value) = self.told_of_frame(op, closing, meter)? {
             return match value.kind() {
                 Kind::Const(number) => push(ReachedValue::Number(number).plus(disp), meter),
+                // The body of a routine tells what it gives back.
+                Kind::Origin { site, .. }
+                    if let Some((call, given)) = self.given_at(site, meter)?
+                        && self.given_by(call, EAX).is_some() =>
+                {
+                    self.add_value(given, disp, fuel, values, closing, meter)
+                }
+                Kind::Set(_) => self.add_told(Some(value), disp, fuel, values, closing, meter),
                 // The pass over the frame can say more of it.
                 _ => push(whole, meter),
             };

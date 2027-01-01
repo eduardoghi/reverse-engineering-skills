@@ -1103,6 +1103,14 @@ fn what_a_routine_gives_back_is_followed_through_it() {
     // mov [ebx+8], eax, and push eax; xor eax, eax; pop ecx; mov [ebx+8], ecx
     let straight = Bytes(&[0x89, 0x43, 8]);
     let by_stack = Bytes(&[0x50, 0x33, 0xc0, 0x59, 0x89, 0x4b, 8]);
+    // push 0; mov [esp], eax; mov ecx, [esp]; pop edx; mov [ebx+8], ecx
+    let by_variable = Bytes(&[
+        0x6a, 0, 0x89, 0x04, 0x24, 0x8b, 0x0c, 0x24, 0x5a, 0x89, 0x4b, 8,
+    ]);
+    // push eax; test edx, edx; je past mov [esp], esi; mov ecx, [esp]; pop edx; mov [ebx+8], ecx
+    let by_two_paths = Bytes(&[
+        0x50, 0x85, 0xd2, 0x74, 3, 0x89, 0x34, 0x24, 0x8b, 0x0c, 0x24, 0x5a, 0x89, 0x4b, 8,
+    ]);
     type Way<'a> = (&'a str, &'a dyn Fn(u32, u32) -> [Part; 2]);
     // What comes before the call and the routine, by the table of the object and its address.
     // test edx, edx; je past mov eax, address
@@ -1134,7 +1142,7 @@ fn what_a_routine_gives_back_is_followed_through_it() {
         }),
     ];
     for (name, way) in ways {
-        for store in [straight, by_stack] {
+        for store in [straight, by_stack, by_variable, by_two_paths] {
             let put = |class: usize| {
                 super::changed::made(&|cells| {
                     let table = cells.vmts[class];
@@ -1150,6 +1158,33 @@ fn what_a_routine_gives_back_is_followed_through_it() {
             assert_untyped(name, &put(0));
         }
     }
+    // push 0; mov [esp], eax; mov ecx, [esp]; add ecx, 4; pop edx; mov [ebx+8], ecx, by an address
+    // that the routine gives back as it came
+    let past = Bytes(&[
+        0x6a, 0, 0x89, 0x04, 0x24, 0x8b, 0x0c, 0x24, 0x83, 0xc1, 4, 0x5a, 0x89, 0x4b, 8,
+    ]);
+    let put = |class: usize| {
+        super::changed::made(&|cells| {
+            let before = [Address(0xb8, object(cells).wrapping_sub(4))];
+            [
+                [&first(cells.vmts[class])[..], &before].concat(),
+                vec![RET],
+                [&[past][..], &last].concat(),
+            ]
+        })
+    };
+    super::changed::assert_kept("past what it received", &[2], &put(2));
+    assert_untyped("past what it received", &put(0));
+    // As `by_two_paths`, with the object of the function on one path, mov [esp], ebx
+    let itself_on_one = Bytes(&[
+        0x50, 0x85, 0xd2, 0x74, 3, 0x89, 0x1c, 0x24, 0x8b, 0x0c, 0x24, 0x5a, 0x89, 0x4b, 8,
+    ]);
+    let by_number = super::changed::made(&|cells| {
+        let routine = vec![Address(0xb8, object(cells)), RET];
+        let after = [&[itself_on_one][..], &last].concat();
+        [first(cells.vmts[2]).to_vec(), routine, after]
+    });
+    assert_untyped("its own object on one path", &by_number);
     // The object of the file, or one of the class of the field that the routine puts there.
     let either = |class: usize| {
         super::changed::made(&|cells| {
