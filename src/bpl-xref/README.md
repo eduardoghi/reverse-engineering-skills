@@ -2754,10 +2754,13 @@ data or in the headers, a far branch, `xbegin` and an address that the code comp
 relocation shows, as one that `push` and `ret` go to, are not looked for, but for the calls by a
 register or a place of the frame or of the stack of the function and of its callers. Nor is a table of the
 function that another one reads from an address out of the table, as `jmp [table - 4 + eax*4]`, nor
-a table whose base is more than 4,096 bytes before the cell that leads there. Nor is what comes
-after a `call` of the function that by its flow does not give the control back, when it does. It
-also has the
-conditions of what runs inside a function:
+a table whose base is more than 4,096 bytes before the cell that leads there. When nothing bounds
+the index of a table, one with no address in its first 16 cells is not looked for either, and no
+table has more than 65,536 cells. A function is read once, so a jump by what one of the ways to it
+puts in a register is not looked for when it is more than 16 instructions past the place where that
+way meets code that was read by another. Nor is what comes after a `call` of the function that by
+its flow does not give the control back, when it does. It also has the conditions of what runs
+inside a function:
 
 - no handler goes on inside a function after a fault or an exception, except where the flow of the
   function shows, nor gives it back with anything changed in its registers, flags or frame;
