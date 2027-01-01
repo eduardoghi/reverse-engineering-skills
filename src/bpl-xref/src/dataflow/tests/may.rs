@@ -245,6 +245,40 @@ fn a_string_instruction_goes_either_way() {
     assert_eq!((from, to), (4, 32));
 }
 
+/// The write of a block may be the last one when the next block is left by an exception, whose handler
+/// writes nothing.
+#[test]
+fn a_write_is_told_when_an_exception_leaves_the_block_after_it() {
+    let blocks: &[&[&[u8]]] = &[&[PUT], &[&[0x90]], &[NUMBER, RET], &[RET]];
+    for (handled, count) in [(true, 2), (false, 1)] {
+        let next: &[(u32, bool)] = if handled {
+            &[(2, false), (3, true)]
+        } else {
+            &[(2, false)]
+        };
+        let (list, _) = listed(blocks, &[&[(1, false)], next, &[], &[]]);
+        assert_eq!(list.len(), count, "{list:?}");
+    }
+}
+
+/// Nothing is certain of a place when an index that is not known may have written over it.
+#[test]
+fn a_write_anywhere_leaves_no_other_one_certain() {
+    // mov [ecx+edx*4], edx or mov [eax+edx*4], edx, and mov dword [eax], 5
+    for (any, always) in [([0x89, 0x14, 0x91], true), ([0x89, 0x14, 0x90], false)] {
+        let list = line(&[&any, NUMBER]);
+        let found = list.iter().find(|one| one.4 == Put::Number(5));
+        assert_eq!(found.map(|one| one.5), Some(always), "{list:?}");
+    }
+    // The same over two that start before it, mov [eax-8], edx and mov [eax-4], edx
+    let list = line(&[
+        &[0x89, 0x14, 0x90],
+        &[0x89, 0x50, 0xf8],
+        &[0x89, 0x50, 0xfc],
+    ]);
+    assert!(list.len() == 3 && list.iter().all(|one| !one.5), "{list:?}");
+}
+
 /// The places over the limit hide nothing, and the work grows with the writes and not with their
 /// square, as the looks at the marks do.
 #[test]

@@ -297,6 +297,11 @@ fn an_address_out_of_the_registers_followed_can_be_the_object() {
         }
         // mov ecx, [edx]
         assert_kept("a load", is_field, &after(&[0x8b, 0x0a], is_field));
+        // mov ebx, eax; push esi; mov esi, edx; lodsd; mov ecx, eax; pop esi; mov eax, ebx
+        let string = &[
+            0x8b, 0xd8, 0x56, 0x8b, 0xf2, 0xad, 0x8b, 0xc8, 0x5e, 0x8b, 0xc3,
+        ];
+        assert_kept("a string load", is_field, &after(string, is_field));
     }
     // What is in the field of the object, which the call is by. xor ecx, ecx; cmove ecx, [eax+at]
     // or add ecx, [eax+at]; mov [ecx], ecx; mov eax, [eax+8]
@@ -313,6 +318,47 @@ fn an_address_out_of_the_registers_followed_can_be_the_object() {
     assert_kept("another segment", true, &|_| {
         vec![Bytes(&[0x64, 0x03, 0x48, 8, 0x89, 0x09])]
     });
+    // mov ecx, fs:[eax+8]
+    assert_kept("a load of another segment", true, &|_| {
+        vec![Bytes(&[0x64, 0x8b, 0x48, 8, 0x89, 0x09])]
+    });
+}
+
+/// What a register with more definitions than are kept has is a value that the code makes.
+#[test]
+fn a_value_of_more_definitions_than_are_kept_is_not_of_the_field() {
+    // jz +4; mov ecx, [edx]; jmp to what comes after all of them, and mov [eax+8], ecx
+    let of_many = |count: usize| {
+        let arm = |at: usize| [0x74, 4, 0x8b, 0x0a, 0xeb, (6 * (count - at - 1)) as u8];
+        let arms: Vec<u8> = (0..count).flat_map(arm).collect();
+        let code = [arms, vec![0x89, 0x48, 8]].concat();
+        move |_: &Cells| vec![Bytes(code.clone().leak())]
+    };
+    // ECX as it came is one more.
+    assert_kept("as many", true, &of_many(crate::dataflow::DEFINITIONS - 1));
+    assert_gone("one more", true, &of_many(crate::dataflow::DEFINITIONS));
+    // The same by lea edx, [ecx]; mov [eax+8], edx, instead of the last store.
+    let copied = |count: usize| {
+        let code = of_many(count);
+        move |cells: &Cells| {
+            let mut all = code(cells);
+            let Some(Bytes(first)) = all.pop() else {
+                unreachable!()
+            };
+            let arms = &first[..first.len() - 3];
+            vec![Bytes([arms, &[0x8d, 0x11, 0x89, 0x50, 8]].concat().leak())]
+        }
+    };
+    assert_kept(
+        "a copy of as many",
+        true,
+        &copied(crate::dataflow::DEFINITIONS - 1),
+    );
+    assert_gone(
+        "a copy of one more",
+        true,
+        &copied(crate::dataflow::DEFINITIONS),
+    );
 }
 
 /// A value that comes from outside is one that the code makes when a number is added to it.
@@ -326,6 +372,16 @@ fn a_sum_with_what_comes_from_outside_is_not_of_the_field() {
     };
     assert_kept("as it is", true, &put(0));
     assert_taken("another one", true, 6, &put(4));
+    // mov ecx, [esp+64]; add ecx, `number`; push ecx; pop edx; mov [eax+8], edx
+    let argument = |number: u8| {
+        let code = vec![
+            0x8b, 0x4c, 0x24, 64, 0x83, 0xc1, number, 0x51, 0x5a, 0x89, 0x50, 8,
+        ];
+        let code = Bytes(code.leak());
+        move |_: &Cells| vec![code]
+    };
+    assert_kept("an argument", true, &argument(0));
+    assert_taken("a sum with an argument", true, 9, &argument(4));
 }
 
 /// An address that has more names than are kept may be the object, and so may one of more loads or of
@@ -568,6 +624,13 @@ fn a_place_of_the_frame_that_was_lost_can_have_what_was_stored_there() {
     for (name, stores) in kept {
         assert_kept(name, true, &|_| lost(&stores, ITSELF));
     }
+    // mov ecx, [edx+4]; mov [ebp-8], ecx. With more of them than are followed it can be anything.
+    let others = |count: usize| {
+        let load = Bytes(&[0x8b, 0x4a, 4]);
+        [load, store([0x89, 0x4d]), NEXT].repeat(count)
+    };
+    assert_kept("followed", true, &|_| lost(&others(31), ITSELF));
+    assert_gone("followed", true, &|_| lost(&others(32), ITSELF));
 }
 
 /// What a loop puts there after the load is there in the next turn.
@@ -827,6 +890,26 @@ fn what_a_routine_gives_back_is_followed_through_it() {
             assert_untyped(name, &put(0));
         }
     }
+    // The object of the file, or one of the class of the field that the routine puts there.
+    let either = |class: usize| {
+        super::changed::made(&|cells| {
+            let put = put_there(cells.vmts[2]);
+            let routine = [
+                &[Bytes(&[0x85, 0xd2, 0x74, 16])][..],
+                &put,
+                &[Address(0xb8, NOWHERE), RET],
+            ];
+            let before = [
+                &first(cells.vmts[class])[..],
+                &[Address(0xb8, object(cells))],
+            ]
+            .concat();
+            let after = [&[straight][..], &last].concat();
+            [before, with_return(&routine.concat()), after]
+        })
+    };
+    super::changed::assert_kept("either of two", &[2], &either(2));
+    assert_untyped("either of two", &either(0));
     // The object of the function put in its own field, as it is or 4 bytes past what is.
     let itself = |routine: &'static [u8], store: &'static [u8]| {
         super::changed::made(&|_| {
@@ -872,6 +955,18 @@ fn a_write_by_what_a_routine_gives_back_counts_by_its_body() {
         0xc7, 0x05, 0, 0, 0x70, 0, 0, 0x10, 0x40, 0, 0xb8, 0, 0, 0x70, 0,
     ];
     assert_untyped("one of the file", &made(other, object, 2));
+    // The address of an object whose table is right, in the place of the table, by mov [ebx], eax
+    let as_table = super::changed::made(&|cells| {
+        let table = Bytes(cells.vmts[0].to_le_bytes().to_vec().leak());
+        let object = [
+            Bytes(&[0xc7, 0x05, 0, 0, 0x70, 0]),
+            table,
+            Bytes(&[0xb8, 0, 0, 0x70, 0]),
+        ];
+        let after = [Bytes(&[0x89, 0x03]), BACK, TABLE, BY_EDX, POP];
+        [vec![SAVE], with_return(&object), after.to_vec()]
+    });
+    assert_untyped("an object for a table", &as_table);
 }
 
 /// A constructor that was read and does not give back its object puts none in a field.

@@ -723,6 +723,19 @@ fn a_jump_by_a_table_is_read_by_what_each_path_knows() {
         let more = format!("align; K: dd D D; nop 8; dd M; align; {code}");
         check(&parted("M: nop 200", &more), state);
     }
+    // By signed numbers with no lowest one, which still reads the cells from zero on, and a cell of
+    // the row counts unless something says the lowest.
+    let (low, short) = ("cmp ecx, 0; db 7d 01; ret; ", "dd D D; nop 8; dd M");
+    for (cells, low, number, state) in [
+        (short, "", 3, CLOSED),
+        (short, "", 4, POINTED),
+        ("dd D D D D M", low, 1, CLOSED),
+        ("dd D D D D M", "", 1, POINTED),
+    ] {
+        let code = within(&format!("{low}cmp ecx, {number}; db 7e 01; ret"));
+        let more = format!("align; K: {cells}; align; {code}");
+        check(&parted("M: nop 200", &more), state);
+    }
     // lea eax, [ecx+1]; cmp eax, 4, which bounds ecx from -1 on.
     for (number, state) in [(3, CLOSED), (4, POINTED)] {
         let code = within(&format!("db 8d 41 01; cmp eax, {number}; ja N0"));
@@ -730,6 +743,17 @@ fn a_jump_by_a_table_is_read_by_what_each_path_knows() {
             "align; K: dd D D; nop 8; dd M; align; {}",
             code.replace("K;", "K+4;")
         );
+        check(&parted("M: nop 200", &more), state);
+    }
+    // mov eax, ecx or xor eax, eax by either path, and cmp eax, 1, which bounds ecx by the first.
+    let (copy, other) = ("db 8b c1", "db 31 c0");
+    for (first, second, state) in [
+        (copy, copy, CLOSED),
+        (copy, other, POINTED),
+        (other, copy, POINTED),
+    ] {
+        let code = two(first, second).replace("E.j:", "E.j: cmp eax, 1; ja N0;");
+        let more = format!("align; K: dd D D D D M; align; E: {code}");
         check(&parted("M: nop 200", &more), state);
     }
     // mov eax, D or M and jmp eax, by either path.
@@ -835,6 +859,23 @@ fn the_paths_to_a_jump_are_read_up_to_a_limit() {
     check(&program(17, 16), POINTED);
 }
 
+/// Numbers that are no addresses, in a register or in the stack, do not make the paths to a place
+/// different once nothing bounds an index there.
+#[test]
+fn numbers_of_many_paths_reach_no_limit() {
+    // mov eax, number and push number
+    for code in ["b8", "68"] {
+        let arm = |at: usize| {
+            format!(
+                "db 85 d2; jz E.{at}; jmp E.n{at}; E.{at}: db {code} {at:02x} 00 00 00; jmp E.j; E.n{at}: "
+            )
+        };
+        let arms: String = (0..40).map(arm).collect();
+        let more = format!("align; K: dd D D; nop 8; dd M; align; E: {arms} ret; E.j: table ecx K");
+        check(&parted("M: nop 200", &more), CLOSED);
+    }
+}
+
 /// What a path pushed is given up after the ones of five others, and the `ret` may go to it.
 #[test]
 fn an_address_that_many_paths_push_may_be_gone_to() {
@@ -855,6 +896,47 @@ fn an_address_that_many_paths_push_may_be_gone_to() {
         };
         let arms: String = (0..6).map(arm).collect();
         let more = format!("align; C: dd M D; align; E: {arms} ret; E.j: ret");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// From the fifth path with other bounds on, nothing bounds the index, and the row of the table counts.
+#[test]
+fn the_bounds_of_many_paths_are_given_up() {
+    for (paths, state) in [(4, CLOSED), (5, POINTED)] {
+        // and ecx, `most`, with less in each path that is read before
+        let arm = |at: usize| {
+            let most = 7 - at;
+            format!(
+                "db 85 d2; jz E.{at}; jmp E.n{at}; E.{at}: db 83 e1 {most:02x}; jmp E.j; E.n{at}: "
+            )
+        };
+        let arms: String = (0..paths).map(arm).collect();
+        let more =
+            format!("align; K: dd D D D D D D D D M; align; E: {arms} ret; E.j: table ecx K");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// The row of a table counts when a path to its jump does not say the lowest index, and when the
+/// reading of the function was cut at another jump.
+#[test]
+fn a_jump_that_some_path_does_not_tell_goes_to_its_row() {
+    // and ecx, 1 by one path, and cmp ecx, 1; jle by the other one, with or without the lowest
+    for (low, state) in [("", POINTED), ("cmp ecx, 0; db 7d 01; ret; ", CLOSED)] {
+        let more = format!(
+            "align; K: dd D D D D M; align
+             E: db 85 d2; jz E.b; db 83 e1 01; jmp E.j
+             E.b: {low}cmp ecx, 1; db 7e 01; ret; E.j: table ecx K"
+        );
+        check(&parted("M: nop 200", &more), state);
+    }
+    // A table with no address in the first 16 cells, and one that starts with it.
+    for (before, state) in [("nop 64", POINTED), ("dd D", CLOSED)] {
+        let more = format!(
+            "align; Z: {before}; dd D; nop 4; align; K: dd D D D D M; align
+             E: db 85 d2; jz E.b; table ecx Z; E.b: db 83 e1 01; table ecx K"
+        );
         check(&parted("M: nop 200", &more), state);
     }
 }

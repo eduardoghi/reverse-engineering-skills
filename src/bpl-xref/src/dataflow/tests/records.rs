@@ -5,6 +5,7 @@ use super::frame::Paid;
 use crate::cfg::{CfgResource, search_work};
 use crate::dataflow::domain::{EAX, EBP, ECX, ESP};
 use crate::dataflow::left::{Left, Put, Received, Write};
+use crate::dataflow::records::record_ceiling;
 use crate::dataflow::records::{self, Found};
 use crate::dataflow::solve::{self, Meter, Unmetered, VisitOrder};
 use crate::dataflow::state::SPENT;
@@ -52,10 +53,25 @@ pub(super) fn found(parts: &[&str], handler: &str, left: Left) -> Result<Found, 
         }
     }
     edges.resize(texts.len(), Vec::new());
-    found_in(&texts, &edges, left, &mut Unmetered)
+    found_within(&texts, &edges, left)
 }
 
-/// The same in the blocks `texts`, with the ways of `edges`.
+/// The same in the blocks `texts`, with the ways of `edges`, and with the work that a function of
+/// their size may take. A search that does not end is refused.
+pub(super) fn found_within(
+    texts: &[&str],
+    edges: &[Vec<(u32, bool)>],
+    left: Left,
+) -> Result<Found, Exhaustion> {
+    let ops = blocks(texts, edges).program.ops.len() as u64;
+    let mut paid = Paid {
+        ceiling: Some(record_ceiling(ops)),
+        ..Paid::default()
+    };
+    found_in(texts, edges, left, &mut paid)
+}
+
+/// The same, paid to `meter`.
 pub(super) fn found_in(
     texts: &[&str],
     edges: &[Vec<(u32, bool)>],
@@ -355,7 +371,7 @@ fn a_callee_writes_over_every_record_that_may_be_the_one_of_the_thread() {
             }],
             false,
         );
-        let found = found_in(&texts, &edges, left, &mut Unmetered).unwrap();
+        let found = found_within(&texts, &edges, left).unwrap();
         (found.handler.is_some(), found.frames.len())
     };
     for value in [None, Some(Put::Number(1))] {

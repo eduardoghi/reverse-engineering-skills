@@ -5,7 +5,7 @@
 
 use super::exposure::blocks;
 use super::frame::Paid;
-use super::records::{found, found_in};
+use super::records::{found, found_in, found_within};
 use crate::dataflow::Sets;
 use crate::dataflow::domain::EAX;
 use crate::dataflow::left::{Left, Put, Received, Write};
@@ -32,9 +32,7 @@ fn after(parts: &[&str], handler: &str, left: Left) -> Found {
 
 /// The same in the blocks `texts`, with the ways of `edges`.
 fn searched(texts: &[&str], edges: &[Vec<(u32, bool)>], left: Left) -> Found {
-    either_way(texts, &|texts| {
-        found_in(texts, edges, left, &mut Unmetered).unwrap()
-    })
+    either_way(texts, &|texts| found_within(texts, edges, left).unwrap())
 }
 
 /// What `of` finds in `texts`, which is the same after a write that makes the search look for the
@@ -351,6 +349,43 @@ fn a_handler_goes_on_only_by_what_it_pushes() {
     assert!(of("83c404 c3", 12));
     // pop eax; nop, with no end of a finally body
     assert!(of("58 90", 12));
+}
+
+/// A `ret` that is the end of a finally body only on one of the paths to it can go to what the other
+/// one pushed.
+#[test]
+fn a_handler_that_pushes_on_one_path_can_go_on() {
+    // The `ret` comes after one of the two ways, and then add esp, 16; push eax.
+    let of = |ways: [&str; 2]| {
+        let texts = [
+            "FRAME OPEN",
+            "OPEN",
+            "90",
+            "90",
+            "90",
+            ways[0],
+            ways[1],
+            "c3",
+            "83c410 50",
+        ];
+        let edges = [
+            vec![(1, false), (4, true)],
+            vec![(2, false), (3, true)],
+            vec![],
+            vec![(5, false), (6, false)],
+            vec![],
+            vec![(7, false)],
+            vec![(7, false)],
+            vec![(8, false)],
+            vec![],
+        ];
+        let found = searched(&texts, &edges, Left::NOTHING);
+        found.handler.is_some()
+    };
+    assert!(!of(["90", "90"]));
+    // push 0
+    assert!(of(["6a00", "90"]));
+    assert!(of(["90", "6a00"]));
 }
 
 /// ESP after a callee that removes nobody knows how much is not above a record that is linked.
@@ -871,6 +906,21 @@ fn a_loop_over_the_start_of_the_function_ends() {
             "{first}"
         );
     }
+}
+
+/// A handler can take ESP up in each turn of a loop, and the search ends.
+#[test]
+fn a_loop_of_a_handler_that_takes_bytes_ends() {
+    // pop eax in the handler
+    let texts = ["FRAME OPEN", "90", "58", "90"];
+    let edges = [
+        vec![(1, false), (2, true)],
+        vec![],
+        vec![(2, false), (3, false)],
+        vec![],
+    ];
+    let found = searched(&texts, &edges, Left::NOTHING);
+    assert!(found.handler.is_none() && found.frames.is_empty());
 }
 
 /// ESP that a loop takes up again after the code took much room is followed in a few turns.

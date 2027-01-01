@@ -2656,3 +2656,109 @@ fn cross(turns: &[(usize, Way)], mut turn: usize, op: usize, way: &mut Way) -> u
     }
     turn
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataflow::domain::ECX;
+
+    /// The address at `disp` from what the register `reg` was given first.
+    fn from(reg: u8, disp: i32) -> Names {
+        Names::one(Root::Site(DefSite::Entry(reg)), disp)
+    }
+
+    fn store(names: Names) -> Store {
+        let write = MayWrite {
+            base: Base::Register(ECX),
+            via: None,
+            disp: 0,
+            extent: Extent::Bytes(4),
+            value: Put::Unknown,
+            always: true,
+            image: 0,
+            site: 0,
+        };
+        Store {
+            op: 0,
+            write,
+            names,
+            from: From {
+                reached: UNTOLD,
+                held: None,
+            },
+            values: None,
+            given: None,
+            to: None,
+        }
+    }
+
+    fn place(names: Names) -> Place {
+        Place {
+            to: Reader::Asked(0),
+            op: 1,
+            disp: 0,
+            names,
+            from: store(names).from,
+        }
+    }
+
+    const WAY: Way = Way {
+        names: u8::MAX,
+        crossed: false,
+    };
+
+    #[test]
+    fn the_only_name_is_one_with_no_other_possible() {
+        let one = from(EAX, 4);
+        assert!(one.single().is_some());
+        assert!(one.or_cut(true).single().is_none());
+        assert!(Names { made: true, ..one }.single().is_none());
+        let mut two = one;
+        two.join(&from(EAX, 8));
+        assert!(two.single().is_none());
+        // Of one that can have others nothing is certain.
+        assert!(place(one).is_certain(&store(one), WAY));
+        assert!(!place(one).is_certain(&store(one.or_cut(true)), WAY));
+        assert!(!place(one.or_cut(true)).is_certain(&store(one), WAY));
+    }
+
+    #[test]
+    fn a_name_with_something_not_known_stands_for_the_others_of_its_path() {
+        let mut names = from(EAX, 4).any();
+        names.join(&from(EAX, 8));
+        assert_eq!(names.count, 1);
+        names.join(&from(ECX, 8));
+        assert_eq!(names.count, 2);
+    }
+
+    #[test]
+    fn a_turn_that_adds_something_leaves_any_number_of_it() {
+        let turn = |disp, any| {
+            // The way around the loop, and what comes into it.
+            let around = Names {
+                turn: Some((0, false)),
+                ..Names::NONE
+            };
+            let mut names = from(EAX, 0);
+            names.join(&around.plus(disp, any));
+            names.closed(0, Names::NONE).all[0].any
+        };
+        assert_eq!(
+            [turn(0, false), turn(4, false), turn(0, true)],
+            [false, true, true]
+        );
+    }
+
+    /// Nothing says that an address with no name is another one.
+    #[test]
+    fn an_address_that_a_limit_cut_can_be_any_other() {
+        let (one, other) = (from(EAX, 0), from(ECX, 0));
+        assert_eq!(place(one).hit(&store(other), WAY), None);
+        for (own, name) in [
+            (Names::NONE.or_cut(true), other),
+            (one, Names::NONE.or_cut(true)),
+        ] {
+            assert_eq!(place(own).hit(&store(name), WAY), Some(Hit::Same));
+        }
+    }
+}
