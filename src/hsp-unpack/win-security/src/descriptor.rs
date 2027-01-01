@@ -121,14 +121,14 @@ impl Security {
         self.owner == other.owner
     }
 
-    /// The same, with one more entry before the others of the access list, which lets the owner of
-    /// `other` change the list and nothing else. `None` without an access list.
-    pub fn letting_change_access(&self, other: &Self) -> Option<Self> {
+    /// The same, with one more entry before the others of the access list, which lets its
+    /// owner change the list and nothing else. `None` without an access list.
+    pub fn letting_change_access(&self) -> Option<Self> {
         let mut access = self.access.clone()?;
         // An entry that allows, with no flags, its size, WRITE_DAC and the SID.
-        let size = ((8 + other.owner.len()) as u16).to_le_bytes();
+        let size = ((8 + self.owner.len()) as u16).to_le_bytes();
         let mask = 0x0004_0000_u32.to_le_bytes();
-        let entry = [&[0, 0][..], &size, &mask, &other.owner].concat();
+        let entry = [&[0, 0][..], &size, &mask, &self.owner].concat();
         access.entries.insert(0, entry);
         Some(Self {
             access: Some(access),
@@ -392,13 +392,10 @@ pub(crate) mod tests {
     #[test]
     fn the_list_to_create_with_where_changing_it_is_denied_only_adds_that_for_one() {
         let old = parse(&sample());
-        // Neither the owner of the file nor someone that its list names.
-        let administrators = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
-        let other = parse(&descriptor(0, [administrators, SYSTEM, &[], &[]]));
-        let asked = old.letting_change_access(&other).unwrap();
+        let asked = old.letting_change_access().unwrap();
         let text = format!("{:?}", asked.access.as_ref().unwrap());
         let of_the_old_one = "(1 0 2 S-1-1-0)(0 10 1 S-1-1-0)";
-        assert_eq!(text, format!("[(0 0 40000 S-1-5-32-544){of_the_old_one}]"));
+        assert_eq!(text, format!("[(0 0 40000 S-1-5-18){of_the_old_one}]"));
         let access = old.access.clone();
         assert_eq!(Security { access, ..asked }, old);
     }

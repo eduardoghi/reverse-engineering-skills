@@ -76,19 +76,25 @@ compression, streams and creation time, or isn't replaced. Its new content is wr
 file that has that owner and DACL from the start and that nobody else can open until it is in place,
 so nobody who is kept out of the old one can read it. Windows only lets a file belong to who extracts
 or to a group that can own files, as an elevated administrator has, so a file of someone else is
-refused even when it can be written to, and so is a file of Administrators without elevation. A file
-that Windows encrypts (EFS) is refused too, and so is one that isn't encrypted in a folder that is,
-since the new one would be. The extended attributes of NTFS, the object identifier, the short name and
-attributes such as archive, temporary, offline and pinned aren't kept or can change. None of this is
-told. DIR and the folders above it can't be renamed while extract runs, and a folder for which Windows
-gives no final path, as on some RAM disks and network shares, is refused.
+refused even when it can be written to, and so is a file of Administrators without elevation. So is a
+file in a folder whose entry for OWNER RIGHTS keeps users from changing the DACL of their own files,
+as can be set on a share, since Windows doesn't let a new one have that DACL from the start. Where the
+DACL of the old file denies its change to the owner too, the empty new file first lets its owner, or
+every member of it when it is a group, change the DACL for an instant, and who opens it then can still
+do that later. A file that Windows encrypts (EFS) is refused too, and so is one that isn't encrypted
+in a folder that is, since the new one would be. The extended attributes of NTFS, the object
+identifier, the short name and attributes such as archive, temporary, offline and pinned aren't kept
+or can change. None of this is told. DIR and the folders above it can't be renamed while extract runs,
+and a folder for which Windows gives no final path, as on some RAM disks and network shares, is
+refused.
 
-A file with a SACL is refused, since its audit entries can't be read without a privilege. That is also
-one with an integrity label, as in AppData\\LocalLow and each that a process of low integrity made, and
-one with the audit entries that the folder gives. The SACL is seen on NTFS, on ReFS and on a share of
-Windows, while a Samba server doesn't show it, so there the audit entries are lost and not told.
-Deleting such a file lets extract write it, but the new one only gets what the folder gives, which can
-open a restricted file to others, and the owner, DACL and streams of the old one are gone.
+A file with a SACL is refused, since its entries, such as audit entries, can't be read without a
+privilege. That is also one with an integrity label, as in AppData\\LocalLow and each that a process
+of low integrity made, and one with the audit entries that the folder gives. The SACL is seen on NTFS,
+on ReFS and on a share of Windows, while a Samba server doesn't show it, so there the audit entries
+are lost and not told. Deleting such a file lets extract write it, but the new one only gets what the
+folder gives, which can open a restricted file to others, and the owner, DACL and streams of the old
+one are gone.
 
 An owner, a SACL or content of the old file that changes right before the replacement ends extract
 with 2, with the new file in place, and so does an old file that Windows doesn't tell about any more

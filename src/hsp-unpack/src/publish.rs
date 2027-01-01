@@ -85,6 +85,8 @@ impl Folder {
         let created = create_free(&self.next, "part", |temporary| {
             self.system.create(temporary, old.as_ref())
         });
+        #[cfg(windows)]
+        let created = created.map_err(|error| system::not_created(error, old.is_some()));
         let (temporary, (file, made)) = created.map_err(&failed)?;
         let mut temporary = Temporary {
             folder: &self.system,

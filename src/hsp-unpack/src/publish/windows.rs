@@ -5,9 +5,9 @@
 //!
 //! The new content of a file that is replaced can be as private as the old one. So the temporary file
 //! is created with the owner and the access list of the old file, and what it has is read back before
-//! anything is written to it. Where Windows takes no descriptor for a new file, it has what the folder
-//! gives, which has to be what the old one has. An old file whose owner or access list a new one can't
-//! get is left as it was.
+//! anything is written to it. An old file whose owner or access list a new one can't get from its
+//! creation on is left as it was, as in a folder with an entry for OWNER RIGHTS that doesn't let the
+//! owners of its files change their list. Windows takes no descriptor for a new file there.
 //!
 //! The audit entries take a privilege to read and to give, which isn't asked for. Without it, NTFS, ReFS
 //! and a share of Windows still tell that a file has a list for them. An old file with one is left as it
@@ -60,7 +60,7 @@ pub struct Folder {
     /// DIR without links.
     path: PathBuf,
     /// The file that keeps DIR from being empty, which goes away when it is closed.
-    guard: File,
+    _guard: File,
     /// DIR and the folders above it.
     _held: Vec<File>,
 }
@@ -108,7 +108,7 @@ impl Folder {
         }
         Ok(Self {
             path,
-            guard,
+            _guard: guard,
             _held: held,
         })
     }
@@ -171,13 +171,16 @@ impl Folder {
         let mut is_given = old.map_or(Ok(true), |old| give_list(&file, old));
         if let (Ok(false), Some(security)) = (&is_given, security) {
             // Windows left `WRITE_DAC` out of the handle, as it does where the list of the old one
-            // denies it. So another file is created, which in addition lets who extracts change the
-            // list, until it gets the one of the old file. The lock was created without a
-            // descriptor, so its owner tells who that is.
-            discard(&file)?;
+            // denies it. So another file is created, which in addition lets the owner change the list,
+            // until it gets the one of the old file. Windows only gives it an owner that who extracts
+            // is or stands for.
+            let done = discard(&file);
+            #[cfg(test)]
+            let done = tests::fail_if_asked("discard", done);
+            // Not as Windows tells it, which would have other names tried and a file left by each.
+            done.map_err(|error| not_kept(ACCESS, error))?;
             drop(file);
-            let own = win_security::security(&self.guard)?;
-            let asked = own.and_then(|own| security.letting_change_access(&own));
+            let asked = security.letting_change_access();
             file = create_temporary(&path, asked.as_ref().or(Some(security)), attributes)?;
             is_given = old.map_or(Ok(true), |old| give_list(&file, old));
         }
@@ -271,18 +274,28 @@ pub fn is_denied(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_ACCESS_DENIED)
 }
 
-/// Creates a temporary file with the owner and the access of `security`, or with what the folder
-/// gives where Windows takes no descriptor, as in a folder that denies the files in it the change of
-/// their list, or when the name was denied only for a moment. The handle of the second one can't
-/// change its list. Who the folder lets do that could have opened it before, so it is of use only when
-/// it has the right list already.
-fn create_temporary(path: &Path, security: Option<&Security>, attributes: u32) -> io::Result<File> {
-    let mut created = create_new(path, security, attributes);
-    #[cfg(test)]
-    tests::deny_if_asked(path, &mut created);
-    if security.is_some() && created.as_ref().is_err_and(is_denied) {
-        created = create_new(path, None, attributes);
+/// The refusal where Windows denies each temporary file, when one is for the place of an old one. It is
+/// the same for a folder that takes no new file and for one with an entry for OWNER RIGHTS that doesn't
+/// let the owners of its files change their list. Windows takes no descriptor for a new file there,
+/// whatever it says.
+pub fn not_created(error: io::Error, is_for_old: bool) -> io::Error {
+    if !is_for_old || !is_denied(&error) {
+        return error;
     }
+    let message = format!(
+        "Windows denies a new file with the owner and the access list of the old one in this folder \
+         ({error}), so the old one stays. Extract into another folder"
+    );
+    io::Error::new(error.kind(), message)
+}
+
+/// Creates a temporary file with the owner and the access of `security`, which isn't made where Windows
+/// denies that. With what the folder gives, someone that the folder lets change lists could open it
+/// before it gets the list of the old file.
+fn create_temporary(path: &Path, security: Option<&Security>, attributes: u32) -> io::Result<File> {
+    #[cfg(test)]
+    tests::deny_if_asked()?;
+    let created = create_new(path, security, attributes);
     #[cfg(test)]
     tests::note(&created);
     created.map_err(|error| match error.raw_os_error() {
@@ -293,21 +306,17 @@ fn create_temporary(path: &Path, security: Option<&Security>, attributes: u32) -
 }
 
 /// Gives an empty file the access list of the old one as it is, with the marks of what came from the
-/// folder. It was created with every entry of that list as its own, or with what the folder gives,
-/// which can be the list already. `false` when its handle isn't let do that.
+/// folder. It was created with every entry of that list as its own. `false` when its handle isn't let
+/// do that.
 fn give_list(file: &File, old: &Old) -> io::Result<bool> {
     let Some(old) = &old.security else {
         return Ok(true);
     };
-    let has_it = || matches!(security(file), Ok(Some(now)) if now.is_same_access(old));
-    if has_it() {
-        return Ok(true);
-    }
     let given = give_access(file, old);
     #[cfg(test)]
     let given = tests::fail_if_asked("list", given);
     match given {
-        Err(error) if is_denied(&error) && !has_it() => Ok(false),
+        Err(error) if is_denied(&error) => Ok(false),
         // FAT can tell an access list and take none. What the file has is compared by `prepare`.
         Err(error) if !has_no_security(&error) => Err(not_kept(ACCESS, error)),
         _ => Ok(true),
@@ -496,21 +505,19 @@ fn another() -> io::Error {
     io::Error::other("Windows gave it another")
 }
 
-/// The refusal of a file whose list can have audit entries. One that looks empty has them, but for one
-/// without any that ReFS can keep, and nothing tells of one with a label.
+/// The refusal of a file whose list can have audit entries. One that looks empty has entries that
+/// aren't shown, but for one without any that ReFS can keep, and nothing tells of audit entries beside
+/// a label.
 fn may_be_audited(security: &Security) -> io::Error {
-    if security.has_labels() {
-        io::Error::other(
-            "the old one has an integrity label, a resource attribute or a central policy, and then \
-             Windows doesn't tell without a privilege whether it has audit entries too, which a new \
-             file can't keep, so the old one stays",
-        )
+    io::Error::other(if security.has_labels() {
+        "the old one has an integrity label, a resource attribute or a central policy, and then \
+         Windows doesn't tell without a privilege whether it has audit entries too, which a new file \
+         can't keep, so the old one stays"
     } else {
-        not_kept(
-            "audit entries",
-            io::Error::other("reading them takes a privilege"),
-        )
-    }
+        "the old one has a SACL whose entries Windows doesn't show without a privilege, such as audit \
+         entries, an access filter or a process trust label, and a new file can't keep them, so the \
+         old one stays"
+    })
 }
 
 fn check_is_file(found: &fs::Metadata) -> io::Result<()> {
@@ -568,9 +575,20 @@ mod tests {
     use super::*;
     use crate::publish::{DENIED_TRIES, Folder as Output, temporary_name};
 
+    fn assert_not_created(message: &str) {
+        let start = "Windows denies a new file with the owner and the access list of the old one";
+        let end = "so the old one stays. Extract into another folder";
+        assert!(
+            message.starts_with(start) && message.ends_with(end),
+            "{message}"
+        );
+    }
+
     thread_local! {
         /// What each temporary file of this test was created with.
         static CREATED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// How many of the next temporary files are denied.
+        static DENIALS: Cell<u32> = const { Cell::new(0) };
         /// The call that is to fail once in this test, and with which error.
         static FAILURE: Cell<Option<(&'static str, i32)>> = const { Cell::new(None) };
     }
@@ -594,11 +612,13 @@ mod tests {
         }
     }
 
-    /// Puts the denial that a test asks for in place of the creation of a file.
-    pub(super) fn deny_if_asked(path: &Path, created: &mut io::Result<File>) {
-        if fail_if_asked("descriptor", Ok(())).is_err() {
-            *created = Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED));
-            fs::remove_file(path).unwrap();
+    /// Denies a creation as Windows does, while a test asks for that.
+    pub(super) fn deny_if_asked() -> io::Result<()> {
+        let left = DENIALS.get();
+        DENIALS.set(left.saturating_sub(1));
+        match left {
+            0 => Ok(()),
+            _ => Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED)),
         }
     }
 
@@ -1258,53 +1278,68 @@ mod tests {
             let list = format!("access [(0 0 40000 {own})");
             assert_eq!(*second, first.replacen("access [", &list, 1), "{name}");
         }
+        // A first file that can't be removed ends it, since each other name would leave one more.
+        FAILURE.set(Some(("discard", ERROR_ACCESS_DENIED)));
+        let message = error(scratch.publish("own", "newer"));
+        assert!(message.contains(ACCESS), "{message}");
+        assert_eq!((CREATED.take().len(), text_of(&own)), (1, "new".into()));
+        assert_eq!(names(&scratch.out), ["own", "protected"]);
+    }
 
-        // Of the folder, which gives it to each file and takes no descriptor for a new one. A file
-        // with just what the folder gives is replaced, and one with more is left.
+    /// The folder takes no file with a descriptor, and one without it isn't made, also where it would
+    /// have the list of the old one.
+    #[test]
+    fn a_file_in_a_folder_that_keeps_owners_from_changing_lists_is_refused() {
+        let scratch = Scratch::new("owners");
         let other = scratch.old("other");
         restrict(&other);
-        deny(&scratch.out, "(OI)(CI)(WDAC)");
-        let inherited = scratch.old("inherited");
+        icacls(&scratch.out, &["/grant"], &["*S-1-3-4:(OI)(CI)M"]);
+        icacls(&scratch.out, &["/deny"], &["*S-1-1-0:(OI)(CI)(WDAC)"]);
+        scratch.publish("inherited", "old").unwrap();
+        let inherited = scratch.out.join("inherited");
         let before = [&inherited, &other].map(|path| security_at(path));
-        scratch.publish("inherited", "new").unwrap();
-        let message = error(scratch.publish("other", "new"));
-        assert!(message.contains(ACCESS), "{message}");
+        CREATED.take();
+        for name in ["inherited", "other"] {
+            let message = error(scratch.publish(name, "new"));
+            assert_not_created(&message);
+        }
+        assert_eq!(CREATED.take(), [""; 0]);
         assert_eq!([&inherited, &other].map(|path| security_at(path)), before);
-        assert_eq!([text_of(&inherited), text_of(&other)], ["new", "old"]);
-        assert_eq!(
-            names(&scratch.out),
-            ["inherited", "other", "own", "protected"]
-        );
+        assert_eq!([text_of(&inherited), text_of(&other)], ["old", "old"]);
+        assert_eq!(names(&scratch.out), ["inherited", "other"]);
     }
 
     #[test]
-    fn a_file_that_gets_the_list_of_the_folder_is_never_given_another() {
-        let scratch = Scratch::new("folder-list");
-        let old = scratch.old("old");
-        restrict(&old);
-        let security = security_at(&old);
-        let make = |name: &str| create_temporary(&scratch.out.join(name), Some(&security), 0);
-        let told = |file: &File| win_security::security(file).unwrap().unwrap();
-        // A new file with a descriptor has a handle that can give it a list.
-        let file = make("described").unwrap();
-        give_access(&file, &security).unwrap();
-        assert!(told(&file).is_same_access(&security));
-
-        FAILURE.set(Some(("descriptor", ERROR_ACCESS_DENIED)));
-        let file = make("plain").unwrap();
-        let given = told(&file);
-        assert!(!given.is_same_access(&security), "{given:?}");
-        let denied = give_access(&file, &security).unwrap_err();
-        assert!(is_denied(&denied), "{denied}");
-        assert_eq!(told(&file), given);
-        drop(file);
-
-        // So it is dropped for another one, which has the list of the old file from its creation.
-        CREATED.take();
-        FAILURE.set(Some(("descriptor", ERROR_ACCESS_DENIED)));
-        scratch.publish("old", "new").unwrap();
-        assert_eq!(CREATED.take().len(), 2);
-        assert_eq!((text_of(&old), security_at(&old)), ("new".into(), security));
+    fn every_file_for_the_place_of_an_old_one_has_its_list_from_its_creation() {
+        let scratch = Scratch::new("born");
+        scratch.old("of the folder");
+        restrict(&scratch.old("its own"));
+        for name in ["of the folder", "its own"] {
+            let old = scratch.out.join(name);
+            let before = security_at(&old);
+            // The same entries, and nothing of the folder.
+            let born = create_new(&scratch.out.join("born"), Some(&before), 0).unwrap();
+            let entries = format!("{:?}", security(&born).unwrap());
+            discard(&born).unwrap();
+            drop(born);
+            // Two denials are as for a name whose file was just being removed.
+            for denied in [0, DENIED_TRIES - 1] {
+                CREATED.take();
+                DENIALS.set(denied);
+                scratch.publish(name, "new").unwrap();
+                assert_eq!(CREATED.take(), [entries.as_str()], "{name}");
+                assert_eq!(
+                    (text_of(&old), security_at(&old)),
+                    ("new".into(), before.clone())
+                );
+            }
+            DENIALS.set(DENIED_TRIES);
+            let message = error(scratch.publish(name, "newer"));
+            assert_not_created(&message);
+            assert_eq!((DENIALS.get(), CREATED.take()), (0, Vec::new()), "{name}");
+            assert_eq!((text_of(&old), security_at(&old)), ("new".into(), before));
+        }
+        assert_eq!(names(&scratch.out), ["its own", "of the folder"]);
     }
 
     #[test]
@@ -1335,28 +1370,6 @@ mod tests {
         });
         assert!(is_denied(&done.unwrap_err()));
         assert_eq!(tried.get(), DENIED_TRIES);
-    }
-
-    /// The new file gets the audit entries of the folder, which the old one lacks, and its list can't be
-    /// changed.
-    #[test]
-    fn a_folder_that_denies_changing_lists_and_has_its_files_audited_takes_the_new_file() {
-        if !accounts::are_allowed() {
-            return;
-        }
-        let scratch = Scratch::new("denied-audit");
-        audit("Folder", &scratch.out, FOLDER_AUDIT);
-        icacls(&scratch.out, &["/grant"], &["*S-1-3-4:(OI)(CI)F"]);
-        icacls(&scratch.out, &["/deny"], &["*S-1-1-0:(OI)(CI)(WDAC)"]);
-        let old = scratch.old("old");
-        audit("File", &old, "S:P");
-        assert!(!audited(&old).contains("(AU;"), "{}", audited(&old));
-        let before = sddl(&old);
-        scratch.publish("old", "new").unwrap();
-        assert_eq!(text_of(&old), "new");
-        assert!(audited(&old).contains("(AU;ID"), "{}", audited(&old));
-        assert_eq!(sddl(&old), before);
-        assert_eq!(names(&scratch.out), ["old"]);
     }
 
     #[test]
@@ -1424,7 +1437,7 @@ mod tests {
             let expected = if name.ends_with("label") {
                 "the old one has an integrity label, a resource attribute or a central policy"
             } else {
-                "a new file can't keep the audit entries of the old one"
+                "the old one has a SACL whose entries Windows doesn't show without a privilege"
             };
             let is_told = matches!(&done, Err(error) if error.to_string().starts_with(expected));
             if !is_told || after != before || text_of(&old) != "old" {
@@ -1439,7 +1452,7 @@ mod tests {
             scratch.publish("user", "new")
         });
         let message = error(done.unwrap());
-        assert!(message.contains("the audit entries"), "{message}");
+        assert!(message.contains("such as audit entries"), "{message}");
         assert_eq!(text_of(&scratch.out.join("user")), "old");
 
         // A file that has none is replaced, and gets the ones of the folder, as a new one does.
@@ -1668,7 +1681,8 @@ mod tests {
     fn a_file_system_that_takes_no_access_list_is_decided_by_what_the_file_has() {
         let scratch = Scratch::new("no-list");
         let old = scratch.old("old");
-        for (code, is_replaced) in [(1, true), (50, true), (5, false), (87, false)] {
+        // A second file is tried where the handle of the first one isn't let give the list.
+        for (code, is_replaced) in [(1, true), (50, true), (5, true), (87, false)] {
             fs::write(&old, "old").unwrap();
             FAILURE.set(Some(("list", code)));
             let done = scratch.publish("old", "new");
