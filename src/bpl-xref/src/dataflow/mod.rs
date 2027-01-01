@@ -730,10 +730,12 @@ fn lists(
         *first = total;
         total += list.count;
     }
-    // A long list says nothing of how large the flow is.
-    let copied = u64::from(total);
-    let copied = meter.budget.charge_work(copied, WorkKind::Dataflow);
-    copied.map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+    // Each list is copied once, and read once for each call ([`FirstDwords::note`]). A long one says
+    // nothing of how large the flow is.
+    let read: u64 = summaries.iter().map(|one| u64::from(one.may.count)).sum();
+    let work = u64::from(total) + read;
+    let paid = meter.budget.charge_work(work, WorkKind::Dataflow);
+    paid.map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
     hold(
         meter,
         total as usize * size_of::<MayWrite>() + changed_bytes(summaries),
@@ -792,6 +794,7 @@ fn program(
         let ops = &mut program.ops;
         let first_dwords = &mut program.first_dwords;
         let (sites, summaries) = (&mut program.sites, &program.summaries);
+        let writes = &program.writes;
         first_dwords.enter();
         let walk =
             meter
@@ -801,7 +804,7 @@ fn program(
                     let op = transfer::lower(instruction, || {
                         summary_index(flow, base, instruction.address)
                     });
-                    first_dwords.note(ops.len() as u32, &op, summaries);
+                    first_dwords.note(ops.len() as u32, &op, summaries, writes);
                     first_dwords.note_test(ops.len() as u32, &op, instruction);
                     ops.push(op);
                     sites.push(site_of(base, instruction.address));

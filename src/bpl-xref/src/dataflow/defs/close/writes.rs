@@ -46,7 +46,7 @@ use super::{
 use crate::cfg::search_work;
 use crate::dataflow::domain::{EAX, EBP, ECX, EDX, ESP, GPRS};
 use crate::dataflow::solve::Meter;
-use crate::dataflow::{CallSummary, FlowMeter, Put, Received, Stop, left};
+use crate::dataflow::{CallSummary, FlowMeter, MayWrite, Put, Received, Stop, left};
 use crate::semantics::ops::{Also, View};
 use crate::sorting::{sort_by_key, sort_held};
 use crate::x86::Instruction;
@@ -165,8 +165,15 @@ impl FirstDwords {
         self.near.note_test(at, op, instruction);
     }
 
-    pub(crate) fn note(&mut self, at: u32, op: &Op, summaries: &[CallSummary]) {
-        self.near.note(op, summaries);
+    /// Notes `op`, the one at `at`, where `writes` has what the routines called may write.
+    pub(crate) fn note(
+        &mut self,
+        at: u32,
+        op: &Op,
+        summaries: &[CallSummary],
+        writes: &[MayWrite],
+    ) {
+        self.near.note(op, summaries, writes);
         if let &Op::Call { summary } = op
             && let Some(summary) = summaries.get(summary as usize)
         {

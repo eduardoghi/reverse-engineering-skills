@@ -509,11 +509,11 @@ fn another_object_in_a_place_of_the_frame_keeps_the_answer() {
     let level = |other: &'static [u8]| {
         let made = method(|cells| {
             // push ebp; mov ebp, esp; push ebx; push esi; push ecx; mov ebx, eax; a new object;
-            // mov esi, eax; call; mov [ebp-12], ebx; mov eax, [ebp-12]; mov dword [eax], 0;
+            // mov esi, eax; a call that writes nothing; mov [ebp-12], ebx; mov eax, [ebp-12]; mov dword [eax], 0;
             // `other`; mov eax, [ebp-12]
             let first = Bytes(&[0x55, 0x8b, 0xec, 0x53, 0x56, 0x51, 0x8b, 0xd8]);
             let new = [Address(EAX_CELL, cells.square), Call(cells.create)];
-            let keep = [Bytes(&[0x8b, 0xf0]), Call(cells.start)];
+            let keep = [Bytes(&[0x8b, 0xf0]), Call(cells.cast)];
             let load = Bytes(&[0x89, 0x5d, 0xf4, 0x8b, 0x45, 0xf4]);
             let read = [Bytes(other), Bytes(&[0x8b, 0x45, 0xf4]), TABLE, BY_EDX];
             let last = [Bytes(&[0x59, 0x5e, 0x5b, 0x5d]), RET];

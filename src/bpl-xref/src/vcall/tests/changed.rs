@@ -122,6 +122,45 @@ fn a_table_that_a_routine_writes_denies_the_class_of_the_object() {
         let put = [Bytes(&[0xc7]), Address(2, cells.vmts[2])];
         [before, with_return(&put), last()]
     });
+    // What a body leaves for certain is told by one of the two, and what it may write by both.
+    let by_both = |cells: &Cells, table: usize, object: u8, other: u8| {
+        // mov edx, eax; mov eax, ecx, or mov edx, ecx
+        let before = match object {
+            0 => Bytes(&[0x8b, 0xd1]),
+            _ => Bytes(&[0x8b, 0xd0, 0x8b, 0xc1]),
+        };
+        // mov dword [other+8], 5; mov dword [other+12], 6; mov dword [object], address
+        let apart = vec![
+            0xc7,
+            0x40 | other,
+            8,
+            5,
+            0,
+            0,
+            0,
+            0xc7,
+            0x40 | other,
+            12,
+            6,
+            0,
+            0,
+            0,
+        ];
+        let put = [
+            Bytes(apart.leak()),
+            Bytes(&[0xc7]),
+            Address(object, cells.vmts[table]),
+        ];
+        [vec![SAVE, before], with_return(&put), last()]
+    };
+    for (object, other) in [(0, 2), (2, 0)] {
+        untyped("with writes in another object", &|cells| {
+            by_both(cells, 2, object, other)
+        });
+        kept("its own with writes in another", &|cells| {
+            by_both(cells, 0, object, other)
+        });
+    }
     denied("on both ways of the routine", &|cells| {
         // test edx, edx; je past the jump; jmp to the write; the write
         let ways = [Bytes(&[0x85, 0xd2, 0x74, 2, 0xeb, 0])];
@@ -145,14 +184,14 @@ fn a_table_that_a_routine_writes_denies_the_class_of_the_object() {
         let [before, routine, after] = first(cells, 2, &[]);
         [before, routine, [own, after].concat()]
     });
-    kept("on one way of the routine", &|cells| {
+    perhaps("on one way of the routine", &|cells| {
         // test edx, edx; je past the write
         let way = [Bytes(&[0x85, 0xd2, 0x74, 6])];
         let put = put_at(&[], cells.vmts[2]);
         [vec![SAVE], with_return(&[&way[..], &put].concat()), last()]
     });
     // mov [ecx], ecx
-    kept("a write after it that may be there", &|cells| {
+    perhaps("a write after it that may be there", &|cells| {
         first(cells, 2, &[Bytes(&[0x89, 0x09])])
     });
     // push ebp; mov ebp, esp; push eax; push ebx; mov ebx, eax; a call; mov eax, ebx; the call of the
@@ -197,6 +236,111 @@ fn a_table_that_a_routine_writes_denies_the_class_of_the_object() {
         let before = [vec![SAVE], put, vec![Bytes(&[0x8b, 0xc1])]].concat();
         [before, with_return(&put_at(&[], cells.vmts[0])), last()]
     });
+}
+
+/// The class also goes by what a routine only may write in the table or in the field that the
+/// function reads, and each case has a twin that writes elsewhere or puts back what was there.
+#[test]
+fn what_a_routine_may_write_in_an_object_denies_its_class() {
+    // test edx, edx, and je past the next bytes
+    let maybe = |next: u8| Bytes(vec![0x85, 0xd2, 0x74, next].leak());
+    for (at, load, other, own, classes) in [
+        (0, &[][..], 2, 0, &[0, 1][..]),
+        (8, &[FIELD][..], usize::MAX, 0, &[2]),
+    ] {
+        let answer = |routine: &dyn Fn(&Cells) -> Part| {
+            made(&|cells| {
+                let after = [&[BACK], load, &[TABLE, BY_EDX, POP]].concat();
+                [vec![SAVE], with_return(&routine(cells)), after]
+            })
+        };
+        let denied =
+            |name, routine: &dyn Fn(&Cells) -> Part| assert_perhaps_denied(name, &answer(routine));
+        let kept = |name, routine: &dyn Fn(&Cells) -> Part| {
+            assert_kept(name, classes, &answer(routine));
+        };
+        let code = |bytes: &[u8]| vec![Bytes(bytes.to_vec().leak())];
+        let value = |cells: &Cells, of: usize| match (at, of) {
+            (0, _) => cells.vmts[of],
+            (_, 0) => cells.other,
+            _ => cells.square,
+        };
+        // mov dword [eax+at], address
+        let put =
+            |cells: &Cells, of: usize| vec![Bytes(&[0xc7, 0x40]), Address(at, value(cells, of))];
+        denied("another on one path", &|cells| {
+            [vec![maybe(7)], put(cells, other)].concat()
+        });
+        kept("its own on one path", &|cells| {
+            [vec![maybe(7)], put(cells, own)].concat()
+        });
+        kept("its own after another", &|cells| {
+            [put(cells, other), put(cells, own)].concat()
+        });
+        denied("its own on one path after another", &|cells| {
+            [put(cells, other), vec![maybe(7)], put(cells, own)].concat()
+        });
+        for (name, bytes, disp) in [
+            ("or byte [eax+at], 1", &[0x80, 0x48, 0, 1][..], 2),
+            ("add dword [eax+at], 4", &[0x83, 0x40, 0, 4], 2),
+            ("not dword [eax+at]", &[0xf7, 0x50, 0], 2),
+            // and ecx, 3; mov byte [eax+ecx+at], 5
+            (
+                "an index of a few",
+                &[0x83, 0xe1, 3, 0xc6, 0x44, 0x08, 0, 5],
+                6,
+            ),
+        ] {
+            let moved = |by: u8| {
+                let mut bytes = bytes.to_vec();
+                bytes[disp] = by;
+                code(&bytes)
+            };
+            denied(name, &|_| moved(at));
+            kept(name, &|_| moved(at + 4));
+        }
+        // mov byte [eax+ecx], 5 and mov byte [edx+ecx], 5
+        denied("any index", &|_| code(&[0xc6, 0x04, 0x08, 5]));
+        kept("any index in another", &|_| code(&[0xc6, 0x04, 0x0a, 5]));
+        // mov ecx, [eax+at]; not dword [eax+at]; mov [eax+at], ecx
+        kept("what it puts back", &|_| {
+            code(&[0x8b, 0x48, at, 0xf7, 0x50, at, 0x89, 0x48, at])
+        });
+        // not dword [eax+at]; mov ecx, [eax+at]; mov [eax+at], ecx
+        denied("what it puts back changed", &|_| {
+            code(&[0xf7, 0x50, at, 0x8b, 0x48, at, 0x89, 0x48, at])
+        });
+        // push eax; mov eax, esp; the routine has mov eax, [eax]; not dword [eax+at]; pop ecx
+        let by_place = |at: u8| {
+            made(&|_| {
+                let before = vec![SAVE, Bytes(&[0x50, 0x8b, 0xc4])];
+                let routine = with_return(&code(&[0x8b, 0x00, 0xf7, 0x50, at]));
+                let after = [&[Bytes(&[0x59]), BACK], load, &[TABLE, BY_EDX, POP]].concat();
+                [before, routine, after]
+            })
+        };
+        assert_perhaps_denied("by the address of a variable", &by_place(at));
+        assert_kept("by it in another place", classes, &by_place(at + 4));
+        // push ebp; mov ebp, esp; push ebx; push eax; mov ebx, eax; push ebp; the routine has
+        // mov eax, [esp+4]; mov eax, [eax-8]; not dword [eax+at]; pop ecx; ...; pop ecx
+        let by_frame = |at: u8| {
+            made(&|_| {
+                let before = vec![Bytes(&[0x55, 0x8b, 0xec, 0x53, 0x50, 0x8b, 0xd8, 0x55])];
+                let code = code(&[0x8b, 0x44, 0x24, 4, 0x8b, 0x40, 0xf8, 0xf7, 0x50, at]);
+                let last = [TABLE, BY_EDX, Bytes(&[0x59, 0x5b, 0x5d])];
+                let after = [&[Bytes(&[0x59]), BACK], load, &last].concat();
+                [before, with_return(&code), after]
+            })
+        };
+        assert_perhaps_denied("by the frame of the function", &by_frame(at));
+        assert_kept("by it in another place", classes, &by_frame(at + 4));
+        // mov [eax+at], ecx, where a field admits what comes from outside
+        let given = answer(&|_| code(&[0x89, 0x48, at]));
+        match at {
+            0 => assert_perhaps_denied("a value that is not known", &given),
+            _ => assert_kept("a value that is not known", classes, &given),
+        }
+    }
 }
 
 /// The address of a cell with the table of a class stands for an object of the module, since that is
@@ -530,38 +674,39 @@ fn a_field_that_a_summary_leaves_out_stays_so_until_a_write() {
 }
 
 /// The states follow what a routine leaves in the frame of the function, and only a search back from
-/// a load knows what it leaves in an object. Both take the writes that every path makes, and the
-/// frame also takes the ones that some path makes.
+/// a load knows what it leaves in an object. Both take the writes that some path makes, and tell the
+/// ones that every path makes apart.
 #[test]
 fn a_routine_changes_the_same_places_of_the_frame_and_of_an_object() {
     type Routine = fn(&Cells) -> Part;
-    let cases: [(&str, [bool; 2], Routine); 6] = [
-        ("a number", [true; 2], |cells| put_at(&[8], cells.square)),
-        ("in the place before", [false; 2], |cells| {
+    // Whether it always changes the object, whether it may, and whether it may change the frame.
+    let cases: [(&str, [bool; 3], Routine); 6] = [
+        ("a number", [true; 3], |cells| put_at(&[8], cells.square)),
+        ("in the place before", [false; 3], |cells| {
             put_at(&[4], cells.square)
         }),
         // test edx, edx; je past the write
-        ("on one path", [false, true], |cells| {
+        ("on one path", [false, true, true], |cells| {
             let way = vec![Bytes(&[0x85, 0xd2, 0x74, 7])];
             [way, put_at(&[8], cells.square)].concat()
         }),
-        // mov ecx, [ecx]; mov [eax+8], ecx
-        ("before an unknown value", [false, true], |cells| {
+        // mov ecx, [ecx]; mov [eax+8], ecx. A field admits what comes from outside.
+        ("before an unknown value", [false, false, true], |cells| {
             let other = vec![Bytes(&[0x8b, 0x09, 0x89, 0x48, 8])];
             [put_at(&[8], cells.square), other].concat()
         }),
         // mov [ecx], ecx
-        ("before a write anywhere", [false, true], |cells| {
+        ("before a write anywhere", [false, true, true], |cells| {
             let other = vec![Bytes(&[0x89, 0x09])];
             [put_at(&[8], cells.square), other].concat()
         }),
         // push ecx; pop ecx
-        ("before one in its own frame", [true; 2], |cells| {
+        ("before one in its own frame", [true; 3], |cells| {
             let other = vec![Bytes(&[0x51, 0x59])];
             [put_at(&[8], cells.square), other].concat()
         }),
     ];
-    for (name, [is_changed, may_change], routine) in cases {
+    for (name, [is_changed, may_change, is_lost], routine) in cases {
         let object = made(&|cells| {
             let after = vec![BACK, FIELD, TABLE, BY_EDX, POP];
             [vec![SAVE], with_return(&routine(cells)), after]
@@ -578,10 +723,11 @@ fn a_routine_changes_the_same_places_of_the_frame_and_of_an_object() {
         // A place whose address the routine receives has no class either way, and the answer says
         // which of the two took it.
         let is_told = framed.text(false).contains("left another value");
-        assert_eq!(is_told, may_change, "{name}");
-        match is_changed {
-            true => assert_denied(name, &object),
-            false => assert_kept(name, &[2], &object),
+        assert_eq!(is_told, is_lost, "{name}");
+        match (is_changed, may_change) {
+            (true, _) => assert_denied(name, &object),
+            (false, true) => assert_perhaps_denied(name, &object),
+            (false, false) => assert_kept(name, &[2], &object),
         }
     }
 }
@@ -617,6 +763,8 @@ fn a_routine_that_has_the_object_in_the_stack_denies_its_class() {
         [[before, vec![Call(other)]].concat(), both, last]
     };
     let denied = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_denied(name, &made(parts));
+    let perhaps =
+        |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_perhaps_denied(name, &made(parts));
     let kept = |name, parts: &dyn Fn(&Cells) -> [Part; 3]| assert_kept(name, &[0, 1], &made(parts));
     denied("the table of another class", &|cells| {
         first(by(WORD, cells.vmts[2]))
@@ -692,13 +840,26 @@ fn a_routine_that_has_the_object_in_the_stack_denies_its_class() {
             vec![WORD, Bytes(&[0xc7, 0x41]), Address(4, cells.vmts[2])],
         )
     });
-    kept("on one way of the routine", &|cells| {
+    perhaps("on one way of the routine", &|cells| {
         // test edx, edx; je past the write
         let way = Bytes(&[0x85, 0xd2, 0x74, 6]);
         let put = by(WORD, cells.vmts[2]);
         leaked(cells, [&[WORD, way], &put[1..]].concat())
     });
-    kept("before a write that may be there", &|cells| {
+    let after_another = |cells: &Cells, table: usize| {
+        // the other word; mov dword [ecx+12], 5; the word; test edx, edx; je past the write
+        let other = [OTHER, Bytes(&[0xc7, 0x41, 12, 5, 0, 0, 0])];
+        let way = Bytes(&[0x85, 0xd2, 0x74, 6]);
+        let put = by(WORD, cells.vmts[table]);
+        leaked(cells, [&other[..], &[WORD, way], &put[1..]].concat())
+    };
+    perhaps("after a write by another word", &|cells| {
+        after_another(cells, 2)
+    });
+    kept("its own table after a write by another word", &|cells| {
+        after_another(cells, 0)
+    });
+    perhaps("before a write that may be there", &|cells| {
         // mov [edx], edx
         let other = vec![Bytes(&[0x89, 0x12])];
         leaked(cells, [by(WORD, cells.vmts[2]), other].concat())
@@ -1226,7 +1387,8 @@ fn the_work_of_many_readers_of_a_block_grows_as_they_do() {
                 (answers.unwrap(), budget.used().work)
             };
             let (mut answers, work) = run(&sites);
-            assert!(answers.iter().all(|seen| seen.level == level), "{name}");
+            let other = answers.iter().find(|seen| seen.level != level);
+            assert_eq!(other, None, "{name}");
             answers.reverse();
             let turned: Vec<_> = sites.iter().rev().copied().collect();
             assert_eq!(run(&turned).0, answers, "{name}");

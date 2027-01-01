@@ -14,7 +14,7 @@
 use super::domain::{ESP, Kind, Value};
 use super::effects::{CallSummary, StackDelta};
 use super::hypotheses::HypothesisSet;
-use super::left::{self, DWORD, Left, MOST_LEFT, Reached, Received, SHARED};
+use super::left::{self, DWORD, MOST_LEFT, Reached, Received, SHARED};
 use super::solve::JOIN_WORK;
 use super::state::{Keys, State};
 use super::{Exhaustion, Gpr};
@@ -423,68 +423,56 @@ impl From<Received> for Base {
     }
 }
 
-/// The writes of `left`, of a routine that is called at `site`. A place where the paths leave
-/// different things has one of them for each.
-pub(crate) fn of_left(left: &Left, site: u32) -> impl Iterator<Item = MayWrite> + '_ {
-    left.writes().iter().flat_map(move |write| {
-        let value = match write.value {
-            Some(left::Put::Number(number)) => Put::Number(number),
-            Some(left::Put::Received(from, disp)) => Put::Received(from.into(), disp),
-            None => Put::Unknown,
-        };
-        let one = MayWrite {
-            base: left.base().into(),
-            via: None,
-            disp: write.disp,
-            extent: Extent::Bytes(write.size),
-            value,
-            always: !write.or_other,
-            image: 0,
-            site,
-        };
-        let other = MayWrite {
-            value: Put::Unknown,
-            ..one
-        };
-        [Some(one), write.or_other.then_some(other)]
-            .into_iter()
-            .flatten()
+/// The writes of `list`, of a routine that is called at `site`, by what the caller has before the
+/// call. The frame of the caller is by its ESP.
+pub(crate) fn at_call(list: &[MayWrite], site: u32) -> impl Iterator<Item = MayWrite> {
+    list.iter().map(move |one| {
+        let mut one = MayWrite { site, ..*one };
+        if one.base == Base::Frame {
+            one.base = Base::Register(ESP);
+            // The call puts the return address.
+            let from = one.via.as_mut().unwrap_or(&mut one.disp);
+            *from = from.saturating_sub(4);
+        }
+        one
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dataflow::{EAX, EDX, Write};
+    use crate::dataflow::EAX;
 
     #[test]
-    fn what_a_routine_leaves_for_certain_is_what_it_may_write() {
-        let write = |disp, value, or_other| Write {
+    fn a_call_has_the_writes_of_its_routine_by_its_own_stack() {
+        let write = |base, via, disp| MayWrite {
+            base,
+            via,
             disp,
-            size: 4,
-            value,
-            or_other,
+            extent: Extent::Bytes(DWORD),
+            value: Put::Unknown,
+            always: true,
+            image: 0,
+            site: 0x10,
         };
-        let number = Some(left::Put::Number(7));
-        let received = Some(left::Put::Received(Received::Register(EDX), 0));
-        let all = [
-            write(0, number, false),
-            write(4, received, true),
-            write(8, None, false),
+        let list = [
+            write(Base::Register(EAX), None, 8),
+            write(Base::Argument(4), Some(8), 12),
+            write(Base::Frame, None, 8),
+            write(Base::Frame, Some(8), 12),
         ];
-        let left = Left::of(Received::Register(EAX), &all, false);
-        let found: Vec<_> = of_left(&left, 0x1000)
-            .map(|one| (one.disp, one.value, one.always))
+        let found: Vec<_> = at_call(&list, 0x1000)
+            .map(|one| (one.base, one.via, one.disp, one.site))
             .collect();
+        let stack = Base::Register(ESP);
         assert_eq!(
             found,
             [
-                (0, Put::Number(7), true),
-                (4, Put::Received(Base::Register(EDX), 0), false),
-                (4, Put::Unknown, false),
-                (8, Put::Unknown, true),
+                (Base::Register(EAX), None, 8, 0x1000),
+                (Base::Argument(4), Some(8), 12, 0x1000),
+                (stack, None, 4, 0x1000),
+                (stack, Some(4), 12, 0x1000),
             ]
         );
-        assert!(of_left(&left, 0x1000).all(|one| one.base == Base::Register(EAX)));
     }
 }

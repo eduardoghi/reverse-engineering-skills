@@ -436,7 +436,8 @@ impl Near {
         self.tests.note(at, op, instruction);
     }
 
-    pub(super) fn note(&mut self, op: &Op, summaries: &[CallSummary]) {
+    /// Notes `op`, where `writes` has what the routines called may write.
+    pub(super) fn note(&mut self, op: &Op, summaries: &[CallSummary], writes: &[MayWrite]) {
         let mut written = op.written();
         while written != 0 && !self.numbers {
             let reg = written.trailing_zeros() as Gpr;
@@ -445,7 +446,7 @@ impl Near {
         }
         if let &Op::Call { summary } = op {
             if let Some(summary) = summaries.get(summary as usize) {
-                for write in may::of_left(&summary.left, 0) {
+                for write in may::at_call(summary.may.of(writes), 0) {
                     self.take(&write);
                 }
             }
@@ -710,6 +711,28 @@ fn calculated_from(op: &Op) -> u8 {
     }
 }
 
+/// A word that a call gives to its routine, as the states tell it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Word {
+    value: Value,
+    /// Its place by EBP, when both are of the frame of the function.
+    place: Option<i32>,
+}
+
+impl Word {
+    fn none() -> Self {
+        Self {
+            value: Value::top(HypothesisSet::EMPTY),
+            place: None,
+        }
+    }
+}
+
+/// Whether the address of `write` is in a word that the function gives to the routine.
+fn by_word(write: &MayWrite) -> bool {
+    write.via.is_some() || matches!(write.base, Base::Argument(_))
+}
+
 /// What a state says of a register or of what is at the top of the stack.
 #[derive(Clone, Copy)]
 enum Told {
@@ -842,14 +865,18 @@ impl Read<'_> {
             }
             let ops = self.program.ops(block);
             meter.charge(ops.len() as u64)?;
+            self.list_words(at, closing, meter)?;
+            let all = std::mem::take(&mut closing.words);
+            let mut word = 0;
             let mut framed = matches!(state.reg(EBP).kind(), Kind::Entry { reg: ESP, .. });
             for (index, op) in ops.iter().enumerate() {
                 let id = block.first_op as usize + index;
                 let site = self.program.sites[id];
                 let mut writes = [None; 2];
-                let mut left = None;
+                let called = self.called(op);
+                meter.charge(called.len() as u64)?;
                 match op {
-                    Op::Call { summary } => left = self.program.summaries.get(*summary as usize),
+                    Op::Call { .. } => {}
                     _ => {
                         writes = own_writes(op, [None; 2], None, site);
                         let is_open = matches!(
@@ -865,12 +892,13 @@ impl Read<'_> {
                         }
                     }
                 }
-                let left = left.map(|summary| may::of_left(&summary.left, site));
                 for write in writes
                     .into_iter()
                     .flatten()
-                    .chain(left.into_iter().flatten())
+                    .chain(may::at_call(called, site))
                 {
+                    let given = all.get(word).filter(|_| by_word(&write));
+                    word += usize::from(given.is_some());
                     let is_near = match (write.base, write.extent) {
                         (Base::Register(ESP), _) => self.moves_stack(),
                         (Base::Register(EBP), _) if framed => false,
@@ -884,7 +912,7 @@ impl Read<'_> {
                         }
                         _ => true,
                     };
-                    if is_near && let Some(store) = self.store(id, write, closing, meter)? {
+                    if is_near && let Some(store) = self.store(id, write, given, closing, meter)? {
                         let budget = meter.budget.parent_mut();
                         budget.push(&mut reaches.stores, store)?;
                     }
@@ -893,6 +921,7 @@ impl Read<'_> {
                     framed = false;
                 }
             }
+            closing.words = all;
         }
         self.list_tests(reaches, closing, meter)
     }
@@ -967,7 +996,7 @@ impl Read<'_> {
                 image: 0,
                 site: self.program.sites[op],
             };
-            if let Some(store) = self.store(at, write, closing, meter)? {
+            if let Some(store) = self.store(at, write, None, closing, meter)? {
                 let store = Store {
                     to: Some(to.target),
                     ..store
@@ -1025,11 +1054,12 @@ impl Read<'_> {
     }
 
     /// `write`, of the operation `op`, with the names of its place, `None` when it is in the frame
-    /// of the function.
+    /// of the function. `words` has what the function gives for it ([`Read::list_words`]).
     fn store(
         &self,
         op: usize,
         write: MayWrite,
+        words: Option<&[Word; 2]>,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Option<Store>, Stop> {
@@ -1048,18 +1078,23 @@ impl Read<'_> {
                 from = self.held_before(op, reg, closing, meter)?;
                 self.names_of(&from.reached, &mut { FOLLOWED }, closing, meter)?
             }
-            Base::Argument(at) => {
-                let told = Told::Stack(self.past_stack(op, at));
-                match self.told(op, told, meter)? {
-                    Some(value) => self.names_told(value, &mut { FOLLOWED }, closing, meter)?,
-                    None => return Ok(None),
-                }
-            }
+            Base::Argument(_) => match words {
+                Some([base, _]) => self.names_held(op, base, closing, meter)?,
+                None => return Ok(None),
+            },
             // The places of the frame and the record are not in an object of the list.
             Base::Frame | Base::Record => return Ok(None),
         };
         if let Some(via) = write.via {
-            names = names.loaded(via, Root::Site(self.site_of(op, EAX)));
+            // What a place of the frame has is what was put there.
+            let held = match words {
+                Some([_, held]) => self.names_held(op, held, closing, meter)?,
+                None => Names::NONE,
+            };
+            names = match held.count {
+                0 => names.loaded(via, Root::Site(self.site_of(op, EAX))),
+                _ => held,
+            };
             from = From {
                 reached: UNTOLD,
                 held: None,
@@ -1176,7 +1211,7 @@ impl Read<'_> {
             if !is_whole || write.base == Base::Register(ESP) {
                 continue;
             }
-            let Some(store) = self.store(op, write, closing, meter)? else {
+            let Some(store) = self.store(op, write, None, closing, meter)? else {
                 continue;
             };
             let Some(name) = store.names.single().filter(|name| name.is_fixed()) else {
@@ -1320,14 +1355,119 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
-        let mut names = own;
         let Some((EBP, disp)) = of_frame(&self.program.ops[op]).and_then(|mem| based(&mem)) else {
-            return Ok(names);
+            return Ok(own);
         };
         let is_lost = matches!(self.finds(op, closing, meter)?, Some(Finds::Lost(_)));
-        if !is_lost {
-            return Ok(names);
+        match is_lost {
+            true => self.names_put(op, disp, own, fuel, closing, meter),
+            false => Ok(own),
         }
+    }
+
+    /// The names of what `word`, which the call `op` reads, has there, or of all that the function
+    /// stores in its place when the states have lost it.
+    fn names_held(
+        &self,
+        op: usize,
+        word: &Word,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Names, Stop> {
+        let fuel = &mut { FOLLOWED };
+        match (word.value.kind(), word.place) {
+            (Kind::Top | Kind::TopF, Some(disp)) => {
+                self.names_put(op, disp, Names::NONE, fuel, closing, meter)
+            }
+            _ => self.names_told(word.value, fuel, closing, meter),
+        }
+    }
+
+    /// Lists in `closing` the words that the calls of the block at `at` give to the routines whose
+    /// lists write by them, in the order of the writes. The block is read once for all of them, to
+    /// the last of these calls.
+    fn list_words(
+        &self,
+        at: usize,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        closing.words.clear();
+        let block = &self.program.blocks[at];
+        // Here, for the count and for the words.
+        let listed = |op: &Op| self.called(op).len() as u64;
+        let listed: u64 = self.program.ops(block).iter().map(listed).sum();
+        meter.charge(block.ops as u64 + 2 * listed)?;
+        let (mut count, mut steps) = (0, 0);
+        for (at, op) in self.program.ops(block).iter().enumerate() {
+            let of_op = self.called(op).iter().filter(|one| by_word(one)).count();
+            if of_op != 0 {
+                (count, steps) = (count + of_op, at + 1);
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let parent = meter.budget.parent_mut();
+        parent.allocate(&mut closing.words, count)?;
+        let words = &mut closing.words;
+        self.each_state(at, steps, meter, |index, state, cx| {
+            let of_frame = |reg| match state.reg(reg).kind() {
+                Kind::Entry { reg: ESP, delta } => Some(delta),
+                _ => None,
+            };
+            let (esp, ebp) = (of_frame(ESP), of_frame(EBP));
+            let site = self.program.sites[index];
+            let called = self.called(&self.program.ops[index]);
+            for write in may::at_call(called, site).filter(by_word) {
+                // The word at this distance from ESP.
+                let word = |at: i32, cx: &mut Cx<'_>| {
+                    let value = transfer::load(state, Mem::stack(at, 4), site, cx)?;
+                    let place = esp
+                        .zip(ebp)
+                        .map(|(esp, ebp)| esp.wrapping_add(at).wrapping_sub(ebp));
+                    Ok::<_, Exhaustion>(Word { value, place })
+                };
+                let base = match write.base {
+                    Base::Argument(at) => word(at.wrapping_sub(4), cx)?,
+                    Base::Register(reg) => Word {
+                        value: state.reg(reg),
+                        place: None,
+                    },
+                    _ => Word::none(),
+                };
+                let held = match (write.via, base.value.kind(), esp) {
+                    (Some(via), Kind::Entry { reg: ESP, delta }, Some(esp)) => {
+                        word(delta.wrapping_add(via).wrapping_sub(esp), cx)?
+                    }
+                    _ => Word::none(),
+                };
+                words.push([base, held]);
+            }
+            Ok(())
+        })
+    }
+
+    /// What the routine that `op` calls may write.
+    fn called(&self, op: &Op) -> &[MayWrite] {
+        let &Op::Call { summary } = op else {
+            return &[];
+        };
+        let summary = self.program.summaries.get(summary as usize);
+        summary.map_or(&[], |summary| summary.may.of(&self.program.writes))
+    }
+
+    /// The names of what the function stores at `disp` of EBP and may be there before `op`, and
+    /// `names`.
+    fn names_put(
+        &self,
+        op: usize,
+        disp: i32,
+        mut names: Names,
+        fuel: &mut u32,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Names, Stop> {
         if closing.slots.is_none() {
             closing.slots = Some((self.list_slots(meter)?, self.list_loops(meter)?));
         }

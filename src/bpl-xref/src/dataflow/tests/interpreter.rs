@@ -438,9 +438,12 @@ pub(super) fn build(
                 calls += 1;
                 calls - 1
             });
-            program
-                .first_dwords
-                .note(program.ops.len() as u32, &op, &program.summaries);
+            program.first_dwords.note(
+                program.ops.len() as u32,
+                &op,
+                &program.summaries,
+                &program.writes,
+            );
             program.ops.push(op);
             program
                 .sites

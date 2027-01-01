@@ -316,6 +316,9 @@ pub(crate) struct Closing {
     /// The stores of a whole register in the frame by EBP, by the displacement and the operation,
     /// and the loops of the function, once a name asks for them.
     slots: Option<Slots>,
+    /// What the calls of a block give for the writes of their routines, the base and what is loaded
+    /// from there.
+    words: Vec<[reached::Word; 2]>,
     /// What some path may leave in the places that the list reads.
     pub(crate) reached: Vec<Reached>,
     /// The tables that the function writes at fixed addresses, by the address, when it may put one
@@ -368,6 +371,7 @@ impl Closing {
         self.reached.clear();
         self.objects.clear();
         self.slots = None;
+        self.words.clear();
         self.counts.forget();
         budget.allocate(&mut self.seen, words)?;
         budget.allocate(&mut self.parts, program.blocks.len())?;

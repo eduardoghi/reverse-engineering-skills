@@ -946,13 +946,9 @@ of that address may have changed its table.
 These writes of a routine are not seen, and the class stays under `known-addresses`, or
 `published-field` for a field:
 
-- one by another register, one on some paths only, and one of two tables by the path;
-- one that fills a field with a write wider than a dword;
-- one through a copy of a place that the dataflow lost;
-- one of an object that the routine gets from a variable of the module;
-- one through the address of a variable that the routine receives, or through the frame of the
-  function that a nested routine receives, when the function then reads by a register. Compilers
-  make these two. When the function reads the variable again, the object has no class.
+- one of a routine that it calls itself;
+- one by an address that it calculates, but for an index added to what it received;
+- one of an object that the routine gets from a variable of the module.
 
 One path is enough to take a class away. `Trace::reached` has what some path through the code may
 leave in the first dword of each object of the list, and in each field that it loads, and the class
@@ -978,6 +974,13 @@ The exception is an object that the file has at a fixed address, or a field of o
 function writes over its table that of another class, or puts in its field what that cannot have,
 the object of the answer may be that one, unless the file has there one of a class that it cannot
 be.
+
+The writes of a routine that the function calls are the ones of its list (see Call effects), by what
+the function passes to it, and the step says the address of the call. An object may also be in a
+variable whose address the routine receives, or in the frame of the function, which a nested routine
+receives. It is then what the function has there, or all that it puts there when the dataflow lost
+the place. A write ends the path when every path of the routine makes it and no other of the list
+may be over it.
 
 The path goes back from the read and ends at a write that is certain to be in the place and of the
 whole dword, whatever it leaves there. A call, a jump and a write at a place that is not known end
@@ -3243,8 +3246,9 @@ interface of the files, so such a call has candidates and no target.
   class that has the slot, and `conflicts` says where the write is when it is certain. It is a
   `candidate` too when only one path may leave there something that is not known to be such a table,
   or something in a field that its declared class does not admit, and then a step says which
-  instruction does. Of the writes of a routine that the function calls, only a number that it leaves
-  for certain in what it receives in EAX, EDX or the stack is seen.
+  instruction does. What a routine that the function calls may write in what it receives counts too,
+  but not what the ones that it calls itself may. Only a number that it leaves on every path, in what
+  it receives in EAX, EDX or the stack, is certain.
 - The class that a routine declares for what it receives is taken from the routine, and no caller is
   asked whether it passes another one. A test of the table before the call can take the class away
   (Objects of a function), but the classes that it excludes are still in the answer.

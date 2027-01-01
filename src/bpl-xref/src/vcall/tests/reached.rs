@@ -436,9 +436,10 @@ fn what_is_written_before_the_object_is_made_is_in_another_one() {
     assert_eq!([true, false].map(turns), ["conditional", "candidate"]);
 }
 
-/// A routine that leaves eight bytes that are not known can have put an object in the field.
+/// A routine that leaves a part of the field, or the field as a part of something wider, puts no object
+/// there.
 #[test]
-fn a_part_of_what_a_routine_leaves_can_be_the_object() {
+fn a_part_of_what_a_routine_leaves_is_no_object() {
     let made = |routine: &'static [u8]| {
         super::changed::made(&|_| {
             // push ebx; mov ebx, eax; the call; mov eax, ebx; mov eax, [eax+8]; the other call
@@ -448,7 +449,7 @@ fn a_part_of_what_a_routine_leaves_can_be_the_object() {
     };
     let level = |routine| made(routine).answer(&VcallOptions::default()).level;
     // fistp qword [eax+4], or mov byte [eax+9], 5; ret
-    assert_eq!(level(&[0xdf, 0x78, 4, 0xc3]), "conditional");
+    assert_eq!(level(&[0xdf, 0x78, 4, 0xc3]), "candidate");
     assert_eq!(level(&[0xc6, 0x40, 9, 5, 0xc3]), "candidate");
 }
 
