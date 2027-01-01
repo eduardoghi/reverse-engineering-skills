@@ -54,7 +54,8 @@ which is too slow for large installers in plain Python.
 
 Everything in an installer is treated as untrusted. Strings are escaped before
 printing, destinations are checked against DIR, and extracted files are published
-by replacement. Metadata and engine blocks share a 256 MiB decoded size limit.
+by replacement. A file inside more than 256 folders, one inside the other, isn't
+written. Metadata and engine blocks share a 256 MiB decoded size limit.
 """
 import argparse
 import bz2
@@ -95,6 +96,9 @@ FILTER_BLOCK = 0x10000  # has to match the buffer Setup decompresses with
 # limit would break them, and one over MAX_DICTIONARY fails with a data error.
 MAX_BLOCK = 1 << 28
 MAX_DICTIONARY = 1 << 31
+# Folders of a destination, one inside the other. Windows takes longer to create each one the deeper it is, so the time
+# would grow with the square of their number.
+MAX_FOLDERS = 256
 # Entries become objects of some hundred bytes each, so the tables that are kept have a limit. Checking the others
 # takes time as well, so all of them together have one too.
 MAX_ENTRIES = 1 << 20
@@ -1030,32 +1034,6 @@ def temporary_output(directory):
             os.remove(partial)
 
 
-def make_folders(folder):
-    """os.makedirs with exist_ok, without a call inside another for each folder that is missing, since a destination
-    can have more of them than Python allows calls."""
-    missing = []
-    while True:
-        try:
-            os.mkdir(folder)
-            break
-        except FileNotFoundError:
-            parent = os.path.dirname(folder)
-            if parent == folder:
-                raise
-            missing.append(folder)
-            folder = parent
-        except OSError:
-            if not os.path.isdir(folder):
-                raise
-            break
-    for folder in reversed(missing):
-        try:
-            os.mkdir(folder)
-        except OSError:
-            if not os.path.isdir(folder):
-                raise
-
-
 def write_copy(source, target):
     with temporary_output(os.path.dirname(target)) as (descriptor, partial):
         with os.fdopen(descriptor, "wb") as output, open(source, "rb") as data:
@@ -1099,7 +1077,9 @@ def extract_location(stream, location, directory, targets, unchecked):
         os.chmod(partial, 0o644)
         for target in targets:
             try:
-                make_folders(os.path.dirname(target))
+                if os.path.relpath(target, directory).count(os.sep) > MAX_FOLDERS:
+                    raise OSError(errno.ENAMETOOLONG, f"it's inside more than {MAX_FOLDERS} folders")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
                 # Replace every directory entry so an existing hard link keeps its original contents.
                 if written:
                     write_copy(written[0], target)

@@ -84,7 +84,7 @@ Limits:
   1 GiB of output
   2 GiB for the dictionary of a chunk, and 256 MiB for the ones of all the threads together unless one alone is larger
   4 GiB read or decompressed again because files or chunks overlap
-  32767 characters for a destination
+  32767 characters and 256 folders, one inside the other, for a destination
   16777216 iterations to turn a password into a key
 
 A listing that an error cuts short ends in a line that starts with incomplete.
