@@ -12,6 +12,7 @@ repositories, not from the tools. Run with
 `python3 -m unittest discover -s tests`.
 """
 import datetime
+import glob
 import hashlib
 import json
 import os
@@ -533,6 +534,32 @@ class SaveTest(Files):
                     self.assertEqual(written.read(), data)
                 # The signal still ends the program, as the interruption that it is.
                 self.assertIn(status, (130, -number))
+
+    def test_a_signal_ends_the_opening_of_a_pipe_that_nothing_reads(self):
+        # What the program waits on is read from /proc, which only Linux has.
+        if sys.platform != "linux":
+            return
+        path = self.write("p.sav", chunked(self.OLD.build()))
+        pipe = os.path.join(self.tmp.name, "p.gvas")
+        os.mkfifo(pipe)
+        process = subprocess.Popen([sys.executable, python_tool("ue-save"), "unpack", path, pipe],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        deadline = time.monotonic() + 30
+        waits = []
+        # The kernel names the function that a blocked opening of a pipe waits in, and any thread can be the one opening.
+        while not any("partner" in name or "fifo" in name for name in waits):
+            self.assertIsNone(process.poll())
+            self.assertLess(time.monotonic(), deadline, "the program didn't open the pipe")
+            time.sleep(0.01)
+            waits = []
+            for task in glob.glob(f"/proc/{process.pid}/task/*"):
+                with open(f"{task}/wchan") as state:
+                    waits.append(state.read())
+        process.send_signal(signal.SIGTERM)
+        # A signal held here would never be raised, since the opening never ends.
+        self.assertEqual(process.wait(30), -signal.SIGTERM)
 
     def test_oodle_blocks_need_the_library(self):
         data = bytearray(chunked(self.OLD.build(), block=1 << 20))
