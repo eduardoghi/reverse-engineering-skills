@@ -730,7 +730,7 @@ fn a_write_denies_the_class_when_one_path_may_have_it() {
     for bytes in masked {
         denied("a write by a mask", &|_| after(&[Bytes(bytes)]));
     }
-    kept(
+    denied(
         "a write by a register of which only a byte had something added",
         &|cells| {
             // mov ecx, eax; add cl, 4; mov dword [ecx-4], address

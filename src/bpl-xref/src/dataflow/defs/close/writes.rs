@@ -126,7 +126,7 @@ pub(crate) struct FirstDwords {
     /// Which places the writes may reach from their register, and where the object of each
     /// addition is from what that gives, one bit for each remainder of 64.
     reached: u64,
-    pub(super) added: u64,
+    added: u64,
     /// Whether ESP gets what another register than EBP has, which can be the object.
     moves_stack: bool,
     /// Whether it gets what EBP has, and EBP what another one than ESP has.
@@ -135,7 +135,7 @@ pub(crate) struct FirstDwords {
     /// Whether [`Read::find_changed`] has something to look for. That is a number that a routine
     /// that it calls leaves in what it receives, or what it puts itself in a field.
     pub(super) is_changed: bool,
-    /// Where every write goes, for [`super::reached`].
+    /// What [`super::reached`] looks for.
     pub(super) near: Near,
 }
 

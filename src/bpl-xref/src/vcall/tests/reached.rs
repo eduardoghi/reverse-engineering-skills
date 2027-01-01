@@ -327,6 +327,45 @@ fn an_address_that_a_loop_changes_is_as_far_as_any_from_where_it_starts() {
     }
 }
 
+/// A write finds the place whatever was added to its address on the way, in any number of steps.
+#[test]
+fn a_write_far_from_its_register_can_be_in_the_place() {
+    // `code`, which gives ecx, and mov [ecx+disp], eax
+    let after = |code: &'static [u8], disp: i8| {
+        let store = Bytes(vec![0x89, 0x41, disp as u8].leak());
+        move |_: &Cells| vec![Bytes(code), store]
+    };
+    // mov ecx, eax or nothing, and what adds to it
+    const COPY: &[u8] = &[0x8b, 0xc8];
+    let steps: [(&str, &[u8]); 4] = [
+        // add ecx, [edx]
+        ("a load", &[0x03, 0x0a]),
+        // add ecx, edx
+        ("a register", &[0x03, 0xca]),
+        // neg ecx; sub ecx, 8; neg ecx
+        (
+            "through a calculation",
+            &[0xf7, 0xd9, 0x83, 0xe9, 8, 0xf7, 0xd9],
+        ),
+        // the start, add ecx, 4; dec edx; jne to the start
+        ("a loop", &[0x83, 0xc1, 4, 0x4a, 0x75, 0xfa]),
+    ];
+    for (name, step) in steps {
+        let of_the_object: &'static [u8] = [COPY, step].concat().leak();
+        for is_field in PLACES {
+            assert_gone(name, is_field, &after(of_the_object, -8));
+            assert_kept(name, is_field, &after(step, -8));
+        }
+    }
+    // lea ecx, [eax+12]; sub ecx, 4, which is at 8
+    const TWO: &[u8] = &[0x8d, 0x48, 12, 0x83, 0xe9, 4];
+    for (is_field, own) in [(false, -8), (true, 0)] {
+        assert_gone("two numbers", is_field, &after(TWO, own));
+        assert_kept("two numbers", is_field, &after(TWO, own + 4));
+        assert_kept("two numbers", is_field, &after(TWO, own - 4));
+    }
+}
+
 /// The names that come back to an operation of a loop go on to the one that it started from, past the
 /// others of the loop, and an address keeps as many as it has places when one of these comes first.
 #[test]

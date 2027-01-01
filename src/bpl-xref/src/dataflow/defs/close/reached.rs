@@ -384,15 +384,11 @@ pub(super) struct Reaches {
     tested: Vec<(u32, u32)>,
 }
 
-/// Which places the writes of a program may reach, noted as it is made.
+/// What of a program may say what an object has, noted as it is made.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Near {
-    /// The bytes from the register of each write, by one bit for each remainder of 64.
-    bytes: u64,
-    /// Whether some write is at a fixed address.
-    fixed: bool,
-    /// Whether some register gets a number that can be an address.
-    numbers: bool,
+    /// Whether it or a routine that it calls writes by something else than ESP.
+    writes: bool,
     tests: Tests,
 }
 
@@ -539,42 +535,20 @@ impl Near {
 
     /// Notes `op`, where `writes` has what the routines called may write.
     pub(super) fn note(&mut self, op: &Op, summaries: &[CallSummary], writes: &[MayWrite]) {
-        let mut written = op.written();
-        while written != 0 && !self.numbers {
-            let reg = written.trailing_zeros() as Gpr;
-            written &= written - 1;
-            self.numbers = number_given(op, reg).is_some_and(is_address);
-        }
-        if let &Op::Call { summary } = op {
-            if let Some(summary) = summaries.get(summary as usize) {
-                for write in may::at_call(summary.may.of(writes), 0) {
-                    self.take(&write);
-                }
-            }
+        if self.writes {
             return;
         }
-        for write in own_writes(op, [None; 2], None, 0).into_iter().flatten() {
-            self.take(&write);
-        }
+        let is_apart = |write: MayWrite| write.base != Base::Register(ESP);
+        self.writes = match *op {
+            Op::Call { summary } => summaries
+                .get(summary as usize)
+                .is_some_and(|summary| may::at_call(summary.may.of(writes), 0).any(is_apart)),
+            _ => own_writes(op, [None; 2], None, 0)
+                .into_iter()
+                .flatten()
+                .any(is_apart),
+        };
     }
-
-    fn take(&mut self, write: &MayWrite) {
-        match (write.base, write.extent) {
-            (Base::Register(ESP), _) => {}
-            (Base::Fixed, _) => self.fixed = true,
-            (_, Extent::Bytes(size)) if write.via.is_none() => {
-                for near in 0..i32::from(size) {
-                    self.bytes |= 1 << (write.disp.wrapping_add(near) & 63);
-                }
-            }
-            _ => self.bytes = u64::MAX,
-        }
-    }
-}
-
-/// The four bytes at `disp`, by one bit for each remainder of 64.
-fn dword(disp: i32) -> u64 {
-    0xfu64.rotate_left((disp & 63) as u32)
 }
 
 /// Where `op` itself may write, by the registers before it. `index` and `count` are the numbers of
@@ -871,17 +845,11 @@ impl Read<'_> {
         reaches.values.clear();
         reaches.seen.clear();
         let mut from = 0;
-        let mut added = 0;
+        if !closing.origins.is_empty() && self.may_store() {
+            self.list_stores(&mut reaches, closing, meter)?;
+        }
         // Each value can come from another field, which has writes of its own.
         while from < closing.origins.len() {
-            let loads = self.loads_from(from, closing, meter)?;
-            if from == 0 && !self.has_near(loads) {
-                break;
-            }
-            if from == 0 || loads & !added != 0 {
-                added |= loads;
-                self.list_stores(added, &mut reaches, closing, meter)?;
-            }
             if reaches.stores.is_empty() && self.program.first_dwords.near.tests.past.is_none() {
                 break;
             }
@@ -922,49 +890,15 @@ impl Read<'_> {
         Ok(())
     }
 
-    /// The bytes, by one bit for each remainder of 64, of the places of the list from `from` on.
-    /// Every object has its table in the first four.
-    fn loads_from(
-        &self,
-        from: usize,
-        closing: &Closing,
-        meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<u64, Stop> {
-        meter.charge((closing.origins.len() - from) as u64)?;
-        let mut loads = dword(0);
-        for (_, origin) in &closing.origins[from..] {
-            if let Origin::Load { disp, .. } = origin {
-                loads |= dword(*disp);
-            }
-        }
-        Ok(loads)
+    /// Whether the program has a write that can be in an object, or a test of a table.
+    fn may_store(&self) -> bool {
+        let noted = &self.program.first_dwords.near;
+        noted.writes || noted.tests.count != 0 || self.moves_stack()
     }
 
-    /// Whether a write of the program can be in one of the places of `loads`.
-    fn has_near(&self, loads: u64) -> bool {
-        let noted = &self.program.first_dwords;
-        noted.near.fixed
-            || noted.near.numbers
-            || noted.near.tests.count != 0
-            || self.moves_stack()
-            || noted.near.bytes & self.moved_from(loads) != 0
-    }
-
-    /// The places of `loads` from a register that has the object plus a number.
-    fn moved_from(&self, loads: u64) -> u64 {
-        let mut all = loads;
-        let mut added = self.program.first_dwords.added;
-        while added != 0 {
-            all |= loads.rotate_left(added.trailing_zeros());
-            added &= added - 1;
-        }
-        all
-    }
-
-    /// Lists the writes that can be in a place of `loads`.
+    /// Lists the writes that can be in an object, all but those in the frame of the function.
     fn list_stores(
         &self,
-        loads: u64,
         reaches: &mut Reaches,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
@@ -972,12 +906,7 @@ impl Read<'_> {
         reaches.stores.clear();
         reaches.tested.clear();
         reaches.before.clear();
-        let near = self.moved_from(loads);
-        meter.charge((closing.origins.len() + self.program.blocks.len()) as u64)?;
-        let has_fixed = closing.origins.iter().any(|(_, origin)| {
-            matches!(origin, Origin::Constant { value, part: Part::Full, .. } if *value != 0)
-        });
-        let has_numbers = self.program.first_dwords.near.numbers;
+        meter.charge(self.program.blocks.len() as u64)?;
         for (at, block) in self.program.blocks.iter().enumerate() {
             let state = &self.solution.states[at];
             if !state.reached() {
@@ -1019,17 +948,9 @@ impl Read<'_> {
                 {
                     let given = all.get(word).filter(|_| by_word(&write));
                     word += usize::from(given.is_some());
-                    let is_near = match (write.base, write.extent) {
-                        (Base::Register(ESP), _) => self.moves_stack(),
-                        (Base::Register(EBP), _) if framed => false,
-                        (Base::Fixed, _) => {
-                            has_fixed || self.is_in_object(write.disp, closing, meter)?
-                        }
-                        _ if has_numbers => true,
-                        (_, Extent::Bytes(size)) if write.via.is_none() => {
-                            let mut bytes = write.disp..write.disp.saturating_add(size.into());
-                            bytes.any(|at| near & 1 << (at & 63) != 0)
-                        }
+                    let is_near = match write.base {
+                        Base::Register(ESP) => self.moves_stack(),
+                        Base::Register(EBP) => !framed,
                         _ => true,
                     };
                     if is_near && let Some(store) = self.store(id, write, given, closing, meter)? {
@@ -1265,28 +1186,6 @@ impl Read<'_> {
             return Ok(false);
         };
         self.is_vmt(table, meter)
-    }
-
-    /// Whether a place of the list is at `at` in an object of the file.
-    fn is_in_object(
-        &self,
-        at: i32,
-        closing: &Closing,
-        meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<bool, Stop> {
-        if self.is_object(at as u32, meter)? {
-            return Ok(true);
-        }
-        for (_, origin) in &closing.origins {
-            meter.charge(1)?;
-            if let Origin::Load { disp, .. } = *origin
-                && disp != 0
-                && self.is_object(at.wrapping_sub(disp) as u32, meter)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     fn is_vmt(&self, table: u32, meter: &mut FlowMeter<'_, '_>) -> Result<bool, Stop> {
