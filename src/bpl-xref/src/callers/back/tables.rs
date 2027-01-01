@@ -551,7 +551,12 @@ impl Analysis<'_, '_> {
     }
 
     /// The start of the function with the code at `site` when it goes to `to`.
-    fn goes_from(&mut self, site: Va, to: Va, back: &mut Back) -> Result<Option<Va>, Stop> {
+    pub(super) fn goes_from(
+        &mut self,
+        site: Va,
+        to: Va,
+        back: &mut Back,
+    ) -> Result<Option<Va>, Stop> {
         let Some(start) = self.read_function(site, back)? else {
             return Ok(None);
         };

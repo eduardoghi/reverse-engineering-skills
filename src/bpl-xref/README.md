@@ -2779,12 +2779,13 @@ relocation shows, as one that `push` and `ret` go to, are not looked for, but fo
 register or a place of the frame or of the stack of the function and of its callers. Nor is a table
 of the function that another one reads from an address out of the table, as
 `jmp [table - 4 + eax*4]`, nor a table whose base is more than 4,096 bytes before the cell that
-leads there. No answer says that it left such a table out. When it is the only other way to some
-code, the list is given as closed and lacks it, so what `vcall` affirms by that list can be wrong.
-When nothing bounds the index of a table, its cells end with the first dword that is no address. An
-index that the code compares as a signed number and that has no lowest one is taken as not below
-zero. Nor is what comes after a `call` of the function that by its flow does not give the control
-back, when it does. It also has the conditions of what runs inside a function:
+leads there, unless all the dwords from one to the other are addresses. No answer says that it left
+such a table out. When it is the only other way to some code, the list is given as closed and lacks
+it, so what `vcall` affirms by that list can be wrong. When nothing bounds the index of a table, its
+cells end with the first dword that is no address. An index that the code compares as a signed
+number and that has no lowest one is taken as not below zero. Nor is what comes after a `call` of
+the function that by its flow does not give the control back, when it does. It also has the
+conditions of what runs inside a function:
 
 - no handler goes on inside a function after a fault or an exception, except where the flow of the
   function shows, nor gives it back with anything changed in its registers, flags or frame;

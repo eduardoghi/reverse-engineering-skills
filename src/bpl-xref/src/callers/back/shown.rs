@@ -359,9 +359,10 @@ impl Analysis<'_, '_> {
             let Some(one) = self.read_one(at)? else {
                 continue;
             };
-            // Any cell of the row counts only for a jump whose index nothing tells about.
+            // Any cell of the row counts for a jump whose index nothing tells about, and only the
+            // ones that it reads for another one.
             let is_jump = one.flow == FlowControl::IndirectBranch;
-            if is_jump && self.tells_where(at, back)? {
+            if is_jump && self.tells_where(at, back)? && self.goes_from(at, to, back)?.is_none() {
                 continue;
             }
             let item = Item {

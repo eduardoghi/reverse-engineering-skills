@@ -972,6 +972,16 @@ fn the_code_of_an_exception_frame_is_of_its_function() {
     }
 }
 
+/// The base of a table that is an unbroken row of addresses is found however far the cell is.
+#[test]
+fn a_cell_far_in_the_row_of_a_table_counts_when_the_bounds_reach_it() {
+    for (most, state) in [(1100, POINTED), (1099, CLOSED)] {
+        let more =
+            format!("align; K: dd 1100 D; dd M; align; E: cmp ecx, {most}; ja N0; table ecx K");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
 /// The base of a table is looked for up to 4,096 bytes before the cell.
 #[test]
 fn the_base_of_a_table_is_looked_for_up_to_a_limit() {
