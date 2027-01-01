@@ -995,14 +995,15 @@ these) with a displacement. Two addresses with one name are of one object, so a 
 a count or a displacement that is not known may be anywhere in it. A write by an address that the
 function only calculates may be anywhere, and so may one by an address that `movd` brings from
 another kind of register or that `movbe` makes of what it loads. One that is loaded by a pointer to
-the frame has the names of what the frame has there. One by another name is supposed to be of
-another object. That is so of an address that the function kept in a variable of the module or in
-another object and took from there again, whole, by a `cmov`, in parts or through a register of the
-FPU. It is also so of one that it takes from its own frame by an index, or that an operation on the
-memory changes there. The exception is an object that the file has at a fixed address, or a field of
-one. When the function writes over its table that of another class, or puts in its field what that
-cannot have, the object of the answer may be that one, unless the file has there one of a class that
-it cannot be.
+the frame has the names of what the frame has there. So has one that a `push` and a `pop` of one
+block take through the stack, as far from it as what was added there. One by another name is
+supposed to be of another object. That is so of an address that the function kept in a variable of
+the module or in another object and took from there again, whole, by a `cmov`, in parts or through a
+register of the FPU. It is also so of one that it takes from its own frame by an index, or that an
+operation on the memory changes there. The exception is an object that the file has at a fixed
+address, or a field of one. When the function writes over its table that of another class, or puts
+in its field what that cannot have, the object of the answer may be that one, unless the file has
+there one of a class that it cannot be.
 
 The writes of a routine that the function calls are the ones of its list (see Call effects), by what
 the function passes to it or at a fixed address, and the step says the address of the call. An

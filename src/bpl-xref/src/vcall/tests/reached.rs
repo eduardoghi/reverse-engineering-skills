@@ -660,6 +660,46 @@ fn a_load_by_a_pointer_to_the_frame_can_give_the_object() {
     assert_kept("another lost", true, &|_| lost_by(load, &[], ITSELF));
 }
 
+/// What is added at ESP to what a `push` put there is as far from it for who takes it by a `pop`.
+#[test]
+fn a_sum_in_the_stack_is_as_far_from_what_was_pushed() {
+    // push eax or push edx; `add`; pop ecx; mov [ecx+at], eax
+    let by = |push: u8, add: &'static [u8], at: u8| {
+        let code = [&[push][..], add, &[0x59, 0x89, 0x41, at]].concat();
+        move |_: &Cells| vec![Bytes(code.clone().leak())]
+    };
+    // add dword [esp], 8; sub dword [esp], 4, also with mov ecx, edx between them; add [esp], edx
+    const FOUR: &[u8] = &[0x83, 0x04, 0x24, 8, 0x83, 0x2c, 0x24, 4];
+    const APART: &[u8] = &[0x83, 0x04, 0x24, 8, 0x8b, 0xca, 0x83, 0x2c, 0x24, 4];
+    const ANY: &[u8] = &[0x01, 0x14, 0x24];
+    for (is_field, there) in [(false, 0xfc), (true, 4)] {
+        for add in [FOUR, APART] {
+            assert_gone("there", is_field, &by(0x50, add, there));
+            assert_kept("past it", is_field, &by(0x50, add, there.wrapping_add(8)));
+            assert_kept("another", is_field, &by(0x52, add, there));
+        }
+        // add dword [edx], 8, which is no sum of what was pushed
+        let apart = &[0x83, 0x02, 8];
+        let at = if is_field { 8 } else { 0 };
+        assert_gone("a sum out of the stack", is_field, &by(0x50, apart, at));
+        assert_kept(
+            "past a sum out of the stack",
+            is_field,
+            &by(0x50, apart, at + 24),
+        );
+        // push edx; add dword [esp], 8, and mov [esp], eax, or pop ebx over an eax that was pushed
+        let written = &[0x83, 0x04, 0x24, 8, 0x89, 0x04, 0x24];
+        assert_gone("written after the sum", is_field, &by(0x52, written, at));
+        let below = &[0x52, 0x83, 0x04, 0x24, 8, 0x5b];
+        assert_gone("below the sum", is_field, &by(0x50, below, at));
+        assert_gone("any", is_field, &by(0x50, ANY, 64));
+        assert_kept("another any", is_field, &by(0x52, ANY, 64));
+        // push edx; add dword [esp], 8; pop ecx, over an eax that was pushed before
+        let over = &[0x52, 0x83, 0x04, 0x24, 8, 0x59];
+        assert_kept("another one above", is_field, &by(0x50, over, there));
+    }
+}
+
 /// What a loop puts there after the load is there in the next turn.
 #[test]
 fn a_loop_can_have_what_it_stores_after_the_load() {

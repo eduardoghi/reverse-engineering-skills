@@ -1388,6 +1388,49 @@ impl Read<'_> {
         }
     }
 
+    /// The names of what the `pop` at `op` takes when its block put a register there by a `push` and
+    /// then added something to it at ESP.
+    fn names_popped(
+        &self,
+        op: usize,
+        followed: &mut Followed,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Option<Names>, Stop> {
+        let first = self.program.blocks[self.block_of(op, meter)?].first_op as usize;
+        // What was added, and whether something that is not known was.
+        let mut sum: Option<(i32, bool)> = None;
+        for at in (first..op).rev() {
+            meter.charge(1)?;
+            match self.program.ops[at] {
+                Op::Generic {
+                    load: Some(mem),
+                    store: Some(to),
+                    writes: 0,
+                    adds,
+                    ..
+                } if mem == to && to == Mem::stack(0, 4) => {
+                    let (added, any) = sum.unwrap_or_default();
+                    sum = Some((added.wrapping_add(adds.into()), any || adds == 0));
+                }
+                Op::Push {
+                    src: Some(Src::Reg(view)),
+                    ..
+                } if view.part == Part::Full => {
+                    let Some((added, any)) = sum else {
+                        break;
+                    };
+                    let from = self.held_before(at, view.reg, closing, meter)?;
+                    let names = self.names_of(&from.reached, followed, closing, meter)?;
+                    return Ok(Some(names.plus(added, any)));
+                }
+                ref one if write_of(one).is_none() && one.written() & 1 << ESP == 0 => {}
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+
     /// The names of what `word`, which the call `op` reads, has there, or of all that the function
     /// stores in its place when the states have lost it.
     fn names_held(
@@ -1671,6 +1714,9 @@ impl Read<'_> {
         }
         match *what {
             Op::Pop { dst: Some(dst), .. } if dst.reg == reg && dst.part == Part::Full => {
+                if let Some(names) = self.names_popped(op, followed, closing, meter)? {
+                    return Ok(names);
+                }
                 let value = self.told(op, Told::Stack(0), meter)?;
                 let names = match value {
                     Some(value) => self.names_told(value, followed, closing, meter)?,
