@@ -988,27 +988,35 @@ What the body of a routine shows that it gives back in EAX (see Call effects) is
 and for an address. It is what the routine received there, a number, or an object that it puts at a
 fixed address, whose table is known and whose address may be any. The value is followed through a
 variable of the frame too, as long as the dataflow says what that has. After another call, or a
-write that may be in the frame, what the function puts from there in a field counts as a value that
+write that is not in the frame, what the function puts from there in a field counts as a value that
 comes from outside, also when the body shows that it is of another class. So does what a body gives
-back by a load or a sum, which is not followed.
+back by a load or a sum, or from a stack argument, which is not followed.
 
 Whether a write is in the place is told by where its address comes from. Each address has names,
 which are what it came from (an entry, a stack argument, a call, a fixed address or a load of one of
 these) with a displacement. Two addresses with one name are of one object, so a write with an index,
 a count or a displacement that is not known may be anywhere in it. A write by an address that the
 function only calculates may be anywhere, and so may one by an address that `movd` brings from
-another kind of register or that `movbe` makes of what it loads. One that is loaded by a pointer to
-the frame has the names of what the frame has there. So has one that a `push` and a `pop` of one
-block take through the stack, as far from it as what was added there. Where the dataflow does not
-say what the frame has, a `pop` and a load have the names of all that the function stores or pushes
-there, and by ESP, when it lost what ESP is, of all that it puts in the stack. One by another name
-is supposed to be of another object. That is so of an address that the function kept in a variable
-of the module or in another object and took from there again, whole, by a `cmov`, in parts or
-through a register of the FPU. It is also so of one that it takes from its own frame by an index, or
-that an operation on the memory changes there. The exception is an object that the file has at a
-fixed address, or a field of one. When the function writes over its table that of another class, or
-puts in its field what that cannot have, the object of the answer may be that one, unless the file
-has there one of a class that it cannot be.
+another kind of register or that `movbe` makes of what it loads. One that a `mov` loads by a pointer
+to one place of the frame has the names of what the frame has there. So has one that a `push` and a
+`pop` of one block take through the stack, as far from it as what was added there. Where the
+dataflow does not say what the frame has, a `pop` and a load have the names of all that the function
+stores or pushes there, and by ESP, when it lost what ESP is, of all that it puts in the stack.
+
+One by another name is supposed to be of another object. That is so of an address that the function:
+
+- kept in a variable of the module or in another object and took from there again, whole, by a
+  `cmov`, in parts or through a register of the FPU;
+- takes from its own frame by an index, by a pointer that can be to two places of it, or by anything
+  but a `mov` or a `pop`, as a `cmov`, a sum or `lodsd`;
+- put in its frame by a pointer, when the dataflow has lost the place since;
+- changed in its frame by an operation on the memory. Only a sum at ESP is followed, from the `push`
+  of a register to the `pop`, with no other write, `push`, call or branch between the two.
+
+The exception is an object that the file has at a fixed address, or a field of one. When the
+function writes over its table that of another class, or puts in its field what that cannot have,
+the object of the answer may be that one, unless the file has there one of a class that it cannot
+be.
 
 The writes of a routine that the function calls are the ones of its list (see Call effects), by what
 the function passes to it or at a fixed address, and the step says the address of the call. An
@@ -2782,16 +2790,26 @@ enters a function, at its start, past it or in the 64 bytes before it, only by a
 image gives to who loads it, as an export, the entry point or a TLS callback. Code in a section of
 data or in the headers, a far branch, `xbegin` and an address that the code computes or that no
 relocation shows, as one that `push` and `ret` go to, are not looked for, but for the calls by a
-register or a place of the frame or of the stack of the function and of its callers. Nor is a table
-of the function that another one reads from an address out of the table, as
-`jmp [table - 4 + eax*4]`, nor a table whose base is more than 4,096 bytes before the cell that
-leads there, unless all the dwords from one to the other are addresses. No answer says that it left
-such a table out. When it is the only other way to some code, the list is given as closed and lacks
-it, so what `vcall` affirms by that list can be wrong. When nothing bounds the index of a table, its
-cells end with the first dword that is no address. An index that the code compares as a signed
-number and that has no lowest one is taken as not below zero. Nor is what comes after a `call` of
-the function that by its flow does not give the control back, when it does. It also has the
-conditions of what runs inside a function:
+register or a place of the frame or of the stack of the function and of its callers. Nor is what
+comes after a `call` of the function that by its flow does not give the control back, when it does.
+It also has the conditions of what runs inside a function, below.
+
+These ways into a function are not looked for either, and no answer says that it left one out. When
+one of them is the only other way to some code, the list is given as closed and lacks it, so what
+`vcall` affirms by that list can be wrong:
+
+- a table whose base is more than 4,096 bytes before the cell that leads there. Only for a `jmp
+  [table + register*4]` is it looked for further, when all the dwords from the base to the cell are
+  addresses;
+- a table of the function that another one reads from an address out of the table, as
+  `jmp [table - 4 + eax*4]`;
+- a table by a register that counts bytes, as `jmp [eax + table]`;
+- a cell past the first dword that is no address, when nothing bounds the index or only a lowest
+  number does. An index that the code compares as a signed number and that has no lowest one is taken
+  as not below zero;
+- an address that the function pushed before a call, for a `ret` after it.
+
+What runs inside a function is supposed to go by these conditions:
 
 - no handler goes on inside a function after a fault or an exception, except where the flow of the
   function shows, nor gives it back with anything changed in its registers, flags or frame;
@@ -3292,13 +3310,14 @@ interface of the files, so such a call has candidates and no target.
   callers pass (Callers), by the type of the register right before each branch. A caller that only
   hands on what it received undeclared, in a register or through its frame, is asked for its own
   callers. The class rests on all that was read there and on `known-addresses` and `indexed-owners`.
-  A caller that passes something without a type leaves the call without a class, whatever the others
-  pass, and so does a field read from an object that the caller itself received undeclared. When the
-  list of callers is open, the classes that those found pass are candidates that lack
-  `every-caller`, and without any found there is no class. An answer that lacks `every-caller`
-  says that another caller may pass another class and that the target may then be missing from the
-  list, in the line of the variable when it has one. The branches that it counts are the confirmed
-  ones, and `calls` may show others with `?`.
+  It can be wrong, with no warning, when a caller gets there by one of the ways that are not looked
+  for (Callers). A caller that passes something without a type leaves the call without a class,
+  whatever the others pass, and so does a field read from an object that the caller itself received
+  undeclared. When the list of callers is open, the classes that those found pass are candidates
+  that lack `every-caller`, and without any found there is no class. An answer that lacks
+  `every-caller` says that another caller may pass another class and that the target may then be
+  missing from the list, in the line of the variable when it has one. The branches that it counts
+  are the confirmed ones, and `calls` may show others with `?`.
 - An object that the function keeps in its frame has the class of what was stored there, even after
   an address of the frame left the function, as when another local was passed by `var`. A place that
   such an address can reach has no class from it. The answer then assumes `private-locals`, and
