@@ -62,11 +62,11 @@
 //!   `kept` when that value rests on no hypothesis and `kept_under_abi` when it rests only on
 //!   `AbiAssumed`, the convention for the calls of the body. Any other hypothesis, such as
 //!   `NoAlias` for a store through an unknown pointer, proves nothing. A body that writes none of
-//!   the four, nor ESP but by its calls and returns, and has no exception handler needs no
-//!   dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof needs
-//!   a normal `ret`, no jump to another function, no other exit and every register access
-//!   described, which no instruction that gives the control to other code has
-//!   ([`Instruction::hands_over`]), and a register it proves kept is not in `unrestored`, as a
+//!   the four, nor memory but by a `push`, nor ESP but by its calls and returns, and has no
+//!   exception handler needs no dataflow. They are `kept` when it has no call and `kept_under_abi`
+//!   otherwise. The proof needs a normal `ret`, no jump to another function, no other exit and
+//!   every register access described, which no instruction that gives the control to other code
+//!   has ([`Instruction::hands_over`]), and a register it proves kept is not in `unrestored`, as a
 //!   restore from another register shows. A body whose dataflow is not exact proves no register
 //!   kept. A quota that stops the dataflow refuses the body (`BodyRefusal::Exhausted`), as one
 //!   that stops its reading does, since with more budget the facts could differ. The whole body is
@@ -213,6 +213,8 @@ pub struct BodyFacts {
     /// No instruction writes in memory but by a push below the return address, and nothing else
     /// runs before the body returns.
     pub writes_nothing: bool,
+    /// Some instruction other than a push or a call writes in memory.
+    pub stores: bool,
     /// EAX, ECX and EDX that the block of the entry reads before it writes them, other than to push
     /// them, so the body uses what it receives there.
     pub uses: GprMask,
@@ -509,7 +511,8 @@ fn plan_of(flow: &Flow, facts: &BodyFacts, incomplete: u32, written: u16, leaves
         saved.insert(register);
     }
     let handlers = has_handlers(flow);
-    let plain = facts.stack_writes == StackWrites::None && !handlers && !leaves;
+    // a write may change the return address or a register that a push saved
+    let plain = facts.stack_writes == StackWrites::None && !handlers && !leaves && !facts.stores;
     if written & saved.0 == 0 && plain {
         // only the calls may change them
         let none = GprMask::default();
@@ -677,8 +680,6 @@ pub(crate) struct BodyReader<'f> {
     raised: i32,
     /// Whether a push may write above the return address.
     pushes_above: bool,
-    /// Whether an instruction that is no push writes in memory.
-    stores: bool,
     /// Blocks read to their end.
     done: usize,
     /// What each block does with EBP, empty when a quota refused its memory.
@@ -736,7 +737,6 @@ impl<'f> BodyReader<'f> {
             writes: false,
             raised: 0,
             pushes_above: false,
-            stores: false,
             done: 0,
             frames,
             ends: [0; STARTS.len()],
@@ -811,7 +811,7 @@ impl<'f> BodyReader<'f> {
             Mnemonic::Push | Mnemonic::Pushad | Mnemonic::Pushfd
         );
         self.pushes_above |= pushes && self.raised > 0;
-        self.stores |= !pushes && writes_memory(instruction);
+        self.facts.stores |= !pushes && !calls && writes_memory(instruction);
         self.raised = raised(self.raised, instruction);
         if let Ok(frames) = &mut self.frames {
             for frame in &mut frames[at].after {
@@ -936,7 +936,7 @@ impl<'f> BodyReader<'f> {
             return Err(CfgError::Internal("a body read before its end"));
         }
         self.facts.leaves = self.leaves();
-        let writes = self.stores || self.pushes_above || self.incomplete != 0;
+        let writes = self.facts.stores || self.pushes_above || self.incomplete != 0;
         let runs_more = !self.flow.calls.is_empty()
             || self.facts.unresolved_calls != 0
             || has_handlers(self.flow);
