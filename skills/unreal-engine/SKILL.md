@@ -171,6 +171,11 @@ bytes, and counts the items of arrays. Object and soft object references, texts 
 maps, sets and delegates show only their type and size. Their values are in the save, so read their
 bytes in the output of `unpack` when one matters.
 
+`ue-save` is a compiled program on Linux and Windows on x86-64, and where there is no executable a version in
+Python runs. `ue-save --version` tells which one it is. Only the first call says on stderr that Python runs,
+and that can have been in another session. If it doesn't start, as on Alpine or on a Linux with a glibc older
+than 2.28, set `UE_SAVE_BACKEND=python`.
+
 `OODLE` is the path of the library the exporter downloaded. Don't use one that came with the save, since
 its code runs. `ue-save` reads the custom version block from save
 version 2 on, as the format says, but one game built on UE 4.11 had no block in its header. A class
