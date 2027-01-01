@@ -3214,7 +3214,7 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
         work(&[0x8b, 0xc1]),                // mov eax, ecx
         work(&[0xc7, 0x40, 8, 5, 0, 0, 0]), // mov dword [eax+8], 5
     ];
-    assert_eq!(costs, [297, 527]);
+    assert_eq!(costs, [297, 529]);
 }
 
 /// The returns have in EAX what the body received there, or a number, only when each of them shows it.

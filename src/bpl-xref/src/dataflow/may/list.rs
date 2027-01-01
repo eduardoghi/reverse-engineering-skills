@@ -160,7 +160,8 @@ impl Listing {
     pub(in crate::dataflow) fn bytes(program: &Program, stores: usize) -> usize {
         let blocks = program.blocks.len() * 3 * size_of::<Cover>();
         let marks = 2 * size_of::<Mark>() + size_of::<(Base, i32)>() + size_of::<bool>();
-        let each = 2 * (size_of::<Event>() + size_of::<MayWrite>()) + marks;
+        let covers = size_of::<Cover>();
+        let each = 2 * (size_of::<Event>() + size_of::<MayWrite>()) + marks + covers;
         blocks + 2 * stores * each + 2 * program.ops.len() * size_of::<Load>()
     }
 
@@ -411,7 +412,8 @@ impl Listing {
             Extent::From | Extent::Anywhere => 0,
         };
         let near: usize = self.events.iter().map(near).sum();
-        charge_budget(budget, (count + near) as u64)?;
+        charge_budget(budget, (2 * count + marks.len() + near) as u64)?;
+        let after = covers.after(program, &marks, &self.events);
         // What is left of the write without the bytes at each end that are written again.
         let rest = |event: &Event, cover: Cover| {
             if cover.is_dead {
@@ -453,7 +455,7 @@ impl Listing {
         let mut out: Vec<MayWrite> = Vec::with_capacity(count);
         let always = covers.entry(program).certain;
         for (at, event) in self.events.iter().enumerate() {
-            let Some((from, extent)) = rest(event, covers.after(program, &marks, event)) else {
+            let Some((from, extent)) = rest(event, after[at]) else {
                 continue;
             };
             let (root, _) = event.place;
@@ -663,13 +665,30 @@ impl Covers {
         self.starts[program.entry as usize]
     }
 
-    /// What every path from right after `event` writes.
-    fn after(&self, program: &Program, marks: &[Mark], event: &Event) -> Cover {
-        let at = event.block as usize;
-        let block = &program.blocks[at];
-        let own = &marks[span(marks, event.op + 1, block.first_op + block.ops)];
-        let caught = self.caught_in(program, at);
-        back(own, self.ends[at].and(caught), caught)
+    /// What every path from right after each of `events` writes. Each mark is gone over once.
+    fn after(&self, program: &Program, marks: &[Mark], events: &[Event]) -> Vec<Cover> {
+        let mut all = vec![Cover::NONE; events.len()];
+        let mut left = marks.len();
+        let mut of_block: Option<(u32, Cover, Cover)> = None;
+        for (event, after) in events.iter().zip(&mut all).rev() {
+            let (cover, caught) = match of_block {
+                Some((block, cover, caught)) if block == event.block => (cover, caught),
+                _ => {
+                    let at = event.block as usize;
+                    let block = &program.blocks[at];
+                    left = span(marks, block.first_op, block.first_op + block.ops).end;
+                    let caught = self.caught_in(program, at);
+                    (self.ends[at].and(caught), caught)
+                }
+            };
+            let since = marks[..left].iter().rev();
+            let since = since.take_while(|mark| mark.op > event.op).count();
+            let cover = back(&marks[left - since..left], cover, caught);
+            left -= since;
+            *after = cover;
+            of_block = Some((event.block, cover, caught));
+        }
+        all
     }
 
     /// What an exception in the block `at` leaves covered, by the handlers of the regions that it is
@@ -692,6 +711,7 @@ fn span(marks: &[Mark], from: u32, to: u32) -> std::ops::Range<usize> {
 /// `end` before `marks`, where an exception may leave with no more than `caught`.
 fn back(marks: &[Mark], end: Cover, caught: Cover) -> Cover {
     marks.iter().rev().fold(end, |mut cover, mark| {
+        crate::look();
         match mark.does {
             Does::Writes => {
                 // The place ends with what a load gave, and not with this, where it is put back.

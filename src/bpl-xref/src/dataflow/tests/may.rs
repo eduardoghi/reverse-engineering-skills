@@ -246,7 +246,7 @@ fn a_string_instruction_goes_either_way() {
 }
 
 /// The places over the limit hide nothing, and the work grows with the writes and not with their
-/// square.
+/// square, as the looks at the marks do.
 #[test]
 fn the_cost_of_the_list() {
     let work = |count: u32| {
@@ -254,13 +254,18 @@ fn the_cost_of_the_list() {
         let store = |at: u32| [&[0xc7, 0x80][..], &(4 * at).to_le_bytes(), &[5, 0, 0, 0]].concat();
         let stores: Vec<Vec<u8>> = (0..count).chain(0..count).map(store).collect();
         let code: Vec<&[u8]> = stores.iter().map(Vec::as_slice).chain([RET]).collect();
+        let before = crate::LOOKED.get();
         let (list, work) = listed(&[&code], &[&[]]);
         assert_eq!(list.len(), count as usize);
-        work
+        let looks = crate::LOOKED.get() - before;
+        assert!(looks <= work, "{looks} of {work}");
+        [work, looks]
     };
     let costs = [64, 128, 256, 512].map(work);
     for pair in costs.windows(2) {
-        assert!(pair[1] < 5 * pair[0] / 2, "{costs:?}");
+        for (one, next) in pair[0].iter().zip(pair[1]) {
+            assert!(next < 5 * one / 2, "{costs:?}");
+        }
     }
 }
 
