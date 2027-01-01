@@ -169,7 +169,7 @@ fn variable(mem: Mem) -> Option<u32> {
 }
 
 /// Where a write to `mem` is, when it is a known place of the memory of the program.
-fn fixed(state: &State, mem: Mem, sets: &Sets) -> Option<u32> {
+pub(crate) fn fixed(state: &State, mem: Mem, sets: &Sets) -> Option<u32> {
     match transfer::address(state, mem, sets)?.0 {
         Kind::Const(at) => Some(at),
         _ => None,

@@ -1,15 +1,16 @@
-//! What the look at the variables that get an address of the frame pays for.
+//! What the looks at the variables that get an address of the frame and at the tables of the classes
+//! pay for.
 
 use super::exposure::blocks;
 use super::frame::Paid;
 use crate::cfg::CfgResource;
 use crate::dataflow::solve::{self, Fixpoint, Meter, Program, Unmetered, VisitOrder};
-use crate::dataflow::state::SPENT;
+use crate::dataflow::state::{SPENT, search_work};
 use crate::dataflow::strays::{self, Strays};
-use crate::dataflow::{Sets, shown};
+use crate::dataflow::{ClassTables, Sets, shown};
 use crate::locate::Exhaustion;
 
-/// Where the variables of these programs start.
+/// Where the variables and the tables of these programs start.
 const DATA: u32 = 0x40_9000;
 
 fn hex(address: u32) -> String {
@@ -239,4 +240,75 @@ fn a_block_notes_only_what_it_does_by_known_values() {
         let solved = Solved::new(text);
         assert_eq!(says(solved.fixpoint.notes[0].strays), expected, "{name}");
     }
+}
+
+/// The RVA that the notes have of a write of `size` bytes at `address` in a program with `tables`,
+/// and the work of the fixed point.
+fn write(tables: &ClassTables, address: u32, size: usize) -> (Option<u32>, u64) {
+    // nop; mov [address], al, ax or eax
+    let opcode = ["", "a2", "66a3", "", "a3"][size];
+    let mut program = blocks(&[&format!("90 {opcode}{}", hex(address))], &[vec![]]).program;
+    program.tables = tables.clone();
+    SPENT.with(|spent| spent.set(0));
+    let mut paid = Paid::default();
+    let order = VisitOrder::ReversePostorder;
+    let mut sets = Sets::default();
+    let fixpoint = solve::solve(&program, order, &mut paid, &mut sets).unwrap();
+    assert!(
+        fixpoint.notes[0]
+            .over_table
+            .is_none_or(|at| at == program.sites[1])
+    );
+    (fixpoint.notes[0].over_table, paid.units)
+}
+
+#[test]
+fn a_write_looks_for_its_table_only_among_them() {
+    // Each table has 16 bytes and there are 16 between two.
+    let tables = |count: u32| {
+        let all = (0..count).map(|at| (DATA + 32 * at, DATA + 32 * at + 16));
+        ClassTables::new(all.collect())
+    };
+    let some = tables(5);
+    for at in 0..5 {
+        let start = DATA + 32 * at;
+        for (address, size, over) in [
+            (start - 4, 4, false),
+            (start - 3, 4, true),
+            (start - 1, 1, false),
+            (start - 1, 2, true),
+            (start, 1, true),
+            (start + 12, 4, true),
+            (start + 15, 1, true),
+            (start + 16, 1, false),
+        ] {
+            let found = write(&some, address, size).0;
+            assert_eq!(found.is_some(), over, "{at} {address:x} {size}");
+        }
+    }
+    assert_eq!(write(&ClassTables::default(), DATA, 4).0, None);
+    let nothing = write(&ClassTables::default(), DATA, 4).1;
+    for count in [1, 16, 256, 4096] {
+        let many = tables(count);
+        let last = many[many.len() - 1].1;
+        assert_eq!(write(&many, DATA, 4).1, nothing + search_work(many.len()));
+        // One before the first or after the last pays for no search.
+        assert_eq!(write(&many, DATA - 4, 4).1, nothing);
+        assert_eq!(write(&many, last, 4).1, nothing);
+    }
+}
+
+/// The step of the answer names the first of the writes.
+#[test]
+fn the_first_write_in_a_table_is_the_one_told() {
+    // mov [DATA], eax in each of two blocks
+    let write = format!("a3{}", hex(DATA));
+    let mut program = blocks(&[&write, &write], &[vec![(1, false)], vec![]]).program;
+    program.tables = ClassTables::new(vec![(DATA, DATA + 4)]);
+    let mut sets = Sets::default();
+    let order = VisitOrder::ReversePostorder;
+    let fixpoint = solve::solve(&program, order, &mut Unmetered, &mut sets).unwrap();
+    assert_eq!(fixpoint.notes[1].over_table, Some(program.sites[1]));
+    let check = solve::check_stack(&program, &fixpoint, &mut Unmetered).unwrap();
+    assert_eq!(check.over_table, Some(program.sites[0]));
 }

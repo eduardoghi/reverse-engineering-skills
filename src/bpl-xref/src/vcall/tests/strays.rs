@@ -1,5 +1,5 @@
-//! A function, or a routine that it calls, that does with its stack or with its return address what the
-//! values do not follow. Each case has a twin that does not.
+//! A function, or a routine that it calls, that does with its stack, with its return address or with
+//! the table of a class what the values do not follow. Each case has a twin that does not.
 
 use super::changed::{BACK, POP, Part, SAVE, assert_kept};
 use super::received::{BODY, Passing};
@@ -285,4 +285,63 @@ fn a_caller_that_calls_by_a_known_register_passes_nothing_known() {
     // call ecx
     let (made, seen) = answer(&[0xff, 0xd1]);
     made.assert_any(&seen);
+}
+
+/// A function that writes in the table of a class keeps the class and not what the slot has.
+#[test]
+fn a_write_in_the_table_of_a_class_takes_the_slot_away() {
+    // mov dword [address], 0
+    let write = |cells: &Cells, table: usize, disp: i32| {
+        let at = cells.vmts[table].wrapping_add_signed(disp);
+        vec![Bytes(&[0xc7]), Address(5, at), Bytes(&[0, 0, 0, 0])]
+    };
+    // mov ecx, address; mov [ecx+4], edx
+    let by_register = |cells: &Cells| vec![Address(0xb9, cells.vmts[0]), Bytes(&[0x89, 0x51, 4])];
+    let denied = |name: &str, made: &Shapes| {
+        let seen = made.answer(&VcallOptions::default());
+        assert_eq!((seen.level, seen.form), ("candidate", "object"), "{name}");
+        assert_eq!(seen.missing, ["slot"], "{name}");
+        assert_eq!(seen.rows, [made.row(0), made.row(1)], "{name}");
+        let text = made.text(false);
+        assert!(
+            text.contains("writes in the table of a class at 0x"),
+            "{name}: {text}"
+        );
+    };
+    for table in 0..3 {
+        denied("the slot", &own(&|cells| write(cells, table, 4)));
+    }
+    denied(
+        "the end of the slot before",
+        &own(&|cells| write(cells, 0, -3)),
+    );
+    denied("by a register", &own(&by_register));
+    // What is read again without the frame of a constructor sees the write too.
+    let without = refusing(&["constructor-frame", "declared-types"]);
+    let seen = own(&|cells| write(cells, 0, 4)).answer(&without);
+    assert!(seen.missing.contains(&"slot"), "{seen:?}");
+    // The dword before the first slot is of the class and of no table.
+    for table in 0..3 {
+        let made = own(&|cells| write(cells, table, -4));
+        assert_kept("before the table", &[0, 1], &made);
+    }
+    // mov ecx, address; mov ecx, [ecx+4]
+    let read = own(&|cells| vec![Address(0xb9, cells.vmts[0]), Bytes(&[0x8b, 0x49, 4])]);
+    assert_kept("a read", &[0, 1], &read);
+    // The write, and `call [ecx]`, of which nothing is known.
+    let made = shapes(Kind::default(), |cells| {
+        [write(cells, 0, 4), vec![Site(&[0xff, 0x11]), RET]].concat()
+    });
+    let seen = made.answer(&VcallOptions::default());
+    assert_eq!(seen.level, "unknown");
+    assert!(!seen.missing.contains(&"slot"), "{seen:?}");
+}
+
+#[test]
+fn a_table_has_at_least_its_first_slot() {
+    let start = Va(0x40_9000);
+    for (end, expected) in [(None, 4), (Some(0), 4), (Some(4), 4), (Some(12), 12)] {
+        let range = table_range(start, end.map(|end| Va(start.0 + end)));
+        assert_eq!(range, (0x40_9000, 0x40_9000 + expected), "{end:?}");
+    }
 }

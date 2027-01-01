@@ -149,6 +149,9 @@ pub(super) struct Flows<'a> {
     /// What the callers of each function that declares nothing pass, by address
     /// and register, for those with a source in it.
     passed: Vec<((Va, Param), Passed)>,
+    /// The functions that write inside the table of a class, by address, each with the RVA of an
+    /// instruction that does.
+    over_tables: Vec<(Va, u32)>,
     /// Those that no caller was asked about yet, in the order of the queries.
     pub doubted: Vec<Doubt>,
 }
@@ -188,6 +191,15 @@ impl<'a> Flows<'a> {
             .declarations
             .binary_search_by_key(&function, |&(start, _)| start);
         at.ok().map(|at| &self.declarations[at].1)
+    }
+
+    /// The RVA of an instruction of `function` that writes inside the table of a class.
+    pub fn over_table(&self, function: Va, budget: &mut Budget) -> Result<Option<u32>> {
+        budget.work(search_work(self.over_tables.len()))?;
+        let at = self
+            .over_tables
+            .binary_search_by_key(&function, |&(start, _)| start);
+        Ok(at.ok().map(|at| self.over_tables[at].1))
     }
 
     /// Those of `function`.
@@ -240,6 +252,9 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                 return Ok(());
             }
         };
+        if let Some(at) = trace.whole().over_table {
+            budget.push(&mut self.flows.over_tables, (function, at))?;
+        }
         let objects = self.objects.read(0, trace, budget)?;
         let mut received = false;
         for (at, (query, asked)) in queries.iter().zip(trace.asked()).enumerate() {

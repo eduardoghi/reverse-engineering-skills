@@ -662,6 +662,9 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             let base = flows.register(&asked[0], analysis.budget())?;
             let eax = flows.register(&asked[1], analysis.budget())?;
             let mut facts = self.form(analysis, one, (base, eax), &flows)?;
+            if facts.stopped.is_none() && facts.form.reads_table() {
+                self.over_table(analysis, one.function, &flows, &mut facts)?;
+            }
             if one.again && facts.stopped.is_none() {
                 facts.assumed = facts.assumed.union(CALLED);
             }
@@ -684,6 +687,25 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             self.trace.put(one.at, Traced { text, facts });
         }
         Ok(stop)
+    }
+
+    /// Takes the slot from `facts` when `function` writes inside the table of a class, since what the
+    /// file has there may not be what the call finds.
+    fn over_table(
+        &mut self,
+        analysis: &mut Analysis<'a, '_>,
+        function: Va,
+        flows: &Flows<'a>,
+        facts: &mut Facts,
+    ) -> Result<(), AnalysisError> {
+        let Some(rva) = flows.over_table(function, analysis.budget())? else {
+            return Ok(());
+        };
+        facts.lacks = facts.lacks.with(Missing::Slot);
+        let at = analysis.image().image_base().0 + u64::from(rva);
+        let step = format!("the function writes in the table of a class at 0x{at:08x}");
+        facts.steps = self.steps(&[step], analysis.budget())?;
+        Ok(())
     }
 
     /// The answer of a site that its claim and its bytes give, or what to ask

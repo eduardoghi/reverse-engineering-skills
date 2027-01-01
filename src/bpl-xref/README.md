@@ -3243,8 +3243,11 @@ interface of the files, so such a call has candidates and no target.
   `constructor-frame` ([Local dataflow](#local-dataflow)). When it is refused, or when the
   constructor does not have the call that links the frame and the `pop` that unlinks it in the
   form that the compilers give them, the answer is that of a flow that states nothing.
-- The tables and the code are read as the files have them, so a program that writes over its
-  own, even in the function of the call, is not followed.
+- The tables and the code are read as the files have them, so a program that writes over its own is
+  not followed. The exception is a write that the function of the call makes at a known address
+  inside the table of a class of its image, before or after the call. The answer is then a
+  `candidate` without `slot`, and a step has the address of the write. One in a routine that the
+  function calls, in the table of a class of another image or in the code is not seen.
 - What a function that declares nothing received in EAX, EDX or ECX is of the classes that its
   callers pass (Callers), by the type of the register right before each branch. A caller that only
   hands on what it received undeclared, in a register or through its frame, is asked for its own

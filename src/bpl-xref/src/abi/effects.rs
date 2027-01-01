@@ -97,9 +97,10 @@ use crate::cfg::{
 use crate::code_index::CodeIndex;
 use crate::dataflow::frame::cleanup::Managed;
 use crate::dataflow::{
-    self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
-    DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, GivesBack, Hypothesis, HypothesisSet, Left,
-    MayLeave, MayWrite, Preservation, Solution, StackDelta, Writes, given_at_returns,
+    self, CallEffects, CallFlow, CallSummary, ClassTables, ConservativeEffects, DataflowOptions,
+    DataflowResult, DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, GivesBack, Hypothesis,
+    HypothesisSet, Left, MayLeave, MayWrite, Preservation, Solution, StackDelta, Writes,
+    given_at_returns,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
@@ -651,6 +652,8 @@ pub struct EffectCache {
     removed: BTreeMap<u32, Option<u16>>,
     /// What the code at an RVA leaves to the callers of the routines that only jump there.
     jumps: BTreeMap<Jump, Result<Leaves, BodyRefusal>>,
+    /// [`CallEffects::tables`] of the analyses through the cache.
+    pub(crate) tables: ClassTables,
     /// The code at an RVA read as the one of the routines that are only a jump there ([`elsewhere`]).
     reads: BTreeMap<u32, Read>,
     /// Whether that code returns with a frame that it links.
@@ -2277,6 +2280,10 @@ impl CallEffects for Bound<'_> {
 
     fn handler_ebp(&self, _flow: &Flow, frame: &ExceptionFrame) -> bool {
         self.0.handler_evidence(frame)
+    }
+
+    fn tables(&self) -> ClassTables {
+        self.0.tables.clone()
     }
 }
 

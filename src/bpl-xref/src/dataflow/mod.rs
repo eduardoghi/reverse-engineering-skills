@@ -97,7 +97,8 @@ pub use domain::{
     Sets, VALUE_HEIGHT, Value,
 };
 pub use effects::{
-    CallEffects, CallFlow, CallSummary, ConservativeEffects, GivesBack, Preservation, StackDelta,
+    CallEffects, CallFlow, CallSummary, ClassTables, ConservativeEffects, GivesBack, Preservation,
+    StackDelta,
 };
 pub use hypotheses::{Hypothesis, HypothesisSet};
 pub use left::{Left, MOST_LEFT, Put, Received, Write};
@@ -399,6 +400,9 @@ pub enum PointError {
 /// What a function does that the values at its points do not say.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Whole {
+    /// The lowest RVA of an instruction that writes at a known address inside one of the tables of
+    /// the effects ([`CallEffects::tables`]).
+    pub over_table: Option<u32>,
     /// It calls by a register that has a known address, and nobody read that routine.
     pub calls_known: bool,
 }
@@ -439,8 +443,10 @@ impl Solution {
 
     /// What the function does that no value of it says.
     pub(crate) fn whole(&self) -> Whole {
+        let stack = &self.metrics.stack;
         Whole {
-            calls_known: self.metrics.stack.strays.calls_known(),
+            over_table: stack.over_table,
+            calls_known: stack.strays.calls_known(),
         }
     }
 
@@ -807,6 +813,7 @@ fn program(
         first_dwords: FirstDwords::default(),
         changes: solve::Changes::new(),
         by: vec![transfer::NO_REG; flow.calls.len()],
+        tables: effects.tables(),
     };
     program
         .summaries

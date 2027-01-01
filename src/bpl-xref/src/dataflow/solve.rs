@@ -42,13 +42,13 @@ use super::domain::{
     Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, HYPOTHESES, Kind, Sets, VALUE_HEIGHT,
     Value,
 };
-use super::effects::{CallSummary, UNKNOWN_CALL};
+use super::effects::{CallSummary, ClassTables, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::may::MayWrite;
 use super::records;
 use super::shown::{self, offset};
 use super::state::{Keys, MAX_KEYS, State, search_work};
-use super::strays::Strays;
+use super::strays::{self, Strays};
 use super::transfer::{
     self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, Src, apply, known_esp, load,
 };
@@ -129,6 +129,8 @@ pub(crate) struct Program {
     pub changes: Changes,
     /// The register that each call goes by, `NO_REG` for one that goes by no register.
     pub by: Vec<Gpr>,
+    /// [`super::CallEffects::tables`].
+    pub tables: ClassTables,
 }
 
 impl Program {
@@ -184,6 +186,9 @@ impl Program {
             }
             noted.note(&state, op, at, cx.summaries, cx.arena.sets());
             noted.strays.note(&state, op, cx.arena.sets());
+            if noted.over_table.is_none() && self.writes_table(&state, op, cx)? {
+                noted.over_table = Some(site);
+            }
             if !pushed.is_empty() {
                 (cx.pay)(pushed.len() as u64)?;
                 overwrite(&state, op, &mut pushed);
@@ -204,6 +209,28 @@ impl Program {
         }
         noted.changed = cx.changed - changed;
         Ok((state, saved))
+    }
+
+    /// Whether `op` writes at a known address inside one of `tables`. The search is paid for before
+    /// it runs, and an address out of all of them needs none.
+    fn writes_table(&self, state: &State, op: &Op, cx: &mut Cx<'_>) -> Result<bool, Exhaustion> {
+        let (Some(&(first, _)), Some(&(_, last))) = (self.tables.first(), self.tables.last())
+        else {
+            return Ok(false);
+        };
+        let mut written = None;
+        shown::writes(op, |mem, _| {
+            let at = strays::fixed(state, mem, cx.arena.sets());
+            written = at.map(|at| (at, at.saturating_add(u32::from(mem.size.max(1)))));
+        });
+        let Some((from, to)) = written.filter(|&(from, to)| from < last && to > first) else {
+            return Ok(false);
+        };
+        (cx.pay)(search_work(self.tables.len()))?;
+        let before = self.tables.partition_point(|&(start, _)| start < to);
+        Ok(self.tables[..before]
+            .last()
+            .is_some_and(|&(_, end)| end > from))
     }
 }
 
@@ -236,6 +263,8 @@ pub(crate) struct Noted {
     /// The parts of the frame that its calls may change ([`Cx::changed`]).
     pub changed: u32,
     pub strays: Strays,
+    /// The RVA of the first instruction that writes in one of [`Program::tables`].
+    pub over_table: Option<u32>,
 }
 
 impl Default for Noted {
@@ -253,6 +282,7 @@ impl Default for Noted {
             ebp: None,
             changed: 0,
             strays: Strays::default(),
+            over_table: None,
         }
     }
 }
@@ -1137,6 +1167,9 @@ pub struct StackCheck {
     /// Reached blocks whose entry ESP is not known.
     pub unknown_entries: u32,
     pub(crate) strays: Strays,
+    /// The lowest RVA of an instruction that writes at a known address inside the table of a class,
+    /// when the tables were given ([`super::CallEffects::tables`]).
+    pub(crate) over_table: Option<u32>,
 }
 
 impl StackCheck {
@@ -1178,6 +1211,10 @@ pub(crate) fn check_stack(
         }
         let noted = &fixpoint.notes[at];
         check.strays = check.strays.union(noted.strays);
+        check.over_table = match (check.over_table, noted.over_table) {
+            (Some(one), Some(other)) => Some(one.min(other)),
+            (one, other) => one.or(other),
+        };
         let exit = fixpoint.exit_esp[at];
         if exit == Value::BOT {
             check.returns_elsewhere += 1;

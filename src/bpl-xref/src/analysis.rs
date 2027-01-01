@@ -48,7 +48,7 @@ use crate::claim::{
 };
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
-use crate::dataflow::{DefinitionStats, DegradeCause};
+use crate::dataflow::{ClassTables, DefinitionStats, DegradeCause};
 use crate::locate::{
     Again, Exhaustion, ExportNeighbors, LEFT_OUT_WORK, Locator, LocatorTables, Place, Symbol,
 };
@@ -326,10 +326,18 @@ impl<'a, 'p> Analysis<'a, 'p> {
     pub(crate) fn suppose(&mut self, accepted: ProgramSet) {
         let frame = Supposition::ConstructorFrame;
         if accepted.contains(frame) != self.values.accepted.contains(frame) {
+            let tables = std::mem::take(&mut self.values.effects.tables);
             self.values = ValueSession::new();
+            self.values.effects.tables = tables;
             self.callers = CallerSession::default();
         }
         self.values.accepted = accepted;
+    }
+
+    /// Tells the lists of the functions asked from here on whether one writes in one of `tables`
+    /// ([`crate::values::Trace::whole`]), which are in order and apart from each other.
+    pub(crate) fn watch_tables(&mut self, tables: ClassTables) {
+        self.values.effects.tables = tables;
     }
 
     /// What the answers of the session may suppose about the program.

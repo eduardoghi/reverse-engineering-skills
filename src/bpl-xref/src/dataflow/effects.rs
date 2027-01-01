@@ -9,6 +9,8 @@
 //! information ever keeps a value. A destroyed register may hold any value,
 //! its old one included.
 
+use std::sync::Arc;
+
 use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::left::Left;
@@ -198,6 +200,9 @@ impl CallSummary {
     }
 }
 
+/// Where the tables of some classes start and end, as [`CallEffects::tables`] has them.
+pub type ClassTables = Arc<Vec<(u32, u32)>>;
+
 /// Effects of the calls of a flow, asked once per call site.
 pub trait CallEffects {
     /// The effect of the target. The dataflow adds to it what the call itself
@@ -214,6 +219,12 @@ pub trait CallEffects {
     /// pointer that the frame saved. None by default.
     fn handler_ebp(&self, _flow: &Flow, _frame: &ExceptionFrame) -> bool {
         false
+    }
+
+    /// The tables of the classes of the image, each by where it starts and ends, in order and apart
+    /// from each other, for a reader that asks whether the function writes in one. None by default.
+    fn tables(&self) -> ClassTables {
+        ClassTables::default()
     }
 }
 

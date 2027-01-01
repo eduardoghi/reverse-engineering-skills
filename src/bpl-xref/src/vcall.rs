@@ -21,8 +21,9 @@
 //! that goes through the call, read from the start of the function that it
 //! names, and `reach` says when a call that may not return comes before. It
 //! takes the tables and the code as the files have them, so a program that
-//! writes over them is outside of it, even when the function of the call does
-//! it.
+//! writes over them is outside of it. Only a write that the function of the
+//! call makes at a known address inside the table of a class of its image is
+//! seen, and the answer then lacks the slot.
 //!
 //! The words for the function are those of `case`. When another function may
 //! have the call too, the answer says why beside the level, which stays, since
@@ -69,7 +70,7 @@ use crate::callers::Entry;
 use crate::cfg::{CfgLimits, search_work};
 use crate::claim::is_fixed;
 use crate::classes::{ClassWorld, OpenCause, OpenSet};
-use crate::dataflow::{Hypothesis, HypothesisSet};
+use crate::dataflow::{ClassTables, Hypothesis, HypothesisSet};
 use crate::denial::Denial;
 use crate::images::ImageSet;
 use crate::interfaces::Interfaces;
@@ -1230,6 +1231,29 @@ impl Drop for Direct {
     }
 }
 
+/// Where the table at `vmt` starts and ends. One without a known end has its first slot.
+fn table_range(vmt: Va, end: Option<Va>) -> (u32, u32) {
+    // An address of a PE32 has 32 bits.
+    let start = vmt.0 as u32;
+    let least = start.saturating_add(4);
+    (start, end.map_or(least, |end| least.max(end.0 as u32)))
+}
+
+/// Where the table of each class of the image of the calls starts and ends, in order.
+fn class_tables(set: &ImageSet<'_>, budget: &mut Budget) -> Result<ClassTables, Error> {
+    let mut tables = Vec::new();
+    if let Some(first) = set.images().first() {
+        let index = first.classes();
+        let classes = index.classes();
+        budget.allocate(&mut tables, classes.len())?;
+        budget.work(classes.len() as u64 * (1 + search_work(index.mark_count())))?;
+        let range = |vmt| table_range(vmt, index.vmt_end(vmt));
+        tables.extend(classes.iter().map(|class| range(class.vmt)));
+        sort_by_key(&mut tables, budget, |&table| table)?;
+    }
+    Ok(ClassTables::new(tables))
+}
+
 /// Traces the calls and reads the tables, and gives `then` the answers, with
 /// the position in the first trace of each site asked.
 fn solve<T>(
@@ -1272,6 +1296,12 @@ fn solve<T>(
         Some(limits) => Analysis::with_session_limits(image, budget, limits),
         None => Analysis::new(image, budget),
     };
+    if stop.is_none()
+        && let Some(set) = &set
+        && let Some(tables) = unless_spent(&mut stop, class_tables(set, analysis.budget()))?
+    {
+        analysis.watch_tables(tables);
+    }
     let interfaces = Interfaces::default();
     let moves = Moves::new(classes.set());
     // What the code shows against an answer is looked for with nothing refused,

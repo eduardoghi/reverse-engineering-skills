@@ -225,7 +225,8 @@ impl Trace {
         self.function
     }
 
-    /// What the function does that no definition says.
+    /// What the function does that no definition says. A write in the table of a class is seen only
+    /// when the session watches them.
     pub(crate) fn whole(&self) -> Whole {
         self.whole
     }
