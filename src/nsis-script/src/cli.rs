@@ -30,10 +30,11 @@ Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not
 compressed. ANSI and 64-bit installers, bzip2 and the Unicode fork of NSIS 2 are
 refused. So is an installer whose code or texts aren't all before its data and in
 the first 16 MiB of the file, which is all that is looked at, or whose program has
-the texts of NSIS and isn't laid out as the NSIS compiler writes it. The logging
-distribution, built with NSIS_CONFIG_LOG, numbers some opcodes differently, and a
-text in the code of its installers tells them from the others. An opcode without a
-name prints with its number in the standard distribution.
+the texts of NSIS and isn't laid out as the NSIS compiler writes it, or has outside
+its code what tells how the installer reads itself. The logging distribution, built
+with NSIS_CONFIG_LOG, numbers some opcodes differently, and a text in the code of
+its installers tells them from the others. An opcode without a name prints with
+its number in the standard distribution.
 
 An installer has the code of one method of compression, and its data could read
 as something else with another. This reads the header with the method that the
