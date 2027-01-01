@@ -584,8 +584,19 @@ list shows. Where it doesn't, every replacement is refused, also of a file witho
 message that says that the folder doesn't tell. Files that aren't there yet are still written. FAT and exFAT
 have no such list, so files are replaced there.
 
-On Linux and macOS `extract` doesn't ask about the audit entries of Windows, so on a mounted share or NTFS
-volume the ones of a replaced file can be lost without a message.
+On Linux and macOS, every replacement is refused in the same way on a mount that doesn't show what a file has,
+since its owner, DACL, audit entries or attributes would be lost without a sign of it. New files are written
+there. `extract` knows such a mount by its type:
+
+- on Linux, a share (`cifs` or `smb3`), an NTFS volume (`ntfs3`, `ntfs` or the `fuseblk` of `ntfs-3g`), a drive
+  of Windows in WSL and a shared folder of VirtualBox (`vboxsf`)
+- a mount of FUSE, `9p` or `virtiofs` that passes on no extended attributes, such as `sshfs`
+- an NFS mount whose server doesn't show ACLs
+- on macOS, a share (`smbfs`), NFS and macFUSE
+- on Linux, any folder when `/proc` isn't mounted or doesn't have its mount, as in some chroots
+
+NFS before 4.2 shows the ACL and not the `user.*` attributes, so these are lost there without a message, and so is
+what any other network file system keeps and doesn't show.
 
 Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
 could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and

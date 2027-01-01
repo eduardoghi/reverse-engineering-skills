@@ -1811,13 +1811,92 @@ def write_all(descriptor, data):
 def extended_attributes(descriptor):
     """The attributes of a file that its replacement has to keep. security.* has the label that the folder gives, and
     capabilities, which writing over a file removes too."""
+    return {name for name in listed_attributes(descriptor) or () if not name.startswith("security.")}
+
+
+# The file systems that don't show an owner, a list or an attribute that a file can have, those of Windows first of all.
+# What a file has is then lost in a replacement without a sign of it.
+UNTOLD_MOUNTS = {"cifs", "smb3", "smbfs", "ntfs", "ntfs3", "fuseblk", "drvfs", "vboxsf"}
+UNTOLD_MOUNTS_OF_MAC = {"smbfs", "nfs", "macfuse", "osxfuse"}
+NO_ATTRIBUTES = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
+Mount = namedtuple("Mount", "kind source options")
+
+
+def mount_of(mountinfo, number):
+    """A mount of /proc/self/mountinfo by its number, or None if it isn't there."""
+    for line in mountinfo.splitlines():
+        place, separator, mounted = line.partition(" - ")  # a space in a path is written as \040
+        if separator and place.split(" ")[0] == number:
+            return Mount(*mounted.split(" ", 2))
+    return None
+
+
+def linux_mount(folder):
+    """The mount that a folder is on, or None where Linux doesn't tell, as without /proc. It is found by its number, since
+    the device of a subvolume of btrfs is in no line."""
     try:
-        names = os.listxattr(descriptor)
+        with open(f"/proc/self/fdinfo/{folder}", encoding="ascii") as file:
+            number = re.search(r"^mnt_id:\s*(\d+)", file.read(), re.MULTILINE)
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as file:
+            return number and mount_of(file.read(), number[1])
+    except OSError:
+        return None
+
+
+def mac_mount(folder):
+    import ctypes
+
+    library, found = ctypes.CDLL(None, use_errno=True), ctypes.create_string_buffer(4096)
+    # The name that an Intel Mac has for the function that fills the struct statfs of today.
+    if getattr(library, "fstatfs$INODE64", library.fstatfs)(folder, found):
+        return None
+    return Mount(found.raw[72:88].split(b"\0")[0].decode("ascii", "replace"), "", "")  # f_fstypename
+
+
+def listed_attributes(file):
+    """The names of the extended attributes of a file, or None where the file system has no such thing."""
+    try:
+        return os.listxattr(file)
     except OSError as error:
-        if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):  # a file system without them
-            return set()
+        if error.errno in NO_ATTRIBUTES:
+            return None
         raise
-    return {name for name in names if not name.startswith("security.")}
+
+
+def tells_of_acl(file):
+    """Whether NFS shows the ACL of a file, which not every server does."""
+    if "system.nfs4_acl" in (listed_attributes(file) or ()):
+        return True
+    try:
+        os.getxattr(file, "system.posix_acl_access")
+    except OSError as error:
+        if error.errno in NO_ATTRIBUTES:
+            return False
+        if error.errno != errno.ENODATA:
+            raise
+    return True
+
+
+def is_told(mount, file, is_mac=False):
+    """Whether a mount shows what a file on it has that a new one has to keep."""
+    if is_mac:
+        return mount.kind not in UNTOLD_MOUNTS_OF_MAC
+    passes_on = mount.kind in ("9p", "virtiofs")
+    # WSL has the drives of Windows on these two.
+    if mount.kind in UNTOLD_MOUNTS or passes_on and "drvfs" in mount.source + mount.options:
+        return False
+    if mount.kind in ("nfs", "nfs4"):
+        return tells_of_acl(file)
+    # These can have anything behind them, and the ones without attributes, such as sshfs, don't say that there are some.
+    if passes_on or mount.kind.split(".")[0] == "fuse":
+        return listed_attributes(file) is not None
+    return True
+
+
+def mount_not_told(path, mount):
+    where = f"as on a mount of the type {escape(mount.kind)}" if mount else "since the system doesn't tell what is mounted there"
+    return HspError(f"{escape(path)}: this folder doesn't tell whether the old one has an owner, access lists, audit entries "
+                    f"or attributes that a new file can't keep, {where}, so the old one stays. Extract into another folder")
 
 
 def keep_attributes(old, new, path):
@@ -1861,6 +1940,7 @@ class OutputFolder:
         self.path, self.source = path, source
         # O_PATH asks for no permission to list the folder, which writing in it doesn't need either.
         self.folder = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
+        self.mounts = []
 
     def close(self):
         os.close(self.folder)
@@ -1918,6 +1998,7 @@ class OutputFolder:
             self._require_replaced(info, path)
             if os.path.samestat(info, self.source):
                 raise input_as_output(path)
+            self._require_told(old, path)
             return open(old, "wb", buffering=0), info
         except BaseException:
             os.close(old)
@@ -1927,6 +2008,16 @@ class OutputFolder:
         self._require_file(info, path)
         if is_planted(os.fstat(self.folder), info, os.geteuid()):
             raise not_written_over(path, "a file of another user in a shared sticky folder")
+
+    def _require_told(self, old, path):
+        mount_at = {"linux": linux_mount, "darwin": mac_mount}.get(sys.platform)
+        if not mount_at:
+            return
+        if not self.mounts:  # asked once, and only for a file that is replaced
+            self.mounts.append(mount_at(self.folder))
+        mount = self.mounts[0]
+        if not mount or not is_told(mount, old, sys.platform == "darwin"):
+            raise mount_not_told(path, mount)
 
     def _open_leased(self, name, path):
         """Open a file for writing once its lease is given up, as writing in place waits for. The file is found first
@@ -2920,6 +3011,11 @@ setgid or sticky, its owner and group, and its extended attributes, on Linux wit
 The security.* ones are the ones that the folder gives, and trusted.* ones, which may not be
 visible without privilege, are then lost. What else the folder gives a new file stays. When one of
 these can't be kept, the old file stays. Other hard links to the old file keep its content.
+
+On Linux and macOS every replacement is refused where the system doesn't show what a file has, while
+new files are still written there. That is a share, an NTFS volume, a drive of Windows in WSL, sshfs
+and other mounts of FUSE without attributes, NFS that shows no ACL, and on Linux any folder without
+/proc.
 
 On Windows a replaced file keeps its owner, group, DACL, hidden, system, not content indexed and
 compressed attributes, named streams and creation time, or isn't replaced. The new content is

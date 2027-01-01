@@ -199,6 +199,54 @@ class Rules(unittest.TestCase):
             with self.subTest(release):
                 self.assertIs(hsp.is_recent(release), recent)
 
+    def test_mount_is_found_by_its_number(self):
+        text = ("22 1 0:27 / / rw,relatime shared:1 - btrfs /dev/sda2 rw,subvol=/@\n"
+                "222 22 0:59 / /mnt/a\\040-\\040b rw shared:410 master:2 - cifs //server/share rw,vers=3.1.1\n"
+                "31 22 0:60 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=0\n"
+                "32 22 0:61 / /mnt/d rw - fuse.sshfs  rw\n"
+                "a line of something else\n")
+        for number, mount in (("22", ("btrfs", "/dev/sda2", "rw,subvol=/@")), ("2", None), ("59", None), ("a", None),
+                              ("222", ("cifs", "//server/share", "rw,vers=3.1.1")),
+                              ("31", ("9p", "C:\\134", "rw,aname=drvfs;path=C:\\;uid=0")), ("32", ("fuse.sshfs", "", "rw"))):
+            with self.subTest(number):
+                self.assertEqual(hsp.mount_of(text, number), mount)
+
+    def test_mounts_that_do_not_tell_what_a_file_has(self):
+        no, nothing = OSError(errno.EOPNOTSUPP, "not supported"), OSError(errno.ENODATA, "no data")
+        drive = ("C:\\134", "rw,aname=drvfs;path=C:\\")
+        for kind, more, names, acl, told in (
+            # These don't show an owner, a list or an attribute, whatever they answer.
+            *((kind, ("x", "rw"), [], nothing, False)
+              for kind in ("cifs", "smb3", "smbfs", "ntfs", "ntfs3", "fuseblk", "drvfs", "vboxsf")),
+            ("9p", drive, [], nothing, False),
+            ("virtiofs", ("drvfsaC", "rw"), [], nothing, False),
+            # These can have anything behind them, and some pass it on.
+            *((kind, ("x", "rw"), names, nothing, names is not no)
+              for kind in ("fuse", "fuse.sshfs", "fuse.mergerfs", "9p", "virtiofs") for names in (no, [], ["user.a"])),
+            # What a server of NFS shows.
+            ("nfs", ("x", "rw"), [], nothing, True),
+            ("nfs", ("x", "rw"), ["system.posix_acl_access"], b"acl", True),
+            ("nfs", ("x", "rw"), [], no, False),
+            ("nfs", ("x", "rw"), no, no, False),
+            ("nfs4", ("x", "rw"), ["system.nfs4_acl"], no, True),
+            ("nfs4", ("x", "rw"), ["user.a"], no, False),
+            # A file system of this machine isn't asked. FAT has nothing to tell.
+            *((kind, ("x", "rw"), no, no, True) for kind in ("ext4", "btrfs", "xfs", "tmpfs", "overlay", "vfat", "exfat", "zfs")),
+        ):
+            with self.subTest(kind=kind, names=names, acl=acl), \
+                    mock.patch.object(hsp.os, "listxattr", create=True, side_effect=[names]), \
+                    mock.patch.object(hsp.os, "getxattr", create=True, side_effect=[acl]):
+                self.assertIs(hsp.is_told(hsp.Mount(kind, *more), 0), told)
+        for kind, told in (("smbfs", False), ("nfs", False), ("macfuse", False), ("apfs", True), ("hfs", True), ("msdos", True)):
+            with self.subTest(mac=kind):
+                self.assertIs(hsp.is_told(hsp.Mount(kind, "", ""), 0, is_mac=True), told)
+        for name in ("listxattr", "getxattr"):
+            with self.subTest(fails=name), mock.patch.object(hsp.os, "listxattr", create=True, return_value=[]), \
+                    mock.patch.object(hsp.os, "getxattr", create=True, side_effect=nothing), \
+                    mock.patch.object(hsp.os, name, create=True, side_effect=OSError(errno.EIO, "broken")), \
+                    self.assertRaises(OSError):
+                hsp.is_told(hsp.Mount("nfs", "x", "rw"), 0)
+
     def test_every_change_of_a_file_is_seen(self):
         before = dict.fromkeys(("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns",
                                 "st_atime_ns"), 1)
@@ -1006,6 +1054,37 @@ if hasattr(os, "listxattr"):
                         result = self.inside()
                     self.assertIn(what, result[2])
                     self.assert_old_stays(result)
+
+        @unittest.skipUnless(sys.platform in ("linux", "darwin"), "only asked on Linux and macOS")
+        def test_file_on_a_mount_that_does_not_tell_is_only_written_when_it_is_new(self):
+            asks = "linux_mount" if sys.platform == "linux" else "mac_mount"
+            files = [("b.bin", NEW), ("c.bin", NEW), ("new.bin", NEW)]
+            for mount, reason in ((hsp.Mount("cifs", "//server/share", "rw"), "as on a mount of the type cifs"),
+                                  (None, "since the system doesn't tell what is mounted there")):
+                with self.subTest(reason), mock.patch.object(hsp, asks, return_value=mount) as asked:
+                    for name in ("b.bin", "c.bin"):
+                        (self.out / name).write_bytes(OLD)
+                    (self.out / "new.bin").unlink(missing_ok=True)
+                    self.assertEqual(self.inside(files=files[2:])[0], 0)
+                    self.assertEqual(((self.out / "new.bin").read_bytes(), asked.call_count), (NEW, 0))
+                    for name in ("b.bin", "c.bin"):
+                        code, _, err = self.inside(files=[(name, NEW)])
+                        self.assertEqual(code, 2)
+                        self.assertIn(f"{name}: this folder doesn't tell whether the old one has an owner, access lists", err)
+                        self.assertIn(reason, err)
+                        self.assertEqual((self.out / name).read_bytes(), OLD)
+                    self.assert_no_leftover()
+
+        @unittest.skipUnless(sys.platform in ("linux", "darwin"), "only asked on Linux and macOS")
+        def test_mount_is_asked_for_once(self):
+            asks = "linux_mount" if sys.platform == "linux" else "mac_mount"
+            names = ("b.bin", "c.bin")
+            for name in names:
+                (self.out / name).write_bytes(OLD)
+            with mock.patch.object(hsp, asks, side_effect=getattr(hsp, asks)) as asked:
+                self.assertEqual(self.inside(files=[(name, NEW) for name in names])[0], 0)
+            self.assertEqual(asked.call_count, 1)
+            self.assertEqual([(self.out / name).read_bytes() for name in names], [NEW, NEW])
 
         def test_security_attributes_are_not_copied(self):
             names = ["security.capability", "security.selinux", "user.a", "system.posix_acl_access"]
