@@ -10,15 +10,14 @@ mod input;
 #[allow(dead_code)] // Only `defer` is used here.
 mod interrupt;
 mod native;
-mod oodle;
 mod output;
 mod props;
+mod reference;
 mod save;
 mod tag;
 mod text;
 mod unpack;
 
-use std::ffi::OsString;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -55,7 +54,8 @@ Usage:
 const DETAILS: &str = "\
 Options:
   --depth N     levels of struct fields to list (default 0)
-  --oodle LIB   Oodle library for Oodle-compressed blocks
+  --oodle LIB   Oodle library for Oodle-compressed blocks, read by the Python
+                version
   -h, --help    show this help
   --version     show the version
 
@@ -78,6 +78,11 @@ with its folder, ./NAME for the current one, since a name alone is looked for
 only where the system keeps its libraries. The library runs inside ue-save, so
 use one you trust.
 
+A command line with --oodle, whole or shortened, runs the Python version of
+ue-save, since this executable loads no library. It needs Python 3, and what it
+prints, its limits and its exit codes are the ones of that version. The limits
+and the codes below are the ones of a call without --oodle.
+
 Each zlib block has to be a complete stream of the size its table gives, and the
 table has to add up to the totals. A file that ends in the middle of a chunk is
 an error, but one cut right between two chunks looks complete to unpack, since
@@ -92,7 +97,8 @@ Limits:
 
 Exit codes are 0 when the save was listed or unpacked, 1 when the file or one of its
 values couldn't be read or the output couldn't be written, 2 for a wrong command
-line, 130 when interrupted and 141 when the reader of the output stops. An
+line, 130 when interrupted and 141 when the reader of the output stops. It is 127
+when --oodle is asked for and the Python version can't run. An
 interruption that comes while unpack writes over a file takes effect once the
 file is whole. An array with fewer items than
 it declares and a list of fields that breaks after one of them are values that
@@ -113,7 +119,6 @@ enum Request {
 
 struct Command {
     file: PathBuf,
-    oodle: Option<OsString>,
     action: Action,
 }
 
@@ -123,6 +128,10 @@ enum Action {
 }
 
 fn main() -> ExitCode {
+    let args = || std::env::args_os().skip(1);
+    if args().any(|arg| reference::asks_for_oodle(&arg)) {
+        return reference::run(args());
+    }
     match thread::Builder::new().stack_size(STACK).spawn(tool) {
         // A panic has already printed its message.
         Ok(tool) => tool.join().unwrap_or(ExitCode::from(101)),
@@ -158,7 +167,7 @@ fn tool() -> ExitCode {
 
 /// Reads the command line from left to right, so the first error or request for a text decides.
 fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
-    let (mut command, mut depth, mut oodle) = (None, 0, None);
+    let (mut command, mut depth) = (None, 0);
     let mut names = Vec::new();
     while let Some(arg) = args.next().map_err(|error| escape(&error.to_string()))? {
         match (arg, command) {
@@ -178,9 +187,6 @@ fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
                     .and_then(|value| value.parse().ok())
                     .ok_or_else(|| format!("--depth {} isn't a number", escape_os(&value)))?;
             }
-            (Long("oodle"), Some(_)) => {
-                oodle = Some(args.value().map_err(|error| error.to_string())?);
-            }
             (Value(name), Some((_, count))) if names.len() < count => names.push(name),
             (Value(name), _) => return Err(format!("unexpected argument {}", escape_os(&name))),
             (Long(name), _) => return Err(format!("unknown option --{}", escape(name))),
@@ -197,17 +203,13 @@ fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
         (Some(_), ..) => return Err("unpack needs a file and an output file".to_owned()),
         (None, ..) => return Err("no command given".to_owned()),
     };
-    Ok(Request::Read(Command {
-        file,
-        oodle,
-        action,
-    }))
+    Ok(Request::Read(Command { file, action }))
 }
 
 fn run(command: &Command) -> Result<()> {
     let input = Input::open(&command.file).map_err(|error| Error::Fatal(error.to_string()))?;
     let warn = |message: &str| complain(TOOL, message);
-    let mut save = Save::open(input, command.oodle.clone(), warn)?;
+    let mut save = Save::open(input, warn)?;
     let len = save.len();
     match &command.action {
         Action::Props { depth } => {
