@@ -248,10 +248,11 @@ where the tool says so, from the first release that runs each one in Rust. An ol
 in Python. In a clone, build one with `rustup` and `python3 src/native/build.py NAME`, and again when its source
 changes, because an old one is refused. Where there is no executable, which is macOS, Linux on ARM and any copy of
 this repository where nothing was built, the version in Python runs in its place, `src/NAME/reference/NAME`. The
-first call says so on stderr, and `NAME --version` always tells which one runs. Windows 11 on ARM runs the
-executable for x86-64. The one of a release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on
-an older system, and the status there isn't 0. With the name of the tool in capitals, `_` for `-` and
-`_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in Python runs, there or on any other system.
+first call says so on stderr, and `NAME --version` tells which one runs, but for `inno-unpack`, whose version in
+Python has no such option. Windows 11 on ARM runs the executable for x86-64. The one of a release for Linux needs
+glibc 2.28 or newer, so it doesn't start on Alpine or on an older system, and the status there isn't 0. With the
+name of the tool in capitals, `_` for `-` and `_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in
+Python runs, there or on any other system.
 
 ### Claude Code
 
