@@ -52,6 +52,9 @@ const LAYOUTS: [&str; 3] = [
 const SECTOR: u32 = 512;
 const PAGE: u32 = 0x1000;
 const EXECUTABLE: u32 = 0x2000_0000;
+/// The sections of the longest of those, with .reloc. A table can say it has up to 65,535, so no more than this are looked
+/// at.
+const MOST_SECTIONS: usize = 8;
 const PE32_PLUS: u16 = 0x20b;
 
 /// Texts in the code of the installer. Every build has the first one, in ASCII when it is an ANSI build, only the ones for a
@@ -403,14 +406,16 @@ fn program_parts(stub: &[u8]) -> io::Result<Program> {
     // The alignments in memory and in the file.
     let field = |at| u32_at(headers, at).unwrap_or(0);
     let mut program = Program {
-        written: field(56) == PAGE && field(60) == SECTOR,
+        written: count <= MOST_SECTIONS && field(56) == PAGE && field(60) == SECTOR,
         ..Program::default()
     };
     let mut names = Vec::new();
+    let mut variables = Vec::new();
     let mut due = u64::from(PAGE);
     // Where the data of the sections so far ends in the file.
     let mut end = 0;
-    for (index, section) in table.as_chunks::<40>().0.iter().enumerate() {
+    let sections = table.as_chunks::<40>().0.iter().take(MOST_SECTIONS);
+    for (index, section) in sections.enumerate() {
         let value = |at| u32_at(section, at).unwrap_or(0);
         let (size, address, raw, offset) = (value(8), value(12), value(16), value(20));
         let name = section_name(section);
@@ -418,16 +423,14 @@ fn program_parts(stub: &[u8]) -> io::Result<Program> {
         let (start, length) = (offset as usize, raw as usize);
         let data = stub.get(start..).unwrap_or_default();
         // One after the other in memory, each with its data in whole sectors after the headers, and only the first one runs.
-        // The data of the three with the code is also one after the other in the file, and the variables have only zeros.
+        // The data of the three with the code is also one after the other in the file.
         program.written &= size != 0
             && u64::from(address) == due
             && raw % SECTOR == 0
             && u64::from(raw) <= pages
             && (raw == 0 || offset != 0 && offset % SECTOR == 0)
             && (value(36) & EXECUTABLE != 0) == (index == 0)
-            && (raw == 0 || !(1..=2).contains(&index) || start == end)
-            && (!matches!(name, b".ndata" | b".bss")
-                || data.iter().take(length).all(|&byte| byte == 0));
+            && (raw == 0 || !(1..=2).contains(&index) || start == end);
         due = u64::from(address) + pages;
         if raw != 0 {
             end = start.saturating_add(length);
@@ -437,6 +440,9 @@ fn program_parts(stub: &[u8]) -> io::Result<Program> {
         }
         if name == b".rsrc" {
             program.others.push(start..start.saturating_add(length));
+        }
+        if matches!(name, b".ndata" | b".bss") && raw != 0 {
+            variables.push(start..start.saturating_add(length));
         }
         let first = !names.contains(&name);
         names.push(name);
@@ -456,6 +462,15 @@ fn program_parts(stub: &[u8]) -> io::Result<Program> {
     let names = names.join(&b' ');
     let names = names.strip_suffix(b" .reloc").unwrap_or(&names);
     program.written &= LAYOUTS.iter().any(|layout| layout.as_bytes() == names);
+    // The variables have only zeros in the file, which are looked for when the rest of the layout is the one.
+    if program.written {
+        for range in variables {
+            let Some(data) = stub.get(range) else {
+                return outside();
+            };
+            program.written &= data.iter().all(|&byte| byte == 0);
+        }
+    }
     Ok(program)
 }
 
@@ -700,6 +715,7 @@ mod tests {
             ".text .rdata .data .data .ndata .rsrc",
             ".text .data .rdata .ndata .rsrc",
             ".text .rdata .data .ndata .rsrc .reloc .xdata",
+            ".text .data .rdata .bss .idata .ndata .rsrc .reloc .xdata",
         ];
         for names in names {
             let sections: Vec<_> = names.split(' ').map(|name| (name, &[][..])).collect();
@@ -737,6 +753,35 @@ mod tests {
                     "{name} {written}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn variables_past_what_is_read_are_refused() {
+        let own = standard(&[1; 100], &[2; 100], &[3; 100]);
+        let mut past = own.clone();
+        field(&mut past, entry(3) + 16, 0x200);
+        field(&mut past, entry(3) + 20, own.len() as u32);
+        assert!(program_parts(&past).is_err());
+        past.resize(own.len() + 0x200, 0);
+        assert!(program_parts(&past).unwrap().written);
+        // They are looked at only in a program of the layout.
+        field(&mut past, 120, 0x2000);
+        past.truncate(own.len());
+        assert!(!program_parts(&past).unwrap().written);
+    }
+
+    #[test]
+    fn no_more_sections_than_the_longest_layout_has_are_looked_at() {
+        let longest = LAYOUTS.map(|layout| layout.split(' ').count());
+        assert_eq!(longest.into_iter().max(), Some(MOST_SECTIONS - 1));
+        // The section after those says its code is far past the end, which would be refused if it were looked at.
+        for (before, refused) in [(MOST_SECTIONS - 1, true), (MOST_SECTIONS, false)] {
+            let mut sections = vec![(".ndata", &[][..]); before];
+            sections.push((".data", &[1]));
+            let mut stub = program(&sections);
+            field(&mut stub, entry(before) + 20, 1 << 30);
+            assert_eq!(program_parts(&stub).is_err(), refused, "{before}");
         }
     }
 

@@ -352,6 +352,23 @@ class Layouts(ToolCase):
             with self.subTest(case=name):
                 self.assert_refused(framed(body, size, program_), self.OUTSIDE)
 
+    def test_variables_past_what_is_looked_at_are_refused(self):
+        body, size = self.logging_installer()
+        own = standard(METHOD_MARKS["lzma"], marks(solid=True), LOGS)
+        # The variables, in the fourth section, say that they have a sector in the file after the program.
+        stub = bytearray(own)
+        section(stub, PE_AT, 3, b".ndata", 1, 0x4000, 0x200, len(own))
+        past = framed(body, size, bytes(stub))
+        self.assert_refused(past, self.OUTSIDE)
+        self.assert_read(framed(body, size, bytes(stub) + bytes(0x200)))
+
+    def test_no_more_sections_than_the_longest_layout_has_are_looked_at(self):
+        tool = load_tool()
+        stub = program(*[(b".ndata", b"")] * 1000)
+        with unittest.mock.patch.object(tool.struct, "unpack_from", wraps=struct.unpack_from) as read:
+            self.assertIsNone(tool.program_parts(stub)[2])
+        self.assertEqual(read.call_count, 8)
+
     def test_code_after_the_data_is_refused(self):
         # Windows loads a section from wherever the table says, so one that starts after the data is code as any other.
         body, size = self.logging_installer()
@@ -457,6 +474,9 @@ class Layouts(ToolCase):
             "variables that are not zeros": program(text, texts, logs, (b".ndata", b"x"), rest[1]),
             "data of the code apart in the file": patched(entry[1] + 20, struct.unpack_from("<I", own, entry[2] + 20)[0]),
             "more in the file than its pages": crowded,
+            "a section more than the longest layout has": program(*(
+                (name, {b".text": text[1], b".rdata": texts[1], b".data": LOGS}.get(name, b""))
+                for name in b".text .data .rdata .bss .idata .ndata .rsrc .reloc .xdata".split())),
             "another alignment in memory": patched(PE_AT + 56, 0x2000),
             "another alignment in the file": patched(PE_AT + 60, 0x1000),
             "a gap between sections": patched(entry[4] + 12, 0x6000),
