@@ -291,7 +291,11 @@ fn inflate(
         if status != TINFLStatus::HasMoreOutput || room == size {
             break status;
         }
-        room = size.min(2 * room);
+        let more = size.min(2 * room) - room;
+        // Not one byte further than the size of the block, which a Vec that grows by itself can pass
+        // by almost as much again.
+        out.reserve_exact(more);
+        room += more;
     };
     Err(match status {
         TINFLStatus::Done if written == size && read == block.len() => return Ok(()),
@@ -348,5 +352,13 @@ mod tests {
         }
         packed.push(0);
         assert!(read(&packed, data.len()).0.is_err());
+    }
+
+    #[test]
+    fn a_block_takes_no_more_memory_than_its_size() {
+        let size = 3 * (128 << 10);
+        let (packed, mut out) = (compress_to_vec_zlib(&vec![7; size], 1), Vec::new());
+        inflate(&mut Box::default(), &packed, &mut out, size, 0).unwrap();
+        assert_eq!(out.capacity(), size);
     }
 }
