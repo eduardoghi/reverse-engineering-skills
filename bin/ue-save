@@ -36,9 +36,11 @@ import argparse
 import ctypes
 import datetime
 import os
+import signal
 import struct
 import sys
 import zlib
+from contextlib import contextmanager
 
 PACKAGE_FILE_TAG = 0x9E2A83C1
 CHUNK_TAG = struct.pack("<Q", PACKAGE_FILE_TAG)
@@ -480,8 +482,31 @@ def object_guid(r):
     return guid
 
 
+@contextmanager
+def signals_held(path):
+    """Hold the signals that end the program while the file at path is written over, which they would leave cut. One
+    that comes then is raised again once the file is whole. A pipe or a device has no old content to lose, and can wait
+    for who takes it for long, so it is left alone."""
+    if os.path.exists(path) and not os.path.isfile(path):
+        yield
+        return
+    came = []
+    held = {}
+    for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) != signal.SIG_IGN:
+            held[number] = signal.signal(number, lambda number, frame: came.append(number))
+    try:
+        yield
+    finally:
+        for number, handler in held.items():
+            signal.signal(number, handler)
+    if came:
+        signal.raise_signal(came[0])
+
+
 def cmd_unpack(data, args):
-    with open(args.out, "wb") as fh:
+    with signals_held(args.out), open(args.out, "wb") as fh:
         fh.write(data)
     print(f"{len(data)} bytes of GVAS written to {args.out}", file=sys.stderr)
 
