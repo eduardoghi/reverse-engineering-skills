@@ -20,6 +20,8 @@ const DISKS: [&str; 8] = [
 ];
 const HIDING: [&str; 2] = ["nouser_xattr", "noxattr"];
 
+/// Not FAT and exFAT, where macOS keeps the attributes of a file in another one, `._NAME`. Nobody has
+/// seen whether those of a replaced file are kept.
 const SHOWN_ON_MAC: [&str; 2] = ["apfs", "hfs"];
 
 /// What tells whether a mount shows it.
@@ -69,11 +71,19 @@ impl Mount {
         let info = format!("/proc/self/fdinfo/{}", folder.as_raw_fd());
         let info = std::fs::read_to_string(info).ok()?;
         let number = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;
-        // In a chroot whose root isn't a mount point, only the first process can still see that mount. A
-        // number is of one mount in the whole system, so a first process with other mounts doesn't have it.
+        Self::seen(number.trim(), |process| {
+            std::fs::read(format!("/proc/{process}/mountinfo")).ok()
+        })
+    }
+
+    /// A mount by its number, from the mounts that this process sees and then from the ones of the first.
+    /// In a chroot whose root isn't a mount point, only the first process can still see that mount. A
+    /// number is of one mount in the whole system, so a first process with other mounts doesn't have it.
+    #[cfg(any(target_os = "linux", test))]
+    fn seen(number: &str, mounts_of: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Self> {
         ["self", "1"].into_iter().find_map(|process| {
-            let mounts = std::fs::read(format!("/proc/{process}/mountinfo")).ok()?;
-            Self::find(&String::from_utf8_lossy(&mounts), number.trim())
+            let mounts = mounts_of(process)?;
+            Self::find(&String::from_utf8_lossy(&mounts), number)
         })
     }
 
@@ -196,6 +206,30 @@ mod tests {
     }
 
     #[test]
+    fn a_mount_that_this_process_does_not_see_is_asked_of_the_first_one() {
+        let ours = "22 1 0:27 / / rw - tmpfs none rw\n";
+        let first =
+            "22 1 0:27 / / rw - cifs //server/share rw\n31 1 0:60 / /mnt rw - ext4 /dev/sda2 rw\n";
+        let seen = |number, ours: Option<&str>, first: Option<&str>| {
+            Mount::seen(number, |process| {
+                let mounts = match process {
+                    "self" => ours,
+                    "1" => first,
+                    _ => panic!("{process}"),
+                };
+                mounts.map(|text| text.as_bytes().to_vec())
+            })
+        };
+        let (tmpfs, ext4) = (mount("tmpfs", "rw"), mount("ext4", "rw"));
+        assert_eq!(seen("22", Some(ours), Some(first)), Some(tmpfs));
+        assert_eq!(seen("31", Some(ours), Some(first)), Some(ext4.clone()));
+        assert_eq!(seen("31", None, Some(first)), Some(ext4));
+        // Another program can have other mounts, or not be there to ask.
+        assert_eq!(seen("32", Some(ours), Some(first)), None);
+        assert_eq!(seen("31", Some(ours), None), None);
+    }
+
+    #[test]
     fn a_file_is_only_replaced_on_a_mount_that_is_known_to_show_what_it_has() {
         let told = |kind, options| mount(kind, options).told(false);
         for kind in ["tmpfs", "ramfs", "overlay", "vfat", "msdos", "exfat"] {
@@ -238,6 +272,11 @@ mod tests {
             "apfs",
             "a file system of tomorrow",
             "",
+            "overlayx",
+            "tmpfs2",
+            "ext4x",
+            "xfsx",
+            "nfs4x",
         ] {
             assert_eq!(told(kind, "rw"), Told::Never, "{kind}");
         }
@@ -253,6 +292,10 @@ mod tests {
             "virtiofs",
             "ext4",
             "",
+            "apfsx",
+            "hfs2",
+            "msdos",
+            "exfat",
         ] {
             assert_eq!(mount(kind, "").told(true), Told::Never, "{kind}");
         }

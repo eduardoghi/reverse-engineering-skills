@@ -72,10 +72,11 @@ a file, and two of them look the same. DIR is opened once, so swapping it or a f
 sends no file elsewhere, and extract ends with 2 when DIR moved. A file is only replaced on a file
 system that is known to show all that it has, and new files are written on any. Those are ext2 to ext4,
 btrfs, xfs, f2fs, bcachefs and zfs, unless mounted without ACLs or attributes, tmpfs, ramfs, overlay,
-FAT and exFAT, NFS that shows the ACL and the user.* attributes, which takes 4.2, and APFS and HFS+ on
-macOS. Every other one refuses, such as a share, an NTFS volume, any mount of FUSE, and a folder of the
-host in a container or virtual machine, and so does a folder whose mount Linux doesn't tell, as without
-/proc.
+FAT and exFAT on Linux, NFS that shows the ACL and the user.* attributes, which takes 4.2, and APFS and
+HFS+ on macOS. Every other one refuses, such as a share, an NTFS volume, any mount of FUSE, FAT and
+exFAT on macOS, and a folder of the host in a container or virtual machine, and so does a folder whose
+mount Linux doesn't tell, as without /proc. A macOS volume that ignores ownership doesn't show the owner
+that the disk has, which is then lost.
 
 On Windows, a replaced file keeps its owner, group, DACL, hidden, system and not indexed attributes,
 compression, streams and creation time, or isn't replaced. Its new content is written to a temporary
