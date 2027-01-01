@@ -400,6 +400,13 @@ mod tests {
             }
         }
 
+        /// Adds a copy of 258 bytes from 300 bytes back to a fixed block.
+        fn copy(&mut self) {
+            self.symbol(285);
+            self.code(16, 5);
+            self.put(300 - 257, 7);
+        }
+
         fn stored(&mut self, last: usize, data: &[u8]) {
             self.put(last, 3);
             self.used = 8;
@@ -497,6 +504,42 @@ mod tests {
         assert_eq!((room.out.len(), room.out.capacity()), (FIRST_ROOM, size));
         while room.grow() {}
         assert_eq!((out.len(), out.capacity()), (size, size));
+    }
+
+    /// Literals and copies of a fixed block that start up to 7 bytes before the end of the room.
+    #[test]
+    fn a_fixed_block_goes_on_past_the_room_made_so_far() {
+        for end in [FIRST_ROOM, 2 * FIRST_ROOM] {
+            for held in end - 7..=end {
+                for copy in [false, true] {
+                    let (mut random, mut stream) = (Random(3), Writer::new());
+                    stream.put(0b011, 3);
+                    for _ in 0..300 + (held - 300) % 258 {
+                        stream.symbol(random.below(256));
+                    }
+                    for _ in 0..(held - 300) / 258 {
+                        stream.copy();
+                    }
+                    if copy {
+                        stream.copy();
+                    } else {
+                        for _ in 0..20 {
+                            stream.symbol(random.below(256));
+                        }
+                    }
+                    stream.symbol(256);
+                    let (_, data, size) = reference(&stream.bytes, 3 * FIRST_ROOM);
+                    assert_eq!(size, held + if copy { 258 } else { 20 });
+                    let packed = stream.end(&data[..size]);
+                    let (done, out) = read(&packed, size);
+                    assert!(done.is_ok(), "{held} {copy}: {done:?}");
+                    assert!(out == data[..size], "{held} {copy}");
+                    // The room still grows, but not enough.
+                    let error = read(&packed, size - 1).0.unwrap_err();
+                    assert!(error.starts_with("doesn't hold"), "{held} {copy}: {error}");
+                }
+            }
+        }
     }
 
     /// `miniz_oxide` would build the tables of every one of these blocks.
