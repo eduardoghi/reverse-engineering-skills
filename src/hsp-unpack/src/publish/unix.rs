@@ -5,17 +5,18 @@
 //! replaced. The `security` attributes are the exception. The new file has the ones that the system
 //! gives it, so a capability of the old one goes, as when it is written in place. A `trusted`
 //! attribute isn't listed to who has no privilege over the system, so it is lost without a word.
+//! Where the file system itself doesn't show what a file has, as `mount.rs` says, none is replaced.
 //!
 //! On Linux a new file is written without a name, where the system can, and is given its name when
 //! it is complete, so nothing of it is left when the program is killed.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::ffi::{CStr, CString};
 use std::fs::{File, Permissions};
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 use std::path::Path;
 
@@ -24,6 +25,8 @@ use rustix::fs::CWD;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, XattrFlags};
 use rustix::io::Errno;
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+use super::mount::{Mount, check_is_told};
 use super::{changed, not_kept};
 
 /// The attribute that holds the ACL of a file on Linux.
@@ -35,6 +38,9 @@ pub struct Folder {
     mode: u32,
     owner: u32,
     user: u32,
+    /// What DIR is on. It is asked once, and only for a file that is replaced.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    mount: OnceCell<Option<Mount>>,
     /// Whether a new file is written without a name.
     #[cfg(target_os = "linux")]
     unnamed: Cell<bool>,
@@ -79,6 +85,8 @@ impl Folder {
             mode: info.mode(),
             owner: info.uid(),
             user: nix::unistd::geteuid().as_raw(),
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            mount: OnceCell::new(),
             #[cfg(target_os = "linux")]
             unnamed: Cell::new(has_unnamed_files()),
             #[cfg(target_os = "linux")]
@@ -128,6 +136,13 @@ impl Folder {
         if is_same(&found, &rustix::fs::stat(input)?) {
             return Err(io::Error::other("this is the file being read"));
         }
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        check_is_told(
+            self.mount
+                .get_or_init(|| Mount::of(self.dir.as_fd()))
+                .as_ref(),
+            &file,
+        )?;
         let info = file.metadata()?;
         let kept = Kept {
             owner: info.uid(),
@@ -249,10 +264,9 @@ impl Folder {
             let flags = RenameFlags::NOREPLACE;
             match rustix::fs::renameat_with(&self.dir, temporary, &self.dir, name, flags) {
                 Ok(()) => return Ok(()),
-                // The file system doesn't have this kind of rename.
-                Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
                 Err(Errno::EXIST) => return Err(changed()),
-                Err(error) => return Err(error.into()),
+                // The file system doesn't have this kind of rename, which each one says in its way.
+                Err(_) => {}
             }
         }
         self.link_new(temporary, name)
@@ -263,13 +277,12 @@ impl Folder {
             Ok(()) => self.remove(temporary, &Made),
             Err(Errno::EXIST) => Err(changed()),
             // Nor hard links. A file that appears from here on is replaced.
-            Err(Errno::PERM | Errno::NOSYS | Errno::NOTSUP) => {
+            Err(_) => {
                 if self.stat(name)?.is_some() {
                     return Err(changed());
                 }
                 Ok(rustix::fs::renameat(&self.dir, temporary, &self.dir, name)?)
             }
-            Err(error) => Err(error.into()),
         }
     }
 
@@ -336,18 +349,20 @@ fn refused(kind: &str) -> io::Error {
     io::Error::other(message)
 }
 
-/// The extended attributes of a file that go to the one that replaces it.
-fn attributes(file: &File) -> io::Result<Vec<(CString, Vec<u8>)>> {
-    let failed = |what: String, error: Errno| {
-        let error = io::Error::from(error);
-        io::Error::new(error.kind(), format!("can't read {what}: {error}"))
-    };
-    let names = loop {
+fn not_read(what: &str, error: Errno) -> io::Error {
+    let error = io::Error::from(error);
+    io::Error::new(error.kind(), format!("can't read {what}: {error}"))
+}
+
+/// The names of the extended attributes of a file, each one with a zero at its end.
+pub fn attribute_names(file: impl AsFd) -> io::Result<Vec<u8>> {
+    let file = file.as_fd();
+    loop {
         let size = match rustix::fs::flistxattr_query(file) {
             Ok(size) => size,
             // The file system has none.
             Err(Errno::NOTSUP | Errno::NOSYS) => 0,
-            Err(error) => return Err(failed("its attributes".to_owned(), error)),
+            Err(error) => return Err(not_read("its attributes", error)),
         };
         if size == 0 {
             return Ok(Vec::new());
@@ -356,13 +371,18 @@ fn attributes(file: &File) -> io::Result<Vec<(CString, Vec<u8>)>> {
         match rustix::fs::flistxattr(file, &mut names[..]) {
             Ok(size) => {
                 names.truncate(size);
-                break names;
+                return Ok(names);
             }
             // One was added in between.
             Err(Errno::RANGE) => {}
-            Err(error) => return Err(failed("its attributes".to_owned(), error)),
+            Err(error) => return Err(not_read("its attributes", error)),
         }
-    };
+    }
+}
+
+/// The extended attributes of a file that go to the one that replaces it.
+fn attributes(file: &File) -> io::Result<Vec<(CString, Vec<u8>)>> {
+    let names = attribute_names(file)?;
     let names = names
         .split_inclusive(|byte| *byte == 0)
         .filter_map(|name| CStr::from_bytes_with_nul(name).ok())
@@ -372,14 +392,14 @@ fn attributes(file: &File) -> io::Result<Vec<(CString, Vec<u8>)>> {
             let attribute = || format!("its attribute {}", name.to_string_lossy());
             loop {
                 let size = rustix::fs::fgetxattr_query(file, name)
-                    .map_err(|error| failed(attribute(), error))?;
+                    .map_err(|error| not_read(&attribute(), error))?;
                 let mut value = vec![0; size];
                 if size > 0 {
                     match rustix::fs::fgetxattr(file, name, &mut value[..]) {
                         Ok(size) => value.truncate(size),
                         // It grew in between.
                         Err(Errno::RANGE) => continue,
-                        Err(error) => return Err(failed(attribute(), error)),
+                        Err(error) => return Err(not_read(&attribute(), error)),
                     }
                 }
                 return Ok((name.to_owned(), value));
@@ -599,6 +619,33 @@ mod tests {
         assert_eq!(scratch.names(), ["old"]);
         assert_eq!((&*text(&old), mode(&old)), ("old", 0o640));
         assert_eq!(fs::metadata(&old).unwrap().ino(), inode);
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn nothing_is_replaced_on_a_mount_that_does_not_tell() {
+        let scratch = Scratch::new("untold");
+        let old = scratch.old("old", 0o644);
+        // macOS knows a share by another name.
+        let share = Mount::find("7 1 0:9 / /mnt rw - smbfs //server/share rw", "7");
+        assert!(share.is_some());
+        for mount in [share, None] {
+            let output = Output::open(&scratch.out).unwrap();
+            output.system.mount.set(mount).unwrap();
+            let fill = |mut file: &File| file.write_all(b"new");
+            let publish = |name| output.publish(name, &scratch.input, |error| error, fill);
+            let message = error(publish("old"));
+            assert!(
+                message.starts_with("this folder doesn't tell whether the old one has an owner"),
+                "{message}"
+            );
+            publish("new").unwrap();
+            assert_eq!(
+                (&*text(&old), scratch.names()),
+                ("old", vec!["new".into(), "old".into()])
+            );
+            fs::remove_file(scratch.out.join("new")).unwrap();
+        }
     }
 
     #[test]

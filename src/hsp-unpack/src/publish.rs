@@ -13,6 +13,8 @@ use std::io;
 use std::io::Seek;
 use std::path::Path;
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod mount;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
