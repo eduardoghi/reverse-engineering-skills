@@ -1257,9 +1257,12 @@ and may not return.
   position has what the routine put there, a number or the value that the caller passed, and an
   object that is passed keeps its class. The list leaves out the bytes at each end of a write that
   every path from it to the return, the ones of the exception handlers included, writes again for
-  certain, for up to 64 places. It leaves out the write that puts back what a load read from the
-  same place too, with the ones between the load and it. An index is taken to stay within what its
-  known bits allow. A write by one of no known bits, one that may change more than 255 bytes, and a
+  certain, for up to 64 places. The certain writes in any other place take none out and count as
+  ones that some path does not make, so the class may go away and no limit is told. In the requests
+  to real files that were measured, some routines write in up to 278 places, and with 512 places
+  every answer stays the same. It leaves out the write that puts back what a load read from the same
+  place too, with the ones between the load and it. An index is taken to stay within what its known
+  bits allow. A write by one of no known bits, one that may change more than 255 bytes, and a
   repeated one whose count is not known may change every position from where they start up to the
   address that the routine received. Past it they get as far as anyone who has that address (see
   `upward-blocks` and `cleanup-bounds`). One by an index that starts in the frame of the routine may
