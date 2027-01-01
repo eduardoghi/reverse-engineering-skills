@@ -270,6 +270,64 @@ fn an_index_can_be_the_object() {
     assert_gone("more than are followed", false, &|_| values(8));
 }
 
+/// An address that went through a register that is not followed, or that the code makes of what it
+/// loads, can be the one of any object. One that is loaded as it is has the names of its place.
+#[test]
+fn an_address_out_of_the_registers_followed_can_be_the_object() {
+    // `code`, which gives ecx, and mov [ecx+8], ecx for the field or mov [ecx], ecx for the table
+    let after = |code: &'static [u8], is_field: bool| {
+        let store: &[u8] = if is_field {
+            &[0x89, 0x49, 8]
+        } else {
+            &[0x89, 0x09]
+        };
+        move |_: &Cells| vec![Bytes(code), Bytes(store)]
+    };
+    let any: [(&str, &[u8]); 3] = [
+        // movd ecx, mm0
+        ("movd", &[0x0f, 0x7e, 0xc1]),
+        // movd ecx, xmm0
+        ("movd of sse", &[0x66, 0x0f, 0x7e, 0xc1]),
+        // movbe ecx, [edx]
+        ("movbe", &[0x0f, 0x38, 0xf0, 0x0a]),
+    ];
+    for is_field in PLACES {
+        for (name, code) in any {
+            assert_gone(name, is_field, &after(code, is_field));
+        }
+        // mov ecx, [edx]
+        assert_kept("a load", is_field, &after(&[0x8b, 0x0a], is_field));
+    }
+    // What is in the field of the object, which the call is by. xor ecx, ecx; cmove ecx, [eax+at]
+    // or add ecx, [eax+at]; mov [ecx], ecx; mov eax, [eax+8]
+    let loaded = |code: [u8; 3], at: u8| {
+        let code = Bytes(vec![0x33, 0xc9, code[0], code[1], code[2], at, 0x89, 0x09].leak());
+        move |_: &Cells| vec![code]
+    };
+    let forms = [("cmov", [0x0f, 0x44, 0x48]), ("add", [0x90, 0x03, 0x48])];
+    for (name, code) in forms {
+        assert_gone(name, true, &loaded(code, 8));
+        assert_kept(name, true, &loaded(code, 12));
+    }
+    // add ecx, fs:[eax+8], which is no place of the object
+    assert_kept("another segment", true, &|_| {
+        vec![Bytes(&[0x64, 0x03, 0x48, 8, 0x89, 0x09])]
+    });
+}
+
+/// A value that comes from outside is one that the code makes when a number is added to it.
+#[test]
+fn a_sum_with_what_comes_from_outside_is_not_of_the_field() {
+    // push [edx]; pop ecx; add ecx, `number`; mov [eax+8], ecx
+    let put = |number: u8| {
+        let code = vec![0xff, 0x32, 0x59, 0x83, 0xc1, number, 0x89, 0x48, 8];
+        let code = Bytes(code.leak());
+        move |_: &Cells| vec![code]
+    };
+    assert_kept("as it is", true, &put(0));
+    assert_taken("another one", true, 6, &put(4));
+}
+
 /// An address that has more names than are kept may be the object, and so may one of more loads or of
 /// more definitions. The last one that fits is told apart from it.
 #[test]

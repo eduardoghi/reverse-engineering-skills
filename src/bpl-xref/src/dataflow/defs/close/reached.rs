@@ -65,13 +65,12 @@ pub enum ReachedValue {
 }
 
 impl ReachedValue {
-    /// The same number or address with `disp` added.
+    /// The value with `disp` added, which makes another one of what is not a number.
     fn plus(self, disp: i32) -> Self {
         match self {
             _ if disp == 0 => self,
             Self::Number(number) => Self::Number(number.wrapping_add_signed(disp)),
-            Self::Object(_) | Self::Defined(_) | Self::Made => Self::Made,
-            Self::Unknown => self,
+            _ => Self::Made,
         }
     }
 }
@@ -760,7 +759,12 @@ fn loaded_by(op: &Op, to: Gpr) -> Option<Mem> {
         } => Some(mem),
         _ => None,
     }
-    .filter(|mem| mem.size == 4 && mem.bit == NO_REG && mem.segment == Segment::Flat)
+    .filter(is_dword)
+}
+
+/// Whether `mem` is a dword of the memory that every address names.
+fn is_dword(mem: &Mem) -> bool {
+    mem.size == 4 && mem.bit == NO_REG && mem.segment == Segment::Flat
 }
 
 /// The registers whose values are in what `op` calculates.
@@ -1693,6 +1697,17 @@ impl Read<'_> {
                 ..
             }
             | Op::XchgMem { .. } => return Ok(own),
+            // It can be any pointer that the function had, kept in another register or calculated
+            // from what it loads, as by `movd` and `movbe`.
+            Op::Generic {
+                untracked: true, ..
+            } => return Ok(own.or_cut(true)),
+            Op::Generic {
+                load: Some(_),
+                store: None,
+                writes,
+                ..
+            } => return Ok(own.or_cut(writes == 1 << reg)),
             Op::Generic { load: Some(_), .. } => return Ok(own),
             _ => {}
         }
@@ -1708,17 +1723,28 @@ impl Read<'_> {
             let one = self.names_of(&from.reached, followed, closing, meter)?;
             names.join(&one.plus(0, !is_choice));
         }
-        if let Op::CondMove {
-            src: Src::Load(_), ..
-        }
-        | Op::Binary {
-            src: Src::Load(_), ..
-        }
-        | Op::Extend {
-            src: Src::Load(_), ..
-        } = what
-        {
-            names.join(&own);
+        match *what {
+            Op::CondMove {
+                src: Src::Load(mem),
+                ..
+            }
+            | Op::Binary {
+                src: Src::Load(mem),
+                ..
+            } if is_dword(&mem) => {
+                let one = self.names_loaded(op, &mem, own, followed, closing, meter)?;
+                names.join(&one.plus(0, !is_choice));
+            }
+            Op::CondMove {
+                src: Src::Load(_), ..
+            }
+            | Op::Binary {
+                src: Src::Load(_), ..
+            }
+            | Op::Extend {
+                src: Src::Load(_), ..
+            } => names.join(&own),
+            _ => {}
         }
         if is_choice {
             return Ok(if names.count != 0 || names.made {
@@ -2500,10 +2526,7 @@ impl Read<'_> {
             let budget = meter.budget.parent_mut();
             Ok::<_, Stop>(budget.push(values, value)?)
         };
-        let whole = match disp {
-            0 => ReachedValue::Defined(site),
-            _ => ReachedValue::Made,
-        };
+        let whole = ReachedValue::Defined(site).plus(disp);
         let (Some(op), DefSite::Operation(_, reg)) = (self.op_of(site, meter)?, site) else {
             return push(whole, meter);
         };
@@ -2543,7 +2566,7 @@ impl Read<'_> {
                 if from.reached.sites().is_empty() {
                     let value = match from.reached.from {
                         Definitions::Unknown => ReachedValue::Made,
-                        _ => ReachedValue::Unknown,
+                        _ => ReachedValue::Unknown.plus(disp),
                     };
                     meter.budget.parent_mut().push(values, value)?;
                 }
@@ -2606,16 +2629,16 @@ impl Read<'_> {
                     ReachedValue::Defined(DefSite::Entry(reg))
                 }
                 Kind::Entry { .. } => ReachedValue::Made,
-                Kind::Arg { delta, .. } if delta.wrapping_add(disp) != 0 => ReachedValue::Made,
+                Kind::Arg { delta, .. } => ReachedValue::Unknown.plus(delta.wrapping_add(disp)),
                 Kind::Origin { site, .. } => match self.given_at(site, meter)? {
                     Some((op, site)) if matches!(self.program.ops[op], Op::Call { .. }) => {
                         self.add_value(site, disp, fuel, values, closing, meter)?;
                         continue;
                     }
-                    Some((_, site)) if disp == 0 => ReachedValue::Defined(site),
-                    _ => ReachedValue::Unknown,
+                    Some((_, site)) => ReachedValue::Defined(site).plus(disp),
+                    None => ReachedValue::Unknown.plus(disp),
                 },
-                _ => ReachedValue::Unknown,
+                _ => ReachedValue::Unknown.plus(disp),
             };
             meter.budget.parent_mut().push(values, value)?;
         }

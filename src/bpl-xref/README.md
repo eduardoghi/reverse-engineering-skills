@@ -986,7 +986,10 @@ Whether a write is in the place is told by where its address comes from. Each ad
 which are what it came from (an entry, a stack argument, a call, a fixed address or a load of one of
 these) with a displacement. Two addresses with one name are of one object, so a write with an index,
 a count or a displacement that is not known may be anywhere in it. A write by an address that the
-function only calculates may be anywhere. One by another name is supposed to be of another object.
+function only calculates may be anywhere, and so may one by an address that `movd` brings from
+another kind of register or that `movbe` makes of what it loads. One by another name is supposed to
+be of another object. That is so of an address that the function kept in a variable of the module or
+in another object and took from there again, whole, in parts or through a register of the FPU.
 The exception is an object that the file has at a fixed address, or a field of one. When the
 function writes over its table that of another class, or puts in its field what that cannot have,
 the object of the answer may be that one, unless the file has there one of a class that it cannot
