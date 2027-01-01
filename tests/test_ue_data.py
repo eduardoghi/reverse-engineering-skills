@@ -164,6 +164,9 @@ class LocresTest(Files):
             with self.subTest(version=version):
                 self.assertEqual(self.ok("ue-locres", self.write(f"v{version}.locres", locres(version))), self.EXPECTED)
 
+    def test_version_says_which_one_runs(self):
+        self.assertRegex(self.ok("ue-locres", "--version"), r"\Aue-locres (\(Python\)|[0-9.]+ \(Rust\))\n\Z")
+
     def test_filter_on_key_or_text(self):
         path = self.write("f.locres", locres(1))
         self.assertEqual(self.ok("ue-locres", path, "OLÁ", "title"),
@@ -383,6 +386,9 @@ class LocresTest(Files):
 class SaveTest(Files):
     OLD = Gvas(package=500, custom_versions=False, inner_array_tag=False)
     NEW = Gvas(package=522, custom_versions=True, inner_array_tag=True)
+
+    def test_version_says_which_one_runs(self):
+        self.assertRegex(self.ok("ue-save", "--version"), r"\Aue-save (\(Python\)|[0-9.]+ \(Rust\))\n\Z")
 
     def test_header_and_values(self):
         out = self.ok("ue-save", "props", self.write("old.sav", self.OLD.build()))
