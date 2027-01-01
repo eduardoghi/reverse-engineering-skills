@@ -3770,14 +3770,18 @@ handler starts with ESP at any place below its own record, and so at least the
 size of a record below the one outside it. When the RTL runs a finally body, the
 end of the body goes back to the RTL, unless the body pushed where it goes. A
 callee that removes an unknown number of bytes leaves ESP at any place that is
-not above a record that is linked. An address that the
-function puts in a position or in a variable is there at any time, and one that
-it puts anywhere else may be what any load of another object gives. A record that
-is opened where ESP is not known has no place. It counts for a write by ESP that
-goes above it and for one by an address with an open end. The pass runs only for
-a function that reads `fs:[18h]`, and for one with a record where some write, some
-callee or what the code does with ESP may take an address of the frame to a place
-that the dataflow does not know.
+not above a record that is linked. The words that a block pushes from there on, up
+to four, come back as they went in, by a `pop`, by a load or as an argument, while
+no call and no write by an address of the frame comes between. An address that the
+function puts in a position or in a variable is there at any time, and one that it
+puts anywhere else may be what any load of another object gives. A record that is
+opened where ESP is not known has no place. It counts for a write by ESP that goes
+above it, for one by an address with an open end, and for one by an address of
+more than one place, or that the dataflow does not know, that may be below the
+last known ESP, where no local is. The pass runs only for a function that reads
+`fs:[18h]`, and for one with a record where some write, some callee or what the
+code does with ESP may take an address of the frame to a place that the dataflow
+does not know.
 
 `dataflow/shown.rs` follows the addresses of the frame that come back to the
 function, from the first record of `fs:[0]`, from a variable at a known address

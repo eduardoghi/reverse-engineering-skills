@@ -52,6 +52,8 @@ const STEADY: u8 = 2;
 const GROWTHS: u32 = 2;
 /// The lowest address that a program may have memory at.
 const LOWEST: i32 = 0x1_0000;
+/// Words that [`Pushed`] holds.
+const PUSHED: usize = 4;
 /// Where the block of the thread keeps its own address.
 pub(super) const SELF: u32 = 0x18;
 
@@ -531,6 +533,8 @@ pub(super) struct Reach {
     pub high: i32,
     pub by: By,
     pub under: HypothesisSet,
+    /// It may start below the ESP of a call after which that is not known, as no local does.
+    pub is_below: bool,
 }
 
 /// What [`places`] finds.
@@ -563,6 +567,41 @@ struct Cell {
     grown: u32,
     /// The last of the blocks that read it since it grew, in [`Kept::readers`], from 1.
     readers: u32,
+}
+
+/// The words from an ESP that is not known up, as far as the block put them there and nothing that
+/// may change one of them came after. So what the code pushes and takes back, or gives to a routine,
+/// is that one, and not any of the ones that the function ever pushes.
+///
+/// A call ends it, since the callee may remove them or write over them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pushed {
+    words: [Held; PUSHED],
+    count: usize,
+}
+
+impl Pushed {
+    fn push(&mut self, held: Held) {
+        self.words.copy_within(..PUSHED - 1, 1);
+        self.words[0] = held;
+        self.count = (self.count + 1).min(PUSHED);
+    }
+
+    fn pop(&mut self) {
+        self.words.copy_within(1.., 0);
+        self.count = self.count.saturating_sub(1);
+    }
+
+    fn clear(&mut self) {
+        self.count = 0;
+    }
+
+    /// The word at `disp` from ESP, `None` when it is not known which one it is.
+    fn at(&self, disp: i32) -> Option<Held> {
+        let disp = usize::try_from(disp).ok()?;
+        let words = &self.words[..self.count];
+        words.get(disp / 4).filter(|_| disp % 4 == 0).copied()
+    }
 }
 
 /// The addresses that the function puts in the memory, at any time.
@@ -690,6 +729,10 @@ struct Pass<'a> {
     /// The loads of `fs:[0]` with the record that it has there, by their address.
     first: &'a [(u32, i32)],
     kept: Kept,
+    pushed: Pushed,
+    /// The highest known ESP of a call after which it is not known. A record opened later is below it,
+    /// unless the callee removes what it receives.
+    lost: Option<i32>,
     /// The block that is visited.
     block: u32,
     /// What each visit of a block gave.
@@ -740,6 +783,8 @@ pub(super) fn places(
         },
         first,
         kept: Kept::default(),
+        pushed: Pushed::default(),
+        lost: None,
         block: 0,
         given: Vec::new(),
     };
@@ -827,7 +872,11 @@ pub(super) fn places(
     found.writes.reserve_exact(count);
     for given in given {
         let given = given.start as usize..given.end as usize;
-        found.writes.extend_from_slice(&pass.given[given]);
+        let writes = pass.given[given].iter();
+        found.writes.extend(writes.map(|&reach| Reach {
+            is_below: pass.lost.is_some_and(|lost| reach.low < lost),
+            ..reach
+        }));
     }
     Ok(found)
 }
@@ -927,6 +976,7 @@ impl Pass<'_> {
         links: &mut bool,
     ) -> Result<Point, Exhaustion> {
         self.block = at as u32;
+        self.pushed.clear();
         let code = self.code;
         let search = search_work(self.first.len());
         meter.charge(u64::from(code.program.blocks[at].ops) * (1 + search))?;
@@ -1075,6 +1125,9 @@ impl Pass<'_> {
                 }
                 held = self.kept.get(Slot::Spread, block, pay)?;
             }
+            (Slot::Stack, _) if let Some(word) = self.pushed.at(mem.disp as i32) => {
+                return Ok(word);
+            }
             (_, Some(place)) => {
                 for slot in [Slot::Stack, Slot::Spread] {
                     held = held.join(self.kept.get(slot, block, pay)?);
@@ -1146,6 +1199,7 @@ impl Pass<'_> {
         let mut set = |reg: Gpr, held: Held| out.regs[usize::from(reg)] = held;
         let of = |reg: Gpr| self.told(state.reg(reg), now.regs[usize::from(reg)]);
         let by = |more: i32| Some(Span::at(more));
+        let mut pushed = self.pushed;
         // How far ESP goes, `None` when only a known number or the room of a local does not say it.
         let mut way = None;
         match *op {
@@ -1259,10 +1313,12 @@ impl Pass<'_> {
             Op::Push { delta, src } => {
                 way = by(delta);
                 let old = of(ESP);
+                let mut word = Held::Nothing;
                 if let Some(src) = src {
-                    let held = self.read(now, state, src, site, pay)?;
-                    self.put(now, state, Mem::stack(delta, 4), held, pay)?;
+                    word = self.read(now, state, src, site, pay)?;
+                    self.put(now, state, Mem::stack(delta, 4), word, pay)?;
                 }
+                pushed.push(word);
                 out.regs[usize::from(ESP)] = old.moved(by(delta));
             }
             Op::PushAll { delta } => {
@@ -1324,7 +1380,12 @@ impl Pass<'_> {
                 match summary.stack {
                     StackDelta::CalleePops(bytes) => set(ESP, old.moved(by(bytes.into()))),
                     // How much it removes is not known.
-                    StackDelta::Unknown => set(ESP, old.moved(None)),
+                    StackDelta::Unknown => {
+                        if let Kind::Entry { reg: ESP, delta } = state.reg(ESP).kind() {
+                            self.lost = self.lost.max(Some(delta));
+                        }
+                        set(ESP, old.moved(None));
+                    }
                     // The record that it links is at ESP.
                     StackDelta::LinksFrame => set(ESP, old),
                 }
@@ -1378,6 +1439,28 @@ impl Pass<'_> {
                 set(ESP, of(ESP).moved(way));
             }
         }
+        let mut write = None;
+        writes(op, |mem, _| write = Some(mem));
+        self.pushed = match *op {
+            Op::Push { delta: -4, .. } => pushed,
+            Op::Pop {
+                dst,
+                store: None,
+                delta: 4,
+            } if dst.is_none_or(|dst| dst.reg != ESP) => {
+                pushed.pop();
+                pushed
+            }
+            Op::Call { .. } => Pushed::default(),
+            _ if op.written() >> ESP & 1 != 0 => Pushed::default(),
+            // An address of the frame may be of one of them.
+            _ if let Some(mem) = write
+                && self.address(now, state, mem).frame().is_some() =>
+            {
+                Pushed::default()
+            }
+            _ => pushed,
+        };
         let (was_known, old) = match state.reg(ESP).kind() {
             Kind::Entry { reg: ESP, delta } => (true, Low::at(delta)),
             _ => (false, now.low),
@@ -1395,8 +1478,6 @@ impl Pass<'_> {
                 way.map_or(old, |way| old.moved(way))
             }
         };
-        let mut write = None;
-        writes(op, |mem, _| write = Some(mem));
         if let Some(mem) = write.filter(|_| !matches!(op, Op::Push { .. } | Op::PushAll { .. })) {
             if mem.segment != Segment::Flat {
                 // A new record is at ESP.
@@ -1463,6 +1544,7 @@ impl Pass<'_> {
                 high: end(place.high),
                 by,
                 under: rests(state, [mem.base, mem.index]),
+                is_below: false,
             });
             self.give(reach, pay)?;
         }
@@ -1487,6 +1569,7 @@ impl Pass<'_> {
                 high: at.high,
                 by,
                 under: rests(state, [ESP, NO_REG]),
+                is_below: false,
             };
             self.give(Some(reach), pay)?;
         }
@@ -1512,6 +1595,7 @@ impl Pass<'_> {
                 high: place.high.saturating_add(write.size as i32),
                 by: By::Received,
                 under: rests(state, [from, NO_REG]),
+                is_below: false,
             });
             self.give(reach, pay)?;
         }

@@ -774,9 +774,9 @@ impl<'a> Lot<'a> {
             };
             self.over(write, linked.records, reach.under);
         }
-        // One that may go anywhere may go to a record whose place is not known, and one by ESP goes
-        // as far into it as it goes above ESP.
-        let is_open = reach.low == i32::MIN || reach.high == i32::MAX;
+        // One that may go anywhere, or below the locals, may go to a record whose place is not known,
+        // and one by ESP goes as far into it as it goes above ESP.
+        let is_open = reach.low == i32::MIN || reach.high == i32::MAX || reach.is_below;
         let above = match reach.by {
             By::Esp {
                 least, more, above, ..

@@ -7,7 +7,7 @@ use super::exposure::blocks;
 use super::frame::Paid;
 use super::records::{found, found_in, found_within};
 use crate::dataflow::Sets;
-use crate::dataflow::domain::EAX;
+use crate::dataflow::domain::{EAX, ECX};
 use crate::dataflow::left::{Left, Put, Received, Write};
 use crate::dataflow::records::{self, Found, record_ceiling};
 use crate::dataflow::solve::{self, Unmetered, VisitOrder};
@@ -430,6 +430,81 @@ fn a_callee_that_loses_esp_leaves_the_record() {
     assert_eq!(while_linked("6a00 lost 89e1 8941fc"), (true, true));
 }
 
+/// Where ESP is not known, a word that the block pushed is the one that it takes back and the one
+/// that a callee receives, and not another address that the function pushed.
+#[test]
+fn a_word_that_the_block_pushed_is_the_one_that_it_takes_back() {
+    // ECX has an address that may be of the record, and then one of a local, by lea ecx, [ebp-24].
+    let of = |local: &str, pushes: &str| {
+        let text = format!(
+            "lost {} 51 lost {local} {pushes} {BY_ECX}",
+            either(-36, -20)
+        );
+        while_linked(&text).0
+    };
+    for (pushes, expected) in [
+        // push ecx; xor ecx, ecx; pop ecx
+        ("51 31c9 59", false),
+        // push 0 and pop edx, and mov ecx, [esp+4]
+        ("51 6a00 5a 59", false),
+        ("51 6a00 8b4c2404", false),
+        // mov esi, [eax] and mov [eax], esi, which are not of the frame
+        ("51 8b30 59", false),
+        ("51 8930 59", false),
+        // Three pushes over it, and four
+        ("51 6a00 6a00 6a00 8b4c240c", false),
+        ("51 6a00 6a00 6a00 6a00 8b4c2410", true),
+        ("51 6a00 6a00 6a00 6a00 5a 5a 5a 5a 59", true),
+        // A word that the block did not push, or that is not one of them
+        ("59", true),
+        ("51 59 59", true),
+        ("51 8b4c2402", true),
+        ("51 8b4c24fc", true),
+        // What may change it, by a callee, by mov [esp], esi, xchg [esp], esi, add [esp], esi and by
+        // mov [ebp-60], esi
+        ("51 known 59", true),
+        ("51 893424 59", true),
+        ("51 873424 59", true),
+        ("51 013424 59", true),
+        ("51 8975c4 59", true),
+        // push cx; pop ecx, add esp, 4; push eax; pop ecx and sub esp, 4; pop ecx
+        ("51 6651 59", true),
+        ("51 51 83c404 59", true),
+        ("51 83ec04 59", true),
+        ("51 8d642400 59", true),
+        // pop ax; pop ecx
+        ("51 51 6658 59", true),
+        // pop [ebp-60]
+        ("51 51 8f45c4 59", true),
+    ] {
+        assert_eq!(of("8d4de8", pushes), expected, "{pushes}");
+        // The same with lea ecx, [ebp-36], which is of the record. It counts either way.
+        assert!(of(&either(-36, -20), pushes), "{pushes}");
+    }
+    // pop esp, which takes an address of two places
+    let elsewhere = format!("51 {} 51 5c 59", either(-60, -52));
+    assert!(of("8d4de8", &elsewhere));
+    // The block before is not followed.
+    let split = format!("lost {} 51 lost 8d4de8 51", either(-36, -20));
+    let found = changes(&["FRAME OPEN", &split, &format!("59 {BY_ECX}")], "90");
+    assert!(found.0);
+    // A callee that leaves a number by the argument at `at`, by push ecx and pushes of 0
+    let write = Write {
+        disp: 0,
+        size: 4,
+        value: Some(Put::Number(5)),
+        or_other: false,
+    };
+    let of = |at, local: &str, pushes: &str| {
+        let text = format!("lost {} 51 {local} 51 {pushes} known", either(-36, -20));
+        let left = Left::of(Received::Argument(at), &[write], false);
+        after(&["FRAME OPEN", &text], "90", left).handler.is_some()
+    };
+    assert!(!of(8, "8d4de8", "6a00"));
+    assert!(of(8, "8d4ddc", "6a00"));
+    assert!(of(20, "8d4de8", "6a00 6a00 6a00 6a00"));
+}
+
 /// Code that takes ESP from another register may put it above the record, and then the pushes and
 /// the calls write over it.
 #[test]
@@ -724,10 +799,38 @@ fn a_record_without_a_place_is_near_what_goes_anywhere() {
         changes(&["FRAME lost OPEN", "50 890424"], "90"),
         (false, false)
     );
-    // mov [ebp+esi*4], eax, and mov [ecx], eax at two places that are not of the outer one
+    // mov [ebp+esi*4], eax, and mov [ecx], eax at two places that are not of the outer one, below the
+    // ESP of the callee that loses it
     assert!(changes(&["FRAME lost OPEN", "8944b500"], "90").0);
     let far = format!("{} {BY_ECX}", either(-400, -300));
-    assert!(!of("lost OPEN", &far));
+    assert!(of("lost OPEN", &far));
+    assert!(!of("OPEN", &far));
+    // At that ESP and above it only locals are. The highest one counts, after add esp, 8 too.
+    for (start, low, expected) in [
+        ("FRAME lost OPEN", -28, false),
+        ("FRAME lost OPEN", -29, true),
+        ("FRAME 50 lost OPEN", -29, false),
+        ("FRAME 50 lost OPEN", -33, true),
+        ("FRAME 50 50 lost 8d65e4 lost OPEN", -29, true),
+        ("FRAME lost 8d65dc lost OPEN", -29, true),
+    ] {
+        let text = format!("{} {BY_ECX}", either(low, -20));
+        let found = changes(&[start, &text], "90");
+        assert_eq!(found, (expected, expected), "{start} {low}");
+    }
+    // A callee that leaves a number by the address that it receives in ECX
+    let write = Write {
+        disp: 0,
+        size: 4,
+        value: Some(Put::Number(5)),
+        or_other: false,
+    };
+    let left = Left::of(Received::Register(ECX), &[write], false);
+    for (low, expected) in [(-28, false), (-29, true)] {
+        let text = format!("{} known", either(low, -20));
+        let found = after(&["FRAME lost OPEN", &text], "90", left);
+        assert_eq!(found.handler.is_some(), expected, "{low}");
+    }
     // mov [ecx], eax; sub ecx, 4, in a loop that goes down from there
     let of = |open: &str| {
         let texts = [
