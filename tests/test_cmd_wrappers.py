@@ -1,10 +1,10 @@
-"""The .cmd wrappers in bin take python and bash from PATH, never from the current directory.
+"""The .cmd wrapper left in bin takes python from PATH, never from the current directory.
 
-On Windows each wrapper runs from a directory full of planted programs, next to a stub of its script, so
-nothing of the tool itself runs. Elsewhere only the text of the wrappers is checked.
+On Windows it runs from a directory full of planted programs, next to a stub of its script, so nothing of the
+tool itself runs. Elsewhere only its text is checked. The other tools of bin have no .cmd, and a release has
+none at all.
 """
 
-import importlib.util
 import json
 import os
 import shutil
@@ -20,20 +20,9 @@ BIN = Path(__file__).resolve().parent.parent / "bin"
 EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "native" / "example" / "bin" / "example-tool"
 # The default backend of a tool in Rust, unless it is listed here, as one that goes back to Python would be.
 DEFAULT, OTHER_DEFAULTS = "rust-or-python", {}
-SPEC = importlib.util.spec_from_file_location("native_build", BIN.parent / "src" / "native" / "build.py")
-native_build = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(native_build)
 
 
-def in_rust(name):
-    """Whether the wrapper is the launcher of a tool in Rust, which finds Python by the rules of src/native."""
-    return b"native_tool=" in (BIN / f"{name}.cmd").read_bytes()
-
-
-WRAPPERS = {name: "python" for name in ("bpl-xref", "go-inspect", "hsp-unpack", "inno-unpack", "kismet-trace",
-                                        "nsis-script", "pe-emu", "ue-locres", "ue-save")}
-WRAPPERS["java-decompile"] = "bash"
-WRAPPERS = {name: interpreter for name, interpreter in WRAPPERS.items() if not in_rust(name)}
+WRAPPERS = {"bpl-xref": "python"}
 
 TEXT = """\
 @rem cmd looks first in the current directory, which can be under analysis.
@@ -54,8 +43,11 @@ TEXT = """\
 
 
 class Text(unittest.TestCase):
+    def test_bin_has_no_other_cmd_or_bat(self):
+        found = sorted(path.name for path in BIN.iterdir() if path.suffix.lower() in (".cmd", ".bat"))
+        self.assertEqual(found, sorted(f"{name}.cmd" for name in WRAPPERS))
+
     def test_every_wrapper_has_the_same_text(self):
-        self.assertEqual(sorted(path.stem for path in BIN.glob("*.cmd") if not in_rust(path.stem)), sorted(WRAPPERS))
         for name, interpreter in WRAPPERS.items():
             with self.subTest(name):
                 text = TEXT.format(interpreter=interpreter, name=name).replace("\n", "\r\n")
@@ -64,41 +56,24 @@ class Text(unittest.TestCase):
                 # and misses one that is cut in two.
                 self.assertLessEqual(len(text), 512)
 
-    def test_a_tool_in_rust_has_the_launchers_of_the_example(self):
-        """tests/native_example.py tests those launchers. Only the names and the default backend differ."""
-        launchers = [path for path in BIN.glob("*.cmd") if in_rust(path.stem)]
-        launchers += [path for path in BIN.iterdir()
-                      if path.is_file() and not path.suffix and b"/src/native/launch.sh" in path.read_bytes()]
-        # The sh launcher is for Linux and macOS and the .cmd one for Windows. A tool with an executable for Windows
-        # needs both, or one system runs a script that was written for the other, and a tool without one has no .cmd.
-        systems = {name: tool.systems for tool in native_build.tools().values() for name in tool.bins}
-        for name in sorted({path.stem for path in launchers}):
-            with self.subTest(name):
-                self.assertIn(BIN / name, launchers)
-                cmd = BIN / f"{name}.cmd"
-                if "windows" in systems[name]:
-                    self.assertIn(cmd, launchers)
-                else:
-                    self.assertFalse(cmd.exists(), f"{cmd.name}, and there is no executable for Windows")
+    def test_a_tool_in_rust_has_the_launcher_of_the_example(self):
+        """tests/native_example.py tests it. Only the name and the default backend differ."""
+        launchers = [path for path in BIN.iterdir()
+                     if path.is_file() and not path.suffix and b"/src/native/launch.sh" in path.read_bytes()]
         for path in launchers:
             with self.subTest(path.name):
-                name, default = path.stem, OTHER_DEFAULTS.get(path.stem, DEFAULT)
-                expected = EXAMPLE.with_name(EXAMPLE.name + path.suffix).read_bytes()
+                name, default = path.name, OTHER_DEFAULTS.get(path.name, DEFAULT)
+                expected = EXAMPLE.read_bytes()
                 expected = expected.replace(b"launch example-tool rust ", f"launch example-tool {default} ".encode())
-                expected = expected.replace(b'native_default=rust"', f'native_default={default}"'.encode())
                 expected = expected.replace(b"EXAMPLE_TOOL", name.upper().replace("-", "_").encode())
                 self.assertEqual(path.read_bytes(), expected.replace(b"example-tool", name.encode()))
 
 
 if os.name == "nt":
     VARIABLE = "NoDefaultCurrentDirectoryInExePath"
-    # A script, and the stub bash, print the script that was asked for and its arguments.
+    # A script prints its path and its arguments.
     STUB = """import json, os, sys
 print(json.dumps([sys.argv[0], sys.argv[1:]]))
-sys.exit(int(os.environ.get("STUB_STATUS", "7")))
-"""
-    BASH_STUB = """import json, os, sys
-print(json.dumps([sys.argv[1], sys.argv[2:]]))
 sys.exit(int(os.environ.get("STUB_STATUS", "7")))
 """
     PLANTED_BATCH = "@echo PLANTED %~nx0\r\n@exit /b 0\r\n"
@@ -119,20 +94,17 @@ sys.exit(int(os.environ.get("STUB_STATUS", "7")))
                 (cls.bin / name).write_text(STUB, encoding="utf-8")
 
             # A real python.exe in a directory with spaces, and a python.bat in another, as a version manager
-            # has. bash is a batch file in both, because a copy of an .exe can't stand for it.
+            # has.
             venv.EnvBuilder().create(root / "a real python")
             cls.legit = {"python.exe": root / "a real python" / "Scripts", "python.bat": root / "a python.bat"}
             cls.legit["python.bat"].mkdir()
             cls.batch(cls.legit["python.bat"] / "python.bat", f'@"{sys.executable}" %*\r\n')
-            for directory in cls.legit.values():
-                (directory / "bash_stub.py").write_text(BASH_STUB, encoding="utf-8")
-                cls.batch(directory / "bash.bat", f'@"{sys.executable}" "%~dp0bash_stub.py" %*\r\n')
 
-            # Two of the wrappers with LF, and in a directory with the characters that cmd treats in its own way.
+            # The wrappers with LF, and in a directory with the characters that cmd treats in its own way.
             cls.copies = {"LF": root / "lf", "special characters": root / "100% a&b (c) ^d !e"}
             for kind, directory in cls.copies.items():
                 directory.mkdir()
-                for name in ("bpl-xref", "java-decompile"):
+                for name in WRAPPERS:
                     text = (BIN / f"{name}.cmd").read_bytes()
                     (directory / f"{name}.cmd").write_bytes(text.replace(b"\r\n", b"\n") if kind == "LF" else text)
                     (directory / name).write_text(STUB, encoding="utf-8")
@@ -145,13 +117,12 @@ sys.exit(int(os.environ.get("STUB_STATUS", "7")))
                 directory.mkdir()
                 for name in WRAPPERS:
                     (directory / name).write_text('print("PLANTED script")\n', encoding="utf-8")
-                for interpreter in ("python", "bash"):
-                    if kind == "programs":
-                        for suffix in (".exe", ".com"):
-                            shutil.copyfile(cls.system / "hostname.exe", directory / (interpreter + suffix))
-                    else:
-                        for suffix in (".bat", ".cmd"):
-                            cls.batch(directory / (interpreter + suffix), PLANTED_BATCH)
+                if kind == "programs":
+                    for suffix in (".exe", ".com"):
+                        shutil.copyfile(cls.system / "hostname.exe", directory / ("python" + suffix))
+                else:
+                    for suffix in (".bat", ".cmd"):
+                        cls.batch(directory / ("python" + suffix), PLANTED_BATCH)
 
         @staticmethod
         def batch(path, text):
@@ -239,7 +210,6 @@ sys.exit(int(os.environ.get("STUB_STATUS", "7")))
                 "special characters, by path": (self.command_line(f'"{special / "bpl-xref.cmd"}" one'), {})}
             for kind, directory in self.copies.items():
                 cases[f"{kind}, by name in quotes"] = (self.command_line(quoted), {"wrappers": directory})
-                cases[f"{kind}, bash"] = (self.command_line("java-decompile one"), {"wrappers": directory})
             for how, (command, options) in cases.items():
                 for kind, directory in self.planted.items():
                     for legit in self.legit:
@@ -249,14 +219,12 @@ sys.exit(int(os.environ.get("STUB_STATUS", "7")))
                             self.assertEqual((done.returncode, arguments), (7, ["one"]), report)
 
         def test_the_characters_of_path_reach_the_interpreter(self):
-            """With an empty first entry the wrapper writes PATH again. The only interpreters here are in a directory
+            """With an empty first entry the wrapper writes PATH again. The only interpreter here is in a directory
             whose name would be lost by a line that expands it the wrong way."""
             odd = self.bin.parent / "a!b & c^d (e)"
             odd.mkdir(exist_ok=True)
-            for suffix in (".bat", "_stub.py"):
-                shutil.copyfile(self.legit["python.bat"] / f"bash{suffix}", odd / f"bash{suffix}")
             shutil.copyfile(self.legit["python.bat"] / "python.bat", odd / "python.bat")
-            for name in ("bpl-xref", "java-decompile"):
+            for name in WRAPPERS:
                 for how, first in (("first", [str(odd)]), ("after an empty entry", ["", str(odd)]),
                                    ("in quotes after an empty entry", ["", f'"{odd}"'])):
                     for kind, directory in self.planted.items():

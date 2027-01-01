@@ -179,12 +179,14 @@ export PATH="/path/to/reverse-engineering-skills/bin:$PATH"
 codex
 ```
 
-On Windows, the helpers use the `.cmd` wrappers in the same directory. In PowerShell:
+On Windows, run each helper with its interpreter, because Windows doesn't read the `#!` line of the files in `bin/`.
+In PowerShell:
 
 ```powershell
-$env:Path = "C:\path\to\reverse-engineering-skills\bin;$env:Path"
-codex
+python C:\path\to\reverse-engineering-skills\bin\go-inspect --help
 ```
+
+`bpl-xref` also has a `.cmd` wrapper in the same directory, which runs it by name once `bin\` is on `PATH`.
 
 In a new Codex session, type `$` to select a skill such as `reverse-engineering-skills:java-decompile`.
 
@@ -295,19 +297,19 @@ bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
 
 #### Windows
 
-Windows runs a script by its extension and ignores the `#!` line, so each tool in `bin/` has a `.cmd` next to it
-that runs it. The tools run by name once `bin\` is on `PATH`, which the plugin already does. Those in Python
-need `python` on `PATH` for Python 3, and `java-decompile` needs Git Bash. Paths with spaces work when a wrapper
-runs by name or from a program. Through `cmd /c`, put the whole command in a second pair of quotes, as in
-`cmd /s /c ""C:\some dir\bin\go-inspect.cmd" info "C:\a b\app.exe""`, because `cmd /c` drops the first and the
-last quote of the line otherwise.
+Windows runs a file by its extension and ignores the `#!` line, so run a tool of `bin/` with its interpreter:
 
-A wrapper takes `python` and `bash` from `PATH` only. cmd would look first in the current directory, which can
-hold files under analysis. Two cases are left. A `PATH` with `.` or another relative directory still leads there.
-And when cmd looks for the wrapper itself, because you typed `bpl-xref` or another program ran it through a shell,
-a `bpl-xref` in the current directory with any extension of `PATHEXT`, such as `.exe` or `.bat`, runs in place of
-ours. PowerShell doesn't look there, and cmd stops looking there when your own environment has
-`NoDefaultCurrentDirectoryInExePath`.
+```powershell
+python C:\path\to\reverse-engineering-skills\bin\go-inspect info app.exe
+bash C:\path\to\reverse-engineering-skills\bin\java-decompile app.jar
+```
+
+The tools in Python need Python 3, and `java-decompile` needs Git Bash. cmd looks for `python` and `bash` in the
+current directory first, which can hold files under analysis, so run these from PowerShell, or from cmd with
+`NoDefaultCurrentDirectoryInExePath` set.
+
+Only `bpl-xref` has a `.cmd` wrapper, which runs it by name once `bin\` is on `PATH` and takes `python` from `PATH`
+only.
 
 On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
 used because symbolic links need administrator rights or Developer Mode:
@@ -370,8 +372,7 @@ The steps for the maintainer are in
 
 `wine-debugging` and `native-memory-tracing` only work on a Linux host, since they rely on Wine, `perf`,
 `strace`, `LD_PRELOAD` and `/proc`. That is why the Claude Code junction setup on Windows leaves them
-out, and why `bin/pe-stacks` and `bin/gem-log.c` have no `.cmd`. Their `SKILL.md` declares this in the
-frontmatter:
+out. Their `SKILL.md` declares this in the frontmatter:
 
 ```yaml
 metadata:

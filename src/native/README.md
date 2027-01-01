@@ -67,9 +67,12 @@ Run `python3 src/native/notices.py <tool>`. A text file that the crate includes 
 `include_str!`, needs `eol=lf` in `.gitattributes`, or an executable built on Windows would hold it with CRLF.
 
 While `bin/<tool>` is the Python tool, nothing uses the executable but the tests. To switch, the Python code moves to
-`src/<tool>/reference/<tool>` and `bin/` gets the two launchers of `tests/fixtures/native/example/bin`, with the name of
-the tool and `eol=lf` for the shell script. They run the executable, and `<TOOL>_BACKEND=python` or `rust` picks one
-side. `--version` of both says which one it is, `(Rust)` or `(Python)`.
+`src/<tool>/reference/<tool>` and `bin/` gets the shell launcher of `tests/fixtures/native/example/bin`, with the name of
+the tool and `eol=lf`. It runs the executable, and `<TOOL>_BACKEND=python` or `rust` picks one side. `--version` of both
+says which one it is, `(Rust)` or `(Python)`.
+
+No tool switches yet, because `bin/` has no `.cmd` and nothing else reads the shell launcher on Windows. The `.cmd` of
+the example and `launch.cmd` wait there until something does.
 
 The same pull request also carries what only that tool changes:
 

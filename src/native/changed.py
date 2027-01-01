@@ -20,7 +20,7 @@ RUNNERS = {"linux": "ubuntu-latest", "windows": "windows-latest"}
 
 
 def paths(tool):
-    """Starts of the paths that belong to one tool. bin/ue-save also stands for bin/ue-save.cmd."""
+    """Starts of the paths that belong to one tool. bin/ue-save also stands for the other files of that name."""
     modules = {name.split(".")[0] for name in tool.settings["tests"]}
     return (f"src/{tool.name}/", f"bin/{tool.name}", *tool.inputs, *(f"tests/{module}.py" for module in modules))
 

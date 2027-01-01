@@ -20,8 +20,8 @@ class Release(Repositories):
         listed = self.git("ls-tree", "-r", "-z", "main", cwd=self.dist).split("\0")
         modes = {entry.split("\t")[1]: entry.split(" ")[0] for entry in listed if entry}
         self.assertEqual(modes, {**dict.fromkeys(("README.md", MARKETPLACE, *("plugin/" + name for name in (
-            ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".gitattributes", "LICENSE", "README.md", "SHA256SUMS", "bin/tool.cmd", "bin/native/release.json",
-            "skills/é a/SKILL.md", "src/go-inspect/THIRD-PARTY-NOTICES", "src/go-inspect/build.py", "src/go-inspect/main.txt",
+            ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".gitattributes", "LICENSE", "README.md", "SHA256SUMS", "bin/native/release.json",
+            "skills/é a/SKILL.md", "skills/é a/run.cmd", "src/go-inspect/THIRD-PARTY-NOTICES", "src/go-inspect/build.py", "src/go-inspect/main.txt",
             "src/native/build.py"))), "100644"),
             **dict.fromkeys(("plugin/bin/tool", "plugin/bin/native/linux-amd64/go-inspect",
                              "plugin/bin/native/windows-amd64/go-inspect.exe"), "100755")})
@@ -96,7 +96,7 @@ class Release(Repositories):
         (self.source / ".git" / "info" / "attributes").write_text("* text eol=crlf\n")
         second = self.release("0.2.0", other)
         self.assertEqual((first["tree"], first["sums"]), (second["tree"], second["sums"]))
-        self.assertIn(b"@tool\r\n", self.published("plugin/bin/tool.cmd"))
+        self.assertIn(b"@tool\r\n", self.published("plugin/skills/é a/run.cmd"))
 
     def test_history_is_linear_and_versions_grow(self):
         first = self.release("0.9.0")
@@ -192,7 +192,9 @@ class ThisRepository(Repositories):
         self.assertFalse([name for name in names if name.startswith(("tests/", ".github/", "src/release/", "src/bpl-xref/tests/"))])
         tracked = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", "HEAD", "bin", "skills", "ghidra_scripts", "LICENSE"],
                                  cwd=ROOT, check=True, capture_output=True).stdout.decode().split("\0")[:-1]
-        self.assertLessEqual(set(tracked), names)
+        left_out = {path for path in tracked if path.startswith("bin/") and path.lower().endswith((".cmd", ".bat"))}
+        self.assertLessEqual(set(tracked) - left_out, names)
+        self.assertFalse([name for name in names if name.startswith("bin/") and name.lower().endswith((".cmd", ".bat"))])
 
 
 if __name__ == "__main__":

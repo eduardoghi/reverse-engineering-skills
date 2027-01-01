@@ -1380,7 +1380,6 @@ class LauncherTest(Case):
         """A copy of the launcher, and of the executable unless told otherwise."""
         (root / 'bin').mkdir(parents=True)
         shutil.copyfile(LAUNCHER, root / 'bin' / 'pe-emu')
-        shutil.copyfile(LAUNCHER.with_name('pe-emu.cmd'), root / 'bin' / 'pe-emu.cmd')
         if executable:
             native = Path(pe.executable())
             (root / 'bin' / 'native' / native.parent.name).mkdir(parents=True)
@@ -1428,24 +1427,6 @@ class LauncherTest(Case):
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '7 7 True\n', ''))
         done = self.tool('call', exe, '0x401000', launcher=launcher)
         self.assertEqual((done.returncode, done.stdout.split()), (0, ['returned', '0x7']), done.stderr)
-
-    def test_cmd_wrapper(self):
-        wrapper = LAUNCHER.with_name('pe-emu.cmd')
-        self.assertIn(b'"%wrapper_bin%pe-emu" %*', wrapper.read_bytes())
-        if os.name != 'nt':
-            return
-        self.assertTrue(wrapper.read_bytes().endswith(b'\r\n'))
-        root = self.folder() / 'check out ção'
-        self.checkout(root)
-        exe = root / 'arg dir' / 'with space.exe'
-        exe.parent.mkdir()
-        exe.write_bytes(build(('b807000000 c3',)))
-        wrapper = root / 'bin' / 'pe-emu.cmd'
-        env = dict(os.environ, PATH=f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}')
-        for run in ([str(wrapper), 'call', str(exe), '0x401000'],
-                    f'cmd /s /c ""{wrapper}" call "{exe}" 0x401000"'):
-            done = subprocess.run(run, capture_output=True, env=env, timeout=120)
-            self.assertEqual((done.returncode, done.stdout.split()), (0, [b'returned', b'0x7']), done.stderr)
 
     def test_through_a_link(self):
         link = self.folder() / 'pe-emu'

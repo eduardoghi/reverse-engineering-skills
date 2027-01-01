@@ -76,6 +76,7 @@ PLUGIN = {
     MARKETPLACE: json.dumps({"name": "market", "plugins": [{"name": "plugin", "source": "./"}]}, indent=4) + "\n",
     ".gitattributes": "*.cmd text eol=crlf\n*.txt text\n", ".gitignore": "bin/native/\n", ".github/workflows/ci.yml": "x\n",
     "LICENSE": "MIT\n", "README.md": "plugin\n", "bin/tool": "#!/bin/sh\n", "bin/tool.cmd": "@tool\n", "skills/é a/SKILL.md": "a\n",
+    "skills/é a/run.cmd": "@tool\n",
     "src/go-inspect/build.py": BUILD, "src/go-inspect/main.txt": "one\n", "src/go-inspect/THIRD-PARTY-NOTICES": "Go\n",
     "src/other/tests/data": "x\n", "requirements-test.txt": "x\n", "tests/run_ci.py": SUITE,
 }

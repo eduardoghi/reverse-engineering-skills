@@ -33,9 +33,10 @@ MARKETPLACE = ".claude-plugin/marketplace.json"
 # Where a release waits until its pull request is merged, because whoever installs from the distribution repository
 # receives what its main branch has.
 BRANCH = "candidate"
-# What only serves to develop the plugin, and the marketplace file, which names the previous release.
+# What only serves to develop the plugin, and the marketplace file, which names the previous release. A .cmd or a
+# .bat of bin/ is left out too, because it is not how a tool of bin/ is started on Windows.
 LEFT_OUT = re.compile(r"tests/|src/[^/]+/tests/|src/release/|\.github/|\.gitignore$|\.gitattributes$|requirements-test\.txt$"
-                      r"|\.claude-plugin/marketplace\.json$")
+                      r"|\.claude-plugin/marketplace\.json$|(?i:bin/[^/]*\.(?:cmd|bat))$")
 VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 README = """\
 # {name}
