@@ -958,8 +958,15 @@ These writes of a routine are not seen, and the class stays under `known-address
 `published-field` for a field:
 
 - one of a routine that it calls itself;
-- one by an address that it calculates, but for an index added to what it received;
-- one of an object that the routine gets from a variable of the module.
+- one by an address that it calculates, but for an index added to what it received, or that it takes
+  by a `cmov`;
+- one by an address that it gets by more than one load from what it received;
+- one of an object that the routine gets from a variable of the module;
+- one in the data of the image by an index that is not known, which is not seen in the function
+  either.
+
+Nor is one by what a routine gave back by a load or a sum, or in another register than EAX, seen as
+of the object that it came from. What an `as` gives back is one of these.
 
 One path is enough to take a class away. `Trace::reached` has what some path through the code may
 leave in the first dword of each object of the list, and in each field that it loads, and the class
@@ -989,18 +996,19 @@ a count or a displacement that is not known may be anywhere in it. A write by an
 function only calculates may be anywhere, and so may one by an address that `movd` brings from
 another kind of register or that `movbe` makes of what it loads. One by another name is supposed to
 be of another object. That is so of an address that the function kept in a variable of the module or
-in another object and took from there again, whole, in parts or through a register of the FPU.
-The exception is an object that the file has at a fixed address, or a field of one. When the
-function writes over its table that of another class, or puts in its field what that cannot have,
-the object of the answer may be that one, unless the file has there one of a class that it cannot
-be.
+in another object and took from there again, whole, by a `cmov`, in parts or through a register of
+the FPU. It is also so of one that it takes from its own frame by an index, or that an operation on
+the memory changes there. The exception is an object that the file has at a fixed address, or a
+field of one. When the function writes over its table that of another class, or puts in its field
+what that cannot have, the object of the answer may be that one, unless the file has there one of a
+class that it cannot be.
 
 The writes of a routine that the function calls are the ones of its list (see Call effects), by what
-the function passes to it or at a fixed address, and the step says the address of the call. An object may also be in a
-variable whose address the routine receives, or in the frame of the function, which a nested routine
-receives. It is then what the function has there, or all that it puts there when the dataflow lost
-the place. A write ends the path when every path of the routine makes it and no other of the list
-may be over it.
+the function passes to it or at a fixed address, and the step says the address of the call. An
+object may also be in a variable whose address the routine receives, or in the frame of the
+function, which a nested routine receives. It is then what the function has there, or all that it
+puts there when the dataflow lost the place. A write ends the path when every path of the routine
+makes it and no other of the list may be over it.
 
 The path goes back from the read and ends at a write that is certain to be in the place and of the
 whole dword, whatever it leaves there. A call, a jump and a write at a place that is not known end
