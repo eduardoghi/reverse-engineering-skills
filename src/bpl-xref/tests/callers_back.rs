@@ -956,6 +956,44 @@ fn the_code_that_a_return_goes_to_is_read() {
     }
 }
 
+/// The code that a `ret` may go to is read with nothing known besides what each path to it knows. An
+/// index that is not bounded has no cell after the gap of the table, and a bounded one has.
+#[test]
+fn a_supposed_reading_does_not_stand_for_a_bounded_one() {
+    // push E.t or a `ret` and pop eax; ret, and by another path and ecx, 6
+    let arm = |at: usize| {
+        let to = if at == 0 {
+            "E.t".to_owned()
+        } else {
+            format!("E.r{at}")
+        };
+        format!("db 85 d2; jz E.{at}; jmp E.n{at}; E.{at}: db 68; dd {to}; jmp E.j; E.n{at}: ")
+    };
+    let arms: String = (0..5).map(arm).collect();
+    let rets: String = (1..5).map(|at| format!("E.r{at}: ret; ")).collect();
+    let pushed = |to: &str| {
+        format!(
+            "align; K: dd D; nop 4; dd D D; dd {to}; align; E: db 85 d2; jz E.b; {arms} ret; E.j: db 58; ret
+             {rets} E.b: db 83 e1 06; jmp E.t; E.t: table ecx K"
+        )
+    };
+    // A function with loops, where the address of the `jmp` itself is pushed.
+    let drawn = |to: &str| {
+        format!(
+            "align; T: ret; align; nop 8; K: dd E.i16; nop 4; dd D; dd E.i5; dd {to}; nop 12; align
+             E: cmp ecx, 4; db 73 05; jmp E.i14; E.i1: db 83 e1 06; E.i2: table ecx K; db 58
+             E.i4: cmp eax, 3; db 76 05; jmp E.i9; E.i5: db 68; dd E.i4
+             E.i6: cmp ecx, 4; db 73 05; jmp E.i16; db 58; db 83 e9 00; E.i9: db 8d 49 ff
+             db 8b 04 8d; dd K; db 85 d2; jz E.i6; cmp ecx, 5; db 7d 05; jmp E.i4; db 83 e1 06
+             E.i14: db 8d 49 02; table ecx K; E.i16: db 68; dd E.i2; table ecx K; ret"
+        )
+    };
+    for (to, state) in [("M", POINTED), ("D", CLOSED)] {
+        check(&parted("M: nop 200", &pushed(to)), state);
+        check(&parted("M: nop 200", &drawn(to)), state);
+    }
+}
+
 /// From the fifth path with other bounds on, nothing bounds the index, and the row of the table counts.
 #[test]
 fn the_bounds_of_many_paths_are_given_up() {

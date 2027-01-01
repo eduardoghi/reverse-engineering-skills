@@ -108,6 +108,8 @@ struct State {
     stack: Vec<Option<Known>>,
     /// The register and the number of the last comparison.
     compared: Option<(usize, u32)>,
+    /// Whether the code is read only because a `ret` may go to it, from an address that was pushed.
+    is_supposed: bool,
 }
 
 /// One thing that a [`State`] knows.
@@ -399,8 +401,10 @@ struct Reading {
     within: Range<Va>,
     /// By the address of each instruction that was read.
     read: BTreeSet<Va>,
-    /// What was known each time that the code from an address on was read.
-    known: BTreeMap<Va, Vec<Vec<Fact>>>,
+    /// What was known each time that the code from an address on was read, and the same of what is
+    /// supposed. A table with a gap has more cells by a bound than with nothing known, so what a
+    /// supposed reading tells is added to the others and does not stand for one.
+    known: [BTreeMap<Va, Vec<Vec<Fact>>>; 2],
     open: Vec<(Va, State)>,
     aims: Aims,
 }
@@ -432,6 +436,7 @@ impl Reading {
             bounds: state.bounds,
             copies: state.copies,
             compared: None,
+            is_supposed: state.is_supposed,
         };
         budget.push(&mut self.open, (to, state))
     }
@@ -445,12 +450,17 @@ impl Reading {
         image: &PeView<'_>,
         budget: &mut Budget,
     ) -> crate::Result<bool> {
-        budget.work(2 * search_work(self.known.len()) + state.stack.len() as u64)?;
+        let known = &mut self.known[usize::from(state.is_supposed)];
+        budget.work(2 * search_work(known.len()) + state.stack.len() as u64)?;
         budget.reserve(SEEN_ENTRY)?;
-        let is_wide = self.known.entry(at).or_default().len() >= MOST_BOUNDED;
+        let is_wide = known.entry(at).or_default().len() >= MOST_BOUNDED;
         if is_wide {
             // A return may go to any address that is not followed in the stack any more, and nothing
             // is known there.
+            let supposed = State {
+                is_supposed: true,
+                ..State::default()
+            };
             for value in state.stack.iter().flatten() {
                 let to = match *value {
                     Known::Number(to) => Some(to),
@@ -465,13 +475,15 @@ impl Reading {
                 };
                 if let Some(to) = to.map(|to| Va(u64::from(to))) {
                     budget.push(&mut self.aims.to, to)?;
-                    self.go(to, &State::default(), budget)?;
+                    self.go(to, &supposed, budget)?;
                 }
             }
         }
         state.settle(image, is_wide);
         let facts = state.facts(budget)?;
-        let known = self.known.entry(at).or_default();
+        let known = self.known[usize::from(state.is_supposed)]
+            .entry(at)
+            .or_default();
         for one in known.iter() {
             budget.work(1 + (one.len() * facts.len()) as u64)?;
             if covers(one, &facts) {
@@ -623,7 +635,7 @@ impl Analysis<'_, '_> {
         let mut reading = Reading {
             open: Vec::new(),
             read: BTreeSet::new(),
-            known: BTreeMap::new(),
+            known: Default::default(),
             aims: Aims::default(),
             within,
         };
@@ -650,11 +662,12 @@ impl Analysis<'_, '_> {
         let (mut at, mut is_again) = (start, false);
         while reading.within.contains(&at) {
             let budget = self.budget();
-            let search = 2 * search_work(reading.read.len()) + search_work(reading.known.len());
+            let known = &reading.known[usize::from(state.is_supposed)];
+            let search = 2 * search_work(reading.read.len()) + search_work(known.len());
             budget.work(search)?;
             let was_read = !reading.read.insert(at);
             // Where the code of another path begins, this one may have nothing new to tell.
-            let is_start = at == start || was_read && !is_again || reading.known.contains_key(&at);
+            let is_start = at == start || was_read && !is_again || known.contains_key(&at);
             if is_start && !reading.is_new(at, &mut state, image, budget)? {
                 return Ok(());
             }
@@ -762,7 +775,11 @@ impl Analysis<'_, '_> {
         reading: &mut Reading,
     ) -> Result<(), Stop> {
         // Nothing is known where an exception goes on.
-        let (image, start) = (self.image(), State::default());
+        let image = self.image();
+        let start = State {
+            is_supposed: state.is_supposed,
+            ..State::default()
+        };
         let operand = push.operands().first();
         let closes = |at: Va| {
             image
