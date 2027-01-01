@@ -717,7 +717,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
                 expected
             };
             assert_eq!(found, expected, "{name} {signature:?}");
-            let moves = stack == ReturnStack::Moved && expected.is_none();
+            assert_eq!(facts.uncounted, stack == ReturnStack::Conflict, "{name}");
+            let moves = (stack == ReturnStack::Moved || facts.uncounted) && expected.is_none();
             assert_eq!(effect.summary().moves_stack, moves, "{name} {signature:?}");
         }
     }
@@ -853,9 +854,10 @@ fn proofs_that_disagree_leave_the_stack_unknown() {
     );
     assert_eq!(summary.preserved.len(), 4);
     assert_eq!(summary.stack_hypotheses, HypothesisSet::EMPTY);
-    // and so does a body whose returns disagree
+    // and so does a body whose returns disagree, after which no count holds
     let (fields, conflicts) = combine(Some(kept), Some(&disagree), None);
     assert!(conflicts.has(Conflicts::BODY_RETURNS));
+    assert!(fields.summary().moves_stack);
     assert!(
         fields
             .preserved

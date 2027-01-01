@@ -551,8 +551,11 @@ pub fn combine(
     };
     fields.gives_eax = body.map_or(GivesBack::Unknown, |facts| facts.gives_eax);
     fields.uses = body.map_or(GprMask(0), |facts| facts.uses);
-    fields.moves_stack =
-        stack == Some(ReturnStack::Moved) && fields.stack.value == StackDelta::Unknown;
+    // no count tells where ESP is after it
+    let moves = stack == Some(ReturnStack::Moved)
+        || returns_disagree
+        || body.is_some_and(|facts| facts.uncounted);
+    fields.moves_stack = moves && fields.stack.value == StackDelta::Unknown;
     // a count the name does not admit, a range or an exact one, is a conflict with the name
     if let Some(name) = name {
         let admits =

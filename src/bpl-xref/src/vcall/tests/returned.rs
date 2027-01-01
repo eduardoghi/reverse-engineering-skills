@@ -1,7 +1,8 @@
-//! What a routine that the function calls gives back to it, by its body. A register that the body
-//! does not show brings no object.
+//! What a routine that the function calls gives back to it, by its body. A register or a count that
+//! the body does not show brings no object.
 
 use super::changed::{BACK, POP, SAVE, assert_kept, assert_untyped, made, with_return};
+use super::places::{ENTER, KEEP, TAKE};
 use super::typed::Shapes;
 use super::*;
 
@@ -60,4 +61,32 @@ fn a_register_that_a_routine_may_lose_brings_no_object() {
         assert_untyped(name, &around(code));
         assert_kept(name, &[0, 1], &around(twin));
     }
+}
+
+/// After a routine whose returns leave the stack at two places, a write by the stack may be over the
+/// place of an object.
+#[test]
+fn a_routine_with_two_counts_leaves_no_object_in_the_frame() {
+    let kept_in_frame = |code: &'static [u8]| {
+        made(&|_| {
+            // push ecx
+            let last = vec![
+                Bytes(&[0x51]),
+                TAKE,
+                TABLE,
+                BY_EDX,
+                Bytes(&[0x8b, 0xe5, 0x5d]),
+            ];
+            [vec![ENTER, KEEP], with_return(&[Bytes(code)]), last]
+        })
+    };
+    // test ecx, ecx; je past ret 4
+    let counts = &[0x85, 0xc9, 0x74, 3, 0xc2, 4, 0];
+    assert_untyped("two counts", &kept_in_frame(counts));
+    // test ecx, ecx; je past add esp, 4; ret
+    let depths = &[0x85, 0xc9, 0x74, 4, 0x83, 0xc4, 4, 0xc3];
+    assert_untyped("two depths", &kept_in_frame(depths));
+    // test ecx, ecx; je past ret
+    let one = &[0x85, 0xc9, 0x74, 1, 0xc3];
+    assert_kept("one count", &[0, 1], &kept_in_frame(one));
 }

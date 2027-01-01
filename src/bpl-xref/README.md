@@ -1092,7 +1092,9 @@ and may not return.
   writes by the stack after the call (`CallSummary::moves_stack`), unless it has an `enter`, which
   the dataflow does not follow. One that moves ESP by a value, such as `sub esp, eax` with no frame
   to restore it, gives no count, and its name gives none either, since it may reserve a block of
-  the stack for its caller, as `StackAlloc` of the `Grids` unit does. One that leaves ESP at
+  the stack for its caller, as `StackAlloc` of the `Grids` unit does. A body whose `ret N` do not
+  agree, or that makes no call and leaves ESP at two known places, gives no count either, and
+  nothing is supposed of where the caller writes by the stack after it. One that leaves ESP at
   another known place, or whose `ret` finds a known address that is not the one of the call
   (`ReturnStack::Elsewhere`), contradicts the table and the name too. The body proves `NoReturn`
   only when it has no `ret`, tail, unresolved call or other exit. A callee-saved register it writes

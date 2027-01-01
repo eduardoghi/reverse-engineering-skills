@@ -161,6 +161,9 @@ pub struct BodyFacts {
     /// [`Hypothesis::PrivateFrame`], which `kept`, `kept_under_abi` and `stack` do not say.
     pub private: bool,
     pub stack_writes: StackWrites,
+    /// The returns of a body without calls leave ESP at places that differ, or at another one than
+    /// that of the call ([`ReturnStack::Conflict`]), so no count tells where it is after it.
+    pub uncounted: bool,
     /// Jumps to another function.
     pub tails: u32,
     /// Calls whose target the flow does not resolve, indirect calls included.
@@ -406,6 +409,7 @@ pub(crate) fn with_proof(
                 // The known place may be of another stack.
                 if !calls {
                     facts.unrestored = facts.lost_with_stack();
+                    facts.uncounted = true;
                 }
                 return facts;
             };
