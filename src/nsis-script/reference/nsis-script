@@ -15,17 +15,18 @@ Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not compress
 ANSI installers, 64-bit ones, bzip2 and the Unicode fork of NSIS 2 are refused. So is
 one whose code or texts aren't all before its data and in the first 16 MiB of the file,
 which is all that is looked at, or whose program has the texts of NSIS and isn't laid
-out as the NSIS compiler writes it, or has outside its code what tells how the installer
-reads itself. The opcodes differ before NSIS 3. A build of NSIS with NSIS_CONFIG_LOG, the
-logging distribution, adds LogText as opcode 63 and moves every later opcode one up. A
-text in the code of its installers tells them from the others. An opcode without a name
-prints with its number in the standard distribution.
+out as the NSIS compiler writes it, or has what tells how the installer reads itself
+outside its code, headers and resources. The opcodes differ before NSIS 3. A build of
+NSIS with NSIS_CONFIG_LOG, the logging distribution, adds LogText as opcode 63 and moves
+every later opcode one up. A text in the code of its installers tells them from the
+others. An opcode without a name prints with its number in the standard distribution.
 
 An installer has the code of one method of compression, for one solid stream or for a stream
 for each file, and the same data could read as something else with another. This reads the
 header with the method and the layout that the code of the installer has, which it tells from
 a few texts and numbers of each build. It doesn't compare that code with an official one, so
-an installer whose code was changed can still run something else.
+an installer whose code was changed, also by putting in or taking out one of those, can still
+run something else.
 
 Each instruction prints its parameters in the order of the script, with "" for an empty one
 followed by others. A language string, $(name) in the script, prints its text, as a whole
@@ -224,11 +225,9 @@ TARGETS = {2: (0,), 5: (0,), 12: (1, 2), 14: (0, 1), 22: (3, 5), 26: (2, 3), 28:
 # The Unicode fork of NSIS 2 keeps a variable, a folder and a language string of a text after U+E001, U+E002 and U+E003, with a
 # value whose bytes have the top bit, so only its code has these numbers. Its opcodes differ from 44 on.
 FORK_MARKS = tuple(struct.pack("<I", char) for char in (0xE001, 0xE002, 0xE003))
-# What tells something about a build and is only in the code of an installer as the compiler writes it.
-CODE_MARKS = (UNICODE_MARK, ANSI_MARK, SOLID_MARK, LOG_MARK, IMAGE_MARK,
-              *(mark for marks in METHOD_MARKS.values() for mark in marks))
-# These short numbers, and the ones that MULTIPLY finds, are also in the headers or the resources of some by chance.
-CHANCE_MARKS = (NSISBI_MARK, *FORK_MARKS)
+# What tells something about a build, besides the numbers that MULTIPLY finds. Only the code of an installer counts.
+TELLING = (UNICODE_MARK, ANSI_MARK, SOLID_MARK, LOG_MARK, IMAGE_MARK, NSISBI_MARK, *FORK_MARKS,
+           *(mark for marks in METHOD_MARKS.values() for mark in marks))
 FORK_CODE = re.compile(rb"[\x01\x03]\xe0[\x80-\xff]{2}")
 FORK = "this is an installer of the Unicode fork of NSIS 2, whose instructions have other numbers"
 # How many variables a text can name.
@@ -411,8 +410,8 @@ def program_parts(stub):
     """What the program that comes before the data has of the code, by the PE format.
 
     Returns the sections that hold the code in every build, whether .text has something and, when the program is laid out
-    as the NSIS compiler writes it, the ranges of the file that hold these sections and the ones of the headers and the
-    resources. Otherwise None."""
+    as the NSIS compiler writes it, the ranges of the file where what tells about a build may be, which are these sections,
+    the headers and the resources. Otherwise None."""
     def number(at, size=4):
         return int.from_bytes(stub[at:at + size], "little") if at + size <= len(stub) else 0
 
@@ -435,7 +434,7 @@ def program_parts(stub):
         raise outside()
     # The alignments in memory and in the file.
     written = count <= MOST_SECTIONS and (number(pe + 56), number(pe + 60)) == (PAGE, SECTOR)
-    names, code, ranges, others, variables, due, end = [], {}, [], [], [], PAGE, 0
+    names, code, ranges, variables, due, end = [], {}, [], [], PAGE, 0
     for index in range(min(count, MOST_SECTIONS)):
         name, virtual, address, raw, offset, flags = struct.unpack_from("<8s4I12xI", stub, table + 40 * index)
         name = name.rstrip(b"\0")
@@ -447,10 +446,12 @@ def program_parts(stub):
                 or bool(flags & EXECUTABLE) != (index == 0) or index in (1, 2) and raw and offset != end):
             written = False
         due, end = address + pages, offset + raw if raw else end
+        # Whoever builds the installer chooses what is in the headers and the resources, such as the version, so what is
+        # there is neither counted nor held against it.
         if not index:
-            others.append((0, offset))
+            ranges.append((0, offset))
         if name == b".rsrc":
-            others.append((offset, offset + raw))
+            ranges.append((offset, offset + raw))
         if name in (b".ndata", b".bss") and raw:
             variables.append((offset, offset + raw))
         if name in CODE_SECTIONS and name not in code:
@@ -466,7 +467,7 @@ def program_parts(stub):
         if any(stop > len(stub) for _, stop in variables):
             raise outside()
         written = not any(any(stub[start:stop]) for start, stop in variables)
-    return list(code.values()), bool(code.get(b".text")), (ranges, others) if written else None
+    return list(code.values()), bool(code.get(b".text")), ranges if written else None
 
 
 def all_within(stub, mark, ranges):
@@ -487,9 +488,8 @@ def read_build(stub):
         if UNICODE_MARK in stub or ANSI_MARK in stub:
             raise NsisError("the program before the data isn't laid out as the NSIS compiler writes it, so what Windows "
                             "loads of it can't be told")
-    elif not (all(all_within(stub, mark, ranges[0]) for mark in CODE_MARKS)
-              and all(all_within(stub, mark, ranges[0] + ranges[1]) for mark in CHANCE_MARKS)
-              and all(any(start <= number.start() and number.start() + 6 <= end for start, end in ranges[0] + ranges[1])
+    elif not (all(all_within(stub, mark, ranges) for mark in TELLING)
+              and all(any(start <= number.start() and number.start() + 6 <= end for start, end in ranges)
                       for number in MULTIPLY.finditer(stub))):
         raise NsisError("the program before the data has outside its code what tells how the installer reads itself, so "
                         "that can't be told")
