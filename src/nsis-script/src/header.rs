@@ -487,32 +487,29 @@ fn all_within<'a>(
     })
 }
 
-/// Whether what tells something about a build is only where an installer as the compiler writes it has it.
+/// Whether what tells something about a build is only where an installer as the compiler writes it may have it.
 fn marks_in_place(stub: &[u8], program: &Program) -> bool {
     let wide = |text: &str| bytes(text.encode_utf16());
     let number = |number: u32| number.to_le_bytes().to_vec();
-    let code_marks = [
+    let texts = [
         wide(VERIFYING),
         VERIFYING.into(),
         wide(UNPACKING),
         wide(LOGGING),
         KNOWN_FOLDER.to_vec(),
-        number(LZMA_ODDS),
-        number(2 * LZMA_ODDS),
         bytes(COPY_LENGTHS),
-        number(BZIP2_BLOCK),
     ];
-    // These short numbers, and the ones of the multiplications, are also in the headers or the resources of some by chance.
-    let chance_marks = [NSISBI_FLAGS].into_iter().chain(FORK_CODES).map(number);
-    let code = program.code.iter();
-    let anywhere = program.code.iter().chain(&program.others);
-    code_marks
-        .iter()
-        .all(|mark| all_within(places(stub, mark), mark.len(), code.clone()))
-        && chance_marks
-            .into_iter()
-            .all(|mark| all_within(places(stub, &mark), mark.len(), anywhere.clone()))
-        && all_within(multiplications(stub).map(|(at, _)| at), 6, anywhere.clone())
+    let numbers = [LZMA_ODDS, 2 * LZMA_ODDS, BZIP2_BLOCK, NSISBI_FLAGS]
+        .into_iter()
+        .chain(FORK_CODES);
+    // Whoever builds the installer chooses what is in the headers and the resources, such as the version, so what is there
+    // is neither counted nor held against it.
+    let allowed = program.code.iter().chain(&program.others);
+    texts
+        .into_iter()
+        .chain(numbers.map(number))
+        .all(|mark| all_within(places(stub, &mark), mark.len(), allowed.clone()))
+        && all_within(multiplications(stub).map(|(at, _)| at), 6, allowed.clone())
 }
 
 /// What the code of the installer says about it. Packed code says nothing.
@@ -825,10 +822,11 @@ mod tests {
             assert!(program.written);
             marks_in_place(stub, &program)
         };
-        // One section of the file has this before the resources, and one more has it in them.
+        // A program with relocations whose section of that name has this.
         let with = |name: &str, mark: &[u8]| {
             let sections: Vec<_> = NAMES
                 .into_iter()
+                .chain([".reloc"])
                 .map(|each| {
                     let other: &[u8] = if each == ".text" { &[1] } else { &[] };
                     (each, if each == name { mark } else { other })
@@ -837,31 +835,60 @@ mod tests {
             program(&sections)
         };
         for mark in texts.iter().chain(&numbers) {
-            for name in [".text", ".rdata", ".data"] {
+            for name in [".text", ".rdata", ".data", ".rsrc"] {
                 assert!(in_place(&with(name, mark)), "{name} {mark:x?}");
             }
+            let mut header = with(".data", &[1]);
+            put(&mut header, 0x300, mark);
+            assert!(in_place(&header), "{mark:x?}");
+            assert!(!in_place(&with(".reloc", mark)), "{mark:x?}");
             // The end of one section and the start of the next.
             let (first, last) = mark.split_at(2);
             let mut before = vec![0; 0x200 - 2];
             before.extend(first);
             assert!(!in_place(&standard(&[1], &before, last)), "{mark:x?}");
         }
-        for (marks, by_chance) in [(&texts[..], false), (&numbers[..], true)] {
-            for mark in marks {
-                assert_eq!(in_place(&with(".rsrc", mark)), by_chance, "{mark:x?}");
-                let mut header = with(".data", &[1]);
-                put(&mut header, 0x300, mark);
-                assert_eq!(in_place(&header), by_chance, "{mark:x?}");
-            }
-        }
-        assert!(read_build(&with(".rsrc", &texts[3])).is_err());
-        assert!(read_build(&with(".rsrc", &numbers[0])).is_ok());
+        assert!(read_build(&with(".reloc", &texts[3])).is_err());
+        assert!(!read_build(&with(".rsrc", &texts[3])).unwrap().logs);
         let mut variables = with(".ndata", &[0; 16]);
         assert!(in_place(&variables));
         // Zeros are all that the variables have, so a mark there makes the layout another one.
         let at = variables.len() - 16;
         put(&mut variables, at, &texts[3][..16]);
         assert!(!program_parts(&variables).unwrap().written);
+    }
+
+    #[test]
+    fn what_the_author_chooses_for_the_resources_is_not_a_mark() {
+        let wide = |text: &str| bytes(text.encode_utf16());
+        let texts = wide(VERIFYING);
+        let lzma = [LZMA_ODDS, 2 * LZMA_ODDS].map(u32::to_le_bytes).concat();
+        // The last two numbers of VIProductVersion are one of 32 bits in the VS_FIXEDFILEINFO of the resources.
+        let version = |low: u32| {
+            [0xfeef_04bd, 0x0001_0000, 0x0001_0000, low]
+                .map(u32::to_le_bytes)
+                .concat()
+        };
+        let chosen = [
+            version(LZMA_ODDS),
+            version(2 * LZMA_ODDS),
+            version(BZIP2_BLOCK),
+            wide(VERIFYING),
+            VERIFYING.into(),
+            wide(UNPACKING),
+            wide(LOGGING),
+            KNOWN_FOLDER.to_vec(),
+        ];
+        for content in &chosen {
+            let contents: [&[u8]; 5] = [&lzma, &texts, &[], &[], content];
+            let sections: Vec<_> = NAMES.into_iter().zip(contents).collect();
+            let build = read_build(&program(&sections)).unwrap();
+            assert!(matches!(build.method, Some(Method::Lzma)), "{content:x?}");
+            assert!(
+                !build.solid && !build.logs && !build.loads_image && !build.ansi,
+                "{content:x?}"
+            );
+        }
     }
 
     #[test]

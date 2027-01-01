@@ -434,19 +434,46 @@ class Layouts(ToolCase):
             in_headers = bytearray(own)
             in_headers[0x300:0x300 + len(mark)] = mark
             half = len(mark) // 2
-            stubs = {
+            # The headers and the resources are of whoever builds the installer, so what they have tells nothing.
+            ignored = {
                 "in the resources": program(*sections[:4], (b".rsrc", mark), sections[5]),
                 "in the headers": bytes(in_headers),
+            }
+            refused = {
                 "in the relocations": program(*sections[:5], (b".reloc", mark)),
                 "after the program": own + mark.ljust(512, b"\0"),
                 "split between two sections": standard(text, texts.ljust(0x200 - half, b"\0") + mark[:half], mark[half:]),
             }
-            for place, stub in stubs.items():
+            for place, stub in ignored.items():
                 with self.subTest(name, place=place):
-                    if name in numbers and place in ("in the resources", "in the headers"):
-                        self.assert_read(framed(body, size, stub))
-                    else:
-                        self.assert_refused(framed(body, size, stub), self.STRAY)
+                    self.assert_read(framed(body, size, stub))
+            for place, stub in refused.items():
+                with self.subTest(name, place=place):
+                    self.assert_refused(framed(body, size, stub), self.STRAY)
+
+    def test_the_version_and_the_texts_that_the_author_chooses_are_not_marks(self):
+        body, size = self.logging_installer()
+        text, texts = METHOD_MARKS["lzma"], marks(solid=True)
+
+        def version(major, minor, build, revision):
+            """The VS_FIXEDFILEINFO that VIProductVersion writes in the resources."""
+            high, low = major << 16 | minor, build << 16 | revision
+            return struct.pack("<13I", 0xFEEF04BD, 0x10000, high, low, high, low, 0x3F, 0, 4, 1, 0, 0, 0)
+
+        # Each of these has the four bytes of a number that tells a method of compression.
+        chosen = {"version " + ".".join(map(str, parts)): version(*parts)
+                  for parts in ((1, 0, 0, 1846), (1, 0, 0, 3692), (1, 0, 13, 48032), (1, 0, 1846, 5))}
+        for number, content in zip((1846, 3692, 900000, 1846), chosen.values()):
+            self.assertIn(struct.pack("<I", number), content)
+        # The texts as VIAddVersionKey writes them, and as a manifest has them.
+        for mark in ("verifying installer: %d%%", "unpacking data: %d%%", "settings logging to %d", "SHGetKnownFolderPath"):
+            chosen[mark] = mark.encode("utf-16-le")
+            chosen[mark + " in ASCII"] = mark.encode("ascii")
+        for name, content in chosen.items():
+            with self.subTest(name):
+                self.assert_read(framed(body, size, standard(text, texts, LOGS, content)))
+                # Without the text of LogSet in its code, an installer has no LogText, whatever its resources have.
+                self.assert_read(framed(body, size, standard(text, texts, b"", content)), "SectionSet")
 
     def test_a_program_of_another_layout_is_refused_when_it_has_a_text_of_nsis(self):
         body, size = self.logging_installer()
@@ -1388,8 +1415,7 @@ class OfficialBuilds(ToolCase):
         # installer only looks for its first header at multiples of 512.
         fixtures = self.readable()
         decoy, real = self.unpack(fixtures["3.13-stored"]), self.unpack(fixtures["3.13-zlib"])
-        # Only its header and what follows, since the texts and tables of its code would be outside the code of this one.
-        stub = standard(marks("deflate", section=2072), rsrc=bytes(4) + decoy[decoy.index(MAGIC) - 4:])
+        stub = standard(marks("deflate", section=2072), rsrc=bytes(4) + decoy)
         code, out, err = self.run_tool(stub + real[real.index(MAGIC) - 4:])
         self.assertEqual(code, 0, err)
         self.assertEqual(out, self.run_tool(real)[1])
