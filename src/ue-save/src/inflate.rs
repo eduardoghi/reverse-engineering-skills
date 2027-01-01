@@ -154,6 +154,10 @@ struct Room<'a> {
 impl<'a> Room<'a> {
     fn new(out: &'a mut Vec<u8>, size: usize) -> Self {
         let start = out.len();
+        // The memory for the whole block is asked for at once, but it isn't used before the data comes.
+        // Growing a step at a time can move the data and fail where the whole block fits. If this fails,
+        // the block may still hold less than its size.
+        let _ = out.try_reserve(size);
         out.resize(start + size.min(FIRST_ROOM), 0);
         Self {
             out,
@@ -177,9 +181,6 @@ impl<'a> Room<'a> {
     fn grow(&mut self) -> bool {
         let made = self.out.len() - self.start;
         let more = self.size.min(2 * made) - made;
-        // Not one byte further than the size of the block, which a Vec that grows by itself can pass
-        // by almost as much again.
-        self.out.reserve_exact(more);
         self.out.resize(self.out.len() + more, 0);
         more > 0
     }
@@ -460,11 +461,14 @@ mod tests {
 
     #[test]
     fn room_is_made_only_for_data_that_comes() {
-        for (held, room) in [(4, 128 << 10), ((128 << 10) + 1, 256 << 10)] {
-            let (done, out) = read(&compress_to_vec_zlib(&vec![7; held], 1), 64 << 20);
-            let error = done.unwrap_err();
-            assert!(error.starts_with("doesn't hold"), "{error}");
-            assert_eq!(out.len(), room, "{held}");
+        // There is never memory for the second size.
+        for size in [64 << 20, isize::MAX as usize] {
+            for (held, room) in [(4, FIRST_ROOM), (FIRST_ROOM + 1, 2 * FIRST_ROOM)] {
+                let (done, out) = read(&compress_to_vec_zlib(&vec![7; held], 1), size);
+                let error = done.unwrap_err();
+                assert!(error.starts_with("doesn't hold"), "{error}");
+                assert_eq!(out.len(), room, "{size} {held}");
+            }
         }
     }
 
@@ -487,13 +491,12 @@ mod tests {
     }
 
     #[test]
-    fn a_block_takes_no_more_memory_than_its_size() {
-        let size = 3 * (128 << 10);
-        let (packed, mut out) = (compress_to_vec_zlib(&vec![7; size], 1), Vec::new());
-        Inflater::default()
-            .inflate(&packed, &mut out, size)
-            .unwrap();
-        assert_eq!(out.capacity(), size);
+    fn the_memory_of_a_block_is_asked_for_once() {
+        let (mut out, size) = (Vec::new(), 3 * FIRST_ROOM);
+        let mut room = Room::new(&mut out, size);
+        assert_eq!((room.out.len(), room.out.capacity()), (FIRST_ROOM, size));
+        while room.grow() {}
+        assert_eq!((out.len(), out.capacity()), (size, size));
     }
 
     /// `miniz_oxide` would build the tables of every one of these blocks.
