@@ -2765,14 +2765,15 @@ address or takes it from a relocated dword, and by the jump tables. A function t
 is read forward from its start, and its table has the cells that its base and the bounds of its
 index say, so `jmp [table - 8 + eax*4]` goes only to what it reads. What each path knows counts, so
 code that paths with different numbers get to is read again for each one. From the fifth on, nothing
-bounds an index there, and the code may go to any address that was pushed. The list says the limit
-`BoundSearch` when more than 16 paths bring different addresses to one place, and `TableEntries`
-when nothing bounds an index and the first 16 cells have no address or the table has 65,536. Where
-some path does not say where a jump goes, or a limit cut the reading, any cell of the row of the
-table counts. The search ends at the start of a function. It does not go on from the instructions of
-the caller itself, whose flow says where they go, so it does not find who comes after a `call` of
-the caller that by the flow does not give the control back. Each question takes at most the work of
-one flow. When that is not enough, the list is refused with the quota, as in the first search.
+bounds an index there, and the code may go to any address that was pushed, which is read with
+nothing known. The list says the limit `BoundSearch` when more than 16 paths bring different
+addresses to one place, and `TableEntries` when nothing bounds an index and the first 16 cells have
+no address or the table has 65,536. Where some path does not say where a jump goes, or a limit cut
+the reading, any cell of the row of the table counts. The search ends at the start of a function. It
+does not go on from the instructions of the caller itself, whose flow says where they go, so it does
+not find who comes after a `call` of the caller that by the flow does not give the control back.
+Each question takes at most the work of one flow. When that is not enough, the list is refused with
+the quota, as in the first search.
 
 A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
 accept that. `known-addresses` is that only the code of the executable sections runs, and that it

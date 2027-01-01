@@ -238,6 +238,19 @@ impl State {
         Ok(facts)
     }
 
+    /// Takes what a `ret` with this operand takes from the stack, and gives where it goes.
+    fn give_back(&mut self, more: Option<&Operand>) -> Option<Known> {
+        let to = self.stack.pop().flatten();
+        if let Some(OperandKind::Immediate { value, .. }) = more.map(|operand| operand.kind) {
+            let left = match value % 4 {
+                0 => self.stack.len().saturating_sub(value as usize / 4),
+                _ => 0,
+            };
+            self.stack.truncate(left);
+        }
+        to
+    }
+
     /// Bounds the register of the last comparison by whether `branch` was taken.
     fn bound(&mut self, branch: Mnemonic, is_taken: bool) {
         use Mnemonic::{Ja, Jae, Jb, Jbe, Jg, Jge, Jl, Jle};
@@ -432,12 +445,12 @@ impl Reading {
         image: &PeView<'_>,
         budget: &mut Budget,
     ) -> crate::Result<bool> {
-        budget.work(search_work(self.known.len()) + state.stack.len() as u64)?;
+        budget.work(2 * search_work(self.known.len()) + state.stack.len() as u64)?;
         budget.reserve(SEEN_ENTRY)?;
-        let known = self.known.entry(at).or_default();
-        let is_wide = known.len() >= MOST_BOUNDED;
+        let is_wide = self.known.entry(at).or_default().len() >= MOST_BOUNDED;
         if is_wide {
-            // A return may go to any address that is not followed in the stack any more.
+            // A return may go to any address that is not followed in the stack any more, and nothing
+            // is known there.
             for value in state.stack.iter().flatten() {
                 let to = match *value {
                     Known::Number(to) => Some(to),
@@ -450,13 +463,15 @@ impl Reading {
                         None
                     }
                 };
-                if let Some(to) = to {
-                    budget.push(&mut self.aims.to, Va(u64::from(to)))?;
+                if let Some(to) = to.map(|to| Va(u64::from(to))) {
+                    budget.push(&mut self.aims.to, to)?;
+                    self.go(to, &State::default(), budget)?;
                 }
             }
         }
         state.settle(image, is_wide);
         let facts = state.facts(budget)?;
+        let known = self.known.entry(at).or_default();
         for one in known.iter() {
             budget.work(1 + (one.len() * facts.len()) as u64)?;
             if covers(one, &facts) {
@@ -664,7 +679,7 @@ impl Analysis<'_, '_> {
             }
             let by = match one.flow {
                 FlowControl::IndirectBranch | FlowControl::IndirectCall => state.value(operand),
-                FlowControl::Return => state.stack.last().copied().flatten(),
+                FlowControl::Return => state.give_back(operand),
                 _ => None,
             };
             let is_told = match by {

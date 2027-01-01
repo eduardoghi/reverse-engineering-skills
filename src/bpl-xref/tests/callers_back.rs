@@ -900,6 +900,62 @@ fn an_address_that_many_paths_push_may_be_gone_to() {
     }
 }
 
+/// The code that a `ret` goes to is read, however many paths pushed another address. Each `ret` takes
+/// its own address, and as much more as it says.
+#[test]
+fn the_code_that_a_return_goes_to_is_read() {
+    // mov eax, M; jmp eax
+    let ends = ["db b8; dd M; db ff e0", "cmp ecx, 2; ja N0; table ecx K"];
+    for (paths, end) in [1, 4, 5, 6, 17]
+        .map(|paths| ends.map(|end| (paths, end)))
+        .concat()
+    {
+        let arm = |at: usize| {
+            let to = if at == 0 {
+                "E.c".to_owned()
+            } else {
+                format!("E.r{at}")
+            };
+            format!("db 85 d2; jz E.{at}; jmp E.n{at}; E.{at}: db 68; dd {to}; jmp E.j; E.n{at}: ")
+        };
+        let arms: String = (0..paths).map(arm).collect();
+        let rets: String = (1..paths).map(|at| format!("E.r{at}: ret; ")).collect();
+        for (end, state) in [(end, POINTED), ("ret", CLOSED)] {
+            let more = format!(
+                "align; K: dd D; nop 4; dd M; align; E: {arms} ret; E.j: ret; {rets} E.c: {end}"
+            );
+            check(&parted("M: nop 200", &more), state);
+        }
+    }
+    // and ecx, 1, which says nothing of the code that the `ret` goes to after mov ecx, edx
+    let arm = |at: usize| {
+        format!(
+            "db 85 d2; jz E.{at}; jmp E.n{at}; E.{at}: db 83 e1 01; db 68; dd E.r{at}; jmp E.j; E.n{at}: "
+        )
+    };
+    let arms: String = (0..5).map(arm).collect();
+    let rets: String = (1..5).map(|at| format!("E.r{at}: ret; ")).collect();
+    for (end, state) in [("M", POINTED), ("D", CLOSED)] {
+        let more = format!(
+            "align; K: dd D D {end}; align; E: {arms} ret; E.j: db 8b ca; ret; {rets} E.r0: {}",
+            ends[1]
+        );
+        check(&parted("M: nop 200", &more), state);
+    }
+    // push M; push E.a, and with one more dword between them that only the second one leaves there
+    for (pushed, first, state) in [
+        ("", "ret", POINTED),
+        ("db 6a 01; ", "ret", CLOSED),
+        ("", "db c2 02 00", CLOSED),
+        ("db 6a 01; ", "db c2 04 00", POINTED),
+        ("db 6a 01; db 6a 01; ", "db c2 08 00", POINTED),
+        ("db 6a 01; ", "db c2 08 00", CLOSED),
+    ] {
+        let more = format!("align; E: db 68; dd M; {pushed}db 68; dd E.a; {first}; E.a: ret");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
 /// From the fifth path with other bounds on, nothing bounds the index, and the row of the table counts.
 #[test]
 fn the_bounds_of_many_paths_are_given_up() {
