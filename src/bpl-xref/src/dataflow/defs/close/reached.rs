@@ -27,7 +27,7 @@ use super::writes::{base_of, based, from_frame, happens, reaches, stack_step, wr
 use super::*;
 use crate::cfg::{EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE};
 use crate::dataflow::may::{self, Base, Extent, MayWrite, Put};
-use crate::dataflow::{CallSummary, GivesBack, Part};
+use crate::dataflow::{CallSummary, GivesBack, Part, StackDelta};
 use crate::rtti::{VmtLayout, read_u32_at};
 use crate::semantics::ops::{Also, UnOp, source_of};
 use crate::sorting::sort_by_key;
@@ -360,6 +360,38 @@ struct Turn {
     by: By,
 }
 
+/// What a function does with the places of its frame, each from the ESP of its entry. The ones by
+/// ESP are also without a place.
+#[derive(Debug, Default)]
+pub(super) struct Frame {
+    /// The places with the register and the operation that put something there, in order.
+    slots: Vec<(Option<i32>, Gpr, u32)>,
+    /// The operations that read a place, in order.
+    reads: Vec<(u32, Option<i32>)>,
+    /// The first and the last operation of its loops, in order.
+    loops: Vec<(u32, u32)>,
+}
+
+impl Frame {
+    /// Adds what `what`, the operation `op`, puts and reads, which the lists have room for. Returns
+    /// whether all its places are known by [`frame_held`] before it.
+    fn note(&mut self, op: u32, what: &Op, held: [Option<i32>; 2]) -> bool {
+        let mut is_told = true;
+        if let Some((to, _)) = kept_in_frame(what) {
+            let place = place_by(to, held);
+            is_told = place.is_some();
+            self.slots.extend(place.map(|at| (Some(at), to.0, op)));
+            self.slots.extend((to.0 == ESP).then_some((None, ESP, op)));
+        }
+        if let Some(from) = read_in_frame(what) {
+            let place = place_by(from, held);
+            is_told &= place.is_some();
+            self.reads.push((op, place));
+        }
+        is_told
+    }
+}
+
 /// The lists of [`Read::list_reached`], kept from one function to the next.
 #[derive(Debug, Default)]
 pub(super) struct Reaches {
@@ -675,6 +707,49 @@ fn own_writes(
                 [Some(any(from)), (mem.scale == 1).then(|| any(mem.index))]
             }
         },
+    }
+}
+
+/// The register with the address where `op` puts a whole register or a dword that it loads, which
+/// may be in the frame, what is added to it, and what is put there.
+fn kept_in_frame(op: &Op) -> Option<((Gpr, i32), Src)> {
+    let (place, src) = match *op {
+        Op::Push { src: Some(src), .. } => ((ESP, -4), src),
+        Op::Store { mem, src } => (based(&mem)?, src),
+        _ => return None,
+    };
+    let is_whole = match src {
+        Src::Reg(view) => view.part == Part::Full,
+        Src::Load(mem) => is_dword(&mem),
+        _ => false,
+    };
+    (is_whole && matches!(place.0, ESP | EBP)).then_some((place, src))
+}
+
+/// How far ESP and EBP are from the ESP of the entry.
+fn frame_held(state: &State) -> [Option<i32>; 2] {
+    [ESP, EBP].map(|reg| match state.reg(reg).kind() {
+        Kind::Entry { reg: ESP, delta } => Some(delta),
+        _ => None,
+    })
+}
+
+/// The place that is `disp` past `reg`, by [`frame_held`].
+fn place_by((reg, disp): (Gpr, i32), [esp, ebp]: [Option<i32>; 2]) -> Option<i32> {
+    let held = match reg {
+        ESP => esp,
+        EBP => ebp,
+        _ => None,
+    };
+    held.map(|at| at.wrapping_add(disp))
+}
+
+/// The register with the address where `op` loads a register from or a `pop` reads, which may be in
+/// the frame, and what is added to it.
+fn read_in_frame(op: &Op) -> Option<(Gpr, i32)> {
+    match op {
+        Op::Pop { .. } => Some((ESP, 0)),
+        _ => based(&of_frame(op)?),
     }
 }
 
@@ -1368,8 +1443,8 @@ impl Read<'_> {
         Ok(names)
     }
 
-    /// The names of what the function stores, anywhere, in the place of the frame that the load at
-    /// `op` reads by EBP, and `own`, since something else may be there.
+    /// The names of what the function puts, anywhere, where the load or the `pop` at `op` reads, and
+    /// `own`, since something else may be there.
     fn names_stored(
         &self,
         op: usize,
@@ -1378,14 +1453,25 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
-        let Some((EBP, disp)) = of_frame(&self.program.ops[op]).and_then(|mem| based(&mem)) else {
+        let reads = &self.frame_of(closing, meter)?.reads;
+        meter.charge(search_work(reads.len()))?;
+        let Ok(at) = reads.binary_search_by_key(&(op as u32), |&(op, _)| op) else {
             return Ok(own);
         };
-        let is_lost = matches!(self.finds(op, closing, meter)?, Some(Finds::Lost(_)));
-        match is_lost {
-            true => self.names_put(op, disp, own, followed, closing, meter),
-            false => Ok(own),
+        let place = reads[at].1;
+        self.names_put(op, place, own, followed, closing, meter)
+    }
+
+    /// The places of the frame, listed the first time that a name asks for one.
+    fn frame_of<'a>(
+        &self,
+        closing: &'a mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<&'a Frame, Stop> {
+        if closing.frame.is_none() {
+            closing.frame = Some(self.list_frame(meter)?);
         }
+        Ok(closing.frame.get_or_insert_default())
     }
 
     /// The names of what the `pop` at `op` takes when its block put a register there by a `push` and
@@ -1441,11 +1527,18 @@ impl Read<'_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
         let followed = &mut Followed::new();
-        match (word.value.kind(), word.place) {
-            (Kind::Top | Kind::TopF, Some(disp)) => {
-                self.names_put(op, disp, Names::NONE, followed, closing, meter)
+        let names = self.names_told(word.value, followed, closing, meter)?;
+        match word.place {
+            Some(_) if names.count == 0 => {
+                let mut names = self.names_put(op, word.place, names, followed, closing, meter)?;
+                // Something else may be there.
+                if names.count != 0 {
+                    let site = self.site_of(op, EAX);
+                    names.join(&Names::one(Root::Site(site), 0));
+                }
+                Ok(names)
             }
-            _ => self.names_told(word.value, followed, closing, meter),
+            _ => Ok(names),
         }
     }
 
@@ -1482,16 +1575,14 @@ impl Read<'_> {
                 Kind::Entry { reg: ESP, delta } => Some(delta),
                 _ => None,
             };
-            let (esp, ebp) = (of_frame(ESP), of_frame(EBP));
+            let esp = of_frame(ESP);
             let site = self.program.sites[index];
             let called = self.called(&self.program.ops[index]);
             for write in may::at_call(called, site).filter(by_word) {
                 // The word at this distance from ESP.
                 let word = |at: i32, cx: &mut Cx<'_>| {
                     let value = transfer::load(state, Mem::stack(at, 4), site, cx)?;
-                    let place = esp
-                        .zip(ebp)
-                        .map(|(esp, ebp)| esp.wrapping_add(at).wrapping_sub(ebp));
+                    let place = esp.map(|esp| esp.wrapping_add(at));
                     Ok::<_, Exhaustion>(Word { value, place })
                 };
                 let base = match write.base {
@@ -1523,57 +1614,79 @@ impl Read<'_> {
         summary.map_or(&[], |summary| summary.may.of(&self.program.writes))
     }
 
-    /// The names of what the function stores at `disp` of EBP and may be there before `op`, and
-    /// `names`.
+    /// The names of what the function puts at `place`, which is from the ESP of its entry, and may be
+    /// there before `op`, and `names`. When no place is known it is all that it puts by ESP.
     fn names_put(
         &self,
         op: usize,
-        disp: i32,
+        place: Option<i32>,
         mut names: Names,
         followed: &mut Followed,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
-        if closing.slots.is_none() {
-            closing.slots = Some((self.list_slots(meter)?, self.list_loops(meter)?));
-        }
-        let Some((slots, loops)) = &closing.slots else {
-            return Ok(names);
-        };
-        meter.charge(3 * search_work(slots.len()) + search_work(loops.len()))?;
+        let Frame { slots, loops, .. } = self.frame_of(closing, meter)?;
+        meter.charge(8 * search_work(slots.len()) + search_work(loops.len()))?;
         // What some path may run before the load is before it, or in the loop where it is.
         let around = loops.partition_point(|&(_, end)| end as usize <= op);
         let last = match loops.get(around) {
             Some(&(first, end)) if first as usize <= op => end,
             _ => op as u32,
         };
-        let past = |op: u32| slots.partition_point(|&(at, store, _)| (at, store) < (disp, op));
+        let past = |by, op: u32| slots.partition_point(|&slot| slot < (place, by, op));
         let here = self.program.blocks[self.block_of(op, meter)?].first_op;
         // The last one before the load in its block is the only one.
-        let stores = match past(op as u32) {
-            at if at > past(here) => at - 1..at,
-            _ => past(0)..past(last),
+        let nearest = [EBP, ESP].into_iter().filter_map(|by| {
+            let at = past(by, op as u32);
+            (place.is_some() && at > past(by, here)).then(|| at - 1)
+        });
+        let [stored, pushed] = [EBP, ESP].map(|by| past(by, 0)..past(by, last));
+        let stores = match nearest.max_by_key(|&at| slots[at].2) {
+            Some(at) => at..at + 1,
+            // A `push` where the function stores something by EBP only makes room for that.
+            None if !stored.is_empty() => stored,
+            None => pushed,
         };
         let mut next_block = u32::MAX;
         for at in stores.rev() {
-            let Some((slots, _)) = &closing.slots else {
-                break;
-            };
-            let (_, store, reg) = slots[at];
+            let (.., store) = self.frame_of(closing, meter)?.slots[at];
             meter.charge(1)?;
             // Another one follows it in the block.
-            if store >= next_block {
+            if place.is_some() && store >= next_block {
                 continue;
             }
-            if followed.left == 0 {
+            let Some(left) = followed.left.checked_sub(place.is_none().into()) else {
                 names.cut = true;
                 break;
-            }
+            };
+            followed.left = left;
             next_block = self.program.blocks[self.block_of(store as usize, meter)?].first_op;
-            let from = self.held_before(store as usize, reg, closing, meter)?;
-            names.join(&self.names_of(&from.reached, followed, closing, meter)?);
+            names.join(&self.names_kept(store as usize, followed, closing, meter)?);
         }
         Ok(names)
+    }
+
+    /// The names of what `op` puts in the frame.
+    fn names_kept(
+        &self,
+        op: usize,
+        followed: &mut Followed,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Names, Stop> {
+        match kept_in_frame(&self.program.ops[op]) {
+            Some((_, Src::Reg(view))) => {
+                let from = self.held_before(op, view.reg, closing, meter)?;
+                self.names_of(&from.reached, followed, closing, meter)
+            }
+            Some((_, Src::Load(mem))) => {
+                let site = self.site_of(op, EAX);
+                let own = Names::one(Root::Site(site), 0);
+                let names = self.names_loaded(op, &mem, own, followed, closing, meter)?;
+                self.names_pointed(op, &mem, names, site, followed, closing, meter)
+            }
+            _ => Ok(Names::NONE),
+        }
     }
 
     /// The parts of the operations that a jump back goes over, joined and in order.
@@ -1603,36 +1716,74 @@ impl Read<'_> {
         Ok(loops)
     }
 
-    /// The stores of a whole register in the frame by EBP.
-    fn list_slots(&self, meter: &mut FlowMeter<'_, '_>) -> Result<Vec<(i32, u32, Gpr)>, Stop> {
-        let mut slots = Vec::new();
-        meter.charge((self.program.blocks.len() + self.program.ops.len()) as u64)?;
+    /// Lists what the function puts in its frame and what it reads from there. How far ESP and EBP
+    /// are from the ESP of the entry is told by each operation alone, and by the states in a block
+    /// where that does not say it, as when EBP comes back from another register.
+    fn list_frame(&self, meter: &mut FlowMeter<'_, '_>) -> Result<Frame, Stop> {
+        let mut frame = Frame::default();
+        meter.charge(self.program.blocks.len() as u64)?;
         for (at, block) in self.program.blocks.iter().enumerate() {
             let state = &self.solution.states[at];
             if !state.reached() {
                 continue;
             }
-            let mut framed = matches!(state.reg(EBP).kind(), Kind::Entry { reg: ESP, .. });
-            for (index, op) in self.program.ops(block).iter().enumerate() {
-                if let Op::Store {
-                    mem,
-                    src: Src::Reg(view),
-                } = op
-                    && framed
-                    && view.part == Part::Full
-                    && let Some((EBP, disp)) = based(mem)
-                {
-                    let slot = (disp, block.first_op + index as u32, view.reg);
-                    meter.budget.parent_mut().push(&mut slots, slot)?;
-                }
-                if op.written() & 1 << EBP != 0 {
-                    framed = matches!(op, Op::Move { src: Src::Reg(src), .. } if src.reg == ESP);
-                }
+            let ops = self.program.ops(block);
+            meter.charge(2 * ops.len() as u64)?;
+            let puts = ops.iter().filter(|op| kept_in_frame(op).is_some());
+            let loads = ops.iter().filter(|op| read_in_frame(op).is_some());
+            let budget = meter.budget.parent_mut();
+            budget.allocate(&mut frame.slots, 2 * puts.count())?;
+            budget.allocate(&mut frame.reads, loads.count())?;
+            let (slots, reads) = (frame.slots.len(), frame.reads.len());
+            let mut held = frame_held(state);
+            // Whether one of the two was given something else, and a place by them is not known since.
+            let (mut strays, mut is_lost) = (false, false);
+            for (op, what) in (block.first_op..).zip(ops) {
+                is_lost |= !frame.note(op, what, held) && strays;
+                held = [ESP, EBP].map(|reg| match self.frame_step(what, reg) {
+                    Some(from @ (ESP | EBP, _)) => place_by(from, held),
+                    _ => {
+                        strays |= !matches!(what, Op::Call { .. });
+                        None
+                    }
+                });
+            }
+            if is_lost {
+                frame.slots.truncate(slots);
+                frame.reads.truncate(reads);
+                self.each_state(at, ops.len(), meter, |op, state, _| {
+                    frame.note(op as u32, &self.program.ops[op], frame_held(state));
+                    Ok(())
+                })?;
             }
         }
         let budget = meter.budget.parent_mut();
-        budget.sort(slots.len())?;
-        Ok(sort_by_key(&mut slots, budget, |&(disp, op, _)| (disp, op)).map(|()| slots)?)
+        budget.sort(frame.slots.len())?;
+        sort_held(&mut frame.slots);
+        frame.loops = self.list_loops(meter)?;
+        Ok(frame)
+    }
+
+    /// What `op` leaves in `reg`, ESP or EBP, as a register and what it adds to that.
+    fn frame_step(&self, op: &Op, reg: Gpr) -> Option<(Gpr, i32)> {
+        match *op {
+            Op::Move {
+                dst,
+                src: Src::Reg(src),
+            } if dst.reg == reg && dst.part == Part::Full && src.part == Part::Full => {
+                Some((src.reg, 0))
+            }
+            Op::Pop {
+                dst: None, delta, ..
+            } if reg == ESP => Some((ESP, delta)),
+            Op::Call { summary } if reg == ESP => {
+                match self.program.summaries.get(summary as usize)?.stack {
+                    StackDelta::CalleePops(bytes) => Some((ESP, bytes.into())),
+                    _ => None,
+                }
+            }
+            _ => moved(op, reg).or_else(|| (op.written() & 1 << reg == 0).then_some((reg, 0))),
+        }
     }
 
     /// The names of what `site` left.
@@ -1689,7 +1840,13 @@ impl Read<'_> {
             let names = self.names_told(value, followed, closing, meter)?;
             // That it is what the load itself gave says nothing.
             if names.iter().all(|name| name.path.root == Root::Site(site)) {
-                return self.names_stored(op, own.with(&names), followed, closing, meter);
+                let own = own.with(&names);
+                let is_lost = matches!(self.finds(op, closing, meter)?, Some(Finds::Lost(_)));
+                let by_esp = of_frame(what).is_some_and(|mem| mem.base == ESP);
+                return match is_lost || by_esp {
+                    true => self.names_stored(op, own, followed, closing, meter),
+                    false => Ok(own),
+                };
             }
             return Ok(names);
         }
@@ -1722,11 +1879,11 @@ impl Read<'_> {
                     Some(value) => self.names_told(value, followed, closing, meter)?,
                     None => own,
                 };
-                return Ok(if names.count == 0 {
-                    own.with(&names)
-                } else {
-                    names
-                });
+                if names.count != 0 {
+                    return Ok(names);
+                }
+                let own = own.with(&names);
+                return self.names_stored(op, own, followed, closing, meter);
             }
             Op::Call { .. }
             | Op::Pop { .. }
@@ -1890,15 +2047,8 @@ impl Read<'_> {
         if found.iter().any(|name| name.path.root != Root::Site(site)) {
             return Ok(found);
         }
-        // The states have lost the place, where what the function stores by EBP can be.
-        let ebp = self.told(op, Told::Register(EBP), meter)?;
-        match ebp.map(|ebp| ebp.kind()) {
-            Some(Kind::Entry { reg: ESP, delta }) => {
-                let disp = at.wrapping_sub(delta);
-                self.names_put(op, disp, names, followed, closing, meter)
-            }
-            _ => Ok(names),
-        }
+        // The states have lost the place, where what the function puts there can be.
+        self.names_put(op, Some(at), names, followed, closing, meter)
     }
 
     /// The names of a value that the states tell, none when they do not say where it comes from.

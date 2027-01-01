@@ -660,6 +660,199 @@ fn a_load_by_a_pointer_to_the_frame_can_give_the_object() {
     assert_kept("another lost", true, &|_| lost_by(load, &[], ITSELF));
 }
 
+/// After a call that may leave ESP anywhere, a `pop` and a load by ESP can have all that was pushed.
+#[test]
+fn what_was_pushed_before_a_call_can_be_taken_after_it() {
+    // push eax, push edx, or push dword [ebp-8], and test edx, edx; je to what comes next
+    const OBJECT: Code<'static> = Bytes(&[0x50]);
+    const OTHER: Code<'static> = Bytes(&[0x52]);
+    const LOADED: Code<'static> = Bytes(&[0xff, 0x75, 0xf8]);
+    const NEXT: Code<'static> = Bytes(&[0x85, 0xd2, 0x74, 0]);
+    // mov [ebp-8], eax, and mov [esp], eax
+    const STORED: Code<'static> = Bytes(&[0x89, 0x45, 0xf8]);
+    const OVER: Code<'static> = Bytes(&[0x89, 0x04, 0x24]);
+    // pop ecx, mov ecx, [esp] and mov ecx, [esp+4]
+    for take in [&[0x59][..], &[0x8b, 0x0c, 0x24], &[0x8b, 0x4c, 0x24, 4]] {
+        for (name, stores) in [
+            ("the object", &[OBJECT][..]),
+            ("in a block before", &[OBJECT, NEXT]),
+            ("below another", &[OBJECT, OTHER]),
+            ("from the frame", &[STORED, LOADED]),
+            ("stored", &[OTHER, OVER]),
+        ] {
+            assert_gone(name, true, &|_| lost_by(Bytes(take), stores, ITSELF));
+            assert_kept(name, true, &|_| lost_by(Bytes(take), stores, NO_OBJECT));
+        }
+        for (name, stores) in [
+            ("another", &[OTHER][..]),
+            ("another from the frame", &[LOADED]),
+            ("the object in a variable", &[STORED, OTHER]),
+        ] {
+            assert_kept(name, true, &|_| lost_by(Bytes(take), stores, ITSELF));
+        }
+        // With more of them than are followed it can be anything. The function pushes two more.
+        let others = |count: usize| vec![OTHER; count];
+        assert_kept("followed", true, &|_| {
+            lost_by(Bytes(take), &others(29), ITSELF)
+        });
+        assert_gone("followed", true, &|_| {
+            lost_by(Bytes(take), &others(30), ITSELF)
+        });
+    }
+}
+
+/// A `pop` takes what the last `push` put at its place when the states do not say what that is.
+#[test]
+fn a_pop_takes_what_was_pushed_at_its_place() {
+    // lea ecx, [eax+edx*4], or from edx; push ecx, and pop ecx; mov [ecx+8], eax
+    const OBJECT: Code<'static> = Bytes(&[0x8d, 0x0c, 0x90, 0x51]);
+    const OTHER: Code<'static> = Bytes(&[0x8d, 0x0c, 0x92, 0x51]);
+    const POP: Code<'static> = Bytes(&[0x59]);
+    const TAKE: Code<'static> = Bytes(&[0x59, 0x89, 0x41, 8]);
+    const NEXT: Code<'static> = Bytes(&[0x85, 0xd2, 0x74, 0]);
+    for (name, code) in [
+        ("the object", &[OBJECT][..]),
+        ("in a block before", &[OBJECT, NEXT]),
+        ("after another", &[OTHER, POP, OBJECT]),
+        ("below another", &[OBJECT, OTHER, POP]),
+        ("below another in blocks", &[OBJECT, NEXT, OTHER, NEXT, POP]),
+    ] {
+        assert_gone(name, true, &|_| [code, &[TAKE]].concat());
+    }
+    for (name, code) in [
+        ("another", &[OTHER][..]),
+        ("after the object", &[OBJECT, POP, OTHER]),
+        ("above the object", &[OBJECT, OTHER]),
+        ("above the object in blocks", &[OBJECT, NEXT, OTHER, NEXT]),
+        ("after the object in a block", &[OBJECT, POP, OTHER, NEXT]),
+        // push 5; pop dword [edx+16]
+        (
+            "past another `pop`",
+            &[OBJECT, POP, OTHER, Bytes(&[0x6a, 5, 0x8f, 0x42, 16])],
+        ),
+        // mov ecx, esp; mov esp, edx; mov esp, ecx
+        (
+            "after another stack",
+            &[
+                OBJECT,
+                POP,
+                OTHER,
+                Bytes(&[0x8b, 0xcc, 0x8b, 0xe2, 0x8b, 0xe1]),
+            ],
+        ),
+    ] {
+        assert_kept(name, true, &|_| [code, &[TAKE]].concat());
+    }
+    // The same after a routine that removes no argument, which has a place of its own for its return.
+    for (pushed, is_object) in [([OTHER, POP, OBJECT], true), ([OBJECT, POP, OTHER], false)] {
+        let made = super::changed::made(&|_| {
+            // pop ecx; mov [ecx], ecx
+            let take = Bytes(&[0x59, 0x89, 0x09]);
+            let after = vec![take, BACK, TABLE, BY_EDX, super::changed::POP];
+            [[&[SAVE][..], &pushed].concat(), vec![RET], after]
+        });
+        match is_object {
+            true => assert_untyped("past a routine", &made),
+            false => super::changed::assert_kept("past a routine", &[0, 1], &made),
+        }
+    }
+}
+
+/// A variable is found when EBP comes back from another register.
+#[test]
+fn a_frame_that_comes_back_has_its_variables() {
+    // mov [ebp-8], eax or edx; mov ecx, ebp; mov ebp, edx; mov ebp, ecx
+    let back = |reg: u8| Bytes(vec![0x89, reg, 0xf8, 0x8b, 0xcd, 0x8b, 0xea, 0x8b, 0xe9].leak());
+    let load = Bytes(&[0x8b, 0x4d, 0xf8]);
+    assert_gone("the object", true, &|_| {
+        lost_by(load, &[back(0x45)], ITSELF)
+    });
+    assert_kept("another", true, &|_| lost_by(load, &[back(0x55)], ITSELF));
+    // mov [ebp-8], eax; mov ecx, ebp; lea ebp, [edx+edx*4]; mov [ebp-8], edx; mov ebp, ecx
+    let apart = Bytes(&[
+        0x89, 0x45, 0xf8, 0x8b, 0xcd, 0x8d, 0x6c, 0x92, 0, 0x89, 0x55, 0xf8, 0x8b, 0xe9,
+    ]);
+    // test edx, edx; je next, for the load to be in another block
+    let next = Bytes(&[0x85, 0xd2, 0x74, 0]);
+    for after in [&[apart][..], &[apart, next]] {
+        assert_gone("over another place", true, &|_| {
+            lost_by(load, after, ITSELF)
+        });
+    }
+    // mov ecx, ebp; mov ebp, edx; mov ebp, ecx; mov [ebp-8], eax
+    let then = Bytes(&[0x8b, 0xcd, 0x8b, 0xea, 0x8b, 0xe9, 0x89, 0x45, 0xf8]);
+    assert_gone("once it is back", true, &|_| {
+        lost_by(load, &[then, next], ITSELF)
+    });
+}
+
+/// A `push` makes room for a variable that the function stores by EBP, and says nothing of what it
+/// has.
+#[test]
+fn a_push_that_makes_room_is_not_what_the_variable_has() {
+    // push eax; test edx, edx; je to what comes next, at [ebp-36]
+    let room = [Bytes(&[0x50]), Bytes(&[0x85, 0xd2, 0x74, 0])];
+    // mov [ebp-36], edx, and mov ecx, [ebp-36]
+    let stored = Bytes(&[0x89, 0x55, 0xdc]);
+    let load = Bytes(&[0x8b, 0x4d, 0xdc]);
+    assert_gone("pushed", true, &|_| lost_by(load, &room, ITSELF));
+    let both = [&room[..], &[stored, room[1]]].concat();
+    assert_kept("stored", true, &|_| lost_by(load, &both, ITSELF));
+    // In one block the last one of the two is there.
+    let last = [stored, Bytes(&[0x83, 0xc4, 4]), room[0]];
+    let last = [&[room[0]][..], &last].concat();
+    assert_gone("pushed last", true, &|_| lost_by(load, &last, ITSELF));
+    assert_kept("stored last", true, &|_| {
+        lost_by(load, &[room[0], stored], ITSELF)
+    });
+}
+
+/// What a routine writes by an argument is in what was pushed for it, also when the states do not
+/// say what that is.
+#[test]
+fn an_argument_that_is_not_known_can_be_the_object() {
+    for (from, is_object) in [(0xc3, true), (0xc1, false)] {
+        let made = super::changed::made(&|cells| {
+            // mov eax, ebx or mov eax, ecx; not eax; not eax; push eax
+            let object = Bytes(vec![0x8b, from, 0xf7, 0xd0, 0xf7, 0xd0, 0x50].leak());
+            // mov eax, [esp+4]; mov dword [eax], address; ret 4
+            let argument = Bytes(&[0x8b, 0x44, 0x24, 4, 0xc7]);
+            let routine = vec![argument, Address(0, cells.vmts[2]), Bytes(&[0xc2, 4, 0])];
+            [vec![SAVE, object], routine, vec![BACK, TABLE, BY_EDX, POP]]
+        });
+        match is_object {
+            true => assert_untyped("the object", &made),
+            false => super::changed::assert_kept("another", &[0, 1], &made),
+        }
+    }
+}
+
+/// What a routine writes by an argument that was lost is not certain to be in what was pushed for it.
+#[test]
+fn a_write_by_an_argument_that_was_lost_is_not_certain() {
+    for is_first in [false, true] {
+        let made = super::changed::made(&|cells| {
+            // push ebp; mov ebp, esp; add esp, -32, and mov dword [eax], the table of another class
+            let first = [SAVE, Bytes(&[0x55, 0x8b, 0xec, 0x83, 0xc4, 0xe0])];
+            let other = [Bytes(&[0xc7]), Address(0, cells.vmts[2])];
+            // push eax; lea edx, [ebp-4]; the call; lea esp, [ebp-36]
+            let object = Bytes(&[0x50, 0x8d, 0x55, 0xfc]);
+            let lost = [object, UNKNOWN_CALL, Bytes(&[0x8d, 0x65, 0xdc])];
+            let other = if is_first { &other[..] } else { &[] };
+            // mov eax, [esp+4]; mov dword [eax], the table of its class; ret 4
+            let argument = Bytes(&[0x8b, 0x44, 0x24, 4, 0xc7]);
+            let routine = vec![argument, Address(0, cells.vmts[0]), Bytes(&[0xc2, 4, 0])];
+            // mov esp, ebp; pop ebp
+            let after = vec![Bytes(&[0x8b, 0xe5, 0x5d]), BACK, TABLE, BY_EDX, POP];
+            [[&first[..], other, &lost].concat(), routine, after]
+        });
+        match is_first {
+            true => assert_untyped("after another table", &made),
+            false => super::changed::assert_kept("alone", &[0, 1], &made),
+        }
+    }
+}
+
 /// What is added at ESP to what a `push` put there is as far from it for who takes it by a `pop`.
 #[test]
 fn a_sum_in_the_stack_is_as_far_from_what_was_pushed() {
@@ -1316,4 +1509,23 @@ fn the_search_grows_with_the_code() {
             );
         }
     }
+}
+
+/// What the function puts in its frame is listed once, and not for each `pop` that asks for it.
+#[test]
+fn the_places_of_the_frame_are_listed_once() {
+    // mov esi, esi, and test edx, edx; je to what comes next
+    let more = vec![Bytes(&[0x8b, 0xf6]); 400];
+    const NEXT: Code<'static> = Bytes(&[0x85, 0xd2, 0x74, 0]);
+    // lea ecx, [edx+edx*4]; push ecx; pop ecx; mov dword [ecx], 5
+    let pop = Bytes(&[0x8d, 0x0c, 0x92, 0x51, 0x59, 0xc7, 0x01, 5, 0, 0, 0]);
+    let spent = |more: &[Code<'static>], pops: usize| {
+        let pops = [pop, NEXT].repeat(pops);
+        // What makes the list go over the rest is after it.
+        work(false, &[more, &[NEXT], &pops, &[NEXT]].concat(), 1)
+    };
+    let added = |pops| spent(&more, pops) - spent(&[], pops);
+    let (one, many) = (added(1), added(16));
+    assert!(one >= 3 * 400, "{one}");
+    assert!(many <= one + one / 4, "{one} {many}");
 }

@@ -200,9 +200,6 @@ pub(crate) struct Positions {
     found: Vec<(u32, Position)>,
 }
 
-/// The stores as displacement, operation and register, and the first and the last operation of loops.
-type Slots = (Vec<(i32, u32, Gpr)>, Vec<(u32, u32)>);
-
 /// What one load finds.
 #[derive(Clone, Copy, Debug)]
 enum Position {
@@ -313,9 +310,8 @@ pub(crate) struct Closing {
     pub(crate) changers: Vec<(DefSite, Pointed)>,
     pub(super) followed: Followed,
     reaches: Reaches,
-    /// The stores of a whole register in the frame by EBP, by the displacement and the operation,
-    /// and the loops of the function, once a name asks for them.
-    slots: Option<Slots>,
+    /// The places of the frame, once a name asks for them.
+    frame: Option<reached::Frame>,
     /// What the calls of a block give for the writes of their routines, the base and what is loaded
     /// from there.
     words: Vec<[reached::Word; 2]>,
@@ -370,7 +366,7 @@ impl Closing {
         self.sources.clear();
         self.reached.clear();
         self.objects.clear();
-        self.slots = None;
+        self.frame = None;
         self.words.clear();
         self.counts.forget();
         budget.allocate(&mut self.seen, words)?;
