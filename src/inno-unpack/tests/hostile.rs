@@ -14,6 +14,7 @@ use sha2::Digest as _;
 #[derive(Clone, Copy, PartialEq)]
 enum Method {
     Stored = 0,
+    Bzip2 = 2,
     Lzma = 3,
     Lzma2 = 4,
 }
@@ -109,6 +110,9 @@ fn setup(files: &[File]) -> Vec<u8> {
         locations[start + 84] = u8::from(file.encrypted) << 6 | u8::from(is_compressed) << 7;
     }
     data.extend([0; 8]); // no wizard images
+    if files.iter().any(|file| file.method == Method::Bzip2) {
+        data.extend([0; 4]); // an empty DLL that decompresses
+    }
     stored(&data, &locations)
 }
 
@@ -1600,7 +1604,13 @@ fn extract_under(
         .unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
     let last = said.lines().last().unwrap_or_default().to_owned();
-    (output.status.code(), last, names_in(&out))
+    // The program can end before it creates the output.
+    let left = if out.exists() {
+        names_in(&out)
+    } else {
+        Vec::new()
+    };
+    (output.status.code(), last, left)
 }
 
 /// Words that run a program after `ulimit`. The descriptors that the tests may hand down are closed, so that a limit on
@@ -1673,6 +1683,9 @@ fn a_limit_on_the_address_space_takes_threads_away() {
 }
 
 #[cfg(target_os = "linux")]
+const NO_MEMORY: &str = "inno-unpack: not enough memory for this installer";
+
+#[cfg(target_os = "linux")]
 #[test]
 fn memory_that_the_system_refuses_is_not_damage_in_the_installer() {
     const SIZE: usize = 1 << 25;
@@ -1694,6 +1707,59 @@ fn memory_that_the_system_refuses_is_not_damage_in_the_installer() {
     let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
     let (code, message, left) = extract_under("memory", &limit, &data, "4");
     assert_eq!(code, Some(2), "{message}");
-    assert_eq!(message, "inno-unpack: not enough memory for this installer");
+    assert_eq!(message, NO_MEMORY);
     assert_eq!(left, [""; 0]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_bzip2_does_not_get_is_not_damage_in_the_installer() {
+    use std::io::Read as _;
+
+    let content = [7; 1 << 16];
+    let mut stream = b"zlb\x1a".to_vec();
+    bzip2::read::BzEncoder::new(&content[..], bzip2::Compression::best())
+        .read_to_end(&mut stream)
+        .unwrap();
+    let files = [File {
+        method: Method::Bzip2,
+        chunk_size: stream.len() as u64 - 4,
+        digest: sha2::Sha256::digest(content).into(),
+        ..file("a", 0, content.len() as u64)
+    }];
+    let data = installer(&files, &stream);
+    // In KiB. The decoder takes 3.6 MB at once, so some of these only leave room for what comes before that.
+    let mut refused = 0;
+    for space in (1000..=8000).step_by(500) {
+        let limit = ulimit(&format!("-d {space}"));
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, _) = extract_under("bzip2-memory", &limit, &data, "1");
+        assert!(!message.contains("can't decompress"), "{space} {message}");
+        refused += u32::from((code, &*message) == (Some(2), NO_MEMORY));
+    }
+    assert!(refused > 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_the_metadata_does_not_get_is_not_damage_in_the_installer() {
+    // LZMA that declares a dictionary of 256 MiB. The zeros are about 4 MiB of literals, and the dictionary grows with them.
+    let packed = [&[0x5D, 0, 0, 0, 0x10][..], &[0; 100_000]].concat();
+    let pieces: Vec<u8> = packed.chunks(4096).flat_map(checked).collect();
+    let head = [&(pieces.len() as u32).to_le_bytes()[..], &[1]].concat();
+    let block = [checked(&head), pieces].concat();
+    let mut setup = stored(&[], &[]);
+    setup.splice(64.., block);
+    let whole = [table(64, 64 + setup.len()), setup].concat();
+    let size = whole.len();
+    let data = announce(whole, 0, size);
+    let mut refused = 0;
+    for space in (1000..=6000).step_by(500) {
+        let limit = ulimit(&format!("-d {space}"));
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, _) = extract_under("metadata-memory", &limit, &data, "1");
+        assert!(!message.contains("corrupt LZMA"), "{space} {message}");
+        refused += u32::from((code, &*message) == (Some(2), NO_MEMORY));
+    }
+    assert!(refused > 0);
 }

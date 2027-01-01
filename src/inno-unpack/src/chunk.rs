@@ -1,7 +1,7 @@
 //! A chunk of file data, decompressed on demand, since a solid one can hold gigabytes.
 
 use std::cell::Cell;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::rc::Rc;
 
 use chacha20::XChaCha20;
@@ -153,7 +153,7 @@ impl<'a> Opened<'a> {
         let reader: Box<dyn Read + 'a> = match self.method {
             Method::Stored => Box::new(input.into_inner()),
             Method::Zip => Box::new(flate2::bufread::ZlibDecoder::new(input)),
-            Method::Bzip2 => Box::new(bzip2::bufread::BzDecoder::new(input)),
+            Method::Bzip2 => Box::new(Bzip2Reader::new(input)),
             Method::Lzma => {
                 let decoder = LzmaReader::new_with_props(input, u64::MAX, props, dictionary, None);
                 Box::new(decoder.map_err(corrupt)?)
@@ -161,6 +161,48 @@ impl<'a> Opened<'a> {
             Method::Lzma2 => Box::new(Lzma2Reader::new(input, dictionary, None)),
         };
         Ok(Decoder { reader, padded })
+    }
+}
+
+/// Decompresses bzip2. The reader of the crate goes on when memory is refused, and the library then takes what comes next
+/// for damage.
+struct Bzip2Reader<R> {
+    input: R,
+    data: bzip2::Decompress,
+    is_done: bool,
+}
+
+impl<R: BufRead> Bzip2Reader<R> {
+    fn new(input: R) -> Self {
+        Bzip2Reader {
+            input,
+            data: bzip2::Decompress::new(false),
+            is_done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for Bzip2Reader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while !self.is_done && !buffer.is_empty() {
+            let input = self.input.fill_buf()?;
+            let has_ended = input.is_empty();
+            let (taken, given) = (self.data.total_in(), self.data.total_out());
+            let status = self.data.decompress(input, buffer);
+            let taken = (self.data.total_in() - taken) as usize;
+            let given = (self.data.total_out() - given) as usize;
+            self.input.consume(taken);
+            match status.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))? {
+                bzip2::Status::MemNeeded => return Err(io::ErrorKind::OutOfMemory.into()),
+                bzip2::Status::StreamEnd => self.is_done = true,
+                _ if has_ended && given == 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                _ => {}
+            }
+            if given > 0 {
+                return Ok(given);
+            }
+        }
+        Ok(0)
     }
 }
 
