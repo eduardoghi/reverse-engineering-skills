@@ -3,10 +3,13 @@
 //! The base of a table may come before its first cell, when the lowest value of its index is not
 //! zero, and then no dword next to the cells tells of the table. So the functions with an address
 //! at a cell, or before it as far as [`MOST_BEFORE`], are read forward from their start, each one
-//! once in a session, with what the code of a run shows of its registers and of the top of the
-//! stack, as an address, a cell of a table or the range of an index. A jump, a call or a return by
-//! one of these goes to what the file has there. When nothing bounds the index, the table has all
-//! the relocated dwords of the row that starts at its base.
+//! once in a session, with what each path shows of its registers and of the top of the stack, as an
+//! address, a cell of a table or the range of an index. A jump, a call or a return by one of these
+//! goes to what the file has there. When nothing bounds the index, the table has all the relocated
+//! dwords of the row that starts at its base.
+//!
+//! Code that more than one path gets to is read again by each one that knows something else there.
+//! What a limit leaves out is told ([`Aims::cut`]).
 //!
 //! An address that the code computes is not followed.
 
@@ -22,9 +25,11 @@ const MOST_BEFORE: u64 = 4 * 1024;
 const MOST_LOOSE: u32 = 16;
 /// The most cells of a table.
 const MOST_CELLS: u32 = 1 << 16;
-/// The instructions that a run reads again past one that was read, by which what it knows may tell
-/// where a jump goes.
-const MOST_AGAIN: u32 = 16;
+/// The times that the code at one address is read, each one by what another path knows there.
+const MOST_KNOWN: usize = 16;
+/// After how many of them nothing bounds an index any more, and the code may go to all the addresses
+/// that were pushed.
+const MOST_BOUNDED: usize = 4;
 /// Bytes charged for one function that was read, besides its addresses.
 const AIMS_ENTRY: u64 = 4 * size_of::<(Va, Aims)>() as u64;
 
@@ -39,27 +44,93 @@ const GENERAL: [Register; 7] = [
     Register::EDI,
 ];
 
-/// The lowest and the highest value, when the code bounds them.
-type Bounds = (Option<u32>, Option<u32>);
+/// Some values of a register in a row, which may go on from the highest number to zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Span {
+    first: u32,
+    /// How many come after the first one.
+    more: u32,
+}
 
-#[derive(Clone, Copy)]
+impl Span {
+    fn new(first: u32, last: u32) -> Self {
+        let more = last.wrapping_sub(first);
+        Self { first, more }
+    }
+
+    fn last(self) -> u32 {
+        self.first.wrapping_add(self.more)
+    }
+
+    fn has(self, value: u32) -> bool {
+        value.wrapping_sub(self.first) <= self.more
+    }
+
+    fn covers(self, other: Self) -> bool {
+        let from = other.first.wrapping_sub(self.first);
+        from <= self.more && other.more <= self.more - from
+    }
+
+    /// A row with all the values of both. `None` when there is no such value.
+    fn and(self, other: Self) -> Option<Self> {
+        let (starts, other_starts) = (other.has(self.first), self.has(other.first));
+        match (starts, other_starts) {
+            (true, true) => Some(if self.more <= other.more { self } else { other }),
+            (true, false) if other.covers(self) => Some(self),
+            (true, false) => Some(Self::new(self.first, other.last())),
+            (false, true) if self.covers(other) => Some(other),
+            (false, true) => Some(Self::new(other.first, self.last())),
+            (false, false) => None,
+        }
+    }
+
+    fn less(self, number: u32) -> Self {
+        let first = self.first.wrapping_sub(number);
+        Self { first, ..self }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Known {
     Number(u32),
-    /// What the dword at this address has, past as many dwords as an index in these bounds says.
-    Cell(u32, Bounds),
+    /// What the dword at this address has, past as many dwords as an index in this row says.
+    Cell(u32, Option<Span>),
 }
 
 /// What a run knows after each instruction, by the number of each register.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     values: [Option<Known>; 8],
-    bounds: [Bounds; 8],
+    bounds: [Option<Span>; 8],
     /// The register that each one was copied from, and what was added to it since.
     copies: [Option<(usize, u32)>; 8],
     /// What was pushed, the top last.
     stack: Vec<Option<Known>>,
     /// The register and the number of the last comparison.
     compared: Option<(usize, u32)>,
+}
+
+/// One thing that a [`State`] knows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fact {
+    Value(usize, Known),
+    Bound(usize, Span),
+    Copy(usize, (usize, u32)),
+    /// What was pushed, by how far it is from the top.
+    Pushed(usize, Known),
+}
+
+/// Whether reading code by what `read` knows tells all that reading it by `new` does.
+fn covers(read: &[Fact], new: &[Fact]) -> bool {
+    let is_value = |fact: &&Fact| matches!(fact, Fact::Value(..) | Fact::Pushed(..));
+    // A jump by a register goes where the value says, and is not told by one that is not known.
+    read.iter().filter(is_value).eq(new.iter().filter(is_value))
+        && read.iter().all(|fact| match *fact {
+            Fact::Bound(at, span) => (new.iter()).any(
+                |one| matches!(*one, Fact::Bound(of, other) if of == at && span.covers(other)),
+            ),
+            _ => new.contains(fact),
+        })
 }
 
 fn number_of(register: Register) -> Option<usize> {
@@ -103,15 +174,18 @@ impl State {
             _ => return None,
         };
         let bounds = match (memory.index, number_of(memory.index)) {
-            (Register::None, _) => (Some(0), Some(0)),
-            (_, Some(index)) if memory.scale == 4 => self.bounds[index],
+            (Register::None, _) => Some(Span::new(0, 0)),
+            (_, Some(index)) if memory.scale == 4 => match self.values[index] {
+                Some(Known::Number(number)) => Some(Span::new(number, number)),
+                _ => self.bounds[index],
+            },
             _ => return None,
         };
         Some(Known::Cell(base.wrapping_add(memory.displacement), bounds))
     }
 
     fn forget(&mut self, at: usize) {
-        (self.values[at], self.bounds[at], self.copies[at]) = (None, (None, None), None);
+        (self.values[at], self.bounds[at], self.copies[at]) = (None, None, None);
         for copy in &mut self.copies {
             *copy = copy.filter(|&(of, _)| of != at);
         }
@@ -122,25 +196,81 @@ impl State {
         self.copies[at].map_or((at, more), |(of, added)| (of, added.wrapping_add(more)))
     }
 
-    /// Bounds the register of the last comparison by the branch that was not taken.
-    fn bound(&mut self, branch: Mnemonic) {
+    /// Leaves what tells where code that other paths get to goes. A number that is no address in
+    /// `image` can only be an index.
+    fn settle(&mut self, image: &PeView<'_>, is_wide: bool) {
+        let is_address = |value: &Known| match *value {
+            Known::Number(number) => image.va_to_rva(Va(u64::from(number))).is_some(),
+            Known::Cell(..) => true,
+        };
+        for (value, bound) in self.values.iter_mut().zip(&mut self.bounds) {
+            if let Some(Known::Number(number)) = *value {
+                *bound = Some(Span::new(number, number));
+            }
+            *value = value.filter(is_address);
+        }
+        for value in &mut self.stack {
+            *value = value.filter(is_address);
+        }
+        if is_wide {
+            (self.bounds, self.copies) = Default::default();
+            self.stack.clear();
+        }
+        self.compared = None;
+    }
+
+    /// What is known, without what was pushed below the last dword that is.
+    fn facts(&self, budget: &mut Budget) -> crate::Result<Vec<Fact>> {
+        let registers = (0..self.values.len()).flat_map(|at| {
+            let value = self.values[at].map(|value| Fact::Value(at, value));
+            let bound = self.bounds[at].map(|span| Fact::Bound(at, span));
+            let copy = self.copies[at].map(|copy| Fact::Copy(at, copy));
+            [value, bound, copy]
+        });
+        let pushed = (self.stack.iter().rev().enumerate())
+            .map(|(depth, known)| known.map(|known| Fact::Pushed(depth, known)));
+        let all = registers.chain(pushed);
+        budget.work((3 * self.values.len() + self.stack.len()) as u64)?;
+        let all = all.flatten();
+        let mut facts = Vec::new();
+        budget.allocate(&mut facts, all.clone().count())?;
+        facts.extend(all);
+        Ok(facts)
+    }
+
+    /// Bounds the register of the last comparison by whether `branch` was taken.
+    fn bound(&mut self, branch: Mnemonic, is_taken: bool) {
         use Mnemonic::{Ja, Jae, Jb, Jbe, Jg, Jge, Jl, Jle};
+        const LEAST: u32 = i32::MIN as u32;
+        const MOST: u32 = i32::MAX as u32;
         let Some((at, value)) = self.compared else {
             return;
         };
-        let bounds = &mut self.bounds[at];
-        match branch {
-            Ja | Jg => bounds.1 = Some(value),
-            Jae | Jge => bounds.1 = value.checked_sub(1),
-            Jb | Jl => bounds.0 = Some(value),
-            Jbe | Jle => bounds.0 = value.checked_add(1),
+        // The lowest and the highest number of the comparison, and whether the values are the ones
+        // from `value` on, or the ones past it. The other ones are before.
+        let (least, most, has_it) = match branch {
+            Jae | Jb => (0, u32::MAX, true),
+            Ja | Jbe => (0, u32::MAX, false),
+            Jge | Jl => (LEAST, MOST, true),
+            Jg | Jle => (LEAST, MOST, false),
             _ => return,
-        }
-        let (low, high) = *bounds;
-        if let Some((of, added)) = self.copies[at] {
-            let bounds = &mut self.bounds[of];
-            bounds.0 = Some(low.unwrap_or(0).wrapping_sub(added)).or(bounds.0);
-            bounds.1 = high.map(|high| high.wrapping_sub(added)).or(bounds.1);
+        };
+        let is_above = is_taken == matches!(branch, Ja | Jae | Jg | Jge);
+        let bound = match (is_above, has_it) {
+            (true, true) => Some(Span::new(value, most)),
+            (true, false) => (value != most).then(|| Span::new(value.wrapping_add(1), most)),
+            (false, true) => (value != least).then(|| Span::new(least, value.wrapping_sub(1))),
+            (false, false) => Some(Span::new(least, value)),
+        };
+        // No value of a path that the code seems to leave out is known.
+        let and = |one: Option<Span>, other: Option<Span>| match (one, other) {
+            (Some(one), Some(other)) => one.and(other),
+            (one, other) => one.or(other),
+        };
+        let bound = bound.and_then(|bound| and(self.bounds[at], Some(bound)));
+        self.bounds[at] = bound;
+        if let (Some((of, added)), Some(bound)) = (self.copies[at], bound) {
+            self.bounds[of] = and(self.bounds[of], Some(bound.less(added)));
         }
     }
 
@@ -151,7 +281,7 @@ impl State {
         let first = register_of(operands.first());
         let second = operands.get(1);
         if one.flow == FlowControl::ConditionalBranch {
-            self.bound(one.mnemonic);
+            self.bound(one.mnemonic, false);
             return Ok(());
         }
         self.compared = None;
@@ -200,7 +330,7 @@ impl State {
         let was = first.map(|at| self.copies[at]).unwrap_or_default();
         let known = match (one.mnemonic, first) {
             (Mov, Some(_)) => {
-                let bounds = from.map_or((None, None), |from| self.bounds[from]);
+                let bounds = from.and_then(|from| self.bounds[from]);
                 let copy = from.map(|from| self.origin(from, 0));
                 Some((self.value(second), bounds, copy))
             }
@@ -215,7 +345,7 @@ impl State {
                             (_, value) => value.filter(|_| added == 0),
                         };
                         let copy = base.map(|base| self.origin(base, added));
-                        (value, (None, None), copy)
+                        (value, None, copy)
                     })
             }
             (Add | Sub, Some(_)) => copied.map(|(_, number)| {
@@ -224,14 +354,14 @@ impl State {
                     _ => number.wrapping_neg(),
                 };
                 let copy = was.map(|(of, added)| (of, added.wrapping_add(more)));
-                (None, (None, None), copy)
+                (None, None, copy)
             }),
             (Inc | Dec, Some(_)) => {
                 let more = if one.mnemonic == Inc { 1 } else { u32::MAX };
                 let copy = was.map(|(of, added)| (of, added.wrapping_add(more)));
-                Some((None, (None, None), copy))
+                Some((None, None, copy))
             }
-            (And, Some(_)) => number.map(|most| (None, (None, Some(most)), None)),
+            (And, Some(_)) => number.map(|most| (None, Some(Span::new(0, most)), None)),
             _ => None,
         };
         for register in GENERAL {
@@ -254,25 +384,91 @@ impl State {
 struct Reading {
     /// The code up to the start of the next function.
     within: Range<Va>,
+    /// By the address of each instruction that was read.
     read: BTreeSet<Va>,
-    open: Vec<Va>,
+    /// What was known each time that the code from an address on was read.
+    known: BTreeMap<Va, Vec<Vec<Fact>>>,
+    open: Vec<(Va, State)>,
     aims: Aims,
 }
 
 /// What the code of one function goes to by a table or by an address that it has, and the jumps that
-/// do it, both in order.
+/// do it by what every path to them knows, both in order.
 #[derive(Default)]
 pub(super) struct Aims {
     to: Vec<Va>,
     by: Vec<Va>,
+    /// The jumps that some path gets to without what tells where they go.
+    untold: Vec<Va>,
+    /// The first limit that left something out.
+    cut: Option<CfgResource>,
 }
 
 impl Reading {
-    fn go(&mut self, to: Va, budget: &mut Budget) -> crate::Result<()> {
-        match self.within.contains(&to) && !self.read.contains(&to) {
-            true => budget.push(&mut self.open, to),
-            false => Ok(()),
+    /// Leaves the code at `to` to be read by what `state` knows.
+    fn go(&mut self, to: Va, state: &State, budget: &mut Budget) -> crate::Result<()> {
+        if !self.within.contains(&to) {
+            return Ok(());
         }
+        let mut stack = Vec::new();
+        budget.allocate(&mut stack, state.stack.len())?;
+        stack.extend_from_slice(&state.stack);
+        let state = State {
+            stack,
+            values: state.values,
+            bounds: state.bounds,
+            copies: state.copies,
+            compared: None,
+        };
+        budget.push(&mut self.open, (to, state))
+    }
+
+    /// Whether the code at `at` is still to be read by what `state` knows, which is left with what
+    /// counts there.
+    fn is_new(
+        &mut self,
+        at: Va,
+        state: &mut State,
+        image: &PeView<'_>,
+        budget: &mut Budget,
+    ) -> crate::Result<bool> {
+        budget.work(search_work(self.known.len()) + state.stack.len() as u64)?;
+        budget.reserve(SEEN_ENTRY)?;
+        let known = self.known.entry(at).or_default();
+        let is_wide = known.len() >= MOST_BOUNDED;
+        if is_wide {
+            // A return may go to any address that is not followed in the stack any more.
+            for value in state.stack.iter().flatten() {
+                let to = match *value {
+                    Known::Number(to) => Some(to),
+                    Known::Cell(base, Some(Span { first, more: 0 })) => {
+                        let cell = base.wrapping_add(first.wrapping_mul(4));
+                        read_u32_at(image, Va(u64::from(cell)), budget)?
+                    }
+                    Known::Cell(..) => {
+                        self.aims.cut.get_or_insert(CfgResource::BoundSearch);
+                        None
+                    }
+                };
+                if let Some(to) = to {
+                    budget.push(&mut self.aims.to, Va(u64::from(to)))?;
+                }
+            }
+        }
+        state.settle(image, is_wide);
+        let facts = state.facts(budget)?;
+        for one in known.iter() {
+            budget.work(1 + (one.len() * facts.len()) as u64)?;
+            if covers(one, &facts) {
+                return Ok(false);
+            }
+        }
+        if known.len() == MOST_KNOWN {
+            self.aims.cut.get_or_insert(CfgResource::BoundSearch);
+            return Ok(false);
+        }
+        budget.push(known, facts)?;
+        Ok(true)
     }
 }
 
@@ -359,9 +555,13 @@ impl Analysis<'_, '_> {
         let Some(start) = self.read_function(site, back)? else {
             return Ok(None);
         };
-        let aims = &back.shown.aims[&start].to;
-        self.budget().work(search_work(aims.len()))?;
-        Ok(aims.binary_search(&to).is_ok().then_some(start))
+        let aims = &back.shown.aims[&start];
+        self.budget().work(search_work(aims.to.len()))?;
+        let goes = aims.to.binary_search(&to).is_ok();
+        if let Some(limit) = aims.cut.filter(|_| !goes) {
+            back.left.get_or_insert(Exhaustion::Cfg(limit));
+        }
+        Ok(goes.then_some(start))
     }
 
     /// Whether reading the function with the jump by a table at `site` told where it goes.
@@ -369,9 +569,9 @@ impl Analysis<'_, '_> {
         let Some(start) = self.read_function(site, back)? else {
             return Ok(false);
         };
-        let by = &back.shown.aims[&start].by;
-        self.budget().work(search_work(by.len()))?;
-        Ok(by.binary_search(&site).is_ok())
+        let aims = &back.shown.aims[&start];
+        self.budget().work(search_work(aims.by.len()))?;
+        Ok(aims.cut.is_none() && aims.by.binary_search(&site).is_ok())
     }
 
     /// Reads the function with the code at `site`, if no search did yet, and gives its start. What
@@ -403,47 +603,57 @@ impl Analysis<'_, '_> {
         let mut reading = Reading {
             open: Vec::new(),
             read: BTreeSet::new(),
+            known: BTreeMap::new(),
             aims: Aims::default(),
             within,
         };
         let first = reading.within.start;
-        reading.go(first, self.budget())?;
-        while let Some(start) = reading.open.pop() {
-            self.read_run(start, &mut reading)?;
+        reading.go(first, &State::default(), self.budget())?;
+        while let Some((start, state)) = reading.open.pop() {
+            self.read_run(start, state, &mut reading)?;
         }
-        for all in [&mut reading.aims.to, &mut reading.aims.by] {
+        let mut aims = reading.aims;
+        for all in [&mut aims.to, &mut aims.by, &mut aims.untold] {
             self.budget().sort(all.len())?;
             sort_by_key(all, self.budget(), |&at| at)?;
             all.dedup();
         }
-        Ok(reading.aims)
+        let look = search_work(aims.untold.len());
+        self.budget().work(aims.by.len() as u64 * look)?;
+        aims.by.retain(|at| aims.untold.binary_search(at).is_err());
+        Ok(aims)
     }
 
-    /// Reads the instructions from `start` on that go on one to the next.
-    fn read_run(&mut self, start: Va, reading: &mut Reading) -> Result<(), Stop> {
-        let mut state = State::default();
-        let (mut at, mut again) = (start, 0);
-        if reading.read.contains(&start) {
-            return Ok(());
-        }
+    /// Reads the instructions from `start` on that go on one to the next, by what `state` knows.
+    fn read_run(&mut self, start: Va, mut state: State, reading: &mut Reading) -> Result<(), Stop> {
+        let image = self.image();
+        let (mut at, mut is_again) = (start, false);
         while reading.within.contains(&at) {
+            let budget = self.budget();
+            let search = 2 * search_work(reading.read.len()) + search_work(reading.known.len());
+            budget.work(search)?;
+            let was_read = !reading.read.insert(at);
+            // Where the code of another path begins, this one may have nothing new to tell.
+            let is_start = at == start || was_read && !is_again || reading.known.contains_key(&at);
+            if is_start && !reading.is_new(at, &mut state, image, budget)? {
+                return Ok(());
+            }
+            is_again = was_read;
+            budget.reserve(if was_read { 0 } else { SEEN_ENTRY })?;
             let Some(one) = self.read_one(at)? else {
                 return Ok(());
             };
             let budget = self.budget();
-            budget.work(2 * search_work(reading.read.len()))?;
-            budget.reserve(SEEN_ENTRY)?;
-            if !reading.read.insert(at) {
-                again += 1;
-                if again > MOST_AGAIN {
-                    return Ok(());
-                }
-            }
             let operand = one.operands().first();
             match operand.map(|operand| operand.kind) {
                 Some(OperandKind::NearBranch { target: to, .. })
                 | Some(OperandKind::FarBranch { offset: to, .. }) => {
-                    reading.go(Va(u64::from(to)), budget)?;
+                    let (to, bounds) = (Va(u64::from(to)), state.bounds);
+                    if one.flow == FlowControl::ConditionalBranch {
+                        state.bound(one.mnemonic, true);
+                    }
+                    reading.go(to, &state, budget)?;
+                    state.bounds = bounds;
                 }
                 _ => {}
             }
@@ -452,9 +662,14 @@ impl Analysis<'_, '_> {
                 FlowControl::Return => state.stack.last().copied().flatten(),
                 _ => None,
             };
-            if let Some(known) = by {
+            let is_told = match by {
+                Some(known) => self.go_by(known, &state, reading)?,
+                None => false,
+            };
+            if is_told {
                 self.budget().push(&mut reading.aims.by, at)?;
-                self.go_by(known, reading)?;
+            } else if one.flow == FlowControl::IndirectBranch {
+                self.budget().push(&mut reading.aims.untold, at)?;
             }
             if one.mnemonic == Mnemonic::Push {
                 self.read_frame(&one, &state, reading)?;
@@ -469,35 +684,53 @@ impl Analysis<'_, '_> {
         Ok(())
     }
 
-    /// Adds the addresses that `known` has.
-    fn go_by(&mut self, known: Known, reading: &mut Reading) -> Result<(), Stop> {
+    /// Adds the addresses that `known` has. Returns whether the code goes nowhere else.
+    fn go_by(&mut self, known: Known, state: &State, reading: &mut Reading) -> Result<bool, Stop> {
         let image = self.image();
         let (references, budget) = self.references()?;
         let mut add = |to: Va, budget: &mut Budget| {
             budget.push(&mut reading.aims.to, to)?;
-            reading.go(to, budget)
+            reading.go(to, state, budget)
         };
-        let (base, (low, high)) = match known {
-            Known::Number(to) => return Ok(add(Va(u64::from(to)), budget)?),
-            Known::Cell(base, bounds) => (base, bounds),
+        let (base, index) = match known {
+            Known::Number(to) => {
+                add(Va(u64::from(to)), budget)?;
+                return Ok(true);
+            }
+            Known::Cell(base, index) => (base, index),
         };
-        let high = high.filter(|&high| high < MOST_CELLS);
-        let first = if high.is_some() { low.unwrap_or(0) } else { 0 };
-        let mut in_a_row = high.is_none();
-        for index in first..=high.unwrap_or(MOST_CELLS - 1) {
+        let bounded = |index: &Span| index.more < MOST_CELLS;
+        // An index that may be below zero, with no lowest number, has more cells than the ones read.
+        let is_told = index.is_none_or(|index| bounded(&index) || !index.has(u32::MAX));
+        let natural = || index?.and(Span::new(0, i32::MAX as u32)).filter(bounded);
+        let bound = index.filter(bounded).or_else(natural);
+        // The last one is no highest number of the ones that a comparison has.
+        let ends = |index: Span| ![i32::MAX as u32, u32::MAX].contains(&index.last());
+        let is_long = bound.is_none() && index.is_some_and(ends);
+        let mut is_whole = bound.is_some();
+        let (first, last) = bound.map_or((0, MOST_CELLS - 1), |index| (index.first, index.more));
+        let mut in_a_row = bound.is_none();
+        for more in 0..=last {
             budget.work(4)?;
+            let index = first.wrapping_add(more);
             let cell = Va(u64::from(base.wrapping_add(index.wrapping_mul(4))));
             let to = read_u32_at(image, cell, budget)?.map(|to| Va(u64::from(to)));
             match to {
                 Some(to) if references.has(to, cell, budget)? => add(to, budget)?,
-                _ if in_a_row && index > 0 => break,
+                _ if in_a_row && more > 0 => {
+                    is_whole = true;
+                    break;
+                }
                 _ => in_a_row = false,
             }
-            if high.is_none() && !in_a_row && index + 1 >= MOST_LOOSE {
+            if bound.is_none() && !in_a_row && more + 1 >= MOST_LOOSE {
                 break;
             }
         }
-        Ok(())
+        if is_long || !is_whole {
+            reading.aims.cut.get_or_insert(CfgResource::TableEntries);
+        }
+        Ok(is_told)
     }
 
     /// Adds to what is left to read the code that the exception frame has which `push` opens, or
@@ -508,7 +741,8 @@ impl Analysis<'_, '_> {
         state: &State,
         reading: &mut Reading,
     ) -> Result<(), Stop> {
-        let image = self.image();
+        // Nothing is known where an exception goes on.
+        let (image, start) = (self.image(), State::default());
         let operand = push.operands().first();
         let closes = |at: Va| {
             image
@@ -517,7 +751,7 @@ impl Analysis<'_, '_> {
         };
         if let Some(OperandKind::Immediate { value, .. }) = operand.map(|operand| operand.kind) {
             if closes(push.address) {
-                reading.go(Va(u64::from(value)), self.budget())?;
+                reading.go(Va(u64::from(value)), &start, self.budget())?;
             }
             return Ok(());
         }
@@ -527,7 +761,7 @@ impl Analysis<'_, '_> {
         };
         let handler = Va(u64::from(*handler));
         let (references, budget) = self.references()?;
-        reading.go(handler, budget)?;
+        reading.go(handler, &start, budget)?;
         let Some(after) = jump_len(image, handler).map(|len| Va(handler.0 + len)) else {
             return Ok(());
         };
@@ -535,11 +769,11 @@ impl Analysis<'_, '_> {
         for pair in 0..pairs {
             let cell = Va(after.0 + 8 + 8 * u64::from(pair));
             if let Some(to) = read_u32_at(image, cell, budget)? {
-                reading.go(Va(u64::from(to)), budget)?;
+                reading.go(Va(u64::from(to)), &start, budget)?;
             }
         }
         if pairs == 0 {
-            reading.go(after, budget)?;
+            reading.go(after, &start, budget)?;
         }
         Ok(())
     }

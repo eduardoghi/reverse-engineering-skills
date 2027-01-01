@@ -651,11 +651,11 @@ fn what_does_not_go_on_into_a_part_leaves_the_list_closed() {
         (nops, "db a1; dd C; db 8b c1 ff e0"),
         // `push M; pop eax; ret`.
         (nops, "db 68; dd M; db 58; ret"),
-        // The bounds of the index leave the cell out, by `cmp ecx, 1` and by `cmp ecx, 3; jb +0`.
+        // The bounds of the index leave the cell out, by `cmp ecx, 1` and by `cmp ecx, 3; jb E.o`.
         (nops, "cmp ecx, 1; ja N0; table ecx C-8"),
         (
             nops,
-            "cmp ecx, 4; ja N0; cmp ecx, 3; db 0f 82 00 00 00 00; table ecx C-8",
+            "cmp ecx, 4; ja N0; jmp E.a; E.o: ret; E.a: cmp ecx, 3; db 72 f7; table ecx C-8",
         ),
     ] {
         let program = parted(
@@ -686,15 +686,188 @@ fn a_table_that_no_reading_gets_to_counts_by_its_row() {
     check(&parted("M: nop 200", more), POINTED);
 }
 
+/// Each path to a jump is read by what it knows, also when it gets to code that another one was in.
+/// `D` is a cell with no code of the part, and the one of `M` is read only by the bounds of a path.
+#[test]
+fn a_jump_by_a_table_is_read_by_what_each_path_knows() {
+    // and ecx, 1 and mov ecx, 4; jb, jbe, jl, jle, jg and jge are by the distance that follows.
+    let (few, four) = ("db 83 e1 01", "db b9 04 00 00 00");
+    let two = |first: &str, second: &str| {
+        format!("db 85 d2; jz E.b; {first}; jmp E.j; E.b: {second}; E.j: table ecx K")
+    };
+    let within = |bounds: &str| format!("E: {bounds}; table ecx K; E.o: ret");
+    for (cells, code, state) in [
+        // The table ends at the null dword, unless a path says how long it is.
+        ("dd D D; nop 8; dd M", two(few, few), CLOSED),
+        ("dd D D; nop 8; dd M", two(few, four), POINTED),
+        ("dd D D; nop 8; dd M", two(four, few), POINTED),
+        ("dd D D; nop 8; dd M", two(few, "db 83 e1 07"), POINTED),
+        // All of them in a row, which only a jump that no path tells about would have.
+        ("dd D D D D M", two(few, few), CLOSED),
+        ("dd D D D D M", two(few, "db 31 c9"), POINTED),
+    ] {
+        let more = format!("align; K: {cells}; align; E: {code}");
+        check(&parted("M: nop 200", &more), state);
+    }
+    // The branch that is taken bounds the index too.
+    for (number, state) in [(3, CLOSED), (4, POINTED)] {
+        let code = within(&format!("cmp ecx, {number}; db 76 01; ret"));
+        let more = format!("align; K: dd D D; nop 8; dd M; align; {code}");
+        check(&parted("M: nop 200", &more), state);
+    }
+    // By signed numbers, from -1 on, with the base one cell past the first one.
+    for (number, state) in [(2, CLOSED), (3, POINTED)] {
+        let low = "cmp ecx, 4294967295; db 7d 01; ret";
+        let high = format!("cmp ecx, {number}; db 7e 01; ret");
+        let code = within(&format!("{low}; {high}")).replace("K;", "K+4;");
+        let more = format!("align; K: dd D D; nop 8; dd M; align; {code}");
+        check(&parted("M: nop 200", &more), state);
+    }
+    // lea eax, [ecx+1]; cmp eax, 4, which bounds ecx from -1 on.
+    for (number, state) in [(3, CLOSED), (4, POINTED)] {
+        let code = within(&format!("db 8d 41 01; cmp eax, {number}; ja N0"));
+        let more = format!(
+            "align; K: dd D D; nop 8; dd M; align; {}",
+            code.replace("K;", "K+4;")
+        );
+        check(&parted("M: nop 200", &more), state);
+    }
+    // mov eax, D or M and jmp eax, by either path.
+    for (first, second, state) in [("D", "D", CLOSED), ("D", "M", POINTED), ("M", "D", POINTED)] {
+        let more = format!(
+            "align; E: db b8; dd {first}; db 85 d2; jz E.j; db b8; dd {second}; E.j: db ff e0"
+        );
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// Each branch bounds the index by its number or by the one next to it, when it is taken and when it
+/// is not.
+#[test]
+fn each_branch_bounds_the_index_of_a_table() {
+    // The branch and the highest index, or the lowest one, that each way leaves when 4 is compared.
+    let high = [
+        (0x76, 0x77, 4),
+        (0x72, 0x73, 3),
+        (0x7e, 0x7f, 4),
+        (0x7c, 0x7d, 3),
+    ];
+    let low = [
+        (0x73, 0x72, 4),
+        (0x77, 0x76, 5),
+        (0x7d, 0x7c, 4),
+        (0x7f, 0x7e, 5),
+    ];
+    let check_at = |first: &str, branch: u8, is_taken: bool, cell: u32, state| {
+        // To the table over a ret, or to the ret over a jmp to the table.
+        let skip = match is_taken {
+            true => format!("db {branch:02x} 01; ret"),
+            false => format!("db {branch:02x} 02 eb 01; ret"),
+        };
+        let more = format!(
+            "align; K: nop {}; dd M; nop {}; align; E: {first}; cmp ecx, 4; {skip}; table ecx K",
+            4 * cell,
+            4 * (8 - cell)
+        );
+        check(&parted("M: nop 200", &more), state);
+    };
+    for (ways, is_high) in [(high, true), (low, false)] {
+        for (taken, not_taken, limit) in ways {
+            let out = if is_high { limit + 1 } else { limit - 1 };
+            for (cell, state) in [(limit, POINTED), (out, CLOSED)] {
+                // and ecx, 7
+                check_at("db 83 e1 07", taken, true, cell, state);
+                check_at("db 83 e1 07", not_taken, false, cell, state);
+            }
+        }
+    }
+}
+
+/// What a call may change bounds nothing after it, and neither does a copy of it.
+#[test]
+fn a_call_forgets_the_bounds_of_what_it_may_change() {
+    // and ecx, 1, and mov ebx, ecx; and ebx, 1, whose register the call keeps
+    for (bound, table, state) in [
+        ("db 83 e1 01", "table ecx K", POINTED),
+        ("db 8b d9 83 e3 01", "db ff 24 9d; dd K", CLOSED),
+    ] {
+        let more =
+            format!("align; T: ret; align; K: dd D D D D M; align; E: {bound}; call T; {table}");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// A table has as many cells as its index may say up to a limit, and that there are more is told.
+#[test]
+fn a_bound_past_the_most_cells_is_told() {
+    let long = limited(CfgResource::TableEntries);
+    for (most, state) in [(65535, POINTED), (65536, long)] {
+        let more =
+            format!("align; K: dd D D; nop 8; dd M; align; E: cmp ecx, {most}; ja N0; table ecx K");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
+/// Each path to the jump has an address of its own, and the first one is read last. When it is one
+/// more than are kept, that is told.
+#[test]
+fn the_paths_to_a_jump_are_read_up_to_a_limit() {
+    let program = |paths: usize, of: usize| {
+        let arm = |at: usize| {
+            let to = if at == of {
+                "M".to_owned()
+            } else {
+                format!("A{at}")
+            };
+            format!(
+                "cmp ecx, {at}; jz E.{at}; jmp E.n{at}; E.{at}: db b8; dd {to}; jmp E.j; E.n{at}: "
+            )
+        };
+        let arms: String = (0..paths).map(arm).collect();
+        let ends: String = (0..paths).map(|at| format!("A{at}: ret; ")).collect();
+        let more = format!("align; {ends}; align; E: {arms} ret; E.j: db ff e0");
+        parted("M: nop 200", &more)
+    };
+    check(&program(16, usize::MAX), CLOSED);
+    check(&program(16, 0), POINTED);
+    check(&program(16, 15), POINTED);
+    check(&program(17, 0), limited(CfgResource::BoundSearch));
+    check(&program(17, 16), POINTED);
+}
+
+/// What a path pushed is given up after the ones of five others, and the `ret` may go to it.
+#[test]
+fn an_address_that_many_paths_push_may_be_gone_to() {
+    for (push, state) in [
+        ("db 68; dd M", POINTED),
+        ("db ff 35; dd C", POINTED),
+        ("db 68; dd D", CLOSED),
+        ("db ff 35; dd C+4", CLOSED),
+    ] {
+        // Each path to `E.j` has another bound of ecx, and the first one, which is read last, pushes
+        // what counts.
+        let arm = |at: usize| {
+            let pushed = if at == 0 { push } else { "db 68; dd D" };
+            let bound = format!("db 83 e1 {:02x}", 64 >> at);
+            format!(
+                "db 85 d2; jz E.{at}; jmp E.n{at}; E.{at}: {bound}; {pushed}; jmp E.j; E.n{at}: "
+            )
+        };
+        let arms: String = (0..6).map(arm).collect();
+        let more = format!("align; C: dd M D; align; E: {arms} ret; E.j: ret");
+        check(&parted("M: nop 200", &more), state);
+    }
+}
+
 /// Without bounds the cells of a table end at the first dword that is no address. When the first one
-/// is none, 16 are read.
+/// is none, 16 are read, and that there are more is told.
 #[test]
 fn a_table_without_bounds_ends_with_its_row() {
     for (cells, state) in [
         ("dd D D D M", POINTED),
         ("dd D D; nop 4; dd M", CLOSED),
         ("nop 60; dd M", POINTED),
-        ("nop 64; dd M", CLOSED),
+        ("nop 64; dd M", limited(CfgResource::TableEntries)),
     ] {
         let more = format!("align; K: {cells}; align; E: table ecx K");
         check(&parted("M: nop 200", &more), state);

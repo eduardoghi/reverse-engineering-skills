@@ -2739,20 +2739,25 @@ list is closed only when all of these hold.
   without the callers, and the run says so and ends with 2.
 
 A second search asks what the first one left open (`Analysis::add_shown`), which is whether
-something that runs gets to a branch that is not certain yet, and whether something that runs gets to
-the bytes before a part and from there runs into it, however far back that is. The list is open for
-both reasons as for the ones above, by `inside-jumped` or `entered-before`. In this search every
+something that runs gets to a branch that is not certain yet, and whether something that runs gets
+to the bytes before a part and from there runs into it, however far back that is. The list is open
+for both reasons as for the ones above, by `inside-jumped` or `entered-before`. In this search every
 call returns, but the ones to a routine that by its name does not give the control back. So it finds
 who comes after a `call` in a function whose flow is not exact, and it is a way that the files show
 and not one that is certain to be taken. It goes back by the branches, by what falls into the next
 instruction, by the exception frames, by a `jmp`, a `call` or a `push` with `ret` that has the
 address or takes it from a relocated dword, and by the jump tables. A function that may read a table
 is read forward from its start, and its table has the cells that its base and the bounds of its
-index say, so `jmp [table - 8 + eax*4]` goes only to what it reads. The search ends at the start of
-a function. It does not go on from the instructions of the caller itself, whose flow says where they
-go, so it does not find who comes after a `call` of the caller that by the flow does not give the
-control back. Each question takes at most the work of one flow. When that is not enough, the list is
-refused with the quota, as in the first search.
+index say, so `jmp [table - 8 + eax*4]` goes only to what it reads. What each path knows counts, so
+code that paths with different numbers get to is read again for each one. From the fifth on, nothing
+bounds an index there, and the code may go to any address that was pushed. The list says the limit
+`BoundSearch` when more than 16 paths bring different addresses to one place, and `TableEntries`
+when nothing bounds an index and the first 16 cells have no address or the table has 65,536. Where
+some path does not say where a jump goes, or a limit cut the reading, any cell of the row of the
+table counts. The search ends at the start of a function. It does not go on from the instructions of
+the caller itself, whose flow says where they go, so it does not find who comes after a `call` of
+the caller that by the flow does not give the control back. Each question takes at most the work of
+one flow. When that is not enough, the list is refused with the quota, as in the first search.
 
 A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
 accept that. `known-addresses` is that only the code of the executable sections runs, and that it
@@ -2761,15 +2766,15 @@ enters a function, at its start, past it or in the 64 bytes before it, only by a
 image gives to who loads it, as an export, the entry point or a TLS callback. Code in a section of
 data or in the headers, a far branch, `xbegin` and an address that the code computes or that no
 relocation shows, as one that `push` and `ret` go to, are not looked for, but for the calls by a
-register or a place of the frame or of the stack of the function and of its callers. Nor is a table of the
-function that another one reads from an address out of the table, as `jmp [table - 4 + eax*4]`, nor
-a table whose base is more than 4,096 bytes before the cell that leads there. When nothing bounds
-the index of a table, one with no address in its first 16 cells is not looked for either, and no
-table has more than 65,536 cells. A function is read once, so a jump by what one of the ways to it
-puts in a register is not looked for when it is more than 16 instructions past the place where that
-way meets code that was read by another. Nor is what comes after a `call` of the function that by
-its flow does not give the control back, when it does. It also has the conditions of what runs
-inside a function:
+register or a place of the frame or of the stack of the function and of its callers. Nor is a table
+of the function that another one reads from an address out of the table, as
+`jmp [table - 4 + eax*4]`, nor a table whose base is more than 4,096 bytes before the cell that
+leads there. No answer says that it left such a table out. When it is the only other way to some
+code, the list is given as closed and lacks it, so what `vcall` affirms by that list can be wrong.
+When nothing bounds the index of a table, its cells end with the first dword that is no address. An
+index that the code compares as a signed number and that has no lowest one is taken as not below
+zero. Nor is what comes after a `call` of the function that by its flow does not give the control
+back, when it does. It also has the conditions of what runs inside a function:
 
 - no handler goes on inside a function after a fault or an exception, except where the flow of the
   function shows, nor gives it back with anything changed in its registers, flags or frame;
