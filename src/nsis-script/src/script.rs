@@ -780,7 +780,9 @@ mod tests {
         assert_eq!([cost(1), cost(1)], [(4, 1), (1, 1)]);
         // An empty text and an offset past the table, which are never kept.
         assert_eq!([cost(0), cost(0), cost(999), cost(999)], [(2, 1); 4]);
-        script.work = MAX_WORK;
+        // A lookup that takes the work to its limit goes on, and the next one doesn't.
+        script.work = MAX_WORK - 1;
+        assert!(script.resolve(Field::Text(1)).is_ok());
         assert!(script.resolve(Field::Text(1)).is_err());
     }
 }

@@ -12,9 +12,9 @@ variable isn't followed, and a line after the counts says how many there are, si
 reach more than what is listed. --strings prints the string table too.
 
 Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not compressed.
-ANSI installers, 64-bit ones, bzip2 and the Unicode fork of NSIS 2 are refused, and so is one
-whose code or texts go on past the first 16 MiB of the file, which are all that is looked at. The
-opcodes differ before NSIS 3. A build of NSIS with NSIS_CONFIG_LOG, the logging distribution,
+ANSI installers, 64-bit ones, bzip2 and the Unicode fork of NSIS 2 are refused. So is one whose
+code or texts aren't all before its data and in the first 16 MiB of the file, which is all that is
+looked at, or whose program is laid out as no compiler writes it. The opcodes differ before NSIS 3. A build of NSIS with NSIS_CONFIG_LOG, the logging distribution,
 adds LogText as opcode 63 and moves every later opcode one up. A text in the code of its
 installers tells them from the others. An opcode without a name prints with its number in the
 standard distribution.
@@ -97,6 +97,9 @@ PE32_PLUS = 0x20B
 # The sections with the code and the texts of the installer in every build, and how much of the file is looked at for them. The
 # ones of the official builds are in its first MiB, and an installer whose code or texts go on past that much is refused.
 CODE_SECTIONS, MAX_STUB = (b".text\0\0\0", b".rdata\0\0", b".data\0\0\0"), 1 << 24
+RESOURCE_SECTION = b".rsrc\0\0\0"
+# The loader of Windows reads a section in units of 512 bytes and maps it in whole pages.
+SECTOR, PAGE = 512, 0x1000
 # Texts in the code of the installer. Every build has the first one, in ASCII when it is an ANSI build, only the ones for a solid
 # stream have the second, and only the ones with NSIS_CONFIG_LOG the third, which LogSet writes.
 UNICODE_MARK, ANSI_MARK = "verifying installer: %d%%".encode("utf-16-le"), b"verifying installer: %d%%"
@@ -392,33 +395,100 @@ def header_block(source, at, end, size, method, solid):
     return plain
 
 
-def program_parts(stub, cut=False):
-    """What Windows loads of the sections that hold the code and the texts in every build. Anything else, such as the resources, the
-    end of a section that isn't loaded or what follows the program, can change while the code stays the same.
-
-    cut says that the limit on what is looked at left a part of what comes before the data out of stub."""
-    places, whole = {}, False
-    with contextlib.suppress(struct.error):
-        pe = struct.unpack_from("<I", stub, 0x3C)[0]
-        signature, count, optional, magic = struct.unpack_from("<4s2xH12xH2xH", stub, pe)
-        if signature == b"PE\0\0":
-            if magic == PE32_PLUS:
-                # The table of blocks has offsets of 8 bytes there.
-                raise NsisError("the code of this installer is of a 64-bit build, only 32-bit ones can be read")
-            for index in range(count):
-                name, loaded, size, offset = struct.unpack_from("<8sI4xII16x", stub, pe + 24 + optional + 40 * index)
-                places.setdefault(name, slice(offset, offset + min(loaded, size)))
-            whole = True
-    # Windows loads these sections whole. What tells how the installer reads itself can be in the part that was left out.
-    if cut and (not whole or any(name in places and places[name].stop > len(stub) for name in CODE_SECTIONS)):
-        raise NsisError(f"the code of this installer goes past the first {MAX_STUB} bytes of the file, which are all that this "
-                        "looks at")
-    return [stub[places.get(name, slice(0))] for name in CODE_SECTIONS]
+def align_up(value, alignment):
+    return (value + alignment - 1) // alignment * alignment
 
 
-def read_build(stub, cut=False):
+def power_of_two(value):
+    return value > 0 and not value & value - 1
+
+
+def apart(stub, ranges):
+    """The bytes of the ranges, each one only once, so what many sections share is looked at once."""
+    pieces = []
+    for start, end in sorted(ranges):
+        if pieces and start < pieces[-1][1]:
+            pieces[-1][1] = max(pieces[-1][1], end)
+        elif start < end:
+            pieces.append([start, end])
+    return [stub[start:end] for start, end in pieces]
+
+
+def program_parts(stub):
+    """What Windows loads from the file of the program that comes before the data, by the PE format.
+
+    Returns the pieces of the sections that hold the code in every build, by name, the ones of every section but the
+    resources, and whether the program is laid out as compilers write it, so that what is read by name here is what runs.
+    Anything else, such as the resources, what no section maps or what follows the program, can change while the code stays
+    the same."""
+    code, loaded, told = [[] for _ in CODE_SECTIONS], [], True
+
+    def number(at, size=4):
+        return int.from_bytes(stub[at:at + size], "little") if at + size <= len(stub) else 0
+
+    def outside():
+        return NsisError(f"the code of this installer isn't all before its data and in the first {MAX_STUB} bytes of the "
+                         "file, which is all that this looks at")
+
+    pe = number(0x3C)
+    # The headers of a program take 26 bytes up to the number that tells a 32-bit one.
+    if stub[:2] == b"MZ" and pe + 26 > len(stub):
+        raise outside()
+    if stub[pe:pe + 4] != b"PE\0\0":
+        return code, [], told
+    if number(pe + 24, 2) == PE32_PLUS:
+        # The table of blocks has offsets of 8 bytes there.
+        raise NsisError("the code of this installer is of a 64-bit build, only 32-bit ones can be read")
+    table = pe + 24 + number(pe + 20, 2)
+    count = number(pe + 6, 2)
+    if table + 40 * count > len(stub):
+        raise outside()
+    # The loader reads these at the same places whatever size the optional header says it has.
+    section_alignment, file_alignment = number(pe + 56), number(pe + 60)
+    if section_alignment != PAGE:
+        section_alignment, told = PAGE, False
+    if not (power_of_two(file_alignment) and SECTOR <= file_alignment <= section_alignment):
+        file_alignment, told = SECTOR, False
+    resources = number(pe + 136) if number(pe + 116) > 2 else 0
+    end = 0
+    for index in range(count):
+        name, virtual, address, raw, offset = struct.unpack_from("<8s4I", stub, table + 40 * index)
+        if address < end:
+            told = False
+        end = address + align_up(virtual or raw, section_alignment)
+        # Resources are told by their name and by where the headers say they start, and only they are left out.
+        if name == RESOURCE_SECTION and resources == address:
+            continue
+        # The whole pages of the section are mapped, so what the file has after its size in memory is too, and a size of 0 in
+        # memory stands for the one in the file.
+        size = align_up(raw, file_alignment)
+        if virtual:
+            size = min(size, align_up(virtual, section_alignment))
+        # Compilers write both sizes, and the one in the file in multiples of its alignment. What Windows makes of others
+        # isn't in the format, so they are read as it is known to load them, and refused.
+        if raw and (not virtual or raw % file_alignment):
+            told = False
+        # The headers are at the start of the file, so no section has its data there.
+        if size and (not offset or offset % SECTOR):
+            told = False
+        if size and offset + size > len(stub):
+            if name in CODE_SECTIONS:
+                raise outside()
+            told = False
+        place = offset, min(offset + size, len(stub))
+        if name in CODE_SECTIONS:
+            pieces = code[CODE_SECTIONS.index(name)]
+            # Compilers write one section of each name.
+            told = told and not pieces
+            pieces.append(place)
+        loaded.append(place)
+    return [apart(stub, places) for places in code], apart(stub, loaded), told
+
+
+def read_build(stub):
     """What the code of the installer says about it. Packed code says nothing."""
-    parts = program_parts(stub, cut)
+    code, loaded, told = program_parts(stub)
+    parts = [piece for pieces in code for piece in pieces]
 
     def found(mark):
         return any(mark in part for part in parts)
@@ -428,7 +498,13 @@ def read_build(stub, cut=False):
     # larger.
     sizes = [int.from_bytes(number[1], "little") for part in parts for number in MULTIPLY.finditer(part)]
     # NSISBI is told by .text alone, and deflate by the other two sections, so without .text it can be either.
-    known = bool(parts[0]) and len(methods) == 1 and found(UNICODE_MARK) and not found(NSISBI_MARK)
+    known = any(code[0]) and len(methods) == 1 and found(UNICODE_MARK) and not found(NSISBI_MARK)
+    # Compilers put these texts only in the sections that have the code.
+    strayed = any(any(mark in part for part in loaded) and not found(mark)
+                  for mark in (UNICODE_MARK, ANSI_MARK, SOLID_MARK, LOG_MARK, IMAGE_MARK))
+    if known and (strayed or not told):
+        raise NsisError("the program of this installer is laid out as no compiler writes it, so what Windows loads of it "
+                        "can't be told")
     return Build(method=methods[0] if known else None, solid=found(SOLID_MARK), ansi=found(ANSI_MARK),
                  fork=all(map(found, FORK_MARKS)), logs=found(LOG_MARK), section_size=max(sizes, default=0),
                  loads_image=found(IMAGE_MARK))
@@ -782,7 +858,7 @@ def main():
             source = source if stat.S_ISREG(os.fstat(source.fileno()).st_mode) else io.BytesIO(source.read())
             total = source.seek(0, os.SEEK_END)
             start, first = first_header(source, total)
-            build = read_build(read_at(source, 0, min(start, MAX_STUB)), start > MAX_STUB)
+            build = read_build(read_at(source, 0, min(start, MAX_STUB)))
             if build.ansi:
                 raise NsisError("the code of this installer is of an ANSI build, only Unicode ones can be read")
             if build.fork:
