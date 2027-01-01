@@ -195,7 +195,8 @@ a list of fields that breaks after one of them. `(not a tagged property list: ..
 doesn't start as a list of fields, such as a `GameplayTagContainer`, and leaves the status at 0. A
 compressed save cut in the middle of a chunk is an error.
 One cut right between two chunks looks complete, since the format doesn't store the total.
-Property tags of UE 5.4 and newer use a different layout and are refused.
+Property tags of UE 5.4 and newer use a different layout, which the compiled program reads
+and the Python version refuses, so a call with `--oodle` refuses them too.
 
 Work on copies. Before putting a save from elsewhere in the game's folder, back up the folder and
 turn off Steam Cloud for the game, or the swapped save can be uploaded over the real one.
