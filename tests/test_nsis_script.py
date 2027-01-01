@@ -463,6 +463,9 @@ class Layouts(ToolCase):
         # The entry of each section has its size in memory at 8, its address at 12, its size and offset in the file at 16
         # and 20 and its flags at 36.
         entry = [PE_AT + 24 + OPTIONAL + 40 * index for index in range(5)]
+        resources = standard(text[1], texts[1], LOGS, b"icon")
+        self.assert_read(framed(body, size, resources))
+        at = struct.unpack_from("<I", resources, entry[4] + 20)[0]
         # A name fills 8 bytes with zeros after it.
         named = bytearray(own)
         named[entry[2]:entry[2] + 8] = b".data\0x\0"
@@ -482,9 +485,10 @@ class Layouts(ToolCase):
             "a gap between sections": patched(entry[4] + 12, 0x6000),
             "sections at the same address": patched(entry[1] + 12, 0x1000),
             "no size in memory": patched(entry[4] + 8, 0),
-            "part of a sector in the file": patched(entry[1] + 16, 4),
-            "data over the headers": patched(entry[2] + 20, 0),
-            "data that does not start at a sector": patched(entry[2] + 20, struct.unpack_from("<I", own, entry[2] + 20)[0] - 16),
+            # The resources, whose data doesn't have to be right after the one before it.
+            "part of a sector in the file": patched(entry[4] + 16, 4, resources),
+            "data over the headers": patched(entry[4] + 20, 0, resources),
+            "data that does not start at a sector": patched(entry[4] + 20, at - 16, resources),
             "another section that runs": patched(entry[2] + 36, 0x60000020),
             "code that does not run": patched(entry[0] + 36, 0x40000040),
             "another name": program((b".code", marks()), texts, logs, *rest),

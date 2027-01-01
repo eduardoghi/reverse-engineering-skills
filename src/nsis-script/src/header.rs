@@ -689,9 +689,6 @@ mod tests {
             (entry(1) + 12, 0x1000),
             (entry(4) + 12, 0x6000),
             (entry(4) + 8, 0),
-            (entry(1) + 16, 4),
-            (entry(2) + 20, 0),
-            (entry(2) + 20, offset - 16),
             (entry(1) + 20, offset),
             (entry(2) + 36, 0x6000_0020),
             (entry(0) + 36, 0x4000_0040),
@@ -700,6 +697,23 @@ mod tests {
             let mut program = own.clone();
             field(&mut program, at, value);
             assert!(!program_parts(&program).unwrap().written, "{at} {value:#x}");
+        }
+        // The resources, whose data doesn't have to be right after the one before it.
+        let contents: [&[u8]; 5] = [&[1; 100], &[2; 100], &[3; 100], &[], &[4; 100]];
+        let resources = program(&NAMES.into_iter().zip(contents).collect::<Vec<_>>());
+        assert!(program_parts(&resources).unwrap().written);
+        let at = u32_at(&resources, entry(4) + 20).unwrap();
+        for (field_at, value) in [
+            (entry(4) + 16, 4),
+            (entry(4) + 20, 0),
+            (entry(4) + 20, at - 16),
+        ] {
+            let mut program = resources.clone();
+            field(&mut program, field_at, value);
+            assert!(
+                !program_parts(&program).unwrap().written,
+                "{field_at} {value:#x}"
+            );
         }
         // More in the file than the pages of the section, with the sections after it where they would be.
         let mut long = standard(&[1; 100], &[2; 0x1200], &[3; 100]);
