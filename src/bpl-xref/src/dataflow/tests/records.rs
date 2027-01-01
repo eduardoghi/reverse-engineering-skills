@@ -39,7 +39,7 @@ fn replaces(parts: &[&str], handler: &str) -> Option<HypothesisSet> {
 }
 
 /// What is found when every callee leaves `left`.
-fn found(parts: &[&str], handler: &str, left: Left) -> Result<Found, Exhaustion> {
+pub(super) fn found(parts: &[&str], handler: &str, left: Left) -> Result<Found, Exhaustion> {
     let (last, mut texts) = (parts.len(), parts.to_vec());
     let mut edges = vec![Vec::new(); last];
     for (at, part) in parts.iter().enumerate() {
@@ -56,7 +56,7 @@ fn found(parts: &[&str], handler: &str, left: Left) -> Result<Found, Exhaustion>
 }
 
 /// The same in the blocks `texts`, with the ways of `edges`.
-fn found_in(
+pub(super) fn found_in(
     texts: &[&str],
     edges: &[Vec<(u32, bool)>],
     left: Left,
@@ -65,6 +65,10 @@ fn found_in(
     let mut program = blocks(texts, edges).program;
     for summary in &mut program.summaries {
         summary.left = left;
+    }
+    for (block, text) in program.blocks.iter_mut().zip(texts) {
+        // ret, and jmp eax
+        block.is_finally_end = block.succs != 0 && (text.ends_with("c3") || text.ends_with("ffe0"));
     }
     let blocks = program.blocks.iter_mut().zip(texts);
     for (block, _) in blocks.filter(|(_, text)| text.ends_with("OPEN")) {
@@ -209,7 +213,7 @@ fn a_write_says_what_its_address_rests_on() {
     // mov ebx, 2; mov ecx, ebx; lea edi, [esp]; rep stosd, with a count that is not certain
     let times = |between: &str| format!("bb02000000 {between} 89d9 8d3c24 f3ab");
     assert_eq!(of(&["FRAME OPEN", &times("")]), nothing);
-    assert_eq!(of(&["FRAME OPEN", &times("known")]), None);
+    assert_eq!(of(&["FRAME OPEN", &times("known")]), nothing);
     // and esi, 1; mov [esp+4*esi], eax, and the same with a call between them that may change ESI
     assert_eq!(of(&["FRAME OPEN", "83e601 8904b4"]), nothing);
     assert_eq!(of(&["FRAME OPEN", "83e601 known 8904b4"]), abi);
@@ -218,6 +222,17 @@ fn a_write_says_what_its_address_rests_on() {
     let write = |between: &str| format!("{index} {between} 8904b4");
     assert_eq!(of(&["FRAME OPEN", &write("")]), nothing);
     assert_eq!(of(&["FRAME OPEN", &write("known")]), abi);
+    // and esi, 1; lea ecx, [esp+8]; sub ecx, esi; mov [ecx], eax, with the call after the first
+    let less = |between: &str| format!("83e601 {between} 8d4c2408 29f1 8901");
+    assert_eq!(of(&["FRAME OPEN", &less("")]), nothing);
+    assert_eq!(of(&["FRAME OPEN", &less("known")]), abi);
+    // lea ebx, [ebp-20]; the call; lea ecx, [ebp-36]; mov [ebp+4*esi-20], ecx; mov ecx, [ebx];
+    // mov [ecx], eax, with and esi, 0 or 1, and the same by EBP after the call
+    let kept = |load: &str| {
+        let write = "8d5dec known 83e601 8d4ddc 894cb5ec";
+        format!("{write} {load} 8901")
+    };
+    assert_eq!(of(&["FRAME OPEN", &kept("8b0b")]), abi);
     let before = format!("FRAME {index} known OPEN");
     assert_eq!(of(&[&before, "8904b4"]), abi);
     // The first write rests on nothing.
@@ -444,7 +459,7 @@ fn the_costs_of_what_a_callee_leaves_over_a_record() {
     });
     assert_eq!(
         costs,
-        [[22, 86, 90], [22, 87, 107], [22, 97, 137], [22, 102, 156]]
+        [[26, 92, 96], [26, 93, 113], [26, 103, 143], [26, 108, 162]]
     );
 }
 

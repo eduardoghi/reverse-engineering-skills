@@ -8,10 +8,10 @@
 //! outside it, of the function or of a caller, so a write over it is as one over that handler.
 //!
 //! A write goes to the record when its address is a known one of the frame, or one that
-//! [`super::shown`] follows, the one that `fs:[0]` has included. Any other pointer may go there too,
-//! and the answer keeps the hypothesis. What the address rests on takes no write away, since an
-//! answer that needs it to be another one is denied by the code too. A write that may start at one of
-//! many known places goes to every record there.
+//! [`super::shown`] follows, the one that `fs:[0]` has included. One that the code makes from the
+//! frame and that has more than one place goes to each record that it may reach ([`super::places`]).
+//! Any other pointer may go there too, and the answer keeps the hypothesis. What the address rests on
+//! takes no write away, since an answer that needs it to be another one is denied by the code too.
 //!
 //! A call writes there what the body of its callee leaves for certain ([`super::left`]), by an address
 //! of the frame that it receives or by the record that `fs:[0]` has. A callee that may leave more than
@@ -33,8 +33,9 @@ use super::domain::{EBP, ECX, EDI, ESP, Kind, OriginKind, Part, Value};
 use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::Hypothesis;
 use super::left::{self, Put, Received};
-use super::shown::{self, Code, Known, Pay, Shown, changed, spread, walk, writes};
-use super::solve::{Fixpoint, Meter, Program, Succ};
+use super::places::{self, By, Reach};
+use super::shown::{self, Code, Known, Pay, Shown, changed, walk, writes};
+use super::solve::{Fixpoint, Marks, Meter, Program, Succ};
 use super::state::{State, spend};
 use super::transfer::{self, BinOp, Mem, NO_REG, Op, Place, Segment, Src, View};
 use crate::cfg::{search_work, sort_work};
@@ -45,7 +46,7 @@ use crate::sorting::sort_held;
 /// Where the handler and the EBP are in a record, after the link to the one outside, and its end.
 const HANDLER: i64 = 4;
 const FRAME: i64 = 8;
-const END: i64 = 12;
+pub(super) const END: i64 = 12;
 /// Records looked at together, one bit each.
 const LOT: usize = u64::BITS as usize;
 
@@ -75,13 +76,13 @@ pub(super) struct Found {
 /// A record, linked by the last operation of its block or, for the one of a constructor, by a call
 /// inside.
 #[derive(Clone, Copy, Debug)]
-struct Record {
+pub(super) struct Record {
     block: u32,
     /// The operation that links it.
     op: u32,
     /// `None` until a path gives it, for one that the dataflow does not place, as the ones inside a
     /// constructor.
-    at: Option<i64>,
+    pub at: Option<i64>,
     /// What its place rests on.
     hypotheses: HypothesisSet,
     /// The EBP that it keeps, `None` when nothing gives it back to a handler.
@@ -122,16 +123,25 @@ struct Write {
 }
 
 /// Where [`Look::First`] puts the record of a load that is not always the same one. No record is there.
-const UNTOLD: i32 = i32::MIN;
+pub(super) const UNTOLD: i32 = i32::MIN;
+
+/// The writes that the dataflow does not place.
+#[derive(Clone, Copy)]
+struct Written<'a> {
+    /// The ones with one place, and it, by the operation.
+    shown: &'a [(u32, i32)],
+    /// The ones with more than one place, by the operation.
+    reaches: &'a [Reach],
+    /// The loads of `fs:[0]` that do not always give the same record, by their address.
+    untold: &'a [u32],
+}
 
 /// What a walk looks at besides what is linked.
 enum Look<'a> {
     Nothing,
     /// The loads of `fs:[0]`, by their address, and the record that it has there.
     First(&'a mut Vec<(u32, i32)>),
-    /// The writes, with the ones that the dataflow does not place, and the loads of `fs:[0]` that do
-    /// not always give the same record, by their address.
-    Writes(&'a [(u32, i32)], &'a [u32]),
+    Writes(Written<'a>),
 }
 
 /// What a point of a path has.
@@ -178,9 +188,8 @@ pub(super) fn search(
         let esp = fixpoint.exit_esp[at];
         let known = match esp.kind() {
             Kind::Entry { reg: ESP, delta } => Some(delta.into()),
-            // Only the record of a constructor leaves such an ESP with a place on one path.
-            _ if constructor.is_some() => None,
-            _ => continue,
+            // One path may still say how far it is from the record outside it.
+            _ => None,
         };
         records.push(Record {
             block: at as u32,
@@ -239,12 +248,17 @@ pub(super) fn search(
         // The lowest record of every lot is the last one.
         sort_held(&mut first);
         first.dedup_by_key(|&mut (site, _)| site);
+    }
+    let loads = first.capacity() * size_of::<(u32, i32)>();
+    let reaches = places::places(code, &records, &first, held + loads as u64, meter)?;
+    if !first.is_empty() {
         let sites = first.iter().filter(|&&(_, at)| at == UNTOLD);
         untold.reserve_exact(sites.clone().count());
         untold.extend(sites.map(|&(site, _)| site));
         first.retain(|&(_, at)| at != UNTOLD);
     }
     let listed = first.capacity() * size_of::<(u32, i32)>() + untold.capacity() * size_of::<u32>();
+    let listed = listed + reaches.capacity() * size_of::<Reach>();
     let room = held + listed as u64;
     let Shown {
         registers,
@@ -256,6 +270,11 @@ pub(super) fn search(
         frames: Vec::with_capacity(records.len()),
         below,
         registers,
+    };
+    let written = Written {
+        shown: &writes,
+        reaches: &reaches,
+        untold: &untold,
     };
     for records in records.chunks_mut(LOT) {
         let mut lot = match only.take() {
@@ -272,7 +291,7 @@ pub(super) fn search(
                 lot
             }
         };
-        lot.look(code, &writes, &untold, leaves.any, meter)?;
+        lot.look(code, written, leaves.any, meter)?;
         if let Some(under) = lot.handler {
             found.handler = Some(least(found.handler, under));
         }
@@ -433,8 +452,7 @@ impl<'a> Lot<'a> {
     fn look(
         &mut self,
         code: Code<'_>,
-        shown: &[(u32, i32)],
-        untold: &[u32],
+        written: Written<'_>,
         leaves: bool,
         meter: &mut dyn Meter,
     ) -> Result<(), Exhaustion> {
@@ -461,28 +479,36 @@ impl<'a> Lot<'a> {
                     linked |= 1 << index;
                 }
             }
+            if linked == 0 {
+                continue;
+            }
             let ats = self.records.iter().enumerate();
             let ats = ats.filter(|&(index, _)| linked & 1 << index != 0);
             let ats = ats.filter_map(|(_, record)| record.at);
-            let Some((lowest, highest)) = ats.fold(None, |span: Option<(i64, i64)>, at| {
-                let (low, high) = span.unwrap_or((at, at));
-                Some((low.min(at), high.max(at)))
-            }) else {
-                continue;
-            };
-            meter.charge(search_work(shown.len()))?;
+            // No write with a known place goes to a record without one.
+            let (lowest, highest) = ats.fold((i64::MAX, i64::MIN), |(low, high), at| {
+                (low.min(at), high.max(at))
+            });
+            let Written {
+                shown,
+                reaches,
+                untold,
+            } = written;
+            meter.charge(search_work(shown.len()) + search_work(reaches.len()))?;
             let through = shown.partition_point(|&(op, _)| op < block.first_op);
             let through = shown.get(through).is_some_and(|&(op, _)| op <= last);
+            let reach = reaches.partition_point(|reach| reach.op < block.first_op);
+            let through = through || reaches.get(reach).is_some_and(|reach| reach.op <= last);
             meter.charge(if leaves { block.ops.into() } else { 0 })?;
             let left = leaves && program.ops(block).iter().any(left);
-            let reaches = i64::from(noted.low) < highest + END
+            let is_near = i64::from(noted.low) < highest.saturating_add(END)
                 || i64::from(noted.high) > lowest
-                || noted.blind
+                || noted.has(Marks::BLIND)
                 || through
                 || left
                 || !untold.is_empty();
-            if reaches {
-                self.follow(code, at, &mut Look::Writes(shown, untold), meter)?;
+            if is_near {
+                self.follow(code, at, &mut Look::Writes(written), meter)?;
             }
         }
         Ok(())
@@ -500,8 +526,10 @@ impl<'a> Lot<'a> {
         let mut linked = self.entry[at];
         let ops = program.blocks[at].ops as usize;
         let each = match look {
-            Look::Writes(shown, untold) => {
-                let searches = search_work(shown.len()) + search_work(untold.len());
+            Look::Writes(written) => {
+                let searches = search_work(written.shown.len())
+                    + search_work(written.reaches.len())
+                    + search_work(written.untold.len());
                 searches + self.records.len() as u64
             }
             _ => 0,
@@ -536,15 +564,8 @@ impl<'a> Lot<'a> {
                             first.push((site, at.map_or(UNTOLD, |at| at as i32)));
                         }
                     }
-                    Look::Writes(shown, untold) => {
-                        let found = shown.binary_search_by_key(&index, |&(op, _)| op);
-                        let shown = found.ok().map(|at| shown[at].1);
-                        self.see(code, state, &op, linked, shown, untold, pay)?;
-                        if let Op::Call { summary } = op
-                            && let Some(summary) = program.summaries.get(summary as usize)
-                        {
-                            self.receive(code, state, summary, linked, pay)?;
-                        }
+                    Look::Writes(written) => {
+                        self.see(code, state, index, linked, *written, pay)?;
                     }
                 }
             }
@@ -567,7 +588,7 @@ impl<'a> Lot<'a> {
                 writes(&op, |mem, _| {
                     unlinks |= transfer::place(state, mem, sets).0 == Place::Thread(Some(0));
                 });
-                if unlinks {
+                if unlinks && let Some(esp) = esp {
                     pay(linked.records.count_ones().into())?;
                     // The one that goes out is above ESP by then.
                     let up = match op {
@@ -580,13 +601,16 @@ impl<'a> Lot<'a> {
                         let index = left.trailing_zeros();
                         left &= left - 1;
                         let at = self.records[index as usize].at;
-                        if esp.zip(at).is_none_or(|(esp, at)| at < esp + up) {
+                        if at.is_none_or(|at| at < esp + up) {
                             linked.records &= !(1 << index);
                         }
                     }
+                } else if unlinks && let Some(last) = self.last(linked.records) {
+                    linked.records &= !(1 << last);
                 }
             }
-            linked.low = esp.and_then(|esp| Some(esp + stepped(&op, &program.summaries)?));
+            let by = stepped(&op, &program.summaries);
+            linked.low = esp.zip(by).map(|(esp, by)| esp + by);
             if let Some(own) = links {
                 if self.records[own].at.is_none()
                     && let Some(last) = self.last(linked.records)
@@ -595,36 +619,56 @@ impl<'a> Lot<'a> {
                     self.records[own].hypotheses = self.records[last].hypotheses;
                     self.records[own].at = linked.low;
                 }
-                if let Some(at) = self.records[own].at {
-                    linked.records |= 1 << own;
-                    linked.low = Some(at);
-                }
+                linked.records |= 1 << own;
+                linked.low = self.records[own].at;
             }
             Ok(())
         })?;
         Ok(linked)
     }
 
-    /// Looks at what `op` writes while the records of `linked` are there. `shown` is where it writes
-    /// when the dataflow does not say.
+    /// Looks at what the operation at `index` writes while the records of `linked` are there.
     ///
     /// A write whose address rests on a hypothesis counts as any other. Either the hypothesis holds,
     /// and the record changes, or it does not, and the answer rests on what the code denies.
     ///
-    /// A write by an index of a known range changes the records that have, together, all the places where
-    /// it may go. One that may also go out of them tells nothing, as an index that the program keeps
-    /// in its array. One by the record that `fs:[0]` has on some of the paths is over each of them.
-    #[allow(clippy::too_many_arguments)]
+    /// One that may go to more than one place counts for each record where it may go, and one by the
+    /// record that `fs:[0]` has on some of the paths is over each of them.
     fn see(
         &mut self,
         code: Code<'_>,
         state: &State,
-        op: &Op,
+        index: u32,
         linked: Linked,
-        shown: Option<i32>,
-        untold: &[u32],
+        written: Written<'_>,
         pay: &mut Pay<'_>,
     ) -> Result<(), Exhaustion> {
+        let op = &code.program.ops[index as usize];
+        let reaches = written.reaches;
+        let reaches = &reaches[reaches.partition_point(|reach| reach.op < index)..];
+        let reaches = &reaches[..reaches.partition_point(|reach| reach.op == index)];
+        pay((reaches.len() * self.records.len()) as u64)?;
+        if let Op::Call { summary } = *op {
+            let esp = state.reg(ESP);
+            if let Kind::Entry { reg: ESP, delta } = esp.kind() {
+                // The callee writes from its return address down.
+                let write = Write {
+                    at: i32::MIN.into(),
+                    size: i64::from(delta) - i64::from(i32::MIN),
+                    value: None,
+                };
+                self.over(write, linked.records, esp.hypotheses());
+            }
+            let summary = code.program.summaries.get(summary as usize);
+            let is_told = match summary {
+                Some(summary) => self.receive(code, state, summary, linked, pay)?,
+                None => false,
+            };
+            let is_other = |reach: &&Reach| !is_told || reach.by != By::Received;
+            for reach in reaches.iter().filter(is_other) {
+                self.reach(reach, linked);
+            }
+        }
         let edi = self.edi;
         if changed(op, &code.program.summaries) & 1 << EDI != 0 {
             self.edi = None;
@@ -642,7 +686,9 @@ impl<'a> Lot<'a> {
         let plain = mem.index == NO_REG && mem.bit == NO_REG && mem.segment == Segment::Flat;
         let low = self.low(state, linked).filter(|_| plain && mem.base == ESP);
         let low = low.map(|(low, under)| (low + i64::from(mem.disp as i32), under));
-        let shown = shown.map(|shown| (i64::from(shown), HypothesisSet::EMPTY));
+        let shown = written.shown.binary_search_by_key(&index, |&(op, _)| op);
+        let shown = shown.ok().map(|at| i64::from(written.shown[at].1));
+        let shown = shown.map(|shown| (shown, HypothesisSet::EMPTY));
         let edi = edi.filter(|_| plain && mem.base == EDI);
         let edi = edi.map(|(at, under)| (at + i64::from(mem.disp as i32), under));
         let size = match repeats(state, op) {
@@ -654,20 +700,9 @@ impl<'a> Lot<'a> {
             Some(Src::Imm(number)) => Some(Value::constant(number)),
             _ => None,
         };
-        let Some((at, under)) = from.or(low).or(shown).or(edi) else {
-            if let Some((low, high, under)) = spread(state, mem) {
-                let size = high - low + size;
-                let count = self.records.len();
-                pay((count * count) as u64)?;
-                if low + size <= self.end(linked.records, low) {
-                    let write = Write {
-                        at: low,
-                        size,
-                        value: None,
-                    };
-                    self.over(write, linked.records, under);
-                }
-                return Ok(());
+        let Some((at, under)) = from.or(low).or(shown).or(edi).filter(|_| size != 0) else {
+            for reach in reaches {
+                self.reach(reach, linked);
             }
             let Some(base) = state.regs.get(usize::from(mem.base)).filter(|_| plain) else {
                 return Ok(());
@@ -680,43 +715,78 @@ impl<'a> Lot<'a> {
                 ..
             } = base.kind()
                 && within
-                && untold.binary_search(&site).is_ok()
+                && written.untold.binary_search(&site).is_ok()
             {
-                let under = base.hypotheses();
                 let count = self.records.len();
                 pay((count * count) as u64)?;
                 for index in 0..count {
                     if let Some(start) = self.records[index].at {
                         let at = start + more;
-                        self.over(Write { at, size, value }, linked.records, under);
+                        let write = Write { at, size, value };
+                        self.over(write, linked.records, base.hypotheses());
                     }
                 }
             }
             return Ok(());
         };
+        if from.is_none() && low.is_some() {
+            // How far ESP is from the record is what one path says, and another one may move it.
+            for reach in reaches.iter().filter(|reach| reach.by == By::Address) {
+                self.reach(reach, linked);
+            }
+        }
         if let Op::Generic { also, .. } = op
             && also.step() != 0
-            && size != 0
         {
             self.edi = Some((at + size, under));
         }
         self.write(code, state, Write { at, size, value }, linked, under, pay)
     }
 
-    /// Where the bytes from `low` on stop being of one of the records `places`, which may follow each
-    /// other.
-    fn end(&self, places: u64, low: i64) -> i64 {
-        let mut end = low;
-        let after = |end: i64| {
-            self.records.iter().enumerate().find_map(|(index, record)| {
-                let at = record.at.filter(|_| places & 1 << index != 0)?;
-                (at <= end && end < at + END).then_some(at + END)
-            })
-        };
-        while let Some(next) = after(end) {
-            end = next;
+    /// Looks at a write that may go to any place between two, while the records of `linked` are there.
+    fn reach(&mut self, reach: &Reach, linked: Linked) {
+        let low = i64::from(reach.low);
+        let mut high = i64::from(reach.high);
+        if let By::Esp {
+            least,
+            more,
+            handled,
+            above,
+        } = reach.by
+            && let Some(at) = self.lowest(linked.records)
+        {
+            let most = match least {
+                None => i64::MIN,
+                Some(least) if i64::from(least) <= at => at + i64::from(more),
+                Some(_) => i64::MAX,
+            };
+            high = high.min(most.max(i64::from(handled).min(at + i64::from(above))));
         }
-        end
+        if low < high {
+            let write = Write {
+                at: low,
+                size: high - low,
+                value: None,
+            };
+            self.over(write, linked.records, reach.under);
+        }
+        // One that may go anywhere may go to a record whose place is not known, and one by ESP goes
+        // as far into it as it goes above ESP.
+        let is_open = reach.low == i32::MIN || reach.high == i32::MAX;
+        let above = match reach.by {
+            By::Esp {
+                least, more, above, ..
+            } => least.map_or(above, |_| more.max(above)).into(),
+            By::Address | By::Received if is_open => END,
+            By::Address | By::Received => 0,
+        };
+        for (index, record) in self.records.iter().enumerate() {
+            let is_lost = record.at.is_none() && linked.records & 1 << index != 0;
+            if is_lost && above > 0 {
+                self.handler = Some(least(self.handler, reach.under));
+            }
+            self.frames |= u64::from(is_lost && above > FRAME) << index;
+        }
     }
 
     /// ESP where the dataflow does not know it. How far it is from the last record is certain,
@@ -728,7 +798,8 @@ impl<'a> Lot<'a> {
         Some((low, self.records[last].hypotheses))
     }
 
-    /// Looks at what the callee of `summary` leaves while the records of `linked` are there.
+    /// Looks at what the callee of `summary` leaves while the records of `linked` are there. Gives
+    /// whether it is known where that is.
     fn receive(
         &mut self,
         code: Code<'_>,
@@ -736,9 +807,9 @@ impl<'a> Lot<'a> {
         summary: &CallSummary,
         linked: Linked,
         pay: &mut Pay<'_>,
-    ) -> Result<(), Exhaustion> {
+    ) -> Result<bool, Exhaustion> {
         if summary.left.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let keys = &code.fixpoint.keys;
         let reached = left::written(state, summary, &[], keys, &mut *pay)?;
@@ -766,7 +837,7 @@ impl<'a> Lot<'a> {
         let any = some && summary.left.base() == Received::Record;
         if base.is_none() {
             if !any {
-                return Ok(());
+                return Ok(false);
             }
             // Each place is looked at in every record.
             pay((parts.places().count() * self.records.len()) as u64)?;
@@ -814,7 +885,7 @@ impl<'a> Lot<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Looks at one write, by an address under `under`, while the records of `linked` are there.
@@ -892,10 +963,18 @@ impl<'a> Lot<'a> {
         }
     }
 
-    /// The record that was linked last, the lowest one.
+    /// The place of the lowest of the records `linked` that have one.
+    fn lowest(&self, linked: u64) -> Option<i64> {
+        let ats = self.records.iter().enumerate();
+        let ats = ats.filter(|&(index, _)| linked & 1 << index != 0);
+        ats.filter_map(|(_, record)| record.at).min()
+    }
+
+    /// The record that was linked last, the lowest one. Of the ones without a place it is the last of
+    /// the code.
     fn last(&self, linked: u64) -> Option<usize> {
         let linked = (0..self.records.len()).filter(|&index| linked & 1 << index != 0);
-        linked.min_by_key(|&index| self.records[index].at)
+        linked.rev().min_by_key(|&index| self.records[index].at)
     }
 }
 
@@ -927,7 +1006,7 @@ pub(super) fn repeats(state: &State, op: &Op) -> Option<i64> {
 }
 
 /// How far up `op` moves ESP, `None` when that is not known.
-fn stepped(op: &Op, summaries: &[CallSummary]) -> Option<i64> {
+pub(super) fn stepped(op: &Op, summaries: &[CallSummary]) -> Option<i64> {
     let own = |view: View| view.reg == ESP;
     match *op {
         Op::Push { delta, .. } | Op::PushAll { delta } => Some(delta.into()),

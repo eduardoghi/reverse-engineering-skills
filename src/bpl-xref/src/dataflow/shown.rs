@@ -27,7 +27,7 @@ use super::solve::{Fixpoint, Meter, Program, STEP_WORK, charge};
 use super::state::State;
 use super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Segment, Src, UnOp, View};
 use crate::cfg::sort_work;
-use crate::dataflow::{HypothesisSet, Sets};
+use crate::dataflow::Sets;
 use crate::locate::Exhaustion;
 use crate::sorting::sort_held;
 
@@ -162,34 +162,6 @@ pub(super) fn based<T>(
         let more = number(state, other)?.wrapping_mul(scale);
         Some((start, more.wrapping_add(mem.disp) as i32))
     };
-    on(mem.base, mem.index, scale).or_else(|| on(mem.index, mem.base, 1).filter(|_| scale == 1))
-}
-
-/// The lowest and the highest address of the frame that `mem` starts at when it adds a register
-/// whose highest bits are known to an address of the frame, and what both rest on.
-pub(super) fn spread(state: &State, mem: Mem) -> Option<(i64, i64, HypothesisSet)> {
-    if mem.segment != Segment::Flat || mem.bit != NO_REG {
-        return None;
-    }
-    let on = |from: Gpr, other: Gpr, scale: u8| {
-        let from = state.regs.get(usize::from(from))?;
-        let other = state.regs.get(usize::from(other))?;
-        let Kind::Entry { reg: ESP, delta } = from.kind() else {
-            return None;
-        };
-        let (low, high) = match other.kind() {
-            Kind::Bits { mask, value } if mask & 1 << 31 != 0 => (value, value | !mask),
-            _ => return None,
-        };
-        let start = i64::from(delta) + i64::from(mem.disp as i32);
-        let at = |more: u32| start + i64::from(more) * i64::from(scale);
-        Some((
-            at(low),
-            at(high),
-            from.hypotheses().union(other.hypotheses()),
-        ))
-    };
-    let scale = mem.scale.max(1);
     on(mem.base, mem.index, scale).or_else(|| on(mem.index, mem.base, 1).filter(|_| scale == 1))
 }
 

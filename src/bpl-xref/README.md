@@ -3640,10 +3640,11 @@ word of the handler makes the function `Degraded` with `HandlerReplaced`,
 since a handler then runs without an edge. So does one over the link of a
 record, because the exceptions get to the handler of the one outside it, which
 may be of a caller, through the link. A write is seen when its address is
-one of the frame or one that `dataflow/shown.rs` follows. `HandlerReplaced`
-gives the hypotheses that the address rests on, and they take no write away. If
-they hold, the record changes, and if they do not, the code denies something
-else that the answer needs. A call writes what the
+one of the frame, one that `dataflow/shown.rs` follows, or one that
+`dataflow/places.rs` gives more than one place. `HandlerReplaced` gives the
+hypotheses that the address rests on, and they take no write away. If they
+hold, the record changes, and if they do not, the code denies something else
+that the answer needs. A call writes what the
 body of its callee leaves for certain (`dataflow/left.rs`), by an address of the
 frame that it receives or by `fs:[0]`, over every record that is linked where
 only some of the paths link one. A callee whose summary is cut may leave more than it says, so the flow
@@ -3651,18 +3652,38 @@ is `Incomplete` while a record is linked. These writes count too:
 
 - all the bytes of a `rep movs` or `rep stos` with a known count, and what the block writes
   by the EDI that a string instruction leaves, with the direction flag clear;
-- a write by an address of the frame plus an index whose highest bits are known, over the records
-  that have, together, the places of every value of the index;
+- a write by an address that the function makes from the frame and that may have more than one
+  place, over every record that is at one of them (`dataflow/places.rs`);
 - a write by what `fs:[0]` gave where only some of the paths link a record, over every record
   that is linked;
 - a write by an address that the function put in a variable before a call, as if the callee did
   not change the variable.
 
-Any other write keeps the hypothesis of the record. The search and the pass share a
+A write by an address that comes ready, in an argument, from another object, or from a callee, keeps
+the hypothesis of the record. The search and the two passes share a
 ceiling of `1024 * instructions + 4096` units per flow, apart from the one of
 the dataflow (`CfgResource::Dataflow`). A flow that gets to it is `Incomplete`. The
 records are looked at in lots of 64, one lot at a time, so the memory of the
 search, which counts toward the ceiling of the dataflow, is linear in the blocks.
+
+`dataflow/places.rs` keeps for each register the lowest and the highest offset of
+the address of the frame that it may have. Both paths of a branch, the two
+sources of a `cmov` and each turn of a loop count, and an end that a loop still
+moves after a few turns is open. An index adds the lowest and the highest of its
+numbers. A constant, a `movzx`, a `movsx`, an `and`, a shift or a sum of those
+bounds them, and a comparison does not, so an index that only a comparison
+bounds may take the address anywhere. So may a sum that goes past 32 bits. A
+handler starts with ESP at any place below its own record, and so at least the
+size of a record below the one outside it. When the RTL runs a finally body, the
+end of the body goes back to the RTL, unless the body pushed where it goes. A
+callee that removes an unknown number of bytes leaves ESP at any place that is
+not above a record that is linked. An address that the
+function puts in a position or in a variable is there at any time, and one that
+it puts anywhere else may be what any load of another object gives. A record that
+is opened where ESP is not known has no place. It counts for a write by ESP that
+goes above it and for one by an address with an open end. The pass runs only for
+a function with a record where some write, some callee or what the code does with
+ESP may take an address of the frame to a place that the dataflow does not know.
 
 `dataflow/shown.rs` follows the addresses of the frame that come back to the
 function, from the first record of `fs:[0]`, from a variable at a known address
@@ -3789,10 +3810,13 @@ execution that comes back from that handler. The frames are these:
 - a frame that is linked without a write through `fs`;
 - one that is linked inside a recognized frame, where the write looks like its unlinking;
 - one whose handler, or whose link to a frame outside it, is replaced after it is linked by a write
-  that the search of `dataflow/records.rs` does not take to it. That is one by an index of no known
-  range, by an index of a known range that also goes out of the records, as the one of an array that
-  does not start at 0, by a register with different addresses on different paths, by ESP inside a
-  handler or by a pointer that nothing in the function shows. The other writes refuse the function;
+  that the search of `dataflow/records.rs` does not take to it. That is one by a pointer that comes
+  ready from a caller, from a callee or from an object, by an address that the function gives to a
+  routine and that the routine moves by a number that is not known, by one that is copied in parts
+  or through a register that is not a general one, or by one that is pushed after a callee that
+  removes an unknown number of bytes and read back by its position. It is also one over a record
+  that is opened where ESP has another place on each path, since only the place of one path counts.
+  The other writes refuse the function;
 - one that a called routine opens, unless the function unlinks it outside of the recognized
   frames. In the code of the Microsoft compiler another called routine unlinks it.
 

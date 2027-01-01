@@ -39,18 +39,20 @@ use std::collections::BinaryHeap;
 use super::DegradeCause;
 use super::defs::FirstDwords;
 use super::domain::{
-    Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, HYPOTHESES, Kind, Sets, VALUE_HEIGHT,
-    Value,
+    Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, HYPOTHESES, Kind, Part, Sets,
+    VALUE_HEIGHT, Value,
 };
 use super::effects::{CallSummary, ClassTables, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::left::Received;
 use super::may::MayWrite;
 use super::records;
 use super::shown::{self, offset};
 use super::state::{Keys, MAX_KEYS, State, search_work};
 use super::strays::{self, Strays};
 use super::transfer::{
-    self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, Src, apply, known_esp, load,
+    self, BinOp, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, Src, apply,
+    known_esp, load,
 };
 use crate::cfg::{CfgBudget, WorkKind, sort_work};
 use crate::locate::Exhaustion;
@@ -88,6 +90,8 @@ pub(crate) struct Block {
     /// A direct jump at its end goes to other code, which returns to the caller of the function
     /// when ESP is where the call left it.
     pub jumps_out: bool,
+    /// It ends with the terminal of a finally body, which returns into the RTL when that runs it.
+    pub is_finally_end: bool,
     /// The operation that pushes the frame pointer of the exception frame
     /// that the block opens, when the RTL gives it back to the handlers
     /// under the evidence of `EbpHandler`.
@@ -234,6 +238,26 @@ impl Program {
     }
 }
 
+/// What a block may do that [`super::records`] or [`super::places`] has to look at, one bit each.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Marks(u8);
+
+impl Marks {
+    /// It writes at ESP while ESP is not known.
+    pub(super) const BLIND: u8 = 1;
+    /// It may write, or a callee may for it, by an address of the frame with more than one place, or
+    /// it takes ESP to one. The pushes and the calls by an ESP that is not known do not count.
+    pub(super) const ASTRAY: u8 = 2;
+    /// It takes ESP up by a known number of bytes while ESP is not known.
+    pub(super) const RAISES: u8 = 4;
+
+    fn add(&mut self, mark: u8, does: bool) {
+        if does {
+            self.0 |= mark;
+        }
+    }
+}
+
 /// What a block does with addresses of the frame that rest on no hypothesis, and which blocks the
 /// searches of [`super::records`] and [`super::shown`] have to read again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -248,15 +272,13 @@ pub(crate) struct Noted {
     pub first: bool,
     /// The operation, from 1, that last pushed what `fs:[0]` has, 0 for none.
     chain: u32,
-    /// It writes at ESP while ESP is not known.
-    pub blind: bool,
+    marks: Marks,
     /// The operation of the block, from 1, that first writes `fs:[0]` or calls a routine that works
     /// in this frame, 0 for none.
     pub links: u32,
-    /// The lowest offset that it writes at, or may write at by an index of a known range, but for the
-    /// pushes.
+    /// The lowest offset that it writes at, but for the pushes.
     pub low: i32,
-    /// The end of the highest position that it pushes in.
+    /// The end of the highest position that it pushes in, or that the return address of a call is in.
     pub high: i32,
     /// EBP where [`Block::saves_ebp`] says.
     pub ebp: Option<Value>,
@@ -275,7 +297,7 @@ impl Default for Noted {
             source: false,
             first: false,
             chain: 0,
-            blind: false,
+            marks: Marks::default(),
             links: 0,
             low: i32::MAX,
             high: i32::MIN,
@@ -305,8 +327,18 @@ impl Noted {
                 Some(Kind::Entry { reg: ESP, delta }) if mem.index == NO_REG => Some(delta),
                 _ => None,
             };
+            let is_sized = mem.size != 0 || records::repeats(state, op).is_some();
+            // A bit that a register names has no size, as its dword may be another one.
+            if !pushed && (at.is_none() || !is_sized) {
+                let mut regs = [mem.base, mem.index].into_iter();
+                let is_loose = regs.any(|reg| {
+                    let value = state.regs.get(usize::from(reg));
+                    value.is_some_and(|value| value.may_be_frame())
+                });
+                self.marks.add(Marks::ASTRAY, is_loose);
+            }
             if mem.base == ESP && at.is_none() {
-                self.blind = true;
+                self.marks.add(Marks::BLIND, true);
             } else if let Some(at) = at {
                 let at = at.wrapping_add(mem.disp as i32);
                 if pushed {
@@ -324,9 +356,6 @@ impl Noted {
                         _ => None,
                     }
                 };
-                if let Some((low, ..)) = shown::spread(state, mem) {
-                    self.low = self.low.min(i32::try_from(low).unwrap_or(i32::MAX));
-                }
                 let size = if records::repeats(state, op).is_some() {
                     1
                 } else {
@@ -346,6 +375,16 @@ impl Noted {
             Op::Call { summary } => {
                 let summary = summaries.get(summary as usize).unwrap_or(&UNKNOWN_CALL);
                 links |= summary.caller_frame;
+                if let Kind::Entry { reg: ESP, delta } = state.reg(ESP).kind() {
+                    self.high = self.high.max(delta);
+                }
+                let is_loose = !summary.left.is_empty()
+                    && match summary.left.base() {
+                        Received::Record => false,
+                        Received::Register(reg) => is_astray(state.reg(reg)),
+                        Received::Argument(_) => true,
+                    };
+                self.marks.add(Marks::ASTRAY, is_loose);
             }
             Op::Move {
                 src: Src::Load(mem),
@@ -366,15 +405,65 @@ impl Noted {
             self.chain = 0;
         }
         self.source |= shown::is_source(state, op, summaries);
+        if op.written() >> ESP & 1 != 0 {
+            let by = |value: Value| if is_astray(value) { Marks::ASTRAY } else { 0 };
+            let up = if is_astray(state.reg(ESP)) {
+                Marks::RAISES
+            } else {
+                0
+            };
+            let mark = match *op {
+                Op::Push { .. } | Op::PushAll { .. } | Op::Call { .. } => 0,
+                // The code takes room for its locals by a number that it computes.
+                Op::Binary {
+                    op: BinOp::Sub,
+                    dst,
+                    ..
+                }
+                | Op::Binary {
+                    op: BinOp::Add,
+                    dst,
+                    src: Src::Imm(_),
+                } if dst.part == Part::Full => up,
+                Op::Ret { .. } | Op::PopAll { .. } => up,
+                Op::Pop { dst, .. } if dst.is_none_or(|dst| dst.reg != ESP) => up,
+                Op::Lea {
+                    base: ESP,
+                    index: NO_REG,
+                    ..
+                } => up,
+                Op::Lea {
+                    base,
+                    index: NO_REG,
+                    ..
+                } if usize::from(base) < GPRS => by(state.reg(base)),
+                Op::Move {
+                    src: Src::Reg(view),
+                    ..
+                } if view.part == Part::Full => by(state.reg(view.reg)),
+                Op::Leave => by(state.reg(EBP)),
+                _ => Marks::ASTRAY,
+            };
+            self.marks.add(mark, true);
+        }
         if links && self.links == 0 {
             self.links = index as u32 + 1;
         }
+    }
+
+    pub(super) fn has(&self, mark: u8) -> bool {
+        self.marks.0 & mark != 0
     }
 
     /// Whether it reads `fs:[0]` for something other than a record that it opens at once.
     pub(crate) fn takes_first(&self) -> bool {
         self.first || self.chain != 0
     }
+}
+
+/// Whether `value` may be an address of the frame, and nothing says which one.
+pub(super) fn is_astray(value: Value) -> bool {
+    value.may_be_frame() && !matches!(value.kind(), Kind::Entry { reg: ESP, .. })
 }
 
 /// Bytes from an address that a word is at, counted from [`WORDS_BEFORE`] words before it.

@@ -3214,7 +3214,7 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
         work(&[0x8b, 0xc1]),                // mov eax, ecx
         work(&[0xc7, 0x40, 8, 5, 0, 0, 0]), // mov dword [eax+8], 5
     ];
-    assert_eq!(costs, [297, 526]);
+    assert_eq!(costs, [297, 527]);
 }
 
 /// The returns have in EAX what the body received there, or a number, only when each of them shows it.
@@ -4245,7 +4245,7 @@ fn a_body_that_changes_to_another_stack_by_ebp_or_by_a_known_place_gives_back_no
     let mut pe = Pe::new();
     pe.code(CALLEE, &own);
     caller(&mut pe, &[CALLEE]);
-    assert_eq!(effects_and_work(&pe.build(), generous()).2, 3145);
+    assert_eq!(effects_and_work(&pe.build(), generous()).2, 3154);
 }
 
 /// The other registers have the same rule, each by itself.

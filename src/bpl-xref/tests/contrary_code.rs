@@ -408,18 +408,18 @@ fn two(inside: &[u8], caught: &[u8], after: &[u8]) -> Code {
     })
 }
 
-/// A write by an index changes one of two records that follow each other when each place where it may
-/// go is of one of them. A place between them that is of none leaves both as they were.
+/// A write by an index changes each of two records where it may go, also when some of its places are of
+/// none of them. One whose places are all of none leaves both as they were.
 #[test]
 fn a_write_at_one_of_many_places_changes_one_of_two_records() {
     // and ecx, 3; mov [esp+4*ecx+at], eax
     let write = |at: u8| [0x83, 0xe1, 3, 0x89, 0x44, 0x8c, at];
     let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
-    for at in [0, 4, 8] {
+    for at in [0xfc, 0, 4, 8, 12] {
         let answer = ask(&mut two(&write(at), &[0x90], &[]), "handled", EBP);
         assert_eq!(answer.evidence(), replaced, "{at}");
     }
-    for at in [0xfc, 12] {
+    for at in [0xf0, 24] {
         let answer = ask(&mut two(&write(at), &[0x90], &[]), "handled", EBP);
         assert!(frame(answer).is_some(), "{at}: {answer:?}");
     }
@@ -435,10 +435,14 @@ fn a_write_at_one_of_many_places_changes_one_of_two_records() {
             code.place("between").put(&[0x90]);
         })
     };
-    let answer = ask(&mut closed(1, 12), "handled", EBP);
-    assert_eq!(answer.evidence(), replaced);
-    let answer = ask(&mut closed(3, 8), "handled", EBP);
-    assert!(frame(answer).is_some(), "{answer:?}");
+    for (mask, at) in [(1, 12), (3, 8)] {
+        let answer = ask(&mut closed(mask, at), "handled", EBP);
+        assert_eq!(answer.evidence(), replaced, "{mask} {at}");
+    }
+    for (mask, at) in [(1, 0), (1, 4)] {
+        let answer = ask(&mut closed(mask, at), "handled", EBP);
+        assert!(frame(answer).is_some(), "{mask} {at}: {answer:?}");
+    }
     let apart = |at: u8| {
         guarded(|code| {
             // push eax
@@ -454,8 +458,10 @@ fn a_write_at_one_of_many_places_changes_one_of_two_records() {
     };
     for at in [4, 8] {
         let answer = ask(&mut apart(at), "handled", EBP);
-        assert!(frame(answer).is_some(), "{at}: {answer:?}");
+        assert_eq!(answer.evidence(), replaced, "{at}");
     }
+    let answer = ask(&mut apart(0xf0), "handled", EBP);
+    assert!(frame(answer).is_some(), "{answer:?}");
 }
 
 /// After the handler of the inner record, the frame rests on `ebp-handler`, and a write by it goes over
@@ -537,10 +543,10 @@ fn a_number_that_is_the_same_under_a_hypothesis_replaces_the_handler() {
 }
 
 /// Writes that may start at more than one place, or whose address the dataflow does not follow, are over
-/// the record when the code shows that they reach it.
+/// the record when one of the places that the code shows is there.
 #[test]
 fn a_write_at_one_of_many_places_changes_the_record() {
-    let over: [Body; 12] = [
+    let over: [Body; 18] = [
         // mov edi, esp; mov ecx, 2; rep movsd
         ("rep movsd", |code| {
             code.put(&[0x8b, 0xfc, 0xb9, 2, 0, 0, 0, 0xf3, 0xa5]);
@@ -594,20 +600,9 @@ fn a_write_at_one_of_many_places_changes_the_record() {
             code.put(&[0x8b, 0x0d]).put(&VARIABLE);
             code.put(&[0x89, 0x41, 4]);
         }),
-    ];
-    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
-    for (name, body) in over {
-        let answer = ask(&mut guarded(body), "handled", EBP);
-        assert_eq!(answer.evidence(), replaced, "{name}");
-    }
-    let around: [Body; 15] = [
         // and ecx, 1; mov [esp+4*ecx-4], eax
         ("an index that may be below it", |code| {
             code.put(&[0x83, 0xe1, 1, 0x89, 0x44, 0x8c, 0xfc]);
-        }),
-        // and ecx, 1; mov [esp+4*ecx+8], eax
-        ("an index that may be above it", |code| {
-            code.put(&[0x83, 0xe1, 1, 0x89, 0x44, 0x8c, 8]);
         }),
         // and ecx, 3; mov [esp+4*ecx], eax
         ("an index of more places than it has", |code| {
@@ -620,6 +615,40 @@ fn a_write_at_one_of_many_places_changes_the_record() {
             code.put(&[0xff, 0x84, 0x84, 0x7c, 0xff, 0xff, 0xff]);
             code.put(&[0x81, 0xc4, 0x80, 0, 0, 0]);
         }),
+        // mov [variable], ebp; cmp dword ptr [variable], 0; je past mov [variable], esp;
+        // mov ecx, [variable]; mov [ecx+4], eax
+        ("a variable with two places", |code| {
+            code.put(&[0x89, 0x2d]).put(&VARIABLE);
+            code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
+            code.short(0x74, "past").put(&[0x89, 0x25]).put(&VARIABLE);
+            code.place("past").put(&[0x8b, 0x0d]).put(&VARIABLE);
+            code.put(&[0x89, 0x41, 4]);
+        }),
+        // The same with the two addresses in the other order.
+        ("a variable with two places, the other way", |code| {
+            code.put(&[0x89, 0x25]).put(&VARIABLE);
+            code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
+            code.short(0x74, "past").put(&[0x89, 0x2d]).put(&VARIABLE);
+            code.place("past").put(&[0x8b, 0x0d]).put(&VARIABLE);
+            code.put(&[0x89, 0x41, 4]);
+        }),
+        // and ecx, -4; mov [esp+ecx], eax
+        ("an index of no range", |code| {
+            code.put(&[0x83, 0xe1, 0xfc, 0x89, 0x04, 0x0c]);
+        }),
+    ];
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
+    for (name, body) in over {
+        let answer = ask(&mut guarded(body), "handled", EBP);
+        assert_eq!(answer.evidence(), replaced, "{name}");
+    }
+    // and ecx, 1; mov [esp+4*ecx+8], eax, over the EBP that the record keeps and what is above it
+    let mut code = guarded(|code| {
+        code.put(&[0x83, 0xe1, 1, 0x89, 0x44, 0x8c, 8]);
+    });
+    let answer = ask(&mut code, "handled", EBP);
+    assert!(frame(answer).is_none(), "{answer:?}");
+    let around: [Body; 11] = [
         // sub esp, 8; mov edi, esp; mov ecx, 2; rep stosd; add esp, 8
         ("rep stosd that ends at it", |code| {
             code.put(&[0x83, 0xec, 8, 0x8b, 0xfc, 0xb9, 2, 0, 0, 0]);
@@ -667,9 +696,12 @@ fn a_write_at_one_of_many_places_changes_the_record() {
         ("a bit below it", |code| {
             code.put(&[0x83, 0xe1, 7, 0x0f, 0xab, 0x4c, 0x24, 0xe0]);
         }),
-        // and ecx, -4; mov [esp+ecx], eax
-        ("an index of no range", |code| {
-            code.put(&[0x83, 0xe1, 0xfc, 0x89, 0x04, 0x0c]);
+        // sub esp, 128; xor eax, eax; mov al, cl; and eax, 31; inc dword ptr [esp+4*eax];
+        // add esp, 128
+        ("an array whose index the code bounds", |code| {
+            code.put(&[0x81, 0xec, 0x80, 0, 0, 0, 0x33, 0xc0, 0x8a, 0xc1]);
+            code.put(&[0x83, 0xe0, 31, 0xff, 0x04, 0x84]);
+            code.put(&[0x81, 0xc4, 0x80, 0, 0, 0]);
         }),
     ];
     for (name, body) in around {
@@ -682,29 +714,12 @@ fn a_write_at_one_of_many_places_changes_the_record() {
 /// another one, so a write through it may be over the record.
 #[test]
 fn a_write_by_an_address_of_the_frame_from_a_variable_refuses_the_function() {
-    let cases: [Body; 4] = [
+    let cases: [Body; 2] = [
         // mov [variable], ebp; mov ecx, [variable]; mov [ecx+8], eax
         ("a pointer to another place", |code| {
             code.put(&[0x89, 0x2d]).put(&VARIABLE);
             code.put(&[0x8b, 0x0d]).put(&VARIABLE);
             code.put(&[0x89, 0x41, 8]);
-        }),
-        // mov [variable], ebp; cmp dword ptr [variable], 0; je past mov [variable], esp;
-        // mov ecx, [variable]; mov [ecx+4], eax
-        ("a variable with two places", |code| {
-            code.put(&[0x89, 0x2d]).put(&VARIABLE);
-            code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
-            code.short(0x74, "past").put(&[0x89, 0x25]).put(&VARIABLE);
-            code.place("past").put(&[0x8b, 0x0d]).put(&VARIABLE);
-            code.put(&[0x89, 0x41, 4]);
-        }),
-        // The same with the two addresses in the other order.
-        ("a variable with two places, the other way", |code| {
-            code.put(&[0x89, 0x25]).put(&VARIABLE);
-            code.put(&[0x83, 0x3d]).put(&VARIABLE).put(&[0]);
-            code.short(0x74, "past").put(&[0x89, 0x2d]).put(&VARIABLE);
-            code.place("past").put(&[0x8b, 0x0d]).put(&VARIABLE);
-            code.put(&[0x89, 0x41, 4]);
         }),
         // mov [variable], ebp; call idle; mov ecx, [variable]; mov [ecx-4], eax
         ("a variable with another place", |code| {

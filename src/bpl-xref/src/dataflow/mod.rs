@@ -68,6 +68,7 @@ pub(crate) mod frame;
 mod hypotheses;
 mod left;
 pub(crate) mod may;
+mod places;
 pub(crate) mod points;
 mod records;
 mod shown;
@@ -885,6 +886,7 @@ fn program(
             succs: index(program.succs.len())? - first_succ,
             return_pop,
             jumps_out: false,
+            is_finally_end: block.flags & BLOCK_FINALLY_RETURN != 0,
             saves_ebp: saves_ebp.flatten(),
         });
     }
