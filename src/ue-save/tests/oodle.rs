@@ -239,6 +239,16 @@ fn says_why_when_python_cannot_run() {
             "python.exe is not on PATH",
         );
     }
+    // Outside of bin/native, the Python version that is as far above isn't the one of this copy.
+    let moved = copy.0.join("here/with/it");
+    fs::create_dir_all(&moved).unwrap();
+    fs::hard_link(copy.executable(), moved.join(EXECUTABLE)).unwrap();
+    refused(
+        &moved.join(EXECUTABLE),
+        &folder,
+        &empty,
+        "the Python version is not in this copy",
+    );
     fs::remove_file(copy.reference()).unwrap();
     refused(
         &copy.executable(),
