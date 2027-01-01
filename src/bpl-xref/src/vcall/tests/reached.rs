@@ -238,12 +238,168 @@ fn an_index_can_be_the_object() {
     assert_kept("what is at a sum", true, &|_| {
         vec![Bytes(&[0x03, 0xc8, 0x8b, 0x49, 8, 0xc7, 0x01, 5, 0, 0, 0])]
     });
-    // Eight times test edx, edx; je past; inc ecx. Then shl ecx, 2; mov dword [ecx], 5
-    assert_kept("too many values", false, &|_| {
+    // test edx, edx; je past; inc ecx, some times. Then shl ecx, 2; mov dword [ecx], 5
+    let values = |count: usize| {
         let way = Bytes(&[0x85, 0xd2, 0x74, 1, 0x41]);
         let store = Bytes(&[0xc1, 0xe1, 2, 0xc7, 0x01, 5, 0, 0, 0]);
-        [&[way; 8][..], &[store]].concat()
-    });
+        [&vec![way; count][..], &[store]].concat()
+    };
+    assert_kept("a few values", false, &|_| values(3));
+    assert_gone("more than are followed", false, &|_| values(8));
+}
+
+/// An address that has more names than are kept may be the object, and so may one of more loads or of
+/// more definitions. The last one that fits is told apart from it.
+#[test]
+fn an_address_past_a_limit_can_be_the_object() {
+    // mov dword [ecx], 5
+    let write = Bytes(&[0xc7, 0x01, 5, 0, 0, 0]);
+    let after = |each: Vec<Code<'static>>| move |_: &Cells| [&each[..], &[write]].concat();
+    let same = |each: &'static [u8]| move |count: usize| vec![Bytes(each); count];
+    // add ecx, [edx+at], each time at another place
+    let sums = |count: usize| -> Part {
+        let sum = |at: usize| Bytes(vec![0x03, 0x4a, 4 * at as u8].leak());
+        (0..count).map(sum).collect()
+    };
+    // mov ecx, [ecx+8]; inc ecx; test edx, edx and a jump over inc ecx
+    type Limit<'a> = (&'a str, usize, &'a dyn Fn(usize) -> Part);
+    let limits: [Limit<'_>; 4] = [
+        ("loads", 3, &same(&[0x8b, 0x49, 8])),
+        ("followed", 32, &same(&[0x41])),
+        ("definitions", 3, &same(&[0x85, 0xd2, 0x74, 1, 0x41])),
+        ("names", 7, &sums),
+    ];
+    for is_field in PLACES {
+        for (name, last, each) in limits {
+            assert_kept(name, is_field, &after(each(last)));
+            assert_gone(name, is_field, &after(each(last + 1)));
+        }
+    }
+}
+
+/// What a loop adds to an address leaves it from where it came.
+#[test]
+fn an_address_that_a_loop_changes_is_as_far_as_any_from_where_it_starts() {
+    // `first`; `each`; dec edx; jne to `each`; mov dword [ecx], 5
+    let turns = |first: &'static [u8], each: &'static [u8]| {
+        let back = 0u8.wrapping_sub(each.len() as u8 + 3);
+        let last = vec![0x4a, 0x75, back, 0xc7, 0x01, 5, 0, 0, 0];
+        move |_: &Cells| vec![Bytes(first), Bytes(each), Bytes(last.clone().leak())]
+    };
+    // mov ecx, eax
+    const OBJECT: &[u8] = &[0x8b, 0xc8];
+    for is_field in PLACES {
+        // add ecx, 4
+        let add = &[0x83, 0xc1, 4];
+        assert_kept("a received one", is_field, &turns(&[], add));
+        assert_gone("the object", is_field, &turns(OBJECT, add));
+        // mov ecx, [ecx+4], a list whose length is not known
+        assert_gone("a list", is_field, &turns(&[], &[0x8b, 0x49, 4]));
+    }
+    // mov ebx, ecx; mov ecx, ebx, or lea ecx, [ecx], which add nothing, after lea ecx, [eax+12]
+    for each in [&[0x8b, 0xd9, 0x8b, 0xcb][..], &[0x8d, 0x09]] {
+        let copies = turns(&[0x53, 0x8d, 0x48, 12], each);
+        assert_kept("another field", false, &|cells| {
+            [&copies(cells)[..], &[Bytes(&[0x5b])]].concat()
+        });
+    }
+}
+
+/// The names that come back to an operation of a loop go on to the one that it started from, past the
+/// others of the loop, and an address keeps as many as it has places when one of these comes first.
+#[test]
+fn what_a_loop_adds_is_told_by_its_first_operation() {
+    // mov ecx, eax; the start, add ecx, 4; mov dword [ecx], 5; `next`; jne to the start
+    let turns = |next: &'static [u8]| {
+        let back = 0u8.wrapping_sub(next.len() as u8 + 11);
+        let last = vec![0x75, back];
+        move |_: &Cells| {
+            let each = Bytes(&[0x83, 0xc1, 4, 0xc7, 0x01, 5, 0, 0, 0]);
+            vec![
+                Bytes(&[0x8b, 0xc8]),
+                each,
+                Bytes(next),
+                Bytes(last.clone().leak()),
+            ]
+        }
+    };
+    // inc ecx, or add ecx, edx
+    assert_gone("a number", false, &turns(&[0x41]));
+    assert_gone("another register", false, &turns(&[0x03, 0xca]));
+}
+
+/// More places from one start than the names that are kept are any place from there, and say nothing of
+/// another object.
+#[test]
+fn many_places_from_one_start_are_of_one_object() {
+    // Three numbers that may be added to ecx, two to what edx has from there, and mov dword [edx], 5
+    let code = |first: &'static [u8]| {
+        let adds = |reg: u8, number: u8| vec![0x85, 0xc0, 0x74, 3, 0x83, reg, number];
+        let second = vec![0x8d, 0x51, 64];
+        let text = [
+            &adds(0xc1, 1)[..],
+            &adds(0xc1, 2),
+            &second,
+            &adds(0xc2, 8),
+            &adds(0xc2, 16),
+        ];
+        let text = [first, &text.concat(), &[0xc7, 0x02, 5, 0, 0, 0]].concat();
+        move |_: &Cells| vec![Bytes(text.clone().leak())]
+    };
+    assert_kept("a received one", false, &code(&[]));
+    // mov ecx, eax
+    assert_gone("the object", false, &code(&[0x8b, 0xc8]));
+}
+
+/// A write in the frame on one path is not only there when another path has more addresses than are
+/// followed.
+#[test]
+fn a_write_in_the_frame_or_past_a_limit_can_be_in_the_object() {
+    // push ecx; `count` times test eax, eax; je past; inc edx. Then lea ecx, [esp]; test eax, eax;
+    // je past; lea ecx, [edx], and mov dword [ecx], 5; pop ecx
+    let code = |count: usize| {
+        let each = [0x85, 0xc0, 0x74, 1, 0x42].repeat(count);
+        let either = [0x8d, 0x0c, 0x24, 0x85, 0xc0, 0x74, 2, 0x8d, 0x0a];
+        let all = [&[0x51][..], &each, &either, &[0xc7, 0x01, 5, 0, 0, 0, 0x59]].concat();
+        move |_: &Cells| vec![Bytes(all.clone().leak())]
+    };
+    assert_kept("a few", false, &code(3));
+    assert_gone("more than are followed", false, &code(4));
+}
+
+/// A write that may be of more objects than are told is certain in none.
+#[test]
+fn a_write_by_an_address_past_a_limit_is_not_certain() {
+    // After another table in the object, `count` times test eax, eax; je past; inc edx. Then
+    // mov ecx, eax; test eax, eax; je past; lea ecx, [edx], and its own table put there
+    let code = |count: usize| {
+        move |cells: &Cells| {
+            let each = Bytes(&[0x85, 0xc0, 0x74, 1, 0x42]);
+            let either = Bytes(&[0x8b, 0xc8, 0x85, 0xc0, 0x74, 2, 0x8d, 0x0a, 0xc7]);
+            let own = [either, Address(0x01, cells.vmts[0])];
+            [&put(cells.vmts[2])[..], &vec![each; count], &own].concat()
+        }
+    };
+    for count in [0, 4] {
+        assert_gone("either", false, &code(count));
+    }
+}
+
+/// What is put in a field is not of its class when it is not followed to where it comes from.
+#[test]
+fn a_value_past_a_limit_is_not_known_to_be_of_the_field() {
+    // mov [eax+8], ecx, after what gives ecx
+    let put = |each: &'static [u8], count: usize| {
+        move |_: &Cells| [&vec![Bytes(each); count][..], &[Bytes(&[0x89, 0x48, 8])]].concat()
+    };
+    // test edx, edx and a jump over mov ecx, [edx+4]
+    const MAYBE_LOAD: &[u8] = &[0x85, 0xd2, 0x74, 3, 0x8b, 0x4a, 4];
+    assert_kept("definitions", true, &put(MAYBE_LOAD, 3));
+    assert_gone("definitions", true, &put(MAYBE_LOAD, 4));
+    // inc ecx; dec ecx
+    const BACK: &[u8] = &[0x41, 0x49];
+    assert_kept("followed", true, &put(BACK, 16));
+    assert_gone("followed", true, &put(BACK, 17));
 }
 
 /// The object is in `[ebp-8]`, whose value the dataflow loses by the call. `stores` are before it.
@@ -576,6 +732,22 @@ fn a_jump_by_anything_else_says_nothing_of_the_table() {
     assert_eq!((seen.level, seen.form), ("conditional", "object"));
 }
 
+/// A function with more tests than are read may have any table at the object.
+#[test]
+fn a_test_past_the_limit_takes_the_answer() {
+    // Each one goes on to what comes next, so only the first one that is not read tells something.
+    let tests = |count: usize| {
+        move |cells: &Cells| {
+            let each = (0..count).map(|_| test(cells, 0, 0x75, 0));
+            each.collect::<Vec<_>>().concat()
+        }
+    };
+    for is_field in PLACES {
+        assert_kept("all read", is_field, &tests(16));
+        assert_taken("one more", is_field, 16 * 8 + 6, &tests(17));
+    }
+}
+
 /// The object of the file may be the one that the function received or the one of its field.
 #[test]
 fn an_object_of_the_file_with_another_table_may_be_the_one_of_the_answer() {
@@ -628,8 +800,7 @@ fn an_object_of_the_file_with_another_table_may_be_the_one_of_the_answer() {
 fn work(is_field: bool, each: &[Code<'static>], count: usize) -> u64 {
     let made = made(is_field, &|_| each.repeat(count));
     crate::dataflow::REACHED_WORK.set(0);
-    let seen = made.answer(&VcallOptions::default());
-    assert_eq!((seen.level, seen.form), ("conditional", "object"));
+    made.answer(&VcallOptions::default());
     crate::dataflow::REACHED_WORK.get()
 }
 

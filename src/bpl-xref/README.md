@@ -998,11 +998,17 @@ whole dword, whatever it leaves there. A call, a jump and a write at a place tha
 no path. An instruction that may write nothing, as `cmpxchg`, or a `rep` with a count that is not
 known, does not end one either. A comparison of the table with a number of the code before `je` or
 `jne` counts as a write of that number on the way where both are the same, so a test that lets only
-another class through takes the class away and one that lets only its own through ends the path. An
-address has at most eight names, with at most three loads each, and at most 32 definitions are
-followed for it. What is past these is a name of its own. A load of the frame by EBP that the
-dataflow lost also has the names of every register that the function stores in that place before the
-load, or in a loop around it, and only of the last one when that is in the block of the load.
+another class through takes the class away and one that lets only its own through ends the path. A
+load of the frame by EBP that the dataflow lost also has the names of every register that the
+function stores in that place before the load, or in a loop around it, and only of the last one
+when that is in the block of the load.
+
+An address has at most eight names, with at most three loads each, at most 32 definitions are
+followed for it, and a register has at most four of them. One that goes past any of these may be of
+any object, so a write by it may be in every place, and every write may be in the place that it is
+of. What a loop adds to an address is a displacement that is not known, and no limit. A value that
+is not followed to where it comes from counts as one that the function calculates. At most 16
+comparisons of a function are read, and with one more the class goes away.
 
 What this rests on is not told apart. The class goes away also when the path holds only by something
 that the answer does not name, and `--without` never brings it back. Its `Denial` is never certain,

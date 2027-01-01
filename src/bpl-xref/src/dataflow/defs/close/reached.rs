@@ -66,8 +66,9 @@ pub enum ReachedValue {
 const LOADS: usize = 3;
 /// The most names of one address.
 const NAMES: usize = 8;
-/// The most definitions that are followed for the names of one address, or for one value. The
-/// others are names of their own.
+/// The most definitions that are followed for the names of one address, or for one value. An address
+/// with more than one of these limits allows is [cut](Names::cut), and a value is one that the code
+/// makes.
 const FOLLOWED: u32 = 32;
 
 /// Where an address starts.
@@ -110,6 +111,30 @@ struct Names {
     count: u8,
     /// Whether it can be one that comes from nowhere, only calculated.
     made: bool,
+    /// Whether it can have others, since a limit ended the search for them. It may then be the same
+    /// as any other address.
+    cut: bool,
+    /// The place in [`Followed::open`] of the earliest definition that these came back to, and
+    /// whether something was added on the way, as in a loop.
+    turn: Option<(u8, bool)>,
+}
+
+/// The definitions that are followed for the names of one address.
+struct Followed {
+    left: u32,
+    /// The ones that the one of now was reached through.
+    open: [Option<DefSite>; FOLLOWED as usize],
+    depth: usize,
+}
+
+impl Followed {
+    fn new() -> Self {
+        Self {
+            left: FOLLOWED,
+            open: [None; FOLLOWED as usize],
+            depth: 0,
+        }
+    }
 }
 
 impl Names {
@@ -125,6 +150,8 @@ impl Names {
         }; NAMES],
         count: 0,
         made: false,
+        cut: false,
+        turn: None,
     };
 
     fn one(root: Root, disp: i32) -> Self {
@@ -142,25 +169,76 @@ impl Names {
     /// The only one, when there are no others.
     fn single(&self) -> Option<&Name> {
         match self.count {
-            1 if !self.made => self.all.first(),
+            1 if !self.made && !self.cut => self.all.first(),
             _ => None,
         }
     }
 
-    /// Adds those of `other`. The ones that do not fit are left out.
+    /// The same, and with others when `cut`.
+    fn or_cut(mut self, cut: bool) -> Self {
+        self.cut |= cut;
+        self
+    }
+
+    /// The same, as far from all of them as `other`, whose own ones are not taken.
+    fn with(mut self, other: &Names) -> Self {
+        self.cut |= other.cut;
+        self.turn = match (self.turn, other.turn) {
+            (Some((one, adds)), Some((two, other))) => Some((one.min(two), adds || other)),
+            (one, two) => one.or(two),
+        };
+        self
+    }
+
+    /// Those of the definition at `depth` once all that gives them was followed. One that comes
+    /// back to itself with something added has any number of them.
+    fn closed(mut self, depth: usize, own: Names) -> Self {
+        let Some((to, adds)) = self.turn else {
+            return self;
+        };
+        if adds {
+            self = self.any();
+        }
+        if usize::from(to) >= depth {
+            self.turn = None;
+            if self.count == 0 && !self.made {
+                return own.or_cut(self.cut);
+            }
+        }
+        self
+    }
+
+    fn any(mut self) -> Self {
+        for name in &mut self.all[..usize::from(self.count)] {
+            name.any = true;
+        }
+        self
+    }
+
+    /// Adds those of `other`.
     fn join(&mut self, other: &Names) {
         self.made |= other.made;
+        *self = self.with(other);
         for name in other.iter() {
             self.add(name);
         }
     }
 
     fn add(&mut self, name: &Name) {
-        if self.iter().all(|own| own != name)
-            && let Some(slot) = self.all.get_mut(usize::from(self.count))
-        {
+        let count = usize::from(self.count);
+        let mut same = self.all[..count]
+            .iter_mut()
+            .filter(|own| own.path == name.path);
+        if same.any(|own| own == name || own.any) {
+            return;
+        }
+        if let Some(slot) = self.all.get_mut(count) {
             *slot = *name;
             self.count += 1;
+        } else if let Some(own) = self.all.iter_mut().find(|own| own.path == name.path) {
+            own.any = true;
+        } else {
+            self.cut = true;
         }
     }
 
@@ -170,20 +248,25 @@ impl Names {
             name.disp = name.disp.wrapping_add(disp);
             name.any |= any;
         }
+        if let Some((_, adds)) = &mut self.turn {
+            *adds |= any || disp != 0;
+        }
         self
     }
 
     /// The names of what is at `disp` from these addresses, which `site` loads.
     fn loaded(&self, disp: i32, site: Root) -> Self {
-        let own = Self::one(site, 0);
+        // Each turn of a loop that loads what the next one loads from has a name of its own.
+        let cut = self.cut || self.turn.is_some();
+        let own = Self::one(site, 0).or_cut(cut);
         if self.count == 0 {
             return own;
         }
-        let mut names = Self::NONE;
+        let mut names = Self::NONE.or_cut(cut);
         for name in self.iter() {
             let count = usize::from(name.path.count);
             if name.any || count == LOADS {
-                names.join(&own);
+                names.join(&own.or_cut(!name.any));
                 continue;
             }
             let mut path = name.path;
@@ -299,7 +382,8 @@ pub(super) struct Near {
     tests: Tests,
 }
 
-/// The most tests of a program that are read.
+/// The most tests of a program that are read. With one more, every place of the list can have what
+/// is not known.
 const TESTS: usize = 16;
 
 /// The comparisons of a program that can tell which table an object has where a jump goes.
@@ -307,6 +391,8 @@ const TESTS: usize = 16;
 struct Tests {
     all: [Option<Test>; TESTS],
     count: usize,
+    /// The jump of the first one that is not read.
+    past: Option<u32>,
     /// The registers that have what may be a table, and those that have a number of the code, since
     /// the start of the block.
     tables: u8,
@@ -344,8 +430,8 @@ impl Tests {
         };
         match (instruction.mnemonic, self.last) {
             (M::Cmp | M::Sub | M::Xor, _) => self.last = self.compared(at, instruction),
-            (M::Je | M::Jne, Some((test, _))) => {
-                if let Some(slot) = self.all.get_mut(self.count) {
+            (M::Je | M::Jne, Some((test, _))) => match self.all.get_mut(self.count) {
+                Some(slot) => {
                     *slot = Some(Test {
                         jump: at,
                         is_taken: instruction.mnemonic == M::Je,
@@ -353,7 +439,8 @@ impl Tests {
                     });
                     self.count += 1;
                 }
-            }
+                None => self.past = self.past.or(Some(at)),
+            },
             (M::Test | M::Or | M::And, Some((_, Some(reg)))) if is_zero(reg) => {}
             _ if instruction.access.modified_flags() != 0 => self.last = None,
             _ => {}
@@ -772,7 +859,7 @@ impl Read<'_> {
                 added |= loads;
                 self.list_stores(added, &mut reaches, closing, meter)?;
             }
-            if reaches.stores.is_empty() {
+            if reaches.stores.is_empty() && self.program.first_dwords.near.tests.past.is_none() {
                 break;
             }
             reaches.places.clear();
@@ -790,6 +877,16 @@ impl Read<'_> {
             }
             for place in 0..reaches.places.len() {
                 let place = reaches.places[place];
+                if let Some(past) = self.program.first_dwords.near.tests.past {
+                    let reached = Reached {
+                        to: place.to,
+                        at: Va(self.base + u64::from(self.program.sites[past as usize])),
+                        fixed: None,
+                        value: ReachedValue::Made,
+                    };
+                    let budget = meter.budget.parent_mut();
+                    budget.push(&mut closing.reached, reached)?;
+                }
                 self.go_back(&place, &mut reaches, closing, meter)?;
             }
             from = last;
@@ -1076,7 +1173,7 @@ impl Read<'_> {
             },
             Base::Register(reg) => {
                 from = self.held_before(op, reg, closing, meter)?;
-                self.names_of(&from.reached, &mut { FOLLOWED }, closing, meter)?
+                self.names_of(&from.reached, &mut Followed::new(), closing, meter)?
             }
             Base::Argument(_) => match words {
                 Some([base, _]) => self.names_held(op, base, closing, meter)?,
@@ -1110,7 +1207,7 @@ impl Read<'_> {
                 }
             )
         };
-        if names.count != 0 && !names.made && names.iter().all(is_frame) {
+        if names.count != 0 && !names.made && !names.cut && names.iter().all(is_frame) {
             return Ok(None);
         }
         Ok(Some(Store {
@@ -1334,13 +1431,13 @@ impl Read<'_> {
     fn names_of(
         &self,
         reached: &Reaching,
-        fuel: &mut u32,
+        followed: &mut Followed,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
-        let mut names = Names::NONE;
+        let mut names = Names::NONE.or_cut(reached.from == Definitions::Unknown);
         for &site in reached.sites() {
-            names.join(&self.names_of_site(site, fuel, closing, meter)?);
+            names.join(&self.names_of_site(site, followed, closing, meter)?);
         }
         Ok(names)
     }
@@ -1351,7 +1448,7 @@ impl Read<'_> {
         &self,
         op: usize,
         own: Names,
-        fuel: &mut u32,
+        followed: &mut Followed,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
@@ -1360,7 +1457,7 @@ impl Read<'_> {
         };
         let is_lost = matches!(self.finds(op, closing, meter)?, Some(Finds::Lost(_)));
         match is_lost {
-            true => self.names_put(op, disp, own, fuel, closing, meter),
+            true => self.names_put(op, disp, own, followed, closing, meter),
             false => Ok(own),
         }
     }
@@ -1374,12 +1471,12 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
-        let fuel = &mut { FOLLOWED };
+        let followed = &mut Followed::new();
         match (word.value.kind(), word.place) {
             (Kind::Top | Kind::TopF, Some(disp)) => {
-                self.names_put(op, disp, Names::NONE, fuel, closing, meter)
+                self.names_put(op, disp, Names::NONE, followed, closing, meter)
             }
-            _ => self.names_told(word.value, fuel, closing, meter),
+            _ => self.names_told(word.value, followed, closing, meter),
         }
     }
 
@@ -1464,7 +1561,7 @@ impl Read<'_> {
         op: usize,
         disp: i32,
         mut names: Names,
-        fuel: &mut u32,
+        followed: &mut Followed,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
@@ -1496,12 +1593,16 @@ impl Read<'_> {
             let (_, store, reg) = slots[at];
             meter.charge(1)?;
             // Another one follows it in the block.
-            if store >= next_block || *fuel == 0 {
+            if store >= next_block {
                 continue;
+            }
+            if followed.left == 0 {
+                names.cut = true;
+                break;
             }
             next_block = self.program.blocks[self.block_of(store as usize, meter)?].first_op;
             let from = self.held_before(store as usize, reg, closing, meter)?;
-            names.join(&self.names_of(&from.reached, fuel, closing, meter)?);
+            names.join(&self.names_of(&from.reached, followed, closing, meter)?);
         }
         Ok(names)
     }
@@ -1569,7 +1670,7 @@ impl Read<'_> {
     fn names_of_site(
         &self,
         site: DefSite,
-        fuel: &mut u32,
+        followed: &mut Followed,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
@@ -1578,38 +1679,66 @@ impl Read<'_> {
         let (Some(op), DefSite::Operation(_, reg)) = (self.op_of(site, meter)?, site) else {
             return Ok(own);
         };
-        let Some(left) = fuel.checked_sub(1) else {
-            return Ok(own);
+        let depth = followed.depth;
+        let mut open = followed.open[..depth].iter();
+        if let Some(at) = open.position(|&open| open == Some(site)) {
+            let mut names = Names::NONE;
+            names.turn = Some((at as u8, false));
+            return Ok(names);
+        }
+        let Some(left) = followed.left.checked_sub(1) else {
+            return Ok(own.or_cut(true));
         };
-        *fuel = left;
+        followed.left = left;
+        followed.open[depth] = Some(site);
+        followed.depth += 1;
+        let names = self.names_made((op, reg), site, followed, closing, meter)?;
+        followed.depth = depth;
+        Ok(names.closed(depth, own))
+    }
+
+    /// The names of what the operation makes in the register, which is `site`.
+    fn names_made(
+        &self,
+        (op, reg): (usize, Gpr),
+        site: DefSite,
+        followed: &mut Followed,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<Names, Stop> {
+        let own = Names::one(Root::Site(site), 0);
         let what = &self.program.ops[op];
         if let Some(number) = number_given(what, reg) {
             return Ok(Names::one(Root::Fixed, number as i32));
         }
         if let Some((from, disp)) = moved(what, reg) {
             let from = self.held_before(op, from, closing, meter)?;
-            let names = self.names_of(&from.reached, fuel, closing, meter)?;
+            let names = self.names_of(&from.reached, followed, closing, meter)?;
             return Ok(names.plus(disp, false));
         }
         if let Some(value) = self.told_of_frame(op, closing, meter)? {
-            let names = self.names_told(value, fuel, closing, meter)?;
+            let names = self.names_told(value, followed, closing, meter)?;
             // That it is what the load itself gave says nothing.
             if names.iter().all(|name| name.path.root == Root::Site(site)) {
-                return self.names_stored(op, own, fuel, closing, meter);
+                return self.names_stored(op, own.with(&names), followed, closing, meter);
             }
             return Ok(names);
         }
         if let Some(mem) = loaded_by(what, reg) {
-            return self.names_loaded(op, &mem, own, fuel, closing, meter);
+            return self.names_loaded(op, &mem, own, followed, closing, meter);
         }
         match *what {
             Op::Pop { dst: Some(dst), .. } if dst.reg == reg && dst.part == Part::Full => {
                 let value = self.told(op, Told::Stack(0), meter)?;
                 let names = match value {
-                    Some(value) => self.names_told(value, fuel, closing, meter)?,
+                    Some(value) => self.names_told(value, followed, closing, meter)?,
                     None => own,
                 };
-                return Ok(if names.count == 0 { own } else { names });
+                return Ok(if names.count == 0 {
+                    own.with(&names)
+                } else {
+                    names
+                });
             }
             Op::Call { .. }
             | Op::Pop { .. }
@@ -1639,7 +1768,7 @@ impl Read<'_> {
             from &= from - 1;
             let from = self.held_before(op, reg, closing, meter)?;
             is_followed &= from.reached.from != Definitions::Unknown;
-            let one = self.names_of(&from.reached, fuel, closing, meter)?;
+            let one = self.names_of(&from.reached, followed, closing, meter)?;
             names.join(&one.plus(0, !is_choice));
         }
         if let Op::CondMove {
@@ -1658,12 +1787,12 @@ impl Read<'_> {
             return Ok(if names.count != 0 || names.made {
                 names
             } else {
-                own
+                own.with(&names)
             });
         }
         // A number that is added to an address says nothing of where that is, and one that the code
         // calculates alone is of nowhere.
-        let mut places = Names::NONE;
+        let mut places = Names::NONE.with(&names);
         for name in names.iter() {
             let is_number = name.path.root == Root::Fixed && name.path.count == 0;
             if !is_number
@@ -1676,7 +1805,7 @@ impl Read<'_> {
             }
         }
         if places.count == 0 && !is_followed {
-            return Ok(own);
+            return Ok(own.with(&places));
         }
         places.made = places.count == 0;
         Ok(places)
@@ -1688,14 +1817,14 @@ impl Read<'_> {
         op: usize,
         mem: &Mem,
         own: Names,
-        fuel: &mut u32,
+        followed: &mut Followed,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
         let from = match writes::based(mem) {
             Some((base, _)) => {
                 let from = self.held_before(op, base, closing, meter)?;
-                self.names_of(&from.reached, fuel, closing, meter)?
+                self.names_of(&from.reached, followed, closing, meter)?
             }
             None if mem.base == NO_REG && mem.index == NO_REG => Names::one(Root::Fixed, 0),
             None => return Ok(own),
@@ -1707,7 +1836,7 @@ impl Read<'_> {
     fn names_told(
         &self,
         value: Value,
-        fuel: &mut u32,
+        followed: &mut Followed,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Names, Stop> {
@@ -1729,11 +1858,11 @@ impl Read<'_> {
                         Op::Push {
                             src: Some(Src::Load(mem)),
                             ..
-                        } if *fuel != 0 => {
+                        } if followed.left != 0 => {
                             let own = Names::one(Root::Site(site), 0);
-                            self.names_loaded(op, &mem, own, fuel, closing, meter)?
+                            self.names_loaded(op, &mem, own, followed, closing, meter)?
                         }
-                        _ => self.names_of_site(site, fuel, closing, meter)?,
+                        _ => self.names_of_site(site, followed, closing, meter)?,
                     },
                     None => continue,
                 },
@@ -1784,7 +1913,7 @@ impl Read<'_> {
             return Ok(());
         };
         let from = self.held_before(op, mem.base, closing, meter)?;
-        let names = self.names_of(&from.reached, &mut { FOLLOWED }, closing, meter)?;
+        let names = self.names_of(&from.reached, &mut Followed::new(), closing, meter)?;
         let table = Place {
             to: Reader::Load(site),
             op,
@@ -1831,7 +1960,7 @@ impl Read<'_> {
             to: Reader::Asked(at as u32),
             op,
             disp: 0,
-            names: self.names_of(&reached, &mut { FOLLOWED }, closing, meter)?,
+            names: self.names_of(&reached, &mut Followed::new(), closing, meter)?,
             from,
         };
         let budget = meter.budget.parent_mut();
@@ -1881,6 +2010,9 @@ impl Place {
                 return Some(Hit::Same);
             }
         }
+        if store.names.cut || self.names.cut {
+            return Some(Hit::Same);
+        }
         // One with a known address is that one.
         match store.names.single() {
             Some(name) if name.is_fixed() && !self.names.iter().all(Name::is_fixed) => {
@@ -1927,8 +2059,12 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
+        // One that is cut can have no name at all, and is looked for as the others are.
         let all = Way {
-            names: ((1u32 << place.names.count) - 1) as u8,
+            names: match place.names.cut {
+                true => u8::MAX,
+                false => ((1u32 << place.names.count) - 1) as u8,
+            },
             crossed: false,
         };
         meter.charge(reaches.stores.len() as u64)?;
@@ -2038,7 +2174,9 @@ impl Read<'_> {
             };
             add(site, way, meter)?;
         }
-        for (at, name) in place.names.iter().enumerate() {
+        // The names that are not known of one that is cut may be from before any of these.
+        let names = place.names.iter().filter(|_| !place.names.cut);
+        for (at, name) in names.enumerate() {
             if let Root::Site(site) = name.path.root {
                 let way = Way {
                     names: !(1 << at),
@@ -2299,7 +2437,9 @@ impl Read<'_> {
         };
         let store = &reaches.stores[at];
         let is_part = match (store.write.extent, hit) {
-            (Extent::Bytes(size), Hit::Same) if !store.names.made => {
+            (Extent::Bytes(size), Hit::Same)
+                if !(store.names.made || store.names.cut || place.names.cut) =>
+            {
                 // One that is not known can be of more than the dword.
                 let past = match store.write.value {
                     Put::Unknown => i32::from(size) - 4,
@@ -2364,6 +2504,10 @@ impl Read<'_> {
         match from {
             Base::Register(reg) => {
                 let from = self.held_before(store.op, reg, closing, meter)?;
+                if from.reached.from == Definitions::Unknown {
+                    let value = ReachedValue::Made;
+                    return Ok(meter.budget.parent_mut().push(values, value)?);
+                }
                 if from.reached.sites().is_empty() {
                     let value = self.told(store.op, Told::Register(reg), meter)?;
                     return self.add_told(value, disp, values, meter);
@@ -2410,7 +2554,7 @@ impl Read<'_> {
             return push(whole, meter);
         };
         let Some(left) = fuel.checked_sub(1) else {
-            return push(ReachedValue::Unknown, meter);
+            return push(ReachedValue::Made, meter);
         };
         *fuel = left;
         let what = &self.program.ops[op];
@@ -2432,7 +2576,10 @@ impl Read<'_> {
                 let disp = disp.wrapping_add(more);
                 let from = self.held_before(op, from, closing, meter)?;
                 if from.reached.sites().is_empty() {
-                    let value = ReachedValue::Unknown;
+                    let value = match from.reached.from {
+                        Definitions::Unknown => ReachedValue::Made,
+                        _ => ReachedValue::Unknown,
+                    };
                     meter.budget.parent_mut().push(values, value)?;
                 }
                 for &site in from.reached.sites() {
