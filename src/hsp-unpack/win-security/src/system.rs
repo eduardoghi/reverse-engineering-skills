@@ -29,7 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     FILESYSTEM_STATISTICS_TYPE_EXFAT, FILESYSTEM_STATISTICS_TYPE_FAT,
-    FSCTL_FILESYSTEM_GET_STATISTICS, FSCTL_SET_COMPRESSION,
+    FSCTL_FILESYSTEM_GET_STATISTICS, FSCTL_QUERY_ON_DISK_VOLUME_INFO, FSCTL_SET_COMPRESSION,
 };
 use windows_sys::core::BOOL;
 
@@ -81,8 +81,9 @@ pub fn security(file: &File) -> io::Result<Option<Security>> {
 /// file that shows no list may still have audit entries, as on a Samba server.
 ///
 /// What tells is a file with an integrity label, which takes no privilege to give, when all but the label is
-/// asked. Whoever gives an empty list then gives one for the audit entries too. The file is made at `path`, where
-/// there is none, and goes away.
+/// asked. A descriptor has one list for the label and the audit entries (MS-DTYP, 2.4.6), so whoever then gives an
+/// empty one is taken to give it for the audit entries too. The file is made at `path`, where there is none, and
+/// goes away.
 pub fn tells_of_hidden_entries(path: &Path) -> io::Result<bool> {
     let rights = GENERIC_READ | GENERIC_WRITE | DELETE;
     let file = create(path, Some(&of_a_label()), rights, FILE_FLAG_DELETE_ON_CLOSE)?;
@@ -103,6 +104,13 @@ pub fn is_on_fat(file: &File) -> bool {
             kind == FILESYSTEM_STATISTICS_TYPE_FAT || kind == FILESYSTEM_STATISTICS_TYPE_EXFAT
         }),
     }
+}
+
+/// Whether the file system that holds a file answers as UDF, which has no security either. On a share it
+/// is the server that answers.
+pub fn is_on_udf(file: &File) -> bool {
+    let mut found = vec![0_u64; 1 << 9];
+    control(file, FSCTL_QUERY_ON_DISK_VOLUME_INFO, &[], &mut found).is_ok()
 }
 
 fn ask_security(file: &File, asked: u32) -> io::Result<Option<Security>> {
@@ -495,6 +503,18 @@ mod tests {
         // The owner and the group are the ones of whoever runs this, since none was asked for.
         let access = |text: &str| text[text.find("access").unwrap()..].to_owned();
         assert_eq!(access(&got), access(&asked), "{name}");
+    }
+
+    #[test]
+    fn a_question_that_fails_does_not_tell_a_file_system() {
+        // A device knows neither of the questions, as a server of Samba.
+        let device = OpenOptions::new().read(true).open("NUL").unwrap();
+        assert!(!is_on_fat(&device));
+        assert!(!is_on_udf(&device));
+        let folder = Folder::new("kind");
+        let file = fs::File::open(folder.file("name")).unwrap();
+        assert!(!is_on_fat(&file));
+        assert!(!is_on_udf(&file));
     }
 
     #[test]

@@ -12,8 +12,8 @@
 //! The audit entries take a privilege to read and to give, which isn't asked for. Without it, NTFS, ReFS
 //! and a share of Windows still tell that a file has a list for them. An old file with one is left as it
 //! was, since a new one only gets the audit entries of the folder. Samba doesn't tell, so an old file
-//! without one is only replaced where a file that has one for sure shows it, or on FAT and exFAT, which
-//! have none.
+//! without one is only replaced where a file that has one for sure shows it, or on FAT, exFAT and a UDF
+//! volume of this machine, which have none.
 //!
 //! The temporary file stays open and shared with nobody until it has its name, and it is renamed and
 //! removed by its handle. So nobody opens it before it is in place, and no other file is taken for
@@ -30,15 +30,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileTimesExt, FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use win_security::{
     Identity, Over, Security, compress, create_new, discard, give_access, has_no_security,
-    identity, is_not_supported, is_on_fat, rename, security, set_attributes, streams,
+    identity, is_not_supported, is_on_fat, is_on_udf, rename, security, set_attributes, streams,
     tells_of_hidden_entries,
 };
 
-use super::{changed, create_free, not_kept};
+use super::{DENIED_TRIES, changed, create_free, not_kept};
 
 const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
 const FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -68,6 +68,8 @@ pub struct Folder {
     _held: Vec<File>,
     /// Whether a file of DIR that shows no list for audit entries is known to have none.
     is_told: Cell<bool>,
+    /// How many times the file that finds that out was denied.
+    denials: Cell<u32>,
 }
 
 /// The regular file that is replaced.
@@ -116,6 +118,7 @@ impl Folder {
             _guard: guard,
             _held: held,
             is_told: Cell::new(false),
+            denials: Cell::new(0),
         })
     }
 
@@ -223,10 +226,18 @@ impl Folder {
         #[cfg(test)]
         let told = tests::tell_if_asked(told, &asked);
         let reason = match told {
-            Err(error) if is_denied(&error) && discard_denied(&asked) => format!(" ({error})"),
-            // As for the temporary file, another name is tried, and a folder that denies each is told so.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists || is_denied(&error) => {
-                return Err(error);
+            // As for the temporary file, another name is tried.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+            Err(error) if is_denied(&error) => {
+                if !discard_denied(&asked) {
+                    self.denials.set(self.denials.get() + 1);
+                    if self.denials.get() < DENIED_TRIES {
+                        return Err(error);
+                    }
+                    // A folder can deny each file that is to have a descriptor, which has a message of its own.
+                    discard(&create_temporary(temporary, old.security.as_ref(), 0)?)?;
+                }
+                format!(" ({error})")
             }
             Err(error) => format!(" ({error})"),
             Ok(is_told) => {
@@ -234,13 +245,13 @@ impl Folder {
                 String::new()
             }
         };
-        if self.is_told.get() || is_on_fat(&old.held) {
+        if self.is_told.get() || has_no_list(&self.path, &old.held) {
             self.is_told.set(true);
             return Ok(());
         }
         Err(io::Error::other(format!(
             "this folder doesn't tell whether the old one has audit entries{reason}, as a Samba server \
-             doesn't, and a new file can't keep them, so the old one stays. Extract into another folder"
+             and some other file systems don't, and a new file can't keep them, so the old one stays. Extract into another folder"
         )))
     }
 
@@ -329,6 +340,32 @@ fn discard_denied(path: &Path) -> bool {
         let _ = options.create(true).open(path);
     }
     was_left
+}
+
+/// Whether the file system of a file has no lists, as FAT, exFAT or UDF. On a share the server would answer
+/// for UDF, so it isn't asked there.
+fn has_no_list(folder: &Path, file: &File) -> bool {
+    let is_udf = || {
+        let answer = is_on_udf(file);
+        #[cfg(test)]
+        let answer = answer || tests::UDF.get();
+        answer
+    };
+    is_on_fat(file) || is_local(folder) && is_udf()
+}
+
+/// Whether a path without links is on a volume of this machine. Windows gives the one of a share as
+/// `\\?\UNC\`, also when it has a letter, whatever its server says.
+fn is_local(path: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    match prefix.kind() {
+        Prefix::VerbatimDisk(_) => true,
+        // One without a letter.
+        Prefix::Verbatim(name) => name.to_string_lossy().starts_with("Volume{"),
+        _ => false,
+    }
 }
 
 /// Whether this is the answer of Windows itself, and not a refusal of the tool.
@@ -656,6 +693,10 @@ mod tests {
         static ASKED: Cell<u32> = const { Cell::new(0) };
         /// Whether the file that asks is there although its creation was denied.
         static LEFT: Cell<bool> = const { Cell::new(false) };
+        /// Whether the file system answers as UDF.
+        pub(super) static UDF: Cell<bool> = const { Cell::new(false) };
+        /// Whether only the next question gets that answer.
+        static ONCE: Cell<bool> = const { Cell::new(false) };
         /// The call that is to fail once in this test, and with which error.
         static FAILURE: Cell<Option<(&'static str, i32)>> = const { Cell::new(None) };
     }
@@ -685,7 +726,8 @@ mod tests {
         if LEFT.get() {
             fs::write(path, "").unwrap();
         }
-        match TOLD.get() {
+        let asked_for = if ONCE.get() { TOLD.take() } else { TOLD.get() };
+        match asked_for {
             Some(told) => told.map_err(io::Error::from_raw_os_error),
             None => told,
         }
@@ -1548,6 +1590,36 @@ mod tests {
         assert_eq!(left.len(), olds.len() + 3, "{left:?}");
     }
 
+    #[test]
+    fn the_path_of_a_share_is_not_local() {
+        assert!(is_local(Path::new(r"\\?\C:\out")));
+        let volume = r"\\?\Volume{7e7c2b2a-0000-0000-0000-100000000000}\out";
+        assert!(is_local(Path::new(volume)));
+        for path in [
+            r"\\?\UNC\server\share",
+            r"\\?\UNC\C:\share",
+            r"\\server\share",
+            r"out",
+        ] {
+            assert!(!is_local(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn udf_is_only_believed_on_a_volume_of_this_machine() {
+        let scratch = Scratch::new("udf");
+        let file = File::open(scratch.old("name")).unwrap();
+        let (local, share) = (Path::new(r"\\?\C:\out"), Path::new(r"\\?\UNC\server\share"));
+        assert!(!has_no_list(local, &file));
+        UDF.set(true);
+        assert!(has_no_list(local, &file));
+        assert!(!has_no_list(share, &file));
+        drop(file);
+        TOLD.set(Some(Ok(false)));
+        scratch.publish("name", "new").unwrap();
+        assert_eq!(text_of(&scratch.out.join("name")), "new");
+    }
+
     /// As on a Samba server, which shows no list whatever the file has.
     #[test]
     fn a_file_is_not_replaced_where_a_hidden_list_would_not_show() {
@@ -1558,6 +1630,7 @@ mod tests {
             (Ok(false), "", false),
             (Err(1314), " (", false),
             (denied, " (", true),
+            (denied, " (", false),
         ] {
             TOLD.set(Some(told));
             LEFT.set(is_left);
@@ -1578,10 +1651,29 @@ mod tests {
             fs::remove_file(scratch.out.join("new")).unwrap();
         }
         // It is denied as the temporary file is, by a folder that takes no descriptor.
-        LEFT.set(false);
         TOLD.set(Some(denied));
+        DENIALS.set(1);
         assert_not_created(&error(scratch.publish("name", "new")));
         assert_eq!(names(&scratch.out), ["name"]);
+        // Nor is a file without a descriptor, which a server can say of each.
+        TOLD.set(Some(Ok(false)));
+        let output = Output::open(&scratch.out).unwrap();
+        let input = &scratch.input;
+        let mut old = output.system.existing("name", input).unwrap().unwrap();
+        old.security = None;
+        let message = error(output.system.create("part", Some(&old)).map(drop));
+        assert!(message.starts_with("this folder doesn't tell"), "{message}");
+        drop((old, output));
+        assert_eq!(names(&scratch.out), ["name"]);
+        // A name that is taken or denied for a while is no answer.
+        for code in [80, ERROR_ACCESS_DENIED] {
+            TOLD.set(Some(Err(code)));
+            ONCE.set(true);
+            scratch.publish("name", "new").unwrap();
+            assert_eq!(text_of(&path), "new");
+            assert_eq!(names(&scratch.out), ["name"]);
+        }
+        ONCE.set(false);
         // Windows itself tells, and is asked once for a folder.
         TOLD.set(None);
         ASKED.set(0);

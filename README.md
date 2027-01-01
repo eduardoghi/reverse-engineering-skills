@@ -581,8 +581,15 @@ over, not even by who wrote them:
 A Samba server keeps the list and doesn't tell who can't read it that it is there. So where a file shows no
 list, `extract` first makes an empty file in the folder with an integrity label, once, and looks at whether its
 list shows. Where it doesn't, every replacement is refused, also of a file without audit entries, with a
-message that says that the folder doesn't tell. Files that aren't there yet are still written. FAT and exFAT
-have no such list, so files are replaced there.
+message that says that the folder doesn't tell. Files that aren't there yet are still written. FAT, exFAT and
+UDF have no such list, so files are replaced there, but UDF is only believed on a volume of this machine, since
+on a share it is the server that answers.
+
+A security descriptor has a single list for the label and the audit entries
+([MS-DTYP, 2.4.6](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/7d4dac05-9cef-4563-a058-f108abecce1d)).
+So a folder that shows the list of the label is taken to show the one of audit entries too. NTFS, ReFS and the
+shares of Windows do. A server that kept the two apart and only showed the first would be wrongly believed, and
+none is known.
 
 On Linux and macOS, every replacement is refused in the same way on a mount that doesn't show what a file has,
 since its owner, DACL, audit entries or attributes would be lost without a sign of it. New files are written
