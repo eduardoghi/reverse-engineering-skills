@@ -28,7 +28,11 @@ fn kept_at(at: i32, routine: &[u8]) -> (&'static str, Vec<&'static str>) {
         BY_EDX,
         places::LEAVE,
     ]);
-    let seen = made.answer(start + 9 + 6 + 5 + 5 + 6 + 2);
+    let site = start + 9 + 6 + 5 + 5 + 6 + 2;
+    let seen = made.answer(site);
+    let text = written(&made.app.package.build(), &[site], false);
+    let is_told = text.contains("may have left another value in the frame");
+    assert_eq!(is_told, seen.level == "candidate", "{text}");
     (seen.level, seen.missing)
 }
 
@@ -89,11 +93,11 @@ fn a_write_past_the_frame_of_the_routine_is_in_the_one_of_its_caller() {
     assert_eq!(own(0x100), lost());
 }
 
-/// `mov [eax+ecx*scale-4], edx; ret`, by what EDX gives ECX, where EDX has the table of the object.
+/// `mov [eax+ecx*scale+disp], edx; ret`, by what EDX gives ECX, where EDX has the table of the object.
 #[test]
 fn a_write_may_leave_a_part_of_the_table() {
-    let over = |index: &[u8], scale: u8| {
-        let code = [index, &[0x89, 0x54, scale << 6 | 0x08, 0xfc, 0xc3]].concat();
+    let over = |index: &[u8], scale: u8, disp: i8| {
+        let code = [index, &[0x89, 0x54, scale << 6 | 0x08, disp as u8, 0xc3]].concat();
         let kind = Kind {
             create: Some(code.leak()),
             ..Kind::default()
@@ -113,9 +117,10 @@ fn a_write_may_leave_a_part_of_the_table() {
     };
     // movzx ecx, cl; and ecx, 3Fh; and the same and then shl ecx, 2
     let (byte, few): (&[u8], &[u8]) = (&[0x0f, 0xb6, 0xc9], &[0x83, 0xe1, 0x3f]);
-    assert_eq!(over(byte, 0), lost());
-    assert_eq!(over(few, 0), lost());
-    assert_eq!(over(byte, 2), KEPT);
+    assert_eq!(over(byte, 0, -4), lost());
+    assert_eq!(over(few, 0, -4), lost());
+    assert_eq!(over(byte, 2, -4), KEPT);
+    assert_eq!(over(byte, 2, -2), lost());
     // The function itself, with mov edx, table; mov [eax+ecx*scale-4], edx
     let own = |scale: u8| {
         let first = |cells: &Cells| {

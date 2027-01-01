@@ -209,12 +209,20 @@ fn what_is_refused_is_not_read_for_a_caller() {
 /// A method whose object is at `[ebp-8]`. It gives the address of `[ebp-10h]` to a callee, and its
 /// `finally` clears the string at `[ebp-place]`.
 fn clearing(place: i8) -> Shapes {
+    clearing_after(place, None)
+}
+
+/// The same, where the callee is `routine` when it is known.
+fn clearing_after(place: i8, routine: Option<&'static [u8]>) -> Shapes {
     let kind = Kind {
         cleans: true,
+        create: routine,
         ..Kind::default()
     };
     shapes(kind, |cells| {
-        let [handler, end] = [0x3a, 0x41].map(|at| cells.start + at);
+        // A call of a known routine is three bytes longer.
+        let more = if routine.is_some() { 3 } else { 0 };
+        let [handler, end] = [0x3a, 0x41].map(|at| cells.start + at + more);
         let place = match place {
             8 => &[0x8d, 0x45, 0xf8][..],
             12 => &[0x8d, 0x45, 0xf4],
@@ -230,7 +238,10 @@ fn clearing(place: i8) -> Shapes {
             Bytes(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]),
             // lea edx, [ebp-10h]
             Bytes(&[0x8d, 0x55, 0xf0]),
-            UNKNOWN_CALL,
+            match routine {
+                Some(_) => Call(cells.create),
+                None => UNKNOWN_CALL,
+            },
             TAKE,
             TABLE,
             BY_EDX,
@@ -299,6 +310,25 @@ fn an_object_past_a_variable_that_the_function_clears_keeps_its_class() {
     );
     let texts = [&[][..], &[name]].map(|names| run(&made, &refusing(names)).0);
     assert_eq!(texts[0], texts[1]);
+}
+
+/// How far a routine gets past the address that it receives is what is supposed of whoever has it, also
+/// when its writes do not say where they end.
+#[test]
+fn a_write_with_no_known_end_stays_in_the_block_that_was_given() {
+    let _direct = crate::vcall::Direct::new();
+    // mov dword [edx+ecx*4], 5; ret, and the same after movzx ecx, cl
+    let any: &[u8] = &[0xc7, 0x04, 0x8a, 5, 0, 0, 0, 0xc3];
+    let byte: &[u8] = &[0x0f, 0xb6, 0xc9, 0xc7, 0x04, 0x8a, 5, 0, 0, 0, 0xc3];
+    for routine in [any, byte] {
+        let level = |place| {
+            let made = clearing_after(place, Some(routine));
+            let seen = made.answer(&VcallOptions::default());
+            (seen.level, seen.assumed.contains(&"cleanup-bounds"))
+        };
+        assert_eq!(level(12), ("conditional", true), "{routine:x?}");
+        assert_eq!(level(20), ("candidate", false), "{routine:x?}");
+    }
 }
 
 /// What is in a place is read when every site has its answer. A quota that ends there leaves each

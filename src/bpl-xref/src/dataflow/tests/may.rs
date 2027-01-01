@@ -147,6 +147,17 @@ fn an_index_says_what_it_leaves_and_how_far() {
     assert_eq!(put(&[byte], &by_4), (Extent::Past, EDX_THERE));
     assert_eq!(put(&[], &by_2), (Extent::Anywhere, Put::Made));
     assert_eq!(put(&[], &by_4), (Extent::Anywhere, EDX_THERE));
+    // mov ecx, 4; test esi, esi; je over mov ecx, number
+    let one_of = |number: u8| {
+        let first: &[&[u8]] = &[&[0xb9, 4, 0, 0, 0], &[0x85, 0xf6], &[0x74, 5]];
+        let other = [0xb9, number, 0, 0, 0];
+        let succs: Succs<'_> = &[&[(1, false), (2, false)], &[(2, false)], &[]];
+        let list = listed(&[first, &[&other], &[&by_1, RET]], succs);
+        let values = told(&list.0).into_iter();
+        values.map(|one| (one.3, one.4)).collect::<Vec<_>>()
+    };
+    assert_eq!(one_of(12), [(Extent::Bytes(12), EDX_THERE)]);
+    assert_eq!(one_of(13), [(Extent::Bytes(13), Put::Made)]);
 }
 
 /// A write by an index in the frame of the routine is of its caller when it may get there.
@@ -160,6 +171,8 @@ fn an_index_in_the_routine_may_get_to_its_caller() {
     assert_eq!(from(-0x1fc), []);
     let past = (Base::Frame, None, -0x1f8, Extent::Past, EDX_THERE, false);
     assert_eq!(from(-0x1f8), [past]);
+    // mov [esp+ecx*4-1F8h], edx, when nothing is known of the index
+    assert_eq!(line(&[&[0x89, 0x94, 0x8c, 8, 0xfe, 0xff, 0xff]]), []);
 }
 
 /// The frame of the routine is not of who calls it, and a place of the image is only when it is known.
@@ -307,6 +320,13 @@ fn a_write_anywhere_leaves_no_other_one_certain() {
     // mov [ecx+edx*4], edx or mov [eax+edx*4], edx, and mov dword [eax], 5
     for (any, always) in [([0x89, 0x14, 0x91], true), ([0x89, 0x14, 0x90], false)] {
         let list = line(&[&any, NUMBER]);
+        let found = list.iter().find(|one| one.4 == Put::Number(5));
+        assert_eq!(found.map(|one| one.5), Some(always), "{list:?}");
+    }
+    // movzx ecx, cl; mov [eax+ecx*4-100h], edx, which goes on over it, and one that starts after it
+    for (from, always) in [(-0x100i32, false), (4, true)] {
+        let past = [&[0x89, 0x94, 0x88][..], &from.to_le_bytes()].concat();
+        let list = line(&[&[0x0f, 0xb6, 0xc9], &past, NUMBER]);
         let found = list.iter().find(|one| one.4 == Put::Number(5));
         assert_eq!(found.map(|one| one.5), Some(always), "{list:?}");
     }
