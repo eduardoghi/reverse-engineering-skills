@@ -326,8 +326,8 @@ class WindowsRules(unittest.TestCase):
 
     def test_list_to_create_with_where_changing_it_is_denied_only_adds_that_for_one(self):
         old = hsp.parse_security(self.sample())
-        asked = hsp.letting_change_access(old, ADMINISTRATORS_SID)
-        self.assertEqual(asked.access, (ace(0, 0, 0x40000, ADMINISTRATORS_SID), *old.access))
+        asked = hsp.letting_change_access(old)
+        self.assertEqual(asked.access, (ace(0, 0, 0x40000, old.owner), *old.access))
         self.assertEqual(asked._replace(access=old.access), old)
 
     def test_access_list_is_given_alone_and_as_it_is(self):
@@ -377,7 +377,7 @@ class WindowsRules(unittest.TestCase):
         self.assertEqual([one.auditable for one in (none, null, hidden, labeled)], [False, False, True, True])
         self.assertTrue(hsp.is_same_security(none, null))
         self.assertFalse(hsp.is_same_security(none, hidden))
-        self.assertIn("can't keep the audit entries of the old one", str(hsp.may_be_audited("b.bin", hidden)))
+        self.assertIn("has a SACL whose entries Windows doesn't show", str(hsp.may_be_audited("b.bin", hidden)))
         self.assertIn("whether it has audit entries too", str(hsp.may_be_audited("b.bin", labeled)))
         # The folder can have the new file audited when the old one isn't.
         self.assertTrue(hsp.is_same_access(none, hidden) and hsp.is_same_access(hidden, none))
@@ -1257,7 +1257,7 @@ if os.name == "nt":
                     self.assertIn("(AU;", before)
                     result = self.extract()
                     self.assert_refused(result)
-                    self.assertIn("has an integrity label" if low in changes else "keep the audit entries", result[2])
+                    self.assertIn("has an integrity label" if low in changes else "has a SACL whose entries", result[2])
                     self.assertEqual(self.file.read_bytes(), OLD)
                     self.assertEqual(self.audited(self.file), before)
                     self.assert_no_leftover()
@@ -1476,60 +1476,54 @@ if os.name == "nt":
                     self.assertEqual(self.file.read_bytes(), OLD)
                     self.assert_no_leftover()
 
-        def test_file_that_gets_the_list_of_the_folder_is_never_given_another(self):
-            """Who the folder lets change the lists of its files could otherwise have opened the new one before."""
-            api, asked, denials = hsp.windows_api(), [], []
-            plain = hsp.GENERIC_READ | hsp.GENERIC_WRITE | hsp.DELETE
+        def test_every_file_for_the_place_of_an_old_one_has_its_list_from_its_creation(self):
+            """Who the folder lets change the lists of its files could otherwise open the new one before it gets its
+            own."""
+            api, born, denials = hsp.windows_api(), [], []
 
-            def create(path, access, share, security, *rest):
-                if path.endswith(".part"):
-                    asked.append((bool(security), access))
-                    if security and denials:
-                        denials.pop()
-                        ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
-                        return hsp.INVALID_HANDLE
-                return api.CreateFileW(path, access, share, security, *rest)
+            def create(path, access, share, security, disposition, *rest):
+                if disposition != hsp.CREATE_NEW:
+                    return api.CreateFileW(path, access, share, security, disposition, *rest)
+                if denials:
+                    born.append("denied with a descriptor" if security else "denied without one")
+                    denials.pop()
+                    ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
+                    return hsp.INVALID_HANDLE
+                made = api.CreateFileW(path, access, share, security, disposition, *rest)
+                if made != hsp.INVALID_HANDLE:
+                    born.append(self.security(path).access)
+                return made
 
-            # Always denied, as in a folder that denies the files in it the change of their list, which here gives the
-            # list of the old file.
-            described = (True, plain | hsp.WRITE_DAC)
-            denials[:] = [True] * 2
-            self.file.write_bytes(OLD)
-            before = self.security(self.file)
-            with self.calls(CreateFileW=create):
-                code, _, err = self.inside()
-            self.assertEqual(code, 0, err)
-            self.assertEqual(asked, [described, (False, plain)])
-            self.assertEqual(self.file.read_bytes(), NEW)
-            self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+            def extract(denied):
+                born.clear()
+                denials[:] = [True] * denied
+                with self.calls(CreateFileW=create), mock.patch.object(hsp, "write_all", wraps=hsp.write_all) as write:
+                    return self.inside(), write.call_count
 
-            # And where it gives another one.
-            asked.clear()
-            denials[:] = [True] * 2
-            self.file.write_bytes(OLD)
-            self.command("icacls", str(self.file), "/grant", "*S-1-1-0:(R)")
-            before = self.security(self.file)
-            with self.calls(CreateFileW=create), mock.patch.object(hsp, "write_all") as write_all:
-                result = self.inside()
-            self.assert_refused(result)
-            self.assertIn("keep the access list of the old one", result[2])
-            write_all.assert_not_called()
-            # The one in the middle takes nothing from the old file, and only tells who the owner is.
-            self.assertEqual(asked, [described, (False, plain), (False, plain), described, (False, plain)])
-            self.assertEqual(self.file.read_bytes(), OLD)
-            self.assertTrue(hsp.is_same_security(self.security(self.file), before))
-            self.assert_no_leftover()
-
-            # Denied once, as for a name whose file was just being removed. The file with the list of the folder is
-            # dropped for another one, which has the list of the old file from its creation.
-            asked.clear()
-            denials[:] = [True]
-            with self.calls(CreateFileW=create):
-                code, _, err = self.inside()
-            self.assertEqual(code, 0, err)
-            self.assertEqual(asked, [described, (False, plain), (False, plain), described])
-            self.assertEqual(self.file.read_bytes(), NEW)
-            self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+            # One that the folder gives its list, and one with another.
+            for name, *change in (("of the folder",), ("its own", "/grant", "*S-1-1-0:(R)")):
+                with self.subTest(name):
+                    self.fresh()
+                    if change:
+                        self.command("icacls", str(self.file), *change)
+                    before = self.security(self.file)
+                    # The file can have an entry twice, as its own and from the folder, and Windows keeps one of them.
+                    entries = tuple(dict.fromkeys(hsp.own_entries(before.access)))
+                    for denied in (0, 2):  # the second as for a name whose file was just being removed
+                        (code, _, err), written = extract(denied)
+                        self.assertEqual((code, written), (0, 1), err)
+                        self.assertEqual(born, ["denied with a descriptor"] * denied + [entries])
+                        self.assertEqual(self.file.read_bytes(), NEW)
+                        self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+                        self.file.write_bytes(OLD)
+                    result, written = extract(hsp.DENIED_TRIES)
+                    self.assert_refused(result)
+                    self.assertIn("denies a new file with the owner and the access list of the old one", result[2])
+                    self.assertIn("so the old one stays. Extract into another folder", result[2])
+                    self.assertEqual((born, written), (["denied with a descriptor"] * hsp.DENIED_TRIES, 0))
+                    self.assertEqual(self.file.read_bytes(), OLD)
+                    self.assertTrue(hsp.is_same_security(self.security(self.file), before))
+                    self.assert_no_leftover()
 
         def test_name_of_a_removed_file_that_is_still_open_is_passed_over(self):
             api = hsp.windows_api()
@@ -1963,10 +1957,13 @@ if os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
         """extract on volumes in virtual disks. They change the machine, so they only run on one of GitHub, which is gone
         after the run. These run the tool."""
 
-        def diskpart(self, *lines):
+        def script(self, *lines):
             script = self.base / "diskpart.txt"
             script.write_text("\n".join(lines) + "\n")
-            self.command("diskpart", "/s", str(script))
+            return "diskpart", "/s", str(script)
+
+        def diskpart(self, *lines):
+            self.command(*self.script(*lines))
 
         @contextlib.contextmanager
         def volume(self, kind):
@@ -1981,7 +1978,9 @@ if os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
                 folder.mkdir()
                 yield folder
             finally:
-                self.diskpart(f'select vdisk file="{disk}"', "detach vdisk")
+                # diskpart can crash as it ends, with the disk already detached, so its status isn't looked at here.
+                subprocess.run(self.script(f'select vdisk file="{disk}"', "detach vdisk"), capture_output=True)
+                self.assertNotIn(f"{letter}:\\", os.listdrives())
 
         def test_fat_and_exfat_get_new_files_and_keep_what_they_hold_of_a_replaced_one(self):
             for kind in ("fat32", "exfat"):

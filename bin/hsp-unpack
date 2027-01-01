@@ -2210,11 +2210,11 @@ def descriptor_to_create(security):
     return security_bytes(control, security.owner, security.group, labels, access)
 
 
-def letting_change_access(security, sid):
-    """security with one more entry before the others, which lets sid change the DACL and nothing else. A file is created
+def letting_change_access(security):
+    """security with one more entry before the others, which lets its owner change the DACL and nothing else. A file is created
     with it where the DACL of security denies that. The other entries stay, so that whoever creates the file is let write
     it, without which NTFS lets others read a file however it is shared."""
-    entry = struct.pack("<BBHI", 0, 0, 8 + len(sid), WRITE_DAC) + sid
+    entry = struct.pack("<BBHI", 0, 0, 8 + len(security.owner), WRITE_DAC) + security.owner
     return security._replace(access=(entry, *security.access))
 
 
@@ -2261,11 +2261,21 @@ def given_another(path, what):
     return not_kept(path, what, OSError(0, "Windows gave it another"))
 
 
+def not_created(path, error):
+    """The refusal where Windows denies a file that is like the old one from its creation. It is the same for a folder
+    that takes no new file and for one with an entry for OWNER RIGHTS that keeps owners from changing the DACL of their
+    files. Windows takes no descriptor for a new file there, whatever it says."""
+    return HspError(f"{escape(path)}: Windows denies a new file with the owner and the access list of the old one in this "
+                    f"folder ({error.strerror}), so the old one stays. Extract into another folder")
+
+
 def may_be_audited(path, security):
-    """The refusal of a file whose SACL can have audit entries. A list that looks empty has them, but for one without any
-    that ReFS can keep, and nothing tells of one with a label."""
+    """The refusal of a file whose SACL can have audit entries. A list that looks empty has entries that aren't shown, but
+    for one without any that ReFS can keep, and nothing tells of audit entries beside a label."""
     if not security.labels:
-        return not_kept(path, "audit entries", OSError(0, "reading them takes a privilege"))
+        return HspError(f"{escape(path)}: the old one has a SACL whose entries Windows doesn't show without a privilege, "
+                        "such as audit entries, an access filter or a process trust label, and a new file can't keep them, "
+                        "so the old one stays")
     return HspError(f"{escape(path)}: the old one has an integrity label, a resource attribute or a central policy, and then "
                     "Windows doesn't tell without a privilege whether it has audit entries too, which a new file can't "
                     "keep, so the old one stays")
@@ -2500,35 +2510,29 @@ class WindowsOutputFolder:
     @contextlib.contextmanager
     def _temporary(self, shown, security=None, attributes=0):
         """An empty file of the folder under a name that nothing has, which nobody else can open. With security, it has
-        that owner and access from its creation, or has what the folder gives where Windows takes no descriptor. That
-        one can't be given another list, since who the folder lets change the list could have opened it before, so
-        _prepare refuses it unless it has the right one already. It is removed at the end, by its handle, unless _rename
-        gave it a name."""
+        that owner and access from its creation, and isn't made where Windows denies that. With what the folder gives,
+        someone that the folder lets change lists could open it before it gets the list of the old one. It is removed at
+        the end, by its handle, unless _rename gave it a name."""
         ctypes = self.ctypes
 
         class SecurityAttributes(ctypes.Structure):
             _fields_ = [("length", ctypes.c_uint32), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
 
-        access = GENERIC_READ | GENERIC_WRITE | DELETE
+        access, given = GENERIC_READ | GENERIC_WRITE | DELETE, None
         if security:
+            access |= WRITE_DAC
             words = self._words(descriptor_to_create(security))
-            given = SecurityAttributes(ctypes.sizeof(SecurityAttributes), ctypes.addressof(words), 0)
+            attributes_of_security = SecurityAttributes(ctypes.sizeof(SecurityAttributes), ctypes.addressof(words), 0)
+            given = ctypes.byref(attributes_of_security)
         new = SimpleNamespace(path=None, descriptor=None, renamed=[])
         denied = 0
         with self._opened() as opened:
             try:
                 for _ in range(TEMPORARY_TRIES):
                     new.path = self.root + TEMPORARY_NAME.format(os.getpid(), next(self.numbers), "part")
-                    how = dict(share=SHARE_NONE, flags=attributes | FLAG_OPEN_REPARSE_POINT, disposition=CREATE_NEW)
-                    code = ERROR_ACCESS_DENIED
-                    if security:
-                        new.descriptor, code = self._try_open(opened, new.path, access | WRITE_DAC,
-                                                              security=ctypes.byref(given), **how)
-                    if code == ERROR_ACCESS_DENIED:
-                        # Without a descriptor, as for a new file, or where the one with it was denied, as in a folder
-                        # that denies the files in it the change of their list, or for a name whose file was just being
-                        # removed. The handle of this one has no WRITE_DAC, so nothing here can change its list.
-                        new.descriptor, code = self._try_open(opened, new.path, access, **how)
+                    new.descriptor, code = self._try_open(opened, new.path, access, security=given, share=SHARE_NONE,
+                                                          flags=attributes | FLAG_OPEN_REPARSE_POINT,
+                                                          disposition=CREATE_NEW)
                     if not code:
                         break
                     if code == ERROR_INVALID_OWNER:  # the owner of the old file
@@ -2538,6 +2542,8 @@ class WindowsOutputFolder:
                     denied += code == ERROR_ACCESS_DENIED
                     if code == ERROR_ACCESS_DENIED and denied < DENIED_TRIES:
                         continue  # the name can be of a file that was removed and is still open somewhere
+                    if code == ERROR_ACCESS_DENIED and security:
+                        raise not_created(shown, self.ctypes.WinError(code))
                     if code not in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
                         raise self._error(new.path, code)
                 else:
@@ -2627,11 +2633,9 @@ class WindowsOutputFolder:
                 yield new
                 return
         # Windows left WRITE_DAC out of the handle, as it does where the DACL of the old one denies it. So another file
-        # is created, which in addition lets who extracts change the DACL, until it gets the one of the old file. The
-        # owner of a file that takes nothing from the old one tells who that is.
-        with self._temporary(shown) as other:
-            own = self._security(other.descriptor, shown).owner
-        with self._temporary(shown, letting_change_access(security, own), attributes & KEPT_ATTRIBUTES) as new:
+        # is created, which in addition lets the owner change the DACL, until it gets the one of the old file. Windows
+        # only gives it an owner that who extracts is or stands for.
+        with self._temporary(shown, letting_change_access(security), attributes & KEPT_ATTRIBUTES) as new:
             if not self._prepare(new.descriptor, security, attributes, shown):
                 raise not_kept(shown, "access list", self.ctypes.WinError(ERROR_ACCESS_DENIED))
             yield new
@@ -2641,9 +2645,7 @@ class WindowsOutputFolder:
         without the rest, when its handle isn't let give it the DACL of the old one."""
         if security:
             try:
-                # A file that was created without a descriptor can have the list already, and no WRITE_DAC.
-                if not is_same_access(self._security(new, shown), security):
-                    self._give_access(new, security, shown)
+                self._give_access(new, security, shown)
             except OSError as error:
                 if getattr(error, "winerror", None) == ERROR_ACCESS_DENIED and security.access is not None:
                     return False
@@ -2853,20 +2855,24 @@ compressed attributes, named streams and creation time, or isn't replaced. The n
 written to a file that has the owner and DACL of the old one from the start and that nobody else can
 open until it is in place. Windows only lets a file belong to who extracts or to a group that can
 own files, as an elevated administrator has, so a file of someone else is refused even when it can
-be written to, and so is a file of Administrators without elevation. A file with a SACL is refused,
-since its audit entries can't be read without a privilege. That is also one with an integrity label,
-as in AppData\\LocalLow and each that a process of low integrity made, and one with the audit
-entries that the folder gives. The SACL is seen on NTFS, on ReFS and on a share of Windows, while a
-Samba server doesn't show it, so there the audit entries are lost and not told. Deleting such a
-file lets extract write it, but the new one only gets what the folder gives, which can open a
-restricted file to others, and the owner, DACL and named streams of the old one are gone. The
-extended attributes of NTFS, the object identifier, the short name and attributes such as archive,
-temporary, offline and pinned aren't kept or can change, and none of this is told. An owner, a
-SACL or content of the old file that changes right as it is replaced is told with status 2, and
-so is an old file that can't be read again then. The new file is in place in both. FAT, exFAT,
-some network folders and others don't replace a file that is open, so there the old file is
-looked at for the last time right before it is closed, and a change between that and the
-replacement is lost and not told. In a folder that Windows encrypts, a file that isn't
+be written to, and so is a file of Administrators without elevation. So is a file in a folder whose
+entry for OWNER RIGHTS keeps users from changing the DACL of their own files, as can be set on a
+share, since Windows doesn't let a new one have that DACL from the start. Where the DACL of the old
+file denies its change to the owner too, the empty new file first lets its owner, or every member of
+it when it is a group, change the DACL for an instant, and who opens it then can still do that
+later. A file with a SACL is refused, since its entries, such as audit entries, can't be read
+without a privilege. That is also one with an integrity label, as in AppData\\LocalLow and each that
+a process of low integrity made, and one with the audit entries that the folder gives. The SACL is
+seen on NTFS, on ReFS and on a share of Windows, while a Samba server doesn't show it, so there the
+audit entries are lost and not told. Deleting such a file lets extract write it, but the new one
+only gets what the folder gives, which can open a restricted file to others, and the owner, DACL and
+named streams of the old one are gone. The extended attributes of NTFS, the object identifier, the
+short name and attributes such as archive, temporary, offline and pinned aren't kept or can change,
+and none of this is told. An owner, a SACL or content of the old file that changes right as it is
+replaced is told with status 2, and so is an old file that can't be read again then. The new file is
+in place in both. FAT, exFAT, some network folders and others don't replace a file that is open, so
+there the old file is looked at for the last time right before it is closed, and a change between
+that and the replacement is lost and not told. In a folder that Windows encrypts, a file that isn't
 encrypted is refused, since the new one would be.
 
 Nothing is written through a link, a junction, a pipe, a socket, a device or a folder that has

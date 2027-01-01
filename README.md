@@ -561,9 +561,11 @@ else can open until it is in place, so who can't read the old file can't read th
 file belong to who extracts or to a group that can own files, as an elevated administrator has, so a file of
 someone else is refused even when it can be written to, and so is one of `Administrators` without elevation. A
 file that Windows encrypts (EFS) is refused too, since the new content would be on the disk in clear. So is a
-file that isn't encrypted in a folder that is, since the new one would be born encrypted. The extended
-attributes of NTFS, the object identifier, the short name and attributes such as archive, temporary, offline
-and pinned aren't kept or can change, and none of this is told.
+file that isn't encrypted in a folder that is, since the new one would be born encrypted. Where a folder has
+an entry for `OWNER RIGHTS` that keeps users from changing the DACL of their own files, as can be set on a
+share, Windows doesn't let a new file have the DACL of the old one from its creation, so a file there is
+refused as well. The extended attributes of NTFS, the object identifier, the short name and attributes such as
+archive, temporary, offline and pinned aren't kept or can change, and none of this is told.
 
 A file that can have audit entries is refused as well, since reading them takes a privilege that `extract`
 doesn't ask for. On NTFS, on ReFS and on a share of Windows, a program without it still sees that a file has
@@ -627,8 +629,9 @@ names the file in its message:
   access after that.
 
 Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, OneDrive and
-network folders weren't tested, and neither was an extraction killed at the very instant of a replacement.
-FAT, exFAT and ReFS were tested only on virtual disks of Windows.
+folders of another machine weren't tested, and neither was an extraction killed at the very instant of a
+replacement. FAT, exFAT and ReFS were tested only on virtual disks of Windows, and a network folder only as a
+share that Windows opens on the same machine.
 
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't

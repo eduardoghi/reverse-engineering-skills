@@ -373,25 +373,21 @@ if os.name == "nt":
                     self.file.unlink()
 
         def test_list_that_denies_changing_it_is_kept(self):
-            def deny(path, rights="(WDAC)"):
-                self.command("icacls", str(path), "/deny", f"*S-1-1-0:{rights}")
+            def deny(path):
+                self.command("icacls", str(path), "/deny", "*S-1-1-0:(WDAC)")
 
-            # Of the file itself, of one that takes nothing from its folder, and of its folder, which gives it to each
-            # file and takes no descriptor for a new one. The list also has an entry for OWNER RIGHTS, without which the
-            # owner of a file can change its list whatever it denies.
-            for case in ("own", "protected", "of the folder"):
+            # Of the file itself, and of one that takes nothing from its folder. The list also has an entry for OWNER
+            # RIGHTS, without which the owner of a file can change its list whatever it denies.
+            for case in ("own", "protected"):
                 with self.subTest(case):
                     folder = self.base / case
                     folder.mkdir()
                     self.command("icacls", str(folder), "/grant", "*S-1-3-4:(OI)(CI)F")
-                    if case == "of the folder":
-                        deny(folder, "(OI)(CI)(WDAC)")
                     file = folder / "b.bin"
                     file.write_bytes(OLD)
                     if case == "protected":
                         self.command("icacls", str(file), "/inheritance:d")
-                    if case != "of the folder":
-                        deny(file)
+                    deny(file)
                     before = metadata(file)
                     self.assertRegex(before[0], r"\(D;[A-Z]*;WD;;;WD\)")  # everyone is denied WRITE_DAC
                     code, _, err = self.finish(self.start(target=folder))
@@ -400,34 +396,19 @@ if os.name == "nt":
                     self.assertEqual(metadata(file), before)
                     self.assert_no_leftover(folder)
 
-        def test_folder_that_denies_changing_lists_and_has_its_files_audited_takes_the_new_file(self):
-            # The new file gets the audit entries of the folder, which the old one lacks, and its list can't be changed.
-            self.audit(self.out, FOLDER_AUDIT)
-            self.command("icacls", str(self.out), "/grant", "*S-1-3-4:(OI)(CI)F")
+        def test_file_in_a_folder_that_keeps_owners_from_changing_lists_is_refused(self):
+            # Windows takes no descriptor for a new file there, and one without it isn't made, also when the folder would
+            # give it the list of the old one. A file that isn't there yet has nothing to keep.
+            self.command("icacls", str(self.out), "/grant", "*S-1-3-4:(OI)(CI)M")
             self.command("icacls", str(self.out), "/deny", "*S-1-1-0:(OI)(CI)(WDAC)")
-            self.file.write_bytes(OLD)
-            self.audit(self.file, "S:P")
-            self.assertNotIn("(AU;", self.audited(self.file))
-            self.assertFalse(self.security(self.file).auditable)
-            before = metadata(self.file)
             code, _, err = self.finish(self.start())
-            self.assertEqual(code, 0, err)
-            self.assertEqual(self.file.read_bytes(), NEW)
-            self.assertIn("(AU;ID", self.audited(self.file))
-            after = metadata(self.file)
-            self.assertEqual(after[0].partition("S:")[0], before[0].partition("S:")[0])
-            self.assertEqual(after[1:], before[1:])
-            self.assert_no_leftover()
-
-        def test_folder_that_denies_changing_lists_is_refused_when_it_gives_another_list(self):
-            # Windows takes no descriptor for a new file there, so it can only have what the folder gives.
+            self.assertEqual((code, self.file.read_bytes()), (0, NEW), err)
             self.file.write_bytes(OLD)
-            self.command("icacls", str(self.file), "/grant", "*S-1-5-32-545:(R)")
-            self.command("icacls", str(self.out), "/deny", "*S-1-1-0:(OI)(CI)(WDAC)")
             before = metadata(self.file)
             result = self.finish(self.start())
             self.assert_refused(result)
-            self.assertIn("keep the access list of the old one", result[2])
+            self.assertIn("a new file with the owner and the access list of the old one", result[2])
+            self.assertIn("so the old one stays. Extract into another folder", result[2])
             self.assertEqual(self.file.read_bytes(), OLD)
             self.assertEqual(metadata(self.file), before)
             self.assert_no_leftover()
@@ -960,6 +941,33 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     # With the list of the old one, only that the file is shared with nobody keeps the reader out.
                     self.assertEqual(later, [(SHARING_VIOLATION, DENIED, DENIED, DENIED)] * 2)
 
+        def test_own_file_in_a_folder_that_keeps_owners_from_changing_lists_is_refused(self):
+            """As on a share whose users get Modify and where an entry for OWNER RIGHTS gives no more to who creates a
+            file. Windows takes no descriptor for a new file there. The other two let the owner change the list."""
+            account = f"{self.other.name}:(OI)(CI)M"
+            for name, change, is_replaced in (("owners", ("/grant", "*S-1-3-4:(OI)(CI)M"), False),
+                                              ("owners with all", ("/grant", "*S-1-3-4:(OI)(CI)F"), True),
+                                              ("denied", ("/deny", "*S-1-1-0:(OI)(CI)(WDAC)"), True)):
+                with self.subTest(name):
+                    self.out = self.base / name
+                    self.out.mkdir()
+                    self.file = self.out / "b.bin"
+                    # The folder above has an entry for OWNER RIGHTS, which tempfile gives it.
+                    self.command("icacls", str(self.out), "/inheritance:r", "/grant:r", account,
+                                 f"{os.environ['USERNAME']}:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
+                    self.command("icacls", str(self.out), *change)
+                    result = self.extract_as_other([("b.bin", OLD)])
+                    self.assertEqual((result[0], self.file.read_bytes()), (0, OLD), result)
+                    before = metadata(self.file)
+                    result = self.extract_as_other([("b.bin", NEW)])
+                    self.assertEqual(result[0], 0 if is_replaced else 2, result)
+                    if not is_replaced:
+                        self.assertIn("a new file with the owner and the access list of the old one", result[2])
+                        self.assertIn("so the old one stays. Extract into another folder", result[2])
+                    self.assertEqual(self.file.read_bytes(), NEW if is_replaced else OLD)
+                    self.assertEqual(metadata(self.file), before)
+                    self.assert_no_leftover()
+
         def file_without_read_access(self, stream=False):
             """self.file as one of the other account, which may write and delete it, and not read it."""
             self.command("icacls", str(self.out), "/grant", f"{self.other.name}:(OI)(CI)M")
@@ -1024,7 +1032,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     before = metadata(self.file)
                     result = self.extract_as_other([("b.bin", NEW)])
                     self.assertEqual(result[0], 2, result)
-                    self.assertIn("WinError 5", result[2])
+                    self.assertIn("denied", result[2])
                     self.assertEqual(self.file.read_bytes(), OLD)
                     self.assertEqual(metadata(self.file), before)
                     self.assert_no_leftover()
