@@ -186,8 +186,6 @@ In PowerShell:
 python C:\path\to\reverse-engineering-skills\bin\go-inspect --help
 ```
 
-`bpl-xref` also has a `.cmd` wrapper in the same directory, which runs it by name once `bin\` is on `PATH`.
-
 In a new Codex session, type `$` to select a skill such as `reverse-engineering-skills:java-decompile`.
 
 ### go-inspect
@@ -307,9 +305,6 @@ bash C:\path\to\reverse-engineering-skills\bin\java-decompile app.jar
 The tools in Python need Python 3, and `java-decompile` needs Git Bash. cmd looks for `python` and `bash` in the
 current directory first, which can hold files under analysis, so run these from PowerShell, or from cmd with
 `NoDefaultCurrentDirectoryInExePath` set.
-
-Only `bpl-xref` has a `.cmd` wrapper, which runs it by name once `bin\` is on `PATH` and takes `python` from `PATH`
-only.
 
 On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
 used because symbolic links need administrator rights or Developer Mode:
