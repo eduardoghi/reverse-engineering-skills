@@ -534,6 +534,27 @@ fn an_address_kept_in_the_memory_comes_back() {
     assert_eq!(while_linked("8b4d08 8901"), (false, false));
 }
 
+/// `fs:[18h]` has the address of the block of the thread, whose first dword is `fs:[0]`.
+#[test]
+fn the_block_of_the_thread_links_a_record_too() {
+    // mov eax, fs:[18h]
+    let teb = "64a118000000";
+    let alone = |text: &str| changes(&[text], "90");
+    // mov [eax], ecx, without a record in the function
+    assert_eq!(alone(&format!("{teb} 8908")), (true, false));
+    assert_eq!(alone(&format!("{teb} 894804")), (false, false));
+    assert_eq!(alone(&format!("{teb} 894803")), (true, false));
+    assert_eq!(alone(&format!("{teb} 8948fc")), (false, false));
+    // mov eax, fs:[2ch]
+    assert_eq!(alone("64a12c000000 8908"), (false, false));
+    // mov ecx, 18h; mov eax, fs:[ecx]
+    assert_eq!(alone("b918000000 648b01 8908"), (true, false));
+    // mov eax, [eax], the record of fs:[0]; mov [eax+4], ecx
+    let by = |more: &str| while_linked(&format!("{teb} 8b00 {more}"));
+    assert_eq!(by("894804"), (true, false));
+    assert_eq!(by("89480c"), (false, false));
+}
+
 /// A pointer that a loop moves goes on in the direction that it moves in, and not in the other.
 #[test]
 fn a_loop_opens_only_the_end_that_moves() {

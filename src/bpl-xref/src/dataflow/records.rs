@@ -33,7 +33,7 @@ use super::domain::{EBP, ECX, EDI, ESP, Kind, OriginKind, Part, Value};
 use super::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::Hypothesis;
 use super::left::{self, Put, Received};
-use super::places::{self, By, Reach};
+use super::places::{self, By, Places, Reach};
 use super::shown::{self, Code, Known, Pay, Shown, changed, walk, writes};
 use super::solve::{Fixpoint, Marks, Meter, Program, Succ};
 use super::state::{State, spend};
@@ -250,7 +250,10 @@ pub(super) fn search(
         first.dedup_by_key(|&mut (site, _)| site);
     }
     let loads = first.capacity() * size_of::<(u32, i32)>();
-    let reaches = places::places(code, &records, &first, held + loads as u64, meter)?;
+    let Places {
+        writes: reaches,
+        links,
+    } = places::places(code, &records, &first, held + loads as u64, meter)?;
     if !first.is_empty() {
         let sites = first.iter().filter(|&&(_, at)| at == UNTOLD);
         untold.reserve_exact(sites.clone().count());
@@ -266,7 +269,8 @@ pub(super) fn search(
         below,
     } = shown::shown(code, &first, room, meter)?;
     let mut found = Found {
-        handler: None,
+        // `fs:[0]` gets another record, whichever is linked.
+        handler: links.then_some(HypothesisSet::EMPTY),
         frames: Vec::with_capacity(records.len()),
         below,
         registers,

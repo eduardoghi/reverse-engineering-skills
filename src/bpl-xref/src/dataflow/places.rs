@@ -14,12 +14,16 @@
 //! What the function puts in the memory is kept without its order, by the position or the variable
 //! that has it, and together for the rest.
 //!
+//! The block of the thread has its own address at `fs:[18h]`, and a write by that one goes to the
+//! same `fs:[0]` as one through the segment. No record is known by such a write, so it is told apart.
+//!
 //! # Cost
 //!
-//! Little for a function without a record, and for one where no block may write, or take ESP, to more
-//! than one place. In any other the blocks are paid for on each visit. A block is visited again when
-//! what it starts with grows, or when it reads the memory and what is there grew. What still grows
-//! after a few times loses its bounds, so neither goes on for long.
+//! Little for a function where no block may write, or take ESP, to more than one place, and for one
+//! without a record and without a read of `fs:[18h]`. In any other the blocks are paid for on each
+//! visit. A block is visited again when what it starts with grows, or when it reads the
+//! memory and what is there grew. What still grows after a few times loses its bounds, so neither
+//! goes on for long.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -36,7 +40,7 @@ use super::records::{END, Record, UNTOLD, repeats, stepped};
 use super::shown::{Code, Pay, walk, writes};
 use super::solve::{Marks, Meter, Program, is_astray};
 use super::state::{State, spend};
-use super::transfer::{self, BinOp, Mem, NO_REG, Op, Segment, Src, UnOp};
+use super::transfer::{self, BinOp, Mem, NO_REG, Op, Place, Segment, Src, UnOp};
 use crate::cfg::search_work;
 use crate::dataflow::Sets;
 use crate::locate::Exhaustion;
@@ -48,6 +52,8 @@ const STEADY: u8 = 2;
 const GROWTHS: u32 = 2;
 /// The lowest address that a program may have memory at.
 const LOWEST: i32 = 0x1_0000;
+/// Where the block of the thread keeps its own address.
+pub(super) const SELF: u32 = 0x18;
 
 /// The lowest and the highest of a number or of an offset. The ends of `i32` are open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,20 +153,26 @@ enum Held {
     Number(Span),
     /// An address of the frame, by its offset there, or any number.
     Frame(Span),
+    /// The same for an address of the block of the thread.
+    Thread(Span),
+    /// An address of either, anywhere.
+    Either,
 }
 
 impl Held {
-    fn of(number: Option<Span>, frame: Option<Span>) -> Self {
-        match frame {
-            Some(at) => Self::Frame(at),
-            None => number
+    fn of(number: Option<Span>, frame: Option<Span>, thread: Option<Span>) -> Self {
+        match (frame, thread) {
+            (Some(at), None) => Self::Frame(at),
+            (None, Some(at)) => Self::Thread(at),
+            (Some(_), Some(_)) => Self::Either,
+            (None, None) => number
                 .filter(|number| !number.is_open())
                 .map_or(Self::Nothing, Self::Number),
         }
     }
 
     fn only(number: i32) -> Self {
-        Self::of(Some(Span::at(number)), None)
+        Self::of(Some(Span::at(number)), None, None)
     }
 
     fn number(self) -> Option<Span> {
@@ -173,12 +185,21 @@ impl Held {
     fn frame(self) -> Option<Span> {
         match self {
             Self::Frame(at) => Some(at),
+            Self::Either => Some(Span::ANY),
+            _ => None,
+        }
+    }
+
+    fn thread(self) -> Option<Span> {
+        match self {
+            Self::Thread(at) => Some(at),
+            Self::Either => Some(Span::ANY),
             _ => None,
         }
     }
 
     fn is_address(self) -> bool {
-        matches!(self, Self::Frame(_))
+        matches!(self, Self::Frame(_) | Self::Thread(_) | Self::Either)
     }
 
     /// Which of them it is, as [`Entry`] keeps it.
@@ -187,18 +208,25 @@ impl Held {
             Self::Nothing => 0,
             Self::Number(_) => 1,
             Self::Frame(_) => 2,
+            Self::Thread(_) => 3,
+            Self::Either => 4,
         }
     }
 
     fn span(self) -> Option<Span> {
-        self.number().or(self.frame())
+        match self {
+            Self::Number(span) | Self::Frame(span) | Self::Thread(span) => Some(span),
+            Self::Nothing | Self::Either => None,
+        }
     }
 
     fn from_kind(kind: u32, span: impl FnOnce() -> Span) -> Self {
         match kind {
             0 => Self::Nothing,
             1 => Self::Number(span()),
-            _ => Self::Frame(span()),
+            2 => Self::Frame(span()),
+            3 => Self::Thread(span()),
+            _ => Self::Either,
         }
     }
 
@@ -207,6 +235,7 @@ impl Held {
         Self::of(
             number.map(|(a, b)| a.hull(b)),
             either(self.frame(), other.frame()),
+            either(self.thread(), other.thread()),
         )
     }
 
@@ -215,6 +244,7 @@ impl Held {
         match (self, old) {
             (Self::Number(_), _) if self != old => Self::Nothing,
             (Self::Frame(new), Self::Frame(old)) => Self::Frame(new.opened(old)),
+            (Self::Thread(new), Self::Thread(old)) => Self::Thread(new.opened(old)),
             _ => self,
         }
     }
@@ -225,12 +255,14 @@ impl Held {
         match self {
             Self::Nothing | Self::Number(_) => Self::Nothing,
             Self::Frame(at) => Self::Frame(at.plus(by)),
+            Self::Thread(at) => Self::Thread(at.plus(by)),
+            Self::Either => self,
         }
     }
 
     fn plus(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Number(one), Self::Number(other)) => Self::of(Some(one.plus(other)), None),
+            (Self::Number(one), Self::Number(other)) => Self::of(Some(one.plus(other)), None, None),
             _ => self.moved(other.number()).join(other.moved(self.number())),
         }
     }
@@ -241,7 +273,7 @@ impl Held {
         match self {
             Self::Number(number) if number.low >= 0 => {
                 let (low, high) = (number.low & !field, number.high | field);
-                Self::of(Some(Span { low, high }), None)
+                Self::of(Some(Span { low, high }), None, None)
             }
             _ => self.moved(None),
         }
@@ -250,7 +282,7 @@ impl Held {
     fn times(self, scale: i32) -> Self {
         match self {
             _ if scale == 1 => self,
-            Self::Number(number) => Self::of(number.each(|one| one * i64::from(scale)), None),
+            Self::Number(number) => Self::of(number.each(|one| one * i64::from(scale)), None, None),
             _ => self.moved(None),
         }
     }
@@ -501,6 +533,15 @@ pub(super) struct Reach {
     pub under: HypothesisSet,
 }
 
+/// What [`places`] finds.
+#[derive(Debug, Default)]
+pub(super) struct Places {
+    /// By the operation, in order.
+    pub writes: Vec<Reach>,
+    /// A write by the address of the block of the thread may go to `fs:[0]`.
+    pub links: bool,
+}
+
 /// A place of the memory.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Slot {
@@ -656,21 +697,22 @@ struct Pass<'a> {
 }
 
 /// The writes of the program that may go to one of `records` and that the dataflow does not place.
-/// `first` has the loads of `fs:[0]` while a record is linked. The writes come in the order of their
-/// operations.
+/// `first` has the loads of `fs:[0]` while a record is linked.
 pub(super) fn places(
     code: Code<'_>,
     records: &[Record],
     first: &[(u32, i32)],
     held: u64,
     meter: &mut dyn Meter,
-) -> Result<Vec<Reach>, Exhaustion> {
+) -> Result<Places, Exhaustion> {
     let program = code.program;
+    let mut found = Places::default();
     meter.charge(program.blocks.len() as u64)?;
     let notes = &code.fixpoint.notes;
     let has_any = notes.iter().any(|noted| noted.has(Marks::ASTRAY)) || raises(code, held, meter)?;
-    if !has_any || records.is_empty() {
-        return Ok(Vec::new());
+    let has_any = has_any && !records.is_empty();
+    if !has_any && !notes.iter().any(|noted| noted.has(Marks::THREAD)) {
+        return Ok(found);
     }
     let blocks = program.blocks.len();
     let each = size_of::<Option<Rc<Entry>>>()
@@ -693,6 +735,7 @@ pub(super) fn places(
                 low: all.low,
                 high: all.high.saturating_add(END as i32),
             },
+            None if records.is_empty() => Span::at(0),
             _ => Span::ANY,
         },
         first,
@@ -726,7 +769,7 @@ pub(super) fn places(
         let now = last.point();
         pass.kept.is_again = visits[at] > 1;
         let first = pass.given.len();
-        let exit = pass.visit(at, now, meter)?;
+        let exit = pass.visit(at, now, meter, &mut found.links)?;
         let old = given[at].start as usize..given[at].end as usize;
         if old.len() == pass.given.len() - first {
             // Most visits find the same writes, with other ends.
@@ -781,12 +824,12 @@ pub(super) fn places(
     let bytes = heap + pass.bytes() + count * size_of::<Reach>();
     meter.hold(held + bytes as u64)?;
     meter.charge(count as u64)?;
-    let mut writes = Vec::with_capacity(count);
+    found.writes.reserve_exact(count);
     for given in given {
         let given = given.start as usize..given.end as usize;
-        writes.extend_from_slice(&pass.given[given]);
+        found.writes.extend_from_slice(&pass.given[given]);
     }
-    Ok(writes)
+    Ok(found)
 }
 
 /// Whether a handler, or what runs after it with an ESP that is not known, takes ESP up. It starts
@@ -874,12 +917,14 @@ fn number(value: Value) -> Option<Span> {
 }
 
 impl Pass<'_> {
-    /// Goes over the block at `at`, which starts with `now`, and gives what it leaves.
+    /// Goes over the block at `at`, which starts with `now`, and gives what it leaves. `links` is for
+    /// a write that may link another record.
     fn visit(
         &mut self,
         at: usize,
         mut now: Point,
         meter: &mut dyn Meter,
+        links: &mut bool,
     ) -> Result<Point, Exhaustion> {
         self.block = at as u32;
         let code = self.code;
@@ -887,7 +932,7 @@ impl Pass<'_> {
         meter.charge(u64::from(code.program.blocks[at].ops) * (1 + search))?;
         walk(code, at, meter, |index, site, state, pay| {
             let op = &code.program.ops[index as usize];
-            self.look(index, &now, state, op, pay)?;
+            *links |= self.look(index, &now, state, op, pay)?;
             if now.low.own == 0 && ends_a_finally(code.program, at, index) {
                 // The RTL runs after it on the paths from a handler.
                 now.low.handled = None;
@@ -947,6 +992,7 @@ impl Pass<'_> {
             _ => Held::of(
                 number(value).or(own.number()),
                 own.frame().filter(|_| value.may_be_frame()),
+                own.thread(),
             ),
         }
     }
@@ -975,7 +1021,7 @@ impl Pass<'_> {
         self.told(state.reg(reg), now.regs[usize::from(reg)])
     }
 
-    /// The address of `mem`.
+    /// The address of `mem`, in the frame or in the block of the thread.
     fn address(&self, now: &Point, state: &State, mem: Mem) -> Held {
         let of = |reg: u8| match reg {
             NO_REG => Held::only(0),
@@ -1007,8 +1053,12 @@ impl Pass<'_> {
         if mem.size != 4 {
             return Ok(Held::Nothing);
         }
+        let sets = self.code.sets;
         if mem.segment == Segment::Fs {
-            return Ok(self.first(site));
+            return Ok(match transfer::place(state, mem, sets).0 {
+                Place::Thread(Some(SELF)) => Held::Thread(Span::at(0)),
+                _ => self.first(site),
+            });
         }
         let at = self.address(now, state, mem);
         let block = self.block;
@@ -1035,6 +1085,9 @@ impl Pass<'_> {
         }
         if !matches!(slot, Slot::Stack | Slot::Spread) {
             held = held.join(self.kept.get(slot, block, pay)?);
+        }
+        if at.thread().is_some_and(|at| at.low <= 0 && at.high >= 0) {
+            held = held.join(self.all());
         }
         Ok(held)
     }
@@ -1356,7 +1409,8 @@ impl Pass<'_> {
         Ok(out)
     }
 
-    /// Gives the writes of `op` that may go to a record and have no single place.
+    /// Gives the writes of `op` that may go to a record and have no single place, and returns whether
+    /// one of them may link another record.
     fn look(
         &mut self,
         index: u32,
@@ -1364,7 +1418,8 @@ impl Pass<'_> {
         state: &State,
         op: &Op,
         pay: &mut Pay<'_>,
-    ) -> Result<(), Exhaustion> {
+    ) -> Result<bool, Exhaustion> {
+        let mut links = false;
         let mut write = None;
         writes(op, |mem, _| write = Some(mem));
         if let Some(mem) = write {
@@ -1379,13 +1434,14 @@ impl Pass<'_> {
             let has_place = to.is_some_and(|(at, _)| matches!(at, Kind::Entry { reg: ESP, .. }));
             // The search of the records takes what has one place.
             if has_place && is_sized {
-                return Ok(());
+                return Ok(links);
             }
             let at = self.address(now, state, mem);
             let end = |high: i32| match size {
                 Some(size) if high != i32::MAX => clamped(i64::from(high) + size),
                 _ => i32::MAX,
             };
+            links = at.thread().is_some_and(|at| at.low < 4 && end(at.high) > 0);
             let end_of = |from: i32| {
                 let size = size.unwrap_or(i32::MAX.into());
                 clamped(i64::from(mem.disp as i32) + i64::from(from) + size)
@@ -1395,7 +1451,7 @@ impl Pass<'_> {
                 Some(_) if mem.base == ESP && mem.index == NO_REG => {
                     let by = now.low.by(end_of);
                     if !self.is_over(by) {
-                        return Ok(());
+                        return Ok(links);
                     }
                     by
                 }
@@ -1411,7 +1467,7 @@ impl Pass<'_> {
             self.give(reach, pay)?;
         }
         let Op::Call { summary } = *op else {
-            return Ok(());
+            return Ok(links);
         };
         let esp = self.reg(now, state, ESP);
         // The callee writes from its return address down, over every record that ESP is above.
@@ -1436,10 +1492,10 @@ impl Pass<'_> {
         }
         let summary = self.code.program.summaries.get(summary as usize);
         let Some(summary) = summary.filter(|summary| !summary.left.is_empty()) else {
-            return Ok(());
+            return Ok(links);
         };
         let (base, from) = match summary.left.base() {
-            Received::Register(ESP) | Received::Record => return Ok(()),
+            Received::Register(ESP) | Received::Record => return Ok(links),
             Received::Register(reg) => (self.reg(now, state, reg), reg),
             Received::Argument(at) => {
                 let held = self.load(now, state, Mem::stack(at - 4, 4), 0, pay)?;
@@ -1459,7 +1515,7 @@ impl Pass<'_> {
             });
             self.give(reach, pay)?;
         }
-        Ok(())
+        Ok(links)
     }
 
     /// Whether a write by `by` may be over a record that is linked.

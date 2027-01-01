@@ -46,6 +46,7 @@ use super::effects::{CallSummary, ClassTables, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::left::Received;
 use super::may::MayWrite;
+use super::places;
 use super::records;
 use super::shown::{self, offset};
 use super::state::{Keys, MAX_KEYS, State, search_work};
@@ -250,6 +251,8 @@ impl Marks {
     pub(super) const ASTRAY: u8 = 2;
     /// It takes ESP up by a known number of bytes while ESP is not known.
     pub(super) const RAISES: u8 = 4;
+    /// It reads the address of the block of the thread, which `fs:[18h]` gives.
+    pub(super) const THREAD: u8 = 8;
 
     fn add(&mut self, mark: u8, does: bool) {
         if does {
@@ -400,6 +403,28 @@ impl Noted {
                 self.chain = index as u32 + 1;
             }
             _ => {}
+        }
+        if let Op::Move {
+            src: Src::Load(mem),
+            ..
+        }
+        | Op::Binary {
+            src: Src::Load(mem),
+            ..
+        }
+        | Op::CondMove {
+            src: Src::Load(mem),
+            ..
+        }
+        | Op::Push {
+            src: Some(Src::Load(mem)),
+            ..
+        }
+        | Op::XchgMem { mem, .. } = *op
+            && mem.segment == Segment::Fs
+        {
+            let is_block = transfer::place(state, mem, sets).0 == Place::Thread(Some(places::SELF));
+            self.marks.add(Marks::THREAD, is_block);
         }
         if links && self.chain == index as u32 {
             self.chain = 0;

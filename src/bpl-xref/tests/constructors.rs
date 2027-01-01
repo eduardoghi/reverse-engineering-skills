@@ -613,17 +613,23 @@ fn links_the_frame_of_h(code: &mut Code) {
     code.call("link").put(&[0xa1, 0, 0, 0, 0]);
 }
 
-/// The function links the frame itself. It does not write through `fs`, or it does so inside a
-/// `try` of its own, where the write looks like the one that closes the `try`.
+/// The function links the frame itself, by the address of the block of the thread.
 #[test]
-fn a_frame_that_shows_no_link_is_supposed_not_to_exist() {
-    does_not_see_the_handler(|code| {
+fn a_frame_that_the_block_of_the_thread_links_refuses_the_function() {
+    let replaced = Evidence::Degraded(DegradeCause::HandlerReplaced(HypothesisSet::EMPTY));
+    refuses_for(replaced, &[true, false], |code| {
         // push ebx; push esi; push ebp; push H; mov eax, fs:[18h]; push dword [eax]
         code.put(&[0x53, 0x56, 0x55]).address(&[0x68], "H");
         code.put(&[0x64, 0xa1, 0x18, 0, 0, 0, 0xff, 0x30]);
         // mov [eax], esp; mov eax, [0]
         code.put(&[0x89, 0x20, 0xa1, 0, 0, 0, 0]).place("read");
     });
+}
+
+/// The function links the frame itself inside a `try` of its own, where the write looks like the one
+/// that closes the `try`.
+#[test]
+fn a_frame_that_shows_no_link_is_supposed_not_to_exist() {
     does_not_see_the_handler(|code| {
         opens_a_frame(code, "K");
         // push ebx; push esi; push ebp; push H; push dword fs:[eax]
