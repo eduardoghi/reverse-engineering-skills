@@ -252,7 +252,7 @@ pub(super) fn search(
                     lot.follow(code, at, &mut Look::First(&mut first), meter)?;
                 }
             }
-            only = (lots <= 1).then_some((lot.entry, lot.seen, lot.mixed));
+            only = (lots <= 1).then_some((lot.entry, lot.seen, lot.mixed, lot.frames));
         }
         // The lowest record of every lot is the last one.
         sort_held(&mut first);
@@ -277,8 +277,9 @@ pub(super) fn search(
     };
     for records in records.chunks_mut(LOT) {
         let mut lot = match only.take() {
-            Some((entry, seen, mixed)) => Lot {
+            Some((entry, seen, mixed, frames)) => Lot {
                 mixed,
+                frames,
                 ..Lot::with(records, entry, seen)
             },
             None => {

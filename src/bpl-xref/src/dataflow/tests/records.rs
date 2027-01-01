@@ -278,6 +278,19 @@ fn replaces_in_a_constructor(texts: &[&str], edges: &[Vec<(u32, bool)>]) -> Opti
     found.unwrap().handler
 }
 
+/// The exit of a `try` that gives the body another EBP counts in a function that reads `fs:[0]` too.
+#[test]
+fn an_exit_with_another_ebp_counts_after_a_read_of_the_first_record() {
+    let frames = |part: &str| {
+        let found = found(&["FRAME OPEN", part, "90"], "90", Left::NOTHING);
+        found.unwrap().frames.len()
+    };
+    // lea ebp, [ebp-4] and the call, and the same after mov ecx, fs:[0]
+    assert_eq!(frames("8d6dfc nested"), 1);
+    assert_eq!(frames("648b0d00000000 8d6dfc nested"), 1);
+    assert_eq!(frames("648b0d00000000 nested"), 0);
+}
+
 /// The dataflow has no position where ESP is not known, after the call that links the record of a
 /// constructor, so what the write rests on is what the place of that record does.
 #[test]
