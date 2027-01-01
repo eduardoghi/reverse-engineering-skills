@@ -50,6 +50,10 @@ const MEMORY: u64 = 1 << 28;
 /// The longest path of Windows, in UTF-16 units.
 const MAX_PATH: usize = 0x7FFF;
 
+/// Folders of a destination, one inside the other. Windows takes longer to create each one the deeper it is, so the time
+/// would grow with the square of their number.
+const MAX_FOLDERS: usize = 256;
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 fn stop_when_interrupted() -> Result<()> {
@@ -497,6 +501,10 @@ impl<'a> Publisher<'a> {
         let path = &target.path;
         let folder = path.parent().unwrap_or(path);
         if !self.folders.contains(folder) {
+            if folder.components().count() > MAX_FOLDERS {
+                let reason = format!("it's inside more than {MAX_FOLDERS} folders");
+                return Err(io::Error::new(io::ErrorKind::InvalidFilename, reason));
+            }
             fs::create_dir_all(self.root.join(folder))?;
             self.folders.insert(folder.to_owned());
         }

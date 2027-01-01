@@ -42,6 +42,7 @@ src/go-inspect/go.mod text eol=lf
 bin/hsp-opcodes.tsv text eol=lf
 # A shell only takes a launcher with LF. These are the launchers of the tools in Rust, once the plugin runs them.
 bin/hsp-unpack text eol=lf
+bin/inno-unpack text eol=lf
 bin/nsis-script text eol=lf
 bin/pe-stacks text eol=lf
 bin/ue-locres text eol=lf
