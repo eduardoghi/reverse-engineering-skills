@@ -35,7 +35,8 @@ pub const SECTION_NAME: usize = 24;
 const CHUNK: usize = 1 << 20;
 /// How much of the compressed data is in memory at a time.
 const INPUT_BUFFER: usize = 1 << 16;
-/// How much of what comes before the first header is looked at. The code of the official builds is in the first MiB.
+/// How much of what comes before the first header is looked at. The code of the official builds is in the first MiB, and
+/// an installer whose code or texts go on past this is refused.
 const MAX_STUB: u64 = 1 << 24;
 /// The sections with the code and the texts of the installer in every build.
 const CODE_SECTIONS: [&[u8; 8]; 3] = [b".text\0\0\0", b".rdata\0\0", b".data\0\0\0"];
@@ -152,7 +153,7 @@ pub fn read(file: &mut File) -> io::Result<(Vec<u8>, Build)> {
         ));
     }
     let (start, first) = first_header(file, total)?;
-    let mut build = read_build(&read_at(file, 0, start.min(MAX_STUB))?)?;
+    let mut build = read_build(&read_at(file, 0, start.min(MAX_STUB))?, start > MAX_STUB)?;
     build.uninstalls = u32_at(&first, 0).is_some_and(|flags| flags & FH_FLAGS_UNINSTALL != 0);
     if build.ansi {
         return refuse(
@@ -319,7 +320,9 @@ fn decode(
 
 /// What Windows loads of the sections that hold the code and the texts in every build. Anything else, such as the resources,
 /// the end of a section that isn't loaded or what follows the program, can change while the code stays the same.
-fn program_parts(stub: &[u8]) -> io::Result<[&[u8]; 3]> {
+///
+/// `cut` says that the limit on what is looked at left a part of what comes before the data out of `stub`.
+fn program_parts(stub: &[u8], cut: bool) -> io::Result<[&[u8]; 3]> {
     let pe = u32_at(stub, 0x3c).and_then(|at| stub.get(at as usize..));
     let pe = pe.filter(|pe| pe.starts_with(b"PE\0\0")).unwrap_or(&[]);
     if u16_at(pe, 24) == Some(PE32_PLUS) {
@@ -328,21 +331,35 @@ fn program_parts(stub: &[u8]) -> io::Result<[&[u8]; 3]> {
             "the code of this installer is of a 64-bit build, only 32-bit ones can be read",
         );
     }
-    let part = |name: &[u8; 8]| {
-        let table = pe.get(24 + usize::from(u16_at(pe, 20)?)..)?;
-        let mut sections = table.as_chunks::<40>().0.iter().take(u16_at(pe, 6)?.into());
-        let section = sections.find(|section| section.starts_with(name))?;
+    let count = usize::from(u16_at(pe, 6).unwrap_or(0));
+    let table = u16_at(pe, 20).and_then(|optional| pe.get(24 + usize::from(optional)..));
+    let table = table.unwrap_or(&[]).as_chunks::<40>().0;
+    // Where each section starts in the file and where it ends.
+    let places = CODE_SECTIONS.map(|name| {
+        let section = table
+            .iter()
+            .take(count)
+            .find(|section| section.starts_with(name))?;
         let from = u32_at(section, 20)? as usize;
         let loaded = u32_at(section, 8)?.min(u32_at(section, 16)?);
-        let to = from.saturating_add(loaded as usize).min(stub.len());
-        stub.get(from..to)
-    };
-    Ok(CODE_SECTIONS.map(|name| part(name).unwrap_or_default()))
+        Some((from, from.saturating_add(loaded as usize)))
+    });
+    // Windows loads these sections whole. What tells how the installer reads itself can be in the part that was left out.
+    let short = places.iter().flatten().any(|&(_, to)| to > stub.len());
+    if cut && (pe.is_empty() || table.len() < count || short) {
+        return refuse(format!(
+            "the code of this installer goes past the first {MAX_STUB} bytes of the file, which are all that this looks at"
+        ));
+    }
+    Ok(places.map(|place| {
+        let part = place.and_then(|(from, to)| stub.get(from..to.min(stub.len())));
+        part.unwrap_or_default()
+    }))
 }
 
 /// What the code of the installer says about it. Packed code says nothing.
-fn read_build(stub: &[u8]) -> io::Result<Build> {
-    let parts = program_parts(stub)?;
+fn read_build(stub: &[u8], cut: bool) -> io::Result<Build> {
+    let parts = program_parts(stub, cut)?;
     let has = |mark: &[u8]| parts.iter().any(|part| holds(part, mark));
     let has_text = |text: &str| has(&bytes(text.encode_utf16()));
     let has_number = |number: u32| has(&number.to_le_bytes());
@@ -413,7 +430,7 @@ mod tests {
                 put(at + 16, &size.to_le_bytes());
                 put(at + 20, &offset.to_le_bytes());
             }
-            program_parts(&program).unwrap().map(<[u8]>::len)
+            program_parts(&program, false).unwrap().map(<[u8]>::len)
         };
         let texts = b".rdata\0\0";
         assert_eq!(sizes(b"PE\0\0", texts, [200, 200, 700]), [100, 200, 0]);
@@ -426,5 +443,19 @@ mod tests {
             assert_eq!(sizes(b"PE\0\0", other, [200, 200, 700]), [100, 0, 0]);
         }
         assert_eq!(sizes(b"NE\0\0", texts, [200, 200, 700]), [0; 3]);
+    }
+
+    #[test]
+    fn headers_of_the_program_that_the_limit_cuts_are_refused() {
+        // Four sections, with room for the table of two.
+        let mut program = vec![0; 200];
+        program[0x3c] = 64;
+        program[64..68].copy_from_slice(b"PE\0\0");
+        program[70] = 4;
+        program[84] = 2;
+        program[88..90].copy_from_slice(&[0x0b, 1]);
+        assert!(program_parts(&program, false).is_ok());
+        assert!(program_parts(&program, true).is_err());
+        assert!(program_parts(&program[..64], true).is_err());
     }
 }

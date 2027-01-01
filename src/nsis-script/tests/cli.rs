@@ -246,6 +246,43 @@ fn a_file_over_the_limit_is_refused() {
 }
 
 #[test]
+fn code_past_what_is_looked_at_is_refused() {
+    let header = header(&[EXEC, RETURN], 97);
+    let size = (header.len() as u32).to_le_bytes();
+    let data = [&size, &header[..]].concat();
+    let limit = 1 << 24;
+    // The header can be far past the code, which is then looked at whole.
+    let mut far = code(false);
+    far.resize(limit + 512, 0);
+    let (status, stdout, stderr) = run(&[write("far", &installer(&far, header.len(), &data))]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.starts_with("Exec\ta\n"));
+    // The section of the code ends a byte past the limit, and then at it. Its size and its offset are in its header.
+    let at = code(false)
+        .windows(8)
+        .position(|name| name == b".text\0\0\0")
+        .unwrap();
+    let length = u32::from_le_bytes(far[at + 16..at + 20].try_into().unwrap()) as usize;
+    let marks = far[130..130 + length].to_vec();
+    for (end, status) in [(limit, Some(0)), (limit + 1, Some(2))] {
+        let mut moved = far.clone();
+        let from = end - length;
+        moved[at + 20..at + 24].copy_from_slice(&(from as u32).to_le_bytes());
+        moved[from..end].copy_from_slice(&marks);
+        let file = installer(&moved, header.len(), &data);
+        if status == Some(0) {
+            assert_eq!(run(&[write("at", &file)]).0, status);
+        } else {
+            assert_eq!(
+                refusal("past", &file),
+                "the code of this installer goes past the first 16777216 bytes of the file, which are all that this \
+                 looks at"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_folder_is_refused() {
     let (code, _, stderr) = run(&[Path::new(env!("CARGO_TARGET_TMPDIR"))]);
     assert_eq!(code, Some(2));
