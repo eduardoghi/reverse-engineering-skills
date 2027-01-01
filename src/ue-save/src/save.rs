@@ -2,14 +2,9 @@
 
 use std::ffi::OsString;
 
-use miniz_oxide::inflate::TINFLStatus;
-use miniz_oxide::inflate::core::inflate_flags::{
-    TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
-};
-use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
-
 use crate::cursor::{Cursor, Data};
 use crate::error::{Error, Result, malformed};
+use crate::inflate::{Inflater, is_zlib};
 use crate::input::{Input, Window};
 use crate::oodle::Oodle;
 
@@ -49,7 +44,7 @@ pub struct Save {
     len: u64,
     /// Decompressed data.
     window: Window,
-    zlib: Box<DecompressorOxide>,
+    zlib: Inflater,
     library: Option<OsString>,
     oodle: Option<Oodle>,
     /// How many texts have UTF-16 that isn't valid, and where the last of them starts.
@@ -66,7 +61,7 @@ impl Save {
             input,
             blocks: Vec::new(),
             window: Window::default(),
-            zlib: Box::default(),
+            zlib: Inflater::default(),
             library,
             oodle: None,
             replaced: 0,
@@ -187,11 +182,10 @@ impl Save {
         let packed = self.input.bytes(at, packed as usize)?;
         let out = &mut self.window.data;
         if is_zlib(packed) {
-            let start = out.len();
-            out.resize(start + size as usize, 0);
-            // A slice of its own, because a block can't refer to the data of the one before.
-            let (_, out) = out.split_at_mut(start);
-            return inflate(&mut self.zlib, packed, out, at);
+            return self
+                .zlib
+                .inflate(packed, out, size as usize)
+                .map_err(|reason| malformed!("zlib block at {at} {reason}"));
         }
         let oodle = match (&self.oodle, &self.library) {
             (Some(oodle), _) => oodle,
@@ -256,33 +250,4 @@ impl Data for Save {
             self.replaced += 1;
         }
     }
-}
-
-/// Whether `block` starts with a zlib header, deflate with a window of at most 32 KiB and the check
-/// bits that make the first two bytes a multiple of 31.
-fn is_zlib(block: &[u8]) -> bool {
-    let Some(&[method, flags]) = block.first_chunk() else {
-        return false;
-    };
-    method & 0x0F == 8 && method >> 4 <= 7 && u16::from_be_bytes([method, flags]) % 31 == 0
-}
-
-/// Fills `out` with the zlib stream in `block`, which has to end with its checksum right where the
-/// block ends.
-fn inflate(zlib: &mut DecompressorOxide, block: &[u8], out: &mut [u8], at: u64) -> Result<()> {
-    let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-    zlib.init();
-    let (status, read, written) = decompress(zlib, block, out, 0, flags);
-    let size = out.len();
-    Err(match status {
-        TINFLStatus::Done if written == size && read == block.len() => return Ok(()),
-        TINFLStatus::Done | TINFLStatus::FailedCannotMakeProgress if written == size => {
-            malformed!("zlib block at {at} isn't one complete stream")
-        }
-        TINFLStatus::Done | TINFLStatus::FailedCannotMakeProgress | TINFLStatus::HasMoreOutput => {
-            malformed!("zlib block at {at} doesn't hold the {size} bytes the table gives")
-        }
-        TINFLStatus::Adler32Mismatch => malformed!("zlib block at {at} doesn't match its checksum"),
-        _ => malformed!("zlib block at {at} is corrupt"),
-    })
 }

@@ -43,6 +43,8 @@ pub struct Package {
     pub damaged_relocations: bool,
     /// The image has no relocation table.
     pub fixed: bool,
+    /// Whether the relocations of each page go from the last to the first.
+    pub backwards: bool,
     /// Data sections after the others.
     pub more_sections: u32,
     /// The headers of a PE32+.
@@ -63,14 +65,35 @@ pub struct Class<'n> {
     /// The interface table and the published fields.
     pub interfaces: u32,
     pub fields: u32,
+    /// The table of published and described methods.
+    pub method_table: u32,
+    /// The size of an instance.
+    pub size: u32,
     /// The layout of Delphi 2009 or later.
     pub modern: bool,
     /// Bytes from an aligned address to the class.
     pub shift: usize,
+    /// The name is before the class, so no structure of its own ends its
+    /// table, unlike what the compilers write.
+    pub endless: bool,
     /// The methods that `TObject` declares, from the last one back.
     pub inherited: &'n [u32],
     pub methods: &'n [u32],
 }
+
+/// A method that the extended RTTI of a class describes.
+#[derive(Clone, Copy, Default)]
+pub struct Method<'n> {
+    pub name: &'n str,
+    pub code: u32,
+    pub flags: u16,
+    pub index: i16,
+    /// The convention, the cell of the result and the parameters.
+    pub signature: Option<(u8, u32, &'n [Param<'n>])>,
+}
+
+/// The flags, the cell of the type, the place and the name.
+pub type Param<'n> = (u8, u32, u16, &'n str);
 
 /// Where the VMT of a class is and the cell that names the class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +109,7 @@ impl Package {
             missing_names: 0,
             damaged_relocations: false,
             fixed: false,
+            backwards: false,
             more_sections: 0,
             wide: false,
             text: Vec::new(),
@@ -201,19 +225,26 @@ impl Package {
     }
 
     pub fn class(&mut self, class: Class<'_>) -> Vmt {
-        let name = self.put(&[class.name.len() as u8]);
-        self.put(class.name);
+        let mut name = 0;
+        if class.endless {
+            name = self.name(class.name);
+        }
         self.align();
         self.put(&[0; 4][..class.shift]);
         let cell = self.here();
         // The slots after the parent are those of the methods of `TObject`.
         let count = if class.modern { 22 } else { 19 };
         let vmt = cell + 4 * count as u32;
+        if !class.endless {
+            name = vmt + 4 * class.methods.len() as u32;
+        }
         let mut slots = vec![0; count];
         slots[0] = vmt;
         slots[1] = class.interfaces;
         slots[5] = class.fields;
+        slots[6] = class.method_table;
         slots[8] = name;
+        slots[PARENT_SLOT - 1] = class.size;
         slots[PARENT_SLOT] = class.parent;
         for (back, &method) in class.inherited.iter().enumerate() {
             slots[count - 1 - back] = method;
@@ -224,10 +255,16 @@ impl Package {
         for &method in class.methods {
             self.pointer(method);
         }
-        if class.methods.is_empty() {
-            self.dword(0);
+        if !class.endless {
+            self.name(class.name);
         }
         Vmt { vmt, cell }
+    }
+
+    fn name(&mut self, name: &[u8]) -> u32 {
+        let at = self.put(&[name.len() as u8]);
+        self.put(name);
+        at
     }
 
     /// A table of published fields with the offset, the name and the class
@@ -342,6 +379,9 @@ impl Package {
                 .iter()
                 .map(|rva| 0x3000 | (rva & 0xfff) as u16)
                 .collect();
+            if self.backwards {
+                words.reverse();
+            }
             if !words.len().is_multiple_of(2) {
                 words.push(0);
             }
@@ -409,5 +449,151 @@ impl Package {
             data.extend_from_slice(body);
         }
         data
+    }
+}
+
+/// An entry of an interface table, whose GUID is zero by default.
+#[derive(Clone, Copy, Default)]
+pub struct Interface {
+    pub guid: [u8; 16],
+    pub methods: u32,
+    pub ioffset: u32,
+    pub getter: u32,
+    /// The cell of its type info. The table names the types when an entry
+    /// has one.
+    pub kind: u32,
+}
+
+/// Where the type info of a type is and the cell that points at it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Kind {
+    pub info: u32,
+    pub cell: u32,
+}
+
+impl Package {
+    /// Relocated addresses, one after the other.
+    pub fn table(&mut self, addresses: &[u32]) -> u32 {
+        self.align();
+        let table = self.here();
+        for &address in addresses {
+            self.pointer(address);
+        }
+        table
+    }
+
+    /// Code that ends in a jump to `target`.
+    pub fn jump(&mut self, before: &[u8], target: u32) -> u32 {
+        let code = self.put(before);
+        self.put(&[0xe9]);
+        let after = self.here() + 4;
+        self.dword(target.wrapping_sub(after));
+        code
+    }
+
+    pub fn interface_type(&mut self, name: &str, parent: u32, guid: [u8; 16]) -> Kind {
+        self.align();
+        let cell = self.here();
+        let info = self.pointer(cell + 4) + 4;
+        self.put(&[0x0f, name.len() as u8]);
+        self.put(name.as_bytes());
+        self.pointer(parent);
+        // It has a GUID and descends from `IDispatch`.
+        self.put(&[5]);
+        self.put(&guid);
+        Kind { info, cell }
+    }
+
+    /// The type info of the class at `vmt`, up to the address of the VMT.
+    pub fn class_type(&mut self, name: &str, vmt: u32) -> Kind {
+        self.align();
+        let cell = self.here();
+        let info = self.pointer(cell + 4) + 4;
+        self.put(&[7, name.len() as u8]);
+        self.put(name.as_bytes());
+        self.pointer(vmt);
+        Kind { info, cell }
+    }
+
+    /// A `dispinterface`.
+    pub fn dispatch_type(&mut self, name: &str, parent: u32, guid: [u8; 16]) -> Kind {
+        let kind = self.interface_type(name, parent, guid);
+        let flags = kind.info + 2 + name.len() as u32 + 4;
+        self.text[(flags - BASE - TEXT_RVA) as usize] = 7;
+        kind
+    }
+
+    pub fn interfaces(&mut self, entries: &[Interface]) -> u32 {
+        self.align();
+        let table = self.dword(entries.len() as u32);
+        for entry in entries {
+            self.put(&entry.guid);
+            self.pointer(entry.methods);
+            self.dword(entry.ioffset);
+            self.dword(entry.getter);
+        }
+        if entries.iter().any(|entry| entry.kind != 0) {
+            for entry in entries {
+                self.pointer(entry.kind);
+            }
+        }
+        table
+    }
+
+    /// A table of methods with the code and the name of the published ones,
+    /// which have no signature, and a record for each described one. The entry
+    /// of each record is after the table.
+    pub fn method_table(&mut self, published: &[(u32, &str)], described: &[Method<'_>]) -> u32 {
+        self.align();
+        let table = self.put(&(published.len() as u16).to_le_bytes());
+        for &(code, name) in published {
+            self.method_entry(&Method {
+                name,
+                code,
+                ..Method::default()
+            });
+        }
+        self.put(&(described.len() as u16).to_le_bytes());
+        let first = self.here();
+        for method in described {
+            self.pointer(BASE);
+            self.put(&method.flags.to_le_bytes());
+            self.put(&method.index.to_le_bytes());
+        }
+        for (record, method) in (first..).step_by(8).zip(described) {
+            let entry = self.method_entry(method);
+            self.patch(record, entry);
+        }
+        table
+    }
+
+    fn method_entry(&mut self, method: &Method<'_>) -> u32 {
+        let entry = self.put(&[0, 0]);
+        self.pointer(method.code);
+        self.name(method.name.as_bytes());
+        if let Some((convention, result, params)) = method.signature {
+            self.put(&[3, convention]);
+            self.pointer(result);
+            self.put(&[8, 0, params.len() as u8]);
+            for &(flags, kind, place, name) in params {
+                self.put(&[flags]);
+                self.pointer(kind);
+                self.put(&place.to_le_bytes());
+                self.name(name.as_bytes());
+                self.put(&[2, 0]);
+            }
+            // The attributes of the method.
+            self.put(&[2, 0]);
+        }
+        let size = (self.here() - entry) as u16;
+        let at = (entry - BASE - TEXT_RVA) as usize;
+        self.text[at..at + 2].copy_from_slice(&size.to_le_bytes());
+        entry
+    }
+
+    /// Writes `bytes` over those at `at`.
+    pub fn overwrite(&mut self, at: u32, bytes: &[u8]) {
+        let at = (at - BASE - TEXT_RVA) as usize;
+        self.text[at..at + bytes.len()].copy_from_slice(bytes);
     }
 }

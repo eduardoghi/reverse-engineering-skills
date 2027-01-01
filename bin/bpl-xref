@@ -1076,7 +1076,10 @@ class DfmReader:
         if self.peek() & 0xF0 == 0xF0:
             flags = self.unpack("<B") & 0x0F
             if flags & self.FLAG_CHILD_POS:
-                child_pos = self.read_value(depth)[1]
+                at = self.pos
+                kind, child_pos = self.read_value(depth)
+                if kind != "int":
+                    raise DfmError(f"invalid child position at byte {at}")
         obj = {"flags": flags, "child_pos": child_pos, "class": self.short_string(),
                "name": self.short_string(), "props": [], "children": []}
         while self.peek():

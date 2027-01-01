@@ -210,6 +210,54 @@ fn a_refused_increase_at_the_bit_boundary_stops_before_the_instruction() {
     }
 }
 
+/// `count` instructions, almost all `push` of an address inside the first one,
+/// and the last one `words` words of a map of the flow after its start.
+fn far_pushes(count: usize, words: usize) -> Vec<u8> {
+    let mut text = push_inside(count as u32 - 3);
+    text.pop();
+    let gap = 64 * words - text.len() - 6;
+    text.push(0xe9);
+    text.extend_from_slice(&(gap as u32).to_le_bytes());
+    text.resize(text.len() + gap, 0xcc);
+    text.push(0xc3);
+    text
+}
+
+/// The map that marks the held addresses grows with the distance between the
+/// blocks. A search takes one step more from 131,072 instructions on, so a map
+/// that costs less than the searches may then have more than 16 words per
+/// instruction, which with the list of the addresses is past the memory that
+/// decoding holds for `finish`.
+#[test]
+fn the_map_of_the_held_addresses_fits_in_the_reserve_past_17_bits() {
+    warm_up();
+    for (count, words, by_map) in [
+        (131_071usize, 16 * 131_071 - 100, true),
+        (131_083, 16 * 131_083 - 1, true),
+        (131_083, 17 * 131_083 - 100, false),
+    ] {
+        let held = count - 3;
+        let mapped = words + count + held;
+        assert!((mapped as u64) < held as u64 * search_work(count));
+        let data = big_image(&far_pushes(count, words));
+        let parent = Budget::new(crate::Limits {
+            memory_bytes: 1 << 36,
+            work: 1 << 50,
+            ..crate::Limits::default()
+        });
+        let limits = roomy_limits(FLOW, ROOMY);
+        let r = run_on(&data, TEXT_RVA, large(u32::MAX), Some(parent), limits);
+        let context = format!("{count} {words}");
+        assert_eq!(r.probe.decoded, count, "{context}: {r:?}");
+        // The last instruction, and the others in blocks of 4,096.
+        let blocks = 1 + (count - 1).div_ceil(4_096);
+        assert_eq!((r.blocks, r.unresolved), (blocks, held), "{context}");
+        r.assert_reserve_was_enough(&context);
+        let map = 8 * words as i64;
+        assert_eq!(r.probe.peak_net >= map, by_map, "{context}: {r:?}");
+    }
+}
+
 /// The fallback, forced on flows of 18 to 21 bits of candidates, runs
 /// within `fallback_work`, counted at every comparison of its queue, binary
 /// searches and windows and at every map operation. The fan fills the

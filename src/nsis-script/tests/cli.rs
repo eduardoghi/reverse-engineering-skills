@@ -133,7 +133,7 @@ fn help_and_version_go_to_stdout() {
     let (code, stdout, stderr) = run(&["--help"]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.starts_with("usage: nsis-script [-h] [--version] [--strings] file\n"));
-    let version = concat!("nsis-script ", env!("CARGO_PKG_VERSION"), "\n");
+    let version = concat!("nsis-script ", env!("CARGO_PKG_VERSION"), " (Rust)\n");
     let expected = (Some(0), version.to_owned(), String::new());
     assert_eq!(run(&["--version"]), expected);
 }
@@ -188,9 +188,15 @@ fn a_header_of_the_wrong_size_is_refused() {
         refusal("cut", &plain[..plain.len() - 1]),
         "the first header declares more data than the file holds, so the installer refuses it"
     );
-    for size in [0, (1 << 26) + 1] {
+    for (size, expected) in [
+        (0, "header size makes no sense"),
+        (
+            (1 << 26) + 1,
+            "the header has 67108865 bytes, more than the 67108864 that this reads",
+        ),
+    ] {
         let odd = installer(&code(false), size, &plain[540..]);
-        assert_eq!(refusal("odd", &odd), "header size makes no sense");
+        assert_eq!(refusal("odd", &odd), expected);
     }
 }
 
@@ -280,6 +286,87 @@ fn a_stream_that_takes_nothing_gives_an_exit_code() {
     }
     let status = command(&["absent"]).stderr(full()).status().unwrap();
     assert_eq!(status.code(), Some(2));
+}
+
+/// Runs with a limit on the memory that the program can ask for, in MiB.
+#[cfg(target_os = "linux")]
+fn within(memory: usize, file: &Path) -> std::process::Output {
+    let mut shell = Command::new("sh");
+    let limit = format!("ulimit -v {} && exec \"$0\" \"$1\"", memory << 10);
+    shell.args(["-c", &limit, env!("CARGO_BIN_EXE_nsis-script")]);
+    shell.arg(file).output().unwrap()
+}
+
+/// The last line of the output with that limit. Going over it leaves none.
+#[cfg(target_os = "linux")]
+fn run_within(memory: usize, file: &Path) -> String {
+    let text = String::from_utf8(within(memory, file).stdout).unwrap();
+    text.lines().last().unwrap_or_default().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compressed_data_is_not_kept_in_memory() {
+    // A header of 24 MiB, and after it as much of the file as is read of the data for one of this size.
+    let mut header = header(&[EXEC, RETURN], 97);
+    header.resize(24 << 20, 0);
+    let whole = [&(header.len() as u32).to_le_bytes(), &header[..]].concat();
+    let blocks: Vec<u8> = whole.chunks(0xffff).flat_map(stored_block).collect();
+    let path = write("large", &installer(&code(true), header.len(), &blocks));
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(128 << 20).unwrap();
+    let ends = [16, 48].map(|memory| run_within(memory, &path));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(ends, ["", "1\tReturn"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn too_little_memory_is_not_a_corrupt_header() {
+    // LZMA that gives zeros for as long as it has zeros, with a dictionary as long as the header.
+    let size = 24 << 20;
+    let mut data = vec![0; 1 << 20];
+    data[..5].copy_from_slice(&[93, 0, 0, 128, 1]);
+    let packed = (data.len() as u32 | 1 << 31).to_le_bytes();
+    let path = write(
+        "zeros",
+        &installer(&[0; 512], size, &[&packed, &data[..]].concat()),
+    );
+    let messages = [40, 200].map(|memory| {
+        let output = within(memory, &path);
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8(output.stderr).unwrap()
+    });
+    std::fs::remove_file(&path).unwrap();
+    assert!(messages[0].contains("allocation"), "{}", messages[0]);
+    assert!(messages[1].contains("ANSI"), "{}", messages[1]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_call_with_many_parameters_is_not_kept_in_memory() {
+    // Each instruction pushes the same text and the last one is a call that takes them all. The first text is longer than the
+    // installer uses, and the parameters don't fit in the output. The ones with the others do, one in 4 bytes for each
+    // character and one that takes less than anything kept for each parameter.
+    let letter = [97, 0];
+    let face = [0x3d, 0xd8, 0, 0xde];
+    for (name, count, text, least, most) in [
+        ("long", 400_000, letter.repeat(1100), 8, 96),
+        ("short", 100_000, face.repeat(62), 4, 20),
+        ("letter", 400_000, Vec::new(), 8, 28),
+    ] {
+        let mut entries = vec![[31, 1, 0, 0, 0, 0, 0]; count];
+        entries.extend([[44, 1, 1, 0, 0, 0, 0], RETURN]);
+        let mut header = header(&entries, 97);
+        let place = header.len() - 2;
+        header.splice(place..place, text);
+        let end = (header.len() as u32).to_le_bytes();
+        header[36..40].copy_from_slice(&end);
+        let path = write(name, &stored(&header));
+        let ends = [least, most].map(|memory| run_within(memory, &path));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(ends, ["", "1\tReturn"], "{name}");
+    }
 }
 
 #[cfg(target_os = "linux")]

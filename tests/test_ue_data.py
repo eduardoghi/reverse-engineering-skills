@@ -12,13 +12,16 @@ repositories, not from the tools. Run with
 `python3 -m unittest discover -s tests`.
 """
 import datetime
+import glob
 import hashlib
 import json
 import os
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 
@@ -163,6 +166,9 @@ class LocresTest(Files):
         for version in (0, 1, 2, 3):
             with self.subTest(version=version):
                 self.assertEqual(self.ok("ue-locres", self.write(f"v{version}.locres", locres(version))), self.EXPECTED)
+
+    def test_version_says_which_one_runs(self):
+        self.assertRegex(self.ok("ue-locres", "--version"), r"\Aue-locres (\(Python\)|[0-9.]+ \(Rust\))\n\Z")
 
     def test_filter_on_key_or_text(self):
         path = self.write("f.locres", locres(1))
@@ -384,6 +390,9 @@ class SaveTest(Files):
     OLD = Gvas(package=500, custom_versions=False, inner_array_tag=False)
     NEW = Gvas(package=522, custom_versions=True, inner_array_tag=True)
 
+    def test_version_says_which_one_runs(self):
+        self.assertRegex(self.ok("ue-save", "--version"), r"\Aue-save (\(Python\)|[0-9.]+ \(Rust\))\n\Z")
+
     def test_header_and_values(self):
         out = self.ok("ue-save", "props", self.write("old.sav", self.OLD.build()))
         self.assertIn("save version 1, package version 500, engine 4.27.2-0 ++UE4+Release-4.27, "
@@ -499,6 +508,64 @@ class SaveTest(Files):
         with open(out, "rb") as fh:
             self.assertEqual(fh.read(), data)
         self.assertIn("Score\tIntProperty\t4 bytes\t42", self.ok("ue-save", "props", path))
+
+    def test_a_signal_while_writing_over_a_file_leaves_the_whole_one(self):
+        # A lease holds the program in its opening of the file, which only Linux offers.
+        if sys.platform != "linux":
+            return
+        import fcntl
+        data = self.OLD.build()
+        path = self.write("s.sav", chunked(data))
+        target = os.path.join(self.tmp.name, "s.gvas")
+        # A broken lease is told with SIGIO, which would end the tests.
+        self.addCleanup(signal.signal, signal.SIGIO, signal.signal(signal.SIGIO, lambda *_: None))
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal.Signals(number).name):
+                with open(target, "wb") as output:
+                    output.write(b"old")
+                with open(target, "rb") as held:
+                    fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                    process = subprocess.Popen([sys.executable, python_tool("ue-save"), "unpack", path, target],
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    self.addCleanup(process.kill)
+                    deadline = time.monotonic() + 30
+                    while fcntl.fcntl(held, fcntl.F_GETLEASE) == fcntl.F_WRLCK:
+                        self.assertIsNone(process.poll())
+                        self.assertLess(time.monotonic(), deadline, "the program didn't open the file")
+                        time.sleep(0.01)
+                    process.send_signal(number)
+                    fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+                    status = process.wait(30)
+                with open(target, "rb") as written:
+                    self.assertEqual(written.read(), data)
+                # The signal still ends the program, as the interruption that it is.
+                self.assertIn(status, (130, -number))
+
+    def test_a_signal_ends_the_opening_of_a_pipe_that_nothing_reads(self):
+        # What the program waits on is read from /proc, which only Linux has.
+        if sys.platform != "linux":
+            return
+        path = self.write("p.sav", chunked(self.OLD.build()))
+        pipe = os.path.join(self.tmp.name, "p.gvas")
+        os.mkfifo(pipe)
+        process = subprocess.Popen([sys.executable, python_tool("ue-save"), "unpack", path, pipe],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        deadline = time.monotonic() + 30
+        waits = []
+        # The kernel names the function that a blocked opening of a pipe waits in, and any thread can be the one opening.
+        while not any("partner" in name or "fifo" in name for name in waits):
+            self.assertIsNone(process.poll())
+            self.assertLess(time.monotonic(), deadline, "the program didn't open the pipe")
+            time.sleep(0.01)
+            waits = []
+            for task in glob.glob(f"/proc/{process.pid}/task/*"):
+                with open(f"{task}/wchan") as state:
+                    waits.append(state.read())
+        process.send_signal(signal.SIGTERM)
+        # A signal held here would never be raised, since the opening never ends.
+        self.assertEqual(process.wait(30), -signal.SIGTERM)
 
     def test_oodle_blocks_need_the_library(self):
         data = bytearray(chunked(self.OLD.build(), block=1 << 20))

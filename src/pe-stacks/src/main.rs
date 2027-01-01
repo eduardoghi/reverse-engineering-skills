@@ -141,7 +141,7 @@ fn main() -> ExitCode {
             });
         }
         Ok(Parsed::Help) => format!("{}{}", cli::USAGE, cli::HELP),
-        Ok(Parsed::Version) => format!("{TOOL} {}\n", env!("CARGO_PKG_VERSION")),
+        Ok(Parsed::Version) => format!("{TOOL} {} (Rust)\n", env!("CARGO_PKG_VERSION")),
         Err(message) => return usage_error(TOOL, cli::USAGE, &message),
     };
     written(common::stdout().and_then(|mut out| out.write_all(text.as_bytes())))

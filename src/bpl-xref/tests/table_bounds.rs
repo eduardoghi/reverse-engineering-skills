@@ -9,9 +9,9 @@
 //! and `calls` then drops true sites there.
 
 use bpl_xref::analysis::Analysis;
-use bpl_xref::case::{CaseOutcome, case_maps};
+use bpl_xref::case::{CaseEvidence, CaseMap, CaseOutcome, case_maps, run_case};
 use bpl_xref::cfg::{
-    CfgBudget, CfgLimits, FlowCache, FlowOptions, MAX_BOUND_CHAIN, UnresolvedReason,
+    CfgBudget, CfgLimits, FlowCache, FlowOptions, MAX_BOUND_CHAIN, Unfollowed, UnresolvedReason,
 };
 use bpl_xref::claim::Weakness;
 use bpl_xref::code_index::CodeIndex;
@@ -20,6 +20,8 @@ use bpl_xref::{
     Budget, CallsOptions, ClassIndex, ExportTable, ImportTable, PeView, Va, calls_command,
 };
 
+#[path = "support/held_addresses.rs"]
+mod held_addresses;
 #[path = "support/locate_images.rs"]
 mod locate_images;
 use locate_images::*;
@@ -201,6 +203,63 @@ fn a_mask_gives_the_table_only_when_every_value_it_admits_may_reach_it() {
     }
 }
 
+#[test]
+fn an_instruction_that_hands_the_control_over_between_the_bound_and_the_jump_refuses_the_table() {
+    // By the access that the decoder lists, `ebp` stays as it was in all.
+    let handing = [
+        ("hlt", "f4"),
+        ("out dx, al", "ee"),
+        ("out 0x80, al", "e680"),
+        ("cli", "fa"),
+        ("invd", "0f08"),
+        ("mov cr3, ecx", "0f22d9"),
+        ("bound ecx, [ebx]", "620b"),
+        ("getsec", "0f37"),
+        ("enclu", "0f01d7"),
+        ("vmfunc", "0f01d4"),
+        ("montmul", "f30fa6c0"),
+        ("rep xsha1", "f30fa6c8"),
+        ("rep xsha256", "f30fa6d0"),
+        ("rep xsha512, the other encoding", "f30fa6d8"),
+        ("rep xsha512", "f30fa6e0"),
+        ("rep ccs_hash", "f30fa6e8"),
+        ("the undocumented f3 0f a6 f0", "f30fa6f0"),
+        ("the undocumented f3 0f a6 f8", "f30fa6f8"),
+        ("xstore", "0fa7c0"),
+        ("rep xstore, the other encoding", "f30fa7f8"),
+        ("rep xcryptecb", "f30fa7c8"),
+        ("rep xcryptcbc", "f30fa7d0"),
+        ("rep xcryptctr", "f30fa7d8"),
+        ("rep xcryptcfb", "f30fa7e0"),
+        ("rep xcryptofb", "f30fa7e8"),
+        ("rep ccs_encrypt", "f30fa7f0"),
+    ];
+    let bounded = |between: &str| {
+        // cmp ebp, 7; ja END; `between`; mov eax, ebp; jmp [eax*4 + TABLE].
+        let after = in_a_flow_and_in_bytes(8, |code| {
+            code.raw("83fd07").short(JA, END).raw(between);
+            code.raw("8bc5").dispatch()
+        });
+        // The same with `between` right after the comparison.
+        let before = in_a_flow_and_in_bytes(8, |code| {
+            code.raw("83fd07").raw(between).short(JA, END);
+            code.raw("8bc5").dispatch()
+        });
+        // mov ebp, ecx; and ebp, 7; `between`; mov eax, ebp; jmp.
+        let masked = in_a_flow_and_in_bytes(8, |code| {
+            code.raw("8be9 83e507").raw(between).raw("8bc5").dispatch()
+        });
+        (after, before, masked)
+    };
+    let table = (Some(8), Some(8));
+    assert_eq!(bounded("90"), (table, table, (Some(8), None)));
+    assert_eq!(bounded("0f31").0, table, "rdtsc");
+    let none = (None, None);
+    for (text, between) in handing {
+        assert_eq!(bounded(between), (none, none, none), "{text}");
+    }
+}
+
 /// Checks that neither `div` nor `idiv`, written between `before` and
 /// `mov eax, ecx; and eax, 7`, lets the mask give the table.
 fn check_divisions(before: &str, divisions: [&str; 2]) {
@@ -280,6 +339,18 @@ fn another_way_into_a_mask_adds_no_value() {
     };
     case.near(0xe9, START + 2);
     assert_eq!(values(&pe.build(), site), Some(8));
+}
+
+#[test]
+fn a_mask_with_a_hole_or_without_a_zero_bit_is_not_the_bound() {
+    for (text, mask) in [("and eax, 5", "83e005"), ("and eax, -1", "83e0ff")] {
+        // The reason is that of evidence which bounds nothing.
+        assert_eq!(
+            in_a_flow_and_in_bytes(8, |code| code.raw(mask).dispatch()),
+            (None, None),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -433,6 +504,277 @@ fn the_high_byte_of_a_compared_register_gives_no_table() {
     ]);
 }
 
+#[test]
+fn a_copy_a_mask_or_a_second_extension_above_an_extension_gives_no_table() {
+    let bounded = |bound: &str, steps: &str| {
+        in_a_flow_and_in_bytes(8, |code| {
+            code.raw(bound).short(JA, END).raw(steps).dispatch()
+        })
+    };
+    // cmp ecx, 7; mov eax, ecx; movzx eax, al
+    assert_eq!(bounded("83f907", "8bc1"), (Some(8), Some(8)));
+    assert_eq!(bounded("83f907", "8bc1 0fb6c0"), (None, None));
+    // cmp ax, 7; movzx eax, ax; movzx eax, al. Read from its second
+    // byte, the comparison is of `eax`.
+    assert_eq!(bounded("6683f807", "0fb7c0"), (Some(8), None));
+    assert_eq!(bounded("6683f807", "0fb7c0 0fb6c0"), (None, None));
+    let masked =
+        |steps: &str| in_a_flow_and_in_bytes(8, |code| code.raw(MASK).raw(steps).dispatch());
+    assert_eq!(masked(""), (Some(8), None));
+    assert_eq!(masked("0fb6c0"), (None, None));
+}
+
+#[test]
+fn an_index_table_takes_no_mask_and_no_index_past_a_byte_that_it_replaces() {
+    const INDEX: u32 = 0x1500;
+    let read = |bound: &str, branch: bool, load: &str| {
+        in_a_flow_and_in_bytes(8, |code| {
+            code.raw(bound);
+            if branch {
+                code.short(JA, END);
+            }
+            code.raw(load).bytes(&(va(INDEX).0 as u32).to_le_bytes());
+            code.pe.code(INDEX, &[0; 257]);
+            code.dispatch()
+        })
+    };
+    assert_eq!(read(MASK, false, "0fb680"), (None, None));
+    // The upper bits of `eax` stay when `mov al, [eax + INDEX]` runs.
+    let (cmp_255, cmp_256) = ("3dff000000", "3d00010000");
+    assert_eq!(read(cmp_255, true, "8a80"), (Some(256), Some(256)));
+    assert_eq!(read(cmp_256, true, "8a80"), (None, None));
+    assert_eq!(read(cmp_256, true, "0fb680"), (Some(257), Some(257)));
+}
+
+#[test]
+fn the_constant_of_a_refused_comparison_is_not_a_comparison() {
+    // The bytes after the first ones read as `cmp al, imm8`.
+    for (text, comparison, extension) in [
+        ("cmp ax, 0x3c", "663d3c00", "0fb6c0"),
+        ("cmp dword [ebp + 0x3c], 5", "837d3c05", "0fb6c0"),
+    ] {
+        let read = in_a_flow_and_in_bytes(6, |code| {
+            code.raw(comparison).short(JA, END);
+            code.raw(extension).dispatch()
+        });
+        assert_eq!(read, (None, None), "{text}");
+    }
+    // A byte that is not part of the comparison leaves the table as it is.
+    for (text, before) in [
+        ("ret", "c3"),
+        ("jmp END", "eb4c"),
+        ("mov eax, 0x3c", "b83c000000"),
+    ] {
+        let (pe, site) = program(6, |code| {
+            code.raw(before).raw("3c05").short(JA, END);
+            code.raw("0fb6c0").dispatch()
+        });
+        assert_eq!(values(&pe.build(), site), Some(6), "{text}");
+    }
+    // cmp eax, 0x3d; add eax, 0x77000000; nop; jmp [eax*4 + TABLE]. From the
+    // third byte, cmp eax, 5; ja FAR and the same jump. The first comparison
+    // ends inside the second one, so that one is not its constant.
+    const FAR: u32 = START + 9 - 0x70;
+    let (mut pe, site) = program(6, |code| {
+        code.raw("83f83d05000000").short(JA, FAR).dispatch()
+    });
+    pe.code(FAR, &[0xc3]);
+    assert_eq!(values(&pe.build(), site), Some(6));
+}
+
+/// `cmp eax, 1; ja END`, `load`, whose last four bytes are the address of the
+/// indexes 0 and 1, and the jump.
+fn index_table_read_by(load: &str) -> (Option<u32>, Option<u32>) {
+    const INDEX: u32 = 0x1500;
+    in_a_flow_and_in_bytes(2, |code| {
+        code.raw("83f801").short(JA, END).raw(load);
+        code.bytes(&(va(INDEX).0 as u32).to_le_bytes());
+        code.pe.code(INDEX, &[0, 1]);
+        code.dispatch()
+    })
+}
+
+#[test]
+fn a_prefix_that_names_a_segment_refuses_an_index_table() {
+    let table = (Some(2), Some(2));
+    for load in ["0fb680", "8a80"] {
+        assert_eq!(index_table_read_by(load), table, "{load}");
+        for segment in ["26", "2e", "36", "3e", "64", "65"] {
+            let load = format!("{segment} {load}");
+            assert_eq!(index_table_read_by(&load), (None, None), "{load}");
+        }
+        // A repetition prefix changes nothing.
+        for repetition in ["f2", "f3"] {
+            let load = format!("{repetition} {load}");
+            assert_eq!(index_table_read_by(&load), table, "{load}");
+        }
+    }
+}
+
+#[test]
+fn an_index_table_read_through_another_one_gives_no_table() {
+    // movzx eax, byte [eax + INDEX], twice
+    assert_eq!(index_table_read_by("0fb680 00154000 0fb680"), (None, None));
+}
+
+#[test]
+fn a_zero_extension_reaches_all_the_32_bits_of_the_index() {
+    // movzx ax, byte [eax + INDEX]
+    assert_eq!(index_table_read_by("66 0fb680"), (None, None));
+    let extended = |extension: &str| {
+        in_a_flow_and_in_bytes(6, |code| {
+            code.raw("3c05").short(JA, END).raw(extension).dispatch()
+        })
+    };
+    assert_eq!(extended("0fb6c0"), (Some(6), Some(6)));
+    assert_eq!(extended("66 0fb6c0"), (None, None), "movzx ax, al");
+    assert_eq!(extended("0fbec0"), (None, None), "movsx eax, al");
+}
+
+#[test]
+fn only_a_move_into_the_other_byte_leaves_the_index_as_it_was() {
+    // cmp al, 5; ja END; `between`; movzx eax, al; jmp [eax*4 + TABLE]
+    let below = |between: &str| {
+        in_a_flow_and_in_bytes(6, |code| {
+            code.raw("3c05").short(JA, END);
+            code.raw(between).raw("0fb6c0").dispatch()
+        })
+    };
+    // The same with `between` right after the comparison.
+    let above = |between: &str| {
+        in_a_flow_and_in_bytes(6, |code| {
+            code.raw("3c05").raw(between).short(JA, END);
+            code.raw("0fb6c0").dispatch()
+        })
+    };
+    for (text, moved) in [("mov ah, cl", "8ae1"), ("mov ah, [ecx]", "8a21")] {
+        let table = (Some(6), Some(6));
+        assert_eq!((below(moved), above(moved)), (table, table), "{text}");
+    }
+    for (text, other) in [
+        ("mov al, cl", "8ac1"),
+        ("mov ax, cx", "668bc1"),
+        ("not ah", "f6d4"),
+        ("xchg ah, cl", "86e1"),
+        ("lahf", "9f"),
+        ("movzx ax, cl", "660fb6c1"),
+    ] {
+        let none = (None, None);
+        assert_eq!((below(other), above(other)), (none, none), "{text}");
+    }
+    assert_eq!(below("0f92c4"), (None, None), "setb ah");
+}
+
+#[test]
+fn flags_that_an_instruction_leaves_undefined_are_not_the_ones_of_the_comparison() {
+    // cmp ebx, 5; `between`; ja END; mov eax, ebx; jmp [eax*4 + TABLE]
+    let bounded = |between: &str| {
+        in_a_flow_and_in_bytes(6, |code| {
+            code.raw("83fb05").raw(between).short(JA, END);
+            code.raw("8bc3").dispatch()
+        })
+    };
+    for (text, kept) in [("mov ecx, edx", "8bca"), ("not ecx", "f7d1")] {
+        assert_eq!(bounded(kept), (Some(6), Some(6)), "{text}");
+    }
+    for (text, changed) in [
+        // Every flag undefined.
+        ("div ecx", "f7f1"),
+        // All but the zero flag undefined.
+        ("bsf ecx, edx", "0fbcca"),
+        ("inc ecx", "41"),
+        ("add ecx, edx", "03ca"),
+    ] {
+        assert_eq!(bounded(changed), (None, None), "{text}");
+    }
+}
+
+/// The access of both lists fewer cells than they write, and every register.
+#[test]
+fn a_register_written_without_being_named_is_not_the_compared_one() {
+    // cmp edx, 7; ja END; `between`; mov eax, edx; jmp [eax*4 + TABLE]
+    let bounded = |between: &str| {
+        in_a_flow_and_in_bytes(8, |code| {
+            code.raw("83fa07").short(JA, END).raw(between);
+            code.raw("8bc2").dispatch()
+        })
+    };
+    assert_eq!(bounded("98"), (Some(8), Some(8)), "cwde");
+    for (text, between) in [
+        ("cdq", "99"),
+        ("mul ecx", "f7e1"),
+        ("div ecx", "f7f1"),
+        ("rdtsc", "0f31"),
+        ("xchg ecx, edx", "87ca"),
+        ("popad", "61"),
+    ] {
+        assert_eq!(bounded(between), (None, None), "{text}");
+    }
+}
+
+#[test]
+fn an_access_that_is_not_listed_whole_leaves_the_index_as_it_was() {
+    let table = (Some(6), Some(6));
+    for (text, between) in [("pushad", "60"), ("enter 8, 31", "c808001f")] {
+        let bounded = in_a_flow_and_in_bytes(6, |code| {
+            code.raw("83f805").short(JA, END).raw(between).dispatch()
+        });
+        assert_eq!(bounded, table, "{text}");
+    }
+}
+
+#[test]
+fn a_test_of_a_lost_index_says_that_its_bound_is_ambiguous() {
+    // `evidence`; mov ecx, 0; add eax, edx; jmp [eax*4 + TABLE]. The walk
+    // loses the index at the `add`, in the flow of an exported function and in
+    // the bytes alone.
+    let reason = |evidence: &str| {
+        let (mut pe, site) = program(6, |code| {
+            code.raw(evidence);
+            code.raw("b900000000 03c2").dispatch()
+        });
+        let in_bytes = match outcome(&pe.build(), site) {
+            CaseOutcome::NoBound => UnresolvedReason::JumpTableNoBound,
+            CaseOutcome::NotRecovered { .. } => UnresolvedReason::JumpTableAmbiguousBound,
+            other => panic!("{other:?}"),
+        };
+        pe.export("Dispatch", START);
+        match outcome(&pe.build(), site) {
+            CaseOutcome::Refused { reason, .. } => (reason, in_bytes),
+            other => panic!("{other:?}"),
+        }
+    };
+    for (text, evidence) in [
+        ("cmp eax, 5", "83f805"),
+        ("cmp al, 5", "3c05"),
+        ("cmp eax, ecx", "3bc1"),
+        ("cmp eax, [ebx]", "3b03"),
+        ("test eax, eax", "85c0"),
+        ("test ah, 1", "f6c401"),
+        ("and eax, 0x55", "83e055"),
+        ("and al, 5", "2405"),
+        ("je END", "744b"),
+    ] {
+        let ambiguous = UnresolvedReason::JumpTableAmbiguousBound;
+        assert_eq!(reason(evidence), (ambiguous, ambiguous), "{text}");
+    }
+    for (text, other) in [
+        ("nop", "90"),
+        ("cmp ecx, eax", "3bc8"),
+        ("cmp ecx, 5", "83f905"),
+        ("cmp [ebx], eax", "3903"),
+        ("test ecx, ecx", "85c9"),
+        ("and ecx, 5", "83e105"),
+        ("and eax, ecx", "23c1"),
+        ("and eax, [ebx]", "2303"),
+        ("or eax, 5", "83c805"),
+        ("sub eax, 5", "83e805"),
+    ] {
+        let (in_a_flow, _) = reason(other);
+        assert_eq!(in_a_flow, UnresolvedReason::JumpTableNoBound, "{text}");
+    }
+}
+
 /// An exported function that loads its selector, limits it with `bound` and
 /// jumps through a table of six entries. Right after the table starts a
 /// function that only a stored address shows. It starts with a `je`, and its
@@ -518,9 +860,11 @@ fn only_the_test_nearest_to_the_jump_is_read() {
     });
     assert_eq!(values(&data, site), Some(8));
     assert!(calls(&data, target).contains(&format!(
-        "    je? 0x{:08x}\n        reached from 0x{:08x}, not proven exclusive\n",
+        "    je? 0x{:08x}\n        reached from 0x{:08x}, not proven exclusive \
+         (the table at 0x{:08x} may end before it)\n",
         va(branch).0,
-        va(START).0
+        va(START).0,
+        va(TABLE).0
     )));
 }
 
@@ -687,4 +1031,332 @@ fn a_transfer_to_another_function_inside_the_chain_leaves_no_bound() {
     });
     let data = pe.build();
     assert_eq!((values(&data, site), doubt(&data)), (Some(3), None));
+}
+
+#[test]
+fn a_target_of_another_table_is_a_way_into_the_chain() {
+    const OTHER: u32 = 0x1380;
+    let bounded_by = |entry: u32| {
+        let (mut pe, site) = chain_beside(|code, _| {
+            // cmp ecx, 1; ja END; jmp [ecx*4 + OTHER]
+            code.raw("83f901").short(JA, END).raw("ff248d");
+            code.bytes(&(va(OTHER).0 as u32).to_le_bytes());
+        });
+        for (at, target) in [(OTHER, entry), (OTHER + 4, BODIES)] {
+            pe.code(at, &(va(target).0 as u32).to_le_bytes());
+        }
+        let data = pe.build();
+        (values(&data, START + 9), values(&data, site))
+    };
+    let jump = START + 0x17;
+    // The comparison, the branch after it and the jump.
+    assert_eq!(bounded_by(jump - 5), (Some(2), Some(3)));
+    assert_eq!(bounded_by(jump - 2), (Some(2), None));
+    assert_eq!(bounded_by(jump), (Some(2), None));
+}
+
+#[test]
+fn an_address_that_the_flow_holds_is_a_way_into_the_chain() {
+    let open = Some(Cause::Flow(Weakness::OpenPath {
+        edge: Some(UnresolvedReason::JumpTableAmbiguousBound),
+    }));
+    let jump = START + 0x17;
+    // The jump, the branch before it, and the comparison, whose address is a
+    // way into the whole chain.
+    for (address, known) in [(jump, false), (jump - 2, false), (jump - 5, true)] {
+        for (text, holder) in held_addresses::holders(va(address).0 as u32) {
+            let (pe, site) = chain_beside(|code, _| {
+                code.bytes(&holder);
+            });
+            assert_eq!(site, jump);
+            let data = pe.build();
+            let expected = if known { (Some(3), None) } else { (None, open) };
+            assert_eq!(
+                (values(&data, site), doubt(&data)),
+                expected,
+                "{address:x} {text}"
+            );
+        }
+    }
+    // jmp 0x23:jump, and xbegin jump / ret, which goes there when the
+    // transaction aborts.
+    let far = [&[0xea], &(va(jump).0 as u32).to_le_bytes()[..], &[0x23, 0]].concat();
+    let begin = [
+        &[0xc7, 0xf8],
+        &(jump - START - 10).to_le_bytes()[..],
+        &[0xc3],
+    ]
+    .concat();
+    for code in [far, begin] {
+        let (pe, site) = chain_beside(|other, _| {
+            other.bytes(&code);
+        });
+        assert_eq!(values(&pe.build(), site), None, "{code:x?}");
+    }
+}
+
+#[test]
+fn a_held_address_is_found_in_whatever_order_the_flow_holds_them() {
+    const PUSHES: u32 = BODIES + 0x40;
+    let jump = START + 0x17;
+    let mut order = [jump, START + 4, START + 2, START, END];
+    for _ in 0..order.len() {
+        order.rotate_left(1);
+        for reversed in [false, true] {
+            let mut held = order;
+            if reversed {
+                held.reverse();
+            }
+            let (pe, site) = chain_beside(|code, _| {
+                code.near(0xe9, PUSHES);
+                code.at = PUSHES;
+                for address in held {
+                    code.raw("68").bytes(&(va(address).0 as u32).to_le_bytes());
+                }
+                code.raw("c3");
+            });
+            assert_eq!(values(&pe.build(), site), None, "{held:x?}");
+        }
+    }
+}
+
+#[test]
+fn an_address_inside_an_instruction_of_the_chain_leaves_a_doubt() {
+    // The chain gives the map of what the flow has, and the flow does not have
+    // the code that starts inside the comparison, the branch or the jump. The
+    // last addresses are where the instructions start and where none is.
+    let conflict = Some(Cause::Flow(Weakness::OpenPath {
+        edge: Some(UnresolvedReason::InsideInstruction),
+    }));
+    let jump = START + 0x17;
+    let inside = [jump - 4, jump - 3, jump - 1, jump + 1, jump + 6];
+    let cases = inside.map(|address| (address, conflict));
+    for (address, expected) in cases
+        .into_iter()
+        .chain([(jump - 5, None), (jump + 7, None)])
+    {
+        let mut holders = held_addresses::holders(va(address).0 as u32);
+        // call address / ret, at START + 4.
+        let relative = address.wrapping_sub(START + 9).to_le_bytes();
+        holders.push(("call", [&[0xe8], &relative[..], &[0xc3]].concat()));
+        for (text, holder) in holders {
+            let (pe, site) = chain_beside(|code, _| {
+                code.bytes(&holder);
+            });
+            let data = pe.build();
+            assert_eq!(site, jump);
+            assert_eq!(
+                (values(&data, site), doubt(&data)),
+                (Some(3), expected),
+                "{address:x} {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_last_instruction_of_a_flow_is_a_way_into_the_chain_too() {
+    // `test edx, edx / je OTHER / jmp LAST`, OTHER and, after everything else,
+    // `LAST: cmp eax, 2 / ja END / jmp [eax*4 + TABLE]`.
+    const LAST: u32 = BODIES + 0x40;
+    let shape = |other: &[u8]| {
+        let (mut pe, site) = program(3, |code| {
+            code.raw("85d2").short(0x74, START + 9).near(0xe9, LAST);
+            code.bytes(other);
+            code.at = LAST;
+            code.raw("83f802").short(JA, END).dispatch()
+        });
+        pe.export("Dispatch", START);
+        (values(&pe.build(), site), site)
+    };
+    let (known, jump) = shape(&[0xc3]);
+    assert_eq!(known, Some(3));
+    let relative = jump.wrapping_sub(START + 14).to_le_bytes();
+    let mut holders = held_addresses::holders(va(jump).0 as u32);
+    holders.push(("call", [&[0xe8], &relative[..], &[0xc3]].concat()));
+    for (text, holder) in holders {
+        assert_eq!(shape(&holder), (None, jump), "{text}");
+    }
+}
+
+/// `cmp eax, 7; ja END; jmp [eax*4 + TABLE]`, with `end` at `END`.
+fn ended(end: &[u8]) -> (Vec<u8>, u32) {
+    let (mut pe, site) = program(8, |code| code.raw("83f807").short(JA, END).dispatch());
+    pe.code(END, end).export("Dispatch", START);
+    pe.export("@Unit@Callee$qqrv", CALLEE);
+    (pe.build(), site)
+}
+
+fn map_of(data: &[u8], site: u32) -> CaseMap {
+    match outcome(data, site) {
+        CaseOutcome::Map(map) => map,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `opcode 0x1b:address`.
+fn far(opcode: u8, address: u32) -> Vec<u8> {
+    let offset = (va(address).0 as u32).to_le_bytes();
+    [&[opcode], &offset[..], &[0x1b, 0x00]].concat()
+}
+
+#[test]
+fn a_map_says_what_its_flow_does_not_follow() {
+    let trap = Some(Unfollowed::Trap);
+    let far_jump = Some(Unfollowed::Reference(UnresolvedReason::FarBranch));
+    let other = Some(Unfollowed::OtherFunction);
+    // je Callee, `after` bytes past END.
+    let je = |after: u32| vec![0x74, (CALLEE - END - after - 2) as u8];
+    // push eax; push fs:[0]; mov fs:[0], esp, a frame written by hand; ret.
+    let mut frame = vec![0x50, 0x64, 0xff, 0x35, 0, 0, 0, 0];
+    frame.extend_from_slice(&[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3]);
+    let ends = [
+        ("ret", vec![0xc3], None),
+        ("hlt; ret", vec![0xf4, 0xc3], None),
+        ("into; ret", vec![0xce, 0xc3], trap),
+        ("int 0x80; ret", vec![0xcd, 0x80, 0xc3], trap),
+        ("int3", vec![0xcc], trap),
+        ("ud2", vec![0x0f, 0x0b], trap),
+        ("xbegin; ret", vec![0xc7, 0xf8, 0, 0, 0, 0, 0xc3], trap),
+        ("frame", frame, Some(Unfollowed::Frame)),
+        ("jmp far", far(0xea, CALLEE), far_jump),
+        ("jmp Callee", vec![0xeb, (CALLEE - END - 2) as u8], other),
+        // The first of the two, whatever their order.
+        (
+            "je Callee; into; ret",
+            [je(0), vec![0xce, 0xc3]].concat(),
+            trap,
+        ),
+        (
+            "je Callee; jmp far",
+            [je(0), far(0xea, CALLEE)].concat(),
+            far_jump,
+        ),
+        (
+            "je +7; jmp far; jmp Callee",
+            [&[0x74, 0x07], &far(0xea, CALLEE)[..], &[0xeb, 0x05]].concat(),
+            far_jump,
+        ),
+        // These calls return.
+        (
+            "call far; ret",
+            [far(0x9a, CALLEE), vec![0xc3]].concat(),
+            None,
+        ),
+        ("call eax; ret", vec![0xff, 0xd0, 0xc3], None),
+    ];
+    for (text, end, unfollowed) in ends {
+        let (data, site) = ended(&end);
+        let map = map_of(&data, site);
+        assert_eq!((map.bound, map.unfollowed), (8, unfollowed), "{text}");
+        // The flow is as exact as it was, for the owner and the fingerprint.
+        assert_eq!(map.evidence, CaseEvidence::Flow { start: va(START) });
+        assert_eq!(doubt(&data), None, "{text}");
+
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let mut out = Vec::new();
+        run_case(&mut out, &mut analysis, &[("site".to_owned(), va(site))]).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = printed
+            .lines()
+            .filter(|line| line.contains("evidence"))
+            .collect();
+        let what = match unfollowed {
+            None => None,
+            Some(Unfollowed::Trap) => Some("the code after an interrupt or a trap"),
+            Some(Unfollowed::Frame) => {
+                Some("the handler of an exception frame that it does not recognize")
+            }
+            Some(Unfollowed::OtherFunction) => Some("the other function that it jumps to"),
+            Some(Unfollowed::Reference(_)) => Some("the code after a jump (FarBranch)"),
+        };
+        let expected: Vec<String> = what
+            .into_iter()
+            .map(|what| {
+                format!(
+                    "    evidence: the flow of 0x00401180 does not follow {what}, \
+                     which may reach the jump with other values"
+                )
+            })
+            .collect();
+        assert_eq!(lines, expected, "{text}");
+    }
+}
+
+#[test]
+fn a_function_that_the_flow_leaves_for_may_come_back_into_the_chain() {
+    // test edx, edx / jne OUT / cmp eax, 3 / ja END / nop / jmp [eax*4 + TABLE],
+    // where OUT is Callee, which jumps to the nop, or mov eax, 9 / jmp Callee.
+    const OUT: u32 = START + 0x20;
+    for through_a_jmp in [true, false] {
+        let out = if through_a_jmp { OUT } else { CALLEE };
+        let mut middle = 0;
+        let (mut pe, site) = program(4, |code| {
+            code.raw("85d2")
+                .short(0x75, out)
+                .raw("83f803")
+                .short(JA, END);
+            middle = code.at;
+            code.raw("90");
+            let site = code.dispatch();
+            code.at = OUT;
+            code.raw("b809000000").near(0xe9, CALLEE);
+            code.at = CALLEE;
+            code.near(0xe9, middle);
+            site
+        });
+        pe.export("Dispatch", START);
+        pe.export("@Unit@Callee$qqrv", CALLEE);
+        let map = map_of(&pe.build(), site);
+        assert_eq!(
+            (map.bound, map.unfollowed),
+            (4, Some(Unfollowed::OtherFunction)),
+            "{through_a_jmp}"
+        );
+        assert_eq!(map.evidence, CaseEvidence::Flow { start: va(START) });
+    }
+}
+
+#[test]
+fn a_map_of_a_weak_flow_keeps_only_the_line_of_its_weakness() {
+    // into, and jmp 0x1b:START + 1, which is inside the comparison.
+    let end = [vec![0x74, 0x01, 0xce], far(0xea, START + 1)].concat();
+    let (data, site) = ended(&end);
+    let map = map_of(&data, site);
+    let weakness = Weakness::OpenPath {
+        edge: Some(UnresolvedReason::InsideInstruction),
+    };
+    let start = va(START);
+    assert_eq!(map.evidence, CaseEvidence::PartialFlow { start, weakness });
+    assert_eq!(map.unfollowed, None);
+}
+
+#[test]
+fn looking_for_what_a_flow_does_not_follow_pays_a_search_of_the_calls_for_each_reference_once_for_the_flow()
+ {
+    // `calls` times `call eax`, and `last`.
+    let paid = |calls: usize, last: &[u8]| {
+        let (data, site) = ended(&[&[0xff, 0xd0].repeat(calls), last].concat());
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let work = |analysis: &Analysis<'_, '_>| analysis.session_stats().unwrap().0.query_work;
+        analysis.claims(&[va(site)]).unwrap();
+        let claims = work(&analysis);
+        case_maps(&mut analysis, &[va(site)]).unwrap();
+        work(&analysis) - 2 * claims
+    };
+    // The bits of the number of calls and one more, for each call. The map
+    // itself reads every reference of its flow once.
+    for (calls, search) in [(1, 2), (4, 4), (16, 6)] {
+        let ret = [0xc3];
+        let searches = paid(calls, &ret) - paid(0, &ret);
+        assert_eq!(searches, calls as u64 * (search + 1), "{calls}");
+        // A weak flow is not asked.
+        let inside = far(0xea, START + 1);
+        let read = paid(calls, &inside) - paid(0, &inside);
+        assert_eq!(read, calls as u64, "{calls}");
+    }
 }

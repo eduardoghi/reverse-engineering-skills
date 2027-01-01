@@ -123,6 +123,11 @@ class FramesTest(unittest.TestCase):
     def frames(self, ip, *words):
         return self.tool.frames_of(self.ranges, self.starts, ip, struct.pack(f"<{len(words)}I", *words))
 
+    def test_version_says_which_one_runs(self):
+        result = subprocess.run([sys.executable, TOOL, "--version"], capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout.decode("utf-8").replace("\r\n", "\n"), r"\Ape-stacks (\(Python\)|[0-9.]+ \(Rust\))\n\Z")
+
     def test_a_line_of_the_maps_that_maps_nothing_is_skipped(self):
         lines = "", "# maps of the game", "# maps of the game while it was slow", "---- saved at noon ----"
         self.assertEqual(self.tool.load_images(lines), [])

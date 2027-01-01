@@ -463,7 +463,7 @@ fn the_first_wrong_argument_or_request_for_help_decides() {
     );
     assert_eq!(
         expect(0, &["--version"]).0,
-        concat!("pe-stacks ", env!("CARGO_PKG_VERSION"), "\n")
+        concat!("pe-stacks ", env!("CARGO_PKG_VERSION"), " (Rust)\n")
     );
     fails(
         &["--maps=no-maps", "--", "--all"],

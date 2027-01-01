@@ -5,6 +5,8 @@ use crate::common::escape_os;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub const NOT_ENOUGH_MEMORY: &str = "not enough memory for this installer";
+
 #[derive(Debug)]
 pub enum Error {
     /// What is wrong with the installer. Its name goes in front when this is shown.

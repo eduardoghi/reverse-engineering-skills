@@ -53,7 +53,7 @@ fn each_question_about_a_class_pays_for_its_searches() {
     for large in ["slots", "sections", "classes", "exports"] {
         let many = |name| if large == name { MANY } else { 1 };
         let mut lib = Package::new("lib.bpl");
-        let first = class(&mut lib, "TFirst", 0);
+        let first = class(&mut lib, "TObject", 0);
         for n in 0..many("classes") {
             class(&mut lib, &format!("T{n:04}"), first.cell);
         }
@@ -308,12 +308,34 @@ fn relink(world: &mut ClassWorld<'_, '_>) {
     let set = world.set;
     for (at, entry) in set.images()[0].classes().classes().iter().enumerate() {
         let id = ClassId(at as u32);
-        let link = world.read_parent(0, id, entry.vmt, &mut Budget::default());
+        let link = world.read_parent(0, id, entry, &mut Budget::default());
         let node = &mut world.nodes[at];
         node.link = link.unwrap().0;
         node.count = 1;
     }
     world.order = Vec::new();
+}
+
+/// A class without a parent pays for the comparison of its name too.
+#[test]
+fn a_class_without_a_parent_pays_for_its_name() {
+    for name in ["TObject", "TOther"] {
+        let mut app = Package::new("app.bpl");
+        let class = class(&mut app, name, 0);
+        let data = app.build();
+        let view = parse(&data);
+        let set = ImageSet::build(&[&view], &mut Budget::default()).unwrap();
+        let mut world = ClassWorld::build(&set, &mut Budget::default()).unwrap();
+        let entry = &set.images()[0].classes().classes()[0];
+        let field = ImageVa {
+            image: 0,
+            va: va(class.cell + PARENT),
+        };
+        let (field, _, link) = counted(|budget| world.follow_parent(field, budget).unwrap());
+        assert!(link.is_none());
+        let (paid, ..) = counted(|budget| world.read_parent(0, ClassId(0), entry, budget).unwrap());
+        assert_eq!(paid, field + ROOT.len() as u64);
+    }
 }
 
 /// Cutting the cycles and ordering the classes pay for each step and for
@@ -381,7 +403,7 @@ fn a_world_pays_for_each_of_its_images() {
 #[test]
 fn the_heap_of_a_world_is_charged() {
     let mut lib = Package::new("lib.bpl");
-    let base = class(&mut lib, "TBase", 0);
+    let base = class(&mut lib, "TObject", 0);
     lib.export("TBase", base.vmt);
     let mut app = Package::new("app.bpl");
     let inside = app.import("lib.bpl", "TBase");

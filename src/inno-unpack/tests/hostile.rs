@@ -8,6 +8,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use sha2::Digest as _;
+
+/// How the chunks are compressed, by the number that the metadata has for it.
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Stored = 0,
+    Bzip2 = 2,
+    Lzma = 3,
+    Lzma2 = 4,
+}
+
 #[derive(Clone)]
 struct File {
     name: String,
@@ -21,7 +32,9 @@ struct File {
     /// Whether Setup installs it with a wrong hash.
     unchecked: bool,
     encrypted: bool,
-    compressed: bool,
+    method: Method,
+    /// SHA-256 of its content.
+    digest: [u8; 32],
 }
 
 fn file(name: &str, chunk: u32, size: u64) -> File {
@@ -34,7 +47,8 @@ fn file(name: &str, chunk: u32, size: u64) -> File {
         repeated: false,
         unchecked: false,
         encrypted: false,
-        compressed: false,
+        method: Method::Stored,
+        digest: [0; 32],
     }
 }
 
@@ -65,8 +79,8 @@ fn setup(files: &[File]) -> Vec<u8> {
     // The password is "a", with a salt and a nonce of zeros and one iteration.
     fixed[94..98].copy_from_slice(b"\x60\x66\x5A\x52");
     fixed[114] = 1;
-    if files.iter().any(|file| file.compressed) {
-        fixed[160] = 4; // LZMA2
+    if let Some(file) = files.iter().find(|file| file.method != Method::Stored) {
+        fixed[160] = file.method as u8;
     }
     let mut data = vec![0; 4 * (33 + 4)];
     data.extend(fixed);
@@ -90,10 +104,15 @@ fn setup(files: &[File]) -> Vec<u8> {
         for number in [file.start, file.size, file.chunk_size] {
             locations.extend(number.to_le_bytes());
         }
+        locations.extend(file.digest);
         locations.resize(start + 87, 0);
-        locations[start + 84] = u8::from(file.encrypted) << 6 | u8::from(file.compressed) << 7;
+        let is_compressed = file.method != Method::Stored;
+        locations[start + 84] = u8::from(file.encrypted) << 6 | u8::from(is_compressed) << 7;
     }
     data.extend([0; 8]); // no wizard images
+    if files.iter().any(|file| file.method == Method::Bzip2) {
+        data.extend([0; 4]); // an empty DLL that decompresses
+    }
     stored(&data, &locations)
 }
 
@@ -128,6 +147,17 @@ fn installer(files: &[File], chunks: &[u8]) -> Vec<u8> {
 /// A program with its table in resource 11111, which is in the section at 0x1000. The section at 0x2000 holds the other
 /// data directories, which are relocations and thread-local storage.
 fn program(wide: bool, relocations: &[u8], tls_index: u32) -> Vec<u8> {
+    program_with(&[], &[], wide, relocations, tls_index)
+}
+
+/// The same, with files and their chunks at the end.
+fn program_with(
+    files: &[File],
+    chunks: &[u8],
+    wide: bool,
+    relocations: &[u8],
+    tls_index: u32,
+) -> Vec<u8> {
     const RESOURCES: usize = 0x400;
     const OTHER: usize = 0x600;
     let base = 0x40_0000;
@@ -172,9 +202,9 @@ fn program(wide: bool, relocations: &[u8], tls_index: u32) -> Vec<u8> {
         put(RESOURCES + 0x18 * level + 12, &entry.concat());
     }
     put(RESOURCES + 0x48, &[word(0x1100), word(64)].concat());
-    let setup = setup(&[]);
+    let setup = setup(files);
     put(RESOURCES + 0x100, &table(0x800, 0x800 + setup.len()));
-    let whole = [data, setup].concat();
+    let whole = [data, setup, chunks.to_vec()].concat();
     let size = whole.len();
     announce(whole, RESOURCES + 0x100, size)
 }
@@ -602,14 +632,55 @@ fn an_output_that_was_closed_is_a_success() {
     assert_eq!(shell.arg(&path).status().unwrap().code(), Some(0));
 }
 
+/// Waits for the program to end, or for something else before that. The limit only keeps a program that is stuck from
+/// holding the tests forever.
+#[cfg(unix)]
+fn wait_until(
+    child: &mut std::process::Child,
+    done: impl Fn() -> bool,
+) -> Option<std::process::ExitStatus> {
+    let start = std::time::Instant::now();
+    while !done() {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        let late = start.elapsed().as_secs() > 120;
+        if late {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(!late, "the program is stuck");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}
+
+/// What goes before a command so that it starts with no interruption ignored. A signal that the caller ignores stays
+/// ignored in the program, as a script does to SIGINT for what it starts with &. Not every system has an env that can
+/// undo that.
+#[cfg(unix)]
+fn default_signals() -> &'static [&'static str] {
+    const ENV: &[&str] = &["env", "--default-signal=INT,TERM,HUP"];
+    let can = Command::new(ENV[0])
+        .args([ENV[1], "true"])
+        .stderr(std::process::Stdio::null())
+        .status();
+    if can.is_ok_and(|status| status.success()) {
+        ENV
+    } else {
+        &[]
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn an_interruption_leaves_only_complete_files() {
     let folder = Folder::new("interrupted");
-    // Both files are at the end of a chunk of 2 GiB of zeros, and each one needs all of it.
+    // Two files are at the end of a chunk of 1 TiB of zeros, and need all of it. That takes many minutes, so the
+    // tool is still at work when the signal comes, however late a busy machine sends it.
     let far = File {
-        start: 1 << 31,
-        chunk_size: (1 << 31) + 1,
+        start: 1 << 40,
+        chunk_size: (1 << 40) + 2,
         ..file("far", 12, 1)
     };
     let near = file("near", 0, 8);
@@ -618,33 +689,518 @@ fn an_interruption_leaves_only_complete_files() {
         near,
         far.clone(),
         File {
-            name: "again".to_owned(),
+            name: "farther".to_owned(),
+            start: (1 << 40) + 1,
             ..far
         },
     ];
-    let path = folder.write("setup.exe", &installer(&files, chunk));
-    let size = fs::metadata(&path).unwrap().len() + (1 << 31) + 1;
+    // A file without PE headers would be read whole before anything is extracted.
+    let path = folder.write("setup.exe", &program_with(&files, chunk, false, &[], 0));
+    let size = fs::metadata(&path).unwrap().len() + (1 << 40) + 2;
     let sparse = fs::File::options().write(true).open(&path).unwrap();
     sparse.set_len(size).unwrap();
-    let tool = env!("CARGO_BIN_EXE_inno-unpack");
     for signal in ["-INT", "-TERM"] {
         let out = folder.0.join(signal);
-        let mut child = Command::new(tool)
-            .arg("extract")
+        let mut command = default_signals().to_vec();
+        command.extend([env!("CARGO_BIN_EXE_inno-unpack"), "extract"]);
+        let mut child = Command::new(command[0])
+            .args(&command[1..])
             .args([&path, &out])
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         // The handler is there before the output directory.
-        while !out.exists() {
-            assert!(child.try_wait().unwrap().is_none());
-            std::thread::yield_now();
-        }
+        let ended = wait_until(&mut child, || out.exists());
+        assert_eq!(ended, None);
         let id = child.id().to_string();
         let killed = Command::new("kill").args([signal, &id]).status().unwrap();
         assert!(killed.success());
-        assert_eq!(child.wait().unwrap().code(), Some(130));
+        let ended = wait_until(&mut child, || false).unwrap();
+        assert_eq!(ended.code(), Some(130));
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+    }
+}
+
+/// The size of the file that is being written when the signals come, which is enough for the tool to be still at it when
+/// it is stopped.
+#[cfg(target_os = "linux")]
+const BIG: u64 = 1 << 26;
+
+/// The code of a run, whether it said that it was interrupted, and the files of its output with their sizes.
+#[cfg(target_os = "linux")]
+type Left = (Option<i32>, bool, Vec<(String, u64)>);
+
+#[cfg(target_os = "linux")]
+fn send(signal: &str, id: u32) {
+    let sent = Command::new("kill")
+        .args([signal, &id.to_string()])
+        .status();
+    assert!(sent.unwrap().success());
+}
+
+/// Whether every thread of the program is stopped.
+#[cfg(target_os = "linux")]
+fn is_stopped(id: u32) -> bool {
+    let threads = fs::read_dir(format!("/proc/{id}/task")).unwrap();
+    threads.into_iter().all(|thread| {
+        let state = fs::read_to_string(thread.unwrap().path().join("stat"));
+        state.is_ok_and(|state| {
+            let state = state.rsplit(") ").next();
+            state.is_some_and(|state| state.starts_with('T'))
+        })
+    })
+}
+
+/// The files under a folder, with their sizes.
+#[cfg(target_os = "linux")]
+fn files_in(folder: &std::path::Path, under: &str, found: &mut Vec<(String, u64)>) {
+    for entry in fs::read_dir(folder.join(under)).unwrap() {
+        let entry = entry.unwrap();
+        let name = format!("{under}{}", entry.file_name().into_string().unwrap());
+        if entry.file_type().unwrap().is_dir() {
+            files_in(folder, &format!("{name}/"), found);
+        } else {
+            found.push((name, entry.metadata().unwrap().len()));
+        }
+    }
+}
+
+/// A program that doesn't outlive its test, also when the test fails.
+#[cfg(target_os = "linux")]
+struct Running(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A pipe that takes nothing more until something reads it.
+#[cfg(target_os = "linux")]
+fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NONBLOCK on the processors that CI has.
+    const NONBLOCKING: i32 = 0o4000;
+    let (read, write) = std::io::pipe().unwrap();
+    // A description of its own, so that the one that the program gets still waits.
+    let path = format!("/proc/self/fd/{}", write.as_raw_fd());
+    let mut options = fs::OpenOptions::new();
+    let mut filler = options
+        .write(true)
+        .custom_flags(NONBLOCKING)
+        .open(path)
+        .unwrap();
+    for size in [4096, 1] {
+        let full = loop {
+            if let Err(error) = filler.write(&[b'x'; 4096][..size]) {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    (read, write)
+}
+
+/// The tool as a shell starts it after `trap`.
+#[cfg(target_os = "linux")]
+fn shell(trap: &str) -> Command {
+    let mut words = default_signals().to_vec();
+    words.extend(["sh", "-c"]);
+    let mut command = Command::new(words[0]);
+    command
+        .args(&words[1..])
+        .arg(format!("{trap} exec \"$0\" \"$@\""))
+        .arg(env!("CARGO_BIN_EXE_inno-unpack"));
+    command
+}
+
+/// Extracts after `trap` into a folder that holds files of the user and the temporary folder of another run. The program
+/// is stopped in the middle of the second file, gets the signals and goes on. With `unread`, its stderr is a pipe that
+/// nobody reads.
+#[cfg(target_os = "linux")]
+// Clippy only lets a test panic.
+#[allow(clippy::panic)]
+fn signalled(test: &str, trap: &str, signals: &[&str], unread: bool) -> Left {
+    let folder = Folder::new(test);
+    // The second file is a chunk of zeros that takes no disk. Nobody checks the hashes of these files.
+    let files = [file("first", 0, 8), file("big", 12, BIG)].map(|file| File {
+        unchecked: true,
+        ..file
+    });
+    let chunks = b"zlb\x1a\x07\x07\x07\x07\x07\x07\x07\x07zlb\x1a";
+    // A file without PE headers would be read whole before anything is extracted.
+    let path = folder.write("setup.exe", &program_with(&files, chunks, false, &[], 0));
+    let sparse = fs::File::options().write(true).open(&path).unwrap();
+    sparse
+        .set_len(sparse.metadata().unwrap().len() + BIG)
+        .unwrap();
+    let out = folder.0.join("out");
+    // Whether the first file had its name and the size of the second one, each time that it was too late.
+    let mut tries = Vec::new();
+    for _ in 0..20 {
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(out.join(".inno-unpack-0-0")).unwrap();
+        fs::write(out.join(".inno-unpack-0-0/1"), "other").unwrap();
+        fs::write(out.join("user.txt"), "mine").unwrap();
+        fs::write(out.join("big"), "old").unwrap();
+        let full = unread.then(full_pipe);
+        let (reader, stderr) = match full {
+            Some((reader, writer)) => (Some(reader), writer.into()),
+            None => (None, std::process::Stdio::piped()),
+        };
+        let mut child = shell(trap)
+            .arg("extract")
+            .args([&path, &out])
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let id = child.id();
+        let staged = out.join(format!(".inno-unpack-{id}-0/1"));
+        let size = || fs::metadata(&staged).map_or(0, |data| data.len());
+        // It runs in short steps until the first file has its name and the second one is on the way. While it is
+        // stopped, a slow disk can finish the first file and the second one doesn't grow.
+        let start = std::time::Instant::now();
+        let is_ready = loop {
+            send("-STOP", id);
+            if wait_until(&mut child, || is_stopped(id)).is_some() {
+                break false;
+            }
+            let has_first = out.join("first").exists();
+            if size() > BIG / 2 {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                tries.push((has_first, size()));
+                break false;
+            }
+            if has_first && size() > 0 {
+                break true;
+            }
+            let late = start.elapsed().as_secs() > 120;
+            if late {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            assert!(!late, "the program is stuck");
+            send("-CONT", id);
+        };
+        if !is_ready {
+            continue;
+        }
+        let send_all = || signals.iter().for_each(|signal| send(signal, id));
+        send_all();
+        send_all();
+        send("-CONT", id);
+        // When a signal is ignored, the others end the program again after the cleanup, so sending them again once it
+        // goes on could end it by one of them.
+        let resend = || {
+            if trap.is_empty() {
+                send_all();
+            }
+            false
+        };
+        assert!(wait_until(&mut child, resend).is_some());
+        let done = child.wait_with_output().unwrap();
+        drop(reader);
+        let mut left = Vec::new();
+        files_in(&out, "", &mut left);
+        left.sort();
+        for (name, content) in [
+            (".inno-unpack-0-0/1", &b"other"[..]),
+            ("first", &[7; 8]),
+            ("user.txt", b"mine"),
+        ] {
+            assert_eq!(fs::read(out.join(name)).unwrap(), content, "{name}");
+        }
+        if left.iter().any(|(name, size)| name == "big" && *size == 3) {
+            assert_eq!(fs::read(out.join("big")).unwrap(), b"old");
+        }
+        fs::remove_dir_all(&out).unwrap();
+        let said = done.stderr.ends_with(b"inno-unpack: interrupted\n");
+        if said {
+            // The file that was published before the signal is still told, and before the interruption.
+            let err = String::from_utf8(done.stderr).unwrap();
+            let lines: Vec<_> = err.lines().collect();
+            assert_eq!(lines.len(), 2, "{err}");
+            assert!(
+                lines[0].starts_with(KEPT) && lines[0].ends_with("/first"),
+                "{err}"
+            );
+        }
+        return (done.status.code(), said, left);
+    }
+    panic!("the program was never stopped in time: {tries:?}");
+}
+
+#[cfg(unix)]
+const KEPT: &str = "inno-unpack: hash mismatch, kept because Setup doesn't check it\t";
+
+/// What an extraction leaves when it is interrupted in the middle of the second file, and when it isn't interrupted.
+#[cfg(target_os = "linux")]
+fn expected(is_interrupted: bool) -> Left {
+    let big = if is_interrupted { 3 } else { BIG };
+    let files = [
+        (".inno-unpack-0-0/1", 5),
+        ("big", big),
+        ("first", 8),
+        ("user.txt", 4),
+    ];
+    let files = files.map(|(name, size)| (name.to_owned(), size));
+    // A file with a hash that Setup doesn't check ends the run with 1.
+    let code = if is_interrupted { 130 } else { 1 };
+    (Some(code), is_interrupted, files.into())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interruption_that_the_caller_does_not_ignore_cleans_up() {
+    let cases: [(&str, &[&str]); 12] = [
+        ("trap '' HUP;", &["-HUP", "-INT"]),
+        ("trap '' HUP;", &["-INT", "-TERM"]),
+        ("trap '' HUP;", &["-HUP", "-TERM"]),
+        ("trap '' INT;", &["-INT", "-TERM"]),
+        ("trap '' INT;", &["-INT", "-HUP"]),
+        ("trap '' TERM;", &["-TERM", "-INT"]),
+        ("trap '' TERM;", &["-TERM", "-HUP"]),
+        ("trap '' INT HUP;", &["-INT", "-HUP", "-TERM"]),
+        ("", &["-INT"]),
+        ("", &["-TERM"]),
+        ("", &["-HUP"]),
+        ("", &["-INT", "-TERM", "-HUP"]),
+    ];
+    let done = cases.map(|(trap, signals)| (trap, signals, signalled("cut", trap, signals, false)));
+    assert_eq!(
+        done,
+        cases.map(|(trap, signals)| (trap, signals, expected(true)))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interruption_that_the_caller_ignores_changes_nothing() {
+    for signal in ["INT", "TERM", "HUP"] {
+        let trap = format!("trap '' {signal};");
+        let done = signalled("ignored", &trap, &[&format!("-{signal}")], false);
+        assert_eq!(done, expected(false), "{signal}");
+    }
+}
+
+/// The one signal has come before the tool says which files have a wrong hash and that it was interrupted, and nothing
+/// takes those lines. The temporary folder is gone before them.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interruption_ends_the_program_even_if_nothing_takes_its_messages() {
+    let done = signalled("unread", "trap '' HUP;", &["-TERM"], true);
+    let (code, _, files) = expected(true);
+    assert_eq!(done, (code, false, files));
+}
+
+/// Two files with a wrong hash, one that Setup doesn't check and one that it does.
+#[cfg(target_os = "linux")]
+fn two_wrong_hashes() -> Vec<u8> {
+    let files = [file("first", 0, 4), file("second", 8, 4)];
+    let [first, second] = files;
+    let first = File {
+        unchecked: true,
+        ..first
+    };
+    // A file without PE headers would add a line of its own to stderr.
+    program_with(&[first, second], b"zlb\x1adatazlb\x1amore", false, &[], 0)
+}
+
+/// The names in a folder.
+fn names_in(folder: &std::path::Path) -> Vec<String> {
+    let entries = fs::read_dir(folder).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The lines that say what became of the two files, in the order of the installer.
+#[cfg(target_os = "linux")]
+fn tells_both(said: &str) -> bool {
+    let lines: Vec<_> = said.lines().collect();
+    let removed = "inno-unpack: hash mismatch, removed\t";
+    matches!(lines[..], [first, second]
+        if first.starts_with(KEPT) && first.ends_with("/first")
+            && second.starts_with(removed) && second.ends_with("/second"))
+}
+
+/// Runs an extraction after `trap` up to where it waits for someone to read, its summary or its lines about the files.
+/// The temporary folder is gone by then. Sends it SIGTERM once and checks that the signal ends it when `trap` ignores
+/// another one. When nothing is ignored, the signal doesn't end it, and it goes on once something reads.
+#[cfg(target_os = "linux")]
+fn waiting(trap: &str, on_stdout: bool) {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    let case = format!("{trap} stdout={on_stdout}");
+    let folder = Folder::new("waiting");
+    let path = folder.write("setup.exe", &two_wrong_hashes());
+    let out = folder.0.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("user.txt"), "mine").unwrap();
+    let (mut reader, writer) = full_pipe();
+    let mut command = shell(trap);
+    command.arg("extract").args([&path, &out]);
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if on_stdout {
+        command.stdout(writer);
+    } else {
+        command.stderr(writer);
+    }
+    let mut child = Running(command.spawn().unwrap());
+    // It keeps the end of the pipe that writes until it is dropped.
+    drop(command);
+    let wchan = format!("/proc/{}/wchan", child.0.id());
+    let is_waiting = || fs::read_to_string(&wchan).is_ok_and(|at| at.contains("pipe_write"));
+    assert_eq!(wait_until(&mut child.0, is_waiting), None, "{case}");
+    assert_eq!(names_in(&out), ["first", "user.txt"], "{case}");
+    send("-TERM", child.0.id());
+    // The end that reads stays open, on one side or the other, until the program ends.
+    let taken = if !trap.is_empty() {
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            let mut taken = Vec::new();
+            reader.read_to_end(&mut taken).map(|_| taken)
+        }))
+    };
+    let status = wait_until(&mut child.0, || false).unwrap();
+    let ended = (status.code(), status.signal());
+    if let Some(taken) = taken {
+        assert_eq!(ended, (Some(1), None), "{case}");
+        let taken = String::from_utf8(taken.join().unwrap().unwrap()).unwrap();
+        let said = taken.trim_start_matches('x');
+        if on_stdout {
+            assert!(said.starts_with("1 files written to "), "{case} {said}");
+        } else {
+            assert!(tells_both(said), "{case} {said}");
+        }
+    } else {
+        assert_eq!(ended, (None, Some(15)), "{case}");
+    }
+    assert_eq!(names_in(&out), ["first", "user.txt"], "{case}");
+    assert_eq!(fs::read(out.join("first")).unwrap(), b"data");
+    assert_eq!(fs::read(out.join("user.txt")).unwrap(), b"mine");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_waits_for_a_reader_is_ended_as_without_a_handler() {
+    for trap in ["", "trap '' HUP;", "trap '' INT;"] {
+        for on_stdout in [true, false] {
+            waiting(trap, on_stdout);
+        }
+    }
+}
+
+/// The temporary folder can't be made, and the message about that waits for a reader. The signals were already held for
+/// the folder, so this way out has to release them too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_without_a_temporary_folder_is_ended_while_it_says_so() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    let folder = Folder::new("no-staging");
+    let path = folder.write("setup.exe", &two_wrong_hashes());
+    let out = folder.0.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::create_dir(out.join("probe")).is_ok() {
+        eprintln!("skipped, this user writes to a folder that is only for reading");
+        return;
+    }
+    for trap in ["", "trap '' HUP;"] {
+        let (mut reader, writer) = full_pipe();
+        let mut command = shell(trap);
+        command.arg("extract").args([&path, &out]);
+        command.stdout(std::process::Stdio::null()).stderr(writer);
+        let mut child = Running(command.spawn().unwrap());
+        // It keeps the end of the pipe that writes until it is dropped.
+        drop(command);
+        let wchan = format!("/proc/{}/wchan", child.0.id());
+        let is_waiting = || fs::read_to_string(&wchan).is_ok_and(|at| at.contains("pipe_write"));
+        assert_eq!(wait_until(&mut child.0, is_waiting), None, "{trap}");
+        send("-TERM", child.0.id());
+        // The end that reads stays open, on one side or the other, until the program ends.
+        let taken = if !trap.is_empty() {
+            None
+        } else {
+            Some(std::thread::spawn(move || {
+                let mut taken = Vec::new();
+                reader.read_to_end(&mut taken).map(|_| taken)
+            }))
+        };
+        let status = wait_until(&mut child.0, || false).unwrap();
+        let ended = (status.code(), status.signal());
+        if let Some(taken) = taken {
+            assert_eq!(ended, (Some(2), None), "{trap}");
+            let taken = String::from_utf8(taken.join().unwrap().unwrap()).unwrap();
+            let said = taken.trim_start_matches('x');
+            assert!(said.contains("/out: Permission denied"), "{said}");
+        } else {
+            assert_eq!(ended, (None, Some(15)), "{trap}");
+        }
+        assert!(names_in(&out).is_empty(), "{trap}");
+    }
+}
+
+/// The lines about the files come out after the temporary folder is gone, also when the extraction ends in an error.
+#[cfg(unix)]
+#[test]
+fn files_with_a_wrong_hash_are_told_when_the_extraction_fails() {
+    let folder = Folder::new("told-on-failure");
+    // The second file is larger than what the shell lets the program write.
+    let files = [file("first", 0, 4), file("big", 8, 1 << 20)].map(|file| File {
+        unchecked: true,
+        ..file
+    });
+    let mut chunks = b"zlb\x1adatazlb\x1a".to_vec();
+    chunks.resize(chunks.len() + (1 << 20), 7);
+    let path = folder.write("setup.exe", &program_with(&files, &chunks, false, &[], 0));
+    let out = folder.0.join("out");
+    let mut shell = Command::new("sh");
+    shell.args([
+        "-c",
+        "trap '' XFSZ; ulimit -f 64; exec \"$0\" extract \"$1\" \"$2\"",
+        env!("CARGO_BIN_EXE_inno-unpack"),
+    ]);
+    let output = shell.arg(&path).arg(&out).output().unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    let lines: Vec<_> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(
+        lines[0].starts_with(KEPT) && lines[0].ends_with("/first"),
+        "{err}"
+    );
+    assert!(lines[1].contains("/.inno-unpack-"), "{err}");
+    assert_eq!(names_in(&out), ["first"]);
+}
+
+/// The lines about the files are still part of what makes a success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_line_about_a_file_that_is_lost_is_not_a_success() {
+    let folder = Folder::new("lost-line");
+    let path = folder.write("setup.exe", &two_wrong_hashes());
+    for (stderr, expected) in [("/dev/null", 1), ("/dev/full", 2)] {
+        let out = folder.0.join(expected.to_string());
+        let stderr = fs::File::options().write(true).open(stderr).unwrap();
+        let mut extract = Command::new(env!("CARGO_BIN_EXE_inno-unpack"));
+        extract.arg("extract").args([&path, &out]).stderr(stderr);
+        let status = extract.stdout(std::process::Stdio::null()).status();
+        assert_eq!(status.unwrap().code(), Some(expected));
+        assert_eq!(names_in(&out), ["first"]);
     }
 }
 
@@ -770,7 +1326,7 @@ fn damaged_data_does_not_hide_the_other_chunks() {
     let folder = Folder::new("damaged-data");
     // The compressed data of the first chunk is damaged and its mark is whole.
     let damaged = |name| File {
-        compressed: true,
+        method: Method::Lzma2,
         ..file(name, 0, 4)
     };
     let files = [
@@ -854,4 +1410,460 @@ fn the_size_of_a_file_does_not_hide_what_was_added() {
         let expected = format!("7 bytes come after the end of the installer, from {end:#x} on");
         assert!(message.contains(&expected), "{message}");
     }
+}
+
+const TEXTS: [&str; 2] = ["first ", "second "];
+
+/// Two files in one chunk, with these texts 20 times each, and maybe a file of 5 bytes where the data ends and an empty
+/// one after it.
+fn two_texts(method: Method, chunk: &[u8], has_more: bool) -> Vec<u8> {
+    let files = two_texts_files(method, chunk, has_more);
+    installer(&files, &[b"zlb\x1a", chunk].concat())
+}
+
+fn two_texts_files(method: Method, chunk: &[u8], has_more: bool) -> Vec<File> {
+    let mut start = 0;
+    let texts = TEXTS.map(|text| {
+        let content = text.repeat(20);
+        let file = File {
+            start,
+            size: content.len() as u64,
+            chunk_size: chunk.len() as u64,
+            method,
+            digest: sha2::Sha256::digest(&content).into(),
+            ..file(text.trim(), 0, 0)
+        };
+        start += file.size;
+        file
+    });
+    let mut files = texts.to_vec();
+    if has_more {
+        files.extend(
+            [("more", 0, 5), ("empty", 5, 0)].map(|(name, after, size)| File {
+                name: name.to_owned(),
+                start: start + after,
+                size,
+                digest: sha2::Sha256::digest([]).into(),
+                ..texts[0].clone()
+            }),
+        );
+    }
+    files
+}
+
+/// Extracts it and returns the exit code, which of the files came out right, and what was said. A file that came out wrong
+/// fails the test.
+fn extract_texts(folder: &Folder, data: &[u8]) -> (Option<i32>, [bool; 2], String) {
+    let (code, out, message) = read(folder, "extract", data);
+    let target = folder.0.join("out");
+    let found = TEXTS.map(|text| {
+        let content = fs::read_to_string(target.join(text.trim())).ok();
+        content
+            .inspect(|content| assert_eq!(*content, text.repeat(20)))
+            .is_some()
+    });
+    fs::remove_dir_all(target).unwrap();
+    (code, found, out + &message)
+}
+
+#[rustfmt::skip]
+const LZMA: &[u8] = &[
+    0x5D, 0x00, 0x00, 0x10, 0x00, 0x00, 0x33, 0x1A, 0x4A, 0xAC, 0x0C, 0x72, 0xC3, 0x58, 0x8B, 0x91, 0x40, 0x10, 0x27,
+    0x73, 0x42, 0x69, 0x42, 0x5D, 0xE0, 0x4B, 0xB7, 0xFF, 0xFE, 0x97, 0x00, 0x00,
+];
+/// The same in one block of LZMA2.
+#[rustfmt::skip]
+const LZMA2: &[u8] = &[
+    0x16, 0xE0, 0x01, 0x03, 0x00, 0x15, 0x5D, 0x00, 0x33, 0x1A, 0x4A, 0xAC, 0x0C, 0x72, 0xC3, 0x58, 0x8B, 0x91, 0x40,
+    0x10, 0x27, 0x73, 0x42, 0x69, 0x42, 0x5A, 0x96, 0xCA, 0xE0, 0x00,
+];
+
+#[test]
+fn the_files_before_the_end_of_a_cut_chunk_are_read() {
+    let folder = Folder::new("cut-chunk");
+    for (method, chunk, cut) in [(Method::Lzma, LZMA, 18), (Method::Lzma2, LZMA2, 24)] {
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, false));
+        assert_eq!((code, found), (Some(0), [true, true]), "{said}");
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, &chunk[..cut], false));
+        assert_eq!((code, found), (Some(2), [true, false]), "{said}");
+        assert!(
+            said.contains("1 files written") && said.contains(", 1 unreadable\n"),
+            "{said}"
+        );
+        assert!(
+            said.contains("because a chunk ends before the files it holds"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn damage_after_the_last_byte_of_a_file_does_not_hide_it() {
+    let folder = Folder::new("damaged-end");
+    let mut damaged = LZMA2.to_vec();
+    damaged[LZMA2.len() - 2] ^= 1;
+    for (method, chunk) in [(Method::Lzma, &LZMA[..25]), (Method::Lzma2, &damaged)] {
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, false));
+        // Both match, but Setup can't install from this.
+        assert_eq!((code, found), (Some(2), [true, true]), "{said}");
+        assert!(said.contains("2 files written"), "{said}");
+        let doubt =
+            "1 files are in damaged data, although they match their hash, the first one because ";
+        assert!(said.contains(doubt), "{said}");
+        // Nothing after the damage is read, which an empty file doesn't need.
+        let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, true));
+        assert_eq!((code, found), (Some(2), [true, true]), "{said}");
+        assert!(said.contains("3 files written"), "{said}");
+        assert!(said.contains(" 0 failed, 1 unreadable"), "{said}");
+    }
+}
+
+/// The hashes of the other files weren't checked, so nothing is said about them.
+#[test]
+fn an_empty_file_that_was_asked_for_in_damaged_data_is_not_a_success() {
+    let folder = Folder::new("only-empty");
+    let target = folder.0.join("out");
+    let extract = |data: &[u8]| {
+        let path = folder.write("setup.exe", data);
+        let output = run(&[
+            "extract".as_ref(),
+            path.as_os_str(),
+            target.as_os_str(),
+            "--only".as_ref(),
+            "*empty".as_ref(),
+        ]);
+        let said = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        let left = names_in(&target);
+        fs::remove_dir_all(&target).unwrap();
+        (output.status.code(), left, said)
+    };
+    for (method, chunk) in [(Method::Lzma, &LZMA[..18]), (Method::Lzma2, &LZMA2[..24])] {
+        let cut = two_texts(method, chunk, true);
+        let (code, left, said) = extract(&cut);
+        assert_eq!(
+            (code, &left[..]),
+            (Some(2), &["empty".to_owned()][..]),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "1 files are in damaged data, although they match their hash, the first one because a chunk ends \
+                 before the files it holds"
+            ),
+            "{said}"
+        );
+        // No chunk there, and a file whose hash isn't the one of an empty file.
+        let mut without_chunk = cut.clone();
+        let at = cut.len() - chunk.len() - 1;
+        without_chunk[at] ^= 1;
+        let mut files = two_texts_files(method, chunk, true);
+        files.last_mut().unwrap().digest = [7; 32];
+        let other_hash = installer(&files, &[b"zlb\x1a", chunk].concat());
+        for data in [without_chunk, other_hash] {
+            let (code, left, said) = extract(&data);
+            assert_eq!((code, left.len()), (Some(2), 0), "{said}");
+            assert!(said.contains(", 1 unreadable"), "{said}");
+        }
+    }
+}
+
+/// A block takes many calls of the decoder, and a cut loses only the blocks that it reaches.
+#[test]
+fn bzip2_blocks_larger_than_a_read_are_whole() {
+    use std::io::Read as _;
+
+    let folder = Folder::new("bzip2");
+    // Every second byte doesn't compress, and there are no long runs, so a block holds 900 kB.
+    let contents = [1, 2, 3].map(|seed: u32| {
+        (0..350_000 / 32)
+            .flat_map(|index: u32| {
+                sha2::Sha256::digest([seed.to_le_bytes(), index.to_le_bytes()].concat())
+            })
+            .flat_map(|noise| [noise, seed as u8])
+            .collect::<Vec<u8>>()
+    });
+    let mut stream = Vec::new();
+    bzip2::read::BzEncoder::new(&contents.concat()[..], bzip2::Compression::best())
+        .read_to_end(&mut stream)
+        .unwrap();
+    for (size, code, whole) in [
+        (stream.len(), 0, 3),
+        (stream.len() - 10, 0, 3),
+        (stream.len() / 2, 2, 1),
+    ] {
+        let mut start = 0;
+        let files = ["a", "b", "c"].map(|name| {
+            let content = &contents[usize::from(name.as_bytes()[0] - b'a')];
+            let file = File {
+                start,
+                chunk_size: size as u64,
+                method: Method::Bzip2,
+                digest: sha2::Sha256::digest(content).into(),
+                ..file(name, 0, content.len() as u64)
+            };
+            start += file.size;
+            file
+        });
+        let data = installer(&files, &[b"zlb\x1a", &stream[..size]].concat());
+        let (found, out, message) = read(&folder, "extract", &data);
+        assert_eq!(found, Some(code), "{size} {out} {message}");
+        let target = folder.0.join("out");
+        assert_eq!(names_in(&target), ["a", "b", "c"][..whole], "{size}");
+        for (name, content) in ["a", "b", "c"].iter().zip(&contents).take(whole) {
+            assert!(
+                fs::read(target.join(name)).unwrap() == *content,
+                "{size} {name}"
+            );
+        }
+        fs::remove_dir_all(target).unwrap();
+    }
+}
+
+#[test]
+fn a_file_of_zeros_that_was_not_read_is_not_written() {
+    let folder = Folder::new("zeros");
+    let file = File {
+        size: 260,
+        chunk_size: 100,
+        digest: sha2::Sha256::digest([0; 260]).into(),
+        ..file("a", 0, 0)
+    };
+    let data = installer(&[file], &[&b"zlb\x1a"[..], &[0; 100]].concat());
+    let (code, out, _) = read(&folder, "extract", &data);
+    assert_eq!(
+        (code, out.contains(" 0 failed, 1 unreadable")),
+        (Some(2), true),
+        "{out}"
+    );
+}
+
+#[test]
+fn nothing_made_up_is_kept_for_a_file_that_setup_does_not_check() {
+    let folder = Folder::new("made-up");
+    let data = |chunk: &[u8]| {
+        let file = File {
+            // The decoder checks a block when it gave all of it, and this isn't all.
+            size: 250,
+            chunk_size: chunk.len() as u64,
+            method: Method::Lzma2,
+            unchecked: true,
+            ..file("a", 0, 0)
+        };
+        installer(&[file], &[b"zlb\x1a", chunk].concat())
+    };
+    let (code, out, _) = read(&folder, "extract", &data(LZMA2));
+    assert_eq!(
+        (code, out.contains("1 kept with a wrong hash")),
+        (Some(1), true),
+        "{out}"
+    );
+    fs::remove_dir_all(folder.0.join("out")).unwrap();
+    // The decoder gives all the bytes, because it takes others for the ones that were cut.
+    let (code, out, _) = read(&folder, "extract", &data(&LZMA2[..27]));
+    assert_eq!(
+        (code, out.contains(" 0 failed, 1 unreadable")),
+        (Some(2), true),
+        "{out}"
+    );
+    assert!(!folder.0.join("out/a").exists());
+}
+
+/// An installer with this many files of this size, each in a chunk of its own, that Setup installs without checking. Their
+/// hashes don't match, so a run that extracts them all ends with 1.
+#[cfg(target_os = "linux")]
+fn many(count: u32, size: usize) -> Vec<u8> {
+    let chunk = [&b"zlb\x1a"[..], &vec![7; size]].concat();
+    let files: Vec<_> = (0..count)
+        .map(|number| File {
+            unchecked: true,
+            ..file(
+                &number.to_string(),
+                number * chunk.len() as u32,
+                size as u64,
+            )
+        })
+        .collect();
+    // A file without PE headers would be read whole, which takes memory of its own.
+    program_with(&files, &chunk.repeat(count as usize), false, &[], 0)
+}
+
+/// Extracts under a limit that the words before the program set, and returns the exit code, the last line of stderr and
+/// what is in the output.
+#[cfg(target_os = "linux")]
+fn extract_under(
+    test: &str,
+    limit: &[&str],
+    data: &[u8],
+    threads: &str,
+) -> (Option<i32>, String, Vec<String>) {
+    let folder = Folder::new(test);
+    let path = folder.write("setup.exe", data);
+    let out = folder.0.join("out");
+    let output = Command::new(limit[0])
+        .args(&limit[1..])
+        .arg(env!("CARGO_BIN_EXE_inno-unpack"))
+        .args(["extract".as_ref(), path.as_os_str(), out.as_os_str()])
+        .args(["--threads", threads])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let last = said.lines().last().unwrap_or_default().to_owned();
+    // The program can end before it creates the output.
+    let left = if out.exists() {
+        names_in(&out)
+    } else {
+        Vec::new()
+    };
+    (output.status.code(), last, left)
+}
+
+/// Words that run a program after `ulimit`. The descriptors that the tests may hand down are closed, so that a limit on
+/// them means the same everywhere.
+#[cfg(target_os = "linux")]
+fn ulimit(limit: &str) -> [String; 3] {
+    let script =
+        format!("exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ulimit {limit} && exec \"$0\" \"$@\"");
+    ["sh".to_owned(), "-c".to_owned(), script]
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_past_the_size_limit_is_an_error_that_leaves_no_temporary_folder() {
+    let limit = ulimit("-f 8");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(4, 1 << 16);
+    let (code, message, left) = extract_under("file-size", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert!(message.contains("File too large"), "{message}");
+    assert_eq!(left, [""; 0]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn threads_that_cannot_start_leave_the_work_to_the_program() {
+    let limit = ["prlimit", "--nproc=1"];
+    let data = many(8, 8);
+    let (code, message, left) = extract_under("processes", &limit, &data, "4");
+    assert_eq!(code, Some(1), "{message}");
+    assert_eq!(left.len(), 8);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptors_that_threads_run_out_of_are_enough_for_one() {
+    // The output, the installer and one file at a time.
+    let limit = ulimit("-n 6");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(64, 1 << 16);
+    let (code, message, left) = extract_under("descriptors", &limit, &data, "64");
+    assert_eq!(code, Some(1), "{message}");
+    assert_eq!(left.len(), 64);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_descriptor_for_a_file_leaves_no_temporary_folder() {
+    // The installer takes the last ones, so no file can be written.
+    let limit = ulimit("-n 5");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let data = many(4, 1 << 16);
+    let (code, message, left) = extract_under("no-descriptor", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert_eq!(left, Vec::<String>::new(), "{message}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_on_the_address_space_takes_threads_away() {
+    let data = many(64, 1 << 16);
+    // In KiB. The first leaves no room for a thread, and the second for a few.
+    for space in ["-v 200000", "-v 600000"] {
+        let limit = ulimit(space);
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, left) = extract_under("space", &limit, &data, "64");
+        assert_eq!(code, Some(1), "{space} {message}");
+        assert_eq!(left.len(), 64, "{space}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+const NO_MEMORY: &str = "inno-unpack: not enough memory for this installer";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_the_system_refuses_is_not_damage_in_the_installer() {
+    const SIZE: usize = 1 << 25;
+    // Stored pieces of 64 KiB in LZMA2, after the property for a dictionary of 32 MiB.
+    let mut stream = vec![26];
+    for index in 0..SIZE >> 16 {
+        stream.extend([if index == 0 { 1 } else { 2 }, 0xFF, 0xFF]);
+        stream.resize(stream.len() + (1 << 16), 7);
+    }
+    stream.push(0);
+    let files = [File {
+        method: Method::Lzma2,
+        chunk_size: stream.len() as u64,
+        ..file("a", 0, SIZE as u64)
+    }];
+    let chunks = [&b"zlb\x1a"[..], &stream].concat();
+    let data = program_with(&files, &chunks, false, &[], 0);
+    let limit = ulimit("-v 30000");
+    let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+    let (code, message, left) = extract_under("memory", &limit, &data, "4");
+    assert_eq!(code, Some(2), "{message}");
+    assert_eq!(message, NO_MEMORY);
+    assert_eq!(left, [""; 0]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_bzip2_does_not_get_is_not_damage_in_the_installer() {
+    use std::io::Read as _;
+
+    let content = [7; 1 << 16];
+    let mut stream = b"zlb\x1a".to_vec();
+    bzip2::read::BzEncoder::new(&content[..], bzip2::Compression::best())
+        .read_to_end(&mut stream)
+        .unwrap();
+    let files = [File {
+        method: Method::Bzip2,
+        chunk_size: stream.len() as u64 - 4,
+        digest: sha2::Sha256::digest(content).into(),
+        ..file("a", 0, content.len() as u64)
+    }];
+    let data = installer(&files, &stream);
+    // In KiB. The decoder takes 3.6 MB at once, so some of these only leave room for what comes before that.
+    let mut refused = 0;
+    for space in (1000..=8000).step_by(500) {
+        let limit = ulimit(&format!("-d {space}"));
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, _) = extract_under("bzip2-memory", &limit, &data, "1");
+        assert!(!message.contains("can't decompress"), "{space} {message}");
+        refused += u32::from((code, &*message) == (Some(2), NO_MEMORY));
+    }
+    assert!(refused > 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_the_metadata_does_not_get_is_not_damage_in_the_installer() {
+    // LZMA that declares a dictionary of 256 MiB. The zeros are about 4 MiB of literals, and the dictionary grows with them.
+    let packed = [&[0x5D, 0, 0, 0, 0x10][..], &[0; 100_000]].concat();
+    let pieces: Vec<u8> = packed.chunks(4096).flat_map(checked).collect();
+    let head = [&(pieces.len() as u32).to_le_bytes()[..], &[1]].concat();
+    let block = [checked(&head), pieces].concat();
+    let mut setup = stored(&[], &[]);
+    setup.splice(64.., block);
+    let whole = [table(64, 64 + setup.len()), setup].concat();
+    let size = whole.len();
+    let data = announce(whole, 0, size);
+    let mut refused = 0;
+    for space in (1000..=6000).step_by(500) {
+        let limit = ulimit(&format!("-d {space}"));
+        let limit: Vec<&str> = limit.iter().map(String::as_str).collect();
+        let (code, message, _) = extract_under("metadata-memory", &limit, &data, "1");
+        assert!(!message.contains("corrupt LZMA"), "{space} {message}");
+        refused += u32::from((code, &*message) == (Some(2), NO_MEMORY));
+    }
+    assert!(refused > 0);
 }

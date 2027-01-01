@@ -6,7 +6,8 @@
 //! it returns. [`ConservativeEffects`] assumes only the register convention.
 //! A register that is in neither `clobbers` nor `preserved` is destroyed, and
 //! a register in both is destroyed too, so no missing or contradictory
-//! information ever keeps a value.
+//! information ever keeps a value. A destroyed register may hold any value,
+//! its old one included.
 
 use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
@@ -67,8 +68,9 @@ pub enum CallFlow {
 /// The effect of one call on the registers and the stack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CallSummary {
-    /// Registers whose value is undefined after the call, the results
-    /// included.
+    /// Registers whose value is unknown after the call, the results included.
+    /// The callee may write them on some paths only, so the old value stays
+    /// possible.
     pub clobbers: GprMask,
     /// Registers that hold a result, `Origin(site, CallResult)` after the
     /// call. They are destroyed like the clobbers.
@@ -77,16 +79,38 @@ pub struct CallSummary {
     pub preserved: [(Gpr, Preservation); 4],
     pub stack: StackDelta,
     pub flow: CallFlow,
-    /// Hypotheses that the stack delta depends on, added to ESP after the
-    /// call. A delta measured in the RTL carries `RtlMeasured`, one proven by
-    /// the body is empty, one assumed or proven under the convention carries
-    /// `AbiAssumed` or `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF`
-    /// and does not use the field, so `ConservativeEffects` leaves it empty.
+    /// Hypotheses that the stack delta depends on, added after the call to
+    /// ESP and, since the count says which arguments the callee reads, to the
+    /// results, the destroyed registers and the memory. A delta measured in
+    /// the RTL carries `RtlMeasured`, one proven by the body is empty, one
+    /// assumed or proven under the convention carries `AbiAssumed` or
+    /// `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF` and does not use
+    /// the field, so `ConservativeEffects` leaves it empty.
     pub stack_hypotheses: HypothesisSet,
+    /// The callee works in the frame of its caller, by the frame pointer that
+    /// it receives in EBP, so it may write any stack position and keep the
+    /// address of one. The convention does not hold there, whatever else
+    /// says so.
+    pub caller_frame: bool,
+}
+
+impl CallSummary {
+    /// The effect of `call` when its target has this one, which the dataflow
+    /// uses. `TryFinallyExit` runs a finally body of the caller, which works
+    /// in the frame of the caller and may write any register but EBP.
+    pub fn at(mut self, call: &CallRef) -> Self {
+        if call.runs_finally {
+            self.caller_frame = true;
+            self.clobbers.0 |= 1 << EBX | 1 << ESI | 1 << EDI;
+        }
+        self
+    }
 }
 
 /// Effects of the calls of a flow, asked once per call site.
 pub trait CallEffects {
+    /// The effect of the target. The dataflow adds to it what the call itself
+    /// tells ([`CallSummary::at`]).
     fn effect(&self, site: &CallRef) -> CallSummary;
 
     /// Whether the RTL routine of the stub of `frame`, a try/finally frame
@@ -117,6 +141,7 @@ impl ConservativeEffects {
         stack: StackDelta::Unknown,
         flow: CallFlow::MayNotReturn,
         stack_hypotheses: HypothesisSet::EMPTY,
+        caller_frame: false,
     };
 }
 
@@ -137,4 +162,5 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     stack: StackDelta::Unknown,
     flow: CallFlow::MayNotReturn,
     stack_hypotheses: HypothesisSet::EMPTY,
+    caller_frame: false,
 };

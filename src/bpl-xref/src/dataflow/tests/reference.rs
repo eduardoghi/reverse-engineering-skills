@@ -18,6 +18,7 @@ fn stack(disp: i32, size: u8) -> Mem {
         size,
         bit: NO_REG,
         segment: false,
+        prefixed: false,
         disp: disp as u32,
     }
 }
@@ -139,12 +140,17 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
                 covered |= keys[index] == offset && mem.size <= 4;
                 state.set_slot(index, value, keys);
             }
+            // The write reaches any other position when the address is not
+            // the one it seems.
+            state.assume_all_reference(keys, hypotheses, hypotheses);
             // A local position holds the value only if the address is the
             // one it seems. An incoming argument is reached by a pointer of
-            // the caller.
+            // the caller. A value with hypotheses may be a frame address when
+            // they are false, so the escape staying off then depends on those
+            // of the address too.
             if !covered || offset >= 0 {
                 untracked(state);
-            } else if frame {
+            } else if frame || !new.hypotheses().is_empty() {
                 state.memory = state.memory.union(hypotheses);
             }
         }
@@ -249,7 +255,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             if incomplete {
                 let any = Value::top_f(union_of(state, 0xff));
                 state.regs = [any; GPRS];
-                state.forget(cx.keys, any.hypotheses(), any.hypotheses());
+                state.forget_reference(cx.keys, any.hypotheses(), any.hypotheses());
                 state.escaped = true;
                 return;
             }
@@ -518,7 +524,7 @@ fn prune(state: &mut State, before: Value, cx: &Cx<'_>) {
         }
         (_, _) => {
             let esp = state.reg(ESP).hypotheses();
-            state.forget(keys, esp, esp);
+            state.forget_reference(keys, esp, esp);
         }
     }
 }
@@ -602,7 +608,8 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// the destroyed registers `TopF`, a result `Origin(site, CallResult, true)`.
 /// Otherwise, under H-ABI, the results are `Origin(site, CallResult, false)`
 /// and the other destroyed registers `Top`, and the positions above the
-/// arguments keep their values. The positions below
+/// arguments keep their values. A destroyed register may also hold its old
+/// value, since the callee may write it on some paths only. The positions below
 /// ESP (the frame of the callee and the return address) and the arguments it
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
@@ -627,6 +634,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     // address the analysis does not see, the garbage below the entry or a
     // frame address that an earlier callee left.
     let mut given = state.escaped
+        || summary.caller_frame
         || match (offset, end) {
             (Some(at), Some(end)) => !covered(keys, at, end),
             _ => esp.may_be_frame(),
@@ -637,8 +645,14 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
         StackDelta::CalleePops(bytes) if bytes > 0 => end,
         _ => end.map(|_| i32::MAX),
     };
-    // Where the arguments are depends on ESP.
-    let mut received = state.memory.union(esp.hypotheses());
+    // Where the arguments are depends on ESP, and which ones the callee reads
+    // on the count it removes. With a count of zero that is false, it reads
+    // dwords that no position covers.
+    let count = match summary.stack {
+        StackDelta::CalleePops(_) => summary.stack_hypotheses,
+        StackDelta::Unknown => HypothesisSet::EMPTY,
+    };
+    let mut received = state.memory.union(esp.hypotheses()).union(count);
     for reg in [EAX, ECX, EDX] {
         let value = state.reg(reg);
         given |= value.may_be_frame();
@@ -679,8 +693,14 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
                 },
                 abi,
             ),
-            _ if given => Value::top_f(abi),
-            _ => Value::top(abi),
+            _ => {
+                let new = if given {
+                    Value::top_f(abi)
+                } else {
+                    Value::top(abi)
+                };
+                domain::join(before[usize::from(reg)], new, &mut cx.arena)
+            }
         };
     }
     state.regs[usize::from(ESP)] = match summary.stack {
@@ -697,7 +717,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
     let alias = stack.with(Hypothesis::NoAlias);
     if given {
-        state.forget(keys, stack, alias);
+        state.forget_reference(keys, stack, alias);
         state.escaped = true;
         state.memory = state.memory.union(abi);
     } else if let (Some(_), Some(end)) = (offset, end) {
@@ -715,7 +735,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
         state.escaped |= reaches_args;
         state.memory = state.memory.union(abi);
     } else {
-        state.forget(keys, stack, alias);
+        state.forget_reference(keys, stack, alias);
         state.escaped |= reaches_args;
         state.memory = state.memory.union(abi);
     }

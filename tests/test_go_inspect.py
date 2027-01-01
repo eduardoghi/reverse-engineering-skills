@@ -106,7 +106,7 @@ class Launcher(unittest.TestCase):
         cmd = ROOT / "bin" / "go-inspect.cmd"
         self.assertTrue(cmd.read_bytes().endswith(b"\r\n"))
         if os.name != "nt":
-            self.assertIn(b'"%~dp0go-inspect" %*', cmd.read_bytes())
+            self.assertIn(b'"%wrapper_bin%go-inspect" %*', cmd.read_bytes())
             return
         # On Windows the wrapper is what runs when go-inspect is typed. It runs here from a checkout
         # whose path has spaces, on a file whose path has spaces too, executed directly (as a shell
