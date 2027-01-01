@@ -240,15 +240,18 @@ fn says_why_when_python_cannot_run() {
         );
     }
     // Outside of bin/native, the Python version that is as far above isn't the one of this copy.
-    let moved = copy.0.join("here/with/it");
-    fs::create_dir_all(&moved).unwrap();
-    fs::hard_link(copy.executable(), moved.join(EXECUTABLE)).unwrap();
-    refused(
-        &moved.join(EXECUTABLE),
-        &folder,
-        &empty,
-        "the Python version is not in this copy",
-    );
+    // Each of the two folders counts.
+    for place in ["bin/other/here", "lib/native/here"] {
+        let moved = copy.0.join(place);
+        fs::create_dir_all(&moved).unwrap();
+        fs::hard_link(copy.executable(), moved.join(EXECUTABLE)).unwrap();
+        refused(
+            &moved.join(EXECUTABLE),
+            &folder,
+            &empty,
+            "the Python version is not in this copy",
+        );
+    }
     fs::remove_file(copy.reference()).unwrap();
     refused(
         &copy.executable(),
@@ -264,6 +267,26 @@ fn says_why_when_python_cannot_run() {
         &empty,
         "the Python version is not in this copy",
     );
+}
+
+/// The interpreter is the python3 of PATH, and no variable of the environment names another.
+#[cfg(unix)]
+#[test]
+fn runs_the_python3_of_path() {
+    let (copy, folder) = (Copy::new(), Folder::new());
+    // A shell writes it, because a system refuses to run a file while a program that another test
+    // starts still holds it open to be written.
+    let script = "printf '#!/bin/sh\\necho of PATH\\n' > python3 && chmod +x python3";
+    let mut shell = Command::new("/bin/sh");
+    shell.args(["-c", script]).current_dir(folder.path(""));
+    assert_eq!(run(&mut shell).0, 0);
+    let mut command = Command::new(copy.executable());
+    command.args(["--version", "--oodle", "x"]);
+    command
+        .env("PATH", folder.path(""))
+        .env("PYTHON", folder.path("missing"));
+    let (code, out, err) = run(&mut command);
+    assert_eq!((code, out.as_str()), (0, "of PATH\n"), "{err}");
 }
 
 /// pyenv-win has a python.bat in PATH, which must not run.
