@@ -592,6 +592,46 @@ fn what_is_written_before_the_object_is_made_is_in_another_one() {
     assert_eq!([true, false].map(turns), ["conditional", "candidate"]);
 }
 
+/// Of two objects that the one of the call can be, a write to the one that was made again since is
+/// left behind, and the other one goes on.
+#[test]
+fn an_object_made_again_leaves_only_its_own_writes_behind() {
+    let turns = |base: u8| {
+        let made = shapes(Kind::default(), |cells| {
+            let new = [
+                Bytes(&[0xb2, 1]),
+                Address(0xa1, cells.square),
+                Call(cells.create),
+            ];
+            // push ebx; push esi; mov ebx, edx; the start of a turn, a new one; mov esi, eax;
+            // test ebx, ebx; je over another new one; dec ebx; je out; the write, by `base`; jmp to
+            // the start; out
+            let first = Bytes(&[0x53, 0x56, 0x8b, 0xda]);
+            let skip = Bytes(vec![0x8b, 0xf0, 0x85, 0xdb, 0x74, size(&new) as u8].leak());
+            let put = [Bytes(&[0xc7]), Address(base, cells.vmts[2])];
+            let back = 0u8.wrapping_sub(2 * size(&new) as u8 + 6 + 3 + 6 + 2);
+            let again = Bytes(vec![0xeb, back].leak());
+            let out = Bytes(&[0x4b, 0x74, 8]);
+            // pop esi; pop ebx
+            let last = [TABLE, BY_EDX, Bytes(&[0x5e, 0x5b]), RET];
+            [
+                &[first][..],
+                &new,
+                &[skip],
+                &new,
+                &[out],
+                &put,
+                &[again],
+                &last,
+            ]
+            .concat()
+        });
+        made.answer(&VcallOptions::default()).level
+    };
+    // By esi, the first one, and by eax, either of them.
+    assert_eq!([6, 0].map(turns), ["conditional", "candidate"]);
+}
+
 /// A routine that leaves a part of the field, or the field as a part of something wider, puts no object
 /// there.
 #[test]
