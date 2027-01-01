@@ -346,7 +346,8 @@ fn program_parts(stub: &[u8], cut: bool) -> io::Result<[&[u8]; 3]> {
     });
     // Windows loads these sections whole. What tells how the installer reads itself can be in the part that was left out.
     let short = places.iter().flatten().any(|&(_, to)| to > stub.len());
-    if cut && (pe.is_empty() || table.len() < count || short) {
+    // The headers of a program take 26 bytes up to the number that tells a 32-bit one.
+    if cut && (pe.len() < 26 || table.len() < count || short) {
         return refuse(format!(
             "the code of this installer goes past the first {MAX_STUB} bytes of the file, which are all that this looks at"
         ));
