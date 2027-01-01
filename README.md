@@ -578,8 +578,14 @@ over, not even by who wrote them:
 - a file in `AppData\LocalLow` or another folder that gives an integrity label
 - a file made by a process of low integrity, as some sandboxes are, since Windows gives it a label
 
-A Samba server, by its source code, doesn't show the list to who can't read it, so there the audit entries of a
-replaced file are lost without a message. Other servers weren't tried.
+A Samba server keeps the list and doesn't tell who can't read it that it is there. So where a file shows no
+list, `extract` first makes an empty file in the folder with an integrity label, once, and looks at whether its
+list shows. Where it doesn't, every replacement is refused, also of a file without audit entries, with a
+message that says that the folder doesn't tell. Files that aren't there yet are still written. FAT and exFAT
+have no such list, so files are replaced there.
+
+On Linux and macOS `extract` doesn't ask about the audit entries of Windows, so on a mounted share or NTFS
+volume the ones of a replaced file can be lost without a message.
 
 Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
 could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and
@@ -627,6 +633,7 @@ names the file in its message:
 - `.hsp-unpack-PID-N.part` is a new file that may be cut. Remove it and extract again. On Windows it has
   the owner and the ACL that the old file had when the writing began, so it can be open to someone who lost
   access after that.
+- `.hsp-unpack-PID-N.audit`, only on Windows, is the empty file that asks about audit entries. Remove it.
 
 Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, OneDrive and
 folders of another machine weren't tested, and neither was an extraction killed at the very instant of a

@@ -95,7 +95,9 @@ class SafeExtraction(ExtractCase):
     def test_folder_with_the_name_of_a_file_is_refused(self):
         self.file.mkdir()
         (self.file / "keep").write_bytes(OLD)
-        self.assert_refused(self.extract())
+        result = self.extract()
+        self.assert_refused(result)
+        self.assertIn("a folder is there", result[2])
         self.assertEqual((self.file / "keep").read_bytes(), OLD)
         self.assert_no_leftover()
 
@@ -419,6 +421,12 @@ class WindowsRules(unittest.TestCase):
         self.assertEqual(hsp.parse_streams(data + bytes(64)), [(":Zone.Identifier:$DATA", 26), (":a:$DATA", 0)])
         self.assertEqual(hsp.parse_streams(entry("::$DATA", 9, True)), [])
         self.assertEqual(hsp.parse_streams(bytes(64)), [])
+
+    def test_label_of_the_question_is_a_sacl_alone(self):
+        found = hsp.parse_security(hsp.DESCRIPTOR_OF_LABEL)
+        label = bytes((0x11, 0, 20, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0))  # S-1-16-8192
+        self.assertEqual((found.labels, found.auditable), ((label,), True))
+        self.assertEqual((found.owner, found.group, found.access), (b"", b"", None))
 
     def test_name_of_a_rename_is_laid_out_as_windows_reads_it(self):
         target = "\\\\?\\C:\\out\\\U0001F600.bin"
@@ -1477,7 +1485,7 @@ if os.name == "nt":
             # ERROR_INVALID_OWNER and ERROR_PRIVILEGE_NOT_HELD
             for code, what in ((1307, "owner"), (1314, "access list")):
                 def create(path, access, share, security, *rest):
-                    if security:
+                    if security and path.endswith(".part"):
                         ctypes.set_last_error(code)
                         return hsp.INVALID_HANDLE
                     return api.CreateFileW(path, access, share, security, *rest)
@@ -1497,7 +1505,8 @@ if os.name == "nt":
             api, born, denials = hsp.windows_api(), [], []
 
             def create(path, access, share, security, disposition, *rest):
-                if disposition != hsp.CREATE_NEW:
+                # The other new file is the one that asks for audit entries, which gets no content.
+                if disposition != hsp.CREATE_NEW or not path.endswith(".part"):
                     return api.CreateFileW(path, access, share, security, disposition, *rest)
                 if denials:
                     born.append("denied with a descriptor" if security else "denied without one")
@@ -1736,6 +1745,71 @@ if os.name == "nt":
                     self.assertEqual(self.file.read_bytes(), NEW)
                     self.assert_no_leftover()
 
+        def test_file_is_not_replaced_where_a_hidden_sacl_would_not_show(self):
+            api = hsp.windows_api()
+
+            def as_samba(handle, asked, words, *rest):
+                """Without a SACL, and without a word about it, whatever the file has."""
+                done = api.GetKernelObjectSecurity(handle, asked, words, *rest)
+                if done:
+                    fields = (ctypes.c_uint16 * 10).from_buffer(words)
+                    fields[1] &= ~hsp.SE_SACL_PRESENT
+                    fields[6] = fields[7] = 0
+                return done
+
+            def with_the_label(handle, asked, *rest):
+                """A label that shows though it isn't asked for tells nothing of an entry that is hidden."""
+                return api.GetKernelObjectSecurity(handle, asked | hsp.LABEL_INFORMATION, *rest)
+
+            def no_label(path, access, share, security, disposition, *rest):
+                if security:
+                    ctypes.set_last_error(hsp.ERROR_PRIVILEGE_NOT_HELD)
+                    return hsp.INVALID_HANDLE
+                return api.CreateFileW(path, access, share, security, disposition, *rest)
+
+            def denied_but_made(path, access, share, security, disposition, *rest):
+                """As a share of Samba with access lists does."""
+                is_denied = security and path.endswith(".audit")
+                made = api.CreateFileW(path, access, share, None if is_denied else security, disposition, *rest)
+                if is_denied:
+                    api.CloseHandle(made)
+                    ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
+                    return hsp.INVALID_HANDLE
+                return made
+
+            for reason, call in (("", {"GetKernelObjectSecurity": as_samba}), ("", {"GetKernelObjectSecurity": with_the_label}),
+                                 (" (", {"CreateFileW": no_label}), (" (", {"CreateFileW": denied_but_made})):
+                with self.subTest(call), self.calls(**call):
+                    self.file.write_bytes(OLD)
+                    before = self.security(self.file)
+                    result = self.inside()
+                    self.assert_refused(result)
+                    self.assertIn(f"this folder doesn't tell whether the old one has audit entries{reason}", result[2])
+                    self.assertIn("so the old one stays. Extract into another folder", result[2])
+                    self.assertEqual((self.file.read_bytes(), self.security(self.file)), (OLD, before))
+                    self.assert_no_leftover()
+                    # A new file has nothing to keep.
+                    self.file.unlink()
+                    code, _, err = self.inside()
+                    self.assertEqual((code, self.file.read_bytes()), (0, NEW), err)
+
+        def test_folder_is_asked_once_whether_a_hidden_sacl_shows(self):
+            api, asked = hsp.windows_api(), []
+
+            def note(handle, information, *rest):
+                asked.append(information)
+                return api.GetKernelObjectSecurity(handle, information, *rest)
+
+            files = [(f"{number}.bin", NEW) for number in range(3)]
+            for name, _ in files:
+                (self.out / name).write_bytes(OLD)
+            with self.calls(GetKernelObjectSecurity=note):
+                code, _, err = self.inside(files)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(asked.count(hsp.SECURITY_READABLE & ~hsp.LABEL_INFORMATION), 1)
+            self.assertEqual({(self.out / name).read_bytes() for name, _ in files}, {NEW})
+            self.assertEqual(sorted(os.listdir(self.out)), [name for name, _ in files])
+
         def test_file_system_that_takes_no_access_list_is_judged_by_what_the_file_has(self):
             def refused(*args):
                 ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
@@ -1747,9 +1821,14 @@ if os.name == "nt":
             def created(path, access, share, security, *rest):
                 return api.CreateFileW(path, access, share, None, *rest)
 
+            def statistics(handle, code, given, size, found, *rest):
+                self.assertEqual(code, hsp.FSCTL_FILESYSTEM_GET_STATISTICS)
+                found[0] = 2  # FILESYSTEM_STATISTICS_TYPE_FAT
+                return 1
+
             self.file.write_bytes(OLD)
             before = self.security(self.file)
-            with self.calls(CreateFileW=created, SetKernelObjectSecurity=refused):
+            with self.calls(CreateFileW=created, SetKernelObjectSecurity=refused, DeviceIoControl=statistics):
                 code, _, err = self.inside()
             self.assertEqual(code, 0, err)
             self.assertTrue(hsp.is_same_security(self.security(self.file), before))

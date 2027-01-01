@@ -70,7 +70,7 @@ import sys
 import zlib
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import Counter, namedtuple
+from collections import Counter, defaultdict, namedtuple
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -2104,7 +2104,8 @@ def windows_structures():
         _fields_ = [("length", ctypes.c_uint32), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
 
     # 64 words have room for most security descriptors.
-    return SimpleNamespace(BasicInfo=BasicInfo, SecurityAttributes=SecurityAttributes, Words=ctypes.c_uint64 * 64)
+    return SimpleNamespace(BasicInfo=BasicInfo, SecurityAttributes=SecurityAttributes, Words=ctypes.c_uint64 * 64,
+                           Statistics=ctypes.c_uint16 * (1 << 15))
 
 
 INVALID_HANDLE = 2 ** (8 * struct.calcsize("P")) - 1
@@ -2112,7 +2113,7 @@ GENERIC_READ, GENERIC_WRITE, DELETE, READ_CONTROL, WRITE_DAC = 0x80000000, 0x400
 FILE_LIST_DIRECTORY, FILE_TRAVERSE, FILE_READ_ATTRIBUTES = 0x1, 0x20, 0x80
 SHARE_NONE, SHARE_READ, SHARE_WRITE, SHARE_DELETE = 0, 1, 2, 4
 SHARE_ALL = SHARE_READ | SHARE_WRITE | SHARE_DELETE
-CREATE_NEW, OPEN_EXISTING = 1, 3
+CREATE_NEW, OPEN_EXISTING, OPEN_ALWAYS = 1, 3, 4
 ATTRIBUTE_HIDDEN, ATTRIBUTE_SYSTEM, ATTRIBUTE_FOLDER = 0x2, 0x4, 0x10
 ATTRIBUTE_REPARSE_POINT, ATTRIBUTE_COMPRESSED, ATTRIBUTE_NOT_INDEXED, ATTRIBUTE_ENCRYPTED = 0x400, 0x800, 0x2000, 0x4000
 KEPT_ATTRIBUTES = ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM | ATTRIBUTE_NOT_INDEXED
@@ -2123,7 +2124,8 @@ FILE_BASIC_INFO, FILE_RENAME_INFO, FILE_DISPOSITION_INFO, FILE_STREAM_INFO = 0, 
 FILE_ATTRIBUTE_TAG_INFO, FILE_RENAME_INFO_EX = 9, 22
 RENAME_REPLACE, RENAME_POSIX = 1, 2
 VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT = 0, 1, 2
-FSCTL_SET_COMPRESSION = 0x9C040
+FSCTL_SET_COMPRESSION, FSCTL_FILESYSTEM_GET_STATISTICS = 0x9C040, 0x90060
+FILE_SYSTEMS_WITHOUT_SACL = (2, 3)  # FILESYSTEM_STATISTICS_TYPE_FAT and _EXFAT, the first field of the statistics
 ERROR_INVALID_FUNCTION, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_NOT_SUPPORTED = 1, 5, 38, 50
 ERROR_FILE_EXISTS, ERROR_INVALID_PARAMETER, ERROR_INSUFFICIENT_BUFFER, ERROR_ALREADY_EXISTS = 80, 87, 122, 183
 ERROR_MORE_DATA, ERROR_INVALID_OWNER, ERROR_PRIVILEGE_NOT_HELD = 234, 1307, 1314
@@ -2140,12 +2142,17 @@ REPARSE_KINDS = {0xA000000C: "a symbolic link", 0xA000001D: "a symbolic link", 0
 SE_DACL_PRESENT, SE_SACL_PRESENT, SE_DACL_AUTO_INHERIT_REQ = 0x4, 0x10, 0x100
 SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SE_SELF_RELATIVE = 0x400, 0x1000, 0x8000
 INHERITED_ACE = 0x10
-DACL_INFORMATION = 4
+DACL_INFORMATION, LABEL_INFORMATION = 0x4, 0x10
 # What READ_CONTROL lets a program read, which is the owner, the group, the DACL, the integrity label, the resource
 # attributes and the central policy. The audit entries take a privilege, and without it NTFS, ReFS and a share of Windows
 # give the list without them, which is empty when it has nothing else, and none when the file has none, as [MS-FSA]
-# 2.1.5.14 says. Samba gives none either way.
-SECURITY_READABLE = 0x1 | 0x2 | DACL_INFORMATION | 0x10 | 0x20 | 0x40
+# 2.1.5.14 says. Samba gives none either way, so what gives none is asked once about a file that has one.
+SECURITY_READABLE = 0x1 | 0x2 | DACL_INFORMATION | LABEL_INFORMATION | 0x20 | 0x40
+# A descriptor with a SACL alone, of a label for medium integrity, which a file without a label counts as too. Giving it
+# takes no privilege, unlike an audit entry.
+DESCRIPTOR_OF_LABEL = (struct.pack("<BBHIIII", 1, 0, SE_SELF_RELATIVE | SE_SACL_PRESENT, 0, 0, 20, 0)
+                       + struct.pack("<BBHHH", 2, 0, 28, 1, 0) + struct.pack("<BBHI", 0x11, 0, 20, 1)
+                       + b"\1\1\0\0\0\0\0\x10" + struct.pack("<I", 0x2000))
 LARGEST_SECURITY, LARGEST_STREAM_LIST = 1 << 18, 1 << 24
 
 # labels are the entries of the SACL that can be read, as the ones of the file itself. auditable is whether there is a
@@ -2295,6 +2302,12 @@ def may_be_audited(path, security):
                     "keep, so the old one stays")
 
 
+def audit_not_told(path, reason=""):
+    """The refusal of a file that shows no SACL where one wouldn't be shown either."""
+    return HspError(f"{escape(path)}: this folder doesn't tell whether the old one has audit entries{reason}, as a Samba "
+                    "server doesn't, and a new file can't keep them, so the old one stays. Extract into another folder")
+
+
 def parse_streams(data):
     """The name and size of each named stream that a list of FILE_STREAM_INFO tells."""
     found, at = [], 0
@@ -2337,7 +2350,7 @@ class WindowsOutputFolder:
         self.buffer = ctypes.create_unicode_buffer(32768)
         self.path, self.source = path, source
         # Each temporary file has a name of its own, since one that was removed can still hold its name for a while.
-        self.numbers = itertools.count()
+        self.numbers = defaultdict(itertools.count)
         # A sharing mode only holds against who asks to read, write or delete.
         for access in (FILE_LIST_DIRECTORY, FILE_TRAVERSE):
             self.folder = self.api.CreateFileW(path, access | FILE_READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, None,
@@ -2356,6 +2369,7 @@ class WindowsOutputFolder:
             self.close()
             raise
         self.root = final.rstrip("\\") + "\\"
+        self.is_told = False  # see _check_absence
 
     def close(self):
         self.api.CloseHandle(self.folder)
@@ -2494,11 +2508,11 @@ class WindowsOutputFolder:
         self.ctypes.memmove(words, data, len(data))
         return words
 
-    def _security(self, descriptor, shown):
+    def _security(self, descriptor, shown, asked=SECURITY_READABLE):
         """The Security of an open file, or None on a file system without it."""
         ctypes = self.ctypes
         words, needed = self.structures.Words(), ctypes.c_uint32()
-        while not self.api.GetKernelObjectSecurity(self._handle(descriptor), SECURITY_READABLE, words,
+        while not self.api.GetKernelObjectSecurity(self._handle(descriptor), asked, words,
                                                    ctypes.sizeof(words), ctypes.byref(needed)):
             code = ctypes.get_last_error()
             if code in NOT_SUPPORTED_ERRORS:
@@ -2521,17 +2535,20 @@ class WindowsOutputFolder:
                 raise self._error(shown, code)
 
     @contextlib.contextmanager
-    def _temporary(self, shown, security=None, attributes=0):
+    def _temporary(self, shown, security=None, attributes=0, descriptor=None):
         """An empty file of the folder under a name that nothing has, which nobody else can open. With security, it has
         that owner and access from its creation, and isn't made where Windows denies that. With what the folder gives,
-        someone that the folder lets change lists could open it before it gets the list of the old one. It is removed at
-        the end, by its handle, unless _rename gave it a name."""
+        someone that the folder lets change lists could open it before it gets the list of the old one. descriptor is for
+        a file that isn't for the place of an old one. It is removed at the end, by its handle, unless _rename gave it a
+        name."""
         ctypes = self.ctypes
 
-        access, given = GENERIC_READ | GENERIC_WRITE | DELETE, None
+        access, given, kind = GENERIC_READ | GENERIC_WRITE | DELETE, None, "audit" if descriptor else "part"
         if security:
             access |= WRITE_DAC
-            words, layout = self._words(descriptor_to_create(security)), self.structures.SecurityAttributes
+            descriptor = descriptor_to_create(security)
+        if descriptor:
+            words, layout = self._words(descriptor), self.structures.SecurityAttributes
             attributes_of_security = layout(ctypes.sizeof(layout), ctypes.addressof(words), 0)
             given = ctypes.byref(attributes_of_security)
         new = SimpleNamespace(path=None, descriptor=None, renamed=[])
@@ -2539,7 +2556,7 @@ class WindowsOutputFolder:
         with self._opened() as opened:
             try:
                 for _ in range(TEMPORARY_TRIES):
-                    new.path = self.root + TEMPORARY_NAME.format(os.getpid(), next(self.numbers), "part")
+                    new.path = self.root + TEMPORARY_NAME.format(os.getpid(), next(self.numbers[kind]), kind)
                     new.descriptor, code = self._try_open(opened, new.path, access, security=given, share=SHARE_NONE,
                                                           flags=attributes | FLAG_OPEN_REPARSE_POINT,
                                                           disposition=CREATE_NEW)
@@ -2547,12 +2564,14 @@ class WindowsOutputFolder:
                         break
                     if code == ERROR_INVALID_OWNER:  # the owner of the old file
                         raise not_kept(shown, "owner", self.ctypes.WinError(code))
-                    if code == ERROR_PRIVILEGE_NOT_HELD:
+                    if code == ERROR_PRIVILEGE_NOT_HELD and security:
                         raise not_kept(shown, "access list", self.ctypes.WinError(code))
+                    if code == ERROR_ACCESS_DENIED and kind == "audit" and self._discard_denied(new.path):
+                        raise self._error(new.path, code)
                     denied += code == ERROR_ACCESS_DENIED
                     if code == ERROR_ACCESS_DENIED and denied < DENIED_TRIES:
                         continue  # the name can be of a file that was removed and is still open somewhere
-                    if code == ERROR_ACCESS_DENIED and security:
+                    if code == ERROR_ACCESS_DENIED and given:
                         raise not_created(shown, self.ctypes.WinError(code))
                     if code not in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
                         raise self._error(new.path, code)
@@ -2570,6 +2589,19 @@ class WindowsOutputFolder:
         flag = self.ctypes.c_ubyte(1)
         if not self.api.SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO, self.ctypes.byref(flag), 1):
             warn(f"{escape(path)} was left, {self._error(path).strerror}")
+
+    def _discard_denied(self, path):
+        """Remove a file whose creation was denied, and return whether there was one. A Samba server denies the integrity
+        label only after it made the file, and leaves it. Windows can answer from what it remembers of a network folder that
+        there is none, so both calls are ones that can create a file, which the server has to answer."""
+        for disposition in (CREATE_NEW, OPEN_ALWAYS):
+            with self._opened() as opened:
+                descriptor, code = self._try_open(opened, path, DELETE, disposition=disposition)
+                if not code:
+                    self._discard(self._handle(descriptor), path)
+                if disposition == CREATE_NEW and code not in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
+                    return False
+        return True
 
     def _rename(self, new, kind, flags, target):
         """Give the new file the name target, through its handle. Return 0 once it has it, or the error."""
@@ -2616,6 +2648,7 @@ class WindowsOutputFolder:
                 raise not_kept(shown, "access list", error) from error
             if security and security.auditable:
                 raise may_be_audited(shown, security)
+            self._check_absence(held, shown)
             with self._prepared(shown, security, before.attributes) as new:
                 write_all(new.descriptor, data)
                 self._copy_streams(path, new, held, before, shown)
@@ -2633,6 +2666,33 @@ class WindowsOutputFolder:
                     code = self._rename(new, FILE_RENAME_INFO, RENAME_REPLACE, path)
                 if code:
                     raise self._error(path, code)
+
+    def _check_absence(self, held, shown):
+        """Refuse an old file that shows no SACL where that doesn't prove that it has none, as on a Samba server. What
+        decides is a file of the folder that has a SACL for sure, with an integrity label, when all but the label is asked.
+        Whoever then gives an empty list gives one for audit entries too. It is asked once, since the folder is held."""
+        if self.is_told:
+            return
+        reason = ""
+        try:
+            with self._temporary(shown, descriptor=DESCRIPTOR_OF_LABEL) as probe:
+                found = self._security(probe.descriptor, shown, SECURITY_READABLE & ~LABEL_INFORMATION)
+            self.is_told = bool(found and found.auditable and not found.labels)
+        except OSError as error:
+            reason = f" ({error.strerror})"
+        if not self.is_told:
+            self.is_told = self._file_system(held) in FILE_SYSTEMS_WITHOUT_SACL
+        if not self.is_told:
+            raise audit_not_told(shown, reason)
+
+    def _file_system(self, descriptor):
+        """The kind of file system that holds an open file, or None when that isn't told."""
+        found, returned = self.structures.Statistics(), self.ctypes.c_uint32()
+        if (self.api.DeviceIoControl(self._handle(descriptor), FSCTL_FILESYSTEM_GET_STATISTICS, None, 0, found,
+                                     self.ctypes.sizeof(found), self.ctypes.byref(returned), None)
+                or self.ctypes.get_last_error() == ERROR_MORE_DATA):  # of more processors, whose kind is the same
+            return found[0]
+        return None
 
     @contextlib.contextmanager
     def _prepared(self, shown, security, attributes):
@@ -2873,11 +2933,11 @@ file denies its change to the owner too, the empty new file first lets its owner
 it when it is a group, change the DACL for an instant, and who opens it then can still do that
 later. A file with a SACL is refused, since its entries, such as audit entries, can't be read
 without a privilege. That is also one with an integrity label, as in AppData\\LocalLow and each that
-a process of low integrity made, and one with the audit entries that the folder gives. The SACL is
-seen on NTFS, on ReFS and on a share of Windows, while a Samba server doesn't show it, so there the
-audit entries are lost and not told. Deleting such a file lets extract write it, but the new one
-only gets what the folder gives, which can open a restricted file to others, and the owner, DACL and
-named streams of the old one are gone. The extended attributes of NTFS, the object identifier, the
+a process of low integrity made, and one with the audit entries that the folder gives. Every file is
+refused in a folder that doesn't tell whether a file has a SACL, as on a Samba server, which an empty
+file of extract finds out. FAT and exFAT have none. Deleting such a file lets extract write it, but
+the new one only gets what the folder gives, which can open a restricted file to others, and the
+owner, DACL and named streams of the old one are gone. The extended attributes of NTFS, the object identifier, the
 short name and attributes such as archive, temporary, offline and pinned aren't kept or can change,
 and none of this is told. An owner, a SACL or content of the old file that changes right as it is
 replaced is told with status 2, and so is an old file that can't be read again then. The new file is
