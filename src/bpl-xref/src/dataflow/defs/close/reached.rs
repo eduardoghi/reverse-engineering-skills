@@ -363,6 +363,13 @@ struct Store {
     to: Option<u32>,
 }
 
+impl Store {
+    /// Whether a limit left out where it can be.
+    fn is_cut(&self) -> bool {
+        self.names.cut == Cut::Limit || self.write.extent == Extent::Past
+    }
+}
+
 /// What a register has where an address is taken from it.
 #[derive(Clone, Copy, Debug)]
 struct From {
@@ -1126,7 +1133,7 @@ impl Read<'_> {
                     if is_near && let Some(store) = self.store(id, write, given, closing, meter)? {
                         let budget = meter.budget.parent_mut();
                         budget.push(&mut reaches.stores, store)?;
-                        reaches.cuts_store |= store.names.cut == Cut::Limit;
+                        reaches.cuts_store |= store.is_cut();
                     }
                 }
                 if op.written() & 1 << EBP != 0 {
@@ -1215,7 +1222,7 @@ impl Read<'_> {
                 };
                 let budget = meter.budget.parent_mut();
                 budget.push(&mut reaches.stores, store)?;
-                reaches.cuts_store |= store.names.cut == Cut::Limit;
+                reaches.cuts_store |= store.is_cut();
                 budget.push(&mut reaches.tested, (block as u32, to.target))?;
             }
         }
@@ -1276,7 +1283,8 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<Option<Store>, Stop> {
-        let any = write.extent != Extent::Bytes(0) && !matches!(write.extent, Extent::Bytes(_));
+        // One past what a size tells is told apart in each place ([`Place::hit`]).
+        let any = matches!(write.extent, Extent::From | Extent::Anywhere);
         let mut from = From {
             reached: UNTOLD,
             held: None,
@@ -2358,23 +2366,27 @@ impl Place {
         if store.names.made {
             return Some(Hit::Same);
         }
-        let size = match store.write.extent {
-            Extent::Bytes(size) => size,
-            _ => 0,
+        let counts = match self.look {
+            Look::All | Look::Both => Cut::Limit,
+            Look::Told | Look::Ending => Cut::Untold,
+        };
+        let (size, is_past) = match store.write.extent {
+            Extent::Bytes(size) => (size, false),
+            // It has that many bytes at least, and where it ends is for a limit to hide.
+            Extent::Past => (u8::MAX, counts == Cut::Limit),
+            _ => (0, false),
         };
         for (at, own) in self.names.iter().enumerate() {
             if way.names & 1 << at == 0 {
                 continue;
             }
             let mut names = store.names.iter().filter(|name| name.path == own.path);
-            if names.any(|name| name.any || own.any || reaches(name.disp, size, own.disp)) {
+            if names
+                .any(|name| is_past || name.any || own.any || reaches(name.disp, size, own.disp))
+            {
                 return Some(Hit::Same);
             }
         }
-        let counts = match self.look {
-            Look::All | Look::Both => Cut::Limit,
-            Look::Told | Look::Ending => Cut::Untold,
-        };
         if self.cut_with(store) >= counts {
             return Some(Hit::Same);
         }
@@ -2917,7 +2929,9 @@ impl Read<'_> {
                 })
             }
             // It is over each dword from where it starts on, and a part of any other one.
-            (Extent::From, Hit::Same) if !store.names.made && place.cut_with(store) == Cut::No => {
+            (Extent::Past | Extent::From, Hit::Same)
+                if !store.names.made && place.cut_with(store) == Cut::No =>
+            {
                 !store.names.iter().any(|name| {
                     let mut own = place.names.iter().filter(|own| own.path == name.path);
                     own.any(|own| own.any || own.disp.wrapping_sub(name.disp) % 4 == 0)

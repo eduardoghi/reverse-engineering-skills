@@ -143,8 +143,8 @@ fn an_index_says_what_it_leaves_and_how_far() {
     assert_eq!(put(&[&twos], &by_1), (Extent::Bytes(66), Put::Made));
     assert_eq!(put(&[&twos], &by_2), (Extent::Bytes(128), EDX_THERE));
     assert_eq!(put(&[&fours], &by_1), (Extent::Bytes(64), EDX_THERE));
-    assert_eq!(put(&[byte], &by_1), (Extent::From, Put::Made));
-    assert_eq!(put(&[byte], &by_4), (Extent::From, EDX_THERE));
+    assert_eq!(put(&[byte], &by_1), (Extent::Past, Put::Made));
+    assert_eq!(put(&[byte], &by_4), (Extent::Past, EDX_THERE));
     assert_eq!(put(&[], &by_2), (Extent::Anywhere, Put::Made));
     assert_eq!(put(&[], &by_4), (Extent::Anywhere, EDX_THERE));
 }
@@ -158,7 +158,7 @@ fn an_index_in_the_routine_may_get_to_its_caller() {
         line(&[&[0x83, 0xe1, 0x7f], &store])
     };
     assert_eq!(from(-0x1fc), []);
-    let past = (Base::Frame, None, -0x1f8, Extent::From, EDX_THERE, false);
+    let past = (Base::Frame, None, -0x1f8, Extent::Past, EDX_THERE, false);
     assert_eq!(from(-0x1f8), [past]);
 }
 

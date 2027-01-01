@@ -44,6 +44,8 @@ pub enum Base {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Extent {
     Bytes(u8),
+    /// More bytes than [`Extent::Bytes`] tells, which is the only reason not to say how many.
+    Past,
     /// Any byte from there on.
     From,
     /// Any byte of what the base has.
@@ -96,7 +98,7 @@ impl MayWrite {
     fn end(&self) -> i64 {
         match self.extent {
             Extent::Bytes(size) => i64::from(self.disp) + i64::from(size),
-            Extent::From | Extent::Anywhere => i64::MAX,
+            Extent::Past | Extent::From | Extent::Anywhere => i64::MAX,
         }
     }
 
@@ -105,7 +107,7 @@ impl MayWrite {
     /// the ESP of the routine the caller gave none.
     fn told_end(&self) -> i64 {
         match self.extent {
-            Extent::From | Extent::Anywhere if self.base != Base::Frame => {
+            Extent::Past | Extent::From | Extent::Anywhere if self.base != Base::Frame => {
                 (i64::from(self.disp) + i64::from(DWORD)).max(0)
             }
             _ => self.end(),
@@ -123,7 +125,7 @@ impl MayWrite {
         let first = i64::from(self.disp);
         match self.extent {
             Extent::Bytes(size) => (first, first + i64::from(size)),
-            Extent::From => (first, i64::MAX),
+            Extent::Past | Extent::From => (first, i64::MAX),
             Extent::Anywhere => (i64::MIN, i64::MAX),
         }
     }

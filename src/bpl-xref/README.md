@@ -1050,15 +1050,17 @@ any object, so a write by it may be in every place, and every write may be in th
 of. What a loop adds to an address is a displacement that is not known, and no limit. A value past
 one of the two limits of definitions can be any, and another one that is not followed to where it
 comes from counts as one that the function calculates. At most 16 comparisons of a function are
-read, and with one more the class goes away.
+read, and with one more the class goes away. The list of a routine called tells up to 255 bytes of
+each write, and one that may change more can be at any distance from the address that it is by.
 
-`Objects::is_by_limit` says when the class goes away only by one of these limits, which are the eight
-names, the three loads, the 32 definitions, the four of a register and the 16 comparisons, and `vcall`
-then gives the limit `AddressSearch`. It asks whether the class would stay with what was found until
-there. A write that denies it by what the code shows takes the class by itself, in any order, and no
-limit is told, though a comparison that is not read could end the path to it. One exception is a write
-that comes before one by an address past a limit, when that one leaves what the object can have and
-may be certain to be in the same place. It would hide the first one, so the limit is told.
+`Objects::is_by_limit` says when the class goes away only by one of these limits, which are the
+eight names, the three loads, the 32 definitions, the four of a register, the 16 comparisons and the
+255 bytes, and `vcall` then gives the limit `AddressSearch`. It asks whether the class would stay
+with what was found until there. A write that denies it by what the code shows takes the class by
+itself, in any order, and no limit is told, though a comparison that is not read could end the path
+to it. One exception is a write that comes before one by an address past a limit, when that one
+leaves what the object can have and may be certain to be in the same place. It would hide the first
+one, so the limit is told.
 
 What this rests on is not told apart. The class goes away also when the path holds only by something
 that the answer does not name, and `--without` never brings it back. Its `Denial` is never certain,
@@ -1248,25 +1250,27 @@ and may not return.
 - What a routine may write is a list of its own (`dataflow/may.rs`), with every write by an address
   of what it received, or at a fixed one, that some path makes, whatever it puts there. Each one has
   the register or the argument that brings the address and the distance from it, or the fixed
-  address, how many bytes may change and what they get. A position of the frame of the caller where one of them falls has no known value after the
-  call, except in two cases. It stays as it was when the write puts there what the caller already
-  has in it. When every path makes the write and no other of the list may be over it, which takes
-  that the caller knows where the other ones are, the position has what the routine put there, a
-  number or the value that the caller passed, and an object that is passed keeps its class. The list
-  leaves out the bytes at each end of a write that every path from it to the return, the ones of the
-  exception handlers included, writes again for certain, for up to 64 places. It leaves out the
-  write that puts back what a load read from the same place too, with the ones between the load and
-  it. An index is taken to stay within what its known bits allow. A write by one of no known bits,
-  one that may change more than 255 bytes, and a repeated one whose count is not known may change
-  every position from where they start up to the address that the routine received. Past it they get
-  as far as anyone who has that address (see `upward-blocks` and `cleanup-bounds`). One by an index
-  that starts in the frame of the routine may change every position of the caller when what is known
-  of the index lets it get past the return address, and is taken to stay in the routine when nothing
-  is known of it, as a repeated one of an unknown count is. An index that does not go by whole dwords may leave parts of what is put in two of
-  them, so nothing is known of what is there. After a string instruction the next one is as far as the count tells, in
-  either direction. A write by an address that the routine calculates in another way, one by ESP after
-  it moved it in a loop, and what the routines that it calls write are not in the list, and leave the
-  convention in the answer.
+  address, how many bytes may change and what they get. A position of the frame of the caller where
+  one of them falls has no known value after the call, except in two cases. It stays as it was when
+  the write puts there what the caller already has in it. When every path makes the write and no
+  other of the list may be over it, which takes that the caller knows where the other ones are, the
+  position has what the routine put there, a number or the value that the caller passed, and an
+  object that is passed keeps its class. The list leaves out the bytes at each end of a write that
+  every path from it to the return, the ones of the exception handlers included, writes again for
+  certain, for up to 64 places. It leaves out the write that puts back what a load read from the
+  same place too, with the ones between the load and it. An index is taken to stay within what its
+  known bits allow. A write by one of no known bits, one that may change more than 255 bytes, and a
+  repeated one whose count is not known may change every position from where they start up to the
+  address that the routine received. Past it they get as far as anyone who has that address (see
+  `upward-blocks` and `cleanup-bounds`). One by an index that starts in the frame of the routine may
+  change every position of the caller when what is known of the index lets it get past the return
+  address, and is taken to stay in the routine when nothing is known of it, as a repeated one of an
+  unknown count is. No limit is told for what this takes of the frame. An index that does not go by
+  whole dwords may leave parts of what is put in two of them, so nothing is known of what is there.
+  After a string instruction the next one is as far as the count tells, in either direction. A write
+  by an address that the routine calculates in another way, one by ESP after it moved it in a loop,
+  and what the routines that it calls write are not in the list, and leave the convention in the
+  answer.
 - The summary of a routine has 32 parts (`dataflow::MOST_LEFT`). The bytes that change to nobody
   knows what take one for each run of up to 255 bytes, whatever is put over them, and each dword
   with a value takes one. So a routine that clears what is around a dword of the caller, which is
@@ -3470,10 +3474,11 @@ interface of the files, so such a call has candidates and no target.
   open who calls a function. A limit found after another reason is named only when the code, as a
   `jmp eax`, does not keep that flow from being exact as well.
 - `quota` is `AddressSearch` when the search for where an address or a value comes from ended at a
-  limit of its own, and only that took the class of the object, in the function of the call or in one
-  that passes the object to it ([Objects of a function](#objects-of-a-function)). The call keeps its
-  level, which is a `candidate` that lacks `object-type`. A step says the limit too, with the
-  instruction that may have written there. For an object of a caller the line of the evidence has it.
+  limit of its own, or a write of a routine called has more bytes than its list tells, and only that
+  took the class of the object, in the function of the call or in one that passes the object to it
+  ([Objects of a function](#objects-of-a-function)). The call keeps its level, which is a
+  `candidate` that lacks `object-type`. A step says the limit too, with the instruction that may
+  have written there. For an object of a caller the line of the evidence has it.
 - A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
   is counted on standard error with the limit, and the exit status is 2. The limit is the span when
   every known start before a call is farther than a flow goes. Fewer sites in a run do not change

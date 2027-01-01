@@ -112,7 +112,8 @@ pub enum CfgResource {
     /// Entries of the `on` table of one exception frame (`MAX_ON_ENTRIES`).
     OnEntries,
     /// How far the search for what an address or a value comes from goes, when a function may write it
-    /// over the class of an object (the constants of `crate::dataflow::defs::close::reached`).
+    /// over the class of an object (the constants of `crate::dataflow::defs::close::reached`), or how many
+    /// bytes of a write of a routine called are told (`crate::dataflow::may::Extent`).
     AddressSearch,
 }
 

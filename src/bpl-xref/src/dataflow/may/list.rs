@@ -162,8 +162,8 @@ fn limits(kind: Kind, sets: &Sets) -> Option<(u32, u32)> {
 
 /// What is told of a write in `bytes`.
 fn extent(bytes: Option<u32>) -> Extent {
-    let bytes = bytes.and_then(|bytes| u8::try_from(bytes).ok());
-    bytes.map_or(Extent::From, Extent::Bytes)
+    let told = |bytes| u8::try_from(bytes).map_or(Extent::Past, Extent::Bytes);
+    bytes.map_or(Extent::From, told)
 }
 
 /// Whether any two numbers that `kind` can be, `scale` times each, are a multiple of four apart.
@@ -331,8 +331,8 @@ impl Listing {
                         .zip(more)
                         .and_then(|(size, more)| size.checked_add(more));
                     let extent = match extent(bytes) {
-                        Extent::Bytes(size) => Extent::Bytes(size),
-                        _ => Extent::Anywhere,
+                        Extent::From => Extent::Anywhere,
+                        told => told,
                     };
                     let start = (root, disp.saturating_sub_unsigned(by));
                     let one = Reach {
@@ -473,7 +473,7 @@ impl Listing {
         // at least.
         let near = |event: &Event| match event.extent {
             Extent::Bytes(size) => places.len().min(usize::from(size) + 4),
-            Extent::From | Extent::Anywhere => 0,
+            Extent::Past | Extent::From | Extent::Anywhere => 0,
         };
         let near: usize = self.events.iter().map(near).sum();
         charge_budget(budget, (2 * count + marks.len() + near) as u64)?;

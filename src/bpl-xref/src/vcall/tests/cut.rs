@@ -417,3 +417,54 @@ fn the_limit_of_a_function_is_not_the_one_of_another() {
         assert_eq!(told, alone.iter().sum(), "{is_first}");
     }
 }
+
+/// A routine called may write more bytes than a size tells. What it does not get to is lost only by
+/// that, and what it gets to is not.
+#[test]
+fn a_write_of_a_routine_past_a_size_names_the_limit() {
+    let called = |is_field: bool, code: &[u8], before: Part| {
+        let kind = Kind {
+            create: Some(code.to_vec().leak()),
+            ..Kind::default()
+        };
+        // mov ebx, eax; mov ecx, edx, and mov eax, ebx
+        let first = |cells: &Cells| {
+            let keep = Bytes(&[0x8b, 0xd8, 0x8b, 0xca]);
+            let call = vec![keep, Call(cells.create), Bytes(&[0x8b, 0xc3])];
+            [before.clone(), call].concat()
+        };
+        told_of(kind, is_field, &first)
+    };
+    // and ecx, mask; mov dword [eax+ecx*4+disp], 5; ret
+    let indexed = |mask: u8, disp: i32| {
+        let store = [&[0xc7, 0x84, 0x88][..], &disp.to_le_bytes(), &[5, 0, 0, 0]].concat();
+        [&[0x83, 0xe1, mask][..], &store, &[0xc3]].concat()
+    };
+    for is_field in PLACES {
+        let by = |mask, disp| called(is_field, &indexed(mask, disp), Vec::new());
+        assert_eq!(by(0x3e, 16), KEPT, "{is_field}");
+        assert_eq!(by(0x3f, 16), LIMITED, "{is_field}");
+        // Up to the dword before the object, and over it.
+        assert_eq!(by(0x3f, -0x100), LIMITED, "{is_field}");
+        assert_eq!(by(0x3f, -0x80), GONE, "{is_field}");
+        // mov dword [eax+ecx*4+16], 5 by an index of no known bits
+        let any = [0xc7, 0x44, 0x88, 16, 5, 0, 0, 0, 0xc3];
+        assert_eq!(called(is_field, &any, Vec::new()), GONE, "{is_field}");
+        // push edi; lea edi, [eax+16]; mov ecx, count; rep stosd; pop edi; ret
+        let filled = |count: u8| {
+            let count = [0xb9, count, 0, 0, 0];
+            let fill = [
+                &[0x57, 0x8d, 0x78, 16][..],
+                &count,
+                &[0xf3, 0xab, 0x5f, 0xc3],
+            ]
+            .concat();
+            called(is_field, &fill, Vec::new())
+        };
+        assert_eq!(filled(63), KEPT, "{is_field}");
+        assert_eq!(filled(64), LIMITED, "{is_field}");
+    }
+    // mov dword [eax], 5, which takes the class with no limit
+    let gone = vec![Bytes(&[0xc7, 0x00, 5, 0, 0, 0])];
+    assert_eq!(called(false, &indexed(0x3f, 16), gone), GONE);
+}
