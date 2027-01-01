@@ -556,6 +556,33 @@ fn a_recording_that_cannot_be_read_is_an_error() {
             message,
         );
     }
+    // A header of another size, and a record of no type or of an impossible one.
+    let mut longer = whole.clone();
+    longer[8] = 112;
+    let damaged = |kind: u32| {
+        let mut sample = one();
+        sample[..4].copy_from_slice(&kind.to_le_bytes());
+        [one(), sample].concat()
+    };
+    for content in [
+        longer,
+        recording(&damaged(0)),
+        recording(&damaged(41)),
+        recording(&damaged(63)),
+        recording(&damaged(255)),
+        recording(&damaged(0x0200_0009)),
+        unfinished(recording(&damaged(255))),
+        piped(&[(PLAIN, 0)], &damaged(255)),
+        recording(&record(81, &[&FRAME[..], &blocks(&damaged(255))].concat())),
+    ] {
+        fails(
+            &["--maps", &maps, &folder.write("perf.data", content)],
+            "damaged or incomplete recording",
+        );
+    }
+    // A later version of perf can have types that this one doesn't know.
+    let later = [one(), record(23, b""), record(31, b""), record(127, b"")].concat();
+    report(&folder, &recording(&later), &[]);
     let folder_path = folder.0.to_str().unwrap();
     fails(&["--maps", &maps, folder_path], "not a regular file");
     folder.write("data", b"");
@@ -1102,18 +1129,6 @@ fn standard_input_takes_what_perf_writes_to_a_pipe() {
             "{err}"
         );
     }
-}
-
-#[test]
-fn compressed_data_that_expands_too_much_is_refused() {
-    let folder = Folder::new("bomb");
-    // Each four bytes are 128 KB of ones, which is whole records of an unknown kind, and there are 512 MB of them.
-    let bomb = [&FRAME[..], &[0x02, 0, 0x10, 1].repeat(4096)].concat();
-    let data = folder.write("perf.data", recording(&record(81, &bomb)));
-    fails(
-        &["--maps", &folder.maps(&hot_dll()), &data],
-        "the compressed data expands too much",
-    );
 }
 
 /// An image where every other address follows a call, with one long name before all of them.

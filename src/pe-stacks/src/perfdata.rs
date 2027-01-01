@@ -19,6 +19,10 @@ const RECORD_AUXTRACE: u32 = 71;
 const NO_END: u64 = u64::MAX;
 const RECORD_COMPRESSED: u32 = 81;
 const RECORD_COMPRESSED2: u32 = 83;
+/// The kernel and perf number the types of their records in order, from 1 and from `RECORD_ATTR`, and no version comes near
+/// these two.
+const KERNEL_END: u32 = 32;
+const RECORD_END: u32 = 128;
 
 const HEADER: u64 = 104;
 /// The header of a recording that perf wrote to a pipe. The events are records of their own.
@@ -207,7 +211,7 @@ impl Recording {
                 file.seek(SeekFrom::Start(PIPE_HEADER)).map_err(failed)?;
                 return Recording::piped(Box::new(file.take(length - PIPE_HEADER)));
             }
-            HEADER.. => {}
+            HEADER => {}
             _ => return Err(DAMAGED.to_string()),
         }
         if field(72)? & FEATURE_DIR_FORMAT != 0 {
@@ -332,9 +336,12 @@ fn next_record(data: &mut impl Read, body: &mut Vec<u8>) -> io::Result<u32> {
     data.read_exact(&mut head)?;
     let [a, b, c, d, _, _, low, high] = head;
     let size = usize::from(u16::from_le_bytes([low, high]));
-    body.resize(size.checked_sub(8).ok_or(ErrorKind::InvalidData)?, 0);
-    data.read_exact(body)?;
     let kind = u32::from_le_bytes([a, b, c, d]);
+    if !can_be_a_record(kind, size) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    body.resize(size - 8, 0);
+    data.read_exact(body)?;
     let after = match kind {
         RECORD_AUXTRACE => u64_at(body, 0),
         RECORD_TRACING_DATA => u32_at(body, 0).map(|size| u64::from(size).next_multiple_of(8)),
@@ -359,6 +366,12 @@ impl<R: Read> Read for Kept<R> {
         self.bytes.extend(out.iter().take(read));
         Ok(read)
     }
+}
+
+/// Whether perf or the kernel can write a record of this type and size. Types of later versions are passed over, but no record
+/// has these, and one of them means that bytes were damaged, which can hide samples.
+fn can_be_a_record(kind: u32, size: usize) -> bool {
+    size >= 8 && ((1..KERNEL_END).contains(&kind) || (RECORD_ATTR..RECORD_END).contains(&kind))
 }
 
 /// The events of the recording.
@@ -475,7 +488,7 @@ impl<F: FnMut(Sample) -> Result<(), String>> Records<F> {
             && let (Some(kind), Some(size)) = (u32_at(rest, 0), u16_at(rest, 6))
         {
             let size = usize::from(size);
-            if size < 8 {
+            if !can_be_a_record(kind, size) {
                 return Err(DAMAGED.to_string());
             }
             let Some(body) = rest.get(8..size) else { break };

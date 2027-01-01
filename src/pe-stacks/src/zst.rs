@@ -121,6 +121,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_that_expands_too_much_is_refused() {
+        // Each four bytes are 128 KB of ones, and there are 512 MB of them.
+        let bomb = [
+            &[0x28, 0xb5, 0x2f, 0xfd, 0, 0x48][..],
+            &[2, 0, 0x10, 1].repeat(4096),
+        ]
+        .concat();
+        let mut take = |out: &mut Vec<u8>| {
+            out.clear();
+            Ok(())
+        };
+        let refused = Zstd::default().feed(&bomb, &mut take);
+        assert_eq!(refused.unwrap_err(), "the compressed data expands too much");
+    }
+
+    #[test]
     fn a_block_in_many_records_is_not_copied_for_each_one() {
         const SIZE: usize = 1 << 17;
         let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x48];
