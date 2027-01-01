@@ -48,9 +48,12 @@ options:
   --version        show the version and exit
 
 The recording is a file that perf record wrote, compressed with -z or not. One written with --threads isn't read. perf_data - reads
-standard input, which takes only what perf record writes to a pipe, with -o -. That one doesn't say where it ends, so one that
-ends in samples is taken as cut, and one cut after another record, such as a mark that perf leaves between its passes, is
-reported as whole.
+standard input, which takes only what perf record writes to a pipe, with -o -.
+
+A recording in the format of a pipe, from standard input or from a file that it was redirected to, doesn't say where it ends,
+and its report has a line that says so. One that ends in samples is taken as cut. A cut after any other record, such as the
+mark that perf leaves after each pass, can't be told from the end of a recording, so status 0 says that what came was read,
+not that the recording is complete. Record to a file with -o to have that checked.
 
 The exit code is 0 with a report, 1 without one, when perf didn't finish the recording or when no path can start at the image
 of --module, because no image of that name has code that was read, and 2 for a wrong command line. It is also 1 when stderr
