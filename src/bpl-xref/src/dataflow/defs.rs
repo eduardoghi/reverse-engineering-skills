@@ -104,7 +104,7 @@ pub use close::{
 };
 pub(crate) use close::{Closing, Past, Positions, Wants};
 #[cfg(test)]
-pub(crate) use close::{LOST_AS_LOADS, REACHED_WORK};
+pub(crate) use close::{LISTED_FRAME, LOST_AS_LOADS, REACHED_WORK};
 
 /// Most definitions that an answer lists. With more of them the register is unknown. Every
 /// register of every block keeps as many, and each one may bring another visit of the block.

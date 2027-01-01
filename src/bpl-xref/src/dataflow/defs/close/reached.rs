@@ -37,6 +37,8 @@ use crate::x86::Instruction;
 thread_local! {
     /// The work of the searches of the thread.
     pub(crate) static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The bytes that were paid for the last lists of a frame, and the ones that making them took.
+    pub(crate) static LISTED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Something that a path may leave in the place of a reader.
@@ -373,6 +375,15 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    /// The bytes of the lists and of the sort of the longest one.
+    #[cfg(test)]
+    fn taken(&self) -> u64 {
+        let slots = self.slots.capacity() * size_of::<(Option<i32>, Gpr, u32)>();
+        let reads = self.reads.capacity() * size_of::<(u32, Option<i32>)>();
+        let sort = crate::sorting::sort_room::<(Option<i32>, Gpr, u32)>(self.slots.len());
+        (slots + reads) as u64 + sort
+    }
+
     /// Adds what `what`, the operation `op`, puts and reads, which the lists have room for. Returns
     /// whether all its places are known by [`frame_held`] before it.
     fn note(&mut self, op: u32, what: &Op, held: [Option<i32>; 2]) -> bool {
@@ -1469,7 +1480,15 @@ impl Read<'_> {
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<&'a Frame, Stop> {
         if closing.frame.is_none() {
-            closing.frame = Some(self.list_frame(meter)?);
+            #[cfg(test)]
+            let paid = meter.budget.parent_mut().used().memory_bytes;
+            let frame = self.list_frame(meter)?;
+            #[cfg(test)]
+            LISTED.set((
+                meter.budget.parent_mut().used().memory_bytes - paid,
+                frame.taken(),
+            ));
+            closing.frame = Some(frame);
         }
         Ok(closing.frame.get_or_insert_default())
     }
@@ -1705,7 +1724,7 @@ impl Read<'_> {
         }
         let budget = meter.budget.parent_mut();
         budget.sort(loops.len())?;
-        sort_held(&mut loops);
+        sort_by_key(&mut loops, budget, |&one| one)?;
         loops.dedup_by(|next, last| {
             let is_joined = next.0 <= last.1;
             if is_joined {
@@ -1721,19 +1740,22 @@ impl Read<'_> {
     /// where that does not say it, as when EBP comes back from another register.
     fn list_frame(&self, meter: &mut FlowMeter<'_, '_>) -> Result<Frame, Stop> {
         let mut frame = Frame::default();
-        meter.charge(self.program.blocks.len() as u64)?;
+        meter.charge((self.program.blocks.len() + self.program.ops.len()) as u64)?;
+        let all = self.program.ops.iter();
+        let (puts, reads) = all.fold((0, 0), |(puts, reads), op| {
+            let puts = puts + usize::from(kept_in_frame(op).is_some());
+            (puts, reads + usize::from(read_in_frame(op).is_some()))
+        });
+        let budget = meter.budget.parent_mut();
+        budget.allocate(&mut frame.slots, 2 * puts)?;
+        budget.allocate(&mut frame.reads, reads)?;
         for (at, block) in self.program.blocks.iter().enumerate() {
             let state = &self.solution.states[at];
             if !state.reached() {
                 continue;
             }
             let ops = self.program.ops(block);
-            meter.charge(2 * ops.len() as u64)?;
-            let puts = ops.iter().filter(|op| kept_in_frame(op).is_some());
-            let loads = ops.iter().filter(|op| read_in_frame(op).is_some());
-            let budget = meter.budget.parent_mut();
-            budget.allocate(&mut frame.slots, 2 * puts.count())?;
-            budget.allocate(&mut frame.reads, loads.count())?;
+            meter.charge(ops.len() as u64)?;
             let (slots, reads) = (frame.slots.len(), frame.reads.len());
             let mut held = frame_held(state);
             // Whether one of the two was given something else, and a place by them is not known since.
@@ -1759,7 +1781,7 @@ impl Read<'_> {
         }
         let budget = meter.budget.parent_mut();
         budget.sort(frame.slots.len())?;
-        sort_held(&mut frame.slots);
+        sort_by_key(&mut frame.slots, budget, |&slot| slot)?;
         frame.loops = self.list_loops(meter)?;
         Ok(frame)
     }

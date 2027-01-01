@@ -92,7 +92,7 @@ pub(crate) use defs::{
     most_loads,
 };
 #[cfg(test)]
-pub(crate) use defs::{LOST_AS_LOADS, REACHED_WORK};
+pub(crate) use defs::{LISTED_FRAME, LOST_AS_LOADS, REACHED_WORK};
 pub use domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, SET_ATOMS, SetId,
     Sets, VALUE_HEIGHT, Value,

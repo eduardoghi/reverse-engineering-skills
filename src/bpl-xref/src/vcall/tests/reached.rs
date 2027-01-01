@@ -1564,3 +1564,23 @@ fn the_places_of_the_frame_are_listed_once() {
     assert!(one >= 3 * 400, "{one}");
     assert!(many <= one + one / 4, "{one} {many}");
 }
+
+/// The lists of a frame and their sort are paid, in one block or in many.
+#[test]
+fn the_lists_of_the_frame_are_paid() {
+    const NEXT: Code<'static> = Bytes(&[0x85, 0xd2, 0x74, 0]);
+    // push edx; pop eax, and a `pop` that asks for the lists, as in the test above
+    let each = Bytes(&[0x52, 0x58]);
+    let pop = Bytes(&[0x8d, 0x0c, 0x92, 0x51, 0x59, 0xc7, 0x01, 5, 0, 0, 0]);
+    for (name, each) in [("one block", &[each][..]), ("many", &[each, NEXT])] {
+        crate::dataflow::LISTED_FRAME.set((0, 0));
+        work(
+            false,
+            &[&each.repeat(300)[..], &[NEXT, pop, NEXT]].concat(),
+            1,
+        );
+        let (paid, taken) = crate::dataflow::LISTED_FRAME.get();
+        assert!(taken > 300 * 40, "{name} {taken}");
+        assert!(paid >= taken, "{name} {paid} {taken}");
+    }
+}

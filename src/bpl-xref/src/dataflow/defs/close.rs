@@ -45,7 +45,7 @@ mod writes;
 
 use reached::Reaches;
 #[cfg(test)]
-pub(crate) use reached::WORK as REACHED_WORK;
+pub(crate) use reached::{LISTED as LISTED_FRAME, WORK as REACHED_WORK};
 pub use reached::{Reached, ReachedValue};
 pub(crate) use writes::FirstDwords;
 use writes::{Changed, Counts, Room, Touch};
