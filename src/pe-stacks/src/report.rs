@@ -125,6 +125,8 @@ pub struct Report<'a> {
     pub unread: usize,
     /// Whether the recording goes to its end.
     pub finished: bool,
+    /// The sample records of a recording in the format of a pipe, which doesn't say where it ends.
+    pub piped: Option<u64>,
 }
 
 impl<'a> Report<'a> {
@@ -165,6 +167,7 @@ impl<'a> Report<'a> {
             lost: 0,
             unread: 0,
             finished: true,
+            piped: None,
         }
     }
 
@@ -326,6 +329,13 @@ impl<'a> Report<'a> {
         }
         if !self.finished {
             writeln!(out, "{UNFINISHED}")?;
+        }
+        // A cut between two passes of perf can't be told from the end, so no report of a pipe is taken as of it all.
+        if let Some(samples) = self.piped {
+            writeln!(
+                out,
+                "the input ended after {samples} samples, and a recording in the format of a pipe doesn't say whether it is complete"
+            )?;
         }
         write!(out, "\nsamples per second:")?;
         for (second, n) in &self.seconds {

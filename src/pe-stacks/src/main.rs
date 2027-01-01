@@ -49,8 +49,10 @@ fn read_recording(path: &Path, report: &mut Report) -> Result<(), String> {
         samples,
         lost,
         finished,
+        piped,
     } = recording.samples(|sample| report.add(sample))?;
     (report.lost, report.finished) = (lost, finished);
+    report.piped = piped.then_some(samples);
     if report.read == 0 && !finished {
         return Err(perfdata::DAMAGED.to_string());
     }

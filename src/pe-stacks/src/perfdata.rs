@@ -191,6 +191,8 @@ pub struct Summary {
     pub lost: u64,
     /// Whether the data goes to its end, as far as the recording tells.
     pub finished: bool,
+    /// Whether it is in the format of a pipe, where nothing says how far the data goes.
+    pub piped: bool,
 }
 
 impl Recording {
@@ -326,6 +328,7 @@ impl Recording {
             // The two count the same losses in different ways, so they aren't added.
             lost: records.lost_records.max(records.lost_samples),
             finished: whole && !cut && self.format != Format::Unfinished,
+            piped,
         })
     }
 }

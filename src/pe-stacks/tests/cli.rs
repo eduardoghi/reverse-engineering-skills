@@ -800,7 +800,8 @@ fn every_field_before_the_stack_is_passed_over() {
         .concat();
     let out = report(&folder, &recording_of(&kinds, &data), &[]);
     assert!(out.ends_with(&format!("     2  {DEEPEST}")), "{out}");
-    assert_eq!(report(&folder, &piped(&kinds, &data), &[]), out);
+    let from_pipe = report(&folder, &piped(&kinds, &data), &[]);
+    assert_eq!(from_pipe.replacen(&pipe_line(3), "\n\n", 1), out);
 }
 
 #[test]
@@ -1033,7 +1034,8 @@ fn compressed_records_are_read_wherever_they_are_split() {
         }
         let out = report(&folder, &recording(&data), &[]);
         assert!(out.ends_with(&format!("    40  {DEEPEST}")), "{size} {out}");
-        assert_eq!(report(&folder, &piped(&[(PLAIN, 0)], &data), &[]), out);
+        let from_pipe = report(&folder, &piped(&[(PLAIN, 0)], &data), &[]);
+        assert_eq!(from_pipe.replacen(&pipe_line(40), "\n\n", 1), out);
     }
 
     // The same samples as libzstd 1.6.0 compresses them, flushed after twenty and after all.
@@ -1148,6 +1150,146 @@ fn standard_input_takes_what_perf_writes_to_a_pipe() {
             "{err}"
         );
     }
+}
+
+/// The tool on a recording in each way that it can be given: by its path, as standard input that is the file, and as
+/// standard input that is a pipe.
+fn given(folder: &Folder, maps: &str, recording: &[u8]) -> [Output; 3] {
+    let path = folder.write("perf.data", recording);
+    let by_path = tool().args(["--maps", maps, &path]).output().unwrap();
+    let redirected = tool()
+        .args(["--maps", maps, "-"])
+        .stdin(File::open(&path).unwrap())
+        .output()
+        .unwrap();
+    [by_path, redirected, from_stdin(maps, recording)]
+}
+
+fn pipe_line(samples: usize) -> String {
+    format!(
+        "\nthe input ended after {samples} samples, and a recording in the format of a pipe doesn't say whether it is complete\n\n"
+    )
+}
+
+#[test]
+fn a_pipe_cut_at_any_byte_is_never_reported_as_complete() {
+    let folder = Folder::new("cuts");
+    let maps = folder.maps(&hot_dll());
+    let sample = sample(SECOND, RUNNING, &[AFTER_EAX]);
+    // Every kind of record that perf writes among samples, each after one, and the mark of a finished pass.
+    let mut records = Vec::new();
+    for (kind, body) in [
+        (3, &[0; 16][..]),
+        (68, &[]),
+        (2, &[0; 16]),
+        (10, &[0; 72]),
+        (4, &[0; 24]),
+        (7, &[0; 24]),
+        (5, &[0; 24]),
+        (68, &[]),
+        (13, &[0; 8]),
+    ] {
+        records.extend([(9, sample.clone()), (kind, record(kind, body))]);
+    }
+    let whole = piped(&[(PLAIN, 0)], b"");
+    let mut whole = whole[..whole.len() - 8].to_vec();
+    let start = whole.len();
+    // Where each record ends, its kind and how many samples there are up to it.
+    let mut ends = vec![(start, 0, 0)];
+    for (kind, bytes) in &records {
+        whole.extend(bytes);
+        let samples = ends.last().unwrap().2 + usize::from(*kind == 9);
+        ends.push((whole.len(), *kind, samples));
+    }
+    for length in 0..=whole.len() {
+        let read = ends.iter().rev().find(|end| end.0 <= length);
+        let (samples, complete) = read.map_or((0, false), |&(end, kind, samples)| {
+            (samples, end == length && kind != 9)
+        });
+        for done in given(&folder, &maps, &whole[..length]) {
+            let out = String::from_utf8(done.stdout).unwrap();
+            let err = String::from_utf8(done.stderr).unwrap();
+            if samples == 0 {
+                assert_eq!(
+                    (done.status.code(), out.as_str()),
+                    (Some(1), ""),
+                    "{length} {err}"
+                );
+                continue;
+            }
+            // Status 0 says that what came was read, and the line that this isn't the whole recording for sure.
+            assert_eq!(
+                done.status.code(),
+                Some(i32::from(!complete)),
+                "{length} {err}"
+            );
+            assert!(
+                out.starts_with(&format!("{samples} samples of 32-bit code\n")),
+                "{length} {out}"
+            );
+            assert!(out.contains(&pipe_line(samples)), "{length} {out}");
+            assert_eq!(out.matches("the input ended").count(), 1, "{length} {out}");
+            assert_eq!(
+                err.contains("perf didn't finish"),
+                !complete,
+                "{length} {err}"
+            );
+        }
+    }
+    // A compressed block ends as samples do, whatever it holds, and the mark after it as any mark.
+    let block = record(81, &[&FRAME[..], &blocks(&sample)].concat());
+    for (data, code) in [(block.clone(), 1), ([block, record(68, b"")].concat(), 0)] {
+        let recording = [&whole[..start], &data].concat();
+        for done in given(&folder, &maps, &recording) {
+            let out = String::from_utf8(done.stdout).unwrap();
+            assert_eq!(done.status.code(), Some(code), "{out}");
+            assert!(out.contains(&pipe_line(1)), "{out}");
+        }
+    }
+}
+
+#[test]
+fn a_file_says_where_it_ends_and_has_no_line_about_it() {
+    let folder = Folder::new("file-cuts");
+    let maps = folder.maps(&hot_dll());
+    let data = [one(), record(68, b""), one()].concat();
+    let whole = recording(&data);
+    for length in 0..=whole.len() {
+        let [by_path, redirected, pipe] = given(&folder, &maps, &whole[..length]);
+        let out = String::from_utf8(by_path.stdout).unwrap();
+        assert!(!out.contains("the input ended"), "{out}");
+        if length == whole.len() {
+            assert_eq!(by_path.status.code(), Some(0), "{out}");
+        } else {
+            assert_eq!(
+                (by_path.status.code(), out.as_str()),
+                (Some(1), ""),
+                "{length}"
+            );
+        }
+        // Standard input takes no file that perf wrote, whole or not.
+        for done in [redirected, pipe] {
+            assert_eq!(
+                (done.status.code(), done.stdout.len()),
+                (Some(1), 0),
+                "{length}"
+            );
+        }
+    }
+    // A file that perf didn't finish says so in its header.
+    let killed = unfinished(whole.clone());
+    let (out, _) = expect(
+        1,
+        &[
+            "--maps",
+            &maps,
+            &folder.write("perf.data", &killed[..killed.len() - 5]),
+        ],
+    );
+    assert!(
+        out.contains("perf didn't finish") && !out.contains("the input ended"),
+        "{out}"
+    );
 }
 
 /// An image where every other address follows a call, with one long name before all of them.
