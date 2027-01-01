@@ -15,6 +15,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import itertools
 import json
 import lzma
 import os
@@ -22,6 +23,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import tracemalloc
 import unittest
 import unittest.mock
 import zlib
@@ -235,6 +238,15 @@ class Layouts(ToolCase):
                     self.assertEqual(status, 2)
                     self.assertIn("Exec\t$TEMP\\keygen.exe", out)
                     self.assertIn(self.UNKNOWN, err)
+
+    def test_the_first_header_can_be_far_into_the_file(self):
+        # The file is looked at in pieces of 1 MiB that start after its first 512 bytes.
+        own = code()
+        for place in (1 << 20, (1 << 20) + 512, (1 << 20) + 1024, (2 << 20) + 1024):
+            with self.subTest(place=place):
+                status, out, err = self.run_tool(installer(header(ACTIONS), "lzma", own.ljust(place, b"\0")))
+                self.assertEqual((status, err), (0, ""))
+                self.assertIn("Exec\t$TEMP\\keygen.exe", out)
 
     def test_one_of_the_numbers_of_lzma_does_not_tell_it(self):
         # Official builds with another method can have one of the two.
@@ -509,6 +521,15 @@ class Plugins(ToolCase):
         self.assertEqual(out.split("\n")[:3], ['CallInstDLL\tnsExec.dll\tExec\t/TIMEOUT=9\tcmd /c a.bat\t""'] +
                          ["CallInstDLL\tnsExec.dll\tExec"] * 2)
 
+    def test_long_parameters_keep_their_place_among_the_others(self):
+        first, second = "é" * 300, "b" * 256
+        pushed = ["", first, "x", "", second, second, "y", first]
+        entries = [(31, text) for text in pushed] + [(44, "a.dll", "f"), (31, second), (44, "a.dll", "g"), (RET,)]
+        code, out, err = self.run_tool(installer(header(entries), "solid"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.split("\n")[:2], ["\t".join(["CallInstDLL", "a.dll", "f", *(text or '""' for text in reversed(pushed))]),
+                                               f"CallInstDLL\ta.dll\tg\t{second}"])
+
 
 class Limits(ToolCase):
     """The limits on work, output and cache hold for any input, with small limits set on a copy of
@@ -530,16 +551,68 @@ class Limits(ToolCase):
             code = self.tool.main()
         return code, out.getvalue()
 
+    def test_memory_does_not_grow_with_the_file(self):
+        # Every way of reading the header has the rest of the file after it, which is 64 times what is let in memory.
+        for layout in ("solid", "solid-deflate", "lzma", "deflate", "stored"):
+            for stub in (None, bytes(512)):
+                path = os.path.join(self.folder.name, "large.exe")
+                with open(path, "wb") as output:
+                    output.write(installer(header(ACTIONS), layout, stub))
+                    output.truncate(256 << 20)
+                with self.subTest(layout=layout, told=stub is None), contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()), \
+                        unittest.mock.patch.object(sys, "argv", ["nsis-script", path]):
+                    tracemalloc.start()
+                    try:
+                        self.assertEqual(self.tool.main(), 2 if stub else 0)
+                        most = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                    self.assertLess(most, 4 << 20)
+
+    def test_memory_does_not_grow_with_the_uses_of_a_long_text(self):
+        # Characters that take 4 bytes each, and 60 or so as an object of their own, that print as 6, and halves of pairs.
+        for text in ("\U0001F600" * (1 << 16), "\U0001F600" + "\x05" * (1 << 16), "\ud800" * (1 << 16)):
+            path = os.path.join(self.folder.name, "setup.exe")
+            with open(path, "wb") as output:
+                output.write(installer(header([(31, text)] + [(31, 1)] * 9 + [(44, 1, "f"), (RET,)]), "solid"))
+            with self.subTest(text=text[:2]), open(os.devnull, "w", encoding="utf-8") as out, \
+                    contextlib.redirect_stdout(out), unittest.mock.patch.object(sys, "argv", ["nsis-script", path]):
+                tracemalloc.start()
+                try:
+                    self.assertEqual(self.tool.main(), 0)
+                    most = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(most, 4 << 20)
+
+    def test_a_pipe_is_read_whole(self):
+        # More than a pipe holds, with the first header past the first piece.
+        data = installer(header(ACTIONS), "solid", code(solid=True).ljust((1 << 20) + 1024, b"\0"))
+        expected = self.main(data)
+        self.assertEqual(expected[0], 0)
+        read_end, write_end = os.pipe()
+
+        def write():
+            with open(write_end, "wb") as output:
+                output.write(data)
+
+        writer = threading.Thread(target=write)
+        writer.start()
+        self.tool.open = lambda path, mode: open(read_end, mode)
+        self.addCleanup(writer.join)
+        self.assertEqual(self.main(data), expected)
+
     def test_output_never_passes_its_limit(self):
         self.tool.MAX_OUTPUT = 3000
-        for length in (10, 200, 900, 2900, 5000):
-            for uses in (1, 3, 40):
-                with self.subTest(length=length, uses=uses):
-                    entries = [(DELETE, "x" * length)] + [(DELETE, 1)] * (uses - 1) + [(99 + k,) for k in range(uses)]
-                    code, out = self.main(installer(header(entries), "solid"), "--strings")
-                    self.assertLessEqual(len(out), self.tool.MAX_OUTPUT)
-                    if code:
-                        self.assertIn("stopped", out)
+        # A text that prints as it is and one that prints as escapes.
+        for letter, length, uses in itertools.product("x\x05", (10, 200, 900, 2900, 5000), (1, 3, 40)):
+            with self.subTest(letter=letter, length=length, uses=uses):
+                entries = [(DELETE, letter * length)] + [(DELETE, 1)] * (uses - 1) + [(99 + k,) for k in range(uses)]
+                code, out = self.main(installer(header(entries), "solid"), "--strings")
+                self.assertLessEqual(len(out), self.tool.MAX_OUTPUT)
+                if code:
+                    self.assertRegex(out, "output stopped|strings stop")
 
     def test_decoding_stops_at_its_limit(self):
         # Without a cache every use decodes its text again, which the limit still bounds.
@@ -652,10 +725,11 @@ class Failures(ToolCase):
     def test_absurd_header_size_is_refused(self):
         data = bytearray(installer(header(ACTIONS), "stored"))
         position = data.index(MAGIC) + len(MAGIC)
-        struct.pack_into("<I", data, position, 1 << 31)
-        code, out, err = self.run_tool(bytes(data))
-        self.assertEqual(code, 2)
-        self.assertIn("makes no sense", err)
+        for size, said in ((0, "makes no sense"), ((1 << 26) + 1, "has 67108865 bytes, more than the 67108864 that this reads")):
+            struct.pack_into("<I", data, position, size)
+            code, out, err = self.run_tool(bytes(data))
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn(said, err)
 
     def test_code_that_the_header_does_not_count_is_refused(self):
         cases = {"callback": (108, 7), "jump": (300 + 4, 9), "text": (300 + 28 * 2 + 4, 4000), "page": (4, 236)}
@@ -771,6 +845,34 @@ class Failures(ToolCase):
         block = bytearray(language_header([(EXEC, -1), (RET,)], [(1033, ["a.exe"])]))
         struct.pack_into("<I", block, 100, 9)
         self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], 2)
+
+    def test_a_language_string_after_the_last_one_is_a_doubt(self):
+        # The table after the one of the first language starts with its number, which is also where the text "a" is.
+        tables = [(1033, ["a"]), (1, ["a"])]
+        for index, status, text in ((0, 0, "a"), (1, 2, "$LANG(1)")):
+            code, out, err = self.run_tool(installer(language_header([(DELETE, -index - 1), (RET,)], tables), "stored"))
+            self.assertEqual((code, out.split("\n")[0]), (status, "DeleteFile\t" + text))
+            self.assertEqual("outside the blocks" in err, bool(status))
+
+    def test_more_languages_than_there_are_numbers_for_are_a_doubt(self):
+        block = bytearray(language_header([(DELETE, -1), (RET,)], [(1033, ["a"])]))
+        count_at = 4 + 8 * 4 + 4
+        block += block[-14:] * (1 << 16)
+        for count, status, text, said in ((1 << 16, 0, "a", ""), ((1 << 16) + 1, 2, "$LANG(0)", "outside the blocks")):
+            struct.pack_into("<I", block, count_at, count)
+            code, out, err = self.run_tool(installer(bytes(block), "lzma"))
+            self.assertEqual((code, out.split("\n")[0]), (status, "DeleteFile\t" + text))
+            self.assertIn(said, err)
+
+    def test_compressed_data_that_gives_too_little_is_refused(self):
+        # Empty blocks of deflate before the header, up to what is read of the data for a header of this size.
+        block = header(ACTIONS)
+        last = stored_deflate(block, len(block))
+        most = ((1 << 16) + 2 * len(block) - len(last)) // 5
+        for empty, status in ((most, 0), (most + 1, 2)):
+            packed = b"\0\0\0\xff\xff" * empty + last
+            body = struct.pack("<I", 1 << 31 | len(packed)) + packed
+            self.assertEqual(self.run_tool(framed(body, len(block), code("deflate")))[0], status)
 
     def test_a_text_that_goes_on_past_the_table_is_refused(self):
         block = header([(DELETE, "a.txt"), (RET,)])
