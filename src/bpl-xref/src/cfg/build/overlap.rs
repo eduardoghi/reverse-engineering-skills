@@ -153,13 +153,14 @@ pub(super) fn tree_bytes(count: u64, edges: u64) -> u64 {
 /// Resolves the overlaps of `inp` into `excluded` and `reach`, which start
 /// all false. The caller reserved `temp_bytes` before it built the keys and
 /// records. The tree algorithm reserves its own bytes through `host` and
-/// releases them before it returns.
+/// releases them before it returns. True when the last pass saw every
+/// candidate reached, so nothing is left out.
 pub(super) fn resolve(
     inp: &Input<'_>,
     excluded: &mut [bool],
     reach: &mut [bool],
     host: &mut dyn Host,
-) -> Result<(), CfgStop> {
+) -> Result<bool, CfgStop> {
     let count = inp.keys.len();
     let mut scratch = Scratch {
         probe: vec![false; count],
@@ -170,8 +171,8 @@ pub(super) fn resolve(
     let ceiling = Costs::new(inp).fixed();
     #[cfg(test)]
     let ceiling = CEILING.with(std::cell::Cell::get).unwrap_or(ceiling);
-    if classic(inp, excluded, reach, &mut scratch, host, ceiling)? {
-        return Ok(());
+    if let Some(whole) = classic(inp, excluded, reach, &mut scratch, host, ceiling)? {
+        return Ok(whole);
     }
     #[cfg(test)]
     METER.with(|meter| {
@@ -183,7 +184,7 @@ pub(super) fn resolve(
     host.reserve(bytes)?;
     let result = Tree::run(inp, excluded, reach, scratch, host);
     host.release(bytes);
-    result
+    result.map(|()| false)
 }
 
 /// Arrays of the classic loop, reused by the tree algorithm.
@@ -194,9 +195,10 @@ struct Scratch {
     stack: Vec<u32>,
 }
 
-/// The classic loop, while its spent work stays within `ceiling`. False when
+/// The classic loop, while its spent work stays within `ceiling`. `None` when
 /// the next pass would pass it, which leaves the state for the tree
-/// algorithm to discard.
+/// algorithm to discard. Otherwise, whether the last pass reached every
+/// candidate.
 #[allow(clippy::needless_range_loop)]
 fn classic(
     inp: &Input<'_>,
@@ -205,7 +207,7 @@ fn classic(
     scratch: &mut Scratch,
     host: &mut dyn Host,
     ceiling: u64,
-) -> Result<bool, CfgStop> {
+) -> Result<Option<bool>, CfgStop> {
     let count = inp.keys.len();
     let Scratch {
         probe,
@@ -240,7 +242,7 @@ fn classic(
     };
     loop {
         if !pay(host)? {
-            return Ok(false);
+            return Ok(None);
         }
         inp.reach(excluded, reach, stack);
         // First reachable candidate that starts inside a lower reachable
@@ -268,7 +270,7 @@ fn classic(
             // one cannot invalidate its own predecessor, so it is the one
             // rejected. This keeps resolution from oscillating.
             if !pay(host)? {
-                return Ok(false);
+                return Ok(None);
             }
             excluded[higher] = true;
             inp.reach(excluded, probe, stack);
@@ -300,7 +302,7 @@ fn classic(
         }
         if let Some((range, index, site)) = range_conflict {
             if !pay(host)? {
-                return Ok(false);
+                return Ok(None);
             }
             excluded[index] = true;
             inp.reach(excluded, probe, stack);
@@ -315,9 +317,11 @@ fn classic(
             break;
         }
         let mut running = 0u32;
+        let mut reached = 0usize;
         for index in 0..count {
             cover[index] = running;
             if reach[index] {
+                reached += 1;
                 running = running.max(inp.records[index].end(inp.keys[index]));
             }
         }
@@ -335,11 +339,11 @@ fn classic(
             }
         }
         if !repaired {
-            break;
+            return Ok(Some(reached == count));
         }
         repairs += 1;
     }
-    Ok(true)
+    Ok(Some(false))
 }
 
 /// Units that the tree algorithm pays for each of its fixed steps, from the
@@ -1197,6 +1201,7 @@ pub(super) mod tests {
             call: CallClass::None,
             table_index: Register::None,
             mark: Mark::None,
+            inside: false,
         }
     }
 

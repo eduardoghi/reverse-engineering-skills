@@ -55,7 +55,7 @@ use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind, ExceptionFrame,
     FRAME_CONT_UNREACHED, FaultSite, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus,
     InstructionAt, OverlapResolution, PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
-    search_work,
+    search_work, sort_work,
 };
 use crate::claim::{
     self, AddressClaim, BranchSite, Candidate, ClaimQuery, Encoded, Evidence, OperandClaim,
@@ -1365,12 +1365,6 @@ impl BatchCharges {
         let each = size_of::<Planned>() + MAX_CANDIDATES * size_of::<Member>() + size_of::<u32>();
         (distinct as u64).saturating_mul(each as u64)
     }
-}
-
-/// Comparisons of an unstable sort of `entries` keys.
-fn sort_work(entries: usize) -> u64 {
-    let levels = u64::from(entries.max(1).ilog2() + 1);
-    (entries as u64).saturating_mul(levels)
 }
 
 fn block_covers(block: &BasicBlock, rva: u32) -> bool {

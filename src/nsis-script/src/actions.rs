@@ -19,9 +19,11 @@ fn fixed(text: &str) -> Field {
 }
 
 #[derive(Debug, PartialEq)]
-pub struct Action {
+pub struct Action<'a> {
     pub name: String,
     pub fields: Vec<Field>,
+    /// The offsets of the texts that a plug-in takes after them, the last one first. There can be millions.
+    pub pushed: &'a [i32],
     /// How many of the first parameters hold their place even when they are empty.
     pub keep: usize,
 }
@@ -122,9 +124,9 @@ fn root_key(value: i32, view: u32) -> Field {
 
 /// The action of an instruction, or none when it is only counted. `pushed` holds the texts on the stack for a plug-in,
 /// the last one last.
-pub fn action(entry: &Entry, pushed: &[i32]) -> Option<Action> {
+pub fn action<'a>(entry: &Entry, pushed: &'a [i32]) -> Option<Action<'a>> {
     let [p0, p1, p2, p3, p4, p5] = entry.parameters;
-    let (mut options, mut keep) = (String::new(), 0);
+    let (mut options, mut keep, mut taken) = (String::new(), 0, &[][..]);
     // Some opcodes serve several instructions, told apart by their parameters.
     let (name, fields) = match entry.opcode {
         3 => ("Abort", vec![Text(p0)]),
@@ -182,11 +184,8 @@ pub fn action(entry: &Entry, pushed: &[i32]) -> Option<Action> {
             if !pushed.is_empty() {
                 keep = 2 + pushed.len();
             }
-            let given = pushed.iter().rev().map(|&offset| Text(offset));
-            (
-                "CallInstDLL",
-                [Text(p0), Text(p1)].into_iter().chain(given).collect(),
-            )
+            taken = pushed;
+            ("CallInstDLL", vec![Text(p0), Text(p1)])
         }
         45 => ("CreateShortcut", vec![Text(p0), Text(p1), Text(p2)]),
         46 => {
@@ -254,6 +253,7 @@ pub fn action(entry: &Entry, pushed: &[i32]) -> Option<Action> {
     Some(Action {
         name: name.to_owned() + &options,
         fields,
+        pushed: taken,
         keep,
     })
 }

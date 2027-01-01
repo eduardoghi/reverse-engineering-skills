@@ -21,13 +21,17 @@ pub mod fingerprint;
 mod hash_bytes;
 mod image;
 pub mod images;
+pub mod interfaces;
 mod limits;
 pub mod locate;
+pub mod methods;
 pub mod program;
 mod resources;
 mod rtti;
+mod semantics;
 mod sha256;
 pub mod sites;
+pub mod slots;
 mod strings;
 mod symbols;
 #[cfg(test)]
@@ -49,6 +53,7 @@ pub(crate) fn look() {
     #[cfg(test)]
     LOOKED.with(|looked| looked.set(looked.get() + 1));
 }
+pub mod types;
 mod unicode_printable;
 pub mod values;
 pub mod x86;

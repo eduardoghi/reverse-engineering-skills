@@ -10,6 +10,8 @@ pub enum Error {
     Fatal(String),
     /// The output can't be written.
     Write(io::Error),
+    /// A signal came while a file was written.
+    Interrupted,
 }
 
 /// None where the data breaks the format, for what is read only to see whether it is there.

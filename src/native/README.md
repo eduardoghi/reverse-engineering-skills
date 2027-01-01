@@ -11,7 +11,7 @@ and are not among them.
 | `notices.py` | writes the `THIRD-PARTY-NOTICES` of a tool |
 | `changed.py` | picks the tools that a pull request can affect, for `.github/workflows/native-tools.yml` |
 | `launch.sh`, `launch.cmd` | what the launchers in `bin/` share |
-| `common/` | the Rust code that every tool includes |
+| `common/` | the Rust code that every tool includes, and `interrupt.rs`, which only a tool that hears interruptions includes |
 | `gen_printable.py` | writes the table of printable characters in `common/` |
 
 ## Building
@@ -69,11 +69,19 @@ Run `python3 src/native/notices.py <tool>`. A text file that the crate includes 
 While `bin/<tool>` is the Python tool, nothing uses the executable but the tests. To switch, the Python code moves to
 `src/<tool>/reference/<tool>` and `bin/` gets the two launchers of `tests/fixtures/native/example/bin`, with the name of
 the tool and `eol=lf` for the shell script. They run the executable, and `<TOOL>_BACKEND=python` or `rust` picks one
-side.
+side. `--version` of both says which one it is, `(Rust)` or `(Python)`.
+
+The same pull request also carries what only that tool changes:
+
+- `native_default` and the second word after `launch` as `rust-or-python`, while a release doesn't cover every system
+- a Python tool that reads a file beside itself finds it from its new directory
+- the description and the requirements of the tool in `README.md`, and a note in each skill that runs it
+- any open pull request that changes `bin/<tool>` or its `.cmd` is merged first, or moved to the new paths
 
 Nothing falls back to Python unless the launcher says `rust-or-python`, and then a line on stderr says it. Where nobody
 expects an executable, only the first call says it, and an empty directory, `<tool>-python-<uid>` in the temporary one,
-remembers that. This is a system that the releases don't have, or a copy that isn't a release, such as a clone where
+remembers that. This is a system that the releases don't have, one that the `systems` of the crate leave out, which
+`launch.sh` says in place of calling the executable missing, or a copy that isn't a release, such as a clone where
 nothing was built or a plugin installed from this repository. A release has `bin/native/release.json`, and when an
 executable of one is missing or damaged, every call says it. A file is damaged when its first bytes aren't the ones of
 an executable of the system. One that has them and that the system can't start, as on Alpine or with a glibc older than

@@ -3099,6 +3099,7 @@ was just written."""
 
 def main():
     parser = argparse.ArgumentParser(description="Read HSP executables without running them.")
+    parser.add_argument("--version", action="version", version="hsp-unpack (Python)", help="say which version runs and exit")
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("list", help="files of the DPMX archive")
     command.add_argument("file")

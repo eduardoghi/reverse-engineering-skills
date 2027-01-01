@@ -89,12 +89,20 @@ fn constructors_and_destructors_take_a_flag_in_dl() {
     // EAX holds the class or the instance, depending on DL
     assert_eq!(s.self_kind(), SelfKind::Ambiguous);
     assert_eq!(s.self_register(), SelfRegister::Unknown);
-    assert_eq!(locs(&s), [ECX]);
+    // the one of a record takes no flag, so the register of the parameter is not known
+    assert_eq!(locs(&s), [Loc::Unknown]);
     assert_eq!(s.stack(), StackKnowledge::Exact(0));
+    assert_eq!(s.class_stack(), None);
     // a constructor has no hidden result, so a full set of registers keeps the stack exact
     let s = sig(b"@Classes@TFoo@$bctr$qqrii");
-    assert_eq!(locs(&s), [ECX, stack(0, 1)]);
-    assert_eq!(s.stack(), StackKnowledge::Exact(1));
+    assert_eq!(locs(&s), [Loc::Unknown; 2]);
+    assert_eq!(s.stack(), StackKnowledge::Range { min: 0, max: 1 });
+    assert_eq!(s.class_stack(), Some(StackKnowledge::Exact(1)));
+    // a parameter that always goes on the stack is at one place in both readings
+    let s = sig(b"@Classes@TFoo@$bctr$qqrid");
+    assert_eq!(locs(&s), [Loc::Unknown, stack(0, 2)]);
+    assert_eq!(s.stack(), StackKnowledge::Exact(2));
+    assert_eq!(s.class_stack(), None);
 
     let s = sig(b"@Classes@TList@$bdtr$qqrv");
     assert_eq!(s.marker(), Marker::Destructor);
@@ -272,6 +280,42 @@ fn templates_hide_dollars_and_ats_in_components() {
         let s = sig(name);
         assert_eq!(s.grammar(), Grammar::Invalid);
         assert_eq!(s.completeness(), SigCompleteness::Malformed);
+    }
+}
+
+/// The arguments of a template can be templates, and can be none at all.
+#[test]
+fn templates_can_be_inside_others() {
+    let names: [(&[u8], u32); 4] = [
+        (
+            b"@Unit@%TList__1$21Unit@%TPair__2$12Unit@TOther%%@Run$qqrii",
+            3,
+        ),
+        (
+            b"@Unit@%TMap__1$44Unit@%TPair__2$26Unit@%TList__1$12Unit@TOne%%%@TKeys@Run$qqrii",
+            4,
+        ),
+        (b"@Unit@%TMap__1$i%@%TKeys$%@Run$qqrii", 4),
+        (b"@Unit@TOne@%Get$21Unit@%TPair__2$ii%%$qqrii", 3),
+    ];
+    for (name, components) in names {
+        let s = sig(name);
+        assert_eq!(s.completeness(), SigCompleteness::Complete);
+        assert_eq!(s.components(), components);
+        assert_eq!(s.self_kind(), SelfKind::Instance);
+        assert_eq!(locs(&s), [EDX, ECX]);
+        assert!(!s.helper());
+    }
+    // The class itself has no signature.
+    let class = sig(b"@Unit@%TList__1$21Unit@%TPair__2$12Unit@TOther%%@");
+    assert_eq!(class.grammar(), Grammar::NoMarker);
+    assert_eq!(class.completeness(), SigCompleteness::NotFunction);
+    for name in [
+        &b"@Unit@%TList__1$21Unit@%TPair__2$ii%@Run$qqri"[..],
+        b"@Unit@%TList__1$i%%@Run$qqri",
+        b"@Unit@%TList__1$21Unit@%TPair__2$ii%",
+    ] {
+        assert_eq!(sig(name).grammar(), Grammar::Invalid);
     }
 }
 
@@ -644,6 +688,7 @@ fn weaker_or_equal(cut: &Signature, full: &Signature) {
     }
     assert!(!cut.hidden_flag_dl() || full.hidden_flag_dl());
     assert!(!cut.returns_object_in_eax() || full.returns_object_in_eax());
+    assert_eq!(cut.class_stack(), None);
     if cut.self_register() != SelfRegister::Unknown {
         assert_eq!(cut.self_register(), full.self_register());
     }

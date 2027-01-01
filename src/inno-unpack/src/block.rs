@@ -1,7 +1,7 @@
 //! A compressed block, which holds the metadata or the engine. It is split in 4 KiB pieces, each with a checksum that covers
 //! the encrypted bytes, so decryption comes after it.
 
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 
 use chacha20::XChaCha20;
 use chacha20::cipher::StreamCipher;
@@ -9,7 +9,7 @@ use lzma_rust2::LzmaReader;
 
 use crate::crypto::Checksum;
 use crate::cursor::{array, u8_at, u32_at, u64_at};
-use crate::error::{Result, fail};
+use crate::error::{Error, NOT_ENOUGH_MEMORY, Result, fail};
 use crate::source::Source;
 
 const PIECE: usize = 4096;
@@ -104,11 +104,10 @@ fn decompress(packed: &[u8], limit: usize) -> Result<Vec<u8>> {
     // From this size on, the data is asked for byte by byte.
     let mut careful = usize::MAX;
     loop {
-        let corrupt = |error| fail(format!("corrupt LZMA data: {error}"));
         let decoder = LzmaReader::new_with_props(packed, u64::MAX, props[0], dictionary, None);
         let mut decoder = match decoder {
             Ok(decoder) => decoder,
-            Err(error) => return corrupt(error),
+            Err(error) => return Err(corrupt(&error)),
         };
         let mut data = Vec::new();
         loop {
@@ -119,7 +118,9 @@ fn decompress(packed: &[u8], limit: usize) -> Result<Vec<u8>> {
                     return fail(format!("block expands past {limit} bytes"));
                 }
                 Ok(size) => data.extend_from_slice(piece.get(..size).unwrap_or_default()),
-                Err(error) if error.kind() != ErrorKind::UnexpectedEof => return corrupt(error),
+                Err(error) if error.kind() != ErrorKind::UnexpectedEof => {
+                    return Err(corrupt(&error));
+                }
                 Err(_) if data.len() >= careful => return Ok(data),
                 // The input ended inside this request, and the decoder doesn't tell how much of it is real.
                 Err(_) => {
@@ -129,6 +130,14 @@ fn decompress(packed: &[u8], limit: usize) -> Result<Vec<u8>> {
             }
         }
     }
+}
+
+/// What the decoder says about bad data, or about memory that it didn't get, which says nothing about the data.
+fn corrupt(error: &io::Error) -> Error {
+    if error.kind() == ErrorKind::OutOfMemory {
+        return Error::Other(NOT_ENOUGH_MEMORY.to_owned());
+    }
+    Error::Installer(format!("corrupt LZMA data: {error}"))
 }
 
 #[cfg(test)]

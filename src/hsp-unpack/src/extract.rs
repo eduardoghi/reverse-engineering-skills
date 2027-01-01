@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::archive::{Archive, Entry, MAX_SCRIPT};
 use crate::common::{escape_os, is_device, write_file};
 use crate::error::{Failure, Result, not_written};
+use crate::interrupt::{self, Hold};
 use crate::output::Output;
 use crate::proof::{self, Proof, Stream, Tried};
 use crate::scramble::{self, Table};
@@ -63,14 +64,14 @@ pub fn extract(
             "the files of the archive overlap and add up to more than the whole file".into(),
         );
     }
-    // Without a handler, an interruption would leave a file cut in the middle. A second one changes
-    // nothing, because `timeout` sends two at once.
-    let _ = ctrlc::try_set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
+    // Without a handler, an interruption would leave a file cut in the middle.
+    interrupt::listen(&INTERRUPTED);
     fs::create_dir_all(folder).map_err(not_written(folder))?;
     let (mut taken, mut tried) = (HashMap::new(), Tried::default());
     let (mut kept, mut moved) = (Vec::new(), Vec::new());
     let (mut renamed, mut decoded) = (0, 0);
     let start = entries.iter().position(|entry| entry.name == "start.ax");
+    let held = Hold::new(&INTERRUPTED);
     for (index, entry) in entries.iter().enumerate() {
         stop_when_interrupted()?;
         let (mut content, mut guess, mut mark) = (Content::Stored, None, None);
@@ -107,11 +108,11 @@ pub fn extract(
         let suffix = mark.map_or("", |(suffix, _)| suffix);
         let name = unique_name(&(safe_name(&entry.name) + suffix), &mut taken);
         let is_renamed = name.strip_suffix(suffix) != Some(&entry.name);
-        write(source, input, entry, &content, &folder.join(&name))?;
+        write(source, input, entry, &content, &folder.join(&name), &held)?;
         let guess = guess
             .map(|guess| {
                 let name = unique_name(&(safe_name(&entry.name) + UNCONFIRMED), &mut taken);
-                write(source, input, entry, &guess, &folder.join(&name)).map(|()| name)
+                write(source, input, entry, &guess, &folder.join(&name), &held).map(|()| name)
             })
             .transpose()?;
         renamed += u64::from(is_renamed);
@@ -120,6 +121,10 @@ pub fn extract(
             None if is_renamed => moved.push((&entry.name, name)),
             None => {}
         }
+    }
+    // Every file is whole. What is left to say can wait for a reader, so a signal ends that too.
+    if held.release() {
+        return Err(Failure::Interrupted);
     }
     let folder = escape_os(folder.as_os_str());
     let (count, stored) = (entries.len(), kept.len() as u64);
@@ -152,13 +157,24 @@ fn write(
     entry: &Entry,
     content: &Content,
     path: &Path,
+    held: &Hold,
 ) -> Result<()> {
     let failed = not_written(path);
+    // A pipe or a device that was already there isn't a file that would be left cut, and opening it
+    // or writing to it can wait forever.
+    let is_special = fs::metadata(path).is_ok_and(|info| !info.is_file());
+    if is_special && held.release() {
+        return Err(Failure::Interrupted);
+    }
     write_file(path, input, failed, |mut file| match content {
         Content::Script(data) => file.write_all(data).map_err(failed),
         Content::Stored => copy(source, entry, None, file, failed),
         Content::Decoded(table) => copy(source, entry, Some(table), file, failed),
-    })
+    })?;
+    if is_special {
+        held.again();
+    }
+    Ok(())
 }
 
 enum Decoded {

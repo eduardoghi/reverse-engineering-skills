@@ -217,6 +217,7 @@ def samples(perf_data):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="pe-stacks (Python)", help="say which version runs and exit")
     ap.add_argument("perf_data")
     ap.add_argument("pid", nargs="?", help="process to read /proc/PID/maps from, while it still runs")
     ap.add_argument("--maps", help="a saved copy of /proc/PID/maps instead of the PID")

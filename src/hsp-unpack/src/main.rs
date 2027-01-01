@@ -12,6 +12,8 @@ mod common;
 mod disasm;
 mod error;
 mod extract;
+#[path = "../../native/common/interrupt.rs"]
+mod interrupt;
 mod mnemonics;
 mod output;
 mod proof;
@@ -45,7 +47,7 @@ fn main() -> ExitCode {
     let text = match cli::parse(lexopt::Parser::from_env()) {
         Ok(Request::Read(command)) => return run(&command),
         Ok(Request::Help) => format!("{}\n{}\n{}", cli::ABOUT, cli::USAGE, cli::DETAILS),
-        Ok(Request::Version) => format!("{TOOL} {}\n", env!("CARGO_PKG_VERSION")),
+        Ok(Request::Version) => format!("{TOOL} {} (Rust)\n", env!("CARGO_PKG_VERSION")),
         Err(message) => return usage_error(TOOL, cli::USAGE, &message),
     };
     match common::stdout().and_then(|mut out| out.write_all(text.as_bytes())) {

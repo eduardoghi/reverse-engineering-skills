@@ -31,6 +31,8 @@ const SHORTEST_LIMIT: usize = 1024;
 /// language string (set_language in Ui.c).
 const LANGTABLE_SIZE_AT: usize = 100;
 const LANGTABLE_TOP: usize = 10;
+/// A LANGID has 16 bits, and makensis writes one table for each language.
+const MAX_LANGUAGES: usize = 1 << 16;
 
 /// Limits of this tool, which reads hostile files, on what language strings add to one text, their nesting, which also
 /// stops a loop, the work on texts and the characters it keeps resolved. Lookups and decodes cost work even when they
@@ -154,7 +156,8 @@ impl Script {
         let (sections, section_count) = place(SECTIONS);
         let language_size = u32_at(&header, LANGTABLE_SIZE_AT).unwrap_or(0) as usize;
         let tables_end = languages as u64 + language_count as u64 * language_size as u64;
-        let listed = language_size >= LANGTABLE_TOP
+        let listed = language_count <= MAX_LANGUAGES
+            && language_size >= LANGTABLE_TOP
             && (language_size - LANGTABLE_TOP).is_multiple_of(4)
             && tables_end <= header.len() as u64;
         let (colors, _) = place(COLORS);
@@ -319,7 +322,7 @@ impl Script {
 
     /// The one text that every language gives, or each one after its languages, as `[1033] a | [1046,2070] b`.
     fn in_each_language(&mut self, offset: i32, is_name: bool) -> Result<Parameter, OutOfWork> {
-        // A header can declare millions of languages, so this keeps each text once, and its place among them with each
+        // A header can declare thousands of languages, so this keeps each text once, and its place among them with each
         // language that gives it.
         let mut texts: HashMap<Text, u32> = HashMap::new();
         let mut languages = Vec::new();

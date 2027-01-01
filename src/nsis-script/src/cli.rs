@@ -58,9 +58,10 @@ The checksum of the installer isn't verified. One that is wrong prints as usual,
 although the installer would refuse to run.
 
 Limits: a file of 4 GiB, whose first 16 MiB are searched for the code of the
-installer, a header of 64 MiB, compressed data of 64 KiB plus twice the header,
-8 Mi characters of text to resolve, 8192 characters that language strings add to
-a text, and 32 Mi characters of output.
+installer, a header of 64 MiB with 65,536 languages, compressed data of 64 KiB
+plus twice the header, 8 Mi characters of text to resolve, 8192 characters that
+language strings add to a text, and 32 Mi characters of output. The memory it
+takes depends on the header and not on the size of the file.
 ";
 
 #[derive(Debug, PartialEq)]

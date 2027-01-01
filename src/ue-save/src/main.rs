@@ -4,7 +4,11 @@
 mod common;
 mod cursor;
 mod error;
+mod inflate;
 mod input;
+#[path = "../../native/common/interrupt.rs"]
+#[allow(dead_code)] // Only `defer` is used here.
+mod interrupt;
 mod native;
 mod oodle;
 mod output;
@@ -29,8 +33,14 @@ use crate::output::Output;
 use crate::save::Save;
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
-const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_NAME"),
+    " ",
+    env!("CARGO_PKG_VERSION"),
+    " (Rust)\n"
+);
 const FAILURE: u8 = 1;
+const INTERRUPTED: u8 = 130;
 /// Enough for the deepest nesting that props accepts, on systems whose main thread has less.
 const STACK: usize = 16 << 20;
 
@@ -82,7 +92,9 @@ Limits:
 
 Exit codes are 0 when the save was listed or unpacked, 1 when the file or one of its
 values couldn't be read or the output couldn't be written, 2 for a wrong command
-line and 141 when the reader of the output stops. An array with fewer items than
+line, 130 when interrupted and 141 when the reader of the output stops. An
+interruption that comes while unpack writes over a file takes effect once the
+file is whole. An array with fewer items than
 it declares and a list of fields that breaks after one of them are values that
 can't be read. What can't be read is marked (unreadable: ...) and the listing
 goes on. A struct that doesn't even start as a list of fields is marked (not a
@@ -132,6 +144,10 @@ fn tool() -> ExitCode {
         Ok(()) if message_lost() => ExitCode::from(FAILURE),
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Write(error)) => output_failed(TOOL, &error, FAILURE),
+        Err(Error::Interrupted) => {
+            complain(TOOL, "interrupted");
+            ExitCode::from(INTERRUPTED)
+        }
         Err(Error::Malformed(message) | Error::Fatal(message)) => {
             let file = escape_os(file.as_os_str());
             complain(TOOL, &format!("{file}: {message}"));

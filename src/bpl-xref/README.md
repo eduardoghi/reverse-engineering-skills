@@ -104,7 +104,7 @@ The owner line says no more than the owner claim:
 | Owner claim | Line |
 | --- | --- |
 | `Exclusive` | `function 0x...`, the line of the Python reference |
-| `Reached` | `reached from 0x..., not proven exclusive` |
+| `Reached` | `reached from 0x..., not proven exclusive`, and `(the table at 0x... may end before it)` when that is the only doubt |
 | `Conflict` | `owners disagree (0x... or 0x...)` |
 | `Probable` | `probably in 0x... (partial flow, not verified)`, or a greedy, open or unreliable flow |
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
@@ -422,9 +422,7 @@ file-backed executable code. Import slots, zero-fill, padding without content,
 truncated regions and addresses outside executable sections are counted and reported
 on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
 function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
-for absent classes and types, and escape names from the file before writing. Virtual
-slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
-stage; call resolution is not implemented here.
+for absent classes and types, and escape names from the file before writing.
 
 ## Images and classes
 
@@ -464,7 +462,8 @@ open when:
 
 - `exported`, the class or one known to descend from it is imported or exported, by any address of
   its structure or by a cell with the address of its VMT, or the export table is damaged
-- `invalid-line`, a class of the images has a parent cell that names no class
+- `invalid-line`, a class of the images has a parent cell that names no class, or has no parent and
+  is not `TObject`, the only class of the language without one
 - `unseen-classes`, the relocations of an image are damaged, its file ends before the bytes that a
   section declares, or something in it has the shape of a class that `ClassIndex` does not have and
   a known class as its parent
@@ -475,14 +474,219 @@ these conditions at every byte that the file has for the headers and the section
 own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
 open.
 
-A closed list still supposes one thing of the images, which holds for the whole tool and which the
-answers do not repeat. Every class has the shape of a VMT in one of the two layouts, with its bytes
-in the file. The shape is a first cell with the address of the VMT, a name and a field for the
-parent, each of these dwords whole in the headers or in one section. So are the cell that the field
-for the parent leads to and each exported dword that has a VMT. What has that shape but no known
-class as its parent opens nothing, since any large image has such data. Under that condition a
+A closed list still supposes two things of the images, which hold for the whole tool and which the
+answers do not repeat. A class named `TObject` without a parent is the root, and not a class that
+lost its parent. Every class has the shape of a VMT in one of the two layouts, with its bytes in the
+file. The shape is a first cell with the address of the VMT, a name and a field for the parent, each
+of these dwords whole in the headers or in one section. So are the cell that the field for the
+parent leads to and each exported dword that has a VMT. What has that shape but no known class as
+its parent opens nothing, since any large image has such data. Under the condition on the shape a
 class that was not found but descends from a known one opens the list all the same, because the
 first one below the known class has it as its parent.
+
+## Slots of a VMT
+
+`SlotReader` lists the code that a call through a VMT can reach, that of an object or of a class
+reference. No command uses it yet. The caller says what it knows of the receiver and the offset
+that the call reads. The receiver is an exact class, a class or one below it, the class of an import
+that the images do not have or one below that, or any class. The methods of `TObject` are at
+negative offsets, between `vmtParent` and the VMT.
+
+An answer always says how complete its list is. `Closed` has every target, under the suppositions of
+the answer, the two conditions on the classes above and that nothing writes to a VMT while the
+program runs. `Refused` means that the quota ran out. The list has the first targets of the whole
+one, and the reasons seen until then are not given. `Open` gives the reasons why some may be
+missing, those of the lists of classes and these:
+
+- `class-not-given`, the class asked about is in a module that was not given, or the images do not
+  resolve its symbol, as when two of them are the same module, the symbol is ambiguous, the export
+  is forwarded or missing, or the table of exports is damaged
+- `other-modules`, any other module can have more classes, as when nothing is known of the receiver
+- `table-end-unknown`, the table does not end at a structure of its own class in its section, as
+  the compilers write it, so the slot may be past the end. Its target is listed with `bounded`
+  false, and what it holds may be no method
+- `unread-slot`, a slot does not hold the address of code, or an import may fill it
+
+A table of the VMT ends at the first structure after it, which has to be of the class itself and a
+whole number of slots away. A field of another class that points into the table leaves the end
+unknown. So does a field of its own, when it points inside a slot, which is never an end, or to the
+start of one, because the loader relocates that dword. In an image without relocations, or where a
+damaged table of them lacks that dword, only a field that points inside a slot is told apart, and
+the end supposes that none points to the start of a slot of its own VMT.
+
+A target is the address that the slot has, inside a section of code. That a routine starts there is
+not checked, but the call goes there all the same.
+
+`SlotAnswer::complete_under` gives the list only when it is closed and supposes no more than the
+caller accepts. An empty one means that no class that the receiver can have has the slot, so what is
+known of the receiver and the call contradict each other. An empty list can also come from images of
+different versions, and then no supposition of the answer says so.
+
+A slot of a package often holds a jump through an import, which `ImageSet::import_jump` follows to
+the method in the other image. The slots of the abstract methods hold one routine of the RTL, and
+`SlotReader::is_known_abstract` knows it by its symbol. An executable has the routine without a
+symbol, so there the answer `false` does not say that the method has a body.
+
+`SlotAnswer::lacking` counts the tables of the receiver that do not have the slot. When the list has
+targets too, the call says that the object is of a class that has it, as in a method that turns
+`Self` into a class below its own. A class has at least the slots of the one above it in the same
+image, so the end of a shorter table is not known.
+
+### Slots of an interface
+
+`InterfaceWorld` reads the interface types of the images, by address and never by name, with the line
+of each one up to the root, and the entries of the interface table of every class. With it a
+`SlotReader` also answers for a call through an interface, by its type or its GUID, or through any
+interface. Such a list is never closed, since any module can implement an interface.
+
+The slot of an interface holds a stub, and `Path` says what was read of it:
+
+- `Interface`, the stub takes the offset of the entry back from the interface pointer and jumps to
+  the method, so the call reaches a method of that object
+- `Virtual`, the stub makes the same adjustment and calls a virtual method, which is listed for the
+  class of the entry and for each one below it
+- `Unadjusted`, the stub jumps to this code with another object or without that adjustment, as when
+  a property gives the interface. The code is reached, but the file does not confirm the receiver
+- `Stub`, the code is not of a known form, and the target is the stub itself
+
+An entry has the interface of its GUID, whatever type the table names for it, as `GetInterface`
+looks it up. A `dispinterface` with that GUID has a line of its own, and counts only when no other
+type of the images declares the GUID. The type counts only for an entry without a GUID. A generic
+interface without a GUID has one type in each module that uses it, and a question about one does not
+list the entries of the other. Three reasons open the list besides those above:
+
+- `unknown-interface`, an entry may be of the interface asked about, but the images do not have its
+  type or a type of its line, or have only a `dispinterface` with its GUID, whose line is another
+  one, or it has no GUID and the table does not name its type
+- `method-table-missing`, a class gives the interface by a property and has no method table for it.
+  The call reads the table of the object that the property gives, which the list does not have
+- `unread-interfaces`, the interface table of some class cannot be read
+
+## Methods of the extended RTTI
+
+From Delphi 2010 on, the table of methods of a class has a second part with a record for each method
+that the compiler describes. `MethodWorld` reads it and finds the records of a routine by its
+address. No command uses it yet. A record gives the kind of the method, which is static, instance,
+class, constructor or destructor, and its entry gives the convention and where each parameter is,
+in a register or in the frame. Parameters whose places do not fit the format leave the entry without
+a signature.
+
+A table gives all its records or none, because a count or a size that is wrong puts everything after
+it out of place. The layout of Delphi 2 to 2007 has no second part. Delphi 2009 has the VMT of the
+later ones without it, and what follows its table is taken for a part only when each record leads to
+an entry that holds together, of code or of the one address in data that the linker of an executable
+gives to every method that it drops. Not every method has a record. The compiler describes the public and
+published ones by default, and a unit can ask for more or for none.
+
+## Types of values
+
+`Type` is what a value can be when it is an object, a class reference or an interface. It is a set of
+alternatives, each with its class exact or as the one that it descends from, and it says apart
+whether the value can be `nil`. A class is its VMT, or a symbol of its module when the module was not
+given, and an interface is the identity that `InterfaceWorld` gives it. No command uses the types
+yet.
+
+A `TypeAnswer` is a type with what it rests on, or the reason why there is none, and `level` puts it
+in one of five:
+
+- `Proven`, by the files and the code alone
+- `Conditional`, proven under the hypotheses of the values, those of reaching the point, or the
+  suppositions about the program that the answer lists
+- `Candidate`, which would be proven if what it lists as missing held
+- `Unknown`, with the reason
+- `Incomplete`, a quota stopped the work
+
+`assert_under` gives only a proof, and only to who accepts the hypotheses of its values and all that
+it supposes of the program. Those of reaching the point do not change the type, and go with the
+proof. `hint` also gives a candidate, with its evidence. What a candidate lacks is not one of the
+suppositions, so no proof can be made to list it. Of two statements that contradict each other, the
+one without a type says that it is not known, and not that the value is no object.
+
+The value that comes from one of two places has the alternatives of both and rests on what each one
+rests on. It is a candidate when one of them is, and without a type when one of them is. More
+alternatives than `MAX_ALTS` leave it without a type. An alternative that another one covers stays
+until the type is read with `reduced`, so the order of the joins does not change the answer. A type
+that was reduced is only to be read. Joining it again would give another answer at the limit and
+depend on the order. An alternative is covered only when the files show the descent without an
+import.
+
+`nil` says that the value can also be `nil`, and a type without it says that it cannot. Any caller
+can pass `nil`, so every value on entry has it, and only what proves that the value is not `nil`
+takes it away.
+
+`EntryReader` says what a routine receives in EAX and in which register its first declared parameter
+goes. That register has what it lacks and what it rests on too, even when nothing is said of EAX,
+and is read in the same way. The record of the routine in the extended RTTI decides when there is
+one. Otherwise its decorated names do, and the class is that of the VMT that the same image exports
+with the symbol of the name, so the methods of a record give no class:
+
+| routine | EAX |
+|---|---|
+| described as an instance method or a destructor | an object of the type of its `Self`, or of its class when the record has no type |
+| described as a class method | a class reference |
+| described as static | the first parameter, so nothing is said of it |
+| constructor, by the record or by the name | the object or a class reference |
+| destructor, by the name | an object |
+| named in the layout of Delphi 2 to 2007 | an object |
+| the same, with a class reference as the first parameter | the object or that class reference, since an instance method that takes a class has the same name |
+| named in the later layout, where class and static methods have no mark | the same, as a candidate that lacks `instance-method` |
+| method of a class helper, unless its record has the type | unknown |
+| described without a signature, as the compiler leaves a method that takes an open array | by the kind of the record, when the image exports the routine only as that method and with the `register` convention, and unknown when it exports no name |
+| constructor or destructor of a class and operator (`$bcctr$`, `$bcdtr$` and `_op_`), by the name | unknown |
+| any convention other than `register` | unknown |
+
+A record can have the address of another routine, as Delphi 2010 writes for a generic method. When
+the image exports names for the routine, only a record of the method of one of them counts, with the
+same kind, name and class of `Self`. The name of the method of a helper has the class of the helper
+instead, which is the one with the record, and the answer supposes `given-modules` when only another
+image shows that this class is a helper. When nothing given shows whether it is one, the routine is
+what the record says or what the names say, so the answer has both. Without a record that counts, or
+with more than one that differ and that every name can be of, the names alone decide. A record that
+is of one name and not of another says nothing of EAX, and neither do records that differ in a
+routine without a name. Their order does not matter. A record alone there has nothing to compare it
+with, in a package as in an executable, and no mark for a generic method is known in it. Then only
+`declared-types` covers it.
+
+Giving a module takes nothing from what the name of an import says of its routine, unless the module
+exports the routine with one more name, of another method.
+
+A method that takes a class first can take a different number of bytes from the stack in each of its
+two readings. When the effect of the call says which one the body proves (see Call effects), the
+caller passes it to `EntryReader`, and only that reading stays. In the later layout the body can
+only show that the method is static, because an object and the class of a class method take the same
+register.
+
+The layout of an image is the one that more of its classes fit. When as many fit the other, as in an
+image without classes, a name says only what it says in the later layout, and the body adds nothing.
+
+All of it supposes `declared-types`. The routine is what its name or its record says, and each value
+is of the declared class, which a cast or a routine in assembly can break. The names of Delphi 2005
+to 2007 do not tell a static method of a class from an instance one, and the supposition covers it.
+A routine of a module that was not given is of a class only when some image imports the VMT of that
+class. Otherwise it can be of a record, and the answer is a candidate that lacks `instance-method`,
+even when the name tells the kind.
+
+A class whose line leaves the images can be a helper. A helper declares no data and descends only
+from another helper, so each one has the size of `TClassHelperBase`, 20 bytes in the layout of
+Delphi 2 to 2007 and 24 in the later one, and a class of another size is a common one whatever its
+name and its line. A common class does not descend from a helper either, which `declared-types`
+supposes. So when a class below the same import has another size, none of that family is a helper.
+Otherwise the answer is a candidate that lacks `not-a-helper`. It supposes `given-modules` when only
+another image shows the size or the rest of the line. One more image can turn a candidate into a
+proof, and takes nothing from a proof that does not suppose `given-modules`, as long as the classes
+of each image are all of one layout. One with classes of both can take a proof back, and never makes
+a false one. A file that no compiler made can have a helper of another size, which is then taken for
+a common class.
+
+A common class can also be taken for a helper, and its module then takes the proof that the import
+alone gave. One case is a class of another unit with the name `TClassHelperBase` and that same size,
+in an image that does not export it, since the symbol of the export tells the two apart. The other is
+a class without data right below the true one, which only a helper is meant to be.
+
+The constructor of a helper of a record receives no flag in DL, as that of the record, so its first
+parameter is not in ECX. That register is not said when `Self` is of no class or of a type that
+cannot be read, nor when the class is a helper and the record does not have the type. When the class
+can be a helper, the register is a candidate that lacks `not-a-helper`.
 
 ## Borland names and Delphi signatures
 
@@ -490,17 +694,20 @@ first one below the known class has it as its parent.
 its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
 of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
 packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
-`%...%` templates). A method pointer is two stack dwords even when written `ynp`, as the
-`ret N` of those routines shows, and one pointer only by reference (`r`). Other pointers
-around `y` were not measured and make the name malformed. The name never codes the return
-type, so the signature has no result location, and the constructor is the only routine
-said to return its object in EAX.
+`%...%` templates) and, in later ones, templates in the arguments of others. A method pointer is
+two stack dwords even when written `ynp`, as the `ret N` of those routines shows, and one pointer
+only by reference (`r`). Other pointers around `y` were not measured and make the name malformed.
+The name never codes the return type, so the signature has no result location, and the constructor
+of a class is the only routine said to return its object in EAX.
 
 Register parameters take EAX, EDX and ECX after Self and the constructor or destructor flag in
 DL. A location that depends on what the name does not say is `Loc::Unknown`. That covers named
 types without a measured size, every parameter after one of them, the stack parameters when a
 hidden result may be on the stack, all stdcall and cdecl parameters, and the parameters of
-compiler helpers such as `@System@@LStrAsg`. The dwords the callee removes are `Exact`, a
+compiler helpers such as `@System@@LStrAsg`. The constructor of a record has the same name form
+as the one of a class and takes no flag, so the name of a constructor gives only the locations
+and the count that both readings share, and `Signature::class_stack` the count when the owner is
+known to be a class. The dwords the callee removes are `Exact`, a
 `Range` when a hidden result may add one, or `Unknown`. A member whose first parameter is a
 metaclass is `SelfKind::Ambiguous` and keeps only the locations both readings share. Names of
 253 bytes or more may have been cut or altered by the linker and are `Truncated`, without
@@ -520,23 +727,80 @@ convention. Without a source the effect is the one of `ConservativeEffects`, whi
 EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
 and may not return.
 
-- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact
-  depends on another routine. Its normal `ret N` give the bytes removed when they agree and
-  the body has no tail and no other exit, such as a far return. The `ret` of a finally body
-  goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
-  other exit. A callee-saved register it writes while it cannot give the entry value back
-  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. A read and a
-  reload prove no restore. The dataflow of the body, every call of it under
-  `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds the
-  entry value, restored from the stack or from another register, with no hypothesis
-  (`BodyProven`) or only with the convention for its calls (`BodyProvenUnderAbi`). Any other
-  hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack
-  unknown a save that crosses a call is not proven. A body that writes none of the four and
-  has no exception handler keeps them without the dataflow, under the convention when it
-  makes calls. This dataflow has the ceilings of a flow of its own, apart from those of
-  the analysis of the function, so a function whose body needs it may pay both. A quota
-  that stops it refuses the whole body, the bytes removed included, and the callers take
-  the default effect with that quota as its cause.
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends
+  on another routine. Its normal `ret N` give the bytes removed when they agree and the body has
+  no tail and no other exit, such as a far return. The `ret` of a finally body goes to the
+  pushed continuation and is left out. That count rests on where those `ret` find ESP
+  (`abi::ReturnStack`), which the dataflow of the body shows. It carries nothing when ESP is
+  back where the call left it, `AbiBodyUnderAbi` when that needs the convention for the calls of
+  the body, as in a frame that ends with `mov esp, ebp`, and `AbiAssumed` when the body makes
+  calls and changes ESP only by amounts that its instructions tell, so only its calls may have
+  moved it. That holds if the routines called and the body itself follow the convention, also
+  when a loop or two paths that meet left ESP unknown before a call. A body without calls gives
+  no count when the dataflow does not show where its `ret` find ESP, even if each instruction
+  tells its amount, as in a loop that reserves a large frame page by page. One that moves ESP by
+  a value, such as `sub esp, eax` with no frame to restore it, gives no count, and its name
+  gives none either, since it may reserve a block of the stack for its caller, as `StackAlloc`
+  of the `Grids` unit does. One that leaves ESP at another known place contradicts the table and
+  the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  other exit. A callee-saved register it writes while it cannot give the entry value back (no
+  load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
+  on some paths only, so its old value stays possible after the call. A read and a reload prove
+  no restore. The dataflow of the body, every call of it under `ConservativeEffects`, proves a
+  register kept when every normal `ret` it reaches holds the entry value, restored from the
+  stack or from another register, with no hypothesis (`BodyProven`) or only with the convention
+  for its calls (`BodyProvenUnderAbi`). Any other hypothesis, such as `NoAlias`, proves nothing,
+  and since those calls leave the stack unknown a save that crosses a call is not proven. A body
+  that writes none of the four, nor ESP but by its calls and returns, and has no exception
+  handler keeps them without the dataflow, under the convention when it makes calls. This
+  dataflow has the ceilings of a flow of its own, apart from those of the analysis of the
+  function, so a function whose body needs it may pay both. A body with an instruction that
+  gives the control to other code (Local dataflow) proves no register kept. A quota that stops
+  it refuses the whole body, the bytes removed included, and the callers take the default effect
+  with that quota as its cause.
+- A body that uses the EBP it receives works in the frame of its caller
+  (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
+  A use is the received value in an address, a copy, a store or a result that depends on it, on
+  some path from the entry. A write that may not happen, such as `cmovcc ebp, eax`, leaves the
+  received value there. A `push ebp`, a `pushad`, an `enter` of up to one level, a write that
+  does not depend on it, such as `xor ebp, ebp`, and a use of BP alone are none. An `enter` of
+  more levels reads the frame of the caller. After `push ebp; mov ebp, esp` or `enter` the
+  received value is in the frame of the body, and a read of `[ebp]` is a use while EBP still is
+  that frame, though not the one that a `pop ebp` or a `leave` does.
+- These bodies are taken to keep the frame of their caller under the convention, which the
+  answers list as `AbiAssumed`. One that is not read, and one that only leaves the EBP it
+  received to a routine that it calls or jumps to, as the `StartExe` of the Delphi runtime does.
+  One that copies the received EBP through the stack, by `push ebp; pop eax`, by a `push ebp`
+  that is an argument, or by a read of the saved one that is not `[ebp]`, such as `[esp+4]` or
+  one through a copy of the frame pointer. One that saves EBP under other registers before
+  `mov ebp, esp`. One that sets EBP, restores it by `pop ebp` and only then uses it. One that
+  sets the frame by `lea ebp, [esp]`, or sets it again by `lea ebp, [ebp]` or by an operation on
+  EBP such as `and ebp, -4`, before it reads `[ebp]`. No real routine that does so was found.
+  One that receives the address of a local of its caller in ESI, EDI or EBX, and so may write
+  that local. One that has no frame and calls or jumps to a routine that reads `[ebp]`, as one
+  that only loads EAX before the jump. The body of a routine that ends by a jump gives no count,
+  so there the caller loses the positions of its stack unless a name or the table gives one.
+- A routine may write the words above its own return address, which are its arguments and the
+  stack of its caller. The caller takes them as kept under the convention (`AbiAssumed`), also
+  when the body shows the write.
+- The constructor of a record has the name form of the one of a class and takes no flag in DL,
+  so with two parameters or more it removes 4 bytes less than the name of the other says. When
+  the two readings of a name differ, its count is used only if the image shows that the owner is
+  a class, by an import of its VMT (`@Unit@TClass@`) from the same module or, for a routine of
+  the image, by its export, since only a class has a VMT. So the constructor of a class has no
+  count when nothing of the image names that VMT, as when only the constructor of an ancestor is
+  called. The constructor of a helper of a record takes no flag either and its owner has a VMT,
+  so its count is wrong in an image that imports that VMT.
+- A routine that reserves its outgoing arguments by an amount from a table, and leaves them to
+  the routine that it calls, moves ESP by a value too. The `SetFloatProp` of the `TypInfo`
+  unit does, and brings ESP back, but the body does not show it. So its count is unknown,
+  though its name tells the right one, and what its callers keep on the stack is lost.
+- A call to `TryFinallyExit`, known by its name or its bytes (`CallRef::runs_finally`), runs
+  the innermost finally body of the function that makes it. It works in the frame of its
+  caller and destroys EBX, ESI and EDI, whatever the sources say. EBP is kept under the
+  convention. Which of the three a finally body really writes is not looked at, so a function
+  loses the value of one that all its finally bodies keep, which few functions read after the
+  call.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
@@ -548,10 +812,11 @@ and may not return.
   marks are a heuristic checked against public sources and one runtime package, not a general
   identification of the Delphi version. Without them the call keeps the conservative effect of
   the table (`OtherVersion`).
-- Precedence per field. The body proves the stack, then the table, then an exact count of
-  the name. Two proofs that disagree, or returns of the body that disagree, leave it unknown
+- Precedence per field. A body that proves the stack with no hypothesis comes first, then the
+  table, then the count of any other body, then an exact count of the name. Two sources that
+  disagree, or returns of the body that disagree, leave it unknown
   and count the conflict, and a name the body or the table contradicts is overruled. A count
-  from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
+  from the table carries `RtlMeasured`, from the name `AbiAssumed`.
   `Returns` is never given, and the result is always EAX, since no source shows a routine
   without one. A register destroyed by the body or by the table stays destroyed. Otherwise
   the table gives `Measured`, first among the sources, unless the body disagrees with it on
@@ -1108,6 +1373,17 @@ left undecoded (including the fallthrough of a call). When the block quota
 leaves out the instruction that covers a target, the target cannot be checked
 against the flow and is `Deferred`, and the flow is partial with `Blocks`.
 
+An instruction may also hold an address that is no successor, which is the
+target of a call or of a jump that leaves for another function, the offset of a
+far pointer, or a 32-bit constant, as in `push imm32`, `mov [m], imm32` and
+`lea reg, [disp32]`. When that address is inside an instruction of the flow,
+past its first byte, the code that starts there is not in the flow, as with a
+jump to it. The site then has an `InsideInstruction` reference, which replaces
+its `FarBranch` or `TargetFunction`, and the flow is partial with
+`StructuralConflict`. A number that only happens to have the value of such an
+address does the same, with or without a relocation. An address where an
+instruction of the flow starts, or that none covers, does not change the status.
+
 Only strong metadata (exports with function names, published methods and VMT
 slots) marks a transfer as an exit to another function. The check runs before
 the span limit, so a jump to a strong start before or after the entry is the
@@ -1162,10 +1438,34 @@ index other than `esp`. Its bound must dominate it on a linear chain of at most
 `MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
 No instruction of the chain after the comparison may be the target of a kept
 branch, of a structure, or the entry, nor of a direct jump or call that leaves
-for another function. Only what the flow itself holds is checked. An address
-that a `ret` takes from the stack, a jump or a call of another function into the
-middle of the chain, and another function that starts there are ways in that do
-not refuse the bound. The accepted bounds are these:
+for another function or goes through a far pointer. Its address may not be a
+32-bit constant of a kept instruction either, as in `push imm32`,
+`mov [m], imm32` and `lea reg, [disp32]`, since a `ret` or an indirect call may
+go there. Only what the flow itself holds is checked, so other ways in do not
+refuse the bound. The map of `case` has a line of evidence about these:
+
+- the code after an interrupt, a trap, a transaction start (`xbegin`) or a far
+  jump, the handler of a frame that the flow does not recognize, and another
+  function that the flow jumps to;
+- an address inside an instruction of the chain, which leaves the flow in
+  `StructuralConflict`.
+
+Nothing in the map tells about these, unless the flow also has one of the above:
+
+- an address that the program calculates or reads from data;
+- code that a call of the flow reaches, near or far, and any other function that
+  `case` did not compare as an owner of the jump, when it jumps, calls or falls
+  into the middle of the chain or starts there;
+- code whose address the flow holds and does not explore, as with a `push` of it
+  followed by `ret`, `retf` or `iretd`;
+- the handler of a frame that is linked without a write through `fs`, that is
+  linked inside a recognized frame, where the write looks like its unlinking, or
+  that a called routine opens and the flow does not unlink;
+- the code after a call to a routine that is taken as one that does not return,
+  and does;
+- the code after a fault that the handler of another function resumes.
+
+The accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
@@ -1188,8 +1488,13 @@ farther from the jump keeps out of reach, as in
 after the table. With relocations they are read only when they are relocated too,
 as the entries of another table that follows. The flow then takes the code that
 they reach for code of the function. It may give a wrong owner, and drop a true
-site inside the bytes that it decodes there. A `div`, `idiv` or `bound` between
-the comparison and the jump may trap on more values, and it is not read either.
+site inside the bytes that it decodes there. A `div` or `idiv` between the
+comparison and the jump may trap on more values, and it is not read either.
+
+An instruction between the bound and the jump that gives the control to other code
+refuses the table, since that code may go on there with another selector. These are
+the privileged ones (`hlt`, `in`, `out` and the like), `bound`, `getsec`, `enclu`,
+`vmfunc` and the ones of VIA PadLock.
 
 A mask caps the selector, but a test before it may leave some of its values
 out, and the table then has fewer than `2^k` entries. So the chain goes on
@@ -1237,7 +1542,9 @@ public Delphi packages loses a right table to them:
 - 256 entries that only the width of the register bounds, as in
   `cmp cl, 255; ja; movzx eax, cl` and `cmp ecx, 1000; ja; movzx eax, cl`;
 - a chain that a direct jump or call of the flow enters where another function
-  starts.
+  starts;
+- a chain with an instruction whose address the flow holds as a constant and
+  does not go to.
 
 Signed or reversed conditions, other masks, a mask that some value may not
 reach and any other write to the selector make the site
@@ -1275,14 +1582,26 @@ entries and default target) and its `DataRange`s, but not the value-to-target
 map, which is read again from the image when a consumer needs it. A rejected
 site keeps its reason as an unresolved reference and makes the flow partial
 with `UnresolvedTarget`, or `StructuralConflict` for `JumpTableOverlap`.
-`FlowMetrics` counts kept table sites (also with the option off), confirmed
-tables and recovery rounds.
+The code that only a rejected table reaches is not in the flow. It may be what
+kept another table from being accepted, so rejecting one table may let another
+one in, in a flow that is partial. `FlowMetrics` counts kept table sites (also
+with the option off), confirmed tables and recovery rounds.
 
 Rounds charge exploration as usual and charge in advance the resolution arrays,
-the recognizer scan, every re-decoded chain instruction, every table entry, the
-state comparison and every temporary vector. The finish reserve grows with the
-tables of the state. The first round without a table site keeps the resolution
-without structures.
+one scan of the kept instructions for both families of structures, every
+re-decoded chain instruction, every table entry, the sorts of the tables in
+their worst case, the searches that check them, the comparison and the summary
+of the states and every temporary vector. While the explored set holds a table
+site, the scan fills two maps with one bit for each byte of the flow, and
+clearing 64 bits costs one unit. One map tells where the kept instructions start
+and the other which addresses are ways into them, so a step of a chain and the
+check of a target read one bit each. The maps grow with the distance between the
+blocks, so they are built only when clearing them costs at most the pass of the
+scan or the searches that would replace them. Otherwise each way in is searched
+in the instructions once and marked there, and each target is searched too. A
+resolution that keeps every instruction has nothing to remove and pays for no
+other pass. The finish reserve grows with the tables of the state. The first
+round without a table site keeps the resolution without structures.
 
 ### Exception frames
 
@@ -1753,19 +2072,38 @@ answers depend on the set of addresses and the budget, not on their order.
   there that it does not explore) or a start that was not examined (the
   search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
   path left open) gives its table under `evidence: flow is partial`.
+- An exact flow does not follow the code after an interrupt (`int`, `into`), a
+  trap (`int3`, `ud2`) or a transaction start, nor the handler of an exception
+  frame that it does not recognize, nor where a far `jmp` goes, nor another
+  function that a `jmp` or a `jcc` goes to. The program may go on there and come
+  back to the table jump with a value past the bound. The map then carries the
+  line `evidence: the flow of 0x... does not follow ...`, with the first of
+  these that the flow has (`Flow::unfollowed`). The flow stays exact for its
+  owner, its fingerprint and the other commands, and a jump to another function
+  does not prevent it from being exhaustive (`Flow::exhaustive`) either. A Delphi
+  constructor that unlinks the frame of `ClassCreate` gives the line too. A far
+  `call` returns, so it adds none. A map without the line may still have other
+  ways in, which [Jump tables](#jump-tables) lists.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every
   refused table leaves its targets unfollowed, so the flow that holds it is
-  weak at least by that open path, and the line names it. A selector changed after its bound
-  (`FillChar` and `Move` in the RTL) is refused, where the Python reference
-  prints a map that the jump does not follow.
+  weak at least by that open path, and the line names it. The code behind the
+  refused table may hold a way into another jump, whose map then leaves out the
+  values that come that way. That map has the line `evidence: flow is partial`,
+  or `evidence: unanchored` when no flow reaches the jump any more. A selector
+  changed after its bound (`FillChar` and `Move` in the RTL) is refused, where
+  the Python reference prints a map that the jump does not follow.
 - Two owners of the same strength print `owners disagree (0x... or 0x...)`,
   since the claim does not resolve a conflict and the bytes before the jump
   cannot see the entry of either flow.
 - Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
-  same comparison, and its tables pass the checks of a recognized table. A
+  same comparison, alone or as the last bytes of a longer one, and its tables
+  pass the checks of a recognized table. Only a longer `cmp` that ends where the
+  found one ends contradicts it. When the real comparison is a `sub`, an `add` or
+  a `test`, or when an instruction between it and the `ja` has a constant that
+  ends like a `cmp`, the map read from the bytes may be wrong. A
   mask gives no map there, since a run does not show the entry of a function. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the
   qualifier of the Python reference.
@@ -1879,19 +2217,47 @@ to four of those atoms, known bits, any value that is not a frame address
 head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
 its origin through arithmetic on the value or through use as a base or an
-index. The flags carry no such mark (the known limits below).
+index. The flags carry no such mark (the known limit below).
+
+An instruction that gives the control to other code and goes on after it makes
+every register and position `TopF` and the escape on, since the decoder does
+not list what that code changes (`Instruction::hands_over`). These are the
+privileged ones, `bound`, `getsec`, `enclu`, `vmfunc` and the ones of VIA
+PadLock. The ones that the decoder gives as calls (`syscall`, `sysenter`,
+`vmcall`, `vmmcall`, `vmgexit`, `tdcall`, `vmlaunch`, `vmresume` and `vmrun`,
+the last three privileged) count as a call of an unknown target instead, so
+what they leave lists `AbiAssumed`.
+
+What an instruction does also follows the manual where the decoder says less
+or one processor does more. `fxsave`, `xsave`, `xsavec`, `xsaveopt`,
+`fnstenv`, `stmxcsr`, `vstmxcsr`, `rdpkru` and `slwpcb` give state that
+another instruction loaded, which may be a frame address or a part of one.
+`rdsspd`, `tzcnt` and `lzcnt` may keep their destination, since a processor
+without them runs the same bytes as no operation, `bsf` and `bsr`. So may
+`sldt`, whose high half is undefined in a 32-bit register on the processors
+before the Pentium Pro. A `bswap` of 16 bits, whose result is undefined, makes
+the whole register unknown. `bndmov` to memory counts as no operation, as on
+the current processors, which have no MPX. On one where MPX is on it writes 8
+bytes that the engine does not see.
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
 first fixed point without them and then solved with them, when there are
 any. A store through a frame address replaces the position it covers or
-makes the positions it may reach unknown. A `bts`, `btr` or `btc` on the stack
+makes the positions it may reach unknown. When the address rests on a
+hypothesis, such as an EBP that a call keeps under `AbiBodyUnderAbi`, every
+other position takes that hypothesis, since the write lands elsewhere if it
+is false. The pushes and the return address of a call count too, through
+ESP. A `bts`, `btr` or `btc` on the stack
 with its bit offset in a register may reach any of them, since the offset is
-signed and moves the access above or below the address. A `push` of a segment
+signed and moves the access above or below the address. So may `clzero`
+through any pointer, since it clears the aligned line of 64 bytes that holds
+its address and not the 64 bytes from it on. A `push` of a segment
 register into 32 bits gives any value, since the processor may leave the high
 half of the slot as it was. A frame address stored where no position follows
 it, given to a callee or left in arguments that the positions do not cover
-makes the frame escape. A callee receives the
+makes the frame escape. So does a call to a routine that works in the frame of
+its caller, after which every position is unknown. A callee receives the
 arguments it removes, and one that removes none or an unknown amount, whose
 arguments the convention does not bound, receives every position above ESP.
 The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the
@@ -1899,38 +2265,39 @@ hypothesis that `n` is the real count, which the body, a row of the table or
 a decorated name gives (`stack_hypotheses` when not proven). A wrong `n`
 from an incomplete signature leaves a frame address the callee reads above
 it untracked, so the escape stays off and a later store through a pointer
-from memory keeps a position it could change, under the hypotheses of the
-count that the stack pointer after the call carries but not those of the
-positions.
+from memory keeps a position it could change. That position lists
+`AbiAssumed` and the hypotheses of the count, which the pointer carries. The
+results, the destroyed registers and the memory after every call list both,
+also with `n` zero, since a callee that removes more reads bytes that no
+position covers.
 After an escape a store through an unknown pointer may reach any position,
 a load from memory and the result of a call may give a frame address, and a
 load through such a value keeps only its site. Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
-the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
+the incoming arguments under `NoAlias`. Positions left below ESP become unknown. Which ones those are
+rests on the hypotheses of ESP, and the value of a position that stays does
+not list them. If the real ESP is above it, only the system writes there on
+its own, for an exception or an asynchronous call, since the next `push` or
+`call` makes every position list the hypotheses of ESP. An exception handler
 starts with every register and position `TopF` and the escape on. The finally
 body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
-Three known limits let the engine state a wrong value without a hypothesis
-that says so. All must be closed before a command relies on its values.
-
-- A write at a known position through an address that rests on a hypothesis,
-  such as an EBP that a call keeps under `AbiBodyUnderAbi`, lists that
-  hypothesis only in the positions that it overlaps. When the hypothesis is
-  false the write lands elsewhere, and a position it changed, read through an
-  address that does not rest on it (`[esp]` after a write to `[ebp-4]`),
-  keeps the old value and does not list the hypothesis.
-- A register that takes the bits of a frame address only through the flags or
-  through branches on them is not a frame address for the engine. With ECX a
-  frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated 32
-  times copy it to EAX, and the engine calls EAX no frame address. While the
-  frame has not escaped, a write through that register keeps the locals that
-  it changes, and a load through it is called no frame address even where the
-  local holds one.
-- `clzero` clears the aligned line of 64 bytes that holds its address. The
-  engine takes it for a write of the 64 bytes from the address on, so a
-  position of the line below the address keeps its old value.
+One kind of copy lets the engine state a wrong value without a hypothesis
+that says so, and a command that shows its values repeats it. The engine
+follows a frame address through registers, memory and arithmetic. It does not
+follow one copied in parts through a state smaller than the address, such as
+the flags, the way that a branch went, or the status and control words of the
+x87. A register that takes the bits of one only from such a state is no frame
+address for it. With ECX a frame address and EAX zero, `add ecx, ecx` and
+`adc eax, eax` repeated 32 times copy it to EAX, and `setc`, `lahf`, `pushfd`
+or a `jc` around an `or eax, 1` can do the same. `fldenv` and `fnstsw ax`
+copy up to 16 bits at a time. Only code that copies an address in parts does
+this. Then, while the frame has not escaped, a write through that
+register keeps the locals that it changes, a load through it is called no
+frame address even where the local holds one, and storing the register or
+giving it to a callee does not make the frame escape.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
@@ -1940,7 +2307,9 @@ callee leaves the stack arguments it does not remove as they were.
 unknown keeps its hypotheses and takes those of the
 operands that made it so, so every transfer is monotone with the hypotheses
 compared as sets. A call that may not return adds none; it marks the points
-reached only if it returns, whose reach depends on `Returns`. The result is
+reached only if it returns, whose reach depends on `Returns`. A handler is
+reached only after the instruction that opens its frame, so a call before it
+marks the handler too. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans or traps, and whose final
@@ -2084,6 +2453,63 @@ before every block and before and after every call of every indexed start.
 With `BPL_XREF_EXTRA=1` it also asks, at each call, EAX after it and AL, the
 frame position 8 and the stack position -4 before it, and with
 `BPL_XREF_VCALLS=FILE` the base register of each call through `[reg+disp]`.
+
+### Register definitions
+
+`Analysis::definitions` answers which instruction left the value of a register at a point of a
+function (`values::DefinitionQuery`), also where the value itself is unknown, such as one loaded
+through an address that may be in the frame. No command uses it yet. The answer
+(`dataflow::Definitions`) is one definition that reaches the point through every path, two to
+four of them, or `Unknown`. A definition (`DefSite`) is an instruction and the register that it
+wrote, the entry of the function or the entry of a handler, which are apart even where the
+handler starts with an instruction that writes the same register.
+
+- A copy of 32 bits (`mov`, `xchg`) moves the definition with the value. Any other write defines
+  the whole register, one of 8 or 16 bits, `cmovcc` and one that gives back the same value
+  included. An instruction that gives the control to other code defines every register.
+- A call defines every register that its effect does not keep, EAX included, and a call to
+  `TryFinallyExit` also EBX, ESI and EDI, which the finally body that it runs may write. The callee
+  may not have written it, so the value may be the old one. That the routine gives a result is not
+  in the answer. Who takes a type from it has to prove that from the signature or the body.
+- A register that a call keeps also keeps its definition, and the answer lists the hypothesis of
+  that evidence (`AbiAssumed`, `AbiBodyUnderAbi` or `RtlMeasured`, none for a proof of the body
+  alone). `assert_under` gives the definitions only to who accepts every hypothesis listed. The
+  reach of the point (`Returns`) is listed apart. A proof by the code alone still supposes what an
+  exact flow does (`Flow::exhaustive`), and every answer is about the executions that start at the
+  entry of the function asked.
+- With a single definition the register holds what the last execution of that instruction left in
+  this activation of the function, inside a loop too, so two registers with the same single
+  definition at one point hold the same value there. With a few, the value is what some execution of one of them left, not always the
+  last, and two `Unknown` answers say nothing about each other. Definitions that come through
+  different paths are never made one, even when they write the same value.
+- The base of a call with the single definition `mov ecx, [ebx]` and an object with the same single
+  definition in EBX before that load and in EAX at the call mean that the call gets the object
+  whose table it reads. The module documentation of `dataflow/defs.rs` has the argument.
+
+`Analysis::definitions_and_loads` answers also, for each definition of the answers that loads 32
+bits through one register other than ESP and EBP (`mov ecx, [eax]`), what defines that register
+right before the load. A call through a table has the object there. Each answer is the one that a
+second query at the load would have, found in the same pass, without decoding the flow again.
+
+The evidence is the one of a value query. A function whose flow is weak is `Degraded`, one that
+a quota stopped is `Incomplete`, and a point that the dataflow does not reach is `NotAnalyzed`.
+The pass is apart from the dataflow and runs only for the functions of a query of definitions,
+over the flow and the call effects of the kept solution. It gives nothing back to the states, to
+the proof of a body or to the effect of a call. A function without a kept solution is analysed
+first as a value query would, and one whose solution the cache does not hold is analysed again.
+The functions are asked in sorted order, each once with all its queries, and a cumulative quota
+of the session ends the query at the function that it refused.
+
+The pass decodes the flow again, charged as a semantic re-decode, reads each block once and
+iterates over blocks. Its work is charged to the session before it runs and is bounded per flow
+by `72 * instructions + 4096` units of its own (`dataflow::definition_ceiling`), apart from the
+ceiling of the dataflow. A flow that passes it is `Incomplete` with `CfgResource::Dataflow` for
+its definitions alone, and its values stay as they are. The memory is a fixed number of bytes per
+block, per instruction and per register asked, reserved as temporary memory. The loads read once
+more the blocks that hold one of them, up to the last one. That work is linear, so it is charged to
+the session and not to the ceiling, and a quota that stops it refuses the answers of the function
+with it.
+`Analysis::definition_stats` counts the functions, the refusals, the work and the visits.
 
 ### Measurements
 
