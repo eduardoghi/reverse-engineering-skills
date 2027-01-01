@@ -101,6 +101,8 @@ and game files. New skills get added as they're needed.
   the output, such as files that Setup downloads or a program added after the end of the installer.
 - `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
+  It is written in Rust, as a crate in `src/nsis-script`, and a version in Python runs where there is no executable,
+  as described under Setup.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
   archives through HSP 3.6 without running them. It lists archive entries (`list`), shows DLL imports,
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
@@ -237,6 +239,19 @@ code. It was studied before `pe-emu` was written, and none of its code is here.
 
 [i76-everywhere](https://github.com/therealjkvalentine/i76-everywhere) also looks for code that depends on the frame
 rate, in the assembly of one game. It was studied before `AuditTimestep.java` was written, and none of its code is here.
+
+### Tools with an executable
+
+The tools above that say that a version in Python runs where there is no executable are compiled programs, with
+their sources in `src/`. A release of the plugin has them built for Linux and Windows on x86-64, or only for Linux
+where the tool says so, from the first release that runs each one in Rust. An older installed copy has the version
+in Python. In a clone, build one with `rustup` and `python3 src/native/build.py NAME`, and again when its source
+changes, because an old one is refused. Where there is no executable, which is macOS, Linux on ARM and any copy of
+this repository where nothing was built, the version in Python runs in its place, `src/NAME/reference/NAME`. The
+first call says so on stderr, and `NAME --version` always tells which one runs. Windows 11 on ARM runs the
+executable for x86-64. The one of a release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on
+an older system, and the status there isn't 0. With the name of the tool in capitals, `_` for `-` and
+`_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in Python runs, there or on any other system.
 
 ### Claude Code
 
@@ -423,7 +438,7 @@ Requirements for `inno-unpack`:
 
 Requirements for `nsis-script`:
 
-- Python 3, standard library only
+- Nothing where its executable runs, and Python 3, standard library only, elsewhere (see Setup)
 
 Requirements for `hsp-unpack`:
 
