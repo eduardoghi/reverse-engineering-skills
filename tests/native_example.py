@@ -435,6 +435,14 @@ class LauncherTests(ExampleTests):
             self.clone()
             self.assertEqual(self.launch("", "a b", command=command), (0, "\na b\n", ""))
 
+        def test_git_bash_substitutes_no_command(self):
+            """Each one is a process, which there costs more CPU than the launcher and a short call together."""
+            bash = Path(os.environ["ProgramFiles"], "Git", "bin", "bash.exe")
+            status, out, trace = self.launch("one", command=[bash, "-x", (self.root / "bin" / TOOL).as_posix()])
+            self.assertEqual((status, out), (0, "one\n"), trace)
+            # xtrace marks what runs in a substitution with a second +.
+            self.assertEqual([line for line in trace.splitlines() if line.startswith("++")], [], trace)
+
         def test_powershell_passes_the_arguments_and_the_status(self):
             command = ["powershell", "-NoProfile", "-Command", "& $env:LAUNCHER --status 7 'a b' 100% x; exit $LASTEXITCODE"]
             self.assertEqual(self.launch(command=command, LAUNCHER=str(self.launcher)), (7, "a b\n100%\nx\n", ""))
@@ -460,6 +468,11 @@ class LauncherTests(ExampleTests):
                         result = subprocess.run(["cmd", "/d", "/c", script], capture_output=True, encoding="utf-8", timeout=60,
                                                 env={**os.environ, "PATH": path, "EXAMPLE_TOOL_BACKEND": backend})
                         self.assertEqual(result.stdout.split(), [str(expected), "failed" if expected else "worked"], result.stderr)
+
+        def test_it_runs_with_command_extensions_off(self):
+            result = subprocess.run(f'cmd /d /e:off /s /c ""{self.launcher}" one"', capture_output=True, encoding="utf-8",
+                                    timeout=60)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
 
         def test_the_current_directory_is_not_searched(self):
             """Its files can come with what is being analyzed."""
