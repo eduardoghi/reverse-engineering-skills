@@ -76,12 +76,22 @@ const STEP: &[u8] = &[0x41];
 /// `lea ecx, [ecx]`, which adds nothing.
 const SAME: &[u8] = &[0x8d, 0x09];
 
+/// `push edx`, then `sub esp, edx` and `mov ecx, [esp]`, which may load what any of them put.
+fn pushes(count: usize) -> Part {
+    [
+        times(&[0x52], count),
+        times(&[0x2b, 0xe2, 0x8b, 0x0c, 0x24], 1),
+    ]
+    .concat()
+}
+
 /// What gives ECX, with the most of it that is followed.
 type Limit = (&'static str, usize, fn(usize) -> Part);
-const LIMITS: [Limit; 3] = [
+const LIMITS: [Limit; 4] = [
     ("loads", 3, |count| times(LOAD, count)),
     ("followed", 32, |count| times(STEP, count)),
     ("names", 7, sums),
+    ("pushed", 31, pushes),
 ];
 
 #[test]
@@ -113,6 +123,16 @@ fn an_object_past_a_limit_names_it() {
         let last = 2 - usize::from(is_field);
         assert_eq!(loads(last), KEPT, "{is_field}");
         assert_eq!(loads(last + 1), LIMITED, "{is_field}");
+        // What the code puts in the table of the owner is in the one of its field only by the limit.
+        let owner =
+            |cells: &Cells| [times(&[0x8b, 0x40, 12], last + 1), put(cells.vmts[0])].concat();
+        assert_eq!(told_of(LINKED, is_field, &owner), LIMITED, "{is_field}");
+        // So is it with another write past a limit, in the same place of the owner or not.
+        let both = |cells: &Cells| {
+            let past = [times(LOAD, 4), by_ecx(cells.vmts[0])].concat();
+            [owner(cells), past].concat()
+        };
+        assert_eq!(told_of(LINKED, is_field, &both), LIMITED, "{is_field}");
     }
 }
 
@@ -189,6 +209,38 @@ fn a_write_that_a_limit_keeps_from_hiding_another_one_names_it() {
     assert_eq!(hidden(&copies(33), 2), GONE);
     assert_eq!(hidden(&|| sums(8), 0), GONE);
     assert_eq!(hidden(&|| times(LOAD, 4), 0), GONE);
+    // test edx, edx; je past
+    let maybe = |table: u32| [times(&[0x85, 0xd2, 0x74, 6], 1), put(table)].concat();
+    // One that comes after it on a path is not hidden, whatever comes before.
+    let after = |cells: &Cells| {
+        let past = [put(cells.vmts[0]), copies(33)(), by_ecx(cells.vmts[0])].concat();
+        [past, maybe(cells.vmts[2])].concat()
+    };
+    assert_eq!(told(false, &after), GONE);
+    // What another one leaves does not count for the one that hides.
+    let other = |cells: &Cells| {
+        let before = [put(cells.vmts[2]), maybe(cells.vmts[0])].concat();
+        [before, copies(33)(), by_ecx(cells.vmts[2])].concat()
+    };
+    assert_eq!(told(false, &other), GONE);
+}
+
+/// An address that nothing tells, whatever the limits are, is not one of a limit.
+#[test]
+fn an_address_that_no_limit_cut_names_none() {
+    for is_field in PLACES {
+        for code in [
+            // movd ecx, xmm0
+            &[0x66, 0x0f, 0x7e, 0xc1][..],
+            // popcnt ecx, [edx]
+            &[0xf3, 0x0f, 0xb8, 0x0a],
+            // mov ecx, [ecx]; dec edx; jne to the first
+            &[0x8b, 0x09, 0x4a, 0x75, 0xfb],
+        ] {
+            let write = |_: &Cells| [vec![Bytes(code)], by_ecx(5)].concat();
+            assert_eq!(told(is_field, &write), GONE, "{code:x?} {is_field}");
+        }
+    }
 }
 
 /// A table written past a limit may be the one of an object of the file that is put in the field.
@@ -211,6 +263,27 @@ fn an_object_of_the_file_whose_table_is_past_a_limit_names_it() {
     assert_eq!(object(20, 2), KEPT);
     assert_eq!(object(33, 2), LIMITED);
     assert_eq!(object(20, 0), GONE);
+    // Nor can one of another class be the table of it.
+    assert_eq!(object(33, 0), GONE);
+    // mov edx, its table; inc edx and dec edx, some times; mov [ecx], edx
+    let table = |count: usize, class: usize, other: u32| {
+        told(true, &|cells| {
+            let object = cells.start + 3;
+            [
+                &[Bytes(&[0xeb, 5]), Address(0, 0), Address(0xb9, object)][..],
+                &[Address(0xba, cells.vmts[class])],
+                &times(&[0x42, 0x4a], count),
+                &times(&[0x89, 0x11], 1),
+                &put_field(object + other),
+            ]
+            .concat()
+        })
+    };
+    assert_eq!(table(15, 2, 0), KEPT);
+    assert_eq!(table(16, 2, 0), LIMITED);
+    assert_eq!(table(0, 0, 0), GONE);
+    // The object in the field is another one.
+    assert_eq!(table(16, 2, 4), GONE);
 }
 
 /// A caller whose object has no class by a limit leaves the function that it calls without one.
@@ -241,4 +314,35 @@ fn an_object_that_a_caller_passes_past_a_limit_names_it() {
         made.app.function(&[UNKNOWN_CALL, Call(to), RET]);
     };
     assert_eq!(ask(33, &other), GONE);
+}
+
+/// What a limit took in a function says nothing of the next one.
+#[test]
+fn the_limit_of_a_function_is_not_the_one_of_another() {
+    // movd ecx, xmm0
+    let untold = times(&[0x66, 0x0f, 0x7e, 0xc1], 1);
+    let [limited, gone] = [times(STEP, 33), untold].map(|first| {
+        let before = [first, by_ecx(5), vec![TABLE]].concat();
+        let sizes = before.iter().map(|one| match one {
+            Bytes(bytes) => bytes.len() as u32,
+            _ => 5,
+        });
+        let site = sizes.sum::<u32>();
+        ([&before[..], &[BY_EDX, RET]].concat(), site)
+    });
+    for is_first in [true, false] {
+        let mut made = Passing::new();
+        let mut add = |(code, site): &(Part, u32)| made.leaf_method(code) + site;
+        let sites = match is_first {
+            true => [add(&limited), add(&gone)],
+            false => [add(&gone), add(&limited)],
+        };
+        let file = made.app.package.build();
+        let run = ask(&[&file], &sites, &VcallOptions::default());
+        assert_eq!(run.report.limited.sites, 1, "{is_first}");
+        let told = written(&file, &sites, true).matches(NAME).count();
+        let alone = sites.map(|site| written(&file, &[site], true).matches(NAME).count());
+        assert_eq!(alone[usize::from(is_first)], 0, "{is_first}");
+        assert_eq!(told, alone.iter().sum(), "{is_first}");
+    }
 }

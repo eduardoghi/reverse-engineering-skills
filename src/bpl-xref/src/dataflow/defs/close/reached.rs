@@ -3229,6 +3229,28 @@ mod tests {
         }
     }
 
+    /// What is not known of one name stays when the same one comes without it, and a load from it is one
+    /// of its own, that no limit cut.
+    #[test]
+    fn what_is_added_to_a_name_and_is_not_known_is_no_limit() {
+        let mut names = from(EAX, 0);
+        names.join(&from(EAX, 0).any());
+        assert!(names.iter().any(|name| name.any));
+        let root = Root::Argument(4);
+        assert_eq!(from(EAX, 0).any().loaded(0, root).cut, Cut::No);
+        let mut names = from(EAX, 0);
+        for count in 0..=LOADS {
+            assert_eq!(names.cut, Cut::No, "{count}");
+            names = names.loaded(0, root);
+        }
+        assert_eq!(names.cut, Cut::Limit);
+        let turned = Names {
+            turn: Some((0, false)),
+            ..from(EAX, 0)
+        };
+        assert_eq!(turned.loaded(0, root).cut, Cut::Untold);
+    }
+
     /// Only an address with one name at most can be certain, and one where the search ended may have
     /// another.
     #[test]
@@ -3255,6 +3277,7 @@ mod tests {
             (one, limit(two), false),
             (limit(two), one, false),
             (one, limit(one.any()), false),
+            (limit(one.any()), limit(one.any()), false),
             (loaded, loaded, false),
             (one, limit(made), false),
             (one, one.or_cut(Cut::Untold), false),
