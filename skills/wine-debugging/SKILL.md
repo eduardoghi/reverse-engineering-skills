@@ -83,7 +83,7 @@ The compiled program doesn't read a recording made with `--threads`. When `perf 
 as when it was killed, the program reads it up to where it stops, says so in the report and ends with status 1.
 
 Record to a file with `-o`, as above, whenever you can. That file says where it ends, so a cut one is never
-read as whole. For one that lost only what follows the samples, the compiled program still gives the report,
+read as whole. For one that lost only the sections after the data, the compiled program still gives the report,
 with a line that says that the file is cut, and status 1. What `perf record -o -` writes, whether the program
 reads it from standard input, given as `-`, or from the file it was redirected to, doesn't say it. Its report
 has the line `the input ended after N samples`, and status 0 then means that all that came was read, not that

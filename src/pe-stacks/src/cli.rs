@@ -50,8 +50,8 @@ options:
 The recording is a file that perf record wrote, compressed with -z or not. One written with --threads isn't read. perf_data - reads
 standard input, which takes only what perf record writes to a pipe, with -o -.
 
-A file that is cut gets status 1. One that lost only what follows the samples, which its header declares, still gets the
-report, with a line that says that it is cut.
+A file that is cut gets status 1. One that lost only the sections that follow the data, which its header declares, still
+gets the report, with a line that says that it is cut.
 
 A recording in the format of a pipe, from standard input or from a file that it was redirected to, doesn't say where it ends,
 and its report has a line that says so. One that ends in a sample gets status 1, since an ordinary perf record doesn't end
