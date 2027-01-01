@@ -1814,20 +1814,25 @@ def extended_attributes(descriptor):
     return {name for name in listed_attributes(descriptor) or () if not name.startswith("security.")}
 
 
-# The file systems that don't show an owner, a list or an attribute that a file can have, those of Windows first of all.
-# What a file has is then lost in a replacement without a sign of it.
-UNTOLD_MOUNTS = {"cifs", "smb3", "smbfs", "ntfs", "ntfs3", "fuseblk", "drvfs", "vboxsf"}
-UNTOLD_MOUNTS_OF_MAC = {"smbfs", "nfs", "macfuse", "osxfuse"}
+# A replacement can only keep what the system shows of a file. So a file is only replaced on a file system that is known
+# to show all of it, and not on one that isn't known, such as a share or a folder of another system.
+# These have no lists or attributes that they wouldn't show, or show those of the folder that they are made of.
+SHOWN_MOUNTS = {"tmpfs", "ramfs", "overlay", "vfat", "msdos", "exfat"}
+# These can keep an ACL or attributes that the options of the mount hide.
+DISK_MOUNTS = {"ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "bcachefs", "zfs"}
+HIDING_OPTIONS = {"nouser_xattr", "noxattr"}
+SHOWN_MOUNTS_OF_MAC = {"apfs", "hfs"}
 NO_ATTRIBUTES = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
-Mount = namedtuple("Mount", "kind source options")
+Mount = namedtuple("Mount", "kind options")
 
 
 def mount_of(mountinfo, number):
     """A mount of /proc/self/mountinfo by its number, or None if it isn't there."""
-    for line in mountinfo.splitlines():
+    for line in mountinfo.split("\n"):
         place, separator, mounted = line.partition(" - ")  # a space in a path is written as \040
         if separator and place.split(" ")[0] == number:
-            return Mount(*mounted.split(" ", 2))
+            kind, _, options = mounted.split(" ", 2)
+            return Mount(kind, options)
     return None
 
 
@@ -1837,10 +1842,19 @@ def linux_mount(folder):
     try:
         with open(f"/proc/self/fdinfo/{folder}", encoding="ascii") as file:
             number = re.search(r"^mnt_id:\s*(\d+)", file.read(), re.MULTILINE)
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as file:
-            return number and mount_of(file.read(), number[1])
     except OSError:
         return None
+    # In a chroot whose root isn't a mount point, only the first process can still see that mount. A number is of one
+    # mount in the whole system, so a first process with other mounts doesn't have it.
+    for process in ("self", "1") if number else ():
+        try:
+            with open(f"/proc/{process}/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as file:
+                found = mount_of(file.read(), number[1])
+        except OSError:
+            continue
+        if found:
+            return found
+    return None
 
 
 def mac_mount(folder):
@@ -1850,7 +1864,7 @@ def mac_mount(folder):
     # The name that an Intel Mac has for the function that fills the struct statfs of today.
     if getattr(library, "fstatfs$INODE64", library.fstatfs)(folder, found):
         return None
-    return Mount(found.raw[72:88].split(b"\0")[0].decode("ascii", "replace"), "", "")  # f_fstypename
+    return Mount(found.raw[72:88].split(b"\0")[0].decode("ascii", "replace"), "")  # f_fstypename
 
 
 def listed_attributes(file):
@@ -1863,12 +1877,10 @@ def listed_attributes(file):
         raise
 
 
-def tells_of_acl(file):
-    """Whether NFS shows the ACL of a file, which not every server does."""
-    if "system.nfs4_acl" in (listed_attributes(file) or ()):
-        return True
+def shows_attribute(file, name):
+    """Whether the file system shows an attribute, also when the file doesn't have it."""
     try:
-        os.getxattr(file, "system.posix_acl_access")
+        os.getxattr(file, name)
     except OSError as error:
         if error.errno in NO_ATTRIBUTES:
             return False
@@ -1878,19 +1890,18 @@ def tells_of_acl(file):
 
 
 def is_told(mount, file, is_mac=False):
-    """Whether a mount shows what a file on it has that a new one has to keep."""
+    """Whether a mount is known to show what a file on it has that a new one has to keep."""
     if is_mac:
-        return mount.kind not in UNTOLD_MOUNTS_OF_MAC
-    passes_on = mount.kind in ("9p", "virtiofs")
-    # WSL has the drives of Windows on these two.
-    if mount.kind in UNTOLD_MOUNTS or passes_on and "drvfs" in mount.source + mount.options:
-        return False
+        return mount.kind in SHOWN_MOUNTS_OF_MAC
+    if mount.kind in SHOWN_MOUNTS:
+        return True
+    if mount.kind in DISK_MOUNTS:
+        return HIDING_OPTIONS.isdisjoint(mount.options.split(",")) and shows_attribute(file, "system.posix_acl_access")
     if mount.kind in ("nfs", "nfs4"):
-        return tells_of_acl(file)
-    # These can have anything behind them, and the ones without attributes, such as sshfs, don't say that there are some.
-    if passes_on or mount.kind.split(".")[0] == "fuse":
-        return listed_attributes(file) is not None
-    return True
+        # NFS 4 has an ACL of its own. Before 4.2 there is no way to ask for the user.* attributes.
+        return (("system.nfs4_acl" in (listed_attributes(file) or ()) or shows_attribute(file, "system.posix_acl_access"))
+                and shows_attribute(file, "user.hsp-unpack"))
+    return False
 
 
 def mount_not_told(path, mount):
@@ -3032,10 +3043,12 @@ The security.* ones are the ones that the folder gives, and trusted.* ones, whic
 visible without privilege, are then lost. What else the folder gives a new file stays. When one of
 these can't be kept, the old file stays. Other hard links to the old file keep its content.
 
-On Linux and macOS every replacement is refused where the system doesn't show what a file has, while
-new files are still written there. That is a share, an NTFS volume, a drive of Windows in WSL, sshfs
-and other mounts of FUSE without attributes, NFS that shows no ACL, and on Linux any folder without
-/proc.
+On Linux and macOS a file is only replaced on a file system that is known to show all that it has,
+and new files are written on any. Those are ext2 to ext4, btrfs, xfs, f2fs, bcachefs and zfs, unless
+mounted without ACLs or attributes, tmpfs, ramfs, overlay, FAT and exFAT, NFS that shows the ACL and
+the user.* attributes, which takes 4.2, and APFS and HFS+ on macOS. Every other one refuses, such as
+a share, an NTFS volume, any mount of FUSE, and a folder of the host in a container or virtual
+machine, and so does a folder whose mount Linux doesn't tell, as without /proc.
 
 On Windows a replaced file keeps its owner, group, DACL, hidden, system, not content indexed and
 compressed attributes, named streams and creation time, or isn't replaced. The new content is

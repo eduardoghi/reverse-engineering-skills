@@ -204,48 +204,57 @@ class Rules(unittest.TestCase):
                 "222 22 0:59 / /mnt/a\\040-\\040b rw shared:410 master:2 - cifs //server/share rw,vers=3.1.1\n"
                 "31 22 0:60 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=0\n"
                 "32 22 0:61 / /mnt/d rw - fuse.sshfs  rw\n"
+                "33 22 0:62 / /mnt/\f\r\u2028e rw - xfs /dev/sdb1 rw\n"
                 "a line of something else\n")
-        for number, mount in (("22", ("btrfs", "/dev/sda2", "rw,subvol=/@")), ("2", None), ("59", None), ("a", None),
-                              ("222", ("cifs", "//server/share", "rw,vers=3.1.1")),
-                              ("31", ("9p", "C:\\134", "rw,aname=drvfs;path=C:\\;uid=0")), ("32", ("fuse.sshfs", "", "rw"))):
+        for number, mount in (("22", ("btrfs", "rw,subvol=/@")), ("2", None), ("59", None), ("a", None),
+                              ("222", ("cifs", "rw,vers=3.1.1")),
+                              ("31", ("9p", "rw,aname=drvfs;path=C:\\;uid=0")), ("32", ("fuse.sshfs", "rw")),
+                              ("33", ("xfs", "rw"))):
             with self.subTest(number):
                 self.assertEqual(hsp.mount_of(text, number), mount)
 
-    def test_mounts_that_do_not_tell_what_a_file_has(self):
+    def test_file_is_only_replaced_on_a_mount_that_is_known_to_show_what_it_has(self):
         no, nothing = OSError(errno.EOPNOTSUPP, "not supported"), OSError(errno.ENODATA, "no data")
-        drive = ("C:\\134", "rw,aname=drvfs;path=C:\\")
-        for kind, more, names, acl, told in (
-            # These don't show an owner, a list or an attribute, whatever they answer.
-            *((kind, ("x", "rw"), [], nothing, False)
-              for kind in ("cifs", "smb3", "smbfs", "ntfs", "ntfs3", "fuseblk", "drvfs", "vboxsf")),
-            ("9p", drive, [], nothing, False),
-            ("virtiofs", ("drvfsaC", "rw"), [], nothing, False),
-            # These can have anything behind them, and some pass it on.
-            *((kind, ("x", "rw"), names, nothing, names is not no)
-              for kind in ("fuse", "fuse.sshfs", "fuse.mergerfs", "9p", "virtiofs") for names in (no, [], ["user.a"])),
-            # What a server of NFS shows.
-            ("nfs", ("x", "rw"), [], nothing, True),
-            ("nfs", ("x", "rw"), ["system.posix_acl_access"], b"acl", True),
-            ("nfs", ("x", "rw"), [], no, False),
-            ("nfs", ("x", "rw"), no, no, False),
-            ("nfs4", ("x", "rw"), ["system.nfs4_acl"], no, True),
-            ("nfs4", ("x", "rw"), ["user.a"], no, False),
-            # A file system of this machine isn't asked. FAT has nothing to tell.
-            *((kind, ("x", "rw"), no, no, True) for kind in ("ext4", "btrfs", "xfs", "tmpfs", "overlay", "vfat", "exfat", "zfs")),
+        acl, user, nfs4 = "system.posix_acl_access", "user.hsp-unpack", ["system.nfs4_acl"]
+        shown = {acl: nothing, user: nothing}
+        disks = ("ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "bcachefs", "zfs")
+        for kind, options, names, answers, told in (
+            *((kind, "rw", no, {acl: no, user: no}, True) for kind in ("tmpfs", "ramfs", "overlay", "vfat", "msdos", "exfat")),
+            *((kind, "rw,relatime", [], shown, True) for kind in disks),
+            *((kind, "rw", [acl], {**shown, acl: b"acl"}, True) for kind in disks),
+            # The options of a mount can hide what the disk has.
+            *((kind, "rw,noacl", [], {**shown, acl: no}, False) for kind in disks),
+            *(("ext4", f"rw,{option},data=ordered", [], shown, False) for option in ("nouser_xattr", "noxattr")),
+            ("nfs", "rw,vers=3", [acl], {acl: b"acl", user: no}, False),
+            ("nfs", "rw,vers=3", [], {acl: no, user: no}, False),
+            ("nfs4", "rw,vers=4.0", nfs4, {acl: no, user: no}, False),
+            ("nfs4", "rw,vers=4.2", nfs4, {acl: no, user: nothing}, True),
+            ("nfs4", "rw,vers=4.2", ["user.a"], {acl: no, user: nothing}, False),
+            # Whatever these answer, and the ones that nobody thought of.
+            *((kind, "rw", [acl, "user.a"], shown, False) for kind in (
+                "cifs", "smb3", "smbfs", "ntfs", "ntfs3", "fuseblk", "drvfs", "vboxsf", "9p", "virtiofs", "fakeowner", "fuse",
+                "fuse.sshfs", "fuse.smbnetfs", "fuse.mergerfs", "ceph", "gpfs", "lustre", "afs", "ecryptfs", "ext", "apfs",
+                "a file system of tomorrow", "")),
         ):
-            with self.subTest(kind=kind, names=names, acl=acl), \
+            with self.subTest(kind=kind, options=options, answers=answers), \
                     mock.patch.object(hsp.os, "listxattr", create=True, side_effect=[names]), \
-                    mock.patch.object(hsp.os, "getxattr", create=True, side_effect=[acl]):
-                self.assertIs(hsp.is_told(hsp.Mount(kind, *more), 0), told)
-        for kind, told in (("smbfs", False), ("nfs", False), ("macfuse", False), ("apfs", True), ("hfs", True), ("msdos", True)):
+                    mock.patch.object(hsp.os, "getxattr", create=True, side_effect=lambda file, name: self.answer(answers[name])):
+                self.assertIs(hsp.is_told(hsp.Mount(kind, options), 0), told)
+        for kind, told in (("apfs", True), ("hfs", True), ("smbfs", False), ("nfs", False), ("macfuse", False), ("webdav", False),
+                           ("ufsd_NTFS", False), ("virtiofs", False), ("ext4", False), ("", False)):
             with self.subTest(mac=kind):
-                self.assertIs(hsp.is_told(hsp.Mount(kind, "", ""), 0, is_mac=True), told)
-        for name in ("listxattr", "getxattr"):
-            with self.subTest(fails=name), mock.patch.object(hsp.os, "listxattr", create=True, return_value=[]), \
-                    mock.patch.object(hsp.os, "getxattr", create=True, side_effect=nothing), \
-                    mock.patch.object(hsp.os, name, create=True, side_effect=OSError(errno.EIO, "broken")), \
-                    self.assertRaises(OSError):
-                hsp.is_told(hsp.Mount("nfs", "x", "rw"), 0)
+                self.assertIs(hsp.is_told(hsp.Mount(kind, ""), 0, is_mac=True), told)
+        for kind, broken in (("nfs", "list"), ("nfs", acl), ("nfs", user), ("ext4", acl)):
+            answers = {**shown, broken: OSError(errno.EIO, "broken")}
+            with self.subTest(fails=broken), self.assertRaises(OSError), \
+                    mock.patch.object(hsp.os, "listxattr", create=True, side_effect=[answers.get("list", [])]), \
+                    mock.patch.object(hsp.os, "getxattr", create=True, side_effect=lambda file, name: self.answer(answers[name])):
+                hsp.is_told(hsp.Mount(kind, "rw"), 0)
+
+    def answer(self, found):
+        if isinstance(found, OSError):
+            raise found
+        return found
 
     def test_every_change_of_a_file_is_seen(self):
         before = dict.fromkeys(("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns",
@@ -1044,11 +1053,18 @@ if hasattr(os, "listxattr"):
                 values[stat.ST_MODE] ^= 0o010
                 return old, os.stat_result(values)
 
+            getxattr = os.getxattr
+
+            def unreadable(file, name, **options):
+                if name == "user.comment":
+                    raise refused
+                return getxattr(file, name, **options)
+
             for what, patches in (
                 ("owner", [mock.patch.object(hsp.OutputFolder, "_open_old", of_another_user),
                            mock.patch.object(hsp.os, "fchown", side_effect=refused)]),
                 ("user.comment", [mock.patch.object(hsp.os, "setxattr", side_effect=refused)]),
-                ("user.comment", [mock.patch.object(hsp.os, "getxattr", side_effect=refused)]),
+                ("user.comment", [mock.patch.object(hsp.os, "getxattr", side_effect=unreadable)]),
                 ("extended attributes", [mock.patch.object(hsp.os, "listxattr", side_effect=refused)]),
                 ("permissions", [mock.patch.object(hsp.OutputFolder, "_open_old", odd_mode),
                                  mock.patch.object(hsp.os, "fchmod", side_effect=refused)]),
@@ -1067,7 +1083,7 @@ if hasattr(os, "listxattr"):
         def test_file_on_a_mount_that_does_not_tell_is_only_written_when_it_is_new(self):
             asks = "linux_mount" if sys.platform == "linux" else "mac_mount"
             files = [("b.bin", NEW), ("c.bin", NEW), ("new.bin", NEW)]
-            for mount, reason in ((hsp.Mount("cifs", "//server/share", "rw"), "as on a mount of the type cifs"),
+            for mount, reason in ((hsp.Mount("cifs", "rw"), "as on a mount of the type cifs"),
                                   (None, "since the system doesn't tell what is mounted there")):
                 with self.subTest(reason), mock.patch.object(hsp, asks, return_value=mount) as asked:
                     for name in ("b.bin", "c.bin"):
@@ -1082,6 +1098,18 @@ if hasattr(os, "listxattr"):
                         self.assertIn(reason, err)
                         self.assertEqual((self.out / name).read_bytes(), OLD)
                     self.assert_no_leftover()
+
+        @unittest.skipUnless(sys.platform == "linux", "only Linux has /proc")
+        def test_mount_that_this_process_does_not_see_is_asked_of_the_first_one(self):
+            found, real_open = hsp.Mount("ext4", "rw"), open
+            folder = os.open(self.out, os.O_RDONLY)
+            self.addCleanup(os.close, folder)
+            with mock.patch.object(hsp, "mount_of", side_effect=[None, found]), \
+                    mock.patch("builtins.open", side_effect=lambda path, *args, **options: real_open(
+                        path.replace("/proc/1/", "/proc/self/"), *args, **options)) as opened:
+                self.assertEqual(hsp.linux_mount(folder), found)
+            self.assertEqual([call.args[0] for call in opened.call_args_list],
+                             [f"/proc/self/fdinfo/{folder}", "/proc/self/mountinfo", "/proc/1/mountinfo"])
 
         @unittest.skipUnless(sys.platform in ("linux", "darwin"), "only asked on Linux and macOS")
         def test_mount_is_asked_for_once(self):
