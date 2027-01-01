@@ -74,14 +74,14 @@ fn contradicted(made: &Shapes) -> Vec<&'static str> {
     made.answer(&VcallOptions::default()).conflicts.remove(0).0
 }
 
-fn assert_untyped(name: &str, made: &Shapes) {
+pub(super) fn assert_untyped(name: &str, made: &Shapes) {
     let seen = made.answer(&VcallOptions::default());
     assert_eq!((seen.level, seen.form), ("candidate", "object"), "{name}");
     assert_eq!(seen.missing, ["object-type"], "{name}");
 }
 
 /// The answer has the second methods of `classes`.
-fn assert_kept(name: &str, classes: &[usize], made: &Shapes) {
+pub(super) fn assert_kept(name: &str, classes: &[usize], made: &Shapes) {
     let seen = made.answer(&VcallOptions::default());
     assert_eq!((seen.level, seen.form), ("conditional", "object"), "{name}");
     let rows: Vec<_> = classes.iter().map(|&at| made.row(at)).collect();

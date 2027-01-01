@@ -416,7 +416,7 @@ fn a_proof_that_reaches_no_return_proves_nothing() {
             kept: [none; 4],
             stack: none,
             elsewhere: false,
-            replaced: 0,
+            lost: 0,
             left: crate::dataflow::Left::NOTHING,
             gives_eax: crate::dataflow::GivesBack::Unknown,
             switches: false,
@@ -504,6 +504,12 @@ fn the_proof_of_a_body_is_the_same_by_the_program_of_its_analysis() {
             true,
         ),
         ("a call", calls, false),
+        // mov ecx, 401000h; call ecx; ret
+        (
+            "a call by a register",
+            plain(&[0xb9, 0, 0x10, 0x40, 0, 0xff, 0xd1, 0xc3]),
+            false,
+        ),
         // mov [esp+8], eax
         (
             "the EBP that a handler receives",

@@ -70,7 +70,6 @@ mod left;
 pub(crate) mod may;
 pub(crate) mod points;
 mod records;
-mod replaced;
 mod shown;
 mod solve;
 mod state;
@@ -120,7 +119,6 @@ use crate::{PeView, Rva, Va};
 use domain::Arena;
 #[cfg(test)]
 pub(crate) use domain::with_test_sets;
-use replaced::{KEPT, Replaced};
 pub(crate) use shown::Known;
 pub(crate) use solve::Program;
 #[cfg(test)]
@@ -963,10 +961,9 @@ pub struct KeptAtReturns {
     /// reached normal return holds the entry value of the register, `None`
     /// when one may hold another.
     pub kept: [Option<HypothesisSet>; 4],
-    /// The ones that every reached return has with a value that nothing brings
-    /// from the entry, by the rules of `replaced`, bit `n` for the register `n`
-    /// of `kept`.
-    pub replaced: u8,
+    /// The ones that some reached return has with another value ([`is_lost`]),
+    /// bit `n` for the register `n` of `kept`.
+    pub lost: u8,
     /// What every reached return leaves for certain, when it was asked.
     pub left: Left,
     /// The hypotheses under which every reached normal return finds its
@@ -1172,7 +1169,7 @@ fn nothing_kept(cause: DegradeCause) -> Option<KeptAtReturns> {
 }
 
 /// The registers that every reached normal return of `program` gives back,
-/// and the ones that they replace, from the entry states of its fixed point.
+/// and the ones that one of them loses, from the entry states of its fixed point.
 /// The replay of each block that returns is charged as dataflow work before it
 /// runs.
 #[allow(clippy::too_many_arguments)]
@@ -1189,14 +1186,13 @@ fn returns_kept(
     let mut out = KeptAtReturns {
         reached: 0,
         kept: [Some(HypothesisSet::EMPTY); 4],
-        replaced: 0,
+        lost: 0,
         left: Left::NOTHING,
         stack: Some(HypothesisSet::EMPTY),
         elsewhere: false,
         gives_eax: GivesBack::Unknown,
         switches: false,
     };
-    let mut replaced = Replaced::default();
     for (at, block) in program.blocks.iter().enumerate() {
         let entry = &states[at];
         let Some(pop) = block.return_pop.filter(|_| entry.reached()) else {
@@ -1263,7 +1259,8 @@ fn returns_kept(
             .map(|hypotheses| hypotheses.union(esp.hypotheses()));
         for (which, (kept, reg)) in out.kept.iter_mut().zip(KEPT).enumerate() {
             let value = state.reg(reg);
-            replaced.see(budget, which, value, sets)?;
+            let lost = is_lost(value, reg, sets);
+            out.lost |= u8::from(lost) << which;
             *kept = match (*kept, value.kind()) {
                 (
                     Some(hypotheses),
@@ -1276,7 +1273,6 @@ fn returns_kept(
             };
         }
     }
-    out.replaced = replaced.finish(budget, program, states, keys, sets, summaries)?;
     let mut jumps = program.blocks.iter().zip(states);
     if asks.switches {
         out.switches = switches_stack(budget, program, states, keys, sets, summaries)?;
@@ -1287,6 +1283,36 @@ fn returns_kept(
         out.left = left::left(budget, program, states, keys, sets, summaries, list)?;
     }
     Ok(out)
+}
+
+/// The registers that a routine gives back by the convention.
+const KEPT: [Gpr; 4] = [EBX, ESI, EDI, EBP];
+
+/// Whether a return with `value` in `reg` does not give the register back, by what the code of the
+/// body puts there. That is a number, what the body received elsewhere, what it loads from out of
+/// its frame, the result of a routine that it calls or a calculation.
+///
+/// A value that rests on a hypothesis denies nothing, but for that result, which is of the routine
+/// whatever it leaves. Nor does one that may be of the frame, which may be the saved one.
+fn is_lost(value: Value, reg: Gpr, sets: &Sets) -> bool {
+    let sure = value.hypotheses().is_empty();
+    let one = |kind: Kind| match kind {
+        Kind::Entry { reg: of, delta: 0 } if of == reg => false,
+        Kind::Const(_) | Kind::Entry { .. } | Kind::Arg { .. } | Kind::Top | Kind::Bits { .. } => {
+            sure
+        }
+        Kind::Origin {
+            kind: OriginKind::CallResult,
+            ..
+        } => true,
+        Kind::Origin { frame: false, .. } => sure,
+        _ => false,
+    };
+    match value.kind() {
+        // The atoms of a set are few enough for the weight of the return.
+        Kind::Set(set) => sets.atoms(set).iter().any(|atom| one(atom.kind())),
+        kind => one(kind),
+    }
 }
 
 /// The last number that a block put in a dword at a fixed address, with the address first, after

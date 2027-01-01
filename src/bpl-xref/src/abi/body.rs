@@ -23,21 +23,22 @@
 //!   ends. A return through an exception is not a normal return.
 //! - `unrestored` holds the registers of EBX, ESI, EDI and EBP that the body writes while it
 //!   cannot give the entry value back. That is the case when no instruction writes the register
-//!   with a value read from memory (`pop`, `leave`, `popad`, a load), or when no instruction
-//!   reads the register at all, so the body never kept its value anywhere. It is evidence
-//!   against the convention. A read and a reload are needed for a restore but prove none. An
-//!   instruction that reads the register and loads from memory in one step, such as
-//!   `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret` is not in `unrestored` by this
-//!   alone. The dataflow below adds the registers that every reached `ret` has with a value that
-//!   nothing brings from the entry (`dataflow::KeptAtReturns::replaced`), such as the EBX of a
-//!   body that saves it and then loads another one. When the body does not show where its `ret`
-//!   find ESP and its calls do not explain it, they may leave by another stack, as the switch of a
-//!   fiber does, and other code may give the registers back later or not. Then the dataflow proves
-//!   none kept. A body that calls nothing and moves ESP by a value too has every register that it
-//!   writes in `unrestored` (`ReturnStack::Moved` or `Conflict` with `StackWrites::Other`), and any
-//!   other one only the ones that no instruction reads (`unread`). ESP moves by a value when it
-//!   takes the received EBP, or one that the dataflow does not show to be an address of the stack
-//!   of the call (`dataflow::KeptAtReturns::switches`).
+//!   with a value read from memory (`pop`, `leave`, `popad`, a load), or when no instruction reads
+//!   the register at all, so the body never kept its value anywhere. It is evidence against the
+//!   convention. A read and a reload are needed for a restore but prove none. An instruction that
+//!   reads the register and loads from memory in one step, such as `add ebx, [eax]`, counts as
+//!   both, so `add ebx, [eax]; ret` is not in `unrestored` by this alone. The dataflow below adds
+//!   the registers that some reached `ret` has with another value
+//!   (`dataflow::KeptAtReturns::lost`), such as the EBX of a body that saves it and then loads
+//!   another one, and, in a body that calls nothing, each one that it writes and that some `ret`
+//!   is not shown to have. When the body does not show where its `ret` find ESP and its calls do
+//!   not explain it, they may leave by another stack, as the switch of a fiber does, and other
+//!   code may give the registers back later or not. Then the dataflow proves none kept. A body
+//!   that calls nothing and moves ESP by a value too has every register that it writes in
+//!   `unrestored` (`ReturnStack::Moved` or `Conflict` with `StackWrites::Other`), and any other
+//!   one only the ones that no instruction reads (`unread`). ESP moves by a value when it takes
+//!   the received EBP, or one that the dataflow does not show to be an address of the stack of the
+//!   call (`dataflow::KeptAtReturns::switches`).
 //! - `caller_frame` tells that some path from the entry uses the EBP that the body receives,
 //!   so the body works by the frame pointer of its caller, as a routine written in assembly
 //!   to share the code of others does. That is a read of EBP before the whole register is
@@ -60,18 +61,17 @@
 //!   register is kept when every normal `ret` that some path reaches holds its entry value,
 //!   `kept` when that value rests on no hypothesis and `kept_under_abi` when it rests only on
 //!   `AbiAssumed`, the convention for the calls of the body. Any other hypothesis, such as
-//!   `NoAlias` for a store through an unknown pointer, proves nothing. A body that writes none
-//!   of the four, nor ESP but by its calls and returns, and has no exception handler needs no
-//!   dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof
-//!   needs a normal `ret`, no jump to another function, no other exit and every register access
+//!   `NoAlias` for a store through an unknown pointer, proves nothing. A body that writes none of
+//!   the four, nor ESP but by its calls and returns, and has no exception handler needs no
+//!   dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof needs
+//!   a normal `ret`, no jump to another function, no other exit and every register access
 //!   described, which no instruction that gives the control to other code has
 //!   ([`Instruction::hands_over`]), and a register it proves kept is not in `unrestored`, as a
 //!   restore from another register shows. A body whose dataflow is not exact proves no register
 //!   kept. A quota that stops the dataflow refuses the body (`BodyRefusal::Exhausted`), as one
-//!   that stops its reading does, since with more budget the facts could differ. The whole body
-//!   is refused, the `pops` that the reading alone gives included. The dataflow of the proof
-//!   has the ceilings of a flow of its own, so a function pays them besides those of its own
-//!   analysis.
+//!   that stops its reading does, since with more budget the facts could differ. The whole body is
+//!   refused, the `pops` that the reading alone gives included. The dataflow of the proof has the
+//!   ceilings of a flow of its own, so a function pays them besides those of its own analysis.
 
 use crate::PeView;
 use crate::cfg::{
@@ -177,8 +177,8 @@ pub struct BodyFacts {
     /// control to other code ([`Instruction::hands_over`]), which may write a register that
     /// `written` lacks.
     pub incomplete_accesses: u32,
-    /// EBX, ESI, EDI and EBP written while the body cannot give their entry value back, or that
-    /// its returns have with a value that nothing brings from the entry.
+    /// EBX, ESI, EDI and EBP written while the body cannot give their entry value back, that one of
+    /// its returns has with another value, or that a body without calls is not shown to give back.
     pub unrestored: GprMask,
     /// The ones of `unrestored` that no instruction reads, so the body has their entry value
     /// nowhere.
@@ -441,13 +441,18 @@ pub(crate) fn with_proof(
                 return facts;
             }
             for (at, (register, kept)) in SAVED.into_iter().zip(found.kept).enumerate() {
-                if found.replaced >> at & 1 != 0 {
+                if found.lost >> at & 1 != 0 && facts.written.contains(register) {
                     facts.unrestored.insert(register);
                 }
                 match kept.map(&mut rest) {
                     Some(hypotheses) if hypotheses.is_empty() => facts.kept.insert(register),
                     Some(hypotheses) if hypotheses.is_subset(convention) => {
                         facts.kept_under_abi.insert(register)
+                    }
+                    // Nothing but the body itself may have given the register back.
+                    None if !calls => {
+                        facts.unrestored.insert(register);
+                        continue;
                     }
                     _ => continue,
                 }

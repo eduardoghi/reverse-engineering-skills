@@ -1090,11 +1090,12 @@ fn an_answer_does_not_depend_on_the_lists_of_other_functions() {
             let number = aim.map_or(0, |at: usize| [start, between, other][at]);
             let number = number.wrapping_sub(1).to_le_bytes();
             let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
-            // mov ecx, number; inc ecx; and call ecx, or push ecx; pop edx; call edx
+            // mov ecx, number; inc ecx; and mov [ebx+8], ecx; call [ebx+8], or push ecx; pop edx;
+            // mov [ebx+8], edx; call [ebx+8]
             let by = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41])];
             let call = Bytes(match by_place {
-                true => &[0x51, 0x5a, 0xff, 0xd2],
-                false => &[0xff, 0xd1],
+                true => &[0x51, 0x5a, 0x89, 0x53, 8, 0xff, 0x53, 8],
+                false => &[0x89, 0x4b, 8, 0xff, 0x53, 8],
             });
             made.app
                 .function(&[&[load, of, cast, Call(between)], &by[..], &[call, RET]].concat());
@@ -1120,8 +1121,12 @@ fn a_long_way_to_a_site_does_not_pay_for_the_calls_of_another_one() {
         let number = aim.wrapping_sub(1).to_le_bytes();
         let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
         let (between, _) = made.unnamed(&[Call(short), RET]);
-        // mov ecx, number; inc ecx; call ecx
-        let by = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
+        // mov ecx, number; inc ecx; mov [ebx+8], ecx; call [ebx+8]
+        let by = [
+            Bytes(&[0xb9]),
+            Bytes(&number),
+            Bytes(&[0x41, 0x89, 0x4b, 8, 0xff, 0x53, 8]),
+        ];
         let pass = [load, of, cast, Call(between)];
         let code = [&pass[..], &by, &[RET]].concat();
         made.app.function(&code);
@@ -2149,8 +2154,12 @@ fn a_caller_that_calls_by_a_register_takes_the_type_away() {
         let leaf = made.app.leaf;
         let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
         let number = start.wrapping_add_signed(to - 1).to_le_bytes();
-        // mov ecx, number; inc ecx; call ecx
-        let by_register = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
+        // mov ecx, number; inc ecx; mov [ebx+8], ecx; call [ebx+8]
+        let by_register = [
+            Bytes(&[0xb9]),
+            Bytes(&number),
+            Bytes(&[0x41, 0x89, 0x4b, 8, 0xff, 0x53, 8]),
+        ];
         let code = [&by_register[..], &[load, of, cast, Call(start), RET]].concat();
         made.app.function(&code);
         let seen = made.answer(site);
@@ -2229,10 +2238,15 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
             &[0x89, 0x4d, 0xfc, 0xff, 0x55, 0xfc],
         ),
         (
-            "mov [ebp-4], ecx; mov edx, [ebp-4]; call edx",
-            &[0x89, 0x4d, 0xfc, 0x8b, 0x55, 0xfc, 0xff, 0xd2],
+            "mov [ebp-4], ecx; mov edx, [ebp-4]; mov [ebx+8], edx; call [ebx+8]",
+            &[
+                0x89, 0x4d, 0xfc, 0x8b, 0x55, 0xfc, 0x89, 0x53, 8, 0xff, 0x53, 8,
+            ],
         ),
-        ("push ecx; pop edx; call edx", &[0x51, 0x5a, 0xff, 0xd2]),
+        (
+            "push ecx; pop edx; mov [ebx+8], edx; call [ebx+8]",
+            &[0x51, 0x5a, 0x89, 0x53, 8, 0xff, 0x53, 8],
+        ),
         (
             "lea edx, [ebp-8]; mov [edx+4], ecx; mov [ebp-8], eax; call [ebp-4]",
             &[
@@ -2240,21 +2254,24 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
             ],
         ),
         (
-            "dec ecx; push ecx; pop edx; add edx, 1; call edx",
-            &[0x49, 0x51, 0x5a, 0x83, 0xc2, 1, 0xff, 0xd2],
+            "dec ecx; push ecx; pop edx; add edx, 1; mov [ebx+8], edx; call [ebx+8]",
+            &[
+                0x49, 0x51, 0x5a, 0x83, 0xc2, 1, 0x89, 0x53, 8, 0xff, 0x53, 8,
+            ],
         ),
         (
-            "push ecx; push eax; pop edx; pop edx; call edx",
-            &[0x51, 0x50, 0x5a, 0x5a, 0xff, 0xd2],
+            "push ecx; push eax; pop edx; pop edx; mov [ebx+8], edx; call [ebx+8]",
+            &[0x51, 0x50, 0x5a, 0x5a, 0x89, 0x53, 8, 0xff, 0x53, 8],
         ),
         (
             "mov [ebx+8], ecx; xchg ebx, esi; call [esi+8]",
             &[0x89, 0x4b, 8, 0x87, 0xde, 0xff, 0x56, 8],
         ),
         (
-            "push ebp; mov ebp, esp; mov [ebp-4], ecx; mov edx, [ebp-4]; leave; call edx",
+            "mov edx, [ebp-4] in a frame of its own; leave; mov [ebx+8], edx; call [ebx+8]",
             &[
-                0x55, 0x8b, 0xec, 0x89, 0x4d, 0xfc, 0x8b, 0x55, 0xfc, 0xc9, 0xff, 0xd2,
+                0x55, 0x8b, 0xec, 0x89, 0x4d, 0xfc, 0x8b, 0x55, 0xfc, 0xc9, 0x89, 0x53, 8, 0xff,
+                0x53, 8,
             ],
         ),
     ];
@@ -2268,8 +2285,8 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
         [&put[..], &[Address(0x15, cell)]].concat()
     };
     assert_eq!(answer(&by_cell), every);
-    // call eax, before ecx has the address; push ecx; pop edx; call edx
-    let second = |_| vec![Bytes(&[0x51, 0x5a, 0xff, 0xd2])];
+    // call eax, before ecx has the address; push ecx; pop edx; mov [ebx+8], edx; call [ebx+8]
+    let second = |_| vec![Bytes(&[0x51, 0x5a, 0x89, 0x53, 8, 0xff, 0x53, 8])];
     assert_eq!(answer_after(&[0xff, 0xd0], &second), every);
     let closed: [(&str, &'static [u8]); 12] = [
         (
@@ -2317,8 +2334,8 @@ fn a_caller_that_calls_by_what_was_in_memory_takes_the_type_away() {
             &[0x89, 0x4d, 0xfc, 0x8b, 0xe8, 0xff, 0x55, 0xfc],
         ),
         (
-            "push ecx; pop edx; cmove edx, eax; call edx",
-            &[0x51, 0x5a, 0x0f, 0x44, 0xd0, 0xff, 0xd2],
+            "push ecx; pop edx; cmove edx, eax; mov [ebx+8], edx; call [ebx+8]",
+            &[0x51, 0x5a, 0x0f, 0x44, 0xd0, 0x89, 0x53, 8, 0xff, 0x53, 8],
         ),
     ];
     for (name, calls) in closed {
@@ -2376,8 +2393,12 @@ fn a_call_by_the_caller_of_a_caller_takes_the_type_away() {
             let pass = [load, of, cast, Call(above)];
             let aim = to.map_or(0, |(which, past)| [start, between, other][which] + past);
             let number = (aim.wrapping_sub(1)).to_le_bytes();
-            // mov ecx, number; inc ecx; call ecx
-            let by = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
+            // mov ecx, number; inc ecx; mov [ebx+8], ecx; call [ebx+8]
+            let by = [
+                Bytes(&[0xb9]),
+                Bytes(&number),
+                Bytes(&[0x41, 0x89, 0x4b, 8, 0xff, 0x53, 8]),
+            ];
             made.app.function(&[&pass[..], &by, &[RET]].concat());
             let seen = made.answer(site);
             let expected = match opens {
@@ -2400,8 +2421,12 @@ fn a_quota_in_the_search_of_the_callers_of_the_callers_is_told() {
     let leaf = made.app.leaf;
     let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
     let number = start.wrapping_sub(1).to_le_bytes();
-    // mov ecx, number; inc ecx; call ecx
-    let by = [Bytes(&[0xb9]), Bytes(&number), Bytes(&[0x41, 0xff, 0xd1])];
+    // mov ecx, number; inc ecx; mov [ebx+8], ecx; call [ebx+8]
+    let by = [
+        Bytes(&[0xb9]),
+        Bytes(&number),
+        Bytes(&[0x41, 0x89, 0x4b, 8, 0xff, 0x53, 8]),
+    ];
     let pass = [load, of, cast, Call(between)];
     made.app.function(&[&pass[..], &by, &[RET]].concat());
     let file = made.app.package.build();
@@ -2445,8 +2470,8 @@ fn a_caller_that_is_too_long_to_be_read_leaves_the_answer_cut() {
         let leaf = made.app.leaf;
         let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
         let before = vec![0x90; nops];
-        // xor ecx, ecx; call ecx
-        let by_register = Bytes(&[0x31, 0xc9, 0xff, 0xd1]);
+        // xor ecx, ecx; mov [ebx+8], ecx; call [ebx+8]
+        let by_register = Bytes(&[0x31, 0xc9, 0x89, 0x4b, 8, 0xff, 0x53, 8]);
         let code = [
             Bytes(&before),
             by_register,
