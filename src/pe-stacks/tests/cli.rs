@@ -297,6 +297,20 @@ fn recording(data: &[u8]) -> Vec<u8> {
     recording_of(&[(PLAIN, 0)], data)
 }
 
+/// The recording of a file with a section for each feature, after the table that perf puts behind the data.
+fn with_sections(mut recording: Vec<u8>, sections: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut at = recording.len() as u64 + 16 * sections.len() as u64;
+    for &(bit, bytes) in sections {
+        recording[72 + bit / 8] |= 1 << (bit % 8);
+        recording.extend(words(&[at, bytes.len() as u64]));
+        at += bytes.len() as u64;
+    }
+    sections
+        .iter()
+        .for_each(|(_, bytes)| recording.extend(*bytes));
+    recording
+}
+
 /// The recording as perf writes it to a pipe, where each event is a record, among others of perf, and the data ends with the
 /// mark of a finished pass.
 fn piped(events: &[(u64, u64)], data: &[u8]) -> Vec<u8> {
@@ -335,6 +349,11 @@ fn report(folder: &Folder, recording: &[u8], options: &[&str]) -> String {
     assert_eq!(err, "");
     out
 }
+
+const UNFINISHED: &str = "perf didn't finish this recording, so samples after its end are missing";
+const ENDS_IN_SAMPLE: &str = "the input ends in a sample, which an ordinary perf record doesn't do when it ends, so it may be cut. Recording to a file with -o settles it";
+const CUT_FILE: &str =
+    "the file is cut, since it ends before all that its header declares, though its data is whole";
 
 const DEEPEST: &str = "ip hot.dll!hot_leaf+1  <  hot.dll!middle+2  <  hot.dll!outer+8\n";
 
@@ -643,16 +662,14 @@ fn a_recording_that_perf_did_not_finish_is_read_up_to_the_cut() {
     assert!(!out.contains("finish"), "{out}");
     assert_eq!(err, "");
     // Cut inside the last sample, and right after it, where only the mark is missing.
-    for (cut, samples) in [(8 + 3, 1), (8, 2)] {
+    for (cut, samples, line) in [(8 + 3, 1, UNFINISHED), (8, 2, ENDS_IN_SAMPLE)] {
         let data = folder.write("perf.data", &whole[..whole.len() - cut]);
         let (out, err) = expect(1, &["--maps", &maps, &data]);
         assert!(
-            out.starts_with(&format!(
-                "{samples} samples of 32-bit code\nperf didn't finish"
-            )),
+            out.starts_with(&format!("{samples} samples of 32-bit code\n{line}\n")),
             "{out}"
         );
-        assert!(err.contains("perf didn't finish"), "{err}");
+        assert_eq!(err, format!("pe-stacks: {data}: {line}\n"));
     }
 
     let data = folder.write("perf.data", unfinished(recording(&one()[..50])));
@@ -1115,18 +1132,21 @@ fn standard_input_takes_what_perf_writes_to_a_pipe() {
     assert_eq!(out, report(&folder, &whole, &[]));
 
     // Cut inside a record, and between two records.
-    for (cut, samples) in [(8 + 3, 2999), (8, 3000), (8 + each.len(), 2999)] {
+    for (cut, samples, line) in [
+        (8 + 3, 2999, UNFINISHED),
+        (8, 3000, ENDS_IN_SAMPLE),
+        (8 + each.len(), 2999, ENDS_IN_SAMPLE),
+    ] {
         let done = from_stdin(&maps, &whole[..whole.len() - cut]);
         let out = String::from_utf8(done.stdout).unwrap();
         assert_eq!(done.status.code(), Some(1), "{cut}");
         assert!(
-            out.starts_with(&format!(
-                "{samples} samples of 32-bit code\nperf didn't finish"
-            )),
+            out.starts_with(&format!("{samples} samples of 32-bit code\n{line}\n")),
             "{out}"
         );
-        assert!(
-            String::from_utf8_lossy(&done.stderr).starts_with("pe-stacks: -: perf didn't finish")
+        assert_eq!(
+            String::from_utf8_lossy(&done.stderr),
+            format!("pe-stacks: -: {line}\n")
         );
     }
 
@@ -1203,9 +1223,11 @@ fn a_pipe_cut_at_any_byte_is_never_reported_as_complete() {
     }
     for length in 0..=whole.len() {
         let read = ends.iter().rev().find(|end| end.0 <= length);
-        let (samples, complete) = read.map_or((0, false), |&(end, kind, samples)| {
-            (samples, end == length && kind != 9)
-        });
+        let (samples, complete, in_sample) =
+            read.map_or((0, false, false), |&(end, kind, samples)| {
+                let whole = end == length;
+                (samples, whole && kind != 9, whole && kind == 9)
+            });
         for done in given(&folder, &maps, &whole[..length]) {
             let out = String::from_utf8(done.stdout).unwrap();
             let err = String::from_utf8(done.stderr).unwrap();
@@ -1229,11 +1251,13 @@ fn a_pipe_cut_at_any_byte_is_never_reported_as_complete() {
             );
             assert!(out.contains(&pipe_line(samples)), "{length} {out}");
             assert_eq!(out.matches("the input ended").count(), 1, "{length} {out}");
-            assert_eq!(
-                err.contains("perf didn't finish"),
-                !complete,
-                "{length} {err}"
-            );
+            for (line, expected) in [
+                (UNFINISHED, !complete && !in_sample),
+                (ENDS_IN_SAMPLE, in_sample),
+            ] {
+                assert_eq!(err.contains(line), expected, "{length} {err}");
+                assert_eq!(out.contains(line), expected, "{length} {out}");
+            }
         }
     }
     // A compressed block ends as samples do, whatever it holds, and the mark after it as any mark.
@@ -1253,19 +1277,34 @@ fn a_file_says_where_it_ends_and_has_no_line_about_it() {
     let folder = Folder::new("file-cuts");
     let maps = folder.maps(&hot_dll());
     let data = [one(), record(68, b""), one()].concat();
-    let whole = recording(&data);
+    let events = recording(&data);
+    let data_end = events.len();
+    // Features in two words of the header, one of them without bytes.
+    let whole = with_sections(events, &[(2, b"ids"), (12, b""), (70, b"last")]);
     for length in 0..=whole.len() {
         let [by_path, redirected, pipe] = given(&folder, &maps, &whole[..length]);
         let out = String::from_utf8(by_path.stdout).unwrap();
-        assert!(!out.contains("the input ended"), "{out}");
+        let err = String::from_utf8(by_path.stderr).unwrap();
+        assert!(!out.contains("the input end"), "{out}");
         if length == whole.len() {
-            assert_eq!(by_path.status.code(), Some(0), "{out}");
-        } else {
+            assert_eq!(
+                (by_path.status.code(), err.as_str()),
+                (Some(0), ""),
+                "{out}"
+            );
+        } else if length < data_end {
             assert_eq!(
                 (by_path.status.code(), out.as_str()),
                 (Some(1), ""),
-                "{length}"
+                "{length} {err}"
             );
+        } else {
+            assert_eq!(by_path.status.code(), Some(1), "{length} {err}");
+            assert!(
+                out.starts_with(&format!("2 samples of 32-bit code\n{CUT_FILE}\n")),
+                "{length} {out}"
+            );
+            assert!(err.ends_with(&format!(": {CUT_FILE}\n")), "{length} {err}");
         }
         // Standard input takes no file that perf wrote, whole or not.
         for done in [redirected, pipe] {
@@ -1276,8 +1315,25 @@ fn a_file_says_where_it_ends_and_has_no_line_about_it() {
             );
         }
     }
-    // A file that perf didn't finish says so in its header.
-    let killed = unfinished(whole.clone());
+
+    // A section without bytes can be nowhere, and perf leaves unused room in the table.
+    let mut nowhere = with_sections(recording(&data), &[(2, b""), (12, b"kept")]);
+    nowhere[data_end..data_end + 8].fill(0);
+    nowhere.extend([0; 16]);
+    report(&folder, &nowhere, &[]);
+
+    // Sections that the header places past the end, also with a sum that doesn't fit in the field.
+    let mut past = whole.clone();
+    past[data_end..data_end + 16].copy_from_slice(&words(&[u64::MAX, 2]));
+    let mut types = recording(&data);
+    types[56..72].copy_from_slice(&words(&[data_end as u64, 1]));
+    for cut in [past, types] {
+        let (out, _) = expect(1, &["--maps", &maps, &folder.write("perf.data", &cut)]);
+        assert!(out.contains(CUT_FILE), "{out}");
+    }
+
+    // A file that perf didn't finish says so in its header, and has nothing after the data.
+    let killed = unfinished(recording(&data));
     let (out, _) = expect(
         1,
         &[

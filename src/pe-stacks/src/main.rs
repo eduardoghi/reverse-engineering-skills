@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use cli::{Args, Parsed};
 use common::{complain, escape_os, message_lost, output_failed, read_file, usage_error};
 use perfdata::{Recording, Summary};
-use report::{Report, UNFINISHED};
+use report::Report;
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
 const FAILED: u8 = 1;
@@ -48,12 +48,12 @@ fn read_recording(path: &Path, report: &mut Report) -> Result<(), String> {
     let Summary {
         samples,
         lost,
-        finished,
+        incomplete,
         piped,
     } = recording.samples(|sample| report.add(sample))?;
-    (report.lost, report.finished) = (lost, finished);
+    (report.lost, report.incomplete) = (lost, incomplete);
     report.piped = piped.then_some(samples);
-    if report.read == 0 && !finished {
+    if report.read == 0 && incomplete.is_some() {
         return Err(perfdata::DAMAGED.to_string());
     }
     if samples == 0 {
@@ -85,8 +85,8 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     report.unread = unread.len();
     let name = escape_os(args.perf_data.as_os_str());
     read_recording(&args.perf_data, &mut report).map_err(|reason| format!("{name}: {reason}"))?;
-    if !report.finished {
-        complain(TOOL, &format!("{name}: {UNFINISHED}"));
+    if let Some(why) = report.incomplete {
+        complain(TOOL, &format!("{name}: {}", why.line()));
     }
     if report.write(&mut Room(MAX_REPORT)).is_err() {
         return Err("the report passes 1 GiB. Ask for less with --top or --depth".to_string());
@@ -119,7 +119,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(FAILED));
     }
     // Who only looks at the code would take it for a report of the whole recording.
-    if shown.is_ok() && !report.finished {
+    if shown.is_ok() && report.incomplete.is_some() {
         return Ok(ExitCode::from(FAILED));
     }
     Ok(written(shown))

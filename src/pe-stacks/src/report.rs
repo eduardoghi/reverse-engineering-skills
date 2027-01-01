@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::cli::Args;
 use crate::common::escape_os;
 use crate::pe::Image;
-use crate::perfdata::Sample;
+use crate::perfdata::{Incomplete, Sample};
 
 const MAX_FRAMES: usize = 1 << 20;
 const MAX_FRAME_BYTES: usize = 1 << 27;
@@ -18,9 +18,6 @@ const MAX_PATH_FRAMES: usize = 1 << 24;
 const MAX_SECONDS: usize = 1 << 20;
 const MAX_KNOWN: usize = 1 << 20;
 const MAX_PROCESSES: usize = 1 << 20;
-
-pub const UNFINISHED: &str =
-    "perf didn't finish this recording, so samples after its end are missing";
 
 const NAMES: &[u8] = b"
 
@@ -124,7 +121,7 @@ pub struct Report<'a> {
     /// Images that couldn't be read.
     pub unread: usize,
     /// Whether the recording goes to its end.
-    pub finished: bool,
+    pub incomplete: Option<Incomplete>,
     /// The sample records of a recording in the format of a pipe, which doesn't say where it ends.
     pub piped: Option<u64>,
 }
@@ -166,7 +163,7 @@ impl<'a> Report<'a> {
             wide: 0,
             lost: 0,
             unread: 0,
-            finished: true,
+            incomplete: None,
             piped: None,
         }
     }
@@ -327,8 +324,8 @@ impl<'a> Report<'a> {
                 total.saturating_sub(inside)
             )?;
         }
-        if !self.finished {
-            writeln!(out, "{UNFINISHED}")?;
+        if let Some(why) = self.incomplete {
+            writeln!(out, "{}", why.line())?;
         }
         // A cut between two passes of perf can't be told from the end, so no report of a pipe is taken as of it all.
         if let Some(samples) = self.piped {

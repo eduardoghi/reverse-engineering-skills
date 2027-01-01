@@ -173,6 +173,8 @@ pub struct Recording {
     data: Take<Box<dyn BufRead>>,
     events: Events,
     format: Format,
+    /// Whether the file ends before something that follows the data.
+    cut_file: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -184,13 +186,39 @@ enum Format {
     Pipe,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Incomplete {
+    /// Perf didn't write the length of the data, or a record goes past the end.
+    Unfinished,
+    /// The input of a pipe ends in a sample.
+    EndsInSample,
+    /// The data is whole, and the file ends before something that follows it.
+    CutFile,
+}
+
+impl Incomplete {
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::Unfinished => {
+                "perf didn't finish this recording, so samples after its end are missing"
+            }
+            Self::EndsInSample => {
+                "the input ends in a sample, which an ordinary perf record doesn't do when it ends, so it may be cut. Recording to a file with -o settles it"
+            }
+            Self::CutFile => {
+                "the file is cut, since it ends before all that its header declares, though its data is whole"
+            }
+        }
+    }
+}
+
 pub struct Summary {
     /// Sample records, with a copy of the user stack or not.
     pub samples: u64,
     /// Samples lost while recording.
     pub lost: u64,
-    /// Whether the data goes to its end, as far as the recording tells.
-    pub finished: bool,
+    /// What the recording lacks or may lack, if anything.
+    pub incomplete: Option<Incomplete>,
     /// Whether it is in the format of a pipe, where nothing says how far the data goes.
     pub piped: bool,
 }
@@ -228,12 +256,16 @@ impl Recording {
         let end = end
             .filter(|&end| start <= end && end <= length)
             .ok_or(DAMAGED)?;
+        // Perf writes the header of a finished recording after all that it declares, and one that lacks any of it was cut.
+        let cut_file =
+            format == Format::Finished && !sections_fit(&mut file, &header, end, length)?;
         file.seek(SeekFrom::Start(start)).map_err(failed)?;
         let data: Box<dyn BufRead> = Box::new(file);
         Ok(Recording {
             data: data.take(end - start),
             events,
             format,
+            cut_file,
         })
     }
 
@@ -269,6 +301,7 @@ impl Recording {
             data: data.take(NO_END),
             events,
             format: Format::Pipe,
+            cut_file: false,
         })
     }
 
@@ -327,7 +360,15 @@ impl Recording {
             samples: records.samples,
             // The two count the same losses in different ways, so they aren't added.
             lost: records.lost_records.max(records.lost_samples),
-            finished: whole && !cut && self.format != Format::Unfinished,
+            incomplete: if !whole || self.format == Format::Unfinished {
+                Some(Incomplete::Unfinished)
+            } else if cut {
+                Some(Incomplete::EndsInSample)
+            } else if self.cut_file {
+                Some(Incomplete::CutFile)
+            } else {
+                None
+            },
             piped,
         })
     }
@@ -517,6 +558,33 @@ fn failed(error: io::Error) -> String {
         }
         _ => error.to_string(),
     }
+}
+
+/// Whether the file holds what the header declares besides the events and the data. A table follows the data, with the
+/// place and size of a section for each feature that the header flags.
+fn sections_fit(
+    file: &mut BufReader<File>,
+    header: &[u8],
+    end: u64,
+    length: u64,
+) -> Result<bool, String> {
+    let field = |at| u64_at(header, at).ok_or(DAMAGED);
+    let fits = |at: u64, size: u64| at.checked_add(size).is_some_and(|end| end <= length);
+    let features = u64::from(
+        field(72)?.count_ones()
+            + field(80)?.count_ones()
+            + field(88)?.count_ones()
+            + field(96)?.count_ones(),
+    );
+    // The types of the events, which perf no longer writes.
+    if !fits(field(56)?, field(64)?) || !fits(end, 16 * features) {
+        return Ok(false);
+    }
+    let table = read_at(file, end, 16 * features)?;
+    let (sections, _) = table.as_chunks::<16>();
+    Ok(sections.iter().all(|section| {
+        matches!((u64_at(section, 0), u64_at(section, 8)), (Some(at), Some(size)) if fits(at, size))
+    }))
 }
 
 fn read_at(file: &mut BufReader<File>, at: u64, length: u64) -> Result<Vec<u8>, String> {
