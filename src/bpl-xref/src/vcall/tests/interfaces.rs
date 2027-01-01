@@ -302,6 +302,21 @@ fn the_name_of_a_function_gives_the_interface_that_it_receives() {
     }
 }
 
+/// What the function may put over the table of the methods takes the interface away, as it does the
+/// class of an object.
+#[test]
+fn a_write_over_the_table_of_the_methods_takes_the_interface_away() {
+    // test edx, edx; je past; mov dword [eax+at], 5
+    for (at, expected) in [(0, "candidate"), (4, "conditional")] {
+        let (mut made, _) = shapes();
+        let write = Bytes(vec![0x85, 0xd2, 0x74, 7, 0xc7, 0x40, at, 5, 0, 0, 0].leak());
+        let code = [write, TABLE, BY_EDX, RET];
+        let site = made.function(&takes("", "App@IShape"), &code);
+        let seen = one(&[&made.build()], site, &VcallOptions::default());
+        assert_eq!((seen.level, seen.form), (expected, "object"), "{at}");
+    }
+}
+
 /// `QueryInterface`, `_AddRef` and `_Release` are slots as any other.
 #[test]
 fn every_slot_of_the_interface_has_its_own_methods() {

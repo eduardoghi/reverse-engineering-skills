@@ -221,8 +221,7 @@ impl ObjectReader<'_, '_, '_> {
         };
         let alts = object.alts();
         budget.work(alts.len() as u64)?;
-        let is_object = |alt: &Alt| matches!(alt, Alt::Instance { .. });
-        if alts.is_empty() || !alts.iter().all(is_object) {
+        if alts.is_empty() {
             return Ok(None);
         }
         let is_field = matches!(to, Reader::Field(_));
