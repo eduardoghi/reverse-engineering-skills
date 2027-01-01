@@ -974,7 +974,13 @@ goes when the place cannot have that:
   does what the function calculates, a write of a part of the dword, and an address of the module
   that has the table of no class that the field admits, unless the function writes one there. A
   class that is only a candidate denies nothing. Zero and any other number that no memory can have
-  as an address keep it, since the call by them fails.
+  as an address keep it, since the call by them fails. A constructor or a cast that was read and
+  does not give its object back takes it away too.
+
+What the body of a routine shows that it gives back in EAX (see Call effects) is that, for a value
+and for an address. It is what the routine received there, a number, or an object that it puts at a
+fixed address, whose table is known and whose address may be any. What a body gives back by a load
+or a sum is not followed, and counts as a value that comes from outside.
 
 Whether a write is in the place is told by where its address comes from. Each address has names,
 which are what it came from (an entry, a stack argument, a call, a fixed address or a load of one of

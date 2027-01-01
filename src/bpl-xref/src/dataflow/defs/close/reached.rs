@@ -27,7 +27,7 @@ use super::writes::{base_of, based, from_frame, happens, reaches, stack_step, wr
 use super::*;
 use crate::cfg::{EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE};
 use crate::dataflow::may::{self, Base, Extent, MayWrite, Put};
-use crate::dataflow::{CallSummary, Part};
+use crate::dataflow::{CallSummary, GivesBack, Part};
 use crate::rtti::{VmtLayout, read_u32_at};
 use crate::semantics::ops::{Also, UnOp, source_of};
 use crate::sorting::sort_by_key;
@@ -54,12 +54,26 @@ pub struct Reached {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReachedValue {
     Number(u32),
+    /// The address of a dword of the module that has this number.
+    Object(u32),
     /// What this definition of the list left, whole.
     Defined(DefSite),
     /// A whole value that comes from somewhere that is not told.
     Unknown,
     /// A value that the code makes by a calculation or in parts.
     Made,
+}
+
+impl ReachedValue {
+    /// The same number or address with `disp` added.
+    fn plus(self, disp: i32) -> Self {
+        match self {
+            _ if disp == 0 => self,
+            Self::Number(number) => Self::Number(number.wrapping_add_signed(disp)),
+            Self::Object(_) | Self::Defined(_) | Self::Made => Self::Made,
+            Self::Unknown => self,
+        }
+    }
 }
 
 /// The most loads from its root that a name has.
@@ -797,6 +811,14 @@ fn calculated_from(op: &Op) -> u8 {
         Op::Generic { reads, .. } => reads,
         _ => 0,
     }
+}
+
+/// What a routine gives back in EAX, which can be one of the two when it has both.
+struct Given {
+    /// A number of its code or the object that it puts at one.
+    value: Option<ReachedValue>,
+    /// What it received there.
+    is_received: bool,
 }
 
 /// A word that a call gives to its routine, as the states tell it.
@@ -1728,6 +1750,21 @@ impl Read<'_> {
         if let Some(mem) = loaded_by(what, reg) {
             return self.names_loaded(op, &mem, own, followed, closing, meter);
         }
+        if let Some(given) = self.given_by(op, reg) {
+            let mut names = match given.value {
+                Some(ReachedValue::Number(number)) => Names::one(Root::Fixed, number as i32),
+                // Which address it is, is not told.
+                value => Names::NONE.or_cut(value.is_some()),
+            };
+            if given.is_received {
+                let from = self.held_before(op, EAX, closing, meter)?;
+                names.join(&self.names_of(&from.reached, followed, closing, meter)?);
+            }
+            return Ok(match names.count {
+                0 if !names.made => own.with(&names),
+                _ => names,
+            });
+        }
         match *what {
             Op::Pop { dst: Some(dst), .. } if dst.reg == reg && dst.part == Part::Full => {
                 let value = self.told(op, Told::Stack(0), meter)?;
@@ -1810,6 +1847,23 @@ impl Read<'_> {
         }
         places.made = places.count == 0;
         Ok(places)
+    }
+
+    /// What the body of the routine that `op` calls shows that it gives back in `reg`.
+    fn given_by(&self, op: usize, reg: Gpr) -> Option<Given> {
+        let Op::Call { summary } = self.program.ops[op] else {
+            return None;
+        };
+        let summary = self.solution.summary(summary as usize);
+        let (value, is_received) = match summary.filter(|_| reg == EAX)?.gives_eax {
+            GivesBack::Unknown | GivesBack::Unshown => return None,
+            GivesBack::Received => (None, true),
+            GivesBack::Number(number) => (Some(ReachedValue::Number(number)), false),
+            GivesBack::NumberOrReceived(number) => (Some(ReachedValue::Number(number)), true),
+            GivesBack::Object(table) => (Some(ReachedValue::Object(table)), false),
+            GivesBack::ObjectOrReceived(table) => (Some(ReachedValue::Object(table)), true),
+        };
+        Some(Given { value, is_received })
     }
 
     /// The names of the dword at `mem`, which `op` reads.
@@ -2511,7 +2565,7 @@ impl Read<'_> {
                 }
                 if from.reached.sites().is_empty() {
                     let value = self.told(store.op, Told::Register(reg), meter)?;
-                    return self.add_told(value, disp, values, meter);
+                    return self.add_told(value, disp, &mut { FOLLOWED }, values, closing, meter);
                 }
                 for &site in from.reached.sites() {
                     self.add_value(site, disp, &mut { FOLLOWED }, values, closing, meter)?;
@@ -2521,7 +2575,7 @@ impl Read<'_> {
             Base::Argument(at) => {
                 let at = self.past_stack(store.op, at);
                 let value = self.told(store.op, Told::Stack(at), meter)?;
-                self.add_told(value, disp, values, meter)
+                self.add_told(value, disp, &mut { FOLLOWED }, values, closing, meter)
             }
             Base::Frame | Base::Fixed | Base::Record | Base::Any => {
                 Ok(meter
@@ -2560,8 +2614,7 @@ impl Read<'_> {
         *fuel = left;
         let what = &self.program.ops[op];
         if let Some(number) = number_given(what, reg) {
-            let number = number.wrapping_add_signed(disp);
-            return push(ReachedValue::Number(number), meter);
+            return push(ReachedValue::Number(number).plus(disp), meter);
         }
         let from = match *what {
             Op::CondMove {
@@ -2570,6 +2623,18 @@ impl Read<'_> {
             } if dst.part == Part::Full && src.part == Part::Full => {
                 [Some((dst.reg, 0)), Some((src.reg, 0))]
             }
+            Op::Call { .. } => match self.given_by(op, reg) {
+                Some(given) => {
+                    if let Some(value) = given.value {
+                        push(value.plus(disp), meter)?;
+                    }
+                    if !given.is_received {
+                        return Ok(());
+                    }
+                    [Some((EAX, 0)), None]
+                }
+                None => return push(whole, meter),
+            },
             _ => [moved(what, reg), None],
         };
         if from[0].is_some() {
@@ -2591,10 +2656,7 @@ impl Read<'_> {
         }
         if let Some(value) = self.told_of_frame(op, closing, meter)? {
             return match value.kind() {
-                Kind::Const(number) => {
-                    let number = number.wrapping_add_signed(disp);
-                    push(ReachedValue::Number(number), meter)
-                }
+                Kind::Const(number) => push(ReachedValue::Number(number).plus(disp), meter),
                 // The pass over the frame can say more of it.
                 _ => push(whole, meter),
             };
@@ -2602,14 +2664,13 @@ impl Read<'_> {
         match *what {
             Op::Pop { dst: Some(dst), .. } if dst.reg == reg && dst.part == Part::Full => {
                 let value = self.told(op, Told::Stack(0), meter)?;
-                self.add_told(value, disp, values, meter)
+                self.add_told(value, disp, fuel, values, closing, meter)
             }
             Op::Generic {
                 incomplete: true, ..
             }
             | Op::PopAll { .. }
             | Op::Leave => push(ReachedValue::Unknown, meter),
-            Op::Call { .. } => push(whole, meter),
             _ if loaded_by(what, reg).is_some() => push(whole, meter),
             // Through an index or a segment.
             Op::Move {
@@ -2625,7 +2686,9 @@ impl Read<'_> {
         &self,
         value: Option<Value>,
         disp: i32,
+        fuel: &mut u32,
         values: &mut Vec<ReachedValue>,
+        closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
         let Some(value) = value else {
@@ -2639,15 +2702,19 @@ impl Read<'_> {
         for atom in atoms {
             meter.charge(1)?;
             let value = match atom.kind() {
-                Kind::Const(number) => ReachedValue::Number(number.wrapping_add_signed(disp)),
+                Kind::Const(number) => ReachedValue::Number(number).plus(disp),
                 Kind::Entry { reg, delta } if delta.wrapping_add(disp) == 0 => {
                     ReachedValue::Defined(DefSite::Entry(reg))
                 }
                 Kind::Entry { .. } => ReachedValue::Made,
                 Kind::Arg { delta, .. } if delta.wrapping_add(disp) != 0 => ReachedValue::Made,
-                Kind::Origin { site, .. } if disp == 0 => match self.given_at(site, meter)? {
-                    Some((_, site)) => ReachedValue::Defined(site),
-                    None => ReachedValue::Unknown,
+                Kind::Origin { site, .. } => match self.given_at(site, meter)? {
+                    Some((op, site)) if matches!(self.program.ops[op], Op::Call { .. }) => {
+                        self.add_value(site, disp, fuel, values, closing, meter)?;
+                        continue;
+                    }
+                    Some((_, site)) if disp == 0 => ReachedValue::Defined(site),
+                    _ => ReachedValue::Unknown,
                 },
                 _ => ReachedValue::Unknown,
             };

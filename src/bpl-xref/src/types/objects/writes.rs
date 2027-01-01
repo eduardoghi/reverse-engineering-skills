@@ -1,6 +1,6 @@
 //! The tables that the function writes over what the files declare.
 
-use super::{Alt, JOIN_WORK, ObjectReader, TypeAnswer, TypeEvidence, Unknown};
+use super::{Alt, JOIN_WORK, ObjectReader, Role, TypeAnswer, TypeEvidence, Unknown, needed};
 use crate::dataflow::{
     DefSite, HypothesisSet, Origin, Part, ReachedValue, Reaching, Reader, TableSource, WrittenValue,
 };
@@ -238,6 +238,10 @@ impl ObjectReader<'_, '_, '_> {
             let is_admitted = match (one.value, is_field) {
                 (ReachedValue::Made, _) => false,
                 (ReachedValue::Unknown, is_field) => is_field,
+                // The address of an object is no table.
+                (ReachedValue::Object(table), is_field) => {
+                    is_field && self.is_table(image, table, alts, budget)?
+                }
                 (ReachedValue::Number(number), false) => {
                     self.is_table(image, number, alts, budget)?
                 }
@@ -343,6 +347,9 @@ impl ObjectReader<'_, '_, '_> {
         }
         let node = &self.nodes[at];
         let answer = self.answers.get(node.found);
+        if self.is_refused(trace, at, budget)? {
+            return Ok(false);
+        }
         let TypeEvidence::Proven(_) = answer.evidence() else {
             return Ok(true);
         };
@@ -372,6 +379,23 @@ impl ObjectReader<'_, '_, '_> {
             _ => true,
         };
         Ok(found.alts().iter().all(can_be))
+    }
+
+    /// Whether the definition at `at` is what a constructor or a cast gives back whose code was read
+    /// and does not give the object that it should.
+    fn is_refused(&self, trace: &Trace, at: usize, budget: &mut Budget) -> Result<bool> {
+        let node = &self.nodes[at];
+        let (Some(reason), Some(from)) = (
+            node.reason.filter(|_| !matches!(node.role, Role::Other)),
+            needed(&trace.origins()[at].1, node.role),
+        ) else {
+            return Ok(false);
+        };
+        let (why, own) = self.stopped[reason as usize];
+        let is_own =
+            own as usize == at && *self.answers.get(why) == TypeAnswer::unknown(Unknown::NoResult);
+        // Without a class to make or to ask about, nothing says what it should give.
+        Ok(is_own && self.found(trace, from, budget)?.hint().is_some())
     }
 
     /// What it takes for a routine to change the table of `object` before `to` reads it to the one of

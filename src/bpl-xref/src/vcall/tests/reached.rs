@@ -2,7 +2,7 @@
 //!
 //! Each case that takes the answer away has a twin that keeps it.
 
-use super::changed::size;
+use super::changed::{BACK, POP, SAVE, assert_untyped, size, with_return};
 use super::typed::{Cells, Kind, Shapes, shapes};
 use super::*;
 
@@ -669,6 +669,148 @@ fn a_part_of_what_a_routine_leaves_is_no_object() {
     // fistp qword [eax+4], or mov byte [eax+9], 5; ret
     assert_eq!(level(&[0xdf, 0x78, 4, 0xc3]), "candidate");
     assert_eq!(level(&[0xc6, 0x40, 9, 5, 0xc3]), "candidate");
+}
+
+/// What the body of a routine shows that it gives back in EAX is what the function has there.
+#[test]
+fn what_a_routine_gives_back_is_followed_through_it() {
+    // An address in no section, where a routine puts a table.
+    const NOWHERE: u32 = 0x0070_0000;
+    // jmp past the table of an object that the file has, and push ebx; mov ebx, eax
+    let first = |table: u32| [Bytes(&[0xeb, 5]), Address(0, table), SAVE];
+    let object = |cells: &Cells| cells.start + 3;
+    let last = [BACK, FIELD, TABLE, BY_EDX, POP];
+    // mov [ebx+8], eax, and push eax; xor eax, eax; pop ecx; mov [ebx+8], ecx
+    let straight = Bytes(&[0x89, 0x43, 8]);
+    let by_stack = Bytes(&[0x50, 0x33, 0xc0, 0x59, 0x89, 0x4b, 8]);
+    type Way<'a> = (&'a str, &'a dyn Fn(u32, u32) -> [Part; 2]);
+    // What comes before the call and the routine, by the table of the object and its address.
+    // test edx, edx; je past mov eax, address
+    let maybe = Bytes(&[0x85, 0xd2, 0x74, 5]);
+    let put_there = |table: u32| {
+        let address = Bytes(NOWHERE.to_le_bytes().to_vec().leak());
+        let table = Bytes(table.to_le_bytes().to_vec().leak());
+        [Bytes(&[0xc7, 0x05]), address, table]
+    };
+    let ways: [Way<'_>; 5] = [
+        ("a number", &|_, at| [vec![], vec![Address(0xb8, at)]]),
+        ("what it received", &|_, at| {
+            [vec![Address(0xb8, at)], vec![]]
+        }),
+        // mov eax, ecx
+        ("one of the two", &|_, at| {
+            [vec![Bytes(&[0x8b, 0xc1])], vec![maybe, Address(0xb8, at)]]
+        }),
+        ("an object", &|table, _| {
+            let put = put_there(table);
+            [vec![], [&put[..], &[Address(0xb8, NOWHERE)]].concat()]
+        }),
+        // mov eax, ecx; test edx, edx; je past the write, the address and its own return
+        ("an object or what it received", &|table, _| {
+            let maybe = Bytes(&[0x85, 0xd2, 0x74, 16]);
+            let put = put_there(table);
+            let routine = [&[maybe][..], &put, &[Address(0xb8, NOWHERE), RET]].concat();
+            [vec![Bytes(&[0x8b, 0xc1])], routine]
+        }),
+    ];
+    for (name, way) in ways {
+        for store in [straight, by_stack] {
+            let put = |class: usize| {
+                super::changed::made(&|cells| {
+                    let table = cells.vmts[class];
+                    let [before, routine] = way(table, object(cells));
+                    [
+                        [&first(table)[..], &before].concat(),
+                        with_return(&routine),
+                        [&[store][..], &last].concat(),
+                    ]
+                })
+            };
+            super::changed::assert_kept(name, &[2], &put(2));
+            assert_untyped(name, &put(0));
+        }
+    }
+    // The object of the function put in its own field, as it is or 4 bytes past what is.
+    let itself = |routine: &'static [u8], store: &'static [u8]| {
+        super::changed::made(&|_| {
+            let after = [&[Bytes(store)][..], &last].concat();
+            [vec![SAVE], vec![Bytes(routine)], after]
+        })
+    };
+    assert_untyped("its own object", &itself(&[0xc3], &[0x89, 0x43, 8]));
+    // mov eax, [edx]; ret, which is not told, and add eax, 4, which makes another value of it
+    let loads = &[0x8b, 0x02, 0xc3];
+    super::changed::assert_kept("a load", &[2], &itself(loads, &[0x89, 0x43, 8]));
+    let sum = &[0x83, 0xc0, 4, 0x89, 0x43, 8];
+    assert_untyped("a sum with a load", &itself(loads, sum));
+}
+
+/// A write by what a routine gives back is in the object that it received or in one of the file.
+#[test]
+fn a_write_by_what_a_routine_gives_back_counts_by_its_body() {
+    // push ebx; mov ebx, eax; the call; mov dword [eax], address; mov eax, ebx
+    let made = |before: &'static [u8], routine: &'static [u8], class: usize| {
+        super::changed::made(&|cells| {
+            let after = [&put(cells.vmts[class])[..], &[BACK, TABLE, BY_EDX, POP]].concat();
+            [
+                vec![SAVE, Bytes(before)],
+                with_return(&[Bytes(routine)]),
+                after,
+            ]
+        })
+    };
+    let kept = |name, made| super::changed::assert_kept(name, &[0, 1], &made);
+    assert_untyped("the object", &made(&[], &[], 2));
+    kept("the object", made(&[], &[], 0));
+    // mov eax, ecx
+    let other = &[0x8b, 0xc1];
+    kept("another one", made(other, &[], 2));
+    // mov eax, [edx]
+    kept("a load", made(&[], &[0x8b, 0x02], 2));
+    // test edx, edx; je past; mov eax, 0x700000
+    let either = &[0x85, 0xd2, 0x74, 5, 0xb8, 0, 0, 0x70, 0];
+    assert_untyped("the object or a number", &made(&[], either, 2));
+    // mov dword [0x700000], 0x401000; mov eax, 0x700000, whose address is not told
+    let object = &[
+        0xc7, 0x05, 0, 0, 0x70, 0, 0, 0x10, 0x40, 0, 0xb8, 0, 0, 0x70, 0,
+    ];
+    assert_untyped("one of the file", &made(other, object, 2));
+}
+
+/// A constructor that was read and does not give back its object puts none in a field.
+#[test]
+fn what_a_refused_constructor_gives_back_is_not_of_the_field() {
+    // mov dl, 1; what gives the class; the call; mov [ebx+8], eax
+    let made = |create: Option<&'static [u8]>, class: &dyn Fn(&Cells) -> Code<'static>| {
+        let kind = Kind {
+            create,
+            ..Kind::default()
+        };
+        shapes(kind, |cells| {
+            let new = [SAVE, class(cells), Bytes(&[0xb2, 1]), Call(cells.create)];
+            let last = [
+                Bytes(&[0x89, 0x43, 8]),
+                BACK,
+                FIELD,
+                TABLE,
+                BY_EDX,
+                POP,
+                RET,
+            ];
+            [&new[..], &last].concat()
+        })
+    };
+    let known = |cells: &Cells| Address(0xa1, cells.other);
+    let kept = |name, made| super::changed::assert_kept(name, &[2], &made);
+    kept("one of the compiler", made(None, &known));
+    // mov eax, [eax]; ret
+    let loads = Some(&[0x8b, 0x00, 0xc3][..]);
+    assert_untyped("a load", &made(loads, &known));
+    // Nothing says what the object would be.
+    kept(
+        "of a class that is not known",
+        made(loads, &|_| UNKNOWN_CALL),
+    );
 }
 
 /// What the function takes from the place and puts back is what the place had.
