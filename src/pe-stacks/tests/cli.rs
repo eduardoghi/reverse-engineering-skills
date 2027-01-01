@@ -598,6 +598,25 @@ fn a_recording_that_cannot_be_read_is_an_error() {
 }
 
 #[test]
+fn an_identifier_of_events_with_different_samples_is_damage() {
+    let folder = Folder::new("identifiers");
+    let maps = folder.maps(&hot_dll());
+    let kind = PLAIN | IDENTIFIER;
+    let data = [1, 2]
+        .map(|id| sample_of(kind, id, SECOND, RUNNING.into(), &[]))
+        .concat();
+    // The identifier of the third event was 3. As 1 it would give the first sample to an event without stacks.
+    let events = recording_of(&[(kind, 1), (kind, 2), (IP | IDENTIFIER, 1)], &data);
+    fails(
+        &["--maps", &maps, &folder.write("perf.data", events)],
+        "damaged or incomplete recording",
+    );
+    // Events with the same samples can share one, which hides nothing.
+    let shared = [(kind, 1), (kind, 1), (kind, 2), (IP | IDENTIFIER, 3)];
+    report(&folder, &recording_of(&shared, &data), &[]);
+}
+
+#[test]
 fn a_recording_that_perf_did_not_finish_is_read_up_to_the_cut() {
     let folder = Folder::new("unfinished");
     let maps = folder.maps(&hot_dll());

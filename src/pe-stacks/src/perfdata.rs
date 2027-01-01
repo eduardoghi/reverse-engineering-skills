@@ -439,8 +439,14 @@ impl Events {
             );
         }
         for (event, ids) in events {
-            let ids = ids.as_chunks().0.iter();
-            by_id.extend(ids.map(|&id| (u64::from_le_bytes(id), event)));
+            for &id in ids.as_chunks().0 {
+                // perf gives every identifier to one event. A damaged one that is also another's would give the samples of that
+                // event the layout of this one, which can pass over them without a message.
+                let other = by_id.insert(u64::from_le_bytes(id), event);
+                if other.is_some_and(|other| other != event) {
+                    return Err(DAMAGED.to_string());
+                }
+            }
         }
         Ok(Events { first, by_id })
     }
