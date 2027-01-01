@@ -156,7 +156,7 @@ class LauncherTests(ExampleTests):
         names = ("tool", "default", "backend", "bin", "native", "source", "python", "suffix", "machine", "target", "exe",
                  "native_tool", "native_default", "native_backend", "native_bin", "native_exe", "native_python",
                  "native_program", "native_script", "refusal", "released", "reference", "build", "missing", "said",
-                 "once", "user", "native_once", "only", "manifest", "line", *self.STARTS)
+                 "once", "user", "native_once", "only", "manifest", "line", "system", *self.STARTS)
         env = {name: "wrong" for name in names} | {"CDPATH": str(self.root)}
         self.assertEqual(self.launch("one", **env), (0, "one\n", ""))
         status, _, text = self.launch(EXAMPLE_TOOL_BACKEND="wrong")
@@ -330,6 +330,19 @@ class LauncherTests(ExampleTests):
                 status, out, text = self.launch("one", EXAMPLE_TOOL_BACKEND="rust", **options)
                 self.assertEqual((status, out), (127, ""))
                 self.assertRegex(text, expected + r"\. To run the Python version, set EXAMPLE_TOOL_BACKEND=python\n\Z")
+
+    @unittest.skipIf(os.name == "nt", "Git Bash runs on no Linux")
+    def test_a_linux_on_another_machine_is_not_taken_for_another_system(self):
+        manifest, header = self.root / "src" / TOOL / "Cargo.toml", b"[package.metadata.native]"
+        self.change(manifest, manifest.read_bytes().replace(header, header + b'\nsystems = ["linux"]', 1))
+        place = self.fall_back()
+        options = {"command": [*self.SHELLS[0], self.launcher], "PATH": self.system("Linux armv7l")}
+        expected = rf"\A{TOOL}: there is no working executable for Linux armv7l"
+        text = self.in_python(place, said=1, **options)
+        self.assertRegex(text, expected + r", so the Python version runs\. This is said once\n\Z")
+        status, out, text = self.launch("one", EXAMPLE_TOOL_BACKEND="rust", **options)
+        self.assertEqual((status, out), (127, ""))
+        self.assertRegex(text, expected + r"\. To run the Python version, set EXAMPLE_TOOL_BACKEND=python\n\Z")
 
     def test_a_fallback_without_python_says_both_reasons(self):
         self.fall_back()
