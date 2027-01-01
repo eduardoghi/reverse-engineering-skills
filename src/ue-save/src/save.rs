@@ -312,13 +312,41 @@ mod tests {
 
     use super::*;
 
+    /// Inflates a block after the data of another one, and gives the error and the room made for it.
+    fn read(packed: &[u8], size: usize) -> (Result<()>, Vec<u8>) {
+        let mut out = vec![1; 100];
+        let done = inflate(&mut Box::default(), packed, &mut out, size, 0);
+        (done, out.split_off(100))
+    }
+
     #[test]
     fn room_is_made_only_for_data_that_comes() {
-        let packed = compress_to_vec_zlib(b"GVAS", 1);
-        let mut out = Vec::new();
-        let size = MAX_BLOCK as usize;
-        let error = inflate(&mut Box::default(), &packed, &mut out, size, 0).unwrap_err();
-        assert!(matches!(&error, Error::Malformed(reason) if reason.contains("doesn't hold")));
-        assert_eq!(out.len(), FIRST_ROOM);
+        for (held, room) in [(4, 128 << 10), ((128 << 10) + 1, 256 << 10)] {
+            let (done, out) = read(&compress_to_vec_zlib(&vec![7; held], 1), 64 << 20);
+            let error = done.unwrap_err();
+            assert!(matches!(&error, Error::Malformed(reason) if reason.contains("doesn't hold")));
+            assert_eq!(out.len(), room, "{held}");
+        }
+    }
+
+    #[test]
+    fn a_block_larger_than_the_first_room_is_read_whole() {
+        // Neither the data nor the stream repeats, so each step has to go on from where the last one
+        // stopped in both.
+        let mut state = 1u32;
+        let data: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+            (state >> 26) as u8
+        })
+        .take(1 << 20)
+        .collect();
+        let mut packed = compress_to_vec_zlib(&data, 1);
+        let (done, out) = read(&packed, data.len());
+        assert!(done.is_ok() && out == data);
+        for size in [data.len() - 1, data.len() + 1] {
+            assert!(read(&packed, size).0.is_err(), "{size}");
+        }
+        packed.push(0);
+        assert!(read(&packed, data.len()).0.is_err());
     }
 }
