@@ -1380,13 +1380,31 @@ if os.name == "nt":
             real = hsp.WindowsOutputFolder._final_path
             seen = []
 
-            def elsewhere(folder, handle):
+            def elsewhere(folder, handle, *volumes):
                 seen.append(handle)
-                return real(folder, handle) if len(seen) == 1 else "\\\\?\\C:\\elsewhere\\file"
+                return real(folder, handle, *volumes) if handle == folder.folder else "\\\\?\\C:\\elsewhere\\file"
 
             with mock.patch.object(hsp.WindowsOutputFolder, "_final_path", elsewhere):
                 self.assert_refused(self.inside())
+            self.assertGreater(len(seen), 1)
             self.assertEqual(os.listdir(self.out), [])
+
+        def test_volume_whose_device_has_another_name_is_judged_by_its_letter(self):
+            api = hsp.windows_api()
+            asked = []
+
+            def final_path(handle, buffer, size, volume):
+                asked.append(volume)
+                if volume != hsp.VOLUME_NAME_NT:
+                    return api.GetFinalPathNameByHandleW(handle, buffer, size, volume)
+                buffer.value = f"\\Device\\{len(asked)}\\file"
+                return len(buffer.value)
+
+            self.file.write_bytes(OLD)
+            with self.calls(GetFinalPathNameByHandleW=final_path):
+                code, _, err = self.inside()
+            self.assertEqual((code, self.file.read_bytes()), (0, NEW), err)
+            self.assertIn(hsp.VOLUME_NAME_NT, asked)
 
         def test_folder_without_a_final_path_is_refused(self):
             with mock.patch.object(hsp.WindowsOutputFolder, "_final_path", return_value=None):

@@ -2092,6 +2092,21 @@ def windows_api():
     return functions
 
 
+@functools.lru_cache(maxsize=None)
+def windows_structures():
+    """The structures of extract. Each one is made once, since ctypes takes longer to make a class than Windows to answer."""
+    import ctypes
+
+    class BasicInfo(ctypes.Structure):  # the times of creation, access, write and change, where 0 sets none
+        _fields_ = [("times", ctypes.c_int64 * 4), ("attributes", ctypes.c_uint32)]
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
+
+    # 64 words have room for most security descriptors.
+    return SimpleNamespace(BasicInfo=BasicInfo, SecurityAttributes=SecurityAttributes, Words=ctypes.c_uint64 * 64)
+
+
 INVALID_HANDLE = 2 ** (8 * struct.calcsize("P")) - 1
 GENERIC_READ, GENERIC_WRITE, DELETE, READ_CONTROL, WRITE_DAC = 0x80000000, 0x40000000, 0x10000, 0x20000, 0x40000
 FILE_LIST_DIRECTORY, FILE_TRAVERSE, FILE_READ_ATTRIBUTES = 0x1, 0x20, 0x80
@@ -2107,6 +2122,7 @@ FLAG_OPEN_REPARSE_POINT, FLAG_BACKUP_SEMANTICS = 0x00200000, 0x02000000
 FILE_BASIC_INFO, FILE_RENAME_INFO, FILE_DISPOSITION_INFO, FILE_STREAM_INFO = 0, 3, 4, 7
 FILE_ATTRIBUTE_TAG_INFO, FILE_RENAME_INFO_EX = 9, 22
 RENAME_REPLACE, RENAME_POSIX = 1, 2
+VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT = 0, 1, 2
 FSCTL_SET_COMPRESSION = 0x9C040
 ERROR_INVALID_FUNCTION, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_NOT_SUPPORTED = 1, 5, 38, 50
 ERROR_FILE_EXISTS, ERROR_INVALID_PARAMETER, ERROR_INSUFFICIENT_BUFFER, ERROR_ALREADY_EXISTS = 80, 87, 122, 183
@@ -2145,6 +2161,7 @@ def own_entries(entries):
     return tuple(entry[:1] + bytes((entry[1] & ~INHERITED_ACE,)) + entry[2:] for entry in entries)
 
 
+@functools.lru_cache(maxsize=64)
 def parse_security(data):
     """What a self-relative security descriptor says, or None if a part of it isn't whole."""
     def sid(at):
@@ -2197,6 +2214,7 @@ def acl_bytes(revision, entries):
     return struct.pack("<BBHHH", revision, 0, 8 + sum(map(len, entries)), len(entries), 0) + b"".join(entries)
 
 
+@functools.lru_cache(maxsize=64)
 def descriptor_to_create(security):
     """The descriptor to create a file with, so that it has this owner and access from the start and nothing of the
     folder. SE_DACL_PROTECTED keeps Windows from adding the entries of the folder, and no entry is marked as coming
@@ -2213,6 +2231,7 @@ def letting_change_access(security):
     return security._replace(access=(entry, *security.access))
 
 
+@functools.lru_cache(maxsize=64)
 def descriptor_of_access(security):
     """The DACL alone as it is, with what it says about the folder, which SetKernelObjectSecurity gives unchanged."""
     control = SE_DACL_PRESENT
@@ -2295,18 +2314,14 @@ def rename_info(target, flags):
     import ctypes
 
     name = target.encode("utf-16-le", "surrogatepass")
-
-    def layout(units):
-        class RenameInfo(ctypes.Structure):
-            _fields_ = [("flags", ctypes.c_uint32), ("root", ctypes.c_void_p), ("length", ctypes.c_uint32),
-                        ("name", ctypes.c_uint16 * units)]
-        return RenameInfo
-
-    # The size that SetFileInformationByHandle asks for is the one of the structure and the name, with zeros after it.
-    declared = layout(1)
-    size = ctypes.sizeof(declared) + len(name)
-    info = layout((size - declared.name.offset + 1) // 2)(flags, None, len(name))
-    ctypes.memmove(info.name, name, len(name))
+    # Flags, RootDirectory and FileNameLength, aligned as in C. The name comes right after them.
+    head = struct.pack("@IPI", flags, 0, len(name))
+    # The size that SetFileInformationByHandle asks for is the one of the structure, which has room for one character and is
+    # aligned to a pointer, and of the name, with zeros after it.
+    size = -(-(len(head) + 2) // struct.calcsize("P")) * struct.calcsize("P") + len(name)
+    data = (head + name).ljust(size, b"\0")
+    info = (ctypes.c_uint64 * -(-size // 8))()
+    ctypes.memmove(info, data, size)
     return info, size
 
 
@@ -2318,7 +2333,8 @@ class WindowsOutputFolder:
         import ctypes
         import msvcrt
 
-        self.ctypes, self.msvcrt, self.api = ctypes, msvcrt, windows_api()
+        self.ctypes, self.msvcrt, self.api, self.structures = ctypes, msvcrt, windows_api(), windows_structures()
+        self.buffer = ctypes.create_unicode_buffer(32768)
         self.path, self.source = path, source
         # Each temporary file has a name of its own, since one that was removed can still hold its name for a while.
         self.numbers = itertools.count()
@@ -2335,6 +2351,7 @@ class WindowsOutputFolder:
             if final is None:
                 raise HspError(f"{escape(path)}: Windows gives no final path for the folder, as for some RAM disks and "
                                f"network shares, so files can't be written there safely")
+            self.device = (self._final_path(self.folder, (VOLUME_NAME_NT,)) or "").rstrip("\\")
         except BaseException:
             self.close()
             raise
@@ -2365,18 +2382,22 @@ class WindowsOutputFolder:
     def _handle(self, descriptor):
         return self.msvcrt.get_osfhandle(descriptor)
 
-    def _final_path(self, handle):
-        buffer = self.ctypes.create_unicode_buffer(32768)
-        for volume in (0, 1):  # VOLUME_NAME_DOS and, for a volume without a letter, VOLUME_NAME_GUID
-            if 0 < self.api.GetFinalPathNameByHandleW(handle, buffer, len(buffer), volume) < len(buffer):
-                return buffer.value
+    def _final_path(self, handle, volumes=(VOLUME_NAME_DOS, VOLUME_NAME_GUID)):
+        """The path without links, by the letter of the volume or, for one that has none, its GUID."""
+        for volume in volumes:
+            if 0 < self.api.GetFinalPathNameByHandleW(handle, self.buffer, len(self.buffer), volume) < len(self.buffer):
+                return self.buffer.value
         return None
 
     def _check_in_folder(self, descriptor, shown):
         """Refuse a file that isn't in the folder, which an empty folder that was made a junction gives."""
-        found = self._final_path(self._handle(descriptor))
-        if found is None or os.path.normcase(found.rpartition("\\")[0]) != os.path.normcase(self.root[:-1]):
-            raise changed_meanwhile(shown)
+        # The name of the device says the same of a volume as its letter, without Windows looking the letter up each time.
+        # Only where it isn't the same, as a server can answer, the letter decides.
+        for root, volumes in ((self.device, (VOLUME_NAME_NT,)), (self.root[:-1], (VOLUME_NAME_DOS, VOLUME_NAME_GUID))):
+            found = root and self._final_path(self._handle(descriptor), volumes)
+            if found and os.path.normcase(found.rpartition("\\")[0]) == os.path.normcase(root):
+                return
+        raise changed_meanwhile(shown)
 
     @contextlib.contextmanager
     def _opened(self):
@@ -2454,10 +2475,7 @@ class WindowsOutputFolder:
         """Call GetFileInformationByHandleEx or SetFileInformationByHandle with a FILE_BASIC_INFO."""
         ctypes = self.ctypes
 
-        class BasicInfo(ctypes.Structure):  # the times of creation, access, write and change, where 0 sets none
-            _fields_ = [("times", ctypes.c_int64 * 4), ("attributes", ctypes.c_uint32)]
-
-        info = BasicInfo(attributes=attributes)
+        info = self.structures.BasicInfo(attributes=attributes)
         if not function(self._handle(descriptor), FILE_BASIC_INFO, ctypes.byref(info), ctypes.sizeof(info)):
             return None
         return info
@@ -2479,7 +2497,7 @@ class WindowsOutputFolder:
     def _security(self, descriptor, shown):
         """The Security of an open file, or None on a file system without it."""
         ctypes = self.ctypes
-        words, needed = (ctypes.c_uint64 * 64)(), ctypes.c_uint32()
+        words, needed = self.structures.Words(), ctypes.c_uint32()
         while not self.api.GetKernelObjectSecurity(self._handle(descriptor), SECURITY_READABLE, words,
                                                    ctypes.sizeof(words), ctypes.byref(needed)):
             code = ctypes.get_last_error()
@@ -2510,14 +2528,11 @@ class WindowsOutputFolder:
         the end, by its handle, unless _rename gave it a name."""
         ctypes = self.ctypes
 
-        class SecurityAttributes(ctypes.Structure):
-            _fields_ = [("length", ctypes.c_uint32), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
-
         access, given = GENERIC_READ | GENERIC_WRITE | DELETE, None
         if security:
             access |= WRITE_DAC
-            words = self._words(descriptor_to_create(security))
-            attributes_of_security = SecurityAttributes(ctypes.sizeof(SecurityAttributes), ctypes.addressof(words), 0)
+            words, layout = self._words(descriptor_to_create(security)), self.structures.SecurityAttributes
+            attributes_of_security = layout(ctypes.sizeof(layout), ctypes.addressof(words), 0)
             given = ctypes.byref(attributes_of_security)
         new = SimpleNamespace(path=None, descriptor=None, renamed=[])
         denied = 0
@@ -2700,7 +2715,8 @@ class WindowsOutputFolder:
                     # Windows can refuse to open a hidden file to write by its path when this isn't said.
                     target = self._open(opened, new.path + name, GENERIC_WRITE, flags=before.attributes & KEPT_ATTRIBUTES,
                                         disposition=CREATE_NEW)
-                    for chunk in iter(functools.partial(os.read, source, 1 << 20), b""):
+                    # A large buffer takes longer to get ready than most of these streams to read.
+                    for chunk in iter(functools.partial(os.read, source, 1 << 16), b""):
                         write_all(target, chunk)
             if self._streams(held, shown) != found:
                 raise changed_meanwhile(shown)
