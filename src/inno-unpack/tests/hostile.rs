@@ -1013,7 +1013,6 @@ fn two_wrong_hashes() -> Vec<u8> {
 }
 
 /// The names in a folder.
-#[cfg(unix)]
 fn names_in(folder: &std::path::Path) -> Vec<String> {
     let entries = fs::read_dir(folder).unwrap();
     let mut names: Vec<_> = entries
@@ -1418,6 +1417,11 @@ const TEXTS: [&str; 2] = ["first ", "second "];
 /// Two files in one chunk, with these texts 20 times each, and maybe a file of 5 bytes where the data ends and an empty
 /// one after it.
 fn two_texts(method: Method, chunk: &[u8], has_more: bool) -> Vec<u8> {
+    let files = two_texts_files(method, chunk, has_more);
+    installer(&files, &[b"zlb\x1a", chunk].concat())
+}
+
+fn two_texts_files(method: Method, chunk: &[u8], has_more: bool) -> Vec<File> {
     let mut start = 0;
     let texts = TEXTS.map(|text| {
         let content = text.repeat(20);
@@ -1444,7 +1448,7 @@ fn two_texts(method: Method, chunk: &[u8], has_more: bool) -> Vec<u8> {
             }),
         );
     }
-    installer(&files, &[b"zlb\x1a", chunk].concat())
+    files
 }
 
 /// Extracts it and returns the exit code, which of the files came out right, and what was said. A file that came out wrong
@@ -1503,15 +1507,63 @@ fn damage_after_the_last_byte_of_a_file_does_not_hide_it() {
         // Both match, but Setup can't install from this.
         assert_eq!((code, found), (Some(2), [true, true]), "{said}");
         assert!(said.contains("2 files written"), "{said}");
-        assert!(
-            said.contains("the data is damaged, although every file in it matches"),
-            "{said}"
-        );
+        let doubt =
+            "1 files are in damaged data, although they match their hash, the first one because ";
+        assert!(said.contains(doubt), "{said}");
         // Nothing after the damage is read, which an empty file doesn't need.
         let (code, found, said) = extract_texts(&folder, &two_texts(method, chunk, true));
         assert_eq!((code, found), (Some(2), [true, true]), "{said}");
         assert!(said.contains("3 files written"), "{said}");
         assert!(said.contains(" 0 failed, 1 unreadable"), "{said}");
+    }
+}
+
+/// The hashes of the other files weren't checked, so nothing is said about them.
+#[test]
+fn an_empty_file_that_was_asked_for_in_damaged_data_is_not_a_success() {
+    let folder = Folder::new("only-empty");
+    let target = folder.0.join("out");
+    let extract = |data: &[u8]| {
+        let path = folder.write("setup.exe", data);
+        let output = run(&[
+            "extract".as_ref(),
+            path.as_os_str(),
+            target.as_os_str(),
+            "--only".as_ref(),
+            "*empty".as_ref(),
+        ]);
+        let said = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        let left = names_in(&target);
+        fs::remove_dir_all(&target).unwrap();
+        (output.status.code(), left, said)
+    };
+    for (method, chunk) in [(Method::Lzma, &LZMA[..18]), (Method::Lzma2, &LZMA2[..24])] {
+        let cut = two_texts(method, chunk, true);
+        let (code, left, said) = extract(&cut);
+        assert_eq!(
+            (code, &left[..]),
+            (Some(2), &["empty".to_owned()][..]),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "1 files are in damaged data, although they match their hash, the first one because a chunk ends \
+                 before the files it holds"
+            ),
+            "{said}"
+        );
+        // No chunk there, and a file whose hash isn't the one of an empty file.
+        let mut without_chunk = cut.clone();
+        let at = cut.len() - chunk.len() - 1;
+        without_chunk[at] ^= 1;
+        let mut files = two_texts_files(method, chunk, true);
+        files.last_mut().unwrap().digest = [7; 32];
+        let other_hash = installer(&files, &[b"zlb\x1a", chunk].concat());
+        for data in [without_chunk, other_hash] {
+            let (code, left, said) = extract(&data);
+            assert_eq!((code, left.len()), (Some(2), 0), "{said}");
+            assert!(said.contains(", 1 unreadable"), "{said}");
+        }
     }
 }
 

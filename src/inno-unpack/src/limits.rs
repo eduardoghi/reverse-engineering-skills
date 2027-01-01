@@ -89,6 +89,8 @@ mod tests {
             ("1048576", 0),
             // 1 MiB is in use and 256 MiB are of the dictionaries, so 6 threads and a part are left.
             ("1100000000", 6),
+            // Six would fit without what is in use.
+            ("1073741824", 5),
         ] {
             let line = format!("Max address space         {limit}           unlimited\n");
             fs::write(process.join("limits"), line).unwrap();

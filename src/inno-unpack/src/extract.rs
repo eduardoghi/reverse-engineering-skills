@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use chacha20::XChaCha20;
 use sha2::Digest as _;
 
 use crate::TOOL;
@@ -32,6 +33,7 @@ use crate::report::{
     FILE_DEST, FILE_DONTVERIFY, complain_after_end, complain_unused, is_uninstaller,
 };
 use crate::setup::{Digest, Location, Setup};
+use crate::source::Source;
 
 pub const MAX_THREADS: usize = 64;
 /// The largest dictionary for each thread when their number isn't asked for. The first takes any, and the others together
@@ -363,6 +365,8 @@ struct Publisher<'a> {
     reason: Option<Arc<str>>,
     /// Why the data after the last file that matches can't be read, in the first chunk where it is so.
     doubt: Option<Arc<str>>,
+    /// The files that match their hash in such data.
+    doubtful: usize,
     unwritable: usize,
     /// Why the first of them can't be written.
     refusal: Option<String>,
@@ -385,6 +389,7 @@ impl<'a> Publisher<'a> {
             damaged: 0,
             reason: None,
             doubt: None,
+            doubtful: 0,
             unwritable: 0,
             refusal: None,
         }
@@ -397,6 +402,7 @@ impl<'a> Publisher<'a> {
     }
 
     fn add(&mut self, job: &'a Job, outcome: &Outcome) -> Result<()> {
+        let is_doubtful = matches!(outcome, Outcome::Complete { doubt: Some(_), .. });
         let matches = match outcome {
             Outcome::Complete { matches, doubt } => {
                 if let Some(doubt) = doubt {
@@ -419,6 +425,9 @@ impl<'a> Publisher<'a> {
             .iter()
             .partition(|target| matches || target.unchecked);
         let kept = self.place(&self.staging.join(job.order.to_string()), &kept)?;
+        if is_doubtful {
+            self.doubtful += job.targets.len();
+        }
         if !matches {
             self.failed += 1;
             self.kept += kept.len();
@@ -546,10 +555,10 @@ impl<'a> Publisher<'a> {
             );
         }
         if let (0, Some(doubt)) = (self.damaged, &self.doubt) {
-            complain(
-                TOOL,
+            say(
+                self.doubtful,
                 &format!(
-                    "the data is damaged, although every file in it matches its hash, because {doubt}"
+                    "files are in damaged data, although they match their hash, the first one because {doubt}"
                 ),
             );
         }
@@ -658,12 +667,19 @@ struct Queue<'a> {
     next: AtomicUsize,
 }
 
-/// Puts each chunk, given with the memory that it takes, in the queue of the smallest share where it fits. They go from the
-/// largest share, which has to fit everything, to the smallest.
+/// Puts each chunk in the queue of the smallest share where the memory of its decoder fits. They go from the largest share,
+/// which has to fit everything, to the smallest.
 fn queues<'a>(
-    chunks: impl Iterator<Item = (&'a Chunk<'a>, u64)>,
+    source: &Source,
+    chunks: &'a [Chunk<'a>],
+    cipher: impl Fn(&Location) -> Option<XChaCha20>,
     shares: &[u64],
 ) -> Vec<Queue<'a>> {
+    let memory = |chunk: &Chunk| {
+        let cipher = chunk.jobs.first().and_then(|job| cipher(&job.location));
+        // What is wrong with it is said when it is extracted.
+        Opened::new(source, &chunk.place, cipher).map_or(0, |opened| opened.memory())
+    };
     let mut queues: Vec<Queue> = Vec::new();
     for &share in shares {
         if queues.last().is_none_or(|last| last.share != share) {
@@ -674,7 +690,9 @@ fn queues<'a>(
             });
         }
     }
-    for (chunk, memory) in chunks {
+    for chunk in chunks {
+        // A single thread takes them all.
+        let memory = if shares.len() > 1 { memory(chunk) } else { 0 };
         if let Some(queue) = queues.iter_mut().rfind(|queue| queue.share >= memory) {
             queue.chunks.push(chunk);
         }
@@ -981,16 +999,6 @@ pub fn extract(
     let plan = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &plan.jobs)?;
     shares.truncate(limits::threads(shares.len().min(chunks.len()), MEMORY));
-    let sized = chunks.iter().map(|chunk| {
-        let job = chunk.jobs.first().filter(|_| shares.len() > 1);
-        let memory = job.and_then(|job| {
-            let cipher = setup.chunk_cipher(&job.location);
-            // What is wrong with it is said when it is extracted.
-            let opened = Opened::new(&setup.source, &chunk.place, cipher).ok()?;
-            Some(opened.memory())
-        });
-        (chunk, memory.unwrap_or(0))
-    });
     // Until the staging folder is gone, a signal doesn't end the program by itself.
     let held = Hold::new(&INTERRUPTED);
     let staging = staging_folder(&root.path).map_err(at(&root.path))?;
@@ -998,7 +1006,12 @@ pub fn extract(
         setup,
         staging: &staging,
         chunks: &chunks,
-        queues: queues(sized, &shares),
+        queues: queues(
+            &setup.source,
+            &chunks,
+            |location| setup.chunk_cipher(location),
+            &shares,
+        ),
         stop: AtomicUsize::new(usize::MAX),
         gate: Gate::new(),
     };
@@ -1047,6 +1060,7 @@ pub fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::with_file;
 
     /// Runs itself again after a shell that ignores SIGHUP, since a test can't do that to itself.
     #[cfg(target_os = "linux")]
@@ -1150,18 +1164,29 @@ mod tests {
     fn only_one_thread_takes_large_dictionaries() {
         const MIB: u64 = 1 << 20;
         let sizes = [64, 0, 8, 4, 32, 9, 6, 64, 1].map(|size| size * MIB);
-        let chunks = sizes.map(|_| Chunk {
-            place: Place {
-                pos: 0,
-                compressed_size: 0,
-                method: Method::Stored,
-                total: 0,
-            },
-            jobs: &[],
+        // LZMA that declares each dictionary, or data that needs none.
+        let data: Vec<u8> = sizes
+            .iter()
+            .flat_map(|&size| [b"zlb\x1a\x5D", &(size as u32).to_le_bytes()[..]].concat())
+            .collect();
+        let mut pos = 0;
+        let chunks = sizes.map(|size| {
+            let place = Place {
+                pos,
+                compressed_size: 5,
+                method: if size > 0 {
+                    Method::Lzma
+                } else {
+                    Method::Stored
+                },
+                total: u64::MAX,
+            };
+            pos = place.end();
+            Chunk { place, jobs: &[] }
         });
         // What a thread with the second share takes, and then one with the first.
         let taken = |shares: &[u64], first: u64, second: u64| {
-            let queues = queues(chunks.iter().zip(sizes), shares);
+            let queues = with_file(&data, |source| queues(source, &chunks, |_| None, shares));
             [first, second].map(|share| {
                 let chunks = take(&queues, share).map(|chunk| {
                     let index = chunks.iter().position(|other| std::ptr::eq(chunk, other));
