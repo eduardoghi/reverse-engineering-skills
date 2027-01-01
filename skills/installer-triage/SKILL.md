@@ -43,8 +43,9 @@ it also rules out reading the target with an interpreter started from inside its
    hidden payload, see below.
 
    `inno-unpack` is a compiled program, and where there is no executable a version in Python runs.
-   `inno-unpack --version` tells which one it is. Only the first call says on stderr that Python runs, and that
-   can have been in another session. If it doesn't start, as on Alpine or on a Linux with a glibc older than
+   `inno-unpack --version` prints `(Rust)` when it is the compiled program, and the version in Python has no such
+   option and exits with 2. Only the first call says on stderr that Python runs, and that can have been in
+   another session. If it doesn't start, as on Alpine or on a Linux with a glibc older than
    2.28, set `INNO_UNPACK_BACKEND=python`.
 
    `inno-unpack` reads the installer that resource 11111 points to, as the loader does, and refuses a

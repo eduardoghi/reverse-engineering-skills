@@ -430,7 +430,8 @@ Requirements for `kismet-trace`:
 
 Requirements for `inno-unpack`:
 
-- Nothing where its executable runs, and Python 3, standard library only, elsewhere (see Setup)
+- Nothing where its executable runs, and Python 3, standard library only, elsewhere (see Setup).
+  `inno-unpack --version` prints `(Rust)` for the executable, and the version in Python has no such option
 - Optional, for the version in Python, `pycryptodome` to decrypt large installers, since plain Python manages
   about half a megabyte per second
 - Optional, for the version in Python, `xxhash` to verify the files of a modified build, which are otherwise

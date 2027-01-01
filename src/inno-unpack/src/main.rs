@@ -37,7 +37,12 @@ use crate::output::Output;
 use crate::setup::Setup;
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
-const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_NAME"),
+    " ",
+    env!("CARGO_PKG_VERSION"),
+    " (Rust)"
+);
 const INCOMPLETE: u8 = 1;
 const FAILURE: u8 = 2;
 /// What a shell reports for a program that SIGINT ends.
