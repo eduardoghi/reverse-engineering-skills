@@ -140,7 +140,7 @@ def marks(method="lzma", solid=False, encoding="utf-16-le", section=0, extra=b""
 
 def code(*args, **options):
     """A program with these marks and nothing else in its code."""
-    return program((b".text", marks(*args, **options)))
+    return standard(marks(*args, **options))
 
 
 def installer(block, layout, stub=None):
@@ -170,6 +170,8 @@ def framed(body, size, stub):
 # Where the headers of the programs below are, and what they have from there: 24 bytes, an optional header of 224 bytes and
 # then the table of sections, with 40 bytes for each one.
 PE_AT, OPTIONAL = 64, 224
+# The sections of a program that makensis of Visual C++ writes.
+NAMES = (b".text", b".rdata", b".data", b".ndata", b".rsrc")
 
 
 def align(value, alignment):
@@ -188,25 +190,29 @@ def headers(data, at, count, magic=0x10B):
 
 
 def section(data, at, index, name, loaded, address, raw, offset):
-    """Writes an entry of the table of sections of the headers at an offset."""
-    struct.pack_into("<8s4I16x", data, at + 24 + OPTIONAL + 40 * index, name, loaded, address, raw, offset)
+    """Writes an entry of the table of sections of the headers at an offset. Only the first section runs."""
+    flags = 0x40000040 if index else 0x60000020
+    struct.pack_into("<8s4I12xI", data, at + 24 + OPTIONAL + 40 * index, name, loaded, address, raw, offset, flags)
 
 
 def program(*sections, magic=0x10B):
-    """A program with these sections, laid out as a compiler does. Each one has a name, what it takes in memory and, if any,
-    the rest of it in the file. The headers say that the resources are in a section .rsrc."""
+    """A program with these sections, one after the other in memory. Each one has a name, what it takes in memory and, if
+    any, the rest of it in the file. A size in memory is at least a byte."""
     start = align(PE_AT + 24 + OPTIONAL + 40 * len(sections), 0x200)
     data, address = bytearray(start), 0x1000
     headers(data, PE_AT, len(sections), magic)
     for index, (name, loaded, *rest) in enumerate(sections):
         content = b"".join([loaded, *rest])
-        raw = align(len(content), 0x200)
-        section(data, PE_AT, index, name, len(loaded), address, raw, len(data))
-        if name == b".rsrc":
-            struct.pack_into("<I", data, PE_AT + 136, address)
+        raw, size = align(len(content), 0x200), max(len(loaded), 1)
+        section(data, PE_AT, index, name, size, address, raw, len(data))
         data += content.ljust(raw, b"\0")
-        address += align(max(len(loaded), 1), 0x1000)
+        address += align(size, 0x1000)
     return bytes(data)
+
+
+def standard(text=b"", rdata=b"", data=b"", rsrc=b""):
+    """A program laid out as the NSIS compiler writes it, with these in its sections of code and of resources."""
+    return program(*zip(NAMES, (text, rdata, data, b"", rsrc)))
 
 
 # How much of what comes before the first header the tool looks at.
@@ -219,11 +225,13 @@ def long_program(at=PE_AT, ends=(0x400, 0x600, 0x800), length=LOOKED_AT + 1024):
     sections = [(b".text", METHOD_MARKS["lzma"]), (b".rdata", b"\0".join(
         text.encode("utf-16-le") for text in ("verifying installer: %d%%", "unpacking data: %d%%"))), (b".data", LOGS)]
     data = bytearray(length)
-    headers(data, at, len(sections))
+    headers(data, at, len(NAMES))
     for index, ((name, content), end) in enumerate(zip(sections, ends)):
         raw = align(len(content), 0x200)
         section(data, at, index, name, len(content), 0x1000 * (index + 1), raw, end - raw)
         data[end - raw:end - raw + len(content)] = content
+    for index in (3, 4):
+        section(data, at, index, NAMES[index], 1, 0x1000 * (index + 1), 0, 0)
     return bytes(data)
 
 
@@ -271,10 +279,9 @@ class Layouts(ToolCase):
                 self.assertIn("Exec\t$TEMP\\keygen.exe", out)
 
     def test_code_that_does_not_tell_the_layout_gives_an_unchecked_script(self):
-        block, own = header(ACTIONS), code()
-        stubs = {"no code": b"MZ" + bytes(510), "not a program": own.replace(b"PE", b"NE"), "no headers": marks().ljust(512, b"\0"),
-                 "another section": program((b".code", marks())), "no text": program((b".text", METHOD_MARKS["lzma"])),
-                 "no .text": program((b".text\0a", b"code"), (b".rdata", marks("deflate"))),
+        block = header(ACTIONS)
+        stubs = {"no code": b"MZ" + bytes(510), "no text": program((b".text", METHOD_MARKS["lzma"])),
+                 "packed": program((b"UPX0", b""), (b"UPX1", b"packed")),
                  "two methods": code(extra=METHOD_MARKS["deflate"]), "bzip2 too": code(extra=METHOD_MARKS["bzip2"])}
         for name, stub in stubs.items():
             for layout in self.LAYOUTS:
@@ -310,12 +317,16 @@ class Layouts(ToolCase):
         self.assertIn(reason, err)
 
     OUTSIDE = "isn't all before its data and in the first 16777216 bytes of the file"
-    ODD = "is laid out as no compiler writes it"
+    ODD = "isn't laid out as the NSIS compiler writes it"
 
     def test_code_that_is_not_all_in_what_is_looked_at_is_refused(self):
         body, size = self.logging_installer()
-        table = 24 + OPTIONAL + 3 * 40
+        table = 24 + OPTIONAL + 5 * 40
+        # Only the code has to be in what is looked at, so the resources can go on past it.
+        large = bytearray(long_program(length=LOOKED_AT + 1024))
+        section(large, PE_AT, 4, b".rsrc", 0x1000, 0x5000, 0x400, LOOKED_AT - 0x200)
         accepted = {
+            "resources that go past the limit": bytes(large),
             "sections and far data": long_program(length=LOOKED_AT + (1 << 20)),
             "a section that ends at the limit": long_program(ends=(0x400, 0x600, LOOKED_AT)),
             "a table that ends at the limit": long_program(at=LOOKED_AT - table),
@@ -351,32 +362,35 @@ class Layouts(ToolCase):
         section(stub, PE_AT, 2, b".data", 0x1000, 0x3000, 0, LOOKED_AT + 0x1000)
         self.assert_read(framed(body, size, bytes(stub)), "SectionSet")
 
-    def test_the_sections_are_read_as_windows_loads_them(self):
+    def test_the_sections_are_read_as_windows_maps_them(self):
         body, size = self.logging_installer()
-        text, texts = (b".text", METHOD_MARKS["lzma"]), (b".rdata", marks(solid=True))
-
-        def changed(loaded, raw):
-            stub = bytearray(program(text, texts, (b".data", bytes(0x200))))
-            stub[-0x200:-0x200 + len(raw[1])] = raw[1]
-            section(stub, PE_AT, 2, b".data", loaded, 0x3000, raw[0], len(stub) - 0x200)
-            return bytes(stub)
-
-        cases = {
-            # The whole page is mapped.
-            "past the size in memory": changed(1, (0x200, bytes(16) + LOGS)),
+        text, texts = METHOD_MARKS["lzma"], marks(solid=True)
+        # The whole page is mapped, so what the file has after the size in memory is there too.
+        longer = bytearray(standard(text, texts, bytes(0x200)))
+        longer[-0x200 + 16:-0x200 + 16 + len(LOGS)] = LOGS
+        section(longer, PE_AT, 2, b".data", 1, 0x3000, 0x200, len(longer) - 0x200)
+        stubs = {
+            "past the size in memory": bytes(longer),
+            "split between two sections": standard(text, texts.ljust(0x1000 - 10, b"\0") + LOGS[:10], LOGS[10:]),
         }
-        for name, stub in cases.items():
+        # The other layouts of the official builds, with and without relocations.
+        contents = {b".text": text, b".rdata": texts, b".data": LOGS}
+        for names in (b".text .rdata .data .ndata .rsrc .reloc", b".text .rdata .data .idata .ndata .rsrc",
+                      b".text .data .rdata .bss .idata .ndata .rsrc", b".text .data .rdata .bss .idata .ndata .rsrc .reloc"):
+            stubs[names] = program(*((name, contents.get(name, b"")) for name in names.split()))
+        for name, stub in stubs.items():
             with self.subTest(name):
                 self.assert_read(framed(body, size, stub))
-        # The numbers of sections of the same name are all read, so here the code no longer tells one method.
-        status, _, err = self.run_tool(installer(header(ACTIONS), "lzma", program(
-            text, texts, (b".text", METHOD_MARKS["deflate"]))))
-        self.assertEqual(status, 2)
-        self.assertIn(self.UNKNOWN, err)
+        # When the first one doesn't fill its pages, zeros are between the two halves in memory, even when it fills its
+        # sectors in the file.
+        halves = standard(text, texts.ljust(0x200 - 10, b"\0") + LOGS[:10], LOGS[10:])
+        self.assert_read(framed(body, size, halves), "SectionSet")
 
-    def test_a_program_that_no_compiler_writes_is_refused_when_its_code_is_known(self):
+    def test_a_program_of_another_layout_is_refused_when_it_has_a_text_of_nsis(self):
         body, size = self.logging_installer()
-        own = program((b".text", METHOD_MARKS["lzma"]), (b".rdata", marks(solid=True)), (b".data", LOGS))
+        text, texts = (b".text", METHOD_MARKS["lzma"]), (b".rdata", marks(solid=True))
+        logs, rest = (b".data", LOGS), ((b".ndata", b""), (b".rsrc", b""))
+        own = standard(text[1], texts[1], LOGS)
         self.assert_read(framed(body, size, own))
 
         def patched(at, value, stub=own):
@@ -384,35 +398,35 @@ class Layouts(ToolCase):
             struct.pack_into("<I", stub, at, value)
             return bytes(stub)
 
-        table = PE_AT + 24 + OPTIONAL
-        text, texts = (b".text", METHOD_MARKS["lzma"]), (b".rdata", marks(solid=True))
-        # The sections are apart by the alignment, so that nothing overlaps.
-        coarse = patched(PE_AT + 56, 0x2000)
-        for index in range(3):
-            coarse = patched(table + 40 * index + 12, 0x2000 * (index + 1), coarse)
-        odd = {"a small alignment in memory": patched(PE_AT + 56, 0x200), "no alignment in the file": patched(PE_AT + 60, 0),
-               "a large alignment in memory": coarse,
-               "sections at the same address": patched(table + 40 + 12, 0x1000),
-               "data over the headers": patched(table + 80 + 20, 0),
-               "a large alignment in the file": patched(PE_AT + 60, 0x2000),
-               # Windows reads the numbers here, since it takes the size in the file and rounds it up to its alignment.
-               "no size in memory": patched(table + 8, 0),
-               "a short size in the file": patched(table + 40 + 16, 4),
-               "an empty section of the same name before": program(text, texts, (b".data", b"x"), (b".data", LOGS)),
-               "a text in another section": program(text, texts, (b".xdata", LOGS)),
-               "a text among the variables": program(text, texts, (b".data", b""), (b".ndata", LOGS)),
-               # A section is taken for the resources only where the headers say that they start.
-               "a text under the name of the resources": program(text, texts, (b".xdata", LOGS), (b".rsrc", b"x")).replace(
-                   b".xdata\0\0", b".rsrc\0\0\0"),
-               "data that does not start at a sector": patched(table + 80 + 20, struct.unpack_from("<I", own, table + 100)[0] - 16),
-               "a section past what is read": patched(table + 80 + 16, 0x400, program(text, texts, (b".xdata", b"x")))}
+        # The entry of each section has its size in memory at 8, its address at 12, its size and offset in the file at 16
+        # and 20 and its flags at 36.
+        entry = [PE_AT + 24 + OPTIONAL + 40 * index for index in range(5)]
+        odd = {
+            "another alignment in memory": patched(PE_AT + 56, 0x2000),
+            "another alignment in the file": patched(PE_AT + 60, 0x1000),
+            "a gap between sections": patched(entry[4] + 12, 0x6000),
+            "sections at the same address": patched(entry[1] + 12, 0x1000),
+            "no size in memory": patched(entry[4] + 8, 0),
+            "part of a sector in the file": patched(entry[1] + 16, 4),
+            "data over the headers": patched(entry[2] + 20, 0),
+            "data that does not start at a sector": patched(entry[2] + 20, struct.unpack_from("<I", own, entry[2] + 20)[0] - 16),
+            "another section that runs": patched(entry[2] + 36, 0x60000020),
+            "code that does not run": patched(entry[0] + 36, 0x40000040),
+            "another name": program((b".code", marks()), texts, logs, *rest),
+            "a section missing": program(text, texts, logs),
+            "a second section of a name": program(text, texts, (b".data", b""), logs, *rest),
+            "a section in the place of the variables": program(text, texts, (b".data", b""), (b".xdata", LOGS), rest[1]),
+            "another order": program(text, logs, texts, *rest),
+            "a section after the relocations": program(text, texts, logs, *rest, (b".reloc", b""), (b".xdata", b"")),
+            "not a program": own.replace(b"PE\0\0", b"NE\0\0"),
+            "no headers": marks().ljust(512, b"\0"),
+            "the text of an ANSI build": program((b".code", marks(encoding="ascii"))),
+        }
         for name, stub in odd.items():
-            if name == "a section past what is read":
-                stub = patched(table + 80 + 8, 0x400, stub)
             with self.subTest(name):
                 self.assert_refused(framed(body, size, stub), self.ODD)
-        # Code that doesn't tell how the installer reads itself, such as a packed one, is read with a warning as any other.
-        status, out, err = self.run_tool(installer(header(ACTIONS), "lzma", patched(PE_AT + 56, 0x200, program(
+        # Without a text of NSIS, such as when it is packed, the program is read with a warning as any other.
+        status, out, err = self.run_tool(installer(header(ACTIONS), "lzma", patched(PE_AT + 56, 0x2000, program(
             (b".text", b"packed")))))
         self.assertEqual(status, 2)
         self.assertIn("Exec\t$TEMP\\keygen.exe", out)
@@ -451,16 +465,17 @@ class Layouts(ToolCase):
                 struct.pack_into("<II", block, 4 + 8 * index, offset + size, number)
         struct.pack_into("<I", block, 4 + 8 + 4, 1)
         block[COMMON_HEADER:COMMON_HEADER] = bytes(size)
-        own = b".text", marks(section=size)
+        own = marks(section=size)
         # What the code of a solid deflate installer of a logging build has, with a longer section.
         other = marks("deflate", True, section=4096, extra=LOGS)
-        stubs = {"resources": program(own, (b".rsrc", other)),
-                 "end of a section": program((b".text", marks(section=size).ljust(0x1000, b"\0"), other)),
-                 "after the program": program(own) + other.ljust(512, b"\0")}
+        stubs = {"resources": standard(own, rsrc=other),
+                 "end of a section": program((b".text", own.ljust(0x1000, b"\0"), other),
+                                             *((name, b"") for name in NAMES[1:])),
+                 "after the program": standard(own) + other.ljust(512, b"\0")}
         for place, stub in stubs.items():
             with self.subTest(place):
                 self.assertEqual(self.run_tool(installer(bytes(block), "lzma", stub))[::2], (0, ""))
-        status, out, err = self.run_tool(installer(bytes(block), "lzma", program(own, magic=0x20B)))
+        status, out, err = self.run_tool(installer(bytes(block), "lzma", program((b".text", own), magic=0x20B)))
         self.assertEqual((status, out), (2, ""))
         self.assertIn("of a 64-bit build", err)
 
@@ -506,7 +521,7 @@ class Output(ToolCase):
         # LogText "a.txt", two of LockWindow and an opcode without a name.
         block = header([(63, 0, "a.txt"), (68, 0), (68, 1), (71,), (RET,)])
         # The official builds have their code in .text and texts in the other two.
-        logs = program((b".text", METHOD_MARKS["lzma"]), (b".rdata", marks()), (b".data", LOGS))
+        logs = standard(METHOD_MARKS["lzma"], marks(), LOGS)
         for stub, expected in ((logs, {"LogText": 1, "LockWindow": 2, "op70": 1, "Return": 1}),
                                (code(), {"SectionSet": 1, "FileWriteUTF16": 2, "op71": 1, "Return": 1})):
             with self.subTest(expected=expected):
@@ -1299,7 +1314,7 @@ class OfficialBuilds(ToolCase):
         # installer only looks for its first header at multiples of 512.
         fixtures = self.readable()
         decoy, real = self.unpack(fixtures["3.13-stored"]), self.unpack(fixtures["3.13-zlib"])
-        stub = program((b".text", marks("deflate", section=2072)), (b".rsrc", bytes(4) + decoy))
+        stub = standard(marks("deflate", section=2072), rsrc=bytes(4) + decoy)
         code, out, err = self.run_tool(stub + real)
         self.assertEqual(code, 0, err)
         self.assertEqual(out, self.run_tool(real)[1])

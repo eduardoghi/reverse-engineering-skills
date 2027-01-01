@@ -80,24 +80,31 @@ fn code(solid: bool) -> Vec<u8> {
         .into_iter()
         .chain(texts.flat_map(|text| text.encode_utf16()));
     let marks: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
-    // The headers of a program with a single section, as a compiler lays them out, and the section after them.
-    let mut code = vec![0; 0x400];
+    // The headers of a program laid out as the NSIS compiler writes it, with the marks in its .text.
+    let mut code = vec![0; 0x600];
     let mut put = |at: usize, value: &[u8]| code[at..at + value.len()].copy_from_slice(value);
     put(0, b"MZ");
     put(0x3c, &[64]);
-    put(64, b"PE\0\0\x4c\x01\x01\0");
+    put(64, b"PE\0\0\x4c\x01\x05\0");
     // The size of the optional header, the characteristics and the number of a program of 32 bits.
     put(84, &[0xe0, 0, 2, 0, 0x0b, 1]);
-    // The alignments in memory and in the file, and the number of directories.
+    // The alignments in memory and in the file.
     put(120, &0x1000u32.to_le_bytes());
     put(124, &0x200u32.to_le_bytes());
-    put(180, &[16]);
-    put(312, b".text\0\0\0");
+    let names: [&[u8]; 5] = [b".text", b".rdata", b".data", b".ndata", b".rsrc"];
+    for (index, name) in (0u32..).zip(names) {
+        let at = 312 + 40 * index as usize;
+        put(at, name);
+        // The size in memory, the address and the flags. Only the first section runs, and it alone has data.
+        put(at + 8, &1u32.to_le_bytes());
+        put(at + 12, &(0x1000 * (index + 1)).to_le_bytes());
+        put(at + 36, &0x4000_0040u32.to_le_bytes());
+    }
     put(320, &(marks.len() as u32).to_le_bytes());
-    put(324, &0x1000u32.to_le_bytes());
     put(328, &0x200u32.to_le_bytes());
-    put(332, &0x200u32.to_le_bytes());
-    put(0x200, &marks);
+    put(332, &0x400u32.to_le_bytes());
+    put(348, &0x6000_0020u32.to_le_bytes());
+    put(0x400, &marks);
     code
 }
 
@@ -264,7 +271,7 @@ fn code_past_what_is_looked_at_is_refused() {
         .position(|name| name == b".text\0\0\0")
         .unwrap();
     let length = u32::from_le_bytes(far[at + 16..at + 20].try_into().unwrap()) as usize;
-    let marks = far[0x200..0x200 + length].to_vec();
+    let marks = far[0x400..0x400 + length].to_vec();
     for (end, status) in [(limit, Some(0)), (limit + 0x200, Some(2))] {
         let mut moved = far.clone();
         let from = end - length;

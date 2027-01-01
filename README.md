@@ -103,6 +103,8 @@ and game files. New skills get added as they're needed.
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
   It is written in Rust, as a crate in `src/nsis-script`, and a version in Python runs where there is no executable,
   as described under Setup.
+  It takes the code of the installer to be the one of an official build, and comparing the two is a separate step,
+  which the `installer-triage` skill describes.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
   archives through HSP 3.6 without running them. It lists archive entries (`list`), shows DLL imports,
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
