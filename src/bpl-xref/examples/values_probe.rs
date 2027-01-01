@@ -89,6 +89,9 @@ fn cause_name(cause: DegradeCause) -> String {
         DegradeCause::FrameLinkedByCall => "frame-linked-by-call".into(),
         DegradeCause::StackConflict => "stack-conflict".into(),
         DegradeCause::ReturnsElsewhere => "returns-elsewhere".into(),
+        DegradeCause::ReturnKept => "return-kept".into(),
+        DegradeCause::FrameLost => "frame-lost".into(),
+        DegradeCause::CalledByRegister => "called-by-register".into(),
         DegradeCause::HandlerReplaced(_) => "handler-replaced".into(),
     }
 }

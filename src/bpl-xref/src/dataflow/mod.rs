@@ -73,6 +73,7 @@ mod records;
 mod shown;
 mod solve;
 mod state;
+mod strays;
 mod transfer;
 
 #[cfg(test)]
@@ -114,7 +115,7 @@ use crate::cfg::{
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
-use crate::x86::Instruction;
+use crate::x86::{Instruction, OperandKind};
 use crate::{PeView, Rva, Va};
 use domain::Arena;
 #[cfg(test)]
@@ -174,7 +175,8 @@ pub enum DegradeCause {
     FrameOrphans,
     /// A routine that the function calls returns with an exception frame that
     /// it links, or no flow shows that it does not, so the handler of that
-    /// frame may come back into the function.
+    /// frame may come back into the function. Or the dataflow refuses that
+    /// routine for one of the four causes below.
     FrameLinkedByCall,
     /// The flow holds a trap, whose successor is not modeled.
     Traps,
@@ -189,6 +191,16 @@ pub enum DegradeCause {
     /// function calls receives an address below its stack pointer and may
     /// change where it returns.
     ReturnsElsewhere,
+    /// The function puts the address that it returns to out of its stack, or calls a routine that
+    /// does, so other code may go there again.
+    ReturnKept,
+    /// The function makes an address of its frame by a calculation that is no sum, or takes one
+    /// back from a variable, so its writes may reach any place of its stack.
+    FrameLost,
+    /// The function calls a routine by an address that it put in a register, and that routine was
+    /// not read. The dataflow itself tells it apart ([`Whole::calls_known`]), since what the
+    /// registers have at that call is still known.
+    CalledByRegister,
     /// The function writes another handler over the one of an exception record that it linked, so a
     /// handler runs without an edge. The address of the write rests on these hypotheses.
     HandlerReplaced(HypothesisSet),
@@ -384,6 +396,13 @@ pub enum PointError {
     Cfg(CfgError),
 }
 
+/// What a function does that the values at its points do not say.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Whole {
+    /// It calls by a register that has a known address, and nobody read that routine.
+    pub calls_known: bool,
+}
+
 impl Solution {
     pub fn key(&self) -> FlowKey {
         self.key
@@ -416,6 +435,13 @@ impl Solution {
     /// hypothesis `Returns` is not among them.
     pub fn hypotheses(&self) -> HypothesisSet {
         self.hypotheses
+    }
+
+    /// What the function does that no value of it says.
+    pub(crate) fn whole(&self) -> Whole {
+        Whole {
+            calls_known: self.metrics.stack.strays.calls_known(),
+        }
     }
 
     pub fn metrics(&self) -> &DataflowMetrics {
@@ -685,9 +711,9 @@ fn program_bytes(flow: &Flow, instructions: u64) -> u64 {
         .saturating_mul((size_of::<Op>() + size_of::<u32>()) as u64)
         .saturating_add(blocks.saturating_mul(size_of::<Block>() as u64))
         .saturating_add(edges.saturating_mul(size_of::<Succ>() as u64))
-        .saturating_add(
-            calls.saturating_mul((size_of::<CallSummary>() + size_of::<solve::Pointed>()) as u64),
-        )
+        .saturating_add(calls.saturating_mul(
+            (size_of::<CallSummary>() + size_of::<solve::Pointed>() + size_of::<Gpr>()) as u64,
+        ))
 }
 
 /// What the building of the program of `flow` is charged besides the decoding.
@@ -780,6 +806,7 @@ fn program(
         writes: Vec::new(),
         first_dwords: FirstDwords::default(),
         changes: solve::Changes::new(),
+        by: vec![transfer::NO_REG; flow.calls.len()],
     };
     program
         .summaries
@@ -794,6 +821,7 @@ fn program(
         let (sites, summaries) = (&mut program.sites, &program.summaries);
         let writes = &program.writes;
         first_dwords.enter();
+        let by = &mut program.by;
         let walk =
             meter
                 .budget
@@ -804,6 +832,11 @@ fn program(
                     });
                     first_dwords.note(ops.len() as u32, &op, summaries, writes);
                     first_dwords.note_test(ops.len() as u32, &op, instruction);
+                    if let Op::Call { summary } = op
+                        && let Some(by) = by.get_mut(summary as usize)
+                    {
+                        *by = called_by(instruction);
+                    }
                     ops.push(op);
                     sites.push(site_of(base, instruction.address));
                     Visit::Continue
@@ -970,8 +1003,9 @@ pub struct KeptAtReturns {
     /// return address where the call left it, `None` when ESP may be
     /// elsewhere.
     pub stack: Option<HypothesisSet>,
-    /// A return finds a known address that is not the one of the caller, and
-    /// the other fields say nothing.
+    /// A return finds an address that is not the one of the caller, or the
+    /// body does something else that may change what its caller has
+    /// (`strays`), and the other fields say nothing.
     pub elsewhere: bool,
     /// What every reached return has in EAX, when it is what the function received there, under any
     /// hypothesis, or one number.
@@ -1027,6 +1061,9 @@ pub(crate) fn given_at_returns(
         DataflowOptions::default(),
         &mut Unobserved,
         |budget, program, solution, _| {
+            if solution.whole().calls_known {
+                return Ok(KeptAtReturns::ELSEWHERE);
+            }
             returns_kept(
                 budget,
                 program,
@@ -1082,6 +1119,9 @@ pub(crate) fn kept_at_returns(
         },
         &mut Unobserved,
         |budget, program, solution, _| {
+            if solution.whole().calls_known {
+                return Ok(KeptAtReturns::ELSEWHERE);
+            }
             returns_kept(
                 budget,
                 program,
@@ -1104,6 +1144,8 @@ pub(crate) fn kept_at_returns(
                 cause:
                     cause @ (DegradeCause::StackConflict
                     | DegradeCause::ReturnsElsewhere
+                    | DegradeCause::ReturnKept
+                    | DegradeCause::FrameLost
                     | DegradeCause::HandlerReplaced(_)),
                 ..
             },
@@ -1130,6 +1172,20 @@ impl CallEffects for Removing<'_> {
             ..ConservativeEffects::SUMMARY
         }
     }
+}
+
+impl KeptAtReturns {
+    /// Of a body that may change what its caller has.
+    const ELSEWHERE: Self = Self {
+        reached: 0,
+        kept: [None; 4],
+        lost: 0,
+        left: Left::NOTHING,
+        stack: None,
+        elsewhere: true,
+        gives_eax: GivesBack::Unknown,
+        switches: false,
+    };
 }
 
 /// [`kept_at_returns`] of the exact `flow` on `program`, which an exact
@@ -1162,10 +1218,11 @@ pub(crate) fn kept_in_program(
 
 /// [`kept_at_returns`] of a flow that `cause` refuses once it is solved.
 fn nothing_kept(cause: DegradeCause) -> Option<KeptAtReturns> {
-    (cause == DegradeCause::ReturnsElsewhere).then(|| KeptAtReturns {
-        elsewhere: true,
-        ..KeptAtReturns::default()
-    })
+    let strays = matches!(
+        cause,
+        DegradeCause::ReturnsElsewhere | DegradeCause::ReturnKept | DegradeCause::FrameLost
+    );
+    strays.then_some(KeptAtReturns::ELSEWHERE)
 }
 
 /// The registers that every reached normal return of `program` gives back,
@@ -1746,7 +1803,31 @@ fn solve_whole(
         solved.fixpoint = solve::solve(program, order, meter, sets)?;
         solved.stack = solve::check_stack(program, &solved.fixpoint, meter)?;
     }
+    if solved.stack.conflict().is_none() && solved.stack.strays.may_take_back() {
+        solved.stack.strays = strays::with_variables(
+            shown::Code {
+                program,
+                fixpoint: &solved.fixpoint,
+                sets,
+            },
+            solved.stack.strays,
+            meter,
+        )?;
+    }
     Ok(solved)
+}
+
+/// The register that the call of `instruction` goes by, `NO_REG` for one that goes by no register.
+fn called_by(instruction: &Instruction) -> Gpr {
+    match instruction.operands() {
+        [operand] => match operand.kind {
+            OperandKind::Register(register) => {
+                crate::semantics::ops::gpr(register).unwrap_or(transfer::NO_REG)
+            }
+            _ => transfer::NO_REG,
+        },
+        _ => transfer::NO_REG,
+    }
 }
 
 /// Properties of the fixed point of one flow, checked on the real flow.

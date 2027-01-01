@@ -48,7 +48,7 @@ use crate::claim::{
 };
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
-use crate::dataflow::DefinitionStats;
+use crate::dataflow::{DefinitionStats, DegradeCause};
 use crate::locate::{
     Again, Exhaustion, ExportNeighbors, LEFT_OUT_WORK, Locator, LocatorTables, Place, Symbol,
 };
@@ -1525,10 +1525,14 @@ impl<'a, 'p> Analysis<'a, 'p> {
             {
                 stop = refusal.err();
             }
+            let list = refusal.and_then(|()| match buffers.trace.whole().calls_known {
+                true => Err(values::Refusal::Degraded(DegradeCause::CalledByRegister)),
+                false => Ok(&buffers.trace),
+            });
             let traced = Traced {
                 function: queries[0].function,
                 queries,
-                list: refusal.map(|()| &buffers.trace),
+                list,
             };
             reader.read(traced, cfg.parent_mut())?;
         }

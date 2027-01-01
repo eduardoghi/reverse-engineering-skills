@@ -14,7 +14,7 @@ use crate::abi::Target;
 use crate::cfg::search_work;
 use crate::dataflow::{
     DefSite, DegradeCause, HypothesisSet, Origin, Pointed, Reached, Reaching, Reader, TableSource,
-    Written,
+    Whole, Written,
 };
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -48,6 +48,7 @@ pub struct Trace {
     function: Va,
     asked: Vec<std::result::Result<AskedValue, Refusal>>,
     given: Vec<Pointed>,
+    whole: Whole,
     /// By the definition, in order, with only the loads that have some.
     changers: Vec<(DefSite, Pointed)>,
     /// In order and without repetition.
@@ -103,6 +104,7 @@ impl Trace {
             function: Va(0),
             asked: Vec::new(),
             given: Vec::new(),
+            whole: Whole::default(),
             changers: Vec::new(),
             origins: Vec::new(),
             written: Vec::new(),
@@ -119,6 +121,7 @@ impl Trace {
         &mut self,
         function: Va,
         given: &[Pointed],
+        whole: Whole,
         changers: &mut Vec<(DefSite, Pointed)>,
         asked: impl ExactSizeIterator<Item = std::result::Result<AskedValue, Refusal>>,
         origins: &mut Vec<(DefSite, Origin)>,
@@ -129,6 +132,7 @@ impl Trace {
         budget.sort(changers.len())?;
         budget.work(asked.len() as u64)?;
         self.function = function;
+        self.whole = whole;
         self.asked.clear();
         super::grow(budget, &mut self.asked, asked.len())?;
         self.asked.extend(asked);
@@ -163,6 +167,7 @@ impl Trace {
         trace.refill(
             function,
             &[],
+            Whole::default(),
             &mut Vec::new(),
             asked.into_iter().map(Ok),
             &mut origins,
@@ -218,6 +223,11 @@ impl Trace {
 
     pub fn function(&self) -> Va {
         self.function
+    }
+
+    /// What the function does that no definition says.
+    pub(crate) fn whole(&self) -> Whole {
+        self.whole
     }
 
     /// The registers asked, in the order of the questions.

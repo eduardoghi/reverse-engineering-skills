@@ -1095,44 +1095,46 @@ and may not return.
   the stack for its caller, as `StackAlloc` of the `Grids` unit does. A body whose `ret N` do not
   agree, or that makes no call and leaves ESP at two known places, gives no count either, and
   nothing is supposed of where the caller writes by the stack after it. One that leaves ESP at
-  another known place, or whose `ret` finds a known address that is not the one of the call
-  (`ReturnStack::Elsewhere`), contradicts the table and the name too. The body proves `NoReturn`
-  only when it has no `ret`, tail, unresolved call or other exit. A callee-saved register it writes
-  while it cannot give the entry value back (no load or `pop` writes it, or nothing in the body
-  reads it) is destroyed. The body may write it on some paths only, so its old value stays possible
-  after the call. A read and a reload prove no restore. In a body that makes no call, a register
-  that it writes is destroyed too when some `ret` is not shown to have its entry value, since
-  nothing but the body may have given it back. One that they have only under `NoAlias` stays under
-  the convention. So is the one that a body saves in a variable and loads again, which is not
-  followed. In a body that makes calls, a register is destroyed when some `ret` that it reaches has
-  another value there. That is a number, what the body received elsewhere, what it loads from out
-  of its frame, the result of a routine or a calculation. Such a value denies nothing when it rests
-  on a hypothesis, as a load after a call does, but for the result of a routine, nor when it may
-  come from the frame, where a routine that the body calls may have left the saved one. The
-  register stays under the convention then. The dataflow of the body, every call of it under
-  `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds the entry
-  value, restored from the stack or from another register, with no hypothesis but `PrivateFrame`
-  (`BodyProven`) or also with the convention for its calls (`BodyProvenUnderAbi`).
-  `CallSummary::proof` has `PrivateFrame` when some register of the body rests on it, and then
-  every one that the call keeps lists it. Any other hypothesis, such as `NoAlias`, proves nothing,
-  and a save that crosses a call is proven only when the returns of the routine called tell what
-  they remove. A body whose `ret` are not shown to find ESP where the call left it, and whose calls
-  do not explain it, may leave by another stack, as the switch of a fiber does. It proves none of
-  the four kept. A body that calls nothing, moves ESP by a value that its instructions do not tell
-  and returns by a stack that nobody can tell, or by a known place that is not the one of the call,
-  gives back none of the registers that it writes, so they are destroyed. A `mov esp, ebp` or a
-  `leave` moves ESP by a value unless EBP is there an address of the stack of the call, which the
-  received EBP and a word taken from the stack may not be. That takes too the ones of a routine
-  that aligns the stack or reserves a block by a value and restores ESP from memory. One that makes
-  calls, has an `enter` or moves ESP only by amounts that its instructions tell, as in a loop,
-  destroys only the ones that it writes and does not read, since what it saved may come back when
-  the other side switches again. A body that writes none of the four, nor memory but by a `push`,
-  nor ESP but by its calls and returns, and has no exception handler keeps them without the
-  dataflow, under the convention when it makes calls. This dataflow has the ceilings of a flow of
-  its own, apart from those of the analysis of the function, so a function whose body needs it may
-  pay both. A body with an instruction that gives the control to other code (Local dataflow) proves
-  no register kept. A quota that stops it refuses the whole body, the bytes removed included, and
-  the callers take the default effect with that quota as its cause.
+  another known place, whose `ret` finds a known address that is not the one of the call, or that
+  does with its stack or its return address what the dataflow does not follow
+  (`ReturnStack::Elsewhere`, [Local dataflow](#local-dataflow)), contradicts the table and the name
+  too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or other exit. A
+  callee-saved register it writes while it cannot give the entry value back (no load or `pop`
+  writes it, or nothing in the body reads it) is destroyed. The body may write it on some paths
+  only, so its old value stays possible after the call. A read and a reload prove no restore. In a
+  body that makes no call, a register that it writes is destroyed too when some `ret` is not shown
+  to have its entry value, since nothing but the body may have given it back. One that they have
+  only under `NoAlias` stays under the convention. So is the one that a body saves in a variable
+  and loads again, which is not followed. In a body that makes calls, a register is destroyed when
+  some `ret` that it reaches has another value there. That is a number, what the body received
+  elsewhere, what it loads from out of its frame, the result of a routine or a calculation. Such a
+  value denies nothing when it rests on a hypothesis, as a load after a call does, but for the
+  result of a routine, nor when it may come from the frame, where a routine that the body calls may
+  have left the saved one. The register stays under the convention then. The dataflow of the body,
+  every call of it under `ConservativeEffects`, proves a register kept when every normal `ret` it
+  reaches holds the entry value, restored from the stack or from another register, with no
+  hypothesis but `PrivateFrame` (`BodyProven`) or also with the convention for its calls
+  (`BodyProvenUnderAbi`). `CallSummary::proof` has `PrivateFrame` when some register of the body
+  rests on it, and then every one that the call keeps lists it. Any other hypothesis, such as
+  `NoAlias`, proves nothing, and a save that crosses a call is proven only when the returns of the
+  routine called tell what they remove. A body whose `ret` are not shown to find ESP where the call
+  left it, and whose calls do not explain it, may leave by another stack, as the switch of a fiber
+  does. It proves none of the four kept. A body that calls nothing, moves ESP by a value that its
+  instructions do not tell and returns by a stack that nobody can tell, or by a known place that is
+  not the one of the call, gives back none of the registers that it writes, so they are destroyed.
+  A `mov esp, ebp` or a `leave` moves ESP by a value unless EBP is there an address of the stack of
+  the call, which the received EBP and a word taken from the stack may not be. That takes too the
+  ones of a routine that aligns the stack or reserves a block by a value and restores ESP from
+  memory. One that makes calls, has an `enter` or moves ESP only by amounts that its instructions
+  tell, as in a loop, destroys only the ones that it writes and does not read, since what it saved
+  may come back when the other side switches again. A body that writes none of the four, nor memory
+  but by a `push`, nor ESP but by its calls and returns, and that has no exception handler and no
+  call through a register or through memory keeps them without the dataflow, under the convention
+  when it makes calls. This dataflow has the ceilings of a flow of its own, apart from those of the
+  analysis of the function, so a function whose body needs it may pay both. A body with an
+  instruction that gives the control to other code (Local dataflow) proves no register kept. A
+  quota that stops it refuses the whole body, the bytes removed included, and the callers take the
+  default effect with that quota as its cause.
 - A body that uses the EBP it receives works in the frame of its caller
   (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
   A use is the received value in an address, a copy, a store or a result that depends on it, on
@@ -2704,21 +2706,22 @@ list is closed only when all of these hold.
   it, as from its padding or from the middle of the instruction before it (`entered-before`). The
   second search below looks for who goes farther back, and `indexed-owners` speaks of any other.
 - Neither the function nor a caller has a call through a register, or a place of its frame by EBP,
-  that has the address of the function on every way by the code alone (`called-by-register`), as one
-  that the code computes. An address past its start counts too, and so does one past the start of a
-  caller from which the edges of the flow lead to the branch. A call through a place of the stack by
-  ESP leaves the list open whatever is there, since that often rests on what a routine called before
-  gives back. A value that the code puts in memory and takes back, or calls through, before the next
-  call is the same whatever the register of that place has, so it is followed to the register that
-  had it. A value that is known only because a routine called before keeps the register is left to
-  `known-addresses`, and so is a place that another write may have changed. The callers of a caller
-  are only read when the class comes from there. Then their calls count for every list on the way
-  (`Analysis::calls_near`), and for no list that the class does not come through. A session reads
-  each function once for all the lists. For one list, the registers are read in functions with up to
-  4,096 instructions in all, in the order of their addresses. When one is left past that and no
-  other opens the list, the list is refused by its quota of instructions, as when any other quota
-  ends. The answer of `vcall` is then the one without the callers, and the run says so and ends with
-  2.
+  that has the address of the function on every way by the code alone (`called-by-register`), as
+  one that the code computes. An address past its start counts too, and so does one past the start
+  of a caller from which the edges of the flow lead to the branch. A call through a place of the
+  stack by ESP leaves the list open whatever is there, since that often rests on what a routine
+  called before gives back. So does one of a function whose values are not stated for what it does
+  with its stack ([Local dataflow](#local-dataflow)). A value that the code puts in memory and
+  takes back, or calls through, before the next call is the same whatever the register of that
+  place has, so it is followed to the register that had it. A value that is known only because a
+  routine called before keeps the register is left to `known-addresses`, and so is a place that
+  another write may have changed. The callers of a caller are only read when the class comes from
+  there. Then their calls count for every list on the way (`Analysis::calls_near`), and for no list
+  that the class does not come through. A session reads each function once for all the lists. For
+  one list, the registers are read in functions with up to 4,096 instructions in all, in the order
+  of their addresses. When one is left past that and no other opens the list, the list is refused
+  by its quota of instructions, as when any other quota ends. The answer of `vcall` is then the one
+  without the callers, and the run says so and ends with 2.
 
 A second search asks what the first one left open (`Analysis::add_shown`), which is whether
 something that runs gets to a branch that is not certain yet, and whether something that runs gets to
@@ -3693,67 +3696,83 @@ A solution does not list what every one supposes, that a function is entered onl
 where its flow shows, and that every normal `ret` goes to the instruction after the call. The answers
 of `vcall` name it `known-addresses` ([Callers](#callers)).
 
-Each value lists the hypotheses it used, from the `CallEffects` of each call
-(the convention, a proof by the body under the convention, or a measure of
-the RTL), `NoAlias`, `EbpHandler` and `PrivateFrame`. The convention (`AbiAssumed`) also supposes
-that a callee leaves the stack arguments it does not remove as they were.
-`Solution::hypotheses` unites the sets over every point. A value made
-unknown keeps its hypotheses and takes those of the
-operands that made it so, so every transfer is monotone with the hypotheses
-compared as sets. A call that may not return adds none; it marks the points
-reached only if it returns, whose reach depends on `Returns`. A handler is
-reached only after the instruction that opens its frame, so a call before it
-marks the handler too. The result is
-`Exact` only for
-a flow that every claim may use (`claim::flow_doubt`), built with exception
-frames and jump tables, without frame orphans, traps or a jump or return to
-another code segment, and whose final states agree on the stack pointer and have no return that finds a known address
-other than the one that the function received (`ReturnsElsewhere`), nor a call that gives in a
-register other than EBP an address below ESP, where the routine called has the address of its return and may
-write over it (the same cause). One that `dataflow/shown.rs` follows to there counts when the body of
-the routine uses that register; a weak flow
-is `Degraded` with its cause,
-and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
-rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,
-and does not list it. One orphan does not stop the
-analysis that the value queries run, the `pop fs:[0]` of a class constructor
-that unlinks the frame of `ClassCreate`. The call that links it at the start of
-the constructor and the `pop` at its end are found in the form that the compilers give them
-(`abi/constructor.rs`), and the solution then supposes `constructor-frame`, that both are of
-one frame (`Solution::program`, `Supposition::ConstructorFrame`), so that every handler of the
-constructor is one that its code shows. That makes the function as sure as one whose
-flow has no orphan. The call of `ClassCreate` leaves ESP and
-every position unknown and turns the escape on, since the chain of frames has
-the address of the frame. The work is charged to the
-session before it runs and is bounded per analysis of a flow, both phases together, by
-`72 * instructions + 4096` units, and the entry states, the positions and the
-sets by `96 * instructions + 4096` bytes, both reported as
-`CfgResource::Dataflow`. Besides their current buffers the sets count the table
-that the last growth of their index left behind, which also covers the buffer
-that the last growth of their list left. The states and the sets are compared with
-the ceiling after each visit of a block, also one that changes no successor, and
-after each change of an entry state. Each operation pays its weight, and each search, walk,
-copy or shift of the positions pays before it runs a bound on its work that the transfer computes in
-constant time, one unit per key or listed position, as does the copy of the entry state of a
-block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
-span, turn the search of a key into one read. The flow builds them at once for a span of at
-most 1024 offsets and, up to 4096, once the searches made without them cost what building
-them costs, and their bytes count toward the memory ceiling. So does the list of the
-offsets that the first phase finds, with the memory of its sort.
-`examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
-measures the steps, the work and the memory per instruction of every flow,
-counts per exact flow the points with an unknown ESP, the accesses through a
-frame address that no position follows, the values that rest on the
-convention and the losses of the abstraction at loop heads
-(`dataflow::Census`), and checks the fixed point against other visit orders
-and less precise inputs with `dataflow::audit`, whose work is charged to the
-session like the analysis but without the ceilings of the flow. With the effects of `abi` it
-also counts the preservation of every call of an exact flow and, for the registers that a row
-of the table measured kept, whether the body proves them kept too, and how many targets with
-an applied row have no facts of their body, a quota among the refusals (`EffectStats`). A solution
-of a degraded flow is a
-diagnostic, and it and its views say so (`Solution::is_exact`,
-`StateView::is_fact`).
+Each value lists the hypotheses it used, from the `CallEffects` of each call (the convention, a
+proof by the body under the convention, or a measure of the RTL), `NoAlias`, `EbpHandler` and
+`PrivateFrame`. The convention (`AbiAssumed`) also supposes that a callee leaves the stack
+arguments it does not remove as they were. `Solution::hypotheses` unites the sets over every point.
+A value made unknown keeps its hypotheses and takes those of the operands that made it so, so every
+transfer is monotone with the hypotheses compared as sets. A call that may not return adds none; it
+marks the points reached only if it returns, whose reach depends on `Returns`. A handler is reached
+only after the instruction that opens its frame, so a call before it marks the handler too. The
+result is `Exact` only for a flow that every claim may use (`claim::flow_doubt`), built with
+exception frames and jump tables, without frame orphans, traps or a jump or return to another code
+segment, and whose final states agree on the stack pointer and have no return that finds a known
+address other than the one that the function received (`ReturnsElsewhere`), nor a call that gives
+in a register other than EBP an address below ESP, where the routine called has the address of its
+return and may write over it (the same cause). One that `dataflow/shown.rs` follows to there counts
+when the body of the routine uses that register, and that does with its stack or its return address
+nothing of the list below; a weak flow is `Degraded` with its cause, and a quota gives `Incomplete`
+with no state. A refusal by `StackConflict` may rest on `EbpHandler`, as when a handler restores
+ESP from its frame pointer, and does not list it. One orphan does not stop the analysis that the
+value queries run, the `pop fs:[0]` of a class constructor that unlinks the frame of `ClassCreate`.
+The call that links it at the start of the constructor and the `pop` at its end are found in the
+form that the compilers give them (`abi/constructor.rs`), and the solution then supposes
+`constructor-frame`, that both are of one frame (`Solution::program`,
+`Supposition::ConstructorFrame`), so that every handler of the constructor is one that its code
+shows. That makes the function as sure as one whose flow has no orphan. The call of `ClassCreate`
+leaves ESP and every position unknown and turns the escape on, since the chain of frames has the
+address of the frame. The work is charged to the session before it runs and is bounded per analysis
+of a flow, both phases together, by `72 * instructions + 4096` units, and the entry states, the
+positions and the sets by `96 * instructions + 4096` bytes, both reported as
+`CfgResource::Dataflow`. Besides their current buffers the sets count the table that the last
+growth of their index left behind, which also covers the buffer that the last growth of their list
+left. The states and the sets are compared with the ceiling after each visit of a block, also one
+that changes no successor, and after each change of an entry state. Each operation pays its weight,
+and each search, walk, copy or shift of the positions pays before it runs a bound on its work that
+the transfer computes in constant time, one unit per key or listed position, as does the copy of
+the entry state of a block. The ranks of the offsets among the keys, a table of one byte per offset
+that the keys span, turn the search of a key into one read. The flow builds them at once for a span
+of at most 1024 offsets and, up to 4096, once the searches made without them cost what building
+them costs, and their bytes count toward the memory ceiling. So does the list of the offsets that
+the first phase finds, with the memory of its sort. `examples/dataflow_probe.rs FILE LABEL
+[SAMPLE]` measures the steps, the work and the memory per instruction of every flow, counts per
+exact flow the points with an unknown ESP, the accesses through a frame address that no position
+follows, the values that rest on the convention and the losses of the abstraction at loop heads
+(`dataflow::Census`), and checks the fixed point against other visit orders and less precise inputs
+with `dataflow::audit`, whose work is charged to the session like the analysis but without the
+ceilings of the flow. With the effects of `abi` it also counts the preservation of every call of an
+exact flow and, for the registers that a row of the table measured kept, whether the body proves
+them kept too, and how many targets with an applied row have no facts of their body, a quota among
+the refusals (`EffectStats`). A solution of a degraded flow is a diagnostic, and it and its views
+say so (`Solution::is_exact`, `StateView::is_fact`).
+
+The dataflow follows an address of the frame while the function gets it from ESP by sums, and a
+return address while it stays where the call put it. It states nothing of a function that does one
+of the following, nor of one that calls a routine that does (`dataflow/strays.rs`):
+
+- write something else over its return address and then return by what is not known to be the
+  received one (`ReturnsElsewhere`). One that puts the received one back is followed, unless it
+  calls something in between;
+- put its return address out of its stack, where other code may take it (`ReturnKept`);
+- calculate with an address of its frame by what is no sum, as `and`, `or`, `xor`, `neg`, `not`, a
+  shift, a doubling or `imul`, take that address from another number or compare it by `cmp` or
+  `test` (`FrameLost`). A shift and an `add` of a register to itself count for any value that may
+  be such an address, as the one that a loop builds bit by bit. `inc` and `dec` are sums, the
+  distance between two addresses is a number, and what an instruction does to ESP itself does not
+  count, as in `and esp, -8`. An address that the calculation takes from memory is not seen;
+- write through what it loaded from a variable where it puts an address of its frame (`FrameLost`).
+  Only a variable told by its address in the instruction that loads it is seen;
+- call a routine by a constant that it puts in a register (`CalledByRegister`), since no summary of
+  that routine is used. Only `vcall` refuses the function for it, and what a function that does it
+  passes to another one has no name. The other values are stated, since the list of the callers of
+  the routine needs the ones before the call ([Callers](#callers)).
+
+Whether an execution makes a wrong answer of it is not asked, so honest functions are refused too.
+The known ones are a check of the stack that mixes a cookie with EBP, as `/GS` of the Microsoft
+compiler does with `xor eax, ebp`, and a comparison of an address of the frame, as in a loop that
+goes down page by page. A routine that a called one calls is not looked at, and neither is what one
+does that makes no call through a register or through memory, writes in memory only by a `push` and
+changes no register that a call keeps.
 
 The flow does not show the handler of every frame. It may be exhaustive without one
 ([States](#states)), and then what the dataflow says of the function may be false for an
@@ -3771,39 +3790,37 @@ execution that comes back from that handler. The frames are these:
 - one that a called routine opens, unless the function unlinks it outside of the recognized
   frames. In the code of the Microsoft compiler another called routine unlinks it.
 
-The value queries refuse a function that calls a routine that returns with an
-exception frame that it links, whatever the flow of the function says of it, since the
-handler of that frame may come back into the
-function by a path that its flow does not have (`DegradeCause::FrameLinkedByCall`). The
-Microsoft compiler links its frames so, and the RTL of Delphi does at the start of a
-program and of a library. The routine is a local callee of a direct call whose flow has
-frame orphans and that leaves on some way with more links than unlinks
-(`abi/linked_frame.rs`). A write through `fs` may link, unless it stays away from the head
-of the chain, the four bytes at 0, at a fixed address, or it puts back there a link that a
-frame saved. A link is put back as a whole dword, by a `pop` or by a `mov` of a constant or
-of a register. That register has what every way to the write has read from memory, or made
-a constant, and since then it has not been computed nor used as the address of a write, for
-a saved link is no address to write at. ESP and EBP are taken to hold addresses of the
-stack, and what is read at the head of the chain while a frame of the routine may be linked
-is that frame. The address is 0 as it is written or by a base register that holds zero, and
-with any other register it is not known. Each link put back takes out the frame linked
-last. A constant takes one out too, and after one that is written while a frame is linked,
-what is put back may link a frame again. A routine that links more than three frames at a
-time, or whose flow does not know where a finally body goes on, is taken to return linked.
-The call of `ClassCreate` that the frame of a constructor explains does not count. A flow
-that a quota or a limit of its own cut does not show that the routine links nothing, so it
+The value queries refuse a function that calls a routine that returns with an exception frame that
+it links, or one that the list above refuses, whatever the flow of the function says of it, since
+the handler of that frame may come back into the function by a path that its flow does not have
+(`DegradeCause::FrameLinkedByCall`). The Microsoft compiler links its frames so, and the RTL of
+Delphi does at the start of a program and of a library. The routine is a local callee of a direct
+call whose flow has frame orphans and that leaves on some way with more links than unlinks
+(`abi/linked_frame.rs`). A write through `fs` may link, unless it stays away from the head of the
+chain, the four bytes at 0, at a fixed address, or it puts back there a link that a frame saved. A
+link is put back as a whole dword, by a `pop` or by a `mov` of a constant or of a register. That
+register has what every way to the write has read from memory, or made a constant, and since then
+it has not been computed nor used as the address of a write, for a saved link is no address to
+write at. ESP and EBP are taken to hold addresses of the stack, and what is read at the head of the
+chain while a frame of the routine may be linked is that frame. The address is 0 as it is written
+or by a base register that holds zero, and with any other register it is not known. Each link put
+back takes out the frame linked last. A constant takes one out too, and after one that is written
+while a frame is linked, what is put back may link a frame again. A routine that links more than
+three frames at a time, or whose flow does not know where a finally body goes on, is taken to
+return linked. The call of `ClassCreate` that the frame of a constructor explains does not count. A
+flow that a quota or a limit of its own cut does not show that the routine links nothing, so it
 leaves the answer incomplete with that quota or limit. What no flow shows may link too. So a
-routine whose flow has an interrupt, a trap or a far jump or return is taken to return linked,
-and a direct call that does not go to code of the image, as one to its data, past its end or by a
-far pointer, refuses the function that makes it. A routine whose `ret` finds a known address
-other than the one of the call, as after `add dword [esp], 5`, goes to another place of the
-function, and is taken to return linked too. That is seen only in a routine that makes no call,
-leaves only by `ret` and has no instruction of unknown effects, as `in` or `enter`, and only when
-it writes a known address over the one of the call, or adds a constant of a byte to that whole
-dword or takes one from it. Even then it may go unseen, as after `pushad`, an `and esp` or a write
-through a copy of ESP. After any other change the `ret` is taken to go back to the call, as after
-an `adc`, a write of one byte of the address, a sum made in a loop, a write through an address
-that the routine received or one that the dataflow does not know.
+routine whose flow has an interrupt, a trap or a far jump or return is taken to return linked, and
+a direct call that does not go to code of the image, as one to its data, past its end or by a far
+pointer, refuses the function that makes it. A routine whose `ret` finds a known address other than
+the one of the call, as after `add dword [esp], 5`, goes to another place of the function, and is
+taken to return linked too. That is seen only in a routine that makes no call, leaves only by `ret`
+and has no instruction of unknown effects, as `in` or `enter`, and only when it writes a known
+address over the one of the call, or adds a constant of a byte to that whole dword or takes one
+from it. Even then it may go unseen, as after `pushad`, an `and esp` or a write through a copy of
+ESP. After any other change the `ret` is taken to go back to the call, as after an `adc`, a write
+of one byte of the address, a sum made in a loop, a write through an address that the routine
+received or one that the dataflow does not know.
 
 The body of a routine that calls one that may link proves nothing either, so who calls it
 takes the default. One that calls a routine that returns to another place is read as any other.

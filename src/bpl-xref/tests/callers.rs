@@ -2335,6 +2335,29 @@ fn a_call_by_a_register_with_the_address_opens_the_list() {
     }
 }
 
+/// The registers of a function that loses track of its stack are not stated, so its calls through
+/// one may enter any function.
+#[test]
+fn a_call_by_a_register_of_a_function_without_values_opens_the_list() {
+    let lost: [&[u8]; 3] = [
+        // mov eax, esp; xor eax, 5
+        &[0x8b, 0xc4, 0x83, 0xf0, 5],
+        // mov eax, [esp]; mov [edx], eax
+        &[0x8b, 0x04, 0x24, 0x89, 0x02],
+        // lea eax, [esp-4], where the call puts its return address
+        &[0x8d, 0x44, 0x24, 0xfc],
+    ];
+    for code in lost {
+        let (pe, caller) = image_with(code);
+        closed(&pe, &[caller]);
+        for to in [F, H] {
+            let (pe, caller) = image_with(&[code, &computes(to)].concat());
+            let found = open(&pe.build(), OpenCause::CalledByRegister);
+            assert_eq!(found, [caller], "{code:x?}");
+        }
+    }
+}
+
 /// An address past the start of the function enters it too, and one past the start of a caller may
 /// go on to its branch.
 #[test]

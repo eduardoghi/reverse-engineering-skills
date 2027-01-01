@@ -326,6 +326,7 @@ pub(crate) fn trace_function(
         run = buffers.trace.refill(
             first.function,
             &points.given,
+            points.whole,
             changers,
             asked,
             origins,
@@ -483,6 +484,7 @@ fn define(
     let image = tables.image;
     let program = solution.program();
     points.given.clear();
+    points.whole = solution.whole();
     if list.is_some() {
         let base = tables.image.image_base().0;
         let each = 1 + search_work(flow.calls.len());

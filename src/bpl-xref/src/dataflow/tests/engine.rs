@@ -305,7 +305,16 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
             // and what the position does since the call.
             let popped = [&assumed[..], &[Hypothesis::PrivateFrame]].concat();
             assert_eq!(ret.reg(EBP), value(Kind::TopF, &popped));
-            assert_eq!(solution.metrics().stack, StackCheck::default());
+            // Only the callee may have changed the return address, which refuses nothing.
+            let stack = StackCheck {
+                strays: solution.metrics().stack.strays,
+                ..StackCheck::default()
+            };
+            assert_eq!(solution.metrics().stack, stack);
+            assert_eq!(
+                (stack.conflict(), solution.whole()),
+                (None, Whole::default())
+            );
             // The values inside the only block list the convention, which
             // no block entry shows.
             assert!(solution.entry_states()[0].hypotheses().is_empty());
@@ -668,6 +677,7 @@ fn every_register(flow: &Flow) -> DefinitionBuffers {
         found: vec![None; asked.len()],
         given: Vec::new(),
         loads: Vec::with_capacity(most_loads(asked.len())),
+        whole: Whole::default(),
         follow: true,
         vas,
         asked,
@@ -970,6 +980,8 @@ fn no_combination_turns_doubt_into_a_fact() {
                                                 cause,
                                                 DegradeCause::StackConflict
                                                     | DegradeCause::ReturnsElsewhere
+                                                    | DegradeCause::ReturnKept
+                                                    | DegradeCause::FrameLost
                                                     | DegradeCause::HandlerReplaced(_)
                                             ))
                                         }

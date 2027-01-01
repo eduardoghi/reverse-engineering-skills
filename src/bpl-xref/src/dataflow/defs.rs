@@ -929,6 +929,8 @@ pub(crate) struct DefinitionBuffers {
     pub(crate) found: Vec<Option<Defined>>,
     /// For a list, what [`Solution::given_at`] says of the point of each query.
     pub(crate) given: Vec<Pointed>,
+    /// [`crate::dataflow::Solution::whole`] of the function asked.
+    pub(crate) whole: super::Whole,
     /// Whether the loads among the definitions are followed, and those of the pass.
     pub(crate) follow: bool,
     pub(crate) loads: Vec<Loaded>,

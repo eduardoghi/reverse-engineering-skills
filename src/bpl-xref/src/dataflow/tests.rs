@@ -9,7 +9,7 @@
 //! its quotas, `defs` checks the pass of the definitions against the transfers and its
 //! charges, `frame` checks the events of the stack positions and their charges, `exposure`
 //! checks which registers have an address of the frame, what the addresses that left reach and
-//! the charges of both, and `points` checks the states at points of a kept solution and their
+//! the charges of both, `strays` checks the charges of the look at the variables, and `points` checks the states at points of a kept solution and their
 //! charges.
 
 mod cleanup;
@@ -29,5 +29,6 @@ mod reach;
 mod records;
 mod reference;
 mod stores;
+mod strays;
 mod thread;
 mod transfers;

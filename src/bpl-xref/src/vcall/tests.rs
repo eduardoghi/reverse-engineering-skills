@@ -25,6 +25,7 @@ mod private;
 mod reached;
 mod received;
 mod returned;
+mod strays;
 mod typed;
 mod variables;
 mod writes;
@@ -1984,7 +1985,8 @@ fn a_call_in_a_function_refused_for_a_linked_frame_says_why() {
         let seen = one(&[&file], site, &VcallOptions::default());
         let step = format!(
             "the flow of 0x{start:08x} does not say what the register holds \
-             (a routine that it calls may return with an exception frame that it links)"
+             (a routine that it calls may return with an exception frame that it links, return to \
+             another address or write in any place of the stack)"
         );
         let text = written(&file, &[site], false);
         let json = written(&file, &[site], true);

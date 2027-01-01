@@ -63,15 +63,16 @@
 //!   `AbiAssumed`, the convention for the calls of the body. Any other hypothesis, such as
 //!   `NoAlias` for a store through an unknown pointer, proves nothing. A body that writes none of
 //!   the four, nor memory but by a `push`, nor ESP but by its calls and returns, and has no
-//!   exception handler needs no dataflow. They are `kept` when it has no call and `kept_under_abi`
-//!   otherwise. The proof needs a normal `ret`, no jump to another function, no other exit and
-//!   every register access described, which no instruction that gives the control to other code
-//!   has ([`Instruction::hands_over`]), and a register it proves kept is not in `unrestored`, as a
-//!   restore from another register shows. A body whose dataflow is not exact proves no register
-//!   kept. A quota that stops the dataflow refuses the body (`BodyRefusal::Exhausted`), as one
-//!   that stops its reading does, since with more budget the facts could differ. The whole body is
-//!   refused, the `pops` that the reading alone gives included. The dataflow of the proof has the
-//!   ceilings of a flow of its own, so a function pays them besides those of its own analysis.
+//!   exception handler and no call of an unresolved target needs no dataflow. They are `kept` when
+//!   it has no call and `kept_under_abi` otherwise. The proof needs a normal `ret`, no jump to
+//!   another function, no other exit and every register access described, which no instruction
+//!   that gives the control to other code has ([`Instruction::hands_over`]), and a register it
+//!   proves kept is not in `unrestored`, as a restore from another register shows. A body whose
+//!   dataflow is not exact proves no register kept. A quota that stops the dataflow refuses the
+//!   body (`BodyRefusal::Exhausted`), as one that stops its reading does, since with more budget
+//!   the facts could differ. The whole body is refused, the `pops` that the reading alone gives
+//!   included. The dataflow of the proof has the ceilings of a flow of its own, so a function pays
+//!   them besides those of its own analysis.
 
 use crate::PeView;
 use crate::cfg::{
@@ -137,7 +138,8 @@ pub enum ReturnStack {
     /// Two paths of the body leave it at known places that differ, or one leaves it elsewhere.
     Conflict,
     /// A `ret` finds a known address that is not the one of the call, and so it goes to another
-    /// place than the one after it.
+    /// place than the one after it, or the body does with its stack what the dataflow does not
+    /// follow (`dataflow/strays.rs`).
     Elsewhere,
 }
 
@@ -400,7 +402,11 @@ pub(crate) fn with_proof(
             };
         }
         Plan::Dataflow if facts.tails != 0 => {
-            facts.stack = unproven;
+            let elsewhere = found.as_ref().is_some_and(|found| found.elsewhere);
+            facts.stack = match elsewhere {
+                true => ReturnStack::Elsewhere,
+                false => unproven,
+            };
             facts.left = found.map_or(Left::NOTHING, |found| found.left);
         }
         Plan::Dataflow => {
@@ -515,8 +521,13 @@ fn plan_of(flow: &Flow, facts: &BodyFacts, incomplete: u32, written: u16, leaves
         saved.insert(register);
     }
     let handlers = has_handlers(flow);
-    // a write may change the return address or a register that a push saved
-    let plain = facts.stack_writes == StackWrites::None && !handlers && !leaves && !facts.stores;
+    // a write may change the return address or a register that a push saved, and a call by a
+    // register may be of a routine that nobody read
+    let plain = facts.stack_writes == StackWrites::None
+        && !handlers
+        && !leaves
+        && !facts.stores
+        && facts.unresolved_calls == 0;
     if written & saved.0 == 0 && plain {
         // only the calls may change them
         let none = GprMask::default();

@@ -1789,8 +1789,23 @@ fn a_function_that_goes_to_another_segment_has_no_answer() {
     }
 }
 
-/// Routines whose `ret` finds a known address that is not the one that the call left.
-const ELSEWHERE: [(&str, Program); 8] = [
+/// Routines whose `ret` finds another address than the one that the call left, or one that the
+/// dataflow does not show to be it.
+const ELSEWHERE: [(&str, Program); 11] = [
+    ("with nothing added", |code| {
+        // add dword ptr [esp], 0; ret
+        code.put(&[0x83, 0x04, 0x24, 0, 0xc3]);
+    }),
+    ("by an address that ESP does not tell", |code| {
+        // mov eax, esp; mov dword ptr [eax], word; ret
+        code.put(&[0x8b, 0xc4, 0xc7, 0x00]);
+        code.put(&WORD.to_le_bytes()).put(&[0xc3]);
+    }),
+    ("loaded from the memory", |code| {
+        // mov eax, [word]; mov [esp], eax; ret
+        code.put(&[0xa1]).put(&WORD.to_le_bytes());
+        code.put(&[0x89, 0x04, 0x24, 0xc3]);
+    }),
     ("past the instruction after the call", |code| {
         // add dword ptr [esp], 5; ret
         code.put(&[0x83, 0x04, 0x24, 5, 0xc3]);
@@ -1829,11 +1844,7 @@ const ELSEWHERE: [(&str, Program); 8] = [
 ];
 
 /// Routines whose `ret` finds the address that the call left.
-const BACK: [(&str, Program); 5] = [
-    ("with nothing added", |code| {
-        // add dword ptr [esp], 0; ret
-        code.put(&[0x83, 0x04, 0x24, 0, 0xc3]);
-    }),
+const BACK: [(&str, Program); 4] = [
     ("taken out and put back", |code| {
         // pop ecx; push ecx; ret
         code.put(&[0x59, 0x51, 0xc3]);
@@ -1852,21 +1863,6 @@ const BACK: [(&str, Program); 5] = [
     }),
 ];
 
-/// Routines whose `ret` finds another word, which the dataflow does not know and takes for the
-/// address that the call left. The answer about who calls them may be false.
-const UNSEEN: [(&str, Program); 2] = [
-    ("by an address that ESP does not tell", |code| {
-        // mov eax, esp; mov dword ptr [eax], word; ret
-        code.put(&[0x8b, 0xc4, 0xc7, 0x00]);
-        code.put(&WORD.to_le_bytes()).put(&[0xc3]);
-    }),
-    ("loaded from the memory", |code| {
-        // mov eax, [word]; mov [esp], eax; ret
-        code.put(&[0xa1]).put(&WORD.to_le_bytes());
-        code.put(&[0x89, 0x04, 0x24, 0xc3]);
-    }),
-];
-
 /// A routine that returns to another place may come back anywhere in the function that calls it.
 #[test]
 fn a_routine_that_returns_elsewhere_refuses_who_calls_it() {
@@ -1881,16 +1877,6 @@ fn a_routine_that_returns_elsewhere_refuses_who_calls_it() {
         assert_eq!(callee.fields.stack.value, StackDelta::Unknown);
     }
     for (name, routine) in BACK {
-        println!("{name}");
-        gives_one(edi(&calling(routine)));
-        assert!(!effects(&calling(routine))[0].links_frame);
-    }
-}
-
-/// This is a limit of the rule. Who calls these routines should have no value.
-#[test]
-fn a_return_to_a_word_that_is_not_known_goes_unseen() {
-    for (name, routine) in UNSEEN {
         println!("{name}");
         gives_one(edi(&calling(routine)));
         assert!(!effects(&calling(routine))[0].links_frame);

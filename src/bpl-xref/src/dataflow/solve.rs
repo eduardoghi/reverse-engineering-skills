@@ -48,6 +48,7 @@ use super::may::MayWrite;
 use super::records;
 use super::shown::{self, offset};
 use super::state::{Keys, MAX_KEYS, State, search_work};
+use super::strays::Strays;
 use super::transfer::{
     self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, Src, apply, known_esp, load,
 };
@@ -126,6 +127,8 @@ pub(crate) struct Program {
     pub writes: Vec<MayWrite>,
     pub first_dwords: FirstDwords,
     pub changes: Changes,
+    /// The register that each call goes by, `NO_REG` for one that goes by no register.
+    pub by: Vec<Gpr>,
 }
 
 impl Program {
@@ -170,11 +173,17 @@ impl Program {
             if matches!(op, Op::Ret { .. }) && block.return_pop.is_some() {
                 let address = load(&state, Mem::stack(0, 4), site, cx)?;
                 noted.elsewhere |= is_elsewhere(address, cx.arena.sets());
+                noted.strays.returns(&state, address);
             }
-            if matches!(op, Op::Call { .. }) {
+            if let Op::Call { summary } = *op {
                 noted.elsewhere |= may_change_the_return(&state);
+                let by = self.by.get(summary as usize).copied();
+                noted
+                    .strays
+                    .calls(&state, by.unwrap_or(NO_REG), cx.arena.sets());
             }
             noted.note(&state, op, at, cx.summaries, cx.arena.sets());
+            noted.strays.note(&state, op, cx.arena.sets());
             if !pushed.is_empty() {
                 (cx.pay)(pushed.len() as u64)?;
                 overwrite(&state, op, &mut pushed);
@@ -226,6 +235,7 @@ pub(crate) struct Noted {
     pub ebp: Option<Value>,
     /// The parts of the frame that its calls may change ([`Cx::changed`]).
     pub changed: u32,
+    pub strays: Strays,
 }
 
 impl Default for Noted {
@@ -242,6 +252,7 @@ impl Default for Noted {
             high: i32::MIN,
             ebp: None,
             changed: 0,
+            strays: Strays::default(),
         }
     }
 }
@@ -1125,12 +1136,17 @@ pub struct StackCheck {
     pub unknown_returns: u32,
     /// Reached blocks whose entry ESP is not known.
     pub unknown_entries: u32,
+    pub(crate) strays: Strays,
 }
 
 impl StackCheck {
     pub fn conflict(&self) -> Option<DegradeCause> {
-        if self.returns_elsewhere > 0 {
+        if self.returns_elsewhere > 0 || self.strays.changes_return() {
             Some(DegradeCause::ReturnsElsewhere)
+        } else if self.strays.keeps_return() {
+            Some(DegradeCause::ReturnKept)
+        } else if self.strays.loses_frame() {
+            Some(DegradeCause::FrameLost)
         } else if let Some(hypotheses) = self.handler_replaced {
             Some(DegradeCause::HandlerReplaced(hypotheses))
         } else if self.unbalanced_returns > 0 || self.conflicting_joins > 0 {
@@ -1160,6 +1176,8 @@ pub(crate) fn check_stack(
         if known_esp(fixpoint.entry[at].reg(ESP)).is_none() {
             check.unknown_entries += 1;
         }
+        let noted = &fixpoint.notes[at];
+        check.strays = check.strays.union(noted.strays);
         let exit = fixpoint.exit_esp[at];
         if exit == Value::BOT {
             check.returns_elsewhere += 1;

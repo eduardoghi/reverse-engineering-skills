@@ -411,8 +411,9 @@ pub struct CallEffect {
     /// cache.
     pub(crate) may: MayLeave,
     /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap or
-    /// a way to another code segment, past which it may link one, or returns to another place than
-    /// the one after the call. So the dataflow states nothing of a function that calls it.
+    /// a way to another code segment, past which it may link one, or its dataflow refuses it for what
+    /// it does with its return address or its stack ([`ReturnStack::Elsewhere`]). So the dataflow
+    /// states nothing of a function that calls it.
     pub links_frame: bool,
 }
 

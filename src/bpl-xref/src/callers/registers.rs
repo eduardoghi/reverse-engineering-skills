@@ -45,9 +45,10 @@ pub(super) struct Registers {
     /// From the first to past the last of the bytes of its flow, when that is exact.
     from: u32,
     to: u32,
-    /// Whether one of its calls goes through the stack by ESP. What is there often rests on what
-    /// a routine called before gives back, so it is taken for any address.
-    by_stack: bool,
+    /// Whether one of its calls is taken for one to any address. That is one through the stack by
+    /// ESP, since what is there often rests on what a routine called before gives back, and one
+    /// of a function whose values are not stated for what it does with its stack.
+    to_any: bool,
     /// What left some of them unread.
     cut: Option<Exhaustion>,
 }
@@ -115,7 +116,7 @@ impl Analysis<'_, '_> {
             let aims = &session.aims[read.first as usize..read.last as usize];
             let budget = self.budget();
             budget.work(search_work(aims.len()) + aims.len() as u64)?;
-            if read.by_stack || aims.binary_search(&function).is_ok() {
+            if read.to_any || aims.binary_search(&function).is_ok() {
                 return Ok(true);
             }
             let cause = OpenCause::CalledByRegister;
@@ -408,7 +409,7 @@ impl Analysis<'_, '_> {
                 let location = match called_through(image, site, budget)? {
                     Some(Through::Known(location)) => location,
                     Some(Through::Stack) => {
-                        read.by_stack = true;
+                        read.to_any = true;
                         continue;
                     }
                     None => continue,
@@ -435,6 +436,14 @@ impl Analysis<'_, '_> {
                 }
                 Evidence::Degraded(DegradeCause::Flow(weakness)) => {
                     read.cut = read.cut.or(weakness.limit());
+                    continue;
+                }
+                Evidence::Degraded(
+                    DegradeCause::ReturnsElsewhere
+                    | DegradeCause::ReturnKept
+                    | DegradeCause::FrameLost,
+                ) => {
+                    read.to_any = true;
                     continue;
                 }
                 // The code itself leaves the others without a value, and no quota.

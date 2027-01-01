@@ -2315,7 +2315,8 @@ pub fn degrade_text(cause: DegradeCause) -> String {
                 .to_owned()
         }
         DegradeCause::FrameLinkedByCall => {
-            "a routine that it calls may return with an exception frame that it links".to_owned()
+            "a routine that it calls may return with an exception frame that it links, return to another address or write in any place of the stack"
+                .to_owned()
         }
         DegradeCause::Traps => "it has a trap, and what runs after it is not known".to_owned(),
         DegradeCause::FarBranch => {
@@ -2326,6 +2327,18 @@ pub fn degrade_text(cause: DegradeCause) -> String {
         }
         DegradeCause::ReturnsElsewhere => {
             "it or a routine that it calls may return to another address than the one after the call"
+                .to_owned()
+        }
+        DegradeCause::ReturnKept => {
+            "it or a routine that it calls keeps the address that it returns to where other code may take it"
+                .to_owned()
+        }
+        DegradeCause::FrameLost => {
+            "it calculates with an address of its stack or takes one back from a variable, so its writes may reach any place there"
+                .to_owned()
+        }
+        DegradeCause::CalledByRegister => {
+            "it calls a routine by an address that it puts in a register, and that routine is not read"
                 .to_owned()
         }
         DegradeCause::HandlerReplaced(hypotheses) => {

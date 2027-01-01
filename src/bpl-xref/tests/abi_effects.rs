@@ -2463,6 +2463,24 @@ fn a_body_tells_what_it_leaves_before_it_jumps_to_other_code() {
     }
 }
 
+/// A body that jumps to other code says too that the dataflow refuses it.
+#[test]
+fn a_body_that_keeps_its_return_address_says_so_before_a_jump() {
+    // mov ecx, [esp+disp]; mov [edx], ecx; jmp INNER
+    for (disp, elsewhere) in [(0, true), (4, false)] {
+        let mut pe = Pe::new();
+        pe.code(INNER, &[0xc3]);
+        pe.export("@App@Other$qqrv", INNER);
+        let mut bytes = vec![0x8b, 0x4c, 0x24, disp, 0x89, 0x0a, 0xe9];
+        bytes.extend(INNER.wrapping_sub(CALLEE + 11).to_le_bytes());
+        let BodyInfo::Facts(facts) = one(&mut pe, CALLEE, &bytes).body else {
+            panic!("no facts");
+        };
+        assert_eq!(facts.tails, 1);
+        assert_eq!(facts.stack == ReturnStack::Elsewhere, elsewhere, "{disp}");
+    }
+}
+
 /// A body that jumps to other code after a call, and one that is only a jump to such a routine, leave
 /// nothing when the routine called may return with a frame that it links, or is not in the code.
 #[test]
@@ -4202,7 +4220,11 @@ fn a_body_that_changes_to_another_stack_by_ebp_or_by_a_known_place_gives_back_no
         ),
     ];
     for (name, bytes) in cases {
-        assert_eq!(ebx_of(&bytes), None, "{name}");
+        let effect = one(&mut Pe::new(), CALLEE, &bytes);
+        // One that puts its return address in the block of the caller refuses who calls it.
+        assert_eq!(effect.links_frame, bytes.starts_with(&moved), "{name}");
+        let kept = effect.fields.preserved[0].value;
+        assert!(effect.links_frame || kept.is_none(), "{name}");
     }
     let assumed = Some(Preservation::Assumed);
     // push ebx; mov ebp, esp; push ebp; pop ebp; mov esp, ebp, which is the frame; and mov ecx, 3;

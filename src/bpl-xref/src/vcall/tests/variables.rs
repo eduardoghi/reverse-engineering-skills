@@ -890,7 +890,7 @@ fn a_quota_in_the_uses_leaves_every_first_answer() {
                 assert!(cut[2].1.is_none(), "{limit}");
                 assert_eq!(limit == all, report.unread.sites == 0, "{limit}");
             }
-            assert!(unread > 20 && short < 20, "{unread} {short}");
+            assert!(unread > 20 && short < unread / 4, "{unread} {short}");
         }
     }
 }
