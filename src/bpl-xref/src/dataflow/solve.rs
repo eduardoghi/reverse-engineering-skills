@@ -44,6 +44,7 @@ use super::domain::{
 };
 use super::effects::{CallSummary, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::may::MayWrite;
 use super::records;
 use super::shown::{self, offset};
 use super::state::{Keys, MAX_KEYS, State, search_work};
@@ -121,6 +122,8 @@ pub(crate) struct Program {
     pub succs: Vec<Succ>,
     pub entry: u32,
     pub summaries: Vec<CallSummary>,
+    /// What the routines called may write, by [`CallSummary::may`].
+    pub writes: Vec<MayWrite>,
     pub first_dwords: FirstDwords,
     pub changes: Changes,
 }
@@ -156,6 +159,7 @@ impl Program {
         *seen = seen.union(state.hypotheses());
         let mut saved = None;
         *noted = Noted::default();
+        let changed = cx.changed;
         let mut pushed = Vec::new();
         for (at, (op, &site)) in self.ops(block).iter().zip(self.sites(block)).enumerate() {
             if block.saves_ebp == Some(at as u32) {
@@ -189,6 +193,7 @@ impl Program {
                 regs_hypotheses(&state)
             });
         }
+        noted.changed = cx.changed - changed;
         Ok((state, saved))
     }
 }
@@ -219,6 +224,8 @@ pub(crate) struct Noted {
     pub high: i32,
     /// EBP where [`Block::saves_ebp`] says.
     pub ebp: Option<Value>,
+    /// The parts of the frame that its calls may change ([`Cx::changed`]).
+    pub changed: u32,
 }
 
 impl Default for Noted {
@@ -234,6 +241,7 @@ impl Default for Noted {
             low: i32::MAX,
             high: i32::MIN,
             ebp: None,
+            changed: 0,
         }
     }
 }
@@ -711,6 +719,14 @@ pub(crate) struct Fixpoint {
     pub keys: Vec<i32>,
 }
 
+#[cfg(test)]
+impl Fixpoint {
+    /// The parts of the frame that all the calls may change, once for each call.
+    pub(crate) fn changed(&self) -> u32 {
+        self.notes.iter().map(|noted| noted.changed).sum()
+    }
+}
+
 /// Priority of each block in `order`, lower first, and whether it is a loop
 /// head. Blocks that the search does not reach keep `u64::MAX`.
 pub(super) fn priorities(
@@ -855,6 +871,8 @@ pub(crate) fn iterate(
             };
             let mut cx = Cx {
                 summaries: &program.summaries,
+                writes: &program.writes,
+                changed: 0,
                 keys,
                 changes: &program.changes,
                 arena: Arena::Building(sets),
@@ -977,6 +995,8 @@ fn find_keys(
         let mut pay = |units| charge(&mut **meter.borrow_mut(), &mut work, units);
         let mut cx = Cx {
             summaries: &program.summaries,
+            writes: &program.writes,
+            changed: 0,
             keys: &[],
             changes: &program.changes,
             arena: Arena::Reading(sets),

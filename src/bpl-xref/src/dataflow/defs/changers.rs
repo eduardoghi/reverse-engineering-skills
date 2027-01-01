@@ -210,6 +210,8 @@ impl Read<'_> {
         let mut pay = |units| meter.charge(units);
         let mut cx = Cx {
             summaries: &program.summaries,
+            writes: &program.writes,
+            changed: 0,
             keys: &solution.keys,
             changes: &solution.changes,
             arena: Arena::Reading(&solution.sets),

@@ -2541,7 +2541,14 @@ fn the_code_that_many_routines_jump_to_is_read_once() {
     for body in [&long, &link] {
         let (stub, _) = asked(body, &[stubs[0], real, stubs[1]]);
         let (direct, _) = asked(body, &[real, stubs[1], stubs[0]]);
-        let summaries = |list: &[CallEffect], order: [usize; 3]| order.map(|at| list[at].summary());
+        let summaries = |list: &[CallEffect], order: [usize; 3]| {
+            order.map(|at| {
+                let mut summary = list[at].summary();
+                // where the list of the cache has its writes depends on what was read before
+                summary.may.first = 0;
+                summary
+            })
+        };
         assert_eq!(summaries(&stub, [0, 1, 2]), summaries(&direct, [2, 0, 1]));
     }
 }
@@ -3197,7 +3204,7 @@ fn the_costs_of_a_body_that_jumps_to_other_code() {
         work(&[0x8b, 0xc1]),                // mov eax, ecx
         work(&[0xc7, 0x40, 8, 5, 0, 0, 0]), // mov dword [eax+8], 5
     ];
-    assert_eq!(costs, [297, 591]);
+    assert_eq!(costs, [297, 606]);
 }
 
 /// The returns have in EAX what the body received there, or a number, only when each of them shows it.

@@ -1104,8 +1104,16 @@ fn the_locals_of_a_decoded_program_pay_only_for_the_pass() {
                 };
                 let blocks = flow.blocks.iter();
                 let ops: u64 = blocks.map(|block| u64::from(block.instruction_count)).sum();
-                let program =
-                    program(&mut meter, &setup.view, flow, &applied, ops, &mut noting).ok();
+                let program = program(
+                    &mut meter,
+                    &setup.view,
+                    flow,
+                    &applied,
+                    ops,
+                    &mut noting,
+                    &mut 0,
+                )
+                .ok();
                 let program = program.expect("decoded");
                 let decoded = Decoded {
                     flow,

@@ -518,7 +518,14 @@ fn the_proof_of_a_body_is_the_same_by_the_program_of_its_analysis() {
                 leaves: true,
                 switches: true,
             };
-            let own = dataflow::kept_at_returns(cfg, image, flow, &|_| None, asks);
+            let own = dataflow::kept_at_returns(
+                cfg,
+                image,
+                flow,
+                &|_| None,
+                asks,
+                &mut Writes::default(),
+            );
             let own = own.unwrap().unwrap();
             assert!(own.is_some(), "{name}");
             let (result, found) = dataflow::analyse_with(
@@ -530,7 +537,14 @@ fn the_proof_of_a_body_is_the_same_by_the_program_of_its_analysis() {
                 DataflowOptions::default(),
                 &mut dataflow::Unobserved,
                 |cfg, program, solution, _| {
-                    dataflow::kept_in_program(cfg, flow, program, solution, asks)
+                    dataflow::kept_in_program(
+                        cfg,
+                        flow,
+                        program,
+                        solution,
+                        asks,
+                        &mut Writes::default(),
+                    )
                 },
             )
             .unwrap();

@@ -11,7 +11,7 @@ use super::super::left;
 use super::super::solve::{self, Fixpoint, Meter, Program, Unmetered, VisitOrder};
 use super::super::state::{MAX_KEYS, SPENT, State, search_work};
 use super::super::transfer::RANK_SPAN;
-use super::super::{Unobserved, analyse_with, work_ceiling};
+use super::super::{Unobserved, Writes, analyse_with, work_ceiling};
 use super::engine::{self, exception_images as exc};
 use super::interpreter::{Sample, build, notes_of};
 use crate::cfg::{CfgBudget, CfgLimits, CfgResource};
@@ -35,6 +35,8 @@ fn solve_sample(program: &Program, sets: &mut Sets) -> Fixpoint {
 fn solved<'a>(program: &'a Program, fixpoint: &'a Fixpoint, sets: &'a Sets) -> Solved<'a> {
     Solved {
         summaries: &program.summaries,
+        writes: &program.writes,
+        changed: fixpoint.changed(),
         changes: &program.changes,
         states: &fixpoint.entry,
         keys: &fixpoint.keys,
@@ -61,13 +63,21 @@ fn left_by(blocks: &[&[&[u8]]], succs: &[Vec<(u32, bool)>]) -> (usize, u64) {
     let mut parent = crate::Budget::default();
     let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
     let (states, keys) = (&fixpoint.entry, &fixpoint.keys);
-    let left = left::left(&mut budget, &sample.program, states, keys, &sets, &[]);
+    let left = left::left(
+        &mut budget,
+        &sample.program,
+        states,
+        keys,
+        &sets,
+        &[],
+        &mut Writes::default(),
+    );
     let count = left.expect("within the quotas").writes().len();
     drop(budget);
     (count, parent.used().work)
 }
 
-/// A body is read only when some place may have a number at every return, and each search is paid
+/// The blocks of a body that writes are read once, and each search of what it leaves is paid
 /// for by the places and the writes.
 #[test]
 fn the_costs_of_what_a_body_leaves() {
@@ -83,7 +93,7 @@ fn the_costs_of_what_a_body_leaves() {
         work(&[NUMBER, ONE, RET]),
         work(&[NUMBER, ONE, OTHER, RET]),
     ];
-    assert_eq!(costs, [(2, 88), (0, 15), (1, 53), (2, 93)]);
+    assert_eq!(costs, [(2, 128), (0, 59), (1, 68), (2, 133)]);
 }
 
 /// A body may write in many places, and each write is paid for by the searches of the places and
@@ -104,7 +114,7 @@ fn the_cost_of_a_write_does_not_grow_with_the_places() {
     // Past 512 there are no more places.
     for count in [512, 1024, 4096] {
         let each = work(count);
-        assert!(each < 128, "{count} writes, {each} units each");
+        assert!(each < 224, "{count} writes, {each} units each");
     }
 }
 

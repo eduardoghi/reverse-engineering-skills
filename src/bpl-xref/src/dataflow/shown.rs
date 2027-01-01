@@ -81,6 +81,8 @@ pub(super) fn walk(
     let mut pay = |units| charge(meter, &mut paid, units);
     let mut cx = Cx {
         summaries: &program.summaries,
+        writes: &program.writes,
+        changed: 0,
         keys: &fixpoint.keys,
         changes: &program.changes,
         arena: Arena::Reading(sets),

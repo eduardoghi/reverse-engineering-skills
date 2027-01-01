@@ -47,7 +47,7 @@ impl Solution {
         if let Err(stop) = budget.charge_work(work, WorkKind::Query) {
             return Ok(Err(quota(stop)));
         }
-        let own = instructions
+        let mut own = instructions
             .saturating_mul(size_of::<Note>() as u64)
             .saturating_add((count * size_of::<(u32, LocalRead)>()) as u64)
             .saturating_add(crate::dataflow::program_bytes(flow, instructions));
@@ -69,8 +69,15 @@ impl Solution {
             notes: Vec::with_capacity(instructions as usize),
             other: &mut finder,
         };
-        let decoded =
-            crate::dataflow::program(&mut meter, image, flow, &applied, instructions, &mut noting);
+        let decoded = crate::dataflow::program(
+            &mut meter,
+            image,
+            flow,
+            &applied,
+            instructions,
+            &mut noting,
+            &mut own,
+        );
         let notes = noting.notes;
         let run = decoded.and_then(|program| {
             let mut asked = Vec::with_capacity(count);

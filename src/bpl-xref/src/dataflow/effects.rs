@@ -12,6 +12,7 @@
 use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::left::Left;
+use super::may::{MayLeave, MayWrite};
 use crate::cfg::{CallRef, ExceptionFrame, Flow};
 use crate::x86::GprMask;
 
@@ -104,6 +105,8 @@ pub struct CallSummary {
     pub proof: HypothesisSet,
     /// What the callee leaves for certain in what it receives.
     pub left: Left,
+    /// What the callee may write in what it receives, on some path.
+    pub may: MayLeave,
     /// The callee writes nothing in memory but below the frame of its caller.
     pub writes_nothing: bool,
     /// The callee may leave ESP over the frame of its caller, since its body calls nothing and
@@ -199,6 +202,11 @@ pub trait CallEffects {
     /// tells ([`CallSummary::at`]).
     fn effect(&self, site: &CallRef) -> CallSummary;
 
+    /// The writes that [`CallSummary::may`] is a part of.
+    fn writes(&self) -> &[MayWrite] {
+        &[]
+    }
+
     /// Whether the RTL routine of the stub of `frame`, a frame of `flow`, has
     /// the evidence of `EbpHandler`, so its handlers receive the frame
     /// pointer that the frame saved. None by default.
@@ -230,6 +238,7 @@ impl ConservativeEffects {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: Left::NOTHING,
+        may: MayLeave::NOTHING,
         writes_nothing: false,
         moves_stack: false,
         gives_eax: GivesBack::Unknown,
@@ -257,6 +266,7 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     caller_frame: false,
     proof: HypothesisSet::EMPTY,
     left: Left::NOTHING,
+    may: MayLeave::NOTHING,
     writes_nothing: false,
     moves_stack: false,
     gives_eax: GivesBack::Unknown,

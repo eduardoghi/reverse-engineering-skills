@@ -394,6 +394,7 @@ fn summary(random: &mut Random) -> CallSummary {
             _ => HypothesisSet::EMPTY,
         },
         left: Left::NOTHING,
+        may: crate::dataflow::MayLeave::NOTHING,
         writes_nothing: false,
         moves_stack: false,
         // Apart, so that the other draws do not depend on it.
@@ -1870,6 +1871,8 @@ fn check_fixpoint(
                 }
                 let mut cx = Cx {
                     summaries: &program.summaries,
+                    writes: &program.writes,
+                    changed: 0,
                     changes: &program.changes,
                     keys,
                     arena: Arena::Reading(sets),
@@ -1961,6 +1964,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: Left::NOTHING,
+        may: crate::dataflow::MayLeave::NOTHING,
         writes_nothing: false,
         moves_stack: false,
         gives_eax: crate::dataflow::GivesBack::Unknown,

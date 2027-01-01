@@ -530,37 +530,38 @@ fn a_field_that_a_summary_leaves_out_stays_so_until_a_write() {
 }
 
 /// The states follow what a routine leaves in the frame of the function, and only a search back from
-/// a load knows what it leaves in an object. Both take the same writes of a routine for certain.
+/// a load knows what it leaves in an object. Both take the writes that every path makes, and the
+/// frame also takes the ones that some path makes.
 #[test]
 fn a_routine_changes_the_same_places_of_the_frame_and_of_an_object() {
     type Routine = fn(&Cells) -> Part;
-    let cases: [(&str, bool, Routine); 6] = [
-        ("a number", true, |cells| put_at(&[8], cells.square)),
-        ("in the place before", false, |cells| {
+    let cases: [(&str, [bool; 2], Routine); 6] = [
+        ("a number", [true; 2], |cells| put_at(&[8], cells.square)),
+        ("in the place before", [false; 2], |cells| {
             put_at(&[4], cells.square)
         }),
         // test edx, edx; je past the write
-        ("on one path", false, |cells| {
+        ("on one path", [false, true], |cells| {
             let way = vec![Bytes(&[0x85, 0xd2, 0x74, 7])];
             [way, put_at(&[8], cells.square)].concat()
         }),
-        // mov [eax+8], ecx
-        ("before an unknown value", false, |cells| {
-            let other = vec![Bytes(&[0x89, 0x48, 8])];
+        // mov ecx, [ecx]; mov [eax+8], ecx
+        ("before an unknown value", [false, true], |cells| {
+            let other = vec![Bytes(&[0x8b, 0x09, 0x89, 0x48, 8])];
             [put_at(&[8], cells.square), other].concat()
         }),
         // mov [ecx], ecx
-        ("before a write anywhere", false, |cells| {
+        ("before a write anywhere", [false, true], |cells| {
             let other = vec![Bytes(&[0x89, 0x09])];
             [put_at(&[8], cells.square), other].concat()
         }),
         // push ecx; pop ecx
-        ("before one in its own frame", true, |cells| {
+        ("before one in its own frame", [true; 2], |cells| {
             let other = vec![Bytes(&[0x51, 0x59])];
             [put_at(&[8], cells.square), other].concat()
         }),
     ];
-    for (name, is_changed, routine) in cases {
+    for (name, [is_changed, may_change], routine) in cases {
         let object = made(&|cells| {
             let after = vec![BACK, FIELD, TABLE, BY_EDX, POP];
             [vec![SAVE], with_return(&routine(cells)), after]
@@ -577,7 +578,7 @@ fn a_routine_changes_the_same_places_of_the_frame_and_of_an_object() {
         // A place whose address the routine receives has no class either way, and the answer says
         // which of the two took it.
         let is_told = framed.text(false).contains("left another value");
-        assert_eq!(is_told, is_changed, "{name}");
+        assert_eq!(is_told, may_change, "{name}");
         match is_changed {
             true => assert_denied(name, &object),
             false => assert_kept(name, &[2], &object),

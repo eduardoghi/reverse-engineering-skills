@@ -67,7 +67,6 @@ mod effects;
 pub(crate) mod frame;
 mod hypotheses;
 mod left;
-#[expect(dead_code, reason = "only the tests read what a call may leave")]
 pub(crate) mod may;
 pub(crate) mod points;
 mod records;
@@ -102,6 +101,8 @@ pub use effects::{
 };
 pub use hypotheses::{Hypothesis, HypothesisSet};
 pub use left::{Left, MOST_LEFT, Put, Received, Write};
+use may::Changed;
+pub(crate) use may::{MayLeave, MayWrite, Writes};
 pub use solve::{Counts, PhaseCounts, STATE_HEIGHT, StackCheck, VisitOrder, state_height};
 pub use state::{MAX_KEYS, State, StateView};
 
@@ -109,7 +110,7 @@ use crate::abi::ConstructorFrame;
 use crate::cfg::{
     BLOCK_FINALLY_RETURN, CallRef, CfgBudget, CfgError, CfgResource, CfgSessionHandle,
     EDGE_EXC_HANDLER, FaultSite, Flow, FlowKey, FlowStatus, PartialReason, RedecodeKind, Visit,
-    WorkKind, search_work,
+    WorkKind, search_work, sort_work,
 };
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
@@ -322,6 +323,10 @@ pub struct Solution {
     program: ProgramSet,
     states: Vec<State>,
     summaries: Vec<CallSummary>,
+    /// What the routines called may write, by [`CallSummary::may`].
+    writes: Vec<MayWrite>,
+    /// The parts of the frame that the calls may change by `writes`, once for each call.
+    changed: u32,
     /// Whether some callee leaves values in what it received ([`Left`]).
     leaves: bool,
     /// [`solve::Fixpoint::given`].
@@ -358,6 +363,7 @@ impl Drop for Solution {
     fn drop(&mut self) {
         drop(std::mem::take(&mut self.states));
         drop(std::mem::take(&mut self.summaries));
+        drop(std::mem::take(&mut self.writes));
         drop(std::mem::take(&mut self.given));
         drop(std::mem::take(&mut self.changes));
         drop(std::mem::take(&mut self.shown));
@@ -521,6 +527,8 @@ impl Solution {
                     let mut pay = |units| solve::charge_replay(budget, units);
                     let mut cx = Cx {
                         summaries: &self.summaries,
+                        writes: &self.writes,
+                        changed: 0,
                         keys: &self.keys,
                         changes: &self.changes,
                         arena: Arena::Reading(&self.sets),
@@ -692,8 +700,66 @@ fn setup_work(flow: &Flow) -> u64 {
         + searches.saturating_mul(search_work(flow.blocks.len()))
 }
 
+/// The part of `all` that `summaries` need, each list once, where they find it from now on. Its bytes
+/// are added to `temp` with the ones of what a call may change in the frame.
+fn lists(
+    meter: &mut FlowMeter<'_, '_>,
+    summaries: &mut [CallSummary],
+    all: &[MayWrite],
+    temp: &mut u64,
+) -> Result<Vec<MayWrite>, Stop> {
+    let count = summaries.iter().filter(|one| one.may.count != 0).count();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    meter.charge(2 * sort_work(count))?;
+    let mut hold = |meter: &mut FlowMeter<'_, '_>, bytes: usize| {
+        let held = meter.budget.reserve_temp(bytes as u64);
+        held.map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+        *temp += bytes as u64;
+        Ok::<_, Exhaustion>(())
+    };
+    hold(meter, count * size_of::<(MayLeave, u32)>())?;
+    let mut lists: Vec<(MayLeave, u32)> = Vec::with_capacity(count);
+    let own = summaries.iter().filter(|one| one.may.count != 0);
+    lists.extend(own.map(|one| (one.may, 0)));
+    lists.sort_unstable();
+    lists.dedup();
+    let mut total = 0;
+    for (list, first) in &mut lists {
+        *first = total;
+        total += list.count;
+    }
+    // A long list says nothing of how large the flow is.
+    let copied = u64::from(total);
+    let copied = meter.budget.charge_work(copied, WorkKind::Dataflow);
+    copied.map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+    hold(
+        meter,
+        total as usize * size_of::<MayWrite>() + changed_bytes(summaries),
+    )?;
+    let mut out = Vec::with_capacity(total as usize);
+    for (list, _) in &lists {
+        out.extend_from_slice(list.of(all));
+    }
+    for one in summaries.iter_mut().filter(|one| one.may.count != 0) {
+        if let Ok(at) = lists.binary_search_by_key(&one.may, |&(list, _)| list) {
+            one.may.first = lists[at].1;
+        }
+    }
+    Ok(out)
+}
+
+/// Bytes of the most that one call of `summaries` may change in the frame, which each replay of it
+/// holds.
+fn changed_bytes(summaries: &[CallSummary]) -> usize {
+    let most = summaries.iter().map(|one| one.may.count).max().unwrap_or(0);
+    2 * most as usize * size_of::<Changed>()
+}
+
 /// Decodes the blocks of `flow` into a program, charging the decoding as a
-/// semantic re-decode and the setup to `meter`.
+/// semantic re-decode and the setup to `meter`. The bytes that depend on the calls are added to
+/// `temp`.
 fn program(
     meter: &mut FlowMeter<'_, '_>,
     image: &PeView<'_>,
@@ -701,6 +767,7 @@ fn program(
     effects: &dyn CallEffects,
     instructions: u64,
     observer: &mut dyn Observe,
+    temp: &mut u64,
 ) -> Result<Program, Stop> {
     meter.charge(setup_work(flow))?;
     let mut program = Program {
@@ -710,12 +777,14 @@ fn program(
         succs: Vec::with_capacity(flow.edges.len()),
         entry: 0,
         summaries: Vec::with_capacity(flow.calls.len()),
+        writes: Vec::new(),
         first_dwords: FirstDwords::default(),
         changes: solve::Changes::new(),
     };
     program
         .summaries
         .extend(flow.calls.iter().map(|call| effects.effect(call).at(call)));
+    program.writes = lists(meter, &mut program.summaries, effects.writes(), temp)?;
     let base = image.image_base().0;
     let starts = flow.block_starts();
     for (at, block) in flow.blocks.iter().enumerate() {
@@ -934,6 +1003,7 @@ pub(crate) fn kept_at_returns(
     flow: &Flow,
     removed: &dyn Fn(&CallRef) -> Option<u16>,
     asks: Asks,
+    list: &mut Writes,
 ) -> Result<Result<Option<KeptAtReturns>, Exhaustion>, CfgError> {
     let (result, replay) = analyse_under(
         evidence_before_jumps,
@@ -956,6 +1026,7 @@ pub(crate) fn kept_at_returns(
                 &solution.sets,
                 &solution.summaries,
                 asks,
+                list,
             )
         },
     )?;
@@ -1007,6 +1078,7 @@ pub(crate) fn kept_in_program(
     program: &Program,
     solution: &Solution,
     asks: Asks,
+    list: &mut Writes,
 ) -> Option<Result<KeptAtReturns, Exhaustion>> {
     let handlers =
         solution.unframed || program.blocks.iter().any(|block| block.saves_ebp.is_some());
@@ -1019,6 +1091,7 @@ pub(crate) fn kept_in_program(
             &solution.sets,
             &solution.summaries,
             asks,
+            list,
         )
     })
 }
@@ -1035,6 +1108,7 @@ fn nothing_kept(cause: DegradeCause) -> Option<KeptAtReturns> {
 /// and the ones that they replace, from the entry states of its fixed point.
 /// The replay of each block that returns is charged as dataflow work before it
 /// runs.
+#[allow(clippy::too_many_arguments)]
 fn returns_kept(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -1043,6 +1117,7 @@ fn returns_kept(
     sets: &Sets,
     summaries: &[CallSummary],
     asks: Asks,
+    list: &mut Writes,
 ) -> Result<KeptAtReturns, Exhaustion> {
     let mut out = KeptAtReturns {
         reached: 0,
@@ -1066,6 +1141,8 @@ fn returns_kept(
         let mut pay = |units| solve::charge_budget(budget, units);
         let mut cx = Cx {
             summaries,
+            writes: &[],
+            changed: 0,
             keys,
             changes: &program.changes,
             arena: Arena::Reading(sets),
@@ -1137,7 +1214,7 @@ fn returns_kept(
     if asks.leaves
         && (out.reached != 0 || jumps.any(|(block, state)| block.jumps_out && state.reached()))
     {
-        out.left = left::left(budget, program, states, keys, sets, summaries)?;
+        out.left = left::left(budget, program, states, keys, sets, summaries, list)?;
     }
     Ok(out)
 }
@@ -1200,6 +1277,8 @@ fn switches_stack(
         let mut pay = |units| solve::charge_budget(budget, units);
         let mut cx = Cx {
             summaries,
+            writes: &[],
+            changed: 0,
             keys,
             changes: &program.changes,
             arena: Arena::Reading(sets),
@@ -1320,7 +1399,7 @@ fn analyse_under<'p, O: Observe, R>(
             None,
         ));
     }
-    let temp = temp_bytes(flow, instructions);
+    let mut temp = temp_bytes(flow, instructions);
     if let Err(stop) = meter.budget.reserve_temp(temp) {
         return Ok((
             DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())),
@@ -1330,7 +1409,15 @@ fn analyse_under<'p, O: Observe, R>(
     let redecode_before = meter.budget.redecode_work();
     let mut sets = Sets::default();
     let run = (|| -> Result<_, Stop> {
-        let mut program = program(&mut meter, image, flow, effects, instructions, observer)?;
+        let mut program = program(
+            &mut meter,
+            image,
+            flow,
+            effects,
+            instructions,
+            observer,
+            &mut temp,
+        )?;
         if let Some(call) = frame.and_then(|frame| frame.call_in(flow)) {
             // The frame stays in the stack, whatever `effects` says of the call.
             let summary = &mut program.summaries[call];
@@ -1365,6 +1452,7 @@ fn analyse_under<'p, O: Observe, R>(
         unframed,
     } = solved;
     let summaries = std::mem::take(&mut program.summaries);
+    let writes = std::mem::take(&mut program.writes);
     let cause = degraded.or(stack.conflict());
     let solve::Fixpoint {
         entry: states,
@@ -1379,10 +1467,11 @@ fn analyse_under<'p, O: Observe, R>(
     let through = notes
         .iter()
         .fold(Through::default(), |all, noted| all.union(noted.through));
+    let changed = notes.iter().map(|noted| noted.changed).sum();
     drop((exit_esp, notes));
     let changes = program.changes.clone();
     if let (Some(cause), false) = (cause, options.diagnostics) {
-        drop((states, summaries, program, keys, sets));
+        drop((states, summaries, writes, program, keys, sets));
         meter.budget.release_temp(temp, FaultSite::DataflowTemp);
         return Ok((
             DataflowResult::Degraded {
@@ -1396,6 +1485,8 @@ fn analyse_under<'p, O: Observe, R>(
     // are their capacities, reserved first when they pass the reservation.
     let retained = (states.capacity() * size_of::<State>()
         + summaries.capacity() * size_of::<CallSummary>()
+        + writes.capacity() * size_of::<MayWrite>()
+        + changed_bytes(&summaries)
         + given.capacity() * size_of::<Pointed>()
         + changes.capacity() * size_of::<(u32, u32)>()
         + shown.capacity() * size_of::<Known>()
@@ -1405,7 +1496,7 @@ fn analyse_under<'p, O: Observe, R>(
     let mut held = temp;
     if retained > held {
         if let Err(stop) = meter.budget.reserve_temp(retained - held) {
-            drop((states, summaries, program, keys, sets));
+            drop((states, summaries, writes, program, keys, sets));
             meter.budget.release_temp(held, FaultSite::DataflowTemp);
             return Ok((
                 DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())),
@@ -1415,7 +1506,7 @@ fn analyse_under<'p, O: Observe, R>(
         held = retained;
     }
     if let Err(stop) = meter.budget.transfer_temp_to_retained(retained) {
-        drop((states, summaries, program, keys, sets));
+        drop((states, summaries, writes, program, keys, sets));
         meter.budget.release_temp(held, FaultSite::DataflowTemp);
         return Ok((
             DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())),
@@ -1437,6 +1528,8 @@ fn analyse_under<'p, O: Observe, R>(
         }),
         states,
         summaries,
+        writes,
+        changed,
         leaves,
         given,
         changes,
@@ -1600,7 +1693,7 @@ pub fn audit(
         .sum();
     // The program and two solutions at once, the reference and the one
     // compared with it.
-    let temp = temp_bytes(flow, instructions)
+    let mut temp = temp_bytes(flow, instructions)
         .saturating_add(solve::solver_bytes(flow.blocks.len() as u64))
         .saturating_add(memory_ceiling(instructions));
     if budget.reserve_temp(temp).is_err() {
@@ -1619,6 +1712,7 @@ pub fn audit(
         effects,
         instructions,
         &mut Unobserved,
+        &mut temp,
     ) {
         Ok(program) => Ok(audit_program(&program, seed, &mut meter).ok()),
         Err(Stop::Exhausted(_)) => Ok(None),
@@ -1683,6 +1777,8 @@ pub(crate) fn audit_program(
             let mut pay = |units| meter.charge(units);
             let mut cx = Cx {
                 summaries: &program.summaries,
+                writes: &program.writes,
+                changed: 0,
                 keys,
                 changes: &program.changes,
                 arena: Arena::Building(&mut sets),
@@ -1732,6 +1828,8 @@ pub(crate) fn audit_program(
                 let mut pay = |units| meter.charge(units);
                 let mut cx = Cx {
                     summaries: &program.summaries,
+                    writes: &program.writes,
+                    changed: 0,
                     keys,
                     changes: &program.changes,
                     arena: Arena::Building(&mut sets),

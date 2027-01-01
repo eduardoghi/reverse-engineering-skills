@@ -57,6 +57,7 @@ use super::domain::{
 use super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::left;
+use super::may::MayWrite;
 use super::solve::{argument_bit, changed_at};
 use super::state::{Keys, State, overwritten, search_work, spend};
 use crate::locate::Exhaustion;
@@ -70,6 +71,10 @@ use crate::x86::Instruction;
 /// What a transfer reads besides the state.
 pub(crate) struct Cx<'a> {
     pub summaries: &'a [CallSummary],
+    /// What the routines called may write, by [`CallSummary::may`].
+    pub writes: &'a [MayWrite],
+    /// The parts of the frame that the calls applied so far may change ([`left::Reached::may`]).
+    pub changed: u32,
     pub keys: &'a Keys,
     pub changes: &'a [(u32, u32)],
     pub arena: Arena<'a>,
@@ -1119,7 +1124,7 @@ pub(crate) fn call(
     let abi = received.with(Hypothesis::AbiAssumed);
     let destroyed = (summary.clobbers.0 | summary.result.0) as u8;
     let results = summary.result.0 as u8;
-    let written = left::written(state, summary, keys, cx.pay)?;
+    let written = left::written(state, summary, cx.writes, keys, cx.pay)?;
     let before = state.regs;
     for reg in (0..GPRS as u8).filter(|&reg| reg != ESP) {
         let kept = summary
@@ -1207,6 +1212,22 @@ pub(crate) fn call(
             }
         })?;
     }
+    cx.changed += written.may.len() as u32;
+    for one in &written.may {
+        let (from, to) = (
+            one.at.saturating_sub(3),
+            one.at.saturating_add(i32::from(one.size)),
+        );
+        let near = below(from)..below(to);
+        (cx.pay)(work(from) + work(to))?;
+        state.rewrite(keys, near, &mut cx.pay, |index, old| {
+            let new = one.value.filter(|_| keys[index] == one.at);
+            // some path may leave what was there
+            let rests = one.rests.union(old.hypotheses());
+            let other = || Value::any(one.is_frame || old.may_be_frame(), rests);
+            new.map_or_else(other, |(value, _)| value.assuming(one.rests))
+        })?;
+    }
     // The values after a call that may not return hold for the executions
     // where it returns, so only the reach of the point depends on it.
     if summary.flow != CallFlow::Returns {
@@ -1271,6 +1292,8 @@ pub(crate) fn apply_test(
     domain::with_test_sets(|sets| {
         let mut cx = Cx {
             summaries,
+            writes: &[],
+            changed: 0,
             keys,
             changes: &[],
             arena: Arena::Building(sets),

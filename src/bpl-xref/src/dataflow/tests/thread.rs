@@ -286,6 +286,7 @@ fn walked(top: &[&[u8]], callee: bool) -> Value {
         caller_frame: false,
         proof: HypothesisSet::EMPTY,
         left: crate::dataflow::Left::NOTHING,
+        may: crate::dataflow::MayLeave::NOTHING,
         writes_nothing: false,
         moves_stack: false,
         gives_eax: crate::dataflow::GivesBack::Unknown,
@@ -309,6 +310,8 @@ fn walked(top: &[&[u8]], callee: bool) -> Value {
     for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
         let mut cx = Cx {
             summaries: &program.summaries,
+            writes: &program.writes,
+            changed: 0,
             changes: &program.changes,
             keys: &fixpoint.keys,
             arena: Arena::Reading(&sets),

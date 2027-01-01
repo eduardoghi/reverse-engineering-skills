@@ -368,7 +368,7 @@ impl Second {
                         false => format!("under {}, ", super::joined(assumed.names())),
                     };
                     let what = match rests {
-                        Some(_) => "left another value in the frame, where the object was",
+                        Some(_) => "may have left another value in the frame, where the object was",
                         None => {
                             "writes at a place of the frame that is not known, and may have \
                              changed where the object was"

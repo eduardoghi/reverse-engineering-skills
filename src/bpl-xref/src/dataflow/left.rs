@@ -28,6 +28,8 @@ use super::domain::{
     self, Arena, EAX, EBP, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
 };
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::may::list::Listing;
+use super::may::{self, Changed, MayWrite, Writes};
 use super::solve::{JOIN_WORK, STEP_WORK, charge_budget};
 use super::state::{Keys, State, search_work, spend};
 use super::transfer::{
@@ -293,7 +295,7 @@ impl Parts {
 }
 
 /// The bytes of a dword.
-const DWORD: u8 = 4;
+pub(super) const DWORD: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Place {
@@ -702,8 +704,8 @@ impl Reach {
     }
 }
 
-/// What the body of `program` leaves, given its fixed point. Each block is paid for before it is
-/// read.
+/// What the body of `program` leaves, given its fixed point, and in `list` what it may write on some
+/// path. Each block is paid for before it is read.
 pub(super) fn left(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -711,6 +713,7 @@ pub(super) fn left(
     keys: &[i32],
     sets: &Sets,
     summaries: &[CallSummary],
+    list: &mut Writes,
 ) -> Result<Left, Exhaustion> {
     let stores = program.ops.iter().map(most_places).sum::<usize>();
     charge_budget(budget, program.ops.len() as u64)?;
@@ -723,14 +726,14 @@ pub(super) fn left(
     // Each value of a place takes a write, and so does each one of what the routine received.
     let each = each + size_of::<(Received, Write)>() + size_of::<(u8, Put)>();
     let room = stores * each + blocks + program.ops.len() * size_of::<u32>();
-    let room = room + stores.min(BATCH) * size_of::<Found>();
+    let room = room + stores.min(BATCH) * size_of::<Found>() + Listing::bytes(program, stores);
     budget
         .reserve_temp(room as u64)
         .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
     let run = (|| {
-        if !may_leave(budget, program, states)? {
-            return Ok(Left::NOTHING);
-        }
+        // Whether some place may have a known value at every return. The list needs the blocks anyway.
+        let mut leaves = may_leave(budget, program, states)?;
+        let mut listing = Listing::default();
         let mut touched = Vec::with_capacity(stores);
         let mut records = Records::default();
         for (at, block) in program.blocks.iter().enumerate() {
@@ -741,6 +744,8 @@ pub(super) fn left(
             let mut pay = |units| charge_budget(budget, units);
             let mut cx = Cx {
                 summaries,
+                writes: &[],
+                changed: 0,
                 keys,
                 changes: &program.changes,
                 arena: Arena::Reading(sets),
@@ -749,13 +754,20 @@ pub(super) fn left(
             };
             let mut state = transfer::start(&states[at], &mut cx)?;
             let mut near = Near::default();
-            for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
+            listing.start_block();
+            for (number, (op, &site)) in
+                (block.first_op..).zip(program.ops(block).iter().zip(program.sites(block)))
+            {
                 records.see(&state, op, site, sets);
-                if touches(op)
-                    && let Some(touch) = touch(&state, &near, op, site, at as u32, &mut cx)?
+                let block = at as u32;
+                let popped = popped(&state, op, site, &mut cx)?;
+                if leaves
+                    && touches(op)
+                    && let Some(touch) = touch_of(&state, &near, op, popped, block, sets)
                 {
                     touched.extend(touch.dwords());
                 }
+                listing.see(&state, &near, op, (block, number, site), popped, sets);
                 near.step(&state, op);
                 transfer::apply(&mut state, op, site, &mut cx)?;
             }
@@ -763,9 +775,13 @@ pub(super) fn left(
             // frame unknown, and the jump is taken to find the return address as a `ret` is.
             let entry = Kind::Entry { reg: ESP, delta: 0 };
             let esp = state.reg(ESP).kind();
-            if block.jumps_out && esp != entry && !matches!(esp, Kind::TopF) {
-                return Ok(Left::NOTHING);
-            }
+            leaves &= !block.jumps_out || esp == entry || matches!(esp, Kind::TopF);
+        }
+        let found = listing.finish(budget, program, states)?;
+        list.add(budget.parent_mut(), &found)?;
+        drop(found);
+        if !leaves {
+            return Ok(Left::NOTHING);
         }
         debug_assert!(touched.len() <= stores, "more places than were reserved");
         records.settle(budget, &mut touched)?;
@@ -1164,40 +1180,10 @@ fn number(value: Value, sets: &Sets) -> Option<Option<u32>> {
     }
 }
 
-/// What the instruction `op` at `site` does in `state`, `None` when it only writes in the frame of
-/// the body.
-fn touch(
-    state: &State,
-    near: &Near,
-    op: &Op,
-    site: u32,
-    block: u32,
-    cx: &mut Cx<'_>,
-) -> Result<Option<Touch>, Exhaustion> {
-    let popped = match *op {
-        Op::Pop { store: Some(_), .. } => Some(transfer::load(state, Mem::stack(0, 4), site, cx)?),
-        _ => None,
-    };
-    Ok(touch_of(state, near, op, popped, block, cx.arena.sets()))
-}
-
-/// [`touch`], where a `pop` brings the value `popped`.
-fn touch_of(
-    state: &State,
-    near: &Near,
-    op: &Op,
-    popped: Option<Value>,
-    block: u32,
-    sets: &Sets,
-) -> Option<Touch> {
-    let anywhere = Touch {
-        block,
-        place: None,
-        size: 0,
-        value: None,
-        records: [None; 2],
-    };
-    let (mem, src) = match *op {
+/// Where `op` writes in `state`, and what it puts there when that is a value of its own. A push of
+/// what it reads from memory has none.
+pub(super) fn store_of(state: &State, op: &Op) -> Option<(Mem, Option<Src>)> {
+    Some(match *op {
         Op::Store { mem, src } => (mem, Some(src)),
         Op::XchgMem { reg, mem } => (mem, Some(Src::Reg(reg))),
         Op::Push { src, delta } => (Mem::stack(delta, delta.unsigned_abs() as u8), src),
@@ -1221,7 +1207,37 @@ fn touch_of(
             let disp = mem.disp.wrapping_add(moved);
             (Mem { disp, ..mem }, None)
         }
-        _ => return Some(anywhere),
+        _ => return None,
+    })
+}
+
+/// What `op` at `site` takes from the stack in `state`, when it is a `pop` to memory.
+fn popped(state: &State, op: &Op, site: u32, cx: &mut Cx<'_>) -> Result<Option<Value>, Exhaustion> {
+    Ok(match *op {
+        Op::Pop { store: Some(_), .. } => Some(transfer::load(state, Mem::stack(0, 4), site, cx)?),
+        _ => None,
+    })
+}
+
+/// What the instruction `op` does in `state`, `None` when it only writes in the frame of the body. A
+/// `pop` to memory brings the value `popped`.
+fn touch_of(
+    state: &State,
+    near: &Near,
+    op: &Op,
+    popped: Option<Value>,
+    block: u32,
+    sets: &Sets,
+) -> Option<Touch> {
+    let anywhere = Touch {
+        block,
+        place: None,
+        size: 0,
+        value: None,
+        records: [None; 2],
+    };
+    let Some((mem, src)) = store_of(state, op) else {
+        return Some(anywhere);
     };
     // No caller has the frame in the block of the thread.
     if let (Spot::Thread(at), rests) = transfer::place(state, mem, sets)
@@ -1290,7 +1306,7 @@ fn told(value: Value, sets: &Sets) -> Option<Option<Put>> {
 }
 
 /// What the routine received that `kind` is, and the distance from it.
-fn received(kind: Kind) -> Option<(Received, i32)> {
+pub(super) fn received(kind: Kind) -> Option<(Received, i32)> {
     match kind {
         Kind::Entry { reg, delta } => Some((Received::Register(reg), delta)),
         Kind::Arg { offset, delta } => Some((Received::Argument(offset), delta)),
@@ -1301,10 +1317,10 @@ fn received(kind: Kind) -> Option<(Received, i32)> {
 /// The registers that the block leaves at a distance from what a load gave, with its instruction,
 /// which the states do not have.
 #[derive(Clone, Copy, Debug, Default)]
-struct Near([Option<(u32, i32)>; GPRS]);
+pub(super) struct Near([Option<(u32, i32)>; GPRS]);
 
 impl Near {
-    fn of(&self, state: &State, reg: Gpr) -> Option<(u32, i32)> {
+    pub(super) fn of(&self, state: &State, reg: Gpr) -> Option<(u32, i32)> {
         let loaded = || match state.reg(reg).kind() {
             Kind::Origin {
                 site,
@@ -1607,11 +1623,13 @@ pub(crate) struct Written {
 }
 
 /// What a call does to the frame of the caller by what its callee leaves.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Reached {
     /// What the base of the summary is, by the ESP of the entry of the caller.
     pub base: Option<i32>,
     pub writes: [Option<Written>; 2 * MOST_LEFT],
+    /// The positions that it may change on some path.
+    pub may: Vec<Changed>,
     /// It may leave a value in any other position, by the ESP of a caller that does not know it or
     /// because the summary is cut.
     pub anywhere: bool,
@@ -1622,24 +1640,29 @@ pub(crate) struct Reached {
     pub hypotheses: HypothesisSet,
 }
 
-/// What the callee of `summary` leaves in the frame of the caller that calls it in `state`. The
-/// positions are paid for before they are read. The record of an exception frame may be of the
-/// caller, and is left to who knows its place.
+/// What the callee of `summary` leaves in the frame of the caller that calls it in `state`, and what
+/// it may change there by the part of `all` that has its writes. The positions are paid for before
+/// they are read. The record of an exception frame may be of the caller, and is left to who knows its
+/// place.
 pub(crate) fn written(
     state: &State,
     summary: &CallSummary,
+    all: &[MayWrite],
     keys: &Keys,
     pay: &mut dyn FnMut(u64) -> Result<(), Exhaustion>,
 ) -> Result<Reached, Exhaustion> {
+    let list = summary.may.of(all);
     let mut out = Reached {
         base: None,
         writes: [None; 2 * MOST_LEFT],
+        may: Vec::new(),
         anywhere: false,
         cut: None,
         hypotheses: HypothesisSet::EMPTY,
     };
     let left = &summary.left;
     if left.is_empty() {
+        may::in_frame(state, summary, list, keys, pay, &mut out)?;
         return Ok(out);
     }
     // What every position of the caller rests on after the call. An address that rests on anything
@@ -1691,7 +1714,7 @@ pub(crate) fn written(
         _ => unknown || lost,
     };
     out.cut = left.cut.filter(|_| is_missed);
-    out.anywhere = lost || out.cut.is_some();
+    out.anywhere |= lost || out.cut.is_some();
     if let Some((base, rests)) = base {
         out.hypotheses = rests;
         out.base = Some(base);
@@ -1734,6 +1757,7 @@ pub(crate) fn written(
     }
     #[cfg(test)]
     LEFT_PLACES.with(|count| count.set(count.get() + out.writes.iter().flatten().count()));
+    may::in_frame(state, summary, list, keys, pay, &mut out)?;
     Ok(out)
 }
 

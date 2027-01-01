@@ -21,6 +21,7 @@ mod frame;
 pub(super) mod interpreter;
 mod lattice;
 mod locals;
+mod may;
 mod order;
 mod origins;
 mod points;

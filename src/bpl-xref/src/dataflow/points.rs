@@ -331,6 +331,8 @@ fn replay_block(
     let mut pay = |units| solve::charge_replay(budget, units);
     let mut cx = Cx {
         summaries: &solution.summaries,
+        writes: &solution.writes,
+        changed: 0,
         keys: &solution.keys,
         changes: &solution.changes,
         arena: Arena::Reading(&solution.sets),

@@ -79,6 +79,7 @@ use super::effects::{CallEffects, CallFlow, CallSummary, UNKNOWN_CALL};
 use super::frame::events::Noting;
 use super::hypotheses::HypothesisSet;
 use super::left;
+use super::may::MayWrite;
 use super::points::{Finder, Located, locate_work};
 use super::solve::{self, Meter, Pointed, Program, VisitOrder};
 use super::state::spend;
@@ -912,6 +913,10 @@ impl CallEffects for Applied<'_> {
             .copied()
             .unwrap_or(UNKNOWN_CALL)
     }
+
+    fn writes(&self) -> &[MayWrite] {
+        &self.solution.writes
+    }
 }
 
 /// The points of one query of definitions, the addresses sorted and distinct, with the place of
@@ -978,7 +983,7 @@ impl Solution {
         if let Err(stop) = budget.charge_work(work, WorkKind::Query) {
             return Ok(Err(quota(stop)));
         }
-        let bytes = super::program_bytes(flow, instructions)
+        let mut bytes = super::program_bytes(flow, instructions)
             .saturating_add(solver_bytes(flow.blocks.len() as u64, asked))
             .saturating_add(noted.saturating_mul(size_of::<Note>() as u64));
         if let Err(stop) = budget.reserve_temp(bytes) {
@@ -1007,8 +1012,17 @@ impl Solution {
                 &applied,
                 instructions,
                 noting.other,
+                &mut bytes,
             ),
-            _ => super::program(&mut meter, image, flow, &applied, instructions, &mut noting),
+            _ => super::program(
+                &mut meter,
+                image,
+                flow,
+                &applied,
+                instructions,
+                &mut noting,
+                &mut bytes,
+            ),
         };
         let notes = noting.notes;
         let run = decoded.and_then(|mut program| {

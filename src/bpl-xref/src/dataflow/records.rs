@@ -762,7 +762,7 @@ impl<'a> Lot<'a> {
             return Ok(());
         }
         let keys = &code.fixpoint.keys;
-        let reached = left::written(state, summary, keys, &mut *pay)?;
+        let reached = left::written(state, summary, &[], keys, &mut *pay)?;
         if let Some(cut) = reached.cut {
             return Err(Exhaustion::Cfg(cut));
         }

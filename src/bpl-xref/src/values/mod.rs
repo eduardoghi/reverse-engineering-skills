@@ -71,6 +71,7 @@ use crate::dataflow::points::{self, Finder, Located, Position, Read, Reads, Want
 use crate::dataflow::{
     self, DataflowOptions, DataflowResult, DefinitionStats, DegradeCause, EBP, FlowEvidence, Gpr,
     HypothesisSet, KeptAtReturns, Observe, Part, Positions, SET_ATOMS, Solution, VisitOrder,
+    Writes,
 };
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
@@ -204,6 +205,8 @@ struct Fused<'v, 'f> {
     /// The proof of the registers the body keeps, on the program of the
     /// analysis, when the body needs its dataflow.
     proof: Option<Result<KeptAtReturns, Exhaustion>>,
+    /// What the body may write in what it receives, found with the proof.
+    writes: Writes,
 }
 
 impl Observe for Fused<'_, '_> {
@@ -665,6 +668,7 @@ pub(crate) fn analyse(
         },
         replayed: false,
         proof: None,
+        writes: Writes::default(),
     };
     let analysed = session.effects.analyse_with(
         cfg,
@@ -704,7 +708,14 @@ pub(crate) fn analyse(
                 && let Some(reader) = reader.filter(|reader| reader.needs_dataflow())
             {
                 let asks = reader.asks();
-                observer.proof = dataflow::kept_in_program(budget, flow, program, solution, asks);
+                observer.proof = dataflow::kept_in_program(
+                    budget,
+                    flow,
+                    program,
+                    solution,
+                    asks,
+                    &mut observer.writes,
+                );
             }
             Ok(Ok(formed))
         },
@@ -716,6 +727,7 @@ pub(crate) fn analyse(
         reader,
         replayed,
         proof,
+        writes,
     } = observer;
     if finder.instructions > instructions {
         return Err(CfgError::Internal(
@@ -744,7 +756,7 @@ pub(crate) fn analyse(
                 && (!needs_dataflow || found.is_some())
             {
                 let facts = crate::abi::with_proof(flow, facts, found);
-                session.effects.keep_body(image, flow, facts, cfg);
+                session.effects.keep_body(image, flow, facts, &writes, cfg);
             }
         }
         Some(reader) => reader.discard(cfg),

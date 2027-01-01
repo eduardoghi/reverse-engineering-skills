@@ -68,8 +68,8 @@ fn stores(all: impl IntoIterator<Item = (u32, u32)>) -> Vec<u8> {
 }
 
 /// A routine that leaves a number where its caller keeps the object takes the class away, whatever
-/// the instruction and however the address is told. One that writes elsewhere, or that may leave
-/// what was there, takes nothing.
+/// the instruction and however the address is told. One that writes elsewhere, or that leaves what was
+/// there, takes nothing.
 #[test]
 fn a_number_that_a_routine_leaves_in_the_frame_of_its_caller_takes_the_class_away() {
     let own = [
@@ -105,8 +105,6 @@ fn a_number_that_a_routine_leaves_in_the_frame_of_its_caller_takes_the_class_awa
     assert_eq!(seen.level, "candidate");
     assert!(text.contains("left another value"), "{text}");
     let near = stores([(KEPT - 4, 5), (KEPT + 4, 5)]);
-    // mov [esp+1Ch], edx; ret, of a value that may be the one that was there
-    let unknown = [0x89, 0x54, 0x24, 0x1c, 0xc3];
     // mov eax, [esp+1Ch]; mov dword [esp+1Ch], 5; mov [esp+1Ch], eax; ret
     let back = [
         &[0x8b, 0x44, 0x24, 0x1c][..],
@@ -114,18 +112,128 @@ fn a_number_that_a_routine_leaves_in_the_frame_of_its_caller_takes_the_class_awa
         &[0x89, 0x44, 0x24, 0x1c, 0xc3],
     ]
     .concat();
-    // test eax, eax; je over the store, and the ret
-    let maybe = [&[0x85, 0xc0, 0x74, 11], &whole[..]].concat();
     // mov ecx, 0; mov eax, 5; lea edi, [esp+1Ch]; rep stosd; ret
     let mut none = own[3].to_vec();
     none[1] = 0;
-    // mov eax, 5; lea edi, [esp+1Ch]; rep stosd; ret, as many times as ECX says
-    let some = &own[3][5..];
-    for code in [&[0xc3][..], &near, &unknown, &back, &maybe, &none, some] {
+    for code in [&[0xc3][..], &near, &back, &none] {
         let (seen, text, cut) = after(code);
         assert_eq!((seen.level, cut), ("conditional", 0), "{code:02x?}");
         assert!(!text.contains("left another value"), "{text}");
     }
+}
+
+/// A routine that may change the place where its caller keeps the object takes the class away, though
+/// some path does not, and though nothing tells what it puts there. One that leaves the place as it
+/// was takes nothing.
+#[test]
+fn a_routine_that_may_change_the_place_of_the_object_takes_the_class_away() {
+    // lea eax, [ebp-4], the place after the one of the object
+    const PLACE: Code<'static> = Bytes(&[0x8d, 0x45, 0xfc]);
+    let whole = stores([(KEPT, 5)]);
+    // test ecx, ecx; je over the store, and the ret
+    let maybe = [&[0x85, 0xc9, 0x74, 11], &whole[..]].concat();
+    let by_stack = [
+        &maybe[..],
+        // mov edx, [edx]; mov [esp+1Ch], edx; ret
+        &[0x8b, 0x12, 0x89, 0x54, 0x24, 0x1c, 0xc3],
+        // or byte [esp+1Dh], 1; ret
+        &[0x80, 0x4c, 0x24, 0x1d, 1, 0xc3],
+        // mov eax, 5; lea edi, [esp+1Ch]; rep stosd; ret, as many times as ECX says
+        &[0xb8, 5, 0, 0, 0, 0x8d, 0x7c, 0x24, 0x1c, 0xf3, 0xab, 0xc3],
+    ];
+    for code in by_stack {
+        let (seen, text, cut) = after(code);
+        assert_eq!((seen.level, cut), ("candidate", 0), "{code:02x?}");
+        assert!(text.contains("left another value"), "{text}");
+    }
+    // mov [esp+1Ch], edx; ret, whose value is the one of EDX before the call
+    let (seen, _, cut) = after(&[0x89, 0x54, 0x24, 0x1c, 0xc3]);
+    assert_eq!((seen.level, cut), ("candidate", 0));
+    let by_address = [
+        // mov [eax-4], edx; ret
+        &[0x89, 0x50, 0xfc, 0xc3][..],
+        // test ecx, ecx; je over mov [eax-4], edx; ret
+        &[0x85, 0xc9, 0x74, 3, 0x89, 0x50, 0xfc, 0xc3],
+        // mov [eax+ecx*4-4], edx; ret
+        &[0x89, 0x54, 0x88, 0xfc, 0xc3],
+        // push edx; pop [eax-4]; ret
+        &[0x52, 0x8f, 0x40, 0xfc, 0xc3],
+        // cmpxchg [eax-4], edx; ret
+        &[0x0f, 0xb1, 0x50, 0xfc, 0xc3],
+    ];
+    for code in by_address {
+        let (seen, _, cut) = around(&[PLACE], code, &[]);
+        assert_eq!((seen.level, cut), ("candidate", 0), "{code:02x?}");
+    }
+    let honest = [
+        &[0xc3][..],
+        // mov ecx, [eax-4]; mov [eax-4], edx; mov [eax-4], ecx; ret
+        &[0x8b, 0x48, 0xfc, 0x89, 0x50, 0xfc, 0x89, 0x48, 0xfc, 0xc3],
+        // mov [eax], edx; mov [eax-8], edx; ret
+        &[0x89, 0x10, 0x89, 0x50, 0xf8, 0xc3],
+        // and ecx, 3; mov [eax+ecx*4-20], edx; ret
+        &[0x83, 0xe1, 3, 0x89, 0x54, 0x88, 0xec, 0xc3],
+    ];
+    let asked = |code| {
+        let (seen, text, cut) = around(&[PLACE], code, &[]);
+        assert_eq!((seen.level, cut), ("conditional", 0), "{code:02x?}: {text}");
+        seen.assumed
+    };
+    for code in honest {
+        assert_eq!(asked(code), asked(honest[0]), "{code:02x?}");
+    }
+}
+
+/// A routine that puts in the place the object that its caller passes gives it to the place, when
+/// every path does and nothing else that it writes may be there.
+#[test]
+fn a_routine_that_puts_an_object_in_a_place_gives_it_the_class() {
+    // mov [ebp-12], eax; mov dword [ebp-8], 0; lea ecx, [ebp-4]; lea eax, [ebp-4]; mov edx, [ebp-12]
+    const EMPTY: Code<'static> = Bytes(&[
+        0x89, 0x45, 0xf4, 0xc7, 0x45, 0xf8, 0, 0, 0, 0, 0x8d, 0x4d, 0xfc, 0x8d, 0x45, 0xfc, 0x8b,
+        0x55, 0xf4,
+    ]);
+    let ask = |first: Code<'static>, code: &[u8]| {
+        let mut made = Passing::new();
+        let (routine, _) = made.unnamed(&[Bytes(code)]);
+        let (other, _) = made.unnamed(&[Bytes(&[0xc7, 0x00, 5, 0, 0, 0, 0xc3])]);
+        // lea eax, [ebp-4]; mov dword [eax], 5; ret, for the other one, whose list comes with the one of the first
+        let next = Bytes(&[0x8d, 0x45, 0xfc]);
+        let all = [
+            ENTER,
+            first,
+            Call(routine),
+            next,
+            Call(other),
+            TAKE,
+            TABLE,
+            BY_EDX,
+            LEAVE,
+        ];
+        let (start, site) = made.unnamed(&all);
+        let (seen, text, cut) = answer(made, start, site);
+        assert_eq!(cut, 0, "{text}");
+        seen.level
+    };
+    // mov [eax-4], edx; ret
+    let puts = [0x89, 0x50, 0xfc, 0xc3];
+    // test ebx, ebx; je over mov [eax-4], edx; ret
+    let maybe = [0x85, 0xdb, 0x74, 3, 0x89, 0x50, 0xfc, 0xc3];
+    // mov [eax-4], edx; mov dword [ecx-4], 5; ret
+    let both = [0x89, 0x50, 0xfc, 0xc7, 0x41, 0xfc, 5, 0, 0, 0, 0xc3];
+    assert_eq!(ask(EMPTY, &puts), "conditional");
+    assert_eq!(ask(EMPTY, &maybe), "candidate");
+    assert_eq!(ask(EMPTY, &both), "candidate");
+    // mov [ecx-4], edx; mov dword [eax-4], 5; ret
+    let other = [0x89, 0x51, 0xfc, 0xc7, 0x40, 0xfc, 5, 0, 0, 0, 0xc3];
+    assert_eq!(ask(EMPTY, &other), "candidate");
+    // mov [eax-4], edx; mov [ebx], ecx; ret, where nothing says what EBX is
+    let foreign = [0x89, 0x50, 0xfc, 0x89, 0x0b, 0xc3];
+    assert_eq!(ask(EMPTY, &foreign), "candidate");
+    // mov [ebp-8], eax; mov edx, eax; lea eax, [ebp-4], where the place has the same object
+    const SAME: Code<'static> = Bytes(&[0x89, 0x45, 0xf8, 0x8b, 0xd0, 0x8d, 0x45, 0xfc]);
+    assert_eq!(ask(SAME, &puts), "conditional");
+    assert_eq!(ask(SAME, &maybe), "conditional");
 }
 
 /// A number put over a block that was just cleared is told whatever else is put there, and when they
@@ -147,20 +255,20 @@ fn a_number_over_a_cleared_block_takes_the_class_away() {
         code.extend(&numbers[..numbers.len() - 1]);
         code.extend(last);
         code.push(0xc3);
-        // mov ecx, 5
-        around(&[Bytes(&[0xb9, 5, 0, 0, 0])], &code, next)
+        // mov ecx, 5; mov edx, eax
+        around(&[Bytes(&[0xb9, 5, 0, 0, 0, 0x8b, 0xd0])], &code, next)
     };
+    let same = [0x89, 0x54, 0x24, KEPT as u8]; // mov [esp+1Ch], edx
     let given = [0x89, 0x4c, 0x24, KEPT as u8]; // mov [esp+1Ch], ecx
     for count in [0, 1, 7, 15, 16, 17, 19] {
         let (seen, text, cut) = after(count, &given, &[]);
         assert_eq!((seen.level, cut), ("candidate", 0), "{count}: {text}");
         assert!(text.contains("left another value"), "{text}");
-        // mov [esp+1Ch], edx, of a value that may be the one that was there
-        let (seen, text, cut) = after(count, &[0x89, 0x54, 0x24, KEPT as u8], &[]);
+        // the object that the place has
+        let (seen, text, cut) = after(count, &same, &[]);
         assert_eq!((seen.level, cut), ("conditional", 0), "{count}: {text}");
     }
     // Then the farthest numbers are left out, and only who reads one of them needs it.
-    let edx = [0x89, 0x54, 0x24, KEPT as u8];
     // mov ecx, [ebp+at], where the first is the place of a number that is told
     let told = Bytes(&[0x8b, 0x8d, 4, 0, 0, 0]);
     let cut = Bytes(&[0x8b, 0x8d, 0x90, 0, 0, 0]);
@@ -169,7 +277,7 @@ fn a_number_over_a_cleared_block_takes_the_class_away() {
         .enumerate()
     {
         let next: Vec<_> = next.into_iter().collect();
-        let (seen, text, cut) = after(36, &edx, &next);
+        let (seen, text, cut) = after(36, &same, &next);
         assert_eq!(
             (seen.level == "conditional", cut),
             (!is_cut, u64::from(is_cut)),
@@ -179,14 +287,14 @@ fn a_number_over_a_cleared_block_takes_the_class_away() {
     }
     // mov [esp+at], ecx in one between those, which the caller reads by mov ecx, [ebp+84h]
     let place = (KEPT + 0x8c).to_le_bytes();
-    let last = [&edx[..], &[0x89, 0x8c, 0x24], &place].concat();
+    let last = [&same[..], &[0x89, 0x8c, 0x24], &place].concat();
     let next = Bytes(&[0x8b, 0x8d, 0x84, 0, 0, 0]);
     let (seen, text, cut) = after(36, &last, &[next]);
     assert_eq!((seen.level, cut), ("conditional", 0), "{text}");
 }
 
 /// What a routine clears after it put a value there reaches no return, so it is no reason to keep the
-/// class.
+/// class. What it puts after it cleared the place does.
 #[test]
 fn a_value_that_a_routine_clears_later_keeps_no_class() {
     let given: &[u8] = &[0x89, 0x54, 0x24, 0x1c]; // mov [esp+1Ch], edx
@@ -195,19 +303,24 @@ fn a_value_that_a_routine_clears_later_keeps_no_class() {
     let some: &[u8] = &[0x85, 0xc9, 0x74, 1, 0x90]; // test ecx, ecx; je +1; nop
     let over: &[u8] = &[0x85, 0xc9, 0x74, 4]; // test ecx, ecx; je +4
     let turn: &[u8] = &[0x49, 0x75, 0xf9]; // dec ecx; jne to the write
-    let level = |code: &[&[u8]]| after(&[&code.concat()[..], &[0xc3]].concat()).0.level;
+    // mov edx, eax, with the object that the place has
+    let same: &[Code<'static>] = &[Bytes(&[0x8b, 0xd0])];
+    let level = |code: &[&[u8]]| {
+        let code = [&code.concat()[..], &[0xc3]].concat();
+        around(same, &code, &[]).0.level
+    };
     for last in [wide, number] {
         assert_eq!(level(&[given, some, last]), "candidate");
         assert_eq!(level(&[over, given, last]), "candidate");
         assert_eq!(level(&[given, turn, last]), "candidate");
         assert_eq!(level(&[given, some, given, some, last]), "candidate");
         assert_eq!(level(&[last, some, given]), "conditional");
-        assert_eq!(level(&[last, over, given]), "conditional");
+        assert_eq!(level(&[last, over, given]), "candidate");
     }
 }
 
 /// A routine that leaves an argument on some of its paths and another one on the rest takes the class
-/// away when the caller knows both and neither is the object.
+/// away unless both are the object.
 #[test]
 fn a_routine_that_leaves_one_of_two_values_takes_the_class_away() {
     let wide: &[u8] = &[0x0f, 0x11, 0x44, 0x24, 0x1c]; // movups [esp+1Ch], xmm0
@@ -227,10 +340,10 @@ fn a_routine_that_leaves_one_of_two_values_takes_the_class_away() {
             seen.level
         };
         assert_eq!(level(&[ECX_OF, EDX_OF]), "candidate");
-        assert_eq!(level(&[ECX_SAME, EDX_OF]), "conditional");
-        assert_eq!(level(&[ECX_OF, EDX_SAME]), "conditional");
-        assert_eq!(level(&[ECX_OF]), "conditional");
-        assert_eq!(level(&[EDX_OF]), "conditional");
+        assert_eq!(level(&[ECX_SAME, EDX_OF]), "candidate");
+        assert_eq!(level(&[ECX_OF, EDX_SAME]), "candidate");
+        assert_eq!(level(&[ECX_OF]), "candidate");
+        assert_eq!(level(&[ECX_SAME, EDX_SAME]), "conditional");
     }
 }
 
@@ -319,6 +432,14 @@ fn a_number_left_by_an_unknown_stack_pointer_leaves_nothing_supposed() {
         (own, "conditional"),
         (foreign, "conditional"),
         (vec![0xc3], "conditional"),
+        // mov [esp+8], edx; ret 4 and mov [esp+4], edx; ret 4
+        (vec![0x89, 0x54, 0x24, 8, 0xc2, 4, 0], "candidate"),
+        (vec![0x89, 0x54, 0x24, 4, 0xc2, 4, 0], "conditional"),
+        // test eax, eax; je over mov [esp+1Ch], edx; ret
+        (
+            vec![0x85, 0xc0, 0x74, 4, 0x89, 0x54, 0x24, KEPT as u8, 0xc3],
+            "candidate",
+        ),
     ] {
         let (seen, text, cut) = around(&[UNKNOWN_CALL], &code, &[]);
         assert_eq!((seen.level, cut), (level, 0), "{code:02x?} {text}");
@@ -333,7 +454,7 @@ fn a_number_left_by_an_unknown_stack_pointer_leaves_nothing_supposed() {
 }
 
 /// A write in a variable of the module or in the block of the thread is in no frame, so it does not
-/// hide the number that the routine left before it. One that may be anywhere does.
+/// hide the number that the routine left before it. Neither does one by an address that is not known.
 #[test]
 fn a_write_out_of_every_frame_hides_no_number() {
     let mut store = stores([(KEPT, 5)]);
@@ -348,7 +469,7 @@ fn a_write_out_of_every_frame_hides_no_number() {
         (global, "candidate"),
         (by_ecx, "candidate"),
         (thread, "candidate"),
-        (foreign, "conditional"),
+        (foreign, "candidate"),
     ] {
         let (seen, text, cut) = after(&[&store[..], &code, &[0xc3]].concat());
         assert_eq!((seen.level, cut), (level, 0), "{code:02x?} {text}");
@@ -486,14 +607,14 @@ fn a_routine_that_ends_in_a_jump_leaves_what_it_wrote_before() {
             assert_eq!(only, leaves);
         }
         let on_one_path = ends(&|package, other| jump(package, other, &maybe));
-        assert!(!on_one_path);
+        assert!(on_one_path);
         if named {
-            // That code gets another stack pointer than a return would give.
+            // That code gets another stack pointer than a return would give, after the write.
             let moved = ends(&|package, other| jump(package, other, &moved));
-            assert!(!moved);
+            assert!(moved);
         }
         let before = ends(&|package, other| either(package, other, write));
-        assert!(!before);
+        assert!(before);
         let after = ends(&|package, other| {
             let code = [write, &[0x85, 0xc9, 0x0f, 0x84]].concat();
             let start = package.put(&code);
@@ -539,8 +660,8 @@ fn a_routine_leaves_a_number_however_it_gets_there() {
 }
 
 /// After a call of its own a routine still knows its frame, a saved register and what it keeps there
-/// under the convention, which the caller supposes too. It does not know its ESP, and a call after
-/// the write may put back what was there.
+/// under the convention, which the caller supposes too. It does not know its ESP. A call after the
+/// write is not taken to put back what was there.
 #[test]
 fn a_routine_that_calls_another_leaves_a_number_after_the_call() {
     let call = [0xff, 0xd2]; // call edx
@@ -559,7 +680,7 @@ fn a_routine_that_calls_another_leaves_a_number_after_the_call() {
     for (code, level) in [
         (framed(&[&call, &write]), "candidate"),
         (kept, "candidate"),
-        (framed(&[&write, &call]), "conditional"),
+        (framed(&[&write, &call]), "candidate"),
         (by_esp, "conditional"),
     ] {
         let (seen, text, cut) = after(&code);
@@ -1258,5 +1379,5 @@ fn the_cost_of_a_number_of_the_frame() {
         let file = made.app.package.build();
         spent(&[&file], &[site], false, Budget::default().limits()).1
     });
-    assert_eq!(costs, [22_209, 24_861]);
+    assert_eq!(costs, [22_209, 25_382]);
 }

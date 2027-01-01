@@ -6,7 +6,7 @@ use super::definition::{TraceBuffers, trace_function};
 use super::*;
 use crate::abi::read_work;
 use crate::cfg::{CfgLimits, CfgResource};
-use crate::dataflow::{EAX, EBX, ECX, ESP, Gpr, Origin};
+use crate::dataflow::{EAX, EBX, ECX, ESP, Gpr, Origin, Writes};
 use crate::x86::decode_bytes;
 use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView};
 
@@ -467,7 +467,11 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
             &[],
         )
         .unwrap();
-    assert!(!fresh.effects.keep_body(&b.view, &flow_b, facts, &mut cfg));
+    assert!(
+        !fresh
+            .effects
+            .keep_body(&b.view, &flow_b, facts, &Writes::default(), &mut cfg)
+    );
     let mut buffers = Buffers {
         vas: vec![va(CALLER)],
         located: vec![Located::Absent],

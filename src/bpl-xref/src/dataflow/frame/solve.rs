@@ -445,6 +445,19 @@ impl<'a> Frame<'a> {
                         site
                     };
                 }
+                // Of a part of it, or with what is around it.
+                EventKind::Write {
+                    spot: Spot::At(written),
+                    size,
+                    value: Written::Changed,
+                    pushed: false,
+                    ..
+                } if calls
+                    && i64::from(written) < i64::from(position) + 4
+                    && i64::from(position) < i64::from(written) + i64::from(size) =>
+                {
+                    return LocalSite::Left(at.0 as u32, event.hypotheses.bits());
+                }
                 EventKind::Call { cut: Some(by), .. } => {
                     site = LocalSite::Cut(at.0 as u32, by);
                 }

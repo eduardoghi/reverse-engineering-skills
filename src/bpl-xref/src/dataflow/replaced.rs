@@ -162,6 +162,8 @@ impl Replaced {
             let mut pay = |units| charge_budget(budget, units);
             let mut cx = Cx {
                 summaries,
+                writes: &[],
+                changed: 0,
                 keys,
                 changes: &program.changes,
                 arena: Arena::Reading(sets),

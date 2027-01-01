@@ -99,7 +99,7 @@ use crate::dataflow::frame::cleanup::Managed;
 use crate::dataflow::{
     self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
     DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, GivesBack, Hypothesis, HypothesisSet, Left,
-    Preservation, Solution, StackDelta,
+    MayLeave, MayWrite, Preservation, Solution, StackDelta, Writes,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
@@ -226,6 +226,7 @@ impl Fields {
             caller_frame: self.caller_frame.value,
             proof,
             left: self.left,
+            may: MayLeave::NOTHING,
             writes_nothing: self.writes_nothing,
             moves_stack: self.moves_stack,
             gives_eax: self.gives_eax,
@@ -406,6 +407,9 @@ pub struct CallEffect {
     /// by `fs` is why it was not read, or what the other code leaves when the body is only the jump.
     /// A body that was read has it in its facts.
     pub left: Left,
+    /// What the routine may write in what it received, by its own instructions, of the lists of the
+    /// cache.
+    pub(crate) may: MayLeave,
     /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap or
     /// a way to another code segment, past which it may link one, or returns to another place than
     /// the one after the call. So the dataflow states nothing of a function that calls it.
@@ -426,6 +430,7 @@ impl CallEffect {
             managed: None,
             refused: None,
             left: Left::NOTHING,
+            may: MayLeave::NOTHING,
             links_frame: false,
         }
     }
@@ -448,7 +453,10 @@ impl CallEffect {
         if self.refusal().is_some() {
             ConservativeEffects::SUMMARY
         } else {
-            self.fields.summary()
+            CallSummary {
+                may: self.may,
+                ..self.fields.summary()
+            }
         }
     }
 }
@@ -624,7 +632,9 @@ pub struct EffectCache {
     /// to it, so another image is refused.
     image: Option<ImageId>,
     /// Facts of the bodies of local targets that an analysis of their own flow read, by RVA.
-    bodies: BTreeMap<u32, BodyFacts>,
+    bodies: BTreeMap<u32, (BodyFacts, MayLeave)>,
+    /// What the routines read may write.
+    writes: Writes,
     /// The kind of the frames whose handlers receive their EBP from the routine of a stub, by
     /// the RVA of the stub, `None` when its bytes are not the measured ones
     /// ([`EffectCache::prepare_handlers`]).
@@ -636,7 +646,7 @@ pub struct EffectCache {
     /// instructions, for the callees of the bodies read.
     removed: BTreeMap<u32, Option<u16>>,
     /// What the code at an RVA leaves to the callers of the routines that only jump there.
-    jumps: BTreeMap<Jump, Result<Left, BodyRefusal>>,
+    jumps: BTreeMap<Jump, Result<Leaves, BodyRefusal>>,
     /// The code at an RVA read as the one of the routines that are only a jump there ([`elsewhere`]).
     reads: BTreeMap<u32, Read>,
     /// Whether that code returns with a frame that it links.
@@ -706,7 +716,8 @@ pub struct EffectStats {
 }
 
 /// [`read_calling`] of `flow`. When the flow is not exact, `left` says what it leaves before its
-/// jumps to other code, unless a limit cut a part of it, which refuses the body.
+/// jumps to other code, unless a limit cut a part of it, which refuses the body. What it may write is
+/// added to `list`.
 fn read_what_it_leaves<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,
@@ -714,8 +725,9 @@ fn read_what_it_leaves<'a>(
     removed: &dyn Fn(&CallRef) -> Option<u16>,
     links_frame: bool,
     left: &mut Left,
+    list: &mut Writes,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
-    let body = read_calling(budget, image, flow, removed)?;
+    let body = read_calling(budget, image, flow, removed, list)?;
     // the part that is not read may do anything to the caller
     if let Err(BodyRefusal::NotExact(_)) = body {
         if let Some(cut) = cut_before_jumps(budget, flow)? {
@@ -723,7 +735,7 @@ fn read_what_it_leaves<'a>(
         }
         // nothing is asked of a function that calls one that returns with a frame linked
         if !links_frame {
-            match left_before_jumps(budget, image, flow, removed)? {
+            match left_before_jumps(budget, image, flow, removed, list)? {
                 Ok(found) => *left = found,
                 Err(refusal) => return Ok(Err(refusal)),
             }
@@ -736,6 +748,13 @@ fn read_what_it_leaves<'a>(
 fn calls_what_is_no_code(flow: &Flow) -> bool {
     let mut calls = flow.calls.iter();
     calls.any(|call| leaves_the_code(target_of(call)))
+}
+
+/// What a routine leaves in what it received, for certain and on some path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Leaves {
+    left: Left,
+    may: MayLeave,
 }
 
 /// A routine that is only a jump.
@@ -755,6 +774,7 @@ struct Jump {
 struct Read {
     body: BodyInfo,
     left: Left,
+    may: MayLeave,
     links_frame: bool,
     /// Whether no quota cut the flow, so that `links_frame` is known.
     is_whole: bool,
@@ -826,7 +846,7 @@ impl EffectCache {
 
     /// The facts of the body at `rva` kept from the analysis of its own flow.
     pub fn kept_body(&self, rva: u32) -> Option<&BodyFacts> {
-        self.bodies.get(&rva)
+        self.bodies.get(&rva).map(|(facts, _)| facts)
     }
 
     /// Work of one search among the effects or the stubs, while `more` of
@@ -995,7 +1015,7 @@ impl EffectCache {
     /// call to its start needs neither its flow nor another reading. The flow is the exact one
     /// with `FlowOptions::LOCATE` of a local target of the image of the cache, and `facts` are
     /// what [`super::body::read_body`] gives for it, the registers it keeps included
-    /// (`body::with_proof`). The query work of the reading and the bytes of the entry are
+    /// (`body::with_proof`), with what it may write in `list`. The query work of the reading and the bytes of the entry are
     /// charged here. Nothing is kept for a target already prepared or kept, or when a quota
     /// refuses the charges.
     pub(crate) fn keep_body(
@@ -1003,6 +1023,7 @@ impl EffectCache {
         image: &PeView<'_>,
         flow: &Flow,
         facts: BodyFacts,
+        list: &Writes,
         budget: &mut CfgBudget<'_>,
     ) -> bool {
         if self.check(flow).is_err()
@@ -1018,7 +1039,7 @@ impl EffectCache {
         if self.entries.contains_key(&(0, rva)) || self.bodies.contains_key(&rva) {
             return false;
         }
-        let entry = size_of::<(u32, BodyFacts)>() as u64 * 2;
+        let entry = size_of::<(u32, (BodyFacts, MayLeave))>() as u64 * 2;
         if budget
             .charge_work(read_work(flow), WorkKind::Query)
             .is_err()
@@ -1027,8 +1048,15 @@ impl EffectCache {
             return false;
         }
         self.stats.bytes += entry;
+        let first = self.writes.end();
+        let work = budget.charge_work(list.end() as u64, WorkKind::Query);
+        let kept = work.is_ok() && self.writes.add(budget.parent_mut(), list.all()).is_ok();
+        self.stats.bytes += std::mem::take(&mut self.writes.charged);
+        if !kept {
+            return false;
+        }
         self.stats.bodies_kept += 1;
-        self.bodies.insert(rva, facts);
+        self.bodies.insert(rva, (facts, self.writes.since(first)));
         true
     }
 
@@ -1335,8 +1363,10 @@ impl EffectCache {
             };
         }
         // what a routine that only jumps leaves is in the flow of where it goes
-        if let Some(&facts) = self.bodies.get(&rva).filter(|facts| !facts.only_jumps()) {
+        let kept = self.bodies.get(&rva);
+        if let Some(&(facts, may)) = kept.filter(|(facts, _)| !facts.only_jumps()) {
             self.stats.bodies_reused += 1;
+            effect.may = may;
             effect.body = BodyInfo::Facts(facts);
             return Ok(self.finish(effect, Some(facts), index, va, budget));
         }
@@ -1350,6 +1380,7 @@ impl EffectCache {
         }
         effect.body = read.body;
         effect.left = read.left;
+        effect.may = read.may;
         effect.links_frame = read.links_frame;
         let facts = match effect.body {
             BodyInfo::Facts(facts) => Some(facts),
@@ -1374,6 +1405,7 @@ impl EffectCache {
         let mut read = Read {
             body: BodyInfo::InvalidStart,
             left: Left::NOTHING,
+            may: MayLeave::NOTHING,
             links_frame: false,
             is_whole: false,
         };
@@ -1426,7 +1458,9 @@ impl EffectCache {
         }
         self.stats.bodies += 1;
         let (links, left) = (read.links_frame, &mut read.left);
-        let mut body = self.read_body_of(image, index, imports, budget, flow, links, left)?;
+        let (mut body, may) =
+            self.read_body_of(image, index, imports, budget, flow, links, left)?;
+        read.may = may;
         if let Some(to) = only_jump(flow) {
             let jump = Jump {
                 to,
@@ -1435,9 +1469,9 @@ impl EffectCache {
                 is_elsewhere: false,
             };
             match self.left_by_jump(image, index, imports, flows, budget, jump, rva)? {
-                Ok(left) => read.left = left,
+                Ok(leaves) => (read.left, read.may) = (leaves.left, leaves.may),
                 Err(refusal) => {
-                    read.left = Left::NOTHING;
+                    (read.left, read.may) = (Left::NOTHING, MayLeave::NOTHING);
                     body = Err(refusal);
                 }
             }
@@ -1448,7 +1482,7 @@ impl EffectCache {
             if let Err(refusal) =
                 self.refuse_a_linker(image, index, imports, flows, budget, calls_out)?
             {
-                read.left = Left::NOTHING;
+                (read.left, read.may) = (Left::NOTHING, MayLeave::NOTHING);
                 body = Err(refusal);
             }
         }
@@ -1507,6 +1541,7 @@ impl EffectCache {
                 return Ok(Ok(Read {
                     body: BodyInfo::Refused(BodyRefusal::Exhausted(IN_TWO_PARTS)),
                     left: Left::NOTHING,
+                    may: MayLeave::NOTHING,
                     links_frame: false,
                     is_whole: false,
                 }));
@@ -1625,7 +1660,7 @@ impl EffectCache {
         budget: &mut CfgBudget<'_>,
         jump: Jump,
         from: u32,
-    ) -> Result<Result<Left, BodyRefusal>, CfgError> {
+    ) -> Result<Result<Leaves, BodyRefusal>, CfgError> {
         let refused = |stop: CfgStop| BodyRefusal::Exhausted(Exhaustion::Cfg(stop.resource()));
         let search = crate::values::search_work(self.jumps.len());
         if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
@@ -1639,7 +1674,7 @@ impl EffectCache {
         if matches!(left, Err(BodyRefusal::Exhausted(exhaustion)) if exhaustion.spent()) {
             return Ok(left);
         }
-        if let Err(exhaustion) = self.pay_entry::<(Jump, Result<Left, BodyRefusal>)>(budget) {
+        if let Err(exhaustion) = self.pay_entry::<(Jump, Result<Leaves, BodyRefusal>)>(budget) {
             return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
         }
         self.jumps.insert(jump, left);
@@ -1656,7 +1691,7 @@ impl EffectCache {
         budget: &mut CfgBudget<'_>,
         jump: Jump,
         from: u32,
-    ) -> Result<Result<Left, BodyRefusal>, CfgError> {
+    ) -> Result<Result<Leaves, BodyRefusal>, CfgError> {
         let start = Va(image.image_base().0 + u64::from(jump.to));
         let flow = flows.get(image, index, imports, start, FlowOptions::LOCATE, budget);
         if !jump.is_elsewhere
@@ -1681,7 +1716,7 @@ impl EffectCache {
         }
         let flow = match flow {
             Ok(flow) => flow,
-            Err(CfgError::InvalidStart) => return Ok(Ok(Left::NOTHING)),
+            Err(CfgError::InvalidStart) => return Ok(Ok(Leaves::default())),
             Err(CfgError::Exhausted(resource)) => {
                 return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(resource))));
             }
@@ -1699,16 +1734,19 @@ impl EffectCache {
         }
         let mut left = Left::NOTHING;
         let links = jump.links_frame;
-        match self.read_body_of(image, index, imports, budget, flow, links, &mut left)? {
+        let (body, may) =
+            self.read_body_of(image, index, imports, budget, flow, links, &mut left)?;
+        match body {
             Ok(facts) => left = facts.left,
             Err(BodyRefusal::NotExact(_)) => {}
             Err(refusal) => return Ok(Err(refusal)),
         }
+        let leaves = Leaves { left, may };
         if !jump.exact && left.is_empty() {
-            return Ok(Ok(left));
+            return Ok(Ok(leaves));
         }
         let refused = self.refuse_a_linker(image, index, imports, flows, budget, calls_out)?;
-        Ok(refused.map(|()| left))
+        Ok(refused.map(|()| leaves))
     }
 
     fn search_link<'a>(
@@ -1776,7 +1814,7 @@ impl EffectCache {
     }
 
     /// Reads the body of `flow` ([`read_what_it_leaves`]) with what the returns of its `callees`
-    /// remove.
+    /// remove, and what it may write.
     #[allow(clippy::too_many_arguments)]
     fn read_body_of<'a>(
         &mut self,
@@ -1787,24 +1825,28 @@ impl EffectCache {
         flow: &Flow,
         links_frame: bool,
         left: &mut Left,
-    ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
+    ) -> Result<(Result<BodyFacts, BodyRefusal>, MayLeave), CfgError> {
+        let refused = |exhaustion| (Err(BodyRefusal::Exhausted(exhaustion)), MayLeave::NOTHING);
         if let Err(exhaustion) = self.read_removed(image, index, imports, budget)? {
-            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+            return Ok(refused(exhaustion));
         }
         // the dataflow asks once for each call
         let search = crate::values::search_work(self.removed.len());
         if let Err(stop) = budget.charge_work(search * flow.calls.len() as u64, WorkKind::Query) {
-            let exhaustion = Exhaustion::Cfg(stop.resource());
-            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+            return Ok(refused(Exhaustion::Cfg(stop.resource())));
         }
         let removed = |call: &CallRef| match target_of(call) {
             Target::Local(rva) => self.removed.get(&rva).copied().flatten(),
             _ => None,
         };
         let redecode = budget.redecode_work();
-        let body = read_what_it_leaves(budget, image, flow, &removed, links_frame, left)?;
+        let first = self.writes.end();
+        let list = &mut self.writes;
+        let body = read_what_it_leaves(budget, image, flow, &removed, links_frame, left, list)?;
+        let may = self.writes.since(first);
+        self.stats.bytes += std::mem::take(&mut self.writes.charged);
         self.stats.body_redecode += budget.redecode_work() - redecode;
-        Ok(body)
+        Ok((body, may))
     }
 
     /// Reads what the returns of each of `callees` remove, once for each routine. The same reading
@@ -2151,6 +2193,10 @@ impl CallEffects for Bound<'_> {
         key(target_of(site))
             .and_then(|key| self.0.entries.get(&key))
             .map_or(ConservativeEffects::SUMMARY, CallEffect::summary)
+    }
+
+    fn writes(&self) -> &[MayWrite] {
+        self.0.writes.all()
     }
 
     fn handler_ebp(&self, _flow: &Flow, frame: &ExceptionFrame) -> bool {

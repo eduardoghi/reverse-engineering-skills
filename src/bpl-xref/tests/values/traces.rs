@@ -327,6 +327,7 @@ fn a_place_of_the_frame_leads_to_the_entry_that_it_holds() {
     const KEPT: [u8; 4] = [0x55, 0x8b, 0xec, 0x50];
     const SHARED: u32 = LEAF;
     const NESTED: u32 = LEAF + 0x20;
+    const OTHER: u32 = LEAF + 0x40;
     let framed = |rest: &[u8]| [&KEPT[..], rest].concat();
     let with_call = |before: &[u8], target, after: &[u8]| {
         let mut code = framed(before);
@@ -410,16 +411,22 @@ fn a_place_of_the_frame_leads_to_the_entry_that_it_holds() {
             ECX,
             Some(EAX),
         ),
-        // The routine uses the frame of its caller.
+        // The routine writes EDX there.
         (
             "call one without a frame of its own; mov ecx, [ebp-4]",
             with_call(&[], SHARED, &[0x8b, 0x4d, 0xfc]),
             ECX,
-            None,
+            Some(EDX),
         ),
         (
             "call one that reads EBP of the caller; mov ecx, [ebp-4]",
             with_call(&[], NESTED, &[0x8b, 0x4d, 0xfc]),
+            ECX,
+            Some(EDX),
+        ),
+        (
+            "call one that leaves another value; mov ecx, [ebp-4]",
+            with_call(&[], OTHER, &[0x8b, 0x4d, 0xfc]),
             ECX,
             None,
         ),
@@ -431,13 +438,14 @@ fn a_place_of_the_frame_leads_to_the_entry_that_it_holds() {
             None,
         ),
     ];
-    let mut supposed = 0;
+    let mut supposed = Vec::new();
     for (name, code, reg, expected) in cases {
         let mut pe = Pe::new();
         pe.export("@Unit@One$qqrv", CALLER);
         pe.export("@Unit@Weak$qqrv", WEAK);
         pe.export("@Unit@Shared$qqrv", SHARED);
         pe.export("@Unit@Nested$qqrv", NESTED);
+        pe.export("@Unit@Other$qqrv", OTHER);
         pe.code(CALLER, &code);
         let end = CALLER + code.len() as u32;
         pe.code(end, &[0xeb, 0xfe]); // jmp to itself
@@ -450,6 +458,8 @@ fn a_place_of_the_frame_leads_to_the_entry_that_it_holds() {
             0x55, 0x8b, 0xec, 0x8b, 0x45, 0, 0x89, 0x50, 0xfc, 0x5d, 0xc3,
         ];
         pe.code(NESTED, &nested);
+        // inc edx; mov [ebp-4], edx; ret
+        pe.code(OTHER, &[0x42, 0x89, 0x55, 0xfc, 0xc3]);
         let data = pe.build();
         let point = Point::Before(va(end));
         let list = list(&data, &[of(CALLER, point, reg)]);
@@ -463,7 +473,9 @@ fn a_place_of_the_frame_leads_to_the_entry_that_it_holds() {
                     panic!("{name} {entry:?}")
                 };
                 assert_eq!(origin(&list, DefSite::Entry(of)), Origin::Entry);
-                supposed += u32::from(!entry.values.is_empty());
+                if !entry.values.is_empty() {
+                    supposed.push(name);
+                }
                 // The load is read as the analysis alone does.
                 let same = (Value::Entry { reg: of, delta: 0 }, entry.values, reach);
                 assert_eq!(value_at(&data, point, reg), Some(same), "{name}");
@@ -473,7 +485,12 @@ fn a_place_of_the_frame_leads_to_the_entry_that_it_holds() {
         };
         assert_eq!(found, expected, "{name}");
     }
-    assert_eq!(supposed, 1);
+    // By the convention, and by the frame of the routine that reads EBP from it.
+    let all = [
+        "call; mov ecx, [ebp-4]",
+        "call one that reads EBP of the caller; mov ecx, [ebp-4]",
+    ];
+    assert_eq!(supposed, all);
 }
 
 /// A block is replayed once for all of its loads of the frame, and only up to the last one.

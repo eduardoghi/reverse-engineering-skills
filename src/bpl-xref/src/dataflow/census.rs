@@ -74,6 +74,8 @@ pub(crate) fn census(
         // The census only measures, so its replays are not charged.
         let mut cx = Cx {
             summaries: &solution.summaries,
+            writes: &solution.writes,
+            changed: 0,
             keys,
             changes: &solution.changes,
             arena: Arena::Reading(solution.sets()),

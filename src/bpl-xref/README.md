@@ -1167,19 +1167,27 @@ and may not return.
   there. A write by `fs` of no exception frame of the flow keeps a body from being exact, and what
   it leaves is read too when it returns with no frame linked. A value of any size that an
   instruction writes without reading memory, as `stosd`, `movd`, `movq` and `fstp` do, and a
-  register with one of some numbers leave an unknown one there. A write of any other value that is
-  not known tells nothing, since it may put back what was there. One of what the routine received
-  counts when the caller knows what it passes. When it does not, as with an argument of its own, the
-  routine may be putting back what was there, and the answer keeps `private-locals`. That is so too
-  of a routine that clears the place first, on all of its paths. When the paths leave different
+  register with one of some numbers leave an unknown one there. When the paths leave different
   ones, all are told, and what was there is lost when the caller knows each of them and none is what
-  it had. So a routine that writes on some paths only, one that writes by ESP after it moved it in a
-  loop or after a call, one that calls another routine after the write, one that writes a value that
-  the dataflow does not follow, as an `add` or a `cmpxchg` of memory, an `imul` and a `rep stosd` of
-  more than one do, and one that calculates the address leave the convention in the answer. The
-  parts of a dword that each path writes are of one dword of the caller when what the routine
-  received is a multiple of four. With another pointer they may be of two, and a caller that has the
+  it had. The parts of a dword that each path writes are of one dword of the caller when what the
+  routine received is a multiple of four. With another pointer they may be of two, and a caller that has the
   object in one that only some paths change loses the class without need.
+- What a routine may write is a list of its own (`dataflow/may.rs`), with every write by an address
+  of what it received that some path makes, whatever it puts there. Each one has the register or the
+  argument that brings the address, the distance from it, how many bytes may change and what they
+  get. A position of the frame of the caller where one of them falls has no known value after the
+  call, except in two cases. It stays as it was when the write puts there what the caller already
+  has in it. When every path makes the write and no other of the list may be over it, which takes
+  that the caller knows where the other ones are, the position has what the routine put there, a
+  number or the value that the caller passed, and an object that is passed keeps its class. The list
+  leaves out the bytes at each end of a write that every path from it to the return, the ones of the
+  exception handlers included, writes again for certain, for up to 64 places. It leaves out the
+  write that puts back what a load read from the same place too, with the ones between the load and
+  it. An index is taken to stay within what its known bits allow, and one of no known bits at the
+  element where it starts. After a string instruction the next one is as far as the count tells, in
+  either direction. A write by an address that the routine calculates in another way, one by ESP after
+  it moved it in a loop, and what the routines that it calls write are not in the list, and leave the
+  convention in the answer.
 - The summary of a routine has 32 parts (`dataflow::MOST_LEFT`). The bytes that change to nobody
   knows what take one for each run of up to 255 bytes, whatever is put over them, and each dword
   with a value takes one. So a routine that clears what is around a dword of the caller, which is

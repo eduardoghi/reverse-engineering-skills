@@ -253,6 +253,8 @@ pub(super) fn apply(
     domain::with_test_sets(|sets| {
         let mut cx = Cx {
             summaries: callees,
+            writes: &[],
+            changed: 0,
             changes: &[],
             keys,
             arena: domain::Arena::Building(sets),
@@ -268,6 +270,8 @@ fn apply_reference(state: &mut State, op: &Op, keys: &[i32], callees: &[CallSumm
     domain::with_test_sets(|sets| {
         let mut cx = Cx {
             summaries: callees,
+            writes: &[],
+            changed: 0,
             changes: &[],
             keys,
             arena: domain::Arena::Building(sets),
@@ -442,6 +446,8 @@ fn a_refused_payment_stops_the_transfer() {
         let result = domain::with_test_sets(|sets| {
             let mut cx = Cx {
                 summaries: &callees,
+                writes: &[],
+                changed: 0,
                 changes: &[],
                 keys: &keys,
                 arena: domain::Arena::Building(sets),
@@ -511,6 +517,8 @@ fn the_copy_of_an_entry_state_is_paid_before_it_runs() {
             let copy = domain::with_test_sets(|sets| {
                 let mut cx = Cx {
                     summaries: &[],
+                    writes: &[],
+                    changed: 0,
                     changes: &[],
                     keys: &keys,
                     arena: domain::Arena::Building(sets),

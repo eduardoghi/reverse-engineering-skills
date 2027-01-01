@@ -79,12 +79,14 @@ use crate::cfg::{
     CfgResource, EDGE_EXC_HANDLER, FaultSite, Flow, RedecodeKind, Visit, WorkKind, search_work,
 };
 use crate::dataflow::{
-    Asks, FlowEvidence, GivesBack, Hypothesis, HypothesisSet, KeptAtReturns, Left,
+    Asks, FlowEvidence, GivesBack, Hypothesis, HypothesisSet, KeptAtReturns, Left, Writes,
     evidence_before_jumps, flow_evidence, kept_at_returns,
 };
 use crate::locate::Exhaustion;
 use crate::semantics::ops::may_keep_destination;
-use crate::x86::{FlowControl, GprMask, Instruction, Mnemonic, OpAccess, OperandKind, Register};
+use crate::x86::{
+    FlowControl, GprMask, Instruction, MemoryOperand, Mnemonic, OpAccess, OperandKind, Register,
+};
 
 /// Work of reading the edges and the unresolved references of one block or flow.
 const READ_WORK: u64 = 1;
@@ -233,19 +235,21 @@ pub fn read_body<'a>(
     image: &'a PeView<'a>,
     flow: &Flow,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
-    read_calling(budget, image, flow, &|_| None)
+    read_calling(budget, image, flow, &|_| None, &mut Writes::default())
 }
 
 /// [`read_body`] when `removed` gives the bytes that the routine of a call takes out of the stack.
+/// What the body may write in what it received is added to `list`.
 pub(crate) fn read_calling<'a>(
     budget: &mut CfgBudget<'_>,
     image: &'a PeView<'a>,
     flow: &Flow,
     removed: &dyn Fn(&CallRef) -> Option<u16>,
+    list: &mut Writes,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     match flow_evidence(flow) {
         FlowEvidence::Exact => match read_facts(budget, image, flow)? {
-            Ok(facts) => prove_kept(budget, image, flow, removed, facts),
+            Ok(facts) => prove_kept(budget, image, flow, removed, facts, list),
             Err(refusal) => Ok(Err(refusal)),
         },
         FlowEvidence::Degraded(cause) => Ok(Err(BodyRefusal::NotExact(cause))),
@@ -267,6 +271,7 @@ pub(crate) fn left_before_jumps<'a>(
     image: &'a PeView<'a>,
     flow: &Flow,
     removed: &dyn Fn(&CallRef) -> Option<u16>,
+    list: &mut Writes,
 ) -> Result<Result<Left, BodyRefusal>, CfgError> {
     if let Err(stop) = budget.charge_work(flow.blocks.len() as u64, WorkKind::Query) {
         return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(
@@ -280,7 +285,7 @@ pub(crate) fn left_before_jumps<'a>(
     Ok(match read_facts(budget, image, flow)? {
         // the registers that it keeps are not told
         Ok(facts) if !facts.leaves => Ok(Left::NOTHING),
-        Ok(facts) => prove_kept(budget, image, flow, removed, facts)?.map(|facts| facts.left),
+        Ok(facts) => prove_kept(budget, image, flow, removed, facts, list)?.map(|facts| facts.left),
         Err(refusal) => Err(refusal),
     })
 }
@@ -329,10 +334,11 @@ pub(crate) fn prove_kept(
     flow: &Flow,
     removed: &dyn Fn(&CallRef) -> Option<u16>,
     facts: BodyFacts,
+    list: &mut Writes,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     let found = match plan(flow, &facts) {
         Plan::Dataflow => {
-            let mut found = kept_at_returns(budget, image, flow, removed, facts.asks())?;
+            let mut found = kept_at_returns(budget, image, flow, removed, facts.asks(), list)?;
             // what the calls are supposed to remove does not say that the body returns elsewhere
             let is_denied = match &found {
                 Ok(found) => found.as_ref().is_none_or(|found| found.elsewhere),
@@ -344,7 +350,7 @@ pub(crate) fn prove_kept(
                     return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
                 }
                 if flow.calls.iter().any(|call| removed(call).is_some()) {
-                    found = kept_at_returns(budget, image, flow, &|_| None, facts.asks())?;
+                    found = kept_at_returns(budget, image, flow, &|_| None, facts.asks(), list)?;
                 }
             }
             match found {
@@ -1221,29 +1227,21 @@ fn writes_memory(instruction: &Instruction) -> bool {
         || (instruction.access.implicit_memory().iter()).any(|one| writes(one.access))
 }
 
-/// Whether `instruction` puts in memory, through a register, a register, a number or a value of its
-/// own.
+/// Whether `instruction` may write in memory through a register.
 fn writes_through(instruction: &Instruction) -> bool {
-    use Mnemonic as M;
-    let mut writes = None;
-    for operand in instruction.operands() {
-        let OperandKind::Memory(memory) = operand.kind else {
-            continue;
-        };
-        if operand.access == OpAccess::Read {
-            return false;
-        }
-        if (memory.base, memory.index) != (Register::None, Register::None) {
-            writes = Some(operand.access);
-        }
-    }
-    let Some(access) = writes else {
-        return false;
+    let by_register =
+        |memory: &MemoryOperand| (memory.base, memory.index) != (Register::None, Register::None);
+    let reads = |access| {
+        use OpAccess as A;
+        matches!(access, A::Read | A::CondRead | A::NoMemAccess | A::None)
     };
-    match instruction.mnemonic {
-        M::Mov | M::Xchg | M::Stosd => true,
-        _ => access == OpAccess::Write,
-    }
+    instruction
+        .operands()
+        .iter()
+        .any(|operand| match &operand.kind {
+            OperandKind::Memory(memory) => by_register(memory) && !reads(operand.access),
+            _ => false,
+        })
 }
 
 impl BodyFacts {

@@ -42,6 +42,7 @@ use crate::dataflow::domain::{
 use crate::dataflow::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
 use crate::dataflow::hypotheses::HypothesisSet;
 use crate::dataflow::left;
+use crate::dataflow::may::{Base, MayWrite, Put};
 use crate::dataflow::solve::{Meter, Program, STEP_WORK, charge};
 use crate::dataflow::state::{Keys, State, list_bytes, search_work, spend};
 use crate::dataflow::transfer::{
@@ -315,26 +316,27 @@ fn bytes(events: usize, blocks: usize) -> u64 {
 /// operation rewrites them.
 #[cfg(test)]
 pub(crate) fn most_bytes(program: &Program, solved: Solved<'_>) -> u64 {
-    replay_bytes(program, solved, room(program, solved.states))
+    replay_bytes(program, solved, room(program, solved))
 }
 
 fn replay_bytes(program: &Program, solved: Solved<'_>, room: usize) -> u64 {
     bytes(room, program.blocks.len()) + (RANK_SPAN + 2 * list_bytes(solved.keys.len())) as u64
 }
 
-fn room(program: &Program, states: &[State]) -> usize {
-    let reached = program.blocks.iter().zip(states);
-    reached
+fn room(program: &Program, solved: Solved<'_>) -> usize {
+    let reached = program.blocks.iter().zip(solved.states);
+    let own: usize = reached
         .filter(|(_, state)| state.reached())
         .flat_map(|(block, _)| program.ops(block))
         .map(|op| most(op, &program.summaries))
-        .sum()
+        .sum();
+    own + solved.changed as usize
 }
 
 /// Bytes of the record of a constructor, the last four for the object.
 const CONSTRUCTOR_RECORD: u8 = 16;
 
-/// Most events of `op`.
+/// Most events of `op`, but for the parts of the frame that a call may change by its list.
 pub(crate) fn most(op: &Op, summaries: &[CallSummary]) -> usize {
     match *op {
         Op::Generic { .. } => 6,
@@ -382,6 +384,9 @@ impl<O: Observe> Observe for Noting<'_, O> {
 #[derive(Clone, Copy)]
 pub(crate) struct Solved<'a> {
     pub summaries: &'a [CallSummary],
+    pub writes: &'a [MayWrite],
+    /// The parts of the frame that the calls may change by `writes`, once for each call.
+    pub changed: u32,
     /// The entry state of each block.
     pub states: &'a [State],
     pub keys: &'a Keys,
@@ -393,6 +398,8 @@ impl<'a> Solved<'a> {
     pub(crate) fn of(solution: &'a Solution) -> Self {
         Solved {
             summaries: &solution.summaries,
+            writes: &solution.writes,
+            changed: solution.changed,
             states: &solution.states,
             keys: &solution.keys,
             changes: &solution.changes,
@@ -414,12 +421,14 @@ pub(crate) fn read(
 ) -> Result<Events, Exhaustion> {
     let Solved {
         summaries,
+        writes,
+        changed: _,
         states,
         keys,
         changes,
         sets,
     } = solved;
-    let room = room(program, states);
+    let room = room(program, solved);
     let taken = managed.len() * size_of::<ManagedCall>();
     meter.hold(replay_bytes(program, solved, room) + taken as u64)?;
     let mut events = Events {
@@ -445,6 +454,8 @@ pub(crate) fn read(
             let mut pay = |units| charge(&mut *meter, &mut paid, units);
             let mut cx = Cx {
                 summaries,
+                writes,
+                changed: 0,
                 keys,
                 changes,
                 arena: Arena::Reading(sets),
@@ -973,7 +984,7 @@ impl Reader<'_> {
                     self.exit_of(state, Way::Callee(reg), Src::Reg(full(reg)), site, cx)?;
                 }
                 let esp = state.reg(ESP);
-                let left = left::written(state, summary, cx.keys, cx.pay)?;
+                let left = left::written(state, summary, cx.writes, cx.keys, cx.pay)?;
                 self.emit(
                     esp.hypotheses().union(summary.stack_hypotheses),
                     EventKind::Call {
@@ -990,6 +1001,13 @@ impl Reader<'_> {
                 for one in left.writes.into_iter().flatten() {
                     let (at, rests) = (Spot::At(one.at), left.hypotheses);
                     self.write(at, one.size, Written::Changed, false, state, rests);
+                }
+                for one in left.may {
+                    let value = match one.value {
+                        Some((_, Put::Received(Base::Register(reg), 0))) => Written::Register(reg),
+                        _ => Written::Changed,
+                    };
+                    self.write(Spot::At(one.at), one.size, value, false, state, one.rests);
                 }
                 if summary.stack == StackDelta::LinksFrame {
                     let sets = cx.arena.sets();

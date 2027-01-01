@@ -2303,6 +2303,70 @@ fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its
     }
 }
 
+/// What a callee may leave in its argument on one path is an address of the frame of its caller only
+/// when it puts one there.
+#[test]
+fn an_argument_that_the_callee_may_change_can_have_an_address_of_the_frame() {
+    let number: &[u8] = &[0xc7, 0x44, 0x24, 4, 5, 0, 0, 0]; // mov dword [esp+4], 5
+    for (push, write, expected) in [
+        (&[0x6a, 1][..], number, TopCause::NotFrame), // push 1
+        (&[0x55], number, TopCause::Any),             // push ebp
+        (&[0x6a, 1], &[0x89, 0x6c, 0x24, 4], TopCause::Any), // mov [esp+4], ebp
+    ] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push ebp; mov ebp, esp; the push
+        pe.code(CALLER, &[&[0x55, 0x8b, 0xec], push].concat());
+        let site = CALLER + 3 + push.len() as u32;
+        pe.code(site, &call(site, LEAF));
+        // mov esp, ebp; pop ebp; ret
+        pe.code(site + 5, &[0x8b, 0xe5, 0x5d, 0xc3]);
+        // test edx, edx; je over the write; ret
+        let over = [0x85, 0xd2, 0x74, write.len() as u8];
+        pe.code(LEAF, &[&over[..], write, &[0xc3]].concat());
+        let after = Point::Before(va(site + 5));
+        let found = full(&pe.build(), &[query(CALLER, after, Location::Frame(-4))]);
+        assert_eq!(value(&found[0]), Value::Top(expected), "{write:x?}");
+    }
+}
+
+/// Where a callee writes by registers that have one address, no number but the last one is left.
+#[test]
+fn a_callee_that_writes_by_many_registers_in_one_place_leaves_the_last() {
+    // mov dword [eax], 5, by edx 6 and by ecx 7
+    let puts: [&[u8]; 3] = [&[0xc7, 0], &[0xc7, 2], &[0xc7, 1]];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push ebp; mov ebp, esp; push 1; lea eax, [ebp-4]; mov edx, eax; mov ecx, eax
+        let before = [
+            0x55, 0x8b, 0xec, 0x6a, 1, 0x8d, 0x45, 0xfc, 0x8b, 0xd0, 0x8b, 0xc8,
+        ];
+        pe.code(CALLER, &before);
+        let site = CALLER + before.len() as u32;
+        pe.code(site, &call(site, LEAF));
+        // mov esp, ebp; pop ebp; ret
+        pe.code(site + 5, &[0x8b, 0xe5, 0x5d, 0xc3]);
+        let writes = order.map(|at| [puts[at], &[5 + at as u8, 0, 0, 0]].concat());
+        pe.code(LEAF, &[&writes.concat()[..], &[0xc3]].concat());
+        let after = Point::Before(va(site + 5));
+        let found = full(&pe.build(), &[query(CALLER, after, Location::Frame(-4))]);
+        let last = Value::Const(5 + order[2] as u32);
+        let found = value(&found[0]);
+        assert!(
+            found == last || matches!(found, Value::Top(_)),
+            "{order:?} {found:?}"
+        );
+    }
+}
+
 /// A callee that writes over its argument and removes it leaves nothing there for its caller.
 #[test]
 fn an_argument_that_the_callee_removes_has_no_value_after_the_call() {
