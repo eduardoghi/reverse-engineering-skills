@@ -1000,8 +1000,10 @@ function only calculates may be anywhere, and so may one by an address that `mov
 another kind of register or that `movbe` makes of what it loads. One that a `mov` loads by a pointer
 to one place of the frame has the names of what the frame has there. So has one that a `push` and a
 `pop` of one block take through the stack, as far from it as what was added there. Where the
-dataflow does not say what the frame has, a `pop` and a load have the names of all that the function
-stores or pushes there, and by ESP, when it lost what ESP is, of all that it puts in the stack.
+dataflow does not say what the frame has, what a `pop` or a `mov` takes from a known place has the
+names of all that the function stores there by EBP, or of what it puts there by ESP when it stores
+nothing by EBP. When the dataflow lost what ESP is, what they take by ESP has the names of all that
+the function puts in the stack by ESP.
 
 One by another name is supposed to be of another object. That is so of an address that the function:
 
@@ -1010,6 +1012,11 @@ One by another name is supposed to be of another object. That is so of an addres
 - takes from its own frame by an index, by a pointer that can be to two places of it, or by anything
   but a `mov` or a `pop`, as a `cmov`, a sum or `lodsd`;
 - put in its frame by a pointer, when the dataflow has lost the place since;
+- pushed to a place where it also stores by EBP on another path, or stored by EBP and takes with a
+  `pop` when the dataflow has lost ESP;
+- pushed as an argument of a routine, when the dataflow has lost ESP;
+- put in a variable with a `pop` straight to the memory, or by an EBP that it took back from the
+  stack after a call, and passes to a routine from there;
 - changed in its frame by an operation on the memory. Only a sum at ESP is followed, from the `push`
   of a register to the `pop`, with no other write, `push`, call or branch between the two.
 
