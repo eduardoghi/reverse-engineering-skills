@@ -89,7 +89,7 @@ and game files. New skills get added as they're needed.
   the plain GVAS (`unpack`). `props` exits with status 1 when it has to mark something as unreadable.
   An interruption that comes while `unpack` writes over a file takes effect once the file is whole.
   It is written in Rust, as a crate in `src/ue-save`, and a version in Python runs where there is no executable,
-  as described under Setup.
+  as described under Setup, and for every call with `--oodle`.
 - `bin/inno-unpack` reads Inno Setup 5.5.7 Unicode installers and formats from 6.0 to 7.1 without running them.
   Prints the format and how the data is stored (`info`), the files with size and hash (`list`), what the
   installer does besides copying files (`actions`), the names and strings in the compiled `[Code]`
@@ -415,7 +415,7 @@ Requirements for `unreal-engine`:
 - `ue-locres`, which needs only Python 3
 - `kismet-trace`, below
 - `ue-save`, which needs nothing where its executable runs and Python 3 elsewhere (see Setup). For Oodle-compressed
-  saves it needs the Oodle library that the exporter downloads
+  saves it needs Python 3 everywhere and the Oodle library that the exporter downloads
 
 Requirements for `dotnet-decompile`:
 
