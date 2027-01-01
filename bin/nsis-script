@@ -105,6 +105,8 @@ LAYOUTS = {b".text .rdata .data .ndata .rsrc", b".text .rdata .data .idata .ndat
            b".text .data .rdata .bss .idata .ndata .rsrc"}
 # The loader of Windows reads a section in units of 512 bytes and maps it in whole pages.
 SECTOR, PAGE, EXECUTABLE = 512, 0x1000, 0x20000000
+# The longest of those, with .reloc. A table can say it has up to 65,535, so no more than this are looked at.
+MOST_SECTIONS = 1 + max(len(layout.split()) for layout in LAYOUTS)
 # Texts in the code of the installer. Every build has the first one, in ASCII when it is an ANSI build, only the ones for a solid
 # stream have the second, and only the ones with NSIS_CONFIG_LOG the third, which LogSet writes.
 UNICODE_MARK, ANSI_MARK = "verifying installer: %d%%".encode("utf-16-le"), b"verifying installer: %d%%"
@@ -432,24 +434,25 @@ def program_parts(stub):
     if table + 40 * count > len(stub):
         raise outside()
     # The alignments in memory and in the file.
-    written = (number(pe + 56), number(pe + 60)) == (PAGE, SECTOR)
-    names, code, ranges, others, due, end = [], {}, [], [], PAGE, 0
-    for index in range(count):
+    written = count <= MOST_SECTIONS and (number(pe + 56), number(pe + 60)) == (PAGE, SECTOR)
+    names, code, ranges, others, variables, due, end = [], {}, [], [], [], PAGE, 0
+    for index in range(min(count, MOST_SECTIONS)):
         name, virtual, address, raw, offset, flags = struct.unpack_from("<8s4I12xI", stub, table + 40 * index)
         name = name.rstrip(b"\0")
         names.append(name)
         pages = (virtual + PAGE - 1) // PAGE * PAGE
         # One after the other in memory, each with its data in whole sectors after the headers, and only the first one runs.
-        # The data of the three with the code is also one after the other in the file, and the variables have only zeros.
+        # The data of the three with the code is also one after the other in the file.
         if (not virtual or address != due or raw % SECTOR or raw > pages or raw and (not offset or offset % SECTOR)
-                or bool(flags & EXECUTABLE) != (index == 0) or index in (1, 2) and raw and offset != end
-                or name in (b".ndata", b".bss") and any(stub[offset:offset + raw])):
+                or bool(flags & EXECUTABLE) != (index == 0) or index in (1, 2) and raw and offset != end):
             written = False
         due, end = address + pages, offset + raw if raw else end
         if not index:
             others.append((0, offset))
         if name == b".rsrc":
             others.append((offset, offset + raw))
+        if name in (b".ndata", b".bss") and raw:
+            variables.append((offset, offset + raw))
         if name in CODE_SECTIONS and name not in code:
             # The whole pages are mapped, so what the file has after the size in memory is there too.
             size = min(raw, pages)
@@ -458,6 +461,11 @@ def program_parts(stub):
             code[name] = stub[offset:offset + size]
             ranges.append((offset, offset + size))
     written = written and b" ".join(names).removesuffix(b" .reloc") in LAYOUTS
+    # The variables have only zeros in the file, which are looked for when the rest of the layout is the one.
+    if written:
+        if any(stop > len(stub) for _, stop in variables):
+            raise outside()
+        written = not any(any(stub[start:stop]) for start, stop in variables)
     return list(code.values()), bool(code.get(b".text")), (ranges, others) if written else None
 
 
