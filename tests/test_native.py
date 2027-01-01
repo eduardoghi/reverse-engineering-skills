@@ -513,6 +513,18 @@ class ChangedTests(TreeTests):
             self.assertEqual(sorted(self.changed.changed_since("HEAD~1", self.root)), ["ol\u00e1 there.rs", "src/ue-thing/src/main.rs"])
 
 
+class CrateTests(unittest.TestCase):
+    def test_the_launcher_can_read_the_systems_of_every_crate(self):
+        """launch.sh takes them from one line of Cargo.toml."""
+        for tool in build.tools().values():
+            if "systems" in tool.settings:
+                with self.subTest(tool.name):
+                    text = (tool.crate / "Cargo.toml").read_text(encoding="utf-8")
+                    named = ", ".join(f'"{system}"' for system in tool.settings["systems"])
+                    self.assertEqual([line for line in text.splitlines() if line.startswith("systems")],
+                                     [f"systems = [{named}]"])
+
+
 class PrintableTests(unittest.TestCase):
     def test_the_table_is_the_one_that_python_gives(self):
         table = (NATIVE / "common" / "printable.rs").read_text(encoding="utf-8")
