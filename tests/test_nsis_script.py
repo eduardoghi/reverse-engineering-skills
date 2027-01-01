@@ -180,6 +180,25 @@ def program(*sections, magic=0x10B):
     return data + bytes(-len(data) % 512)
 
 
+# How much of what comes before the first header the tool looks at.
+LOOKED_AT = 1 << 24
+
+
+def long_program(headers=64, ends=(1024, 2048, 3072), length=LOOKED_AT + 1024):
+    """A program of `length` bytes with its headers at an offset and its three sections of code ending at others. It is of
+    a build with NSIS_CONFIG_LOG, and each section has a mark that tells how to read the installer."""
+    sections = [(b".text", METHOD_MARKS["lzma"]), (b".rdata", b"\0".join(
+        text.encode("utf-16-le") for text in ("verifying installer: %d%%", "unpacking data: %d%%"))), (b".data", LOGS)]
+    data = bytearray(length)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, headers)
+    struct.pack_into("<4sHHI8x3H", data, headers, b"PE\0\0", 0x14C, len(sections), 0, 2, 0, 0x10B)
+    for index, ((name, content), end) in enumerate(zip(sections, ends)):
+        struct.pack_into("<8s4I16x", data, headers + 26 + 40 * index, name, len(content), 4096, len(content), end - len(content))
+        data[end - len(content):end] = content
+    return bytes(data)
+
+
 def signed(value):
     """A 32-bit parameter such as a root key, as the signed field of an entry."""
     return value - (1 << 32) if value >= 1 << 31 else value
@@ -247,6 +266,33 @@ class Layouts(ToolCase):
                 status, out, err = self.run_tool(installer(header(ACTIONS), "lzma", own.ljust(place, b"\0")))
                 self.assertEqual((status, err), (0, ""))
                 self.assertIn("Exec\t$TEMP\\keygen.exe", out)
+
+    def test_code_that_goes_on_past_what_is_looked_at_is_refused(self):
+        # Opcode 63 is LogText in a build with NSIS_CONFIG_LOG, and another instruction without what says that it is one.
+        block = header([(63, "a message"), (RET,)])
+        body = lzma_data(struct.pack("<I", len(block)) + block)
+        inside = (1024, 2048, 3072)
+        accepted = {
+            "sections and far data": long_program(length=LOOKED_AT + (1 << 20)),
+            "a section that ends at the limit": long_program(ends=(1024, 2048, LOOKED_AT)),
+            "a table that ends at the limit": long_program(headers=LOOKED_AT - 26 - 3 * 40),
+        }
+        refused = {name: long_program(ends=(*inside[:index], LOOKED_AT + 1, *inside[index + 1:]))
+                   for index, name in enumerate((".text", ".rdata", ".data"))}
+        refused["a table that the limit cuts"] = long_program(headers=LOOKED_AT - 30)
+        refused["headers that the limit cuts"] = long_program(headers=LOOKED_AT - 10)
+        refused["headers that the limit cuts before their count"] = long_program(headers=LOOKED_AT - 5)
+        refused["headers after the limit"] = long_program(headers=LOOKED_AT + 64)
+        for name, program_ in accepted.items():
+            with self.subTest(case=name):
+                status, out, err = self.run_tool(framed(body, len(block), program_))
+                self.assertEqual((status, err), (0, ""))
+                self.assertIn("1\tLogText\n", out)
+        for name, program_ in refused.items():
+            with self.subTest(case=name):
+                status, out, err = self.run_tool(framed(body, len(block), program_))
+                self.assertEqual((status, out), (2, ""), err)
+                self.assertIn("the code of this installer goes past the first 16777216 bytes of the file", err)
 
     def test_one_of_the_numbers_of_lzma_does_not_tell_it(self):
         # Official builds with another method can have one of the two.
