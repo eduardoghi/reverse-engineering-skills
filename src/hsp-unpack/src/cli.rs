@@ -69,10 +69,13 @@ sticky bits are left out. The security.* attributes are the ones that the folder
 trusted.* ones, which may not be visible without privilege, are then lost. What else the folder
 gives a new file stays. In a user namespace, an owner or group that isn't mapped can't be given to
 a file, and two of them look the same. DIR is opened once, so swapping it or a folder above it
-sends no file elsewhere, and extract ends with 2 when DIR moved. Every replacement is refused where
-the system doesn't show what a file has, while new files are still written. That is a share, an NTFS
-volume, a drive of Windows in WSL, sshfs and other mounts of FUSE without attributes, NFS that shows
-no ACL, and on Linux any folder without /proc.
+sends no file elsewhere, and extract ends with 2 when DIR moved. A file is only replaced on a file
+system that is known to show all that it has, and new files are written on any. Those are ext2 to ext4,
+btrfs, xfs, f2fs, bcachefs and zfs, unless mounted without ACLs or attributes, tmpfs, ramfs, overlay,
+FAT and exFAT, NFS that shows the ACL and the user.* attributes, which takes 4.2, and APFS and HFS+ on
+macOS. Every other one refuses, such as a share, an NTFS volume, any mount of FUSE, and a folder of the
+host in a container or virtual machine, and so does a folder whose mount Linux doesn't tell, as without
+/proc.
 
 On Windows, a replaced file keeps its owner, group, DACL, hidden, system and not indexed attributes,
 compression, streams and creation time, or isn't replaced. Its new content is written to a temporary

@@ -591,19 +591,27 @@ So a folder that shows the list of the label is taken to show the one of audit e
 shares of Windows do. A server that kept the two apart and only showed the first would be wrongly believed, and
 none is known.
 
-On Linux and macOS, every replacement is refused in the same way on a mount that doesn't show what a file has,
-since its owner, DACL, audit entries or attributes would be lost without a sign of it. New files are written
-there. `extract` knows such a mount by its type:
+On Linux and macOS, a file is only replaced on a file system that is known to show all that a file has. Anywhere
+else its owner, DACL, audit entries or attributes could be lost without a sign of it, so the replacement is
+refused in the same way, and new files are written. Files are replaced on:
 
-- on Linux, a share (`cifs` or `smb3`), an NTFS volume (`ntfs3`, `ntfs` or the `fuseblk` of `ntfs-3g`), a drive
-  of Windows in WSL and a shared folder of VirtualBox (`vboxsf`)
-- a mount of FUSE, `9p` or `virtiofs` that passes on no extended attributes, such as `sshfs`
-- an NFS mount whose server doesn't show ACLs
-- on macOS, a share (`smbfs`), NFS and macFUSE
-- on Linux, any folder when `/proc` isn't mounted or doesn't have its mount, as in some chroots
+- ext2, ext3, ext4, btrfs, xfs, f2fs, bcachefs and zfs, where the mount shows ACLs and attributes. With `noacl`,
+  `nouser_xattr` or `noxattr` the disk can have some that it hides. ZFS hides ACLs unless the dataset has
+  `acltype=posixacl`, which isn't the default
+- tmpfs, ramfs and overlay, which is the root of most containers
+- FAT and exFAT (`vfat`, `msdos` and `exfat`), which have neither. The hidden and system marks of a replaced file are
+  lost there, as `chattr` flags are elsewhere
+- NFS that shows both the ACL and the `user.*` attributes of the file, which takes version 4.2
+- APFS and HFS+ on macOS
 
-NFS before 4.2 shows the ACL and not the `user.*` attributes, so these are lost there without a message, and so is
-what any other network file system keeps and doesn't show.
+So they aren't on a share (`cifs`, `smbfs`), an NTFS volume, a drive of Windows in WSL, any mount of FUSE, such as
+`sshfs` or `fuse-overlayfs`, NFS before 4.2, nor in a folder of the host in a virtual machine or container when it
+comes by `9p`, `virtiofs`, `vboxsf` or `fakeowner`, as with Docker Desktop. An ordinary bind mount of Linux has the
+file system of the folder that it shows.
+
+Linux tells the mount in `/proc`. Without it, every replacement is refused. In a `chroot` whose root isn't a mount
+point, only `/proc/1/mountinfo` tells it, which usually only root can read, and the others are refused. An overlay
+shows what its folders show, so one over a folder on a share, or on a disk that hides ACLs, isn't noticed.
 
 Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
 could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and

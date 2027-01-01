@@ -1,7 +1,8 @@
 //! Whether the file system of a folder shows what a file there has, so that a new one can keep it.
 //!
-//! Linux and macOS don't show the owner, the lists or the attributes that a file has on Windows or
-//! behind some other mounts, and a replacement would lose them without a sign of it.
+//! A replacement can only keep what the system shows. So a file is only replaced on a file system that
+//! is known to show all of it, and not on one that isn't known, such as a share or a folder of another
+//! system.
 
 use std::ffi::CStr;
 use std::io;
@@ -9,30 +10,53 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use rustix::io::Errno;
 
-/// The file systems that never show all of it.
-const UNTOLD: [&str; 8] = [
-    "cifs", "smb3", "smbfs", "ntfs", "ntfs3", "fuseblk", "drvfs", "vboxsf",
-];
+/// These have no lists or attributes that they wouldn't show, or show those of the folder that they are
+/// made of.
+const SHOWN: [&str; 6] = ["tmpfs", "ramfs", "overlay", "vfat", "msdos", "exfat"];
 
-const UNTOLD_ON_MAC: [&str; 4] = ["smbfs", "nfs", "macfuse", "osxfuse"];
+/// These can keep an ACL or attributes that the options of the mount hide.
+const DISKS: [&str; 8] = [
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "bcachefs", "zfs",
+];
+const HIDING: [&str; 2] = ["nouser_xattr", "noxattr"];
+
+const SHOWN_ON_MAC: [&str; 2] = ["apfs", "hfs"];
 
 /// What tells whether a mount shows it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Told {
     Never,
-    /// The server shows the ACL of a file, which not each one of NFS does.
+    /// It shows an ACL.
     WithAcl,
-    /// It has extended attributes. Anything can be behind it, and one without them, such as sshfs,
-    /// doesn't say that there are some.
-    WithAttributes,
+    /// It shows the ACL, which NFS 4 has one of its own for, and the `user.*` attributes, which there is
+    /// no way to ask for before 4.2.
+    WithAclAndAttributes,
     Always,
+}
+
+impl Told {
+    /// Whether it does for a file, by whether that one lists the ACL of NFS 4 and shows an attribute.
+    fn holds(
+        self,
+        lists_acl: impl FnOnce() -> io::Result<bool>,
+        shows: impl Fn(&CStr) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let shows_acl = || shows(c"system.posix_acl_access");
+        match self {
+            Self::Never => Ok(false),
+            Self::WithAcl => shows_acl(),
+            Self::WithAclAndAttributes => {
+                Ok((lists_acl()? || shows_acl()?) && shows(c"user.hsp-unpack")?)
+            }
+            Self::Always => Ok(true),
+        }
+    }
 }
 
 /// The file system that is mounted where a folder is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mount {
     kind: String,
-    source: String,
     options: String,
 }
 
@@ -45,8 +69,12 @@ impl Mount {
         let info = format!("/proc/self/fdinfo/{}", folder.as_raw_fd());
         let info = std::fs::read_to_string(info).ok()?;
         let number = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;
-        let mounts = std::fs::read("/proc/self/mountinfo").ok()?;
-        Self::find(&String::from_utf8_lossy(&mounts), number.trim())
+        // In a chroot whose root isn't a mount point, only the first process can still see that mount. A
+        // number is of one mount in the whole system, so a first process with other mounts doesn't have it.
+        ["self", "1"].into_iter().find_map(|process| {
+            let mounts = std::fs::read(format!("/proc/{process}/mountinfo")).ok()?;
+            Self::find(&String::from_utf8_lossy(&mounts), number.trim())
+        })
     }
 
     #[cfg(target_vendor = "apple")]
@@ -55,7 +83,6 @@ impl Mount {
         let name = found.f_fstypename.iter().take_while(|byte| **byte != 0);
         Some(Self {
             kind: name.map(|byte| char::from(byte.cast_unsigned())).collect(),
-            source: String::new(),
             options: String::new(),
         })
     }
@@ -69,31 +96,27 @@ impl Mount {
             let mut mounted = mounted.splitn(3, ' ').map(str::to_owned);
             (place.split(' ').next() == Some(number)).then_some(Self {
                 kind: mounted.next()?,
-                source: mounted.next()?,
-                options: mounted.next()?,
+                options: mounted.nth(1)?,
             })
         })
     }
 
     fn told(&self, is_mac: bool) -> Told {
         let kind = self.kind.as_str();
-        if is_mac {
-            return match UNTOLD_ON_MAC.contains(&kind) {
-                true => Told::Never,
-                false => Told::Always,
-            };
-        }
-        // WSL has the drives of Windows on these two.
-        let passes_on = ["9p", "virtiofs"].contains(&kind);
-        let is_drive = self.source.contains("drvfs") || self.options.contains("drvfs");
-        if UNTOLD.contains(&kind) || passes_on && is_drive {
-            Told::Never
-        } else if ["nfs", "nfs4"].contains(&kind) {
-            Told::WithAcl
-        } else if passes_on || kind.split('.').next() == Some("fuse") {
-            Told::WithAttributes
-        } else {
+        let hides = || {
+            self.options
+                .split(',')
+                .any(|option| HIDING.contains(&option))
+        };
+        let always = if is_mac { &SHOWN_ON_MAC[..] } else { &SHOWN };
+        if always.contains(&kind) {
             Told::Always
+        } else if !is_mac && DISKS.contains(&kind) && !hides() {
+            Told::WithAcl
+        } else if !is_mac && ["nfs", "nfs4"].contains(&kind) {
+            Told::WithAclAndAttributes
+        } else {
+            Told::Never
         }
     }
 }
@@ -101,12 +124,10 @@ impl Mount {
 /// Fails on an old file that can have something which the system doesn't show.
 pub fn check_is_told(mount: Option<&Mount>, file: impl AsFd) -> io::Result<()> {
     let file = file.as_fd();
-    let is_told = match mount.map(|mount| mount.told(cfg!(target_vendor = "apple"))) {
-        None | Some(Told::Never) => false,
-        Some(Told::WithAcl) => lists_acl(file)? || has(file, c"system.posix_acl_access")?,
-        Some(Told::WithAttributes) => is_supported(rustix::fs::flistxattr_query(file))?,
-        Some(Told::Always) => true,
-    };
+    let told = mount.map_or(Told::Never, |mount| {
+        mount.told(cfg!(target_vendor = "apple"))
+    });
+    let is_told = told.holds(|| lists_acl(file), |name| shows(file, name))?;
     if is_told {
         return Ok(());
     }
@@ -129,8 +150,8 @@ fn lists_acl(file: BorrowedFd<'_>) -> io::Result<bool> {
         .any(|name| name == b"system.nfs4_acl"))
 }
 
-/// Whether the file system knows an attribute, also when the file doesn't have it.
-fn has(file: BorrowedFd<'_>, name: &CStr) -> io::Result<bool> {
+/// Whether the file system shows an attribute, also when the file doesn't have it.
+fn shows(file: BorrowedFd<'_>, name: &CStr) -> io::Result<bool> {
     is_supported(rustix::fs::fgetxattr_query(file, name))
 }
 
@@ -146,13 +167,9 @@ fn is_supported(answer: Result<usize, Errno>) -> io::Result<bool> {
 mod tests {
     use super::*;
 
-    fn mount(kind: &str, source: &str, options: &str) -> Mount {
-        let [kind, source, options] = [kind, source, options].map(str::to_owned);
-        Mount {
-            kind,
-            source,
-            options,
-        }
+    fn mount(kind: &str, options: &str) -> Mount {
+        let [kind, options] = [kind, options].map(str::to_owned);
+        Mount { kind, options }
     }
 
     #[test]
@@ -161,15 +178,14 @@ mod tests {
                     222 22 0:59 / /mnt/a\\040-\\040b rw shared:410 master:2 - cifs //server/share rw,vers=3.1.1\n\
                     31 22 0:60 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=0\n\
                     32 22 0:61 / /mnt/d rw - fuse.sshfs  rw\n\
+                    33 22 0:62 / /mnt/\x0c\r\u{2028}e rw - xfs /dev/sdb1 rw\n\
                     a line of something else\n";
         let cases = [
-            ("22", mount("btrfs", "/dev/sda2", "rw,subvol=/@")),
-            ("222", mount("cifs", "//server/share", "rw,vers=3.1.1")),
-            (
-                "31",
-                mount("9p", "C:\\134", "rw,aname=drvfs;path=C:\\;uid=0"),
-            ),
-            ("32", mount("fuse.sshfs", "", "rw")),
+            ("22", mount("btrfs", "rw,subvol=/@")),
+            ("222", mount("cifs", "rw,vers=3.1.1")),
+            ("31", mount("9p", "rw,aname=drvfs;path=C:\\;uid=0")),
+            ("32", mount("fuse.sshfs", "rw")),
+            ("33", mount("xfs", "rw")),
         ];
         for (number, found) in cases {
             assert_eq!(Mount::find(text, number), Some(found));
@@ -180,33 +196,90 @@ mod tests {
     }
 
     #[test]
-    fn what_a_mount_tells_depends_on_its_type() {
-        for kind in UNTOLD {
-            assert_eq!(mount(kind, "x", "rw").told(false), Told::Never, "{kind}");
-        }
-        let drive = mount("9p", "C:\\134", "rw,aname=drvfs;path=C:\\");
-        assert_eq!(drive.told(false), Told::Never);
-        assert_eq!(mount("virtiofs", "drvfsaC", "rw").told(false), Told::Never);
-        for kind in ["fuse", "fuse.sshfs", "fuse.mergerfs", "9p", "virtiofs"] {
-            assert_eq!(
-                mount(kind, "x", "rw").told(false),
-                Told::WithAttributes,
-                "{kind}"
-            );
-        }
-        for kind in ["nfs", "nfs4"] {
-            assert_eq!(mount(kind, "x", "rw").told(false), Told::WithAcl, "{kind}");
+    fn a_file_is_only_replaced_on_a_mount_that_is_known_to_show_what_it_has() {
+        let told = |kind, options| mount(kind, options).told(false);
+        for kind in ["tmpfs", "ramfs", "overlay", "vfat", "msdos", "exfat"] {
+            assert_eq!(told(kind, "rw"), Told::Always, "{kind}");
         }
         for kind in [
-            "ext4", "btrfs", "xfs", "tmpfs", "overlay", "vfat", "exfat", "zfs",
+            "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "bcachefs", "zfs",
         ] {
-            assert_eq!(mount(kind, "x", "rw").told(false), Told::Always, "{kind}");
+            assert_eq!(told(kind, "rw,relatime"), Told::WithAcl, "{kind}");
+            // The options of a mount can hide what the disk has.
+            assert_eq!(told(kind, "rw,nouser_xattr,x=y"), Told::Never, "{kind}");
+            assert_eq!(told(kind, "rw,noxattr"), Told::Never, "{kind}");
         }
-        for kind in UNTOLD_ON_MAC {
-            assert_eq!(mount(kind, "", "").told(true), Told::Never, "{kind}");
+        for kind in ["nfs", "nfs4"] {
+            assert_eq!(told(kind, "rw"), Told::WithAclAndAttributes, "{kind}");
         }
-        for kind in ["apfs", "hfs", "msdos"] {
-            assert_eq!(mount(kind, "", "").told(true), Told::Always, "{kind}");
+        // The last ones are the ones that nobody thought of.
+        for kind in [
+            "cifs",
+            "smb3",
+            "smbfs",
+            "ntfs",
+            "ntfs3",
+            "fuseblk",
+            "drvfs",
+            "vboxsf",
+            "9p",
+            "virtiofs",
+            "fakeowner",
+            "fuse",
+            "fuse.sshfs",
+            "fuse.smbnetfs",
+            "fuse.mergerfs",
+            "ceph",
+            "gpfs",
+            "lustre",
+            "afs",
+            "ecryptfs",
+            "ext",
+            "apfs",
+            "a file system of tomorrow",
+            "",
+        ] {
+            assert_eq!(told(kind, "rw"), Told::Never, "{kind}");
+        }
+        for kind in ["apfs", "hfs"] {
+            assert_eq!(mount(kind, "").told(true), Told::Always, "{kind}");
+        }
+        for kind in [
+            "smbfs",
+            "nfs",
+            "macfuse",
+            "webdav",
+            "ufsd_NTFS",
+            "virtiofs",
+            "ext4",
+            "",
+        ] {
+            assert_eq!(mount(kind, "").told(true), Told::Never, "{kind}");
+        }
+    }
+
+    #[test]
+    fn nfs_has_to_show_the_acl_and_the_attributes() {
+        // The ACL of NFS 4, the one of POSIX and the attributes, as 4.2, 4.0, 3 and ones without ACL show.
+        for (nfs4, posix, user, is_told) in [
+            (true, false, true, true),
+            (false, true, true, true),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, false),
+        ] {
+            let shows = |name: &CStr| {
+                Ok(if name == c"user.hsp-unpack" {
+                    user
+                } else {
+                    posix
+                })
+            };
+            let found = Told::WithAclAndAttributes
+                .holds(|| Ok(nfs4), shows)
+                .unwrap();
+            assert_eq!(found, is_told, "{nfs4} {posix} {user}");
         }
     }
 
@@ -219,14 +292,14 @@ mod tests {
         assert!(is_supported(Err(Errno::IO)).is_err());
     }
 
-    /// A file of /proc has no ACL and lists no attribute, as one of a server that shows none.
+    /// A file of /proc has no ACL and no attribute, as one of a server that shows none.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_is_asked_what_its_mount_leaves_open() {
         let file = std::fs::File::open("/proc/self/status").unwrap();
-        let check = |kind| check_is_told(Some(&mount(kind, "x", "rw")), &file);
-        check("ext4").unwrap();
-        check("fuse.mergerfs").unwrap();
+        let check = |kind| check_is_told(Some(&mount(kind, "rw")), &file);
+        check("overlay").unwrap();
+        check("ext4").unwrap_err();
         let message = check("nfs").unwrap_err().to_string();
         assert!(
             message.contains("as on a mount of the type nfs, so"),
