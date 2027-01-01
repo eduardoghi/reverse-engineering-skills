@@ -564,8 +564,9 @@ fn dword(disp: i32) -> u64 {
 }
 
 /// Where `op` itself may write, by the registers before it. `index` and `count` are the numbers of
-/// the index of the address and of how many times it repeats, when they are known. An address with
-/// an index that is not known has a write for each register that can have the object.
+/// the index of the address and of how many times a string operation repeats, when they are known.
+/// An address with an index that is not known has a write for each register that can have the
+/// object.
 fn own_writes(
     op: &Op,
     [index, base]: [Option<u32>; 2],
@@ -580,9 +581,6 @@ fn own_writes(
     let Some((mem, src)) = found else {
         return NONE;
     };
-    if count == Some(0) {
-        return NONE;
-    }
     if mem.segment != Segment::Flat || mem.base == crate::semantics::ops::UNKNOWN_BASE {
         return NONE;
     }
@@ -593,6 +591,9 @@ fn own_writes(
     };
     let is_string = also.step() != 0;
     let repeats = also == Also::Fills || is_string && mem.size == 0;
+    if repeats && count == Some(0) {
+        return NONE;
+    }
     let extent = match mem.size {
         _ if mem.bit != NO_REG || repeats && count != Some(1) => Extent::Anywhere,
         0 => Extent::Anywhere,

@@ -221,6 +221,28 @@ fn a_write_at_a_place_that_is_not_known_counts_by_where_its_address_comes_from()
     }
 }
 
+/// A known index of zero says where the write is, and not that there is none.
+#[test]
+fn an_index_of_zero_is_at_the_place_of_its_base() {
+    // xor ecx, ecx; mov [eax+ecx*4+8], eax, and the same at 12
+    let field = |disp: u8| vec![Bytes(vec![0x31, 0xc9, 0x89, 0x44, 0x88, disp].leak())];
+    assert_taken("the field", true, 2, &|_| field(8));
+    assert_kept("another field", true, &|_| field(12));
+    // xor ecx, ecx; test edx, edx; je past; mov dword [eax+ecx*4], address
+    let table = |address: u32| {
+        let first = Bytes(&[0x31, 0xc9, 0x85, 0xd2, 0x74, 7, 0xc7, 0x04]);
+        vec![first, Address(0x88, address)]
+    };
+    assert_taken("another table", false, 6, &|cells| table(cells.vmts[2]));
+    assert_kept("its own table", false, &|cells| table(cells.vmts[0]));
+    // mov edx, eax; mov edi, eax; xor ecx, ecx; mov eax, address; rep stosd; mov eax, edx
+    assert_kept("a fill of zero times", false, &|cells| {
+        let first = Bytes(&[0x8b, 0xd0, 0x8b, 0xf8, 0x31, 0xc9]);
+        let last = Bytes(&[0xf3, 0xab, 0x8b, 0xc2]);
+        vec![first, Address(0xb8, cells.vmts[2]), last]
+    });
+}
+
 /// One register that is added has the object as well as the other one.
 #[test]
 fn an_index_can_be_the_object() {
