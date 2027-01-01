@@ -36,10 +36,14 @@ const CHUNK: usize = 1 << 20;
 /// How much of the compressed data is in memory at a time.
 const INPUT_BUFFER: usize = 1 << 16;
 /// How much of what comes before the first header is looked at. The code of the official builds is in the first MiB, and
-/// an installer whose code or texts go on past this is refused.
+/// an installer whose code or texts aren't all in that is refused.
 const MAX_STUB: u64 = 1 << 24;
 /// The sections with the code and the texts of the installer in every build.
 const CODE_SECTIONS: [&[u8; 8]; 3] = [b".text\0\0\0", b".rdata\0\0", b".data\0\0\0"];
+const RESOURCE_SECTION: &[u8; 8] = b".rsrc\0\0\0";
+/// The loader of Windows reads a section in units of 512 bytes and maps it in whole pages.
+const SECTOR: u32 = 512;
+const PAGE: u32 = 0x1000;
 const PE32_PLUS: u16 = 0x20b;
 
 /// Texts in the code of the installer. Every build has the first one, in ASCII when it is an ANSI build, only the ones for a
@@ -153,7 +157,7 @@ pub fn read(file: &mut File) -> io::Result<(Vec<u8>, Build)> {
         ));
     }
     let (start, first) = first_header(file, total)?;
-    let mut build = read_build(&read_at(file, 0, start.min(MAX_STUB))?, start > MAX_STUB)?;
+    let mut build = read_build(&read_at(file, 0, start.min(MAX_STUB))?)?;
     build.uninstalls = u32_at(&first, 0).is_some_and(|flags| flags & FH_FLAGS_UNINSTALL != 0);
     if build.ansi {
         return refuse(
@@ -318,50 +322,129 @@ fn decode(
     }
 }
 
-/// What Windows loads of the sections that hold the code and the texts in every build. Anything else, such as the resources,
-/// the end of a section that isn't loaded or what follows the program, can change while the code stays the same.
-///
-/// `cut` says that the limit on what is looked at left a part of what comes before the data out of `stub`.
-fn program_parts(stub: &[u8], cut: bool) -> io::Result<[&[u8]; 3]> {
-    let pe = u32_at(stub, 0x3c).and_then(|at| stub.get(at as usize..));
-    let pe = pe.filter(|pe| pe.starts_with(b"PE\0\0")).unwrap_or(&[]);
-    if u16_at(pe, 24) == Some(PE32_PLUS) {
+/// What Windows loads from the file of the program that comes before the data.
+#[derive(Default)]
+struct Program<'a> {
+    /// The pieces of the sections that hold the code in every build, by name.
+    code: [Vec<&'a [u8]>; 3],
+    /// The pieces of every section but the resources.
+    loaded: Vec<&'a [u8]>,
+    /// Whether it isn't laid out as compilers write it, so what is loaded may be something else.
+    odd: bool,
+}
+
+/// The bytes of the ranges, each one only once, so what many sections share is looked at once.
+fn apart(stub: &[u8], mut ranges: Vec<(usize, usize)>) -> Vec<&[u8]> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ if start < end => merged.push((start, end)),
+            _ => {}
+        }
+    }
+    let pieces = merged
+        .into_iter()
+        .filter_map(|(start, end)| stub.get(start..end));
+    pieces.collect()
+}
+
+/// What Windows loads from the file of the program that comes before the data, by the PE format. Anything else, such as
+/// the resources, what no section maps or what follows the program, can change while the code stays the same.
+fn program_parts(stub: &[u8]) -> io::Result<Program<'_>> {
+    let outside = || {
+        refuse(format!(
+            "the code of this installer isn't all before its data and in the first {MAX_STUB} bytes of the file, which is \
+             all that this looks at"
+        ))
+    };
+    let pe = u32_at(stub, 0x3c).unwrap_or(0) as usize;
+    // The headers of a program take 26 bytes up to the number that tells a 32-bit one.
+    if stub.starts_with(b"MZ") && pe.saturating_add(26) > stub.len() {
+        return outside();
+    }
+    let Some(headers) = stub.get(pe..).filter(|rest| rest.starts_with(b"PE\0\0")) else {
+        return Ok(Program::default());
+    };
+    if u16_at(headers, 24) == Some(PE32_PLUS) {
         // The table of blocks has offsets of 8 bytes there.
         return refuse(
             "the code of this installer is of a 64-bit build, only 32-bit ones can be read",
         );
     }
-    let count = usize::from(u16_at(pe, 6).unwrap_or(0));
-    let table = u16_at(pe, 20).and_then(|optional| pe.get(24 + usize::from(optional)..));
-    let table = table.unwrap_or(&[]).as_chunks::<40>().0;
-    // Where each section starts in the file and where it ends.
-    let places = CODE_SECTIONS.map(|name| {
-        let section = table
-            .iter()
-            .take(count)
-            .find(|section| section.starts_with(name))?;
-        let from = u32_at(section, 20)? as usize;
-        let loaded = u32_at(section, 8)?.min(u32_at(section, 16)?);
-        Some((from, from.saturating_add(loaded as usize)))
-    });
-    // Windows loads these sections whole. What tells how the installer reads itself can be in the part that was left out.
-    let short = places.iter().flatten().any(|&(_, to)| to > stub.len());
-    // The headers of a program take 26 bytes up to the number that tells a 32-bit one.
-    if cut && (pe.len() < 26 || table.len() < count || short) {
-        return refuse(format!(
-            "the code of this installer goes past the first {MAX_STUB} bytes of the file, which are all that this looks at"
-        ));
+    let count = usize::from(u16_at(headers, 6).unwrap_or(0));
+    let table = 24 + usize::from(u16_at(headers, 20).unwrap_or(0));
+    let Some(table) = headers.get(table..table + 40 * count) else {
+        return outside();
+    };
+    // The loader reads these at the same places whatever size the optional header says it has.
+    let field = |at| u32_at(headers, at).unwrap_or(0);
+    let mut odd = false;
+    let mut section_alignment = field(56);
+    if section_alignment != PAGE {
+        (section_alignment, odd) = (PAGE, true);
     }
-    Ok(places.map(|place| {
-        let part = place.and_then(|(from, to)| stub.get(from..to.min(stub.len())));
-        part.unwrap_or_default()
-    }))
+    let mut file_alignment = field(60);
+    if !file_alignment.is_power_of_two() || !(SECTOR..=section_alignment).contains(&file_alignment)
+    {
+        (file_alignment, odd) = (SECTOR, true);
+    }
+    let resources = if field(116) > 2 { field(136) } else { 0 };
+    let in_memory = |size: u32| u64::from(size).next_multiple_of(section_alignment.into());
+    let mut end = 0;
+    let mut code: [Vec<(usize, usize)>; 3] = Default::default();
+    let mut loaded = Vec::new();
+    for section in table.as_chunks::<40>().0 {
+        let value = |at| u32_at(section, at).unwrap_or(0);
+        let (size, address, raw, offset) = (value(8), value(12), value(16), value(20));
+        let memory = if size != 0 { size } else { raw };
+        odd |= u64::from(address) < end;
+        end = u64::from(address) + in_memory(memory);
+        // Resources are told by their name and by where the headers say they start, and only they are left out.
+        if section.starts_with(RESOURCE_SECTION) && resources == address {
+            continue;
+        }
+        // The whole pages of the section are mapped, so what the file has after its size in memory is too, and a size of 0
+        // in memory stands for the one in the file.
+        let mut mapped = u64::from(raw).next_multiple_of(file_alignment.into());
+        if size != 0 {
+            mapped = mapped.min(in_memory(size));
+        }
+        // Compilers write both sizes, and the one in the file in multiples of its alignment. What Windows makes of others
+        // isn't in the format, so they are read as it is known to load them, and refused.
+        odd |= raw != 0 && (size == 0 || raw % file_alignment != 0);
+        // The headers are at the start of the file, so no section has its data there.
+        odd |= mapped != 0 && (offset == 0 || offset % SECTOR != 0);
+        let past = mapped != 0 && u64::from(offset) + mapped > stub.len() as u64;
+        let index = CODE_SECTIONS
+            .iter()
+            .position(|name| section.starts_with(*name));
+        if past && index.is_some() {
+            return outside();
+        }
+        odd |= past;
+        let to = (u64::from(offset) + mapped).min(stub.len() as u64) as usize;
+        let place = (offset as usize, to);
+        if let Some(places) = index.and_then(|index| code.get_mut(index)) {
+            // Compilers write one section of each name.
+            odd |= !places.is_empty();
+            places.push(place);
+        }
+        loaded.push(place);
+    }
+    Ok(Program {
+        code: code.map(|places| apart(stub, places)),
+        loaded: apart(stub, loaded),
+        odd,
+    })
 }
 
 /// What the code of the installer says about it. Packed code says nothing.
-fn read_build(stub: &[u8], cut: bool) -> io::Result<Build> {
-    let parts = program_parts(stub, cut)?;
-    let has = |mark: &[u8]| parts.iter().any(|part| holds(part, mark));
+fn read_build(stub: &[u8]) -> io::Result<Build> {
+    let program = program_parts(stub)?;
+    let parts = || program.code.iter().flatten();
+    let has = |mark: &[u8]| parts().any(|part| holds(part, mark));
     let has_text = |text: &str| has(&bytes(text.encode_utf16()));
     let has_number = |number: u32| has(&number.to_le_bytes());
     let method = match (
@@ -376,15 +459,29 @@ fn read_build(stub: &[u8], cut: bool) -> io::Result<Build> {
     };
     // The installer reaches a section with imul r32, r32, size, and no other number that the official builds multiply by is
     // larger.
-    let numbers = parts.iter().flat_map(|part| after(part, 0x69));
+    let numbers = parts().flat_map(|part| after(part, 0x69));
     let sizes = numbers.filter_map(|rest| match *rest {
         [0xc0..=0xff, low, high, 0, 0, ..] => Some(u16::from_le_bytes([low, high]).into()),
         _ => None,
     });
+    // NSISBI is told by .text alone, and deflate by the other two sections, so without .text it can be either.
+    let [text, ..] = &program.code;
+    let method =
+        method.filter(|_| !text.is_empty() && has_text(VERIFYING) && !has_number(NSISBI_FLAGS));
+    // Compilers put these texts only in the sections that have the code.
+    let wide = [VERIFYING, UNPACKING, LOGGING].map(|text| bytes(text.encode_utf16()));
+    let strayed = wide
+        .iter()
+        .map(Vec::as_slice)
+        .chain([VERIFYING.as_bytes(), KNOWN_FOLDER])
+        .any(|mark| program.loaded.iter().any(|part| holds(part, mark)) && !has(mark));
+    if method.is_some() && (program.odd || strayed) {
+        return refuse(
+            "the program of this installer is laid out as no compiler writes it, so what Windows loads of it can't be told",
+        );
+    }
     Ok(Build {
-        // NSISBI is told by .text alone, and deflate by the other two sections, so without .text it can be either.
-        method: method
-            .filter(|_| !parts[0].is_empty() && has_text(VERIFYING) && !has_number(NSISBI_FLAGS)),
+        method,
         solid: has_text(UNPACKING),
         ansi: has(VERIFYING.as_bytes()),
         fork: FORK_CODES.into_iter().all(has_number),
@@ -406,57 +503,175 @@ mod tests {
         assert_eq!(after(b"ab", b'x').count(), 0);
     }
 
-    #[test]
-    fn only_what_is_loaded_of_the_code_is_looked_at() {
-        // The second section has these sizes in memory and in the file, and this offset. The table counts only two, so the third
-        // one isn't there.
-        let sizes = |signature: &[u8; 4], name: &[u8; 8], second: [u32; 3]| {
-            let mut program = vec![0; 1000];
-            let mut put =
-                |at: usize, value: &[u8]| program[at..at + value.len()].copy_from_slice(value);
-            put(0x3c, &[64]);
-            put(64, signature);
-            put(70, &[2]);
-            // Of the optional header there is only the number that tells a 32-bit program.
-            put(84, &[2]);
-            put(88, &[0x0b, 1]);
-            let sections = [
-                (90, b".text\0\0\0", [100, 100, 500]),
-                (130, name, second),
-                (170, b".data\0\0\0", [100, 100, 900]),
-            ];
-            for (at, name, [loaded, size, offset]) in sections {
-                put(at, name);
-                put(at + 8, &loaded.to_le_bytes());
-                put(at + 16, &size.to_le_bytes());
-                put(at + 20, &offset.to_le_bytes());
-            }
-            program_parts(&program, false).unwrap().map(<[u8]>::len)
-        };
-        let texts = b".rdata\0\0";
-        assert_eq!(sizes(b"PE\0\0", texts, [200, 200, 700]), [100, 200, 0]);
-        assert_eq!(sizes(b"PE\0\0", texts, [150, 200, 700]), [100, 150, 0]);
-        assert_eq!(sizes(b"PE\0\0", texts, [200, 150, 700]), [100, 150, 0]);
-        // It can go past the end of the file, or start there.
-        assert_eq!(sizes(b"PE\0\0", texts, [400, 400, 700]), [100, 300, 0]);
-        assert_eq!(sizes(b"PE\0\0", texts, [u32::MAX; 3]), [100, 0, 0]);
-        for other in [b".rsrc\0\0\0", b".ndata\0\0", b".rdata\0a", b".text\0\0\0"] {
-            assert_eq!(sizes(b"PE\0\0", other, [200, 200, 700]), [100, 0, 0]);
+    /// A program of 32 bits laid out as a compiler does, with sections of these names, sizes in memory and contents.
+    fn program(sections: &[(&[u8; 8], u32, &[u8])]) -> Vec<u8> {
+        let mut program = vec![0; 0x400];
+        put(&mut program, 0, b"MZ");
+        put(&mut program, 0x3c, &[64]);
+        put(&mut program, 64, b"PE\0\0");
+        put(&mut program, 70, &[sections.len() as u8]);
+        put(&mut program, 84, &[0xe0, 0, 2, 0, 0x0b, 1]);
+        field(&mut program, 120, 0x1000);
+        field(&mut program, 124, 0x200);
+        field(&mut program, 180, 16);
+        let mut address = 0x1000;
+        for (index, (name, size, content)) in sections.iter().enumerate() {
+            let at = entry(index);
+            let raw = content.len().next_multiple_of(0x200);
+            put(&mut program, at, *name);
+            field(&mut program, at + 8, *size);
+            field(&mut program, at + 12, address);
+            field(&mut program, at + 16, raw as u32);
+            let offset = program.len();
+            field(&mut program, at + 20, offset as u32);
+            program.extend(*content);
+            program.resize(offset + raw, 0);
+            address += size.max(&1).next_multiple_of(0x1000);
         }
-        assert_eq!(sizes(b"NE\0\0", texts, [200, 200, 700]), [0; 3]);
+        program
+    }
+
+    /// Where the entry of a section is.
+    fn entry(index: usize) -> usize {
+        312 + 40 * index
+    }
+
+    fn put(program: &mut [u8], at: usize, value: &[u8]) {
+        program[at..at + value.len()].copy_from_slice(value);
+    }
+
+    fn field(program: &mut [u8], at: usize, value: u32) {
+        put(program, at, &value.to_le_bytes());
+    }
+
+    /// The length of what is read of each of the three sections of code and of all of them.
+    fn lengths(program: &[u8]) -> ([usize; 3], usize) {
+        let parts = program_parts(program).unwrap();
+        let sum = |pieces: &[&[u8]]| pieces.iter().map(|piece| piece.len()).sum();
+        let [text, texts, data] = &parts.code;
+        ([sum(text), sum(texts), sum(data)], sum(&parts.loaded))
     }
 
     #[test]
-    fn headers_of_the_program_that_the_limit_cuts_are_refused() {
-        // Four sections, with room for the table of two.
-        let mut program = vec![0; 200];
-        program[0x3c] = 64;
-        program[64..68].copy_from_slice(b"PE\0\0");
-        program[70] = 4;
-        program[84] = 2;
-        program[88..90].copy_from_slice(&[0x0b, 1]);
-        assert!(program_parts(&program, false).is_ok());
-        assert!(program_parts(&program, true).is_err());
-        assert!(program_parts(&program[..64], true).is_err());
+    fn sections_are_read_as_windows_loads_them() {
+        let text: (&[u8; 8], u32, &[u8]) = (b".text\0\0\0", 100, &[1; 100]);
+        let second = |name, size, length| {
+            program(&[
+                text,
+                (name, size, &vec![2; length]),
+                (b".data\0\0\0", 0, &[]),
+            ])
+        };
+        let texts = b".rdata\0\0";
+        // The whole page is mapped, up to what the file has for the section, which is rounded up to its alignment.
+        assert_eq!(lengths(&second(texts, 100, 200)), ([512, 512, 0], 1024));
+        assert_eq!(
+            lengths(&second(texts, 1, 0x2000)),
+            ([512, 0x1000, 0], 0x1200)
+        );
+        // The size in the file is rounded up to its alignment.
+        let mut short = second(texts, 100, 200);
+        field(&mut short, entry(1) + 16, 16);
+        assert_eq!(lengths(&short), ([512, 512, 0], 1024));
+        assert!(program_parts(&short).unwrap().odd);
+        // A size of 0 in memory stands for the one in the file.
+        assert_eq!(
+            lengths(&second(texts, 0, 0x2000)),
+            ([512, 0x2000, 0], 0x2200)
+        );
+        // Within a page, so that nothing overlaps.
+        assert!(program_parts(&second(texts, 0, 200)).unwrap().odd);
+        assert!(!program_parts(&second(texts, 100, 200)).unwrap().odd);
+        // A section with another name is only among all of them, and one of the same name adds to it.
+        assert_eq!(
+            lengths(&second(b".ndata\0\0", 100, 200)),
+            ([512, 0, 0], 1024)
+        );
+        assert_eq!(
+            lengths(&second(b".text\0\0\0", 100, 200)),
+            ([1024, 0, 0], 1024)
+        );
+        // The resources are left out when the headers say that they are there.
+        let mut resources = second(b".rsrc\0\0\0", 100, 200);
+        assert_eq!(lengths(&resources), ([512, 0, 0], 1024));
+        field(&mut resources, 64 + 136, 0x2010);
+        assert_eq!(lengths(&resources), ([512, 0, 0], 1024));
+        field(&mut resources, 64 + 136, 0x2000);
+        assert_eq!(lengths(&resources), ([512, 0, 0], 512));
+        assert_eq!(lengths(b"MZ nothing else, and no PE signature").1, 0);
+        // What many sections share is read once.
+        let mut shared = second(texts, 100, 200);
+        field(&mut shared, entry(1) + 20, 0x400);
+        assert_eq!(lengths(&shared).1, 512);
+    }
+
+    #[test]
+    fn code_that_is_not_all_in_what_is_read_is_refused() {
+        let own = program(&[
+            (b".text\0\0\0", 100, &[1; 100]),
+            (b".data\0\0\0", 100, &[2; 100]),
+        ]);
+        assert!(program_parts(&own).is_ok());
+        // The end of the second section, the table, the headers, and where they are said to be.
+        for stub in [&own[..own.len() - 1], &own[..entry(2) - 1], &own[..80]] {
+            assert!(program_parts(stub).is_err(), "{}", stub.len());
+        }
+        let mut far = own.clone();
+        field(&mut far, 0x3c, 1 << 30);
+        assert!(program_parts(&far).is_err());
+        // Without the signature of a program it isn't one, wherever the headers are said to be.
+        put(&mut far, 0, b"XX");
+        assert!(program_parts(&far).is_ok());
+        // A section with nothing in the file has nothing to be read.
+        let mut empty = own;
+        field(&mut empty, entry(1) + 16, 0);
+        field(&mut empty, entry(1) + 20, 1 << 30);
+        assert!(program_parts(&empty).is_ok());
+    }
+
+    #[test]
+    fn a_text_in_another_section_is_refused() {
+        let wide = |text: &str| bytes(text.encode_utf16());
+        let odds = [LZMA_ODDS, 2 * LZMA_ODDS].map(u32::to_le_bytes).concat();
+        let (verifying, logging) = (wide(VERIFYING), wide(LOGGING));
+        let read = |name| {
+            read_build(&program(&[
+                (b".text\0\0\0", 8, &odds),
+                (b".rdata\0\0", 100, &verifying),
+                (name, 100, &logging),
+            ]))
+        };
+        assert!(read(b".data\0\0\0").unwrap().logs);
+        assert!(read(b".xdata\0\0").is_err());
+    }
+
+    #[test]
+    fn a_layout_that_no_compiler_writes_is_told() {
+        let own = program(&[
+            (b".text\0\0\0", 100, &[1; 100]),
+            (b".other\0\0", 100, &[2; 100]),
+        ]);
+        assert!(!program_parts(&own).unwrap().odd);
+        let text = (b".text\0\0\0", 100, &[1; 100][..]);
+        assert!(program_parts(&program(&[text, text])).unwrap().odd);
+        // With one section, so that nothing overlaps.
+        let mut coarse = program(&[text]);
+        field(&mut coarse, 120, 0x2000);
+        assert!(program_parts(&coarse).unwrap().odd);
+        let changes = [
+            (120, 0x200),
+            (124, 0),
+            (124, 0x2000),
+            (entry(1) + 12, 0x1000),
+            (entry(1) + 20, 0),
+            (entry(1) + 20, 0x5f0),
+            // A section that isn't of the code goes past what is read.
+            (entry(1) + 20, 0x800),
+        ];
+        for (at, value) in changes {
+            let mut program = own.clone();
+            field(&mut program, at, value);
+            assert!(program_parts(&program).unwrap().odd, "{at} {value:#x}");
+        }
     }
 }
