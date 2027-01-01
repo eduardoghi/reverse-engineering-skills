@@ -996,7 +996,7 @@ the object of the answer may be that one, unless the file has there one of a cla
 be.
 
 The writes of a routine that the function calls are the ones of its list (see Call effects), by what
-the function passes to it, and the step says the address of the call. An object may also be in a
+the function passes to it or at a fixed address, and the step says the address of the call. An object may also be in a
 variable whose address the routine receives, or in the frame of the function, which a nested routine
 receives. It is then what the function has there, or all that it puts there when the dataflow lost
 the place. A write ends the path when every path of the routine makes it and no other of the list
@@ -1205,9 +1205,9 @@ and may not return.
   routine received is a multiple of four. With another pointer they may be of two, and a caller that has the
   object in one that only some paths change loses the class without need.
 - What a routine may write is a list of its own (`dataflow/may.rs`), with every write by an address
-  of what it received that some path makes, whatever it puts there. Each one has the register or the
-  argument that brings the address, the distance from it, how many bytes may change and what they
-  get. A position of the frame of the caller where one of them falls has no known value after the
+  of what it received, or at a fixed one, that some path makes, whatever it puts there. Each one has
+  the register or the argument that brings the address and the distance from it, or the fixed
+  address, how many bytes may change and what they get. A position of the frame of the caller where one of them falls has no known value after the
   call, except in two cases. It stays as it was when the write puts there what the caller already
   has in it. When every path makes the write and no other of the list may be over it, which takes
   that the caller knows where the other ones are, the position has what the routine put there, a

@@ -1070,6 +1070,26 @@ fn an_object_of_the_file_with_another_table_may_be_the_one_of_the_answer() {
             change(cells, other, other)
         });
     }
+    // The same by a routine, with the address in the write or in a register.
+    let by_register =
+        |place: u32, value: u32| [Address(0xb9, place), Bytes(&[0xc7]), Address(1, value)];
+    for write in [
+        &store as &dyn Fn(u32, u32) -> [Code<'static>; 3],
+        &by_register,
+    ] {
+        let made = |was: usize, now: usize| {
+            super::changed::made(&|cells| {
+                let jump = [Bytes(&[0xeb, 5]), Address(0, cells.vmts[was]), SAVE];
+                let routine = write(cells.start + 3, cells.vmts[now]);
+                let after = vec![BACK, TABLE, BY_EDX, POP];
+                [jump.to_vec(), with_return(&routine), after]
+            })
+        };
+        assert_untyped("another table by a routine", &made(0, 2));
+        for (was, now) in [(0, 0), (2, 2)] {
+            super::changed::assert_kept("by a routine", &[0, 1], &made(was, now));
+        }
+    }
     // The write has the address in it and a value that is not known, mov [object], ecx.
     let received = |cells: &Cells, class: usize| {
         let object = Address(0, cells.vmts[class]);

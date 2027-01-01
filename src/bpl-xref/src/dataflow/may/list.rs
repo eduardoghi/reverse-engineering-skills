@@ -233,8 +233,8 @@ impl Listing {
     }
 
     /// The places that `op` may write at `mem`, each with whether it is one that every caller has.
-    /// None in the frame of the routine, in the data of the image and by an address that comes from
-    /// somewhere else.
+    /// None in the frame of the routine, in the data of the image by an index that is not known, and by
+    /// an address that comes from somewhere else.
     fn places(
         &self,
         state: &State,
@@ -260,7 +260,10 @@ impl Listing {
             (size, _) => Extent::Bytes(size),
         };
         let found = match transfer::address(state, mem, sets) {
-            Some((Kind::Const(_), _)) => [None; 2],
+            Some((Kind::Const(at), rests)) => {
+                let place = (Root::Given(Base::Fixed), at as i32);
+                [Some((place, whole, rests.is_subset(SHARED))), None]
+            }
             Some((kind, rests)) if let Some(place) = given(kind) => {
                 [Some((place, whole, rests.is_subset(SHARED))), None]
             }

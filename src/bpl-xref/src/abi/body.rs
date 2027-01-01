@@ -1248,10 +1248,13 @@ fn writes_memory(instruction: &Instruction) -> bool {
         || (instruction.access.implicit_memory().iter()).any(|one| writes(one.access))
 }
 
-/// Whether `instruction` may write in memory through a register.
+/// Whether `instruction` may write in memory through a register or in the data of the image.
 fn writes_through(instruction: &Instruction) -> bool {
-    let by_register =
-        |memory: &MemoryOperand| (memory.base, memory.index) != (Register::None, Register::None);
+    // The block of the thread is told apart (`strays`).
+    let is_told = |memory: &MemoryOperand| {
+        (memory.base, memory.index) != (Register::None, Register::None)
+            || !matches!(memory.segment, Register::FS | Register::GS)
+    };
     let reads = |access| {
         use OpAccess as A;
         matches!(access, A::Read | A::CondRead | A::NoMemAccess | A::None)
@@ -1260,7 +1263,7 @@ fn writes_through(instruction: &Instruction) -> bool {
         .operands()
         .iter()
         .any(|operand| match &operand.kind {
-            OperandKind::Memory(memory) => by_register(memory) && !reads(operand.access),
+            OperandKind::Memory(memory) => is_told(memory) && !reads(operand.access),
             _ => false,
         })
 }

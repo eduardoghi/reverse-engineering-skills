@@ -122,18 +122,26 @@ fn a_write_is_told_by_what_the_routine_received() {
     one(few, (IN_EAX, None, 8), Extent::Bytes(16), EDX_THERE, false);
 }
 
-/// The frame of the routine and the data of the image are not of who calls it.
+/// The frame of the routine is not of who calls it, and a place of the image is only when it is known.
 #[test]
-fn a_write_in_the_routine_or_in_the_image_is_not_told() {
-    // push edx; mov [esp-8], edx; mov [401000h], edx; mov [ecx*4+401000h], edx
-    let own: [&[&[u8]]; 4] = [
+fn a_write_in_the_routine_or_anywhere_in_the_image_is_not_told() {
+    // push edx; mov [esp-8], edx; mov [ecx*4+401000h], edx
+    let own: [&[&[u8]]; 3] = [
         &[&[0x52], &[0x5a]],
         &[&[0x89, 0x54, 0x24, 0xf8]],
-        &[&[0x89, 0x15, 0, 0x10, 0x40, 0]],
         &[&[0x89, 0x14, 0x8d, 0, 0x10, 0x40, 0]],
     ];
     for code in own {
         assert_eq!(line(code), [], "{code:02x?}");
+    }
+    // mov [401000h], edx, and mov ecx, 401000h; mov [ecx], edx
+    let fixed: [&[&[u8]]; 2] = [
+        &[&[0x89, 0x15, 0, 0x10, 0x40, 0]],
+        &[&[0xb9, 0, 0x10, 0x40, 0], &[0x89, 0x11]],
+    ];
+    for code in fixed {
+        let place = (Base::Fixed, None, 0x0040_1000, WHOLE, EDX_THERE, true);
+        assert_eq!(line(code), [place], "{code:02x?}");
     }
 }
 
