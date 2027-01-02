@@ -67,11 +67,32 @@ pe-stacks --maps maps.txt --from 5012.3 --to 5017 perf.data   # perf timestamps,
 pe-stacks --maps maps.txt --module app.dll --depth 1 perf.data
 ```
 
-It ends with an error when `perf script` fails, the recording has no sample, or no sample has a copy of
-the user stack, which happens with a recording made without `--call-graph=dwarf`. It also does when none
-of the images of the maps can be read, when no sample of 32-bit code is between `--from` and `--to`, and,
+`pe-stacks` is a compiled program that reads the recording itself, so only `perf record` needs `perf`. Where
+there is no executable, as on Linux on ARM, a version in Python runs, which also needs `perf` and `pefile`.
+`pe-stacks --version` tells which one it is. Only the first call says on stderr that Python runs, and that can have
+been in another session, so a line about it isn't a failure. If it doesn't start, as on Alpine or on a Linux with
+a glibc older than 2.28, set `PE_STACKS_BACKEND=python`.
+
+It ends with an error when the recording can't be read or `perf script` fails, when the recording has no sample,
+or when no sample has a copy of the user stack, which happens with a recording made without `--call-graph=dwarf`.
+It also does when none of the images of the maps can be read, when no sample of 32-bit code is between `--from` and `--to`, and,
 after printing the report, when no path can start at the image of `--module`, because no image of that
 name has code that was read. The name is the file name as the maps have it, and case matters.
+
+The compiled program doesn't read a recording made with `--threads`. When `perf record` didn't finish one, such
+as when it was killed, the program reads it up to where it stops, says so in the report and ends with status 1.
+
+Record to a file with `-o`, as above, whenever you can. That file says where it ends, so a cut one is never
+read as whole. For one that lost only the sections after the data, the compiled program still gives the report,
+with a line that says that the file is cut, and status 1. What `perf record -o -` writes, whether the program
+reads it from standard input, given as `-`, or from the file it was redirected to, doesn't say it. Its report
+has the line `the input ended after N samples`, and status 0 then means that all that came was read, not that
+the recording is complete. One that ends in a sample gets status 1 and a line that says that it may be cut,
+since an ordinary `perf record` doesn't end there. A recording that was cut after the mark that perf leaves
+after each pass, as when `perf record` is killed while it waits, reads the same as a finished one. In
+`perf record ... -o - | pe-stacks --maps maps.txt -`, look at the status of `perf` too, with `PIPESTATUS` in
+bash. A status of 0 says that it finished. Anything else needs a look at its messages, since a `perf record`
+that was stopped with Ctrl+C also ends by the signal, and one that ran a command ends with the status of it.
 
 An image whose file is gone, which the maps mark as `(deleted)`, or that isn't a PE image is left out,
 and a line on stderr counts them and names one, an `.exe` before any other. Their frames are missing from

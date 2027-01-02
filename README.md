@@ -57,6 +57,8 @@ and game files. New skills get added as they're needed.
   the `wine-debugging` skill. Under wow64 `perf` can't unwind those frames, so it scans the raw user
   stack that `--call-graph=dwarf` copies for return addresses into the PE images and names them from
   the export tables.
+  It is written in Rust, with an executable for Linux only, and a version in Python runs where there is no
+  executable, as described under Setup.
 - `ghidra_scripts/ApplyNames.java`: Ghidra script that names functions from `bpl-xref vmt --names`,
   creating the ones Ghidra missed, used by the `binary-diff` skill before diffing Delphi executables.
 - `ghidra_scripts/ExportFunctions.java`: Ghidra script that writes the functions of a program as the
@@ -245,6 +247,19 @@ code. It was studied before `pe-emu` was written, and none of its code is here.
 
 [i76-everywhere](https://github.com/therealjkvalentine/i76-everywhere) also looks for code that depends on the frame
 rate, in the assembly of one game. It was studied before `AuditTimestep.java` was written, and none of its code is here.
+
+### Tools with an executable
+
+The tools above that say that a version in Python runs where there is no executable are compiled programs, with
+their sources in `src/`. A release of the plugin has them built for Linux and Windows on x86-64, or only for Linux
+where the tool says so, from the first release that runs each one in Rust. An older installed copy has the version
+in Python. In a clone, build one with `rustup` and `python3 src/native/build.py NAME`, and again when its source
+changes, because an old one is refused. Where there is no executable, which is macOS, Linux on ARM and any copy of
+this repository where nothing was built, the version in Python runs in its place, `src/NAME/reference/NAME`. The
+first call says so on stderr, and `NAME --version` always tells which one runs. Windows 11 on ARM runs the
+executable for x86-64. The one of a release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on
+an older system, and the status there isn't 0. With the name of the tool in capitals, `_` for `-` and
+`_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in Python runs, there or on any other system.
 
 ### Claude Code
 
@@ -511,6 +526,7 @@ Requirements for `native-memory-tracing`:
 Requirements for `wine-debugging`:
 
 - `strace` and `perf` (`pacman -S strace perf`)
+- `pe-stacks`, which needs nothing where its executable runs and Python 3 with `pefile` elsewhere (see Setup)
 - `mingw-w64-gcc`, only for the text width measurement
 
 ## Examples
