@@ -11,13 +11,17 @@
 //! who last wrote each offset ([`Writer`]) and which records are linked. A path may end before the
 //! program does only where that shows which of them it broke ([`Lapse`]), or which hypothesis, and
 //! only where the answer lists it. The test counts each.
+//!
+//! The areas that the function clears are any ones, and a callee stops at them, or not when the
+//! test breaks that supposition ([`Clears`]).
 
-use super::super::exposure::{Solution, blocks, random_positions, random_program};
+use super::super::exposure::{Solution, blocks, random_areas, random_positions, random_program};
 use super::locals::{self, Known, Track};
 use super::notes::string_instruction;
 use super::*;
 use crate::dataflow::domain::{EBX, EDI, ESI};
 use crate::dataflow::frame::classes::{self, Class};
+use crate::dataflow::frame::cleanup::Cleanup;
 use crate::dataflow::frame::events::{Event, EventKind, PUSHED, Spot};
 use crate::dataflow::frame::exposure::{Exposed, Pass};
 use crate::dataflow::frame::space::Space;
@@ -45,14 +49,24 @@ struct Seen {
     /// Paths that ended because a hypothesis of the answer was false.
     excused: u64,
     /// Paths that ended because of each [`Lapse`].
-    lapses: [u64; 3],
+    lapses: [u64; 4],
     /// Handlers that no linked record leads to.
     impossible: u64,
     /// Closings that put in `fs:[0]` what the function did not make itself ([`Outside`]).
     outside: u64,
     /// What the definitions of the positions found, and the paths that ended there.
     locals: locals::Seen,
-    changed: [u64; 3],
+    changed: [u64; 4],
+    /// Positions that only an area puts out of the reach of an address that left.
+    cleaned: u64,
+}
+
+/// The areas that the function clears, by where each starts and ends, and whether a callee goes
+/// past them.
+#[derive(Clone, Default)]
+struct Clears {
+    areas: Vec<(i32, i32)>,
+    broken: bool,
 }
 
 /// The bytes that the function received or read out of its frame, or that are in a position that
@@ -106,6 +120,8 @@ impl Outside {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Writer {
     Function,
+    /// The function, through a pointer that came back and that nothing which it gave away reaches.
+    Moved,
     /// A push of the function while ESP is not known.
     Push,
     /// The pushes of a record, with ESP known or not.
@@ -116,6 +132,8 @@ pub(super) enum Writer {
     Callee {
         placed: bool,
     },
+    /// Whoever has an address that left, in bytes past an area that the function clears.
+    Beyond,
 }
 
 /// What an execution broke of what the pass supposes.
@@ -129,6 +147,8 @@ pub(super) enum Lapse {
     /// The condition of every answer. What a callee or a record left in a position is used as an
     /// address.
     Stale,
+    /// `CleanupBounds`. An address that left was used past an area that the function clears.
+    Cleared,
 }
 
 struct Record {
@@ -149,15 +169,20 @@ pub(super) struct Run {
     idle: [bool; GPRS],
     /// When each byte last changed, and by whom.
     pub(super) changes: Vec<(u32, Option<Writer>)>,
+    /// Whether the function used each byte, and when a push took the space of one that it had not
+    /// used, with ESP not known.
+    used: Vec<bool>,
+    pub(super) taken: Vec<u32>,
     /// The operations and the starts of handlers that ran.
     pub(super) now: u32,
     /// The records that are linked, the newest one last.
     records: Vec<Record>,
     outside: Outside,
+    clears: Clears,
 }
 
 impl Run {
-    fn new(random: &mut Random) -> Self {
+    fn new(random: &mut Random, clears: &Clears) -> Self {
         let mut machine = Machine::new(random);
         machine.clean = true;
         machine.xmm.1 = false;
@@ -170,9 +195,12 @@ impl Run {
             vague: false,
             idle: [false; GPRS],
             changes: OFFSETS.map(|_| (0, None)).collect(),
+            used: OFFSETS.map(|_| false).collect(),
+            taken: OFFSETS.map(|_| 0).collect(),
             now: 0,
             records: Vec::new(),
             outside: Outside::new(),
+            clears: clears.clone(),
         }
     }
 
@@ -237,15 +265,33 @@ impl Run {
         }
     }
 
-    /// Whether the address that left at `from` reaches some of the bytes from `at` on.
-    fn reaches(from: i64, at: i64, bytes: i64) -> bool {
+    /// Whether the address that left at `from` would reach some of the bytes from `at` on if the
+    /// function cleared nothing.
+    fn reaches_bare(from: i64, at: i64, bytes: i64) -> bool {
         at + bytes > from && (from >= SAVED || at < SAVED)
+    }
+
+    /// Whether the address that left at `from` reaches some of the bytes from `at` on.
+    fn reaches(&self, from: i64, at: i64, bytes: i64) -> bool {
+        // No area that starts above the address, and not the end of one that it is in.
+        let stops = self.clears.areas.iter().any(|&(base, end)| {
+            let (base, end) = (i64::from(base), i64::from(end));
+            from < base && base <= at || (base..end).contains(&from) && end <= at
+        });
+        !stops && Self::reaches_bare(from, at, bytes)
     }
 
     /// Whether some address that left reaches the bytes.
     fn left(&self, at: i64, bytes: i64) -> bool {
         let mut gone = self.gone.iter();
-        gone.any(|&value| Self::reaches(self.offset(value), at, bytes))
+        gone.any(|&value| self.reaches(self.offset(value), at, bytes))
+    }
+
+    /// Whether only the areas keep the bytes out of the reach of the addresses that left.
+    fn beyond(&self, at: i64, bytes: i64) -> bool {
+        let mut gone = self.gone.iter();
+        !self.left(at, bytes)
+            && gone.any(|&value| Self::reaches_bare(self.offset(value), at, bytes))
     }
 
     /// Someone writes the bytes from `offset` on.
@@ -255,6 +301,20 @@ impl Run {
             if let Some(change) = at.and_then(|at| self.changes.get_mut(at)) {
                 *change = (self.now, Some(by));
             }
+        }
+    }
+
+    /// The function reads or writes the bytes from `offset` on, or pushes them.
+    fn uses(&mut self, offset: i64, bytes: u32, pushed: bool) {
+        for offset in offset..offset + i64::from(bytes) {
+            let at = usize::try_from(offset - OFFSETS.start).ok();
+            let Some(at) = at.filter(|&at| at < self.used.len()) else {
+                continue;
+            };
+            if pushed && !self.used[at] {
+                self.taken[at] = self.now;
+            }
+            self.used[at] = true;
         }
     }
 
@@ -295,7 +355,11 @@ impl Run {
     fn lapse(&self, offset: i64, read: bool) -> Option<Lapse> {
         let at = usize::try_from(offset - OFFSETS.start).ok()?;
         let below = match self.changes.get(at)?.1? {
-            Writer::Function | Writer::Push | Writer::Record { placed: true } => return None,
+            Writer::Function
+            | Writer::Moved
+            | Writer::Push
+            | Writer::Beyond
+            | Writer::Record { placed: true } => return None,
             Writer::Record { placed: false } => read || self.linked(offset),
             Writer::Callee { placed } => read && !placed,
         };
@@ -375,11 +439,21 @@ impl Run {
                 count => self.gone[random.below(count) as usize],
             };
             let at = from.wrapping_add(random.below(48) as u32);
-            if self.vague || Self::reaches(self.offset(from), self.offset(at), 1) {
-                self.machine
-                    .write(at, 1, random.next() as u32 & 0xff, false, true);
-                self.writes(self.offset(at), 1, Writer::Function);
-            }
+            let (from, offset) = (self.offset(from), self.offset(at));
+            let by = match self.vague || self.reaches(from, offset, 1) {
+                true => Writer::Function,
+                false if self.clears.broken && Self::reaches_bare(from, offset, 1) => {
+                    // Another address may reach it.
+                    match self.beyond(offset, 1) {
+                        true => Writer::Beyond,
+                        false => Writer::Function,
+                    }
+                }
+                false => continue,
+            };
+            self.machine
+                .write(at, 1, random.next() as u32 & 0xff, false, true);
+            self.writes(offset, 1, by);
         }
         self.machine.in_callee = false;
         if summary.flow != CallFlow::Returns && random.coin(8) {
@@ -477,9 +551,14 @@ impl Run {
                     let byte = self.machine.memory.get(&at);
                     rewritten(at) || byte.is_some_and(|byte| byte.frame)
                 });
-            let moved = through && !self.left(self.offset(one.address), one.size.into());
+            let (at, size) = (self.offset(one.address), one.size.into());
+            let moved = through && !self.left(at, size);
+            let moved = moved.then(|| match self.beyond(at, size) {
+                true => Lapse::Cleared,
+                false => Lapse::Block,
+            });
             let broke = bytes.find_map(|at| self.lapse(self.offset(at), true));
-            broke.or(moved.then_some(Lapse::Block))
+            broke.or(moved)
         });
         broke.reduce(|one, other| one.and(other)).flatten()
     }
@@ -536,7 +615,7 @@ impl Run {
             if from == SAVED {
                 return Err("the frame pointer left".into());
             }
-            let reached = kept.iter().filter(|&&at| Self::reaches(from, at, 1));
+            let reached = kept.iter().filter(|&&at| self.reaches(from, at, 1));
             let broke: Vec<_> = reached.map(|&at| (at, self.lapse(at, false))).collect();
             if let Some((at, _)) = broke.iter().find(|(_, lapse)| lapse.is_none()) {
                 return Err(format!(
@@ -548,7 +627,8 @@ impl Run {
             }
             for (at, &position) in positions.iter().enumerate() {
                 let bit = |bits: u64| bits & 1 << at != 0;
-                if Self::reaches(from, position.into(), 4) {
+                let place = position.into();
+                if self.reaches(from, place, 4) {
                     seen.reached += 1;
                     if !bit(exposed.positions) {
                         return Err(format!("{from} reaches {position}"));
@@ -557,6 +637,12 @@ impl Run {
                     seen.spared += 1;
                     if !bit(exposed.spared) {
                         return Err(format!("nothing tells that {from} spares {position}"));
+                    }
+                    if Self::reaches_bare(from, place, 4) {
+                        seen.cleaned += 1;
+                        if !bit(exposed.cleaned) {
+                            return Err(format!("no area ends {from} before {position}"));
+                        }
                     }
                 }
             }
@@ -570,17 +656,19 @@ impl Run {
 fn check_paths(
     sample: &Sample,
     paths: u32,
+    clears: &Clears,
     broken: HypothesisSet,
     random: &mut Random,
     seen: &mut Seen,
     locals: bool,
 ) -> Result<(), String> {
     let program = &sample.program;
-    let solution = Solution::of(sample);
+    let mut solution = Solution::of(sample);
+    solution.cleanup = Cleanup::chosen(&clears.areas, HypothesisSet::EMPTY);
     let code = solution.code();
     let space = Space::of(code, &mut Unmetered).unwrap();
     let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
-    let pass = Pass::new(code, &space, &classes, &mut Unmetered).unwrap();
+    let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut Unmetered).unwrap();
     let positions = random_positions(random, 12);
     let exposure = pass.expose(&positions, &mut Unmetered).unwrap();
     let openings: HashSet<u32> = solution.frames.iter().map(|frame| frame.open_rva).collect();
@@ -602,9 +690,9 @@ fn check_paths(
         steps
     };
     let steps: Vec<_> = (0..program.blocks.len()).map(steps).collect();
-    let known_locals = locals.then(|| Known::of(sample));
+    let known_locals = locals.then(|| Known::of(&solution));
     for _ in 0..paths {
-        let mut run = Run::new(random);
+        let mut run = Run::new(random, clears);
         let mut track = Track::new(&run);
         let mut at = program.entry as usize;
         'path: for _ in 0..12 {
@@ -743,16 +831,40 @@ fn check_paths(
                             }
                         )
                     };
+                    let through = |event: &Event| {
+                        matches!(
+                            event.kind,
+                            EventKind::Write {
+                                spot: Spot::Through { .. },
+                                ..
+                            }
+                        )
+                    };
+                    let through = events.iter().any(through);
                     let by = match events.iter().any(lost) {
                         true => Writer::Push,
                         false => Writer::Function,
                     };
-                    for access in accesses.iter().filter(|one| one.write) {
+                    for access in &accesses {
                         let offset = run.offset(access.address);
+                        run.uses(offset, access.size, access.write && by == Writer::Push);
+                        if !access.write {
+                            continue;
+                        }
                         run.writes(offset, access.size, by);
+                        for offset in offset..offset + i64::from(access.size) {
+                            if !through || by != Writer::Function || run.left(offset, 1) {
+                                continue;
+                            }
+                            let by = match run.beyond(offset, 1) {
+                                true => Writer::Beyond,
+                                false => Writer::Moved,
+                            };
+                            run.writes(offset, 1, by);
+                        }
                     }
                 }
-                track.ends(op, &run);
+                track.ends(program, op, &run);
                 let closes = events
                     .iter()
                     .any(|event| matches!(event.kind, EventKind::Close { .. }));
@@ -812,6 +924,12 @@ fn check_paths(
                     // The answer lists the phrase, wherever the wrong part of it is.
                     if broke == Lapse::Below && !exposed.lost {
                         return Err(context("nothing tells that the stack may be above".into()));
+                    }
+                    // An address that comes from past an area may be any one.
+                    let all = u64::MAX >> (u64::BITS - positions.len() as u32);
+                    if broke == Lapse::Cleared && (exposed.positions | exposed.cleaned) & all != all
+                    {
+                        return Err(context("nothing tells of the areas".into()));
                     }
                     seen.lapses[broke as usize] += 1;
                     break 'path;
@@ -916,13 +1034,22 @@ fn the_classes_and_the_exposure_hold_on_concrete_executions() {
         if Solution::of(&sample).events.segments_change() {
             continue;
         }
+        let areas = match random.coin(3) {
+            true => random_areas(&mut random),
+            false => Vec::new(),
+        };
         for broken in [
             HypothesisSet::EMPTY,
             HypothesisSet::of(Hypothesis::AbiAssumed),
             HypothesisSet::of(Hypothesis::RtlMeasured),
             HypothesisSet::ALL,
         ] {
-            if let Err(error) = check_paths(&sample, 3, broken, &mut random, &mut seen, false) {
+            let clears = Clears {
+                areas: areas.clone(),
+                broken: random.coin(2),
+            };
+            let seen = &mut seen;
+            if let Err(error) = check_paths(&sample, 3, &clears, broken, &mut random, seen, false) {
                 panic!(
                     "program {program}: {error}\n{}",
                     super::frame::listing(&sample)
@@ -931,7 +1058,9 @@ fn the_classes_and_the_exposure_hold_on_concrete_executions() {
         }
     }
     eprintln!("classes and exposure on concrete executions: {seen:?}");
-    assert!(seen.lapses.iter().all(|&count| count > 20), "{seen:?}");
+    // The first three. Few programs have what the last one takes.
+    let lapses = &seen.lapses[..Lapse::Cleared as usize];
+    assert!(lapses.iter().all(|&count| count > 20), "{seen:?}");
     let counts = [
         seen.own,
         seen.leftover,
@@ -942,6 +1071,7 @@ fn the_classes_and_the_exposure_hold_on_concrete_executions() {
         seen.constructors,
         seen.unlinked,
         seen.excused,
+        seen.cleaned,
     ];
     assert!(counts.iter().all(|&count| count > 300), "{seen:?}");
 }
@@ -960,12 +1090,21 @@ fn the_definitions_of_the_positions_hold_on_concrete_executions() {
         if Solution::of(&sample).events.segments_change() {
             continue;
         }
+        let areas = match random.coin(3) {
+            true => random_areas(&mut random),
+            false => Vec::new(),
+        };
         for broken in [
             HypothesisSet::EMPTY,
             HypothesisSet::of(Hypothesis::AbiAssumed),
             HypothesisSet::ALL,
         ] {
-            if let Err(error) = check_paths(&sample, 4, broken, &mut random, &mut seen, true) {
+            let clears = Clears {
+                areas: areas.clone(),
+                broken: random.coin(2),
+            };
+            let seen = &mut seen;
+            if let Err(error) = check_paths(&sample, 4, &clears, broken, &mut random, seen, true) {
                 panic!(
                     "program {program}: {error}\n{}",
                     super::frame::listing(&sample)
@@ -983,7 +1122,8 @@ fn the_definitions_of_the_positions_hold_on_concrete_executions() {
         locals.pairs,
     ];
     assert!(counts.iter().all(|&count| count > 300), "{seen:?}");
-    assert!(locals.names.iter().all(|&count| count > 50), "{seen:?}");
+    let rare = locals.names.iter().chain([&locals.moved, &locals.places]);
+    assert!(rare.copied().all(|count| count > 50), "{seen:?}");
 }
 
 /// Where each block goes on, and whether that is a handler.
@@ -994,7 +1134,7 @@ type Succs = Vec<(u32, bool)>;
 fn each_lapse_has_a_program_that_shows_it() {
     let one = [vec![]];
     let two = [vec![(1, false)], vec![]];
-    let cases: [(Lapse, &[&str], &[Succs]); 8] = [
+    let cases: [(Lapse, &[&str], &[Succs]); 9] = [
         // The callee leaves the stack above [ebp-28], and the record puts EBP there.
         (Lapse::Below, &["FRAME lost OPEN 8b5de4"], &one),
         // EBP is at [ebp-32] in the record.
@@ -1020,14 +1160,29 @@ fn each_lapse_has_a_program_that_shows_it() {
         (Lapse::Block, &["FRAME 8d45f0 known 89c3 OPEN 8b4bf0"], &one),
         // A callee kept EBP below the stack, and sub esp, 40 takes that.
         (Lapse::Stale, &["FRAME known 83ec28 8b5dd8"], &one),
+        // sub esp, 20, lea eax, [ebp-60], a call that may give it back, mov ebx, eax, and
+        // mov ecx, [ebx+24], where the record has EBP. The function clears [ebp-52].
+        (
+            Lapse::Cleared,
+            &["FRAME OPEN 83ec14 8d45c4 known 89c3 8b4b18"],
+            &one,
+        ),
     ];
     for (lapse, texts, succs) in cases {
         let sample = blocks(texts, succs);
         let mut random = Random(0x71c4_0e5d_983a_b62f);
         let mut seen = Seen::default();
+        let clears = Clears {
+            areas: match lapse {
+                Lapse::Cleared => vec![(-56, -52)],
+                _ => Vec::new(),
+            },
+            broken: true,
+        };
         check_paths(
             &sample,
             400,
+            &clears,
             HypothesisSet::EMPTY,
             &mut random,
             &mut seen,
@@ -1059,6 +1214,7 @@ fn a_closing_puts_in_the_segment_what_is_not_of_the_function() {
         check_paths(
             &sample,
             40,
+            &Clears::default(),
             HypothesisSet::EMPTY,
             &mut random,
             &mut seen,
@@ -1068,4 +1224,41 @@ fn a_closing_puts_in_the_segment_what_is_not_of_the_function() {
         assert_eq!(seen.outside > 0, outside, "{text}, {seen:?}");
         assert_eq!(seen.outside, seen.lapses[Lapse::Stale as usize], "{text}");
     }
+}
+
+/// A callee that goes past what the function clears changes the position, and the answer lists
+/// that it does not.
+#[test]
+fn a_definition_lists_that_no_callee_goes_past_what_is_cleared() {
+    // mov [ebp-4], ebx; lea eax, [ebp-12]; a call; mov ecx, [ebp-4]. The function clears [ebp-8].
+    let sample = blocks(&["FRAME 895dfc 8d45f4 known 8b4dfc"], &[vec![]]);
+    for broken in [false, true] {
+        let clears = Clears {
+            areas: vec![(-12, -8)],
+            broken,
+        };
+        let mut random = Random(0x0e6b_52c8_a19d_743f);
+        let mut seen = Seen::default();
+        let empty = HypothesisSet::EMPTY;
+        check_paths(&sample, 400, &clears, empty, &mut random, &mut seen, true).unwrap();
+        let changed = seen.changed[Lapse::Cleared as usize];
+        assert_eq!(changed > 20, broken, "{seen:?}");
+        assert!(seen.locals.names[3] > 100, "{seen:?}");
+        assert_eq!(seen.changed.iter().sum::<u64>(), changed);
+    }
+}
+
+/// The function writes below the block that it gave away, through a pointer that came back, and the
+/// answer lists that it does not.
+#[test]
+fn a_definition_lists_that_a_pointer_stays_in_its_block() {
+    // mov [ebp-32], ebx; lea eax, [ebp-16]; a call; sub eax, 16; mov [eax], edi; mov ecx, [ebp-32].
+    let sample = blocks(&["FRAME 895de0 8d45f0 known 83e810 8938 8b4de0"], &[vec![]]);
+    let mut random = Random(0x5b1d_e07a_42c6_983f);
+    let mut seen = Seen::default();
+    let (clears, broken) = (Clears::default(), HypothesisSet::EMPTY);
+    check_paths(&sample, 400, &clears, broken, &mut random, &mut seen, true).unwrap();
+    let changed = seen.changed[Lapse::Block as usize];
+    assert!(changed > 20, "{seen:?}");
+    assert_eq!(seen.changed.iter().sum::<u64>(), changed);
 }

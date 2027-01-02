@@ -1,5 +1,6 @@
 //! A question about the frame of a function that nothing else is asked of, for the tests.
 
+use super::cleanup::Managing;
 use super::events::Noting;
 use super::{Decoded, LocalRead, LocalStats};
 use crate::cfg::{CfgBudget, CfgError, FaultSite, Flow, WorkKind};
@@ -23,12 +24,13 @@ pub(crate) struct LocalBuffers {
 impl Solution {
     /// Locates the loads of `points` in `flow` and finds what last changed the position of each.
     /// The flow is decoded again into the program that the dataflow solved, with the effects that
-    /// the solution applied, charged as a semantic re-decode.
+    /// the solution applied, charged as a semantic re-decode. The caller has paid for `managing`.
     pub(crate) fn locals_at(
         &self,
         budget: &mut CfgBudget<'_>,
         image: &PeView<'_>,
         flow: &Flow,
+        managing: Managing<'_>,
         points: &mut LocalBuffers,
         stats: &mut LocalStats,
     ) -> Result<Result<Option<Exhaustion>, Exhaustion>, CfgError> {
@@ -83,6 +85,7 @@ impl Solution {
                 flow,
                 program: &program,
                 notes: &notes,
+                managing,
                 base: image.image_base().0,
             };
             let part = self

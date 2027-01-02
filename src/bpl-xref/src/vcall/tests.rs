@@ -116,10 +116,12 @@ enum Code<'c> {
     Address(u8, u32),
     /// A call to an address.
     Call(u32),
+    /// A jump to an address.
+    Jump(u32),
     /// The call that is asked.
     Site(&'c [u8]),
 }
-use Code::{Address, Bytes, Call, Site};
+use Code::{Address, Bytes, Call, Jump, Site};
 
 /// `call [ebx+4]` and `call [edx+4]`.
 const BY_EBX: Code<'static> = Site(&[0xff, 0x53, 4]);
@@ -144,8 +146,9 @@ fn put(package: &mut Package, pieces: &[Code<'_>]) -> (u32, u32) {
                 package.put(&[opcode]);
                 package.pointer(va);
             }
-            Call(target) => {
-                package.put(&[0xe8]);
+            Call(target) | Jump(target) => {
+                let opcode = if matches!(piece, Call(_)) { 0xe8 } else { 0xe9 };
+                package.put(&[opcode]);
                 let after = package.here() + 4;
                 package.dword(target.wrapping_sub(after));
             }

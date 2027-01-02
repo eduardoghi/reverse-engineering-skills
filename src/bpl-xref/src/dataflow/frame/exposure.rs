@@ -17,6 +17,10 @@
 //! ([`Exposed::spared`]). So is that no other address is one that a nested routine receives, and the
 //! hypotheses of what EBP holds are not listed for that.
 //!
+//! An address below a variable that the function clears does not reach it, and one inside does not
+//! reach past its end ([`super::cleanup`]). The positions that only this puts out of the reach are
+//! apart ([`Exposed::cleaned`]).
+//!
 //! A record that opens with an unknown ESP is out of the reach of the addresses that left, and
 //! what closes one with an unknown ESP pops its link. Both are a part of what every answer about
 //! the stack rests on after that ([`Exposed::lost`]). With a known ESP, what has the form of a
@@ -29,6 +33,7 @@
 //! whatever the order of the visits, and a block is visited at most once more than its bits.
 
 use super::classes::{Class, Classes, Code, Step};
+use super::cleanup::Cleanup;
 use super::events::{Event, EventKind, Received, Source, Spot, Way};
 use super::space::{self, Space};
 use crate::cfg::{search_work, sort_work};
@@ -50,6 +55,9 @@ pub(crate) struct Exposed {
     /// Positions out of the reach of some exact address that left, which holds only while a
     /// block of the memory grows up from its address and stops at the saved EBP.
     pub spared: u64,
+    /// Those that some exact address that left would reach but for a variable that the function
+    /// clears.
+    pub cleaned: u64,
     /// Hypotheses of the addresses that left, and of what says that the others are none.
     pub hypotheses: HypothesisSet,
     /// The whole frame, the positions that nobody asked too.
@@ -74,6 +82,7 @@ impl Exposed {
         Exposed {
             positions: self.positions | other.positions,
             spared: self.spared | other.spared,
+            cleaned: self.cleaned | other.cleaned,
             hypotheses: self.hypotheses.union(other.hypotheses),
             all: self.all || other.all,
             lost: self.lost || other.lost,
@@ -114,11 +123,15 @@ fn left(
     }
 }
 
+/// The offsets that an address reaches, `None` for the whole frame.
+type Reach = Option<std::ops::Range<i64>>;
+
 /// What the exposure needs to know of the whole function.
 pub(crate) struct Pass<'a> {
     code: Code<'a>,
     space: &'a Space,
     classes: &'a Classes,
+    cleanup: &'a Cleanup,
     /// The known places of the records, and where those keep an address of the frame, sorted.
     records: Vec<i32>,
     links: Vec<i32>,
@@ -128,18 +141,20 @@ pub(crate) struct Pass<'a> {
 }
 
 impl<'a> Pass<'a> {
-    /// Charges its work and its bytes to `meter`, with those of the events, the space and the
-    /// classes, before it uses them.
+    /// Charges its work and its bytes to `meter`, with those of the events, the space, the
+    /// classes and the areas, before it uses them.
     pub(crate) fn new(
         code: Code<'a>,
         space: &'a Space,
         classes: &'a Classes,
+        cleanup: &'a Cleanup,
         meter: &mut dyn Meter,
     ) -> Result<Self, Exhaustion> {
         let mut pass = Pass {
             code,
             space,
             classes,
+            cleanup,
             records: Vec::new(),
             links: Vec::new(),
             saved: None,
@@ -197,6 +212,7 @@ impl<'a> Pass<'a> {
         self.code.events.heap_bytes()
             + self.space.heap_bytes()
             + self.classes.heap_bytes()
+            + self.cleanup.heap_bytes()
             + ((self.records.capacity() + self.links.capacity()) * size_of::<i32>()) as u64
     }
 
@@ -214,23 +230,28 @@ impl<'a> Pass<'a> {
             && self.records.get(from(place)) == Some(&offset)
     }
 
-    /// The offsets that the address at `offset` reaches, `None` for the whole frame.
-    fn reach(&self, offset: i32) -> Option<std::ops::Range<i64>> {
+    /// What the places and the sizes of the areas that the function clears rest on.
+    pub(super) fn cleanup_hypotheses(&self) -> HypothesisSet {
+        self.cleanup.hypotheses
+    }
+
+    /// What the address at `offset` reaches, and what it would reach if the function cleared
+    /// nothing.
+    fn reach(&self, offset: i32) -> (Reach, Reach) {
         if self.code.events.frame_at(offset) {
-            return None;
+            return (None, None);
         }
         let from = i64::from(offset);
         let saved = self.saved.filter(|&saved| offset < saved);
-        let end = saved.map_or(i64::MAX, i64::from);
         let first = self.links.partition_point(|&link| {
             spend(1);
             i64::from(link) + 4 <= from
         });
-        let link = self.links.get(first);
-        if link.is_some_and(|&link| i64::from(link) < end) {
-            return None;
-        }
-        Some(from..end)
+        let link = self.links.get(first).map(|&link| i64::from(link));
+        let until = |end: i64| link.is_none_or(|link| link >= end).then_some(from..end);
+        let most = saved.map_or(i64::MAX, i64::from);
+        let end = self.cleanup.end(offset).map_or(most, |end| end.min(most));
+        (until(end), until(most))
     }
 
     /// Adds what the events of `step` give away to `exposed`, for the sorted `positions`.
@@ -256,9 +277,9 @@ impl<'a> Pass<'a> {
                     if value == Received::NotFrame {
                         exposed.assume(event.hypotheses);
                     }
-                    let reach = match exit(event, step) {
+                    let (reach, most) = match exit(event, step) {
                         None => continue,
-                        Some(Left::Anywhere) => None,
+                        Some(Left::Anywhere) => (None, None),
                         Some(Left::At(offset)) => self.reach(offset),
                     };
                     let Some(reach) = reach else {
@@ -273,7 +294,14 @@ impl<'a> Pass<'a> {
                         first_bits(count)
                     };
                     // The four bytes of a position may start below the address.
-                    let reached = below(reach.end) & !below(reach.start - 3);
+                    let start = below(reach.start - 3);
+                    let reached = below(reach.end) & !start;
+                    let most = match most {
+                        Some(most) if most == reach => reached,
+                        Some(most) => below(most.end) & !start,
+                        None => u64::MAX,
+                    };
+                    exposed.cleaned |= most & !reached;
                     exposed.positions |= reached;
                     exposed.spared |= !reached;
                     exposed.assume(event.hypotheses);
@@ -294,7 +322,11 @@ impl<'a> Pass<'a> {
     /// included.
     pub(super) fn walk_work(&self, positions: usize) -> u64 {
         let size = self.classes.size();
-        let search = 2 * search_work(self.links.len()) + 2 * search_work(positions);
+        let cleaned = match self.cleanup.len() {
+            0 => 0,
+            areas => search_work(areas) + search_work(positions),
+        };
+        let search = 2 * search_work(self.links.len()) + 2 * search_work(positions) + cleaned;
         size.work + size.exits * search
     }
 

@@ -8,6 +8,7 @@ use std::ops::RangeInclusive;
 use super::super::domain::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Part, Sets};
 use super::super::effects::{CallSummary, ConservativeEffects, Preservation, StackDelta};
 use super::super::frame::classes::{self, Class, Classes, Code, Map, Values};
+use super::super::frame::cleanup::{Cleanup, Managing};
 use super::super::frame::events::{self, Events, Solved};
 use super::super::frame::exposure::{BATCH, Exposed, Exposure, Pass};
 use super::super::frame::space::{self, Space};
@@ -136,16 +137,22 @@ fn frames_of(program: &Program) -> Vec<ExceptionFrame> {
 
 /// A solved program with its events, from which the rest of the pass starts.
 pub(super) struct Solution<'s> {
-    sample: &'s Sample,
+    pub sample: &'s Sample,
     sets: Sets,
     fixpoint: Fixpoint,
     notes: Vec<Note>,
     pub frames: Vec<ExceptionFrame>,
     pub events: Events,
+    pub cleanup: Cleanup,
 }
 
 impl<'s> Solution<'s> {
     pub(super) fn of(sample: &'s Sample) -> Self {
+        Self::managing(sample, Managing::NOTHING)
+    }
+
+    /// With the calls of `managing`, whose areas [`Solution::clean`] reads.
+    pub(super) fn managing(sample: &'s Sample, managing: Managing<'_>) -> Self {
         let mut sets = Sets::default();
         let order = VisitOrder::ReversePostorder;
         let fixpoint = solve::solve(&sample.program, order, &mut Unmetered, &mut sets).unwrap();
@@ -156,12 +163,26 @@ impl<'s> Solution<'s> {
             notes: notes_of(sample),
             frames: frames_of(&sample.program),
             events: Events::default(),
+            cleanup: Cleanup::default(),
         };
         let program = &sample.program;
         let (solved, frames) = (solution.solved(), &solution.frames);
-        let events = events::read(program, solved, &solution.notes, frames, &mut Unmetered);
+        let events = events::read(
+            program,
+            solved,
+            &solution.notes,
+            frames,
+            managing.calls,
+            &mut Unmetered,
+        );
         solution.events = events.unwrap();
         solution
+    }
+
+    /// Reads what the function clears in the bodies of its frames.
+    pub(super) fn clean(&mut self, managing: Managing<'_>) {
+        let cleanup = Cleanup::of(self.code(), &self.frames, managing.types, 0, &mut Unmetered);
+        self.cleanup = cleanup.unwrap();
     }
 
     fn solved(&self) -> Solved<'_> {
@@ -207,7 +228,7 @@ fn study(sample: &Sample, locals: &[i32]) -> Vec<Option<Point>> {
     let code = solution.code();
     let space = Space::of(code, &mut Unmetered).unwrap();
     let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
-    let pass = Pass::new(code, &space, &classes, &mut Unmetered).unwrap();
+    let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut Unmetered).unwrap();
     let positions: Vec<i32> = locals.iter().map(|local| local - 4).collect();
     let exposure = pass.expose(&positions, &mut Unmetered).unwrap();
     let mut points = vec![None; sample.program.ops.len()];
@@ -1983,6 +2004,20 @@ pub(super) fn random_program(random: &mut Random) -> Sample {
     blocks(&texts, &succs)
 }
 
+/// Up to four areas, sorted and apart, some of them side by side.
+pub(super) fn random_areas(random: &mut Random) -> Vec<(i32, i32)> {
+    let step = [1, 4][random.below(2) as usize];
+    let place = |_| step * random.below(76 / step as u64) as i32 - 64;
+    let mut places: Vec<i32> = (0..8).map(place).collect();
+    places.sort_unstable();
+    places.dedup();
+    places
+        .windows(2)
+        .step_by(1 + random.below(2) as usize)
+        .map(|pair| (pair[0], pair[1]))
+        .collect()
+}
+
 pub(super) fn random_positions(random: &mut Random, count: usize) -> Vec<i32> {
     let mut positions: Vec<i32> = (0..count).map(|_| random.below(72) as i32 - 60).collect();
     positions.sort_unstable();
@@ -1996,7 +2031,11 @@ fn the_classes_and_the_exposure_do_not_depend_on_the_order() {
     let mut seen = HashMap::<&str, u32>::new();
     for _ in 0..6_000 {
         let sample = random_program(&mut random);
-        let solution = Solution::of(&sample);
+        let mut solution = Solution::of(&sample);
+        if random.coin(3) {
+            let areas = random_areas(&mut random);
+            solution.cleanup = Cleanup::chosen(&areas, HypothesisSet::EMPTY);
+        }
         let code = solution.code();
         let space = Space::of(code, &mut Unmetered).unwrap();
         let slow = space_slowly(&solution, &mut random);
@@ -2008,7 +2047,7 @@ fn the_classes_and_the_exposure_do_not_depend_on_the_order() {
         for block in solution.reached() {
             assert_eq!(classes.entry(block), &slow[block], "{block}");
         }
-        let pass = Pass::new(code, &space, &classes, &mut Unmetered).unwrap();
+        let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut Unmetered).unwrap();
         let positions = random_positions(&mut random, 12);
         let exposure = pass.expose(&positions, &mut Unmetered).unwrap();
         let slow = expose_slowly(&solution, &pass, &positions, &mut random);
@@ -2050,7 +2089,7 @@ fn work_of(sample: &Sample, batches: usize) -> [u64; 3] {
     assert!(before <= paid.held);
     SPENT.with(|spent| spent.set(0));
     let mut exposed = Paid::default();
-    let pass = Pass::new(code, &space, &classes, &mut exposed).unwrap();
+    let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut exposed).unwrap();
     let positions: Vec<i32> = (0..BATCH as i32).map(|at| 4 * at - 256).collect();
     for _ in 0..batches {
         pass.expose(&positions, &mut exposed).unwrap();
@@ -2142,7 +2181,8 @@ fn many_records_and_many_closings_are_linear() {
             let code = solution.code();
             let space = Space::of(code, &mut Unmetered).unwrap();
             let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
-            let pass = Pass::new(code, &space, &classes, &mut Unmetered).unwrap();
+            let pass =
+                Pass::new(code, &space, &classes, &solution.cleanup, &mut Unmetered).unwrap();
             SPENT.with(|spent| spent.set(0));
             pass.expose(&[], &mut Unmetered).unwrap();
             SPENT.with(|spent| spent.get())
@@ -2168,7 +2208,7 @@ fn the_records_and_the_space_pay_for_their_sorts_and_bytes() {
         SPENT.with(|spent| spent.set(0));
         let mut meter = Watched::over(before);
         test_alloc::start();
-        let pass = Pass::new(code, &space, &classes, &mut meter);
+        let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut meter);
         let report = test_alloc::stop();
         assert!(pass.is_ok() && report.worst_excess <= 0, "{report:?}");
         let events = solution.events.of(0).len() as u64;
@@ -2205,7 +2245,7 @@ fn a_closing_pays_for_its_search() {
         let code = solution.code();
         let space = Space::of(code, &mut Unmetered).unwrap();
         let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
-        let pass = Pass::new(code, &space, &classes, &mut Unmetered).unwrap();
+        let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut Unmetered).unwrap();
         let [none, all] = [vec![], vec![-16; BATCH]].map(|positions: Vec<i32>| {
             SPENT.with(|spent| spent.set(0));
             let mut paid = Paid::default();
@@ -2241,7 +2281,7 @@ fn a_quota_stops_the_classes_and_the_exposure_whole() {
             let mut all = || {
                 let space = Space::of(code, &mut meter)?;
                 let classes = classes::classes(code, &space, &mut meter)?;
-                let pass = Pass::new(code, &space, &classes, &mut meter)?;
+                let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut meter)?;
                 pass.expose(&[-32, -16], &mut meter).map(|_| ())
             };
             let result = all();

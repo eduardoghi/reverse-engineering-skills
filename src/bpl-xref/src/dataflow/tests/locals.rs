@@ -27,14 +27,22 @@ pub(super) fn locals_of(
     sample: &Sample,
     meter: &mut dyn Meter,
 ) -> Vec<Option<Result<Local, Exhaustion>>> {
-    let solution = Solution::of(sample);
+    let asked: Vec<u32> = (0..sample.program.ops.len() as u32).collect();
+    locals_in(&Solution::of(sample), &asked, meter)
+}
+
+/// What the pass says of each of the operations `asked` of `solution`.
+pub(super) fn locals_in(
+    solution: &Solution<'_>,
+    asked: &[u32],
+    meter: &mut dyn Meter,
+) -> Vec<Option<Result<Local, Exhaustion>>> {
     let code = solution.code();
     let space = Space::of(code, &mut Unmetered).unwrap();
     let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
-    let pass = Pass::new(code, &space, &classes, &mut Unmetered).unwrap();
+    let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut Unmetered).unwrap();
     let frame = Frame::new(code, &space, &pass, 0, &mut Unmetered).unwrap();
-    let asked: Vec<u32> = (0..sample.program.ops.len() as u32).collect();
-    solve::locals(&frame, &asked, meter).unwrap().0
+    solve::locals(&frame, asked, meter).unwrap().0
 }
 
 /// The names of the definitions of what the last operation of `texts` reads. An operation is
@@ -525,7 +533,11 @@ impl Watched {
         }
     }
 
-    fn check(&self) {
+    pub(super) fn held(&self) -> u64 {
+        self.held
+    }
+
+    pub(super) fn check(&self) {
         let done = SPENT.with(|spent| spent.get());
         assert!(done <= self.units, "{done} of {}", self.units);
     }
@@ -581,7 +593,7 @@ fn watch(sample: &Sample, asked: &[u32]) -> Watch {
     crate::LOOKED.set(0);
     let mut meter = Watched::over(0);
     test_alloc::start();
-    let events = events::read(program, solved, notes, &solution.frames, &mut meter).unwrap();
+    let events = events::read(program, solved, notes, &solution.frames, &[], &mut meter).unwrap();
     let code = Code {
         program,
         solved,
@@ -590,7 +602,7 @@ fn watch(sample: &Sample, asked: &[u32]) -> Watch {
     };
     let space = Space::of(code, &mut meter).unwrap();
     let classes = classes::classes(code, &space, &mut meter).unwrap();
-    let pass = Pass::new(code, &space, &classes, &mut meter).unwrap();
+    let pass = Pass::new(code, &space, &classes, &solution.cleanup, &mut meter).unwrap();
     let frame = Frame::new(code, &space, &pass, 0, &mut meter).unwrap();
     // The definitions of the registers come first and pay for all of their answers at once.
     meter.loose = 2;
@@ -1005,17 +1017,24 @@ impl Meter for Cut {
 /// those here gives.
 #[test]
 fn a_greater_quota_never_gives_fewer_answers() {
-    for count in [70, 130] {
+    let copies = |count: i32| {
         // mov ecx, [ebp-4*at] and mov [ebp-4*at], ecx.
         let copy = |at| format!("8b8d{0} 898d{0} ", dword(-4 * at));
         let copies: String = (1..=count).map(copy).collect();
         let sample = blocks(&[&format!("55 89e5 81ec00040000 {copies}")], &[vec![]]);
-        let (solution, asked) = (Solution::of(&sample), every(&sample));
+        let all = every(&sample);
+        (sample, all, count as usize)
+    };
+    // Of the last one only the load is asked, and the leaves need batches of their own.
+    let long = chain(70);
+    let last = every(&long).split_off(long.program.ops.len() - 1);
+    for (sample, asked, count) in [copies(70), copies(130), (long, last, 1)] {
+        let solution = Solution::of(&sample);
         let code = solution.code();
         let free = &mut Unmetered;
         let space = Space::of(code, free).unwrap();
         let classes = classes::classes(code, &space, free).unwrap();
-        let pass = Pass::new(code, &space, &classes, free).unwrap();
+        let pass = Pass::new(code, &space, &classes, &solution.cleanup, free).unwrap();
         let frame = Frame::new(code, &space, &pass, 0, free).unwrap();
         let ready = |meter: &mut Cut| match solve::locals(&frame, &asked, meter) {
             Err(_) => (0, 0),
@@ -1023,12 +1042,12 @@ fn a_greater_quota_never_gives_fewer_answers() {
                 let found = found.iter().flatten().flatten();
                 let leaves = found.clone().filter(|one| one.leaves.is_ok()).count();
                 let found = found.count();
-                assert_eq!(stopped.is_none(), leaves == count as usize);
+                assert_eq!(stopped.is_none(), leaves == count);
                 (found, leaves)
             }
         };
         let mut whole = Cut::at(u64::MAX, u64::MAX);
-        let all = (count as usize, count as usize);
+        let all = (count, count);
         assert_eq!(ready(&mut whole), all);
         let mut seen = Vec::new();
         for (quotas, by_units) in [(whole.sums, true), (whole.holds, false)] {
@@ -1057,12 +1076,8 @@ fn a_greater_quota_never_gives_fewer_answers() {
         seen.dedup();
         let batches = (1..)
             .map(|batch| batch * BATCH)
-            .take_while(|&one| one < count as usize);
-        let steps: Vec<usize> = [0]
-            .into_iter()
-            .chain(batches)
-            .chain([count as usize])
-            .collect();
+            .take_while(|&one| one < count);
+        let steps: Vec<usize> = [0].into_iter().chain(batches).chain([count]).collect();
         assert_eq!(seen, steps);
     }
 }

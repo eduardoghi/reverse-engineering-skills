@@ -1068,6 +1068,7 @@ fn the_audit_is_charged_and_stops_on_a_quota() {
 #[test]
 fn the_locals_of_a_decoded_program_pay_only_for_the_pass() {
     use super::super::defs::Applied;
+    use super::super::frame::cleanup::Managing;
     use super::super::frame::events::Noting;
     use super::super::frame::{Decoded, LocalBuffers, LocalRead, LocalStats, local_ceiling};
     let mut parts = 0;
@@ -1100,6 +1101,7 @@ fn the_locals_of_a_decoded_program_pay_only_for_the_pass() {
                     flow,
                     program: &program,
                     notes: &noting.notes,
+                    managing: Managing::NOTHING,
                     base: BASE,
                 };
                 let asked: Vec<u32> = (0..ops as u32).collect();
@@ -1129,7 +1131,14 @@ fn the_locals_of_a_decoded_program_pay_only_for_the_pass() {
                 };
                 let mut alone = LocalStats::default();
                 test_alloc::start_following_budget();
-                let run = solution.locals_at(budget, &setup.view, flow, &mut points, &mut alone);
+                let run = solution.locals_at(
+                    budget,
+                    &setup.view,
+                    flow,
+                    Managing::NOTHING,
+                    &mut points,
+                    &mut alone,
+                );
                 let report = test_alloc::stop();
                 assert_eq!(run.unwrap(), Ok(None));
                 assert!(report.worst_excess <= 0, "{report:?}");

@@ -8,8 +8,10 @@
 use super::definition::{Again, DefEvidence, solution_of, solved};
 use super::{Buffers, NotAnalyzed, ValueSession, grow, settled};
 use crate::Va;
+use crate::abi::{EffectCache, managed_type};
 use crate::analysis::FlowTables;
-use crate::cfg::{CfgBudget, CfgError, CfgStop, FlowCache};
+use crate::cfg::{CfgBudget, CfgError, CfgStop, FaultSite, Flow, FlowCache};
+use crate::dataflow::frame::cleanup::{Managed, Managing};
 use crate::dataflow::frame::{Few, Leaf, Local, LocalBuffers, LocalRead, LocalSite};
 use crate::dataflow::points::Located;
 use crate::dataflow::{Hypothesis, HypothesisSet};
@@ -192,12 +194,43 @@ fn find(
         Ok(found) => found,
         Err(evidence) => return Ok(Err(evidence)),
     };
-    let run = solution.locals_at(cfg, tables.image, flow, points, &mut session.locals)?;
+    let image = tables.image;
+    let calls = match managed_calls(&session.effects, flow, cfg) {
+        Ok(calls) => calls,
+        Err(exhaustion) => {
+            session.locals.refused += 1;
+            return refused(exhaustion);
+        }
+    };
+    let managing = Managing {
+        calls: &calls,
+        types: &|at| managed_type(image, tables.imports, at),
+    };
+    let run = solution.locals_at(cfg, image, flow, managing, points, &mut session.locals);
+    let held = size_of_val(&*calls) as u64;
+    drop(calls);
+    cfg.release_temp(held, FaultSite::DataflowTemp);
+    let run = run?;
     session.locals.refused += u64::from(!matches!(run, Ok(None)));
     match run {
         Ok(part) => Ok(Ok((solution.program(), part))),
         Err(exhaustion) => refused(exhaustion),
     }
+}
+
+/// The calls of `flow` to the routines of managed values. The caller releases their bytes.
+pub(super) fn managed_calls(
+    effects: &EffectCache,
+    flow: &Flow,
+    cfg: &mut CfgBudget<'_>,
+) -> Result<Vec<(u32, Managed)>, Exhaustion> {
+    let quota = |stop: CfgStop| Exhaustion::Cfg(stop.resource());
+    let count = effects.count_managed(flow, cfg).map_err(quota)?;
+    let bytes = count * size_of::<(u32, Managed)>();
+    cfg.reserve_temp(bytes as u64).map_err(quota)?;
+    let mut calls = Vec::with_capacity(count);
+    calls.extend(effects.managed_calls(flow));
+    Ok(calls)
 }
 
 fn place(
