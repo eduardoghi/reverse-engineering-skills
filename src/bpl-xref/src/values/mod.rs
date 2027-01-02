@@ -40,6 +40,7 @@
 
 mod answer;
 mod definition;
+pub(crate) mod local;
 mod query;
 #[cfg(test)]
 mod tests;
@@ -62,6 +63,7 @@ use crate::cfg::{
     CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowFailure, FlowKey, FlowOptions,
     FlowStatus, FrameKind, WorkKind, search_work as searched,
 };
+use crate::dataflow::frame::LocalStats;
 pub(crate) use crate::dataflow::points::Buffers;
 use crate::dataflow::points::{self, Finder, Located, Position, Read, Reads, Wanted};
 use crate::dataflow::{
@@ -147,6 +149,7 @@ pub(crate) struct ValueSession {
     slot: bool,
     pub(crate) stats: ValueStats,
     pub(crate) definitions: DefinitionStats,
+    pub(crate) locals: LocalStats,
     /// The calls of a function that still need preparation.
     calls: Vec<CallRef>,
     /// The stubs of the exception frames of a function whose routine still
@@ -163,6 +166,7 @@ impl ValueSession {
             slot: false,
             stats: ValueStats::default(),
             definitions: DefinitionStats::default(),
+            locals: LocalStats::default(),
             calls: Vec::new(),
             stubs: Vec::new(),
         }

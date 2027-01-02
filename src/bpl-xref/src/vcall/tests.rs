@@ -5,7 +5,11 @@ use super::*;
 use crate::cfg::search_work;
 use crate::class_images::{Class, Interface, Package, Vmt, put32};
 use crate::dataflow::DEFINITIONS;
+use crate::dataflow::frame::{LocalSite, StoredFrom};
+use crate::semantics::ops::EAX;
 use crate::symbols::Relocations;
+use crate::values::DefEvidence;
+use crate::values::local::LocalQuery;
 
 mod typed;
 
@@ -1804,6 +1808,60 @@ fn constructor(app: &mut App, inner: &[Code<'_>]) -> (u32, u32) {
     app.function(&[&start, inner, &end].concat())
 }
 
+/// What a position of the stack holds inside a class constructor assumes the same frame, whatever
+/// else it rests on, and a session that refuses it has no answer.
+#[test]
+fn a_stack_position_inside_a_constructor_assumes_its_frame() {
+    let mut app = App::new();
+    let slot = app.package.import("rtl.bpl", "@System@@ClassCreate$qqrv");
+    let create = app.package.put(&[0xff, 0x25]);
+    app.package.pointer(slot);
+    let after = app.package.method();
+    let (start, _) = app.function(&[
+        // push ebp; mov ebp, esp; push ecx; push ebx; push esi; test dl, dl; je over the call;
+        // add esp, -10h
+        Bytes(&[
+            0x55, 0x8b, 0xec, 0x51, 0x53, 0x56, 0x84, 0xd2, 0x74, 8, 0x83, 0xc4, 0xf0,
+        ]),
+        Call(create),
+        // mov bl, dl; mov [ebp-4], eax; mov esi, [ebp-4]
+        Bytes(&[0x8a, 0xda, 0x89, 0x45, 0xfc, 0x8b, 0x75, 0xfc]),
+        // test bl, bl; je over the next four; mov eax, esi
+        Bytes(&[0x84, 0xdb, 0x74, 17, 0x8b, 0xc6]),
+        Call(after),
+        // pop dword fs:[0]; add esp, 0Ch
+        Bytes(&[0x64, 0x8f, 5, 0, 0, 0, 0, 0x83, 0xc4, 0x0c]),
+        // mov eax, esi; pop esi; pop ebx; pop ecx; pop ebp; ret
+        Bytes(&[0x8b, 0xc6, 0x5e, 0x5b, 0x59, 0x5d, 0xc3]),
+    ]);
+    let file = app.package.build();
+    let query = LocalQuery {
+        function: Va(start.into()),
+        load: Va(u64::from(start) + 23),
+    };
+    let ask = |accepted| {
+        let mut budget = Budget::default();
+        let image = PeView::parse(&file, &mut Budget::default()).unwrap();
+        let mut analysis = Analysis::new(&image, &mut budget).supposing(accepted);
+        analysis.locals(&[query]).unwrap()[0]
+    };
+    let frame = ProgramSet::of(Supposition::ConstructorFrame);
+    let found = ask(ProgramSet::ALL);
+    assert_eq!(found.position(), Some(-8));
+    let sites = found.assert_under(HypothesisSet::ALL, ProgramSet::ALL);
+    let store = LocalSite::Stored(Va(u64::from(start) + 20), StoredFrom::Register(EAX));
+    assert_eq!(sites.unwrap().single(), Some(store));
+    let DefEvidence::Proven { program, .. } = found.evidence() else {
+        panic!("{:?}", found.evidence());
+    };
+    assert!(frame.is_subset(program));
+    let others = Supposition::ALL.into_iter().map(ProgramSet::of);
+    let others = others.filter(|&one| one != frame);
+    let others = others.fold(ProgramSet::EMPTY, ProgramSet::union);
+    assert_eq!(found.assert_under(HypothesisSet::ALL, others), None);
+    assert!(ask(ProgramSet::EMPTY).refusal().is_some());
+}
+
 /// What is said of a register inside a class constructor assumes that its end unlinks the frame
 /// that the RTL linked, so no answer there is proven. Refusing it leaves what the flow alone says.
 #[test]
@@ -1823,6 +1881,11 @@ fn an_answer_inside_a_constructor_assumes_its_frame() {
         .names()
         .filter(|&name| name != "constructor-frame")
         .collect();
+    // No answer of a call rests on what the frame keeps, so these are no names to refuse.
+    for name in ["private-locals", "upward-blocks", "stack-below-locals"] {
+        assert_eq!(Assumptions::named(name), None);
+        assert!(!others.contains(&name));
+    }
     for ((start, site), level, rows) in asked {
         let seen = one(&[&file], site, &VcallOptions::default());
         assert_eq!((seen.level, &seen.rows), (level, &rows));

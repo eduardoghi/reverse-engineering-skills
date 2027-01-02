@@ -2786,6 +2786,43 @@ the session and not to the ceiling, and a quota that stops it refuses the answer
 with it.
 `Analysis::definition_stats` counts the functions, the refusals, the work and the visits.
 
+### Stack positions
+
+`dataflow::frame` is a pass of its own that says which operation last changed a stack position
+before a load of four bytes reads it, also after the frame escaped, where the dataflow forgets the
+position. No command asks for it yet, and only the tests call `Analysis::locals`. It gives no value,
+and nothing that it finds goes back to the dataflow.
+
+An answer has up to four definitions, or says that there are more. A definition is what the position
+had at the entry of the function, an argument, the entry of a handler, a store of the four bytes
+with where they come from, or an operation that may have changed some of them. It also has where the
+value was before it went through the stack, followed from load to load.
+
+An answer lists the hypotheses of the dataflow that it rests on and three suppositions of
+`program::Supposition`, which the documentation there states in full.
+
+- `private-locals`, that a callee reaches the frame only through an address that the function gave
+  it in this activation.
+- `upward-blocks`, that a block given away starts at its address, grows up and does not get to the
+  saved EBP. Then an address that left does not reach the positions below it.
+- `stack-below-locals`, that while ESP is unknown the stack is below every position that the
+  function still reads.
+
+One condition holds for every answer and no answer lists it. What the function receives in a
+register or an argument, EBP too, what it reads from the memory out of the frame, and what a
+position has that the function has not written since it took the space, reaches the frame only when
+it comes from an address that the function gave away in this activation. The other case is an old
+address that happens to fall in the same place. The address of a record of the function, which it
+reads back from `fs:[0]` for the link of the next record, is followed only by the RTL, and only
+whole.
+
+A function that writes a segment register has no answer. The work is charged to the session before
+it runs and is bounded per flow by 4,096 units per instruction plus 65,536
+(`dataflow::frame::local_ceiling`), apart from the other ceilings. All the questions of a query
+about one flow share it. The memory is reserved as temporary memory and released with the flow. A
+quota that stops a part of the pass makes the answers that need it `Incomplete`, with the values and
+the register definitions of the function as they are.
+
 ### Measurements
 
 The probe builds real flows and reports budget and cache counters:

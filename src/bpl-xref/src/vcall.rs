@@ -148,9 +148,16 @@ impl Assumptions {
         values: HypothesisSet::EMPTY,
         program: ProgramSet::EMPTY,
     };
+    /// Those that an answer of a call may need. No answer here reads what the frame keeps, so the
+    /// three that only such a reading rests on have no name for the caller. They are the ones left
+    /// out, and not the others listed, so that a new supposition is never missing here.
     pub const ALL: Assumptions = Assumptions {
         values: HypothesisSet::ALL,
-        program: ProgramSet::ALL,
+        program: ProgramSet::ALL.without(
+            ProgramSet::of(Supposition::PrivateLocals)
+                .union(ProgramSet::of(Supposition::UpwardBlocks))
+                .union(ProgramSet::of(Supposition::StackBelowLocals)),
+        ),
     };
 
     fn program(program: ProgramSet) -> Self {
@@ -207,8 +214,9 @@ impl Assumptions {
                 ..Self::NONE
             });
         value.or_else(|| {
-            Supposition::ALL
-                .into_iter()
+            Self::ALL
+                .program
+                .iter()
                 .find(|one| one.as_str() == name)
                 .map(|one| Self::program(ProgramSet::of(one)))
         })

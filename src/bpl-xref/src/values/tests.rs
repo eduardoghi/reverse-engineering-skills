@@ -20,6 +20,8 @@ use locate_images::{BASE, Pe};
 #[path = "../../tests/support/exception_images.rs"]
 mod exception_images;
 
+mod local;
+
 const CALLER: u32 = 0x1100;
 const LEAF: u32 = 0x1200;
 const BRANCHY: u32 = 0x1300;

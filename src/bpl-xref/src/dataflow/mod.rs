@@ -66,6 +66,7 @@ mod census;
 mod defs;
 mod domain;
 mod effects;
+pub(crate) mod frame;
 mod hypotheses;
 pub(crate) mod points;
 mod solve;

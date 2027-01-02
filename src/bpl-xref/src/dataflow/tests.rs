@@ -7,13 +7,19 @@
 //! hypothesis leaves behind, `control` checks the instructions that give the control to
 //! other code, `engine` checks the analysis of real flows, its evidence and
 //! its quotas, `defs` checks the pass of the definitions against the transfers and its
-//! charges, and `points` checks the states at points of a kept solution and their charges.
+//! charges, `frame` checks the events of the stack positions and their charges, `exposure`
+//! checks which registers have an address of the frame, what the addresses that left reach and
+//! the charges of both, and `points` checks the states at points of a kept solution and their
+//! charges.
 
 mod control;
 mod defs;
 mod engine;
+mod exposure;
+mod frame;
 mod interpreter;
 mod lattice;
+mod locals;
 mod order;
 mod origins;
 mod points;

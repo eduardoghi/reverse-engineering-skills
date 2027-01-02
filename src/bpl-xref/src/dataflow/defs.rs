@@ -606,7 +606,7 @@ pub(super) struct Solved {
 }
 
 /// Temporary bytes of [`solve_definitions`] for `blocks` blocks and `asked` registers.
-fn solver_bytes(blocks: u64, asked: u64) -> u64 {
+pub(super) fn solver_bytes(blocks: u64, asked: u64) -> u64 {
     // The order of the visits and its search, the queue and its marks.
     let order = size_of::<u64>() + 4 * size_of::<bool>() + size_of::<u32>();
     let stacks = size_of::<(u32, u32)>() + size_of::<Reverse<(u64, u32)>>();
@@ -868,9 +868,9 @@ fn name(program: &Program, base: u64, cell: &Cell) -> Definitions {
 }
 
 /// The effects that a solution applied to the calls of its flow.
-struct Applied<'s> {
-    flow: &'s Flow,
-    solution: &'s Solution,
+pub(super) struct Applied<'s> {
+    pub(super) flow: &'s Flow,
+    pub(super) solution: &'s Solution,
 }
 
 impl CallEffects for Applied<'_> {

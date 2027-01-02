@@ -365,11 +365,21 @@ pub(crate) fn load(
         // hypotheses of the memory hold.
         Place::Other => origin(state.escaped),
         Place::Thread(offset) => {
-            let variables = hypotheses.is_empty()
-                && offset.is_some_and(|offset| within(offset, mem.size, THREAD_VARIABLES, 4));
+            let variables = hypotheses.is_empty() && thread_variables(offset, mem.size);
             origin(state.escaped || !variables)
         }
     })
+}
+
+/// Whether the `size` bytes at `offset` of the block of the thread are of the pointer to the thread
+/// variables, the only field of the block that is known to hold no way to the stack.
+pub(super) fn thread_variables(offset: Option<u32>, size: u8) -> bool {
+    offset.is_some_and(|offset| within(offset, size, THREAD_VARIABLES, 4))
+}
+
+/// Whether the `size` bytes at `offset` from the start of the block of the thread stay in it.
+pub(super) fn thread_block(offset: Option<u32>, size: u8) -> bool {
+    offset.is_some_and(|offset| within(offset, size, 0, THREAD_BLOCK))
 }
 
 /// Whether the `size` bytes at `offset`, zero when they are not known, are in the `length` bytes
@@ -400,7 +410,7 @@ fn store(
         state.memory = state.memory.union(new.hypotheses()).union(hypotheses);
     };
     match place {
-        Place::Thread(Some(offset)) if within(offset, mem.size, 0, THREAD_BLOCK) => {
+        Place::Thread(offset) if thread_block(offset, mem.size) => {
             // The write may reach any position when the offset is not the one it seems.
             if !hypotheses.is_empty() {
                 state.assume_all(keys, hypotheses, hypotheses, &mut cx.pay)?;
@@ -490,7 +500,12 @@ fn smash(
 }
 
 /// The value that `src` reads, zero-extended for a partial register.
-fn read(state: &State, src: Src, site: u32, cx: &mut Cx<'_>) -> Result<Value, Exhaustion> {
+pub(super) fn read(
+    state: &State,
+    src: Src,
+    site: u32,
+    cx: &mut Cx<'_>,
+) -> Result<Value, Exhaustion> {
     match src {
         Src::Reg(view) => Ok(read_view(state, view, cx)),
         Src::Imm(value) => Ok(Value::constant(value)),
