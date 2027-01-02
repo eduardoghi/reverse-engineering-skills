@@ -895,6 +895,31 @@ fn import_directory_cannot_search_past_file_backing() {
     );
 }
 
+/// In both layouts, and whether or not the headers say that the relocations
+/// were stripped, a directory of size 0 is none and one too short for a block
+/// is damage.
+#[test]
+fn only_a_relocation_directory_of_size_zero_is_absent() {
+    for is_64 in [false, true] {
+        for characteristics in [0, 1] {
+            let mut d = image(is_64, 0x200, 0x200);
+            put_u16(&mut d, 0x96, characteristics);
+            for size in [0, 1, 4, 7] {
+                directory(&mut d, is_64, 5, 0x1000, size);
+                let mut b = Budget::default();
+                let pe = PeView::parse(&d, &mut b).unwrap();
+                let relocations = Relocations::parse(&pe, &mut b).unwrap();
+                let expected = match size {
+                    0 => TableState::Absent,
+                    _ => TableState::Invalid,
+                };
+                let state = relocations.status().state();
+                assert_eq!(state, expected, "{is_64} {characteristics} {size}");
+            }
+        }
+    }
+}
+
 #[test]
 fn absent_relocations_differ_from_a_complete_table_with_no_highlow() {
     let mut d = image(false, 0x200, 0x200);

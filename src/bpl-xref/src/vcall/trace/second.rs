@@ -73,10 +73,11 @@ impl Second {
 
     /// The positions here of the sites with a better answer, one for each of
     /// `sites`, positions in the first trace in ascending order. Pays for the
-    /// steps of [`Outcome::Told`], each one as many times as it is there.
+    /// steps of [`Outcome::Told`], each one as many times as it is there, and for
+    /// the searches of each site here, to be counted and to be written.
     pub fn better(&self, sites: &[usize], budget: &mut Budget) -> Result<Vec<usize>, Error> {
         let mut better = Vec::new();
-        budget.work(sites.len() as u64 * search_work(self.sites.len()))?;
+        budget.work(3 * sites.len() as u64 * search_work(self.sites.len()))?;
         for &at in sites {
             match self.outcome(at) {
                 (here, Outcome::Better) => budget.push(&mut better, here)?,

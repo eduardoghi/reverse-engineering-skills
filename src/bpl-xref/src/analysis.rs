@@ -888,7 +888,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
     /// search for the starts left out, or hold the list of the addresses,
     /// gives that quota to every address without an owner. An address that
     /// the examination adds no owner to keeps its claim. Gives the positions
-    /// of `claims` that took an owner.
+    /// of `claims` that took an owner, in ascending order of their keys.
     pub(crate) fn reclaim<K: ClaimQuery + Ord, T: Reclaimable>(
         &mut self,
         keys: &[K],
@@ -954,6 +954,8 @@ impl<'a, 'p> Analysis<'a, 'p> {
         let mut answers: Vec<Again<K::Site>> = Vec::new();
         let paid = budget
             .sort(asked)
+            // One pass to drop the repeated addresses and one to walk them.
+            .and_then(|()| budget.work(2 * asked as u64))
             .and_then(|()| budget.allocate(&mut waiting, asked))
             .and_then(|()| budget.reserve(sort_room::<(K, u32)>(asked)))
             .and_then(|()| budget.allocate(&mut sites, asked))
@@ -973,14 +975,9 @@ impl<'a, 'p> Analysis<'a, 'p> {
         sort_held(&mut waiting);
         sites.extend(waiting.iter().map(|&(key, _)| key));
         sites.dedup();
-        // The positions in `keys` of one address.
-        let positions = |key: K| {
-            let from = waiting.partition_point(|&(other, _)| other < key);
-            let count = waiting[from..].partition_point(|&(other, _)| other == key);
-            &waiting[from..from + count]
-        };
+        // The positions in `keys` of each address of `sites`, in that order.
+        let mut waiting = waiting.chunk_by(|(one, _), (next, _)| one == next);
         let mut halted = halted;
-        let mut examined = 0;
         for batch in sites.chunks(CLAIM_BATCH) {
             if halted.is_some() {
                 break;
@@ -1002,8 +999,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
                 }
                 Err(error) => return Err(error.into()),
             }
-            for (&key, &answer) in batch.iter().zip(&answers) {
-                let positions = positions(key);
+            for (&answer, positions) in answers.iter().zip(waiting.by_ref()) {
                 match answer {
                     Again::Nothing { extendable: false } => {}
                     Again::Nothing { extendable: true } => {
@@ -1027,11 +1023,10 @@ impl<'a, 'p> Analysis<'a, 'p> {
                     }
                 }
             }
-            examined += batch.len();
         }
         if let Some(cause) = halted {
-            for &key in &sites[examined..] {
-                cut_address(claims, positions(key), cause);
+            for positions in waiting {
+                cut_address(claims, positions, cause);
             }
         }
         Ok(changed)
@@ -2331,6 +2326,33 @@ mod tests {
         pe.code(caller + 18, &[0x5d, 0xc3]);
         pe.export("@Unit@Caller$qqrv", caller);
         (pe.build(), bounded, hidden)
+    }
+
+    /// The sites that the second examination answers are found among the
+    /// others in whatever order they are asked, and as many times as they are.
+    #[test]
+    fn the_second_examination_answers_each_site_wherever_it_is_asked() {
+        let (data, bounded, hidden) = switches();
+        let ask = |sites: &[Va]| -> Vec<crate::case::CaseOutcome> {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let report = crate::case::case_maps(&mut analysis, sites).unwrap();
+            report.outcomes().cloned().collect()
+        };
+        let jumps: Vec<Va> = bounded
+            .iter()
+            .chain(&hidden)
+            .map(|&at| Va(u64::from(0x40_0000 + at + 18)))
+            .collect();
+        let alone: Vec<_> = jumps.iter().map(|&jump| ask(&[jump]).remove(0)).collect();
+        // Each one three times, in no order.
+        let mixed: Vec<usize> = (0..3 * jumps.len())
+            .map(|at| at * 7 % (3 * jumps.len()) % jumps.len())
+            .collect();
+        let sites: Vec<Va> = mixed.iter().map(|&at| jumps[at]).collect();
+        let expected: Vec<_> = mixed.iter().map(|&at| alone[at].clone()).collect();
+        assert_eq!(ask(&sites), expected);
     }
 
     #[test]

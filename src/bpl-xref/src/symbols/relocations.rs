@@ -184,10 +184,6 @@ fn walk<'a>(
     let Some(tail) = status.recover(image.tail(dir.rva), TableIssue::Directory)? else {
         return Ok(status);
     };
-    if dir.size == 0 {
-        status.damage(TableIssue::Directory);
-        return Ok(status);
-    }
     let size = dir.size as usize;
     if size > tail.len() {
         status.damage(TableIssue::Directory);
@@ -378,6 +374,30 @@ mod tests {
             budget.used().work,
             looked,
         )
+    }
+
+    /// The state and entries of a table whose directory has `rva` and no size.
+    fn without_a_size(rva: u32) -> (usize, TableStatus) {
+        let mut data = image(3, &[(page(1), vec![highlow(0), 0])]);
+        let at = 0x98 + 96 + 5 * 8;
+        data[at..at + 4].copy_from_slice(&rva.to_le_bytes());
+        data[at + 4..at + 8].fill(0);
+        scan(&data, Limits::default()).0.unwrap()
+    }
+
+    #[test]
+    fn a_directory_without_a_size_is_absent() {
+        let (entries, status) = without_a_size(page(0));
+        assert_eq!((entries, status.state()), (0, TableState::Absent));
+        assert_eq!(status.issues().count(), 0);
+    }
+
+    /// Nothing is read at the address, which then may be anything.
+    #[test]
+    fn a_directory_without_a_size_outside_the_image_is_absent() {
+        let (entries, status) = without_a_size(0x7fff_0000);
+        assert_eq!((entries, status.state()), (0, TableState::Absent));
+        assert_eq!(status.issues().count(), 0);
     }
 
     /// The targets of one region pay one search of the section table, however

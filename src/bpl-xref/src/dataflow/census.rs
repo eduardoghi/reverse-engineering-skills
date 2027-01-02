@@ -32,7 +32,7 @@ pub struct Census {
     pub outside_keys: u64,
     /// Register values at the points that say something (not `TopF`).
     pub values: u64,
-    /// Those that list H-ABI.
+    /// Those that list `AbiAssumed`.
     pub abi_values: u64,
     /// Locations of the loop heads that the join without `alpha` leaves a
     /// set or `Bits` and `alpha` makes `Top`.

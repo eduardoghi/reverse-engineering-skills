@@ -5,59 +5,44 @@ use std::fmt;
 use super::Type;
 use crate::dataflow::Unfollowed;
 use crate::dataflow::{DegradeCause, HypothesisSet};
+use crate::listed::listed;
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
 use crate::values::{NotAnalyzed, Refusal};
 
-/// A supposition that is wrong too often for a proof to rest on it. It is not
-/// a [`crate::program::Supposition`], so no proof can have it.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Missing {
-    /// The routine is an instance method of a class. Its name does not tell it
-    /// from a class method nor from a static one, or can be that of a record or
-    /// of a unit, and no record of the RTTI says which it is. One without
-    /// `Self` has each parameter one register before.
-    InstanceMethod,
-    /// The class is not a helper. Its line leaves the images, and no class
-    /// below the same import has data ([`super::EntryReader`]).
-    NotHelper,
-    /// The position where a function keeps a register that it received is a
-    /// variable of its own, which no block that starts below it reaches.
-    ParameterHome,
-    /// The callers found are all that the routine has. They say what it
-    /// receives when nothing declares it.
-    EveryCaller,
-    /// The type of a variable, which no file gives. The class is that of the
-    /// methods that receive its value ([`super::Variable`]).
-    VariableType,
+listed! {
+    /// A supposition that is wrong too often for a proof to rest on it. It is not
+    /// a [`crate::program::Supposition`], so no proof can have it.
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    pub enum Missing {
+        /// The routine is an instance method of a class. Its name does not tell it
+        /// from a class method nor from a static one, or can be that of a record or
+        /// of a unit, and no record of the RTTI says which it is. One without
+        /// `Self` has each parameter one register before.
+        InstanceMethod = "instance-method",
+        /// The class is not a helper. Its line leaves the images, and no class
+        /// below the same import has data ([`super::EntryReader`]).
+        NotHelper = "not-a-helper",
+        /// The callers found are all that the routine has. They say what it
+        /// receives when nothing declares it.
+        EveryCaller = "every-caller",
+        /// The type of a variable, which no file gives. The class is that of the
+        /// methods that receive its value ([`super::Variable`]).
+        VariableType = "variable-type",
+    }
 }
 
 impl Missing {
-    pub const ALL: [Missing; 5] = [
-        Missing::InstanceMethod,
-        Missing::NotHelper,
-        Missing::ParameterHome,
-        Missing::EveryCaller,
-        Missing::VariableType,
-    ];
-
     const fn bit(self) -> u8 {
         1 << self as u8
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Missing::InstanceMethod => "instance-method",
-            Missing::NotHelper => "not-a-helper",
-            Missing::ParameterHome => "parameter-home",
-            Missing::EveryCaller => "every-caller",
-            Missing::VariableType => "variable-type",
-        }
-    }
 }
 
+// Each reason has a bit of its own in the set.
+const _: () = assert!(Missing::ALL.len() <= u8::BITS as usize);
+
 /// What a candidate lacks to be a proof.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 pub struct MissingSet(u8);
 
 impl MissingSet {

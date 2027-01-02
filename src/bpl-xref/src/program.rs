@@ -9,136 +9,108 @@
 
 use std::fmt;
 
-/// One supposition about the program. The bit order is fixed, since the sets
-/// are compared.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Supposition {
-    /// The image given for a module is the one that will be loaded under its
-    /// name, and not another version of it.
-    GivenModules,
-    /// A routine is what its name and its record in the RTTI say, and each
-    /// value is of the class that they declare. In the old compilers the name
-    /// of a static method is that of an instance method, and the routine is
-    /// not static. A class helper declares no data and no other class descends
-    /// from one, so a class with data is not one and neither is any above it.
-    /// The record of a generic method can have the address of another routine,
-    /// and it does not when neither a name nor another record of the routine
-    /// shows it. A constructor gives back the object that it received or
-    /// created, and not another one that it put in `Self`. An object keeps the
-    /// class that it was created with. Code that writes the address of another
-    /// VMT over it is not followed.
-    Declared,
-    /// A published field has `nil` or an object of the class that the RTTI
-    /// gives. The library writes the ones of a form by name, and does not
-    /// check the class.
-    PublishedField,
-    /// The `NewInstance` that a class overrides gives an object of that very
-    /// class, as those of the RTL do.
-    PlainNewInstance,
-    /// The exception frame that a class constructor unlinks at its end is the
-    /// one that `ClassCreate` linked at its start, so every handler of the
-    /// constructor is one that its code shows. That is as sure as in a
-    /// function whose flow has no orphan, and no more, since a flow does not
-    /// see every frame ([`crate::cfg::Flow::exhaustive`]). The flow shows
-    /// where both halves are, and each of these is taken for granted. The
-    /// routine imported under the name of `ClassCreate` is that of the RTL,
-    /// since the handler of its frame is in the other module. Another one
-    /// could give the frame a handler that is in the function. The function
-    /// gives back the chain of frames that it received, and no routine that it
-    /// calls unlinks a frame of its own. Without that a frame that a called
-    /// routine linked could be the one unlinked here, with a handler that the
-    /// flow does not show. And the constructor unlinks a frame only when
-    /// `ClassCreate` ran. The flow shows that a test decides it and not what
-    /// the test compares, so a function that has another frame linked for it
-    /// when it allocates no object, and unlinks either at the same place,
-    /// would have such a handler too.
-    ConstructorFrame,
-    /// A callee reaches the stack frame of the function, and gives back or leaves in the memory
-    /// an address of it, only through an address that the function gave it in this activation.
-    /// It uses no other one that a register or the stack still has.
-    PrivateLocals,
-    /// A block that the function gives away starts at the address given, grows up and does not
-    /// get to where the function saved the EBP that it received. That is also so of a pointer
-    /// that the function reads back from the memory or gets back from a callee.
-    UpwardBlocks,
-    /// While the analysis does not know where the stack is, what the function pushes, and what a
-    /// callee or the RTL keeps in the stack, is below every position that the function still
-    /// reads, by an address that the analysis places, before it is written again. The one
-    /// exception is the push that takes the space of the position before the function uses it.
-    /// The exception record that the function links is below every position that it reads, or
-    /// whose address it gives away, by an address that the analysis places, while the record is
-    /// linked. What closes a `try` takes out the newest record of the function that is still
-    /// linked. The function gives away only addresses of positions whose space it has, and who
-    /// got one does not use it after the stack goes above it. The record that `ClassCreate`
-    /// links for a constructor is one of the function.
-    StackBelowLocals,
-    /// Only the code of the executable sections runs, and it enters a
-    /// function, at its start or past it, only by a near direct branch
-    /// (`call`, `jmp`, one with a condition, `loop` or `jecxz`) or through a
-    /// relocated address. Code in a section of data or in the headers, a far
-    /// branch, `xbegin`, an address that is computed or that no relocation
-    /// shows, as one that `push` and `ret` go to, or one that code outside
-    /// the image finds by itself would enter it unseen.
-    KnownAddresses,
-    /// No code outside of the examined flows runs into a function or into one
-    /// of its callers, whether it falls into them, jumps past their start or
-    /// begins to decode inside an instruction. A flow is examined when its
-    /// start is in the index of the starts and near enough before the
-    /// address, so code that the index does not have is never examined. One
-    /// that only a call or a jump gives ([`Supposition::CalledStart`]) is not
-    /// examined for an address that another flow holds.
-    IndexedOwners,
-    /// Each call to a routine of the RTL that clears managed values, in a `finally` of the function
-    /// that goes on to its epilogue, takes whole variables, from the address given up to the end of
-    /// what it clears. A block that the function gives away below that address does not get to it,
-    /// and one given away inside does not go past the end. That is also so of a pointer that the
-    /// function reads back from the memory or gets back from a callee. The compiler puts such a
-    /// `finally` there to clear the strings, interfaces and the like of the function, and one of
-    /// the program looks the same. Code there that clears a part of a variable, as a field of a
-    /// record, would show the same too.
-    CleanupBounds,
-    /// What reads as a call or a jump is one, and the address that it goes to
-    /// starts a function, though the bytes before that address do not look
-    /// like the end of another one and nothing else says so. Whatever the
-    /// second examination of an address adds supposes it.
-    CalledStart,
+use crate::listed::listed;
+
+listed! {
+    /// One supposition about the program. The bit order is fixed, since the sets
+    /// are compared.
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    pub enum Supposition {
+        /// The image given for a module is the one that will be loaded under its
+        /// name, and not another version of it.
+        GivenModules = "given-modules",
+        /// A routine is what its name and its record in the RTTI say, and each
+        /// value is of the class that they declare. In the old compilers the name
+        /// of a static method is that of an instance method, and the routine is
+        /// not static. A class helper declares no data and no other class descends
+        /// from one, so a class with data is not one and neither is any above it.
+        /// The record of a generic method can have the address of another routine,
+        /// and it does not when neither a name nor another record of the routine
+        /// shows it. A constructor gives back the object that it received or
+        /// created, and not another one that it put in `Self`. An object keeps the
+        /// class that it was created with. Code that writes the address of another
+        /// VMT over it is not followed.
+        Declared = "declared-types",
+        /// A published field has `nil` or an object of the class that the RTTI
+        /// gives. The library writes the ones of a form by name, and does not
+        /// check the class.
+        PublishedField = "published-field",
+        /// The `NewInstance` that a class overrides gives an object of that very
+        /// class, as those of the RTL do.
+        PlainNewInstance = "plain-new-instance",
+        /// The exception frame that a class constructor unlinks at its end is the
+        /// one that `ClassCreate` linked at its start, so every handler of the
+        /// constructor is one that its code shows. That is as sure as in a
+        /// function whose flow has no orphan, and no more, since a flow does not
+        /// see every frame ([`crate::cfg::Flow::exhaustive`]). The flow shows
+        /// where both halves are, and each of these is taken for granted. The
+        /// routine imported under the name of `ClassCreate` is that of the RTL,
+        /// since the handler of its frame is in the other module. Another one
+        /// could give the frame a handler that is in the function. The function
+        /// gives back the chain of frames that it received, and no routine that it
+        /// calls unlinks a frame of its own. Without that a frame that a called
+        /// routine linked could be the one unlinked here, with a handler that the
+        /// flow does not show. And the constructor unlinks a frame only when
+        /// `ClassCreate` ran. The flow shows that a test decides it and not what
+        /// the test compares, so a function that has another frame linked for it
+        /// when it allocates no object, and unlinks either at the same place,
+        /// would have such a handler too.
+        ConstructorFrame = "constructor-frame",
+        /// A callee reaches the stack frame of the function, and gives back or leaves in the memory
+        /// an address of it, only through an address that the function gave it in this activation.
+        /// It uses no other one that a register or the stack still has.
+        PrivateLocals = "private-locals",
+        /// A block that the function gives away starts at the address given, grows up and does not
+        /// get to where the function saved the EBP that it received. That is also so of a pointer
+        /// that the function reads back from the memory or gets back from a callee.
+        UpwardBlocks = "upward-blocks",
+        /// While the analysis does not know where the stack is, what the function pushes, and what
+        /// a callee or the RTL keeps in the stack, is below every position that the function still
+        /// reads, by an address that the analysis places, before it is written again. The one
+        /// exception is the push that takes the space of the position before the function uses it.
+        /// The exception record that the function links is below every position that it reads, or
+        /// whose address it gives away, by an address that the analysis places, while the record is
+        /// linked. What closes a `try` takes out the newest record of the function that is still
+        /// linked. The function gives away only addresses of positions whose space it has, and who
+        /// got one does not use it after the stack goes above it. The record that `ClassCreate`
+        /// links for a constructor is one of the function.
+        StackBelowLocals = "stack-below-locals",
+        /// Only the code of the executable sections runs, and it enters a
+        /// function, at its start or past it, only by a near direct branch
+        /// (`call`, `jmp`, one with a condition, `loop` or `jecxz`) or through a
+        /// relocated address. Code in a section of data or in the headers, a far
+        /// branch, `xbegin`, an address that is computed or that no relocation
+        /// shows, as one that `push` and `ret` go to, or one that code outside
+        /// the image finds by itself would enter it unseen.
+        KnownAddresses = "known-addresses",
+        /// No code outside of the examined flows runs into a function or into one
+        /// of its callers, whether it falls into them, jumps past their start or
+        /// begins to decode inside an instruction. A flow is examined when its
+        /// start is in the index of the starts and near enough before the
+        /// address, so code that the index does not have is never examined. One
+        /// that only a call or a jump gives ([`Supposition::CalledStart`]) is not
+        /// examined for an address that another flow holds.
+        IndexedOwners = "indexed-owners",
+        /// Each call to a routine of the RTL that clears managed values, in a `finally` of the
+        /// function that goes on to its epilogue, takes whole variables, from the address given up
+        /// to the end of what it clears. A block that the function gives away below that address
+        /// does not get to it, and one given away inside does not go past the end. That is also so
+        /// of a pointer that the function reads back from the memory or gets back from a callee.
+        /// The compiler puts such a `finally` there to clear the strings, interfaces and the like
+        /// of the function, and one of the program looks the same. Code there that clears a part of
+        /// a variable, as a field of a record, would show the same too.
+        CleanupBounds = "cleanup-bounds",
+        /// What reads as a call or a jump is one, and the address that it goes to
+        /// starts a function, though the bytes before that address do not look
+        /// like the end of another one and nothing else says so. Whatever the
+        /// second examination of an address adds supposes it.
+        CalledStart = "called-start",
+    }
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 12] = [
-        Supposition::GivenModules,
-        Supposition::Declared,
-        Supposition::PublishedField,
-        Supposition::PlainNewInstance,
-        Supposition::ConstructorFrame,
-        Supposition::PrivateLocals,
-        Supposition::UpwardBlocks,
-        Supposition::StackBelowLocals,
-        Supposition::KnownAddresses,
-        Supposition::IndexedOwners,
-        Supposition::CleanupBounds,
-        Supposition::CalledStart,
-    ];
-
     const fn bit(self) -> u16 {
         1 << self as u16
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Supposition::GivenModules => "given-modules",
-            Supposition::Declared => "declared-types",
-            Supposition::PublishedField => "published-field",
-            Supposition::PlainNewInstance => "plain-new-instance",
-            Supposition::ConstructorFrame => "constructor-frame",
-            Supposition::PrivateLocals => "private-locals",
-            Supposition::UpwardBlocks => "upward-blocks",
-            Supposition::StackBelowLocals => "stack-below-locals",
-            Supposition::KnownAddresses => "known-addresses",
-            Supposition::IndexedOwners => "indexed-owners",
-            Supposition::CleanupBounds => "cleanup-bounds",
-            Supposition::CalledStart => "called-start",
-        }
     }
 }
 
@@ -150,14 +122,7 @@ impl ProgramSet {
     /// What the bytes of the files prove by themselves.
     pub const EMPTY: ProgramSet = ProgramSet(0);
 
-    pub const ALL: ProgramSet = {
-        let (mut set, mut at) = (ProgramSet::EMPTY, 0);
-        while at < Supposition::ALL.len() {
-            set = set.union(ProgramSet::of(Supposition::ALL[at]));
-            at += 1;
-        }
-        set
-    };
+    pub const ALL: ProgramSet = ProgramSet(u16::MAX >> (16 - Supposition::ALL.len()));
 
     pub const fn of(supposition: Supposition) -> Self {
         ProgramSet(supposition.bit())

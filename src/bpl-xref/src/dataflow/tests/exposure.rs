@@ -1,6 +1,5 @@
 //! The classes of the registers and the exposure of the positions, in programs written for
-//! them, against another way to solve them, and their work and memory. The programs named by a
-//! letter and a number come from the design of the pass and from its reviews.
+//! them, against another way to solve them, and their work and memory.
 
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
@@ -518,12 +517,11 @@ fn reach(exposed: &Exposed) -> Reach {
     }
 }
 
-/// The programs of the design whose answer depends on what is exposed.
+/// Programs whose answer depends on what is exposed.
 #[test]
-fn the_programs_of_the_design_expose_what_they_give_away() {
+fn what_a_program_gives_away_decides_what_is_exposed() {
     use Reach::*;
     let cases: &[(&str, &str, i32, Reach)] = &[
-        // C09, C10 and C11.
         (
             "movd xmm0, esp; movd eax, xmm0",
             "660f6ec4 660f7ec0",
@@ -548,7 +546,7 @@ fn the_programs_of_the_design_expose_what_they_give_away() {
             -16,
             Whole,
         ),
-        // C12, a record that nothing opens, and V01, V02 and V18, whose calls get leftovers.
+        // A record that nothing opens, and calls that get leftovers.
         (
             "push ebp; push 0; push 0; pop edx; pop ecx; pop ecx; call known",
             "55 6a00 6a00 5a 59 59 known",
@@ -615,7 +613,7 @@ fn the_programs_of_the_design_expose_what_they_give_away() {
             -16,
             Whole,
         ),
-        // C52, C53, C81, C82 and C54.
+        // Other instructions that may move, read or store an address of the frame.
         (
             "lea esi, [ebp-20]; lodsd; mov eax, esi; call known",
             "8d75ec ad 89f0 known",
@@ -639,7 +637,7 @@ fn the_programs_of_the_design_expose_what_they_give_away() {
             Whole,
         ),
         ("fnstenv [0x404f00]", "d935004f4000", -16, Whole),
-        // C88, and V05 with a record in the reach and out of it.
+        // An address in `fs:[0]`, and addresses with a record in their reach and out of it.
         (
             "lea eax, [ebp-28]; mov dword ptr fs:[0], eax",
             "8d45e4 64a300000000",
@@ -664,7 +662,7 @@ fn the_programs_of_the_design_expose_what_they_give_away() {
             -16,
             Whole,
         ),
-        // V06, V07, V09, V12, V13, V15 and V21.
+        // Loads, copies, `bound`, unknown indexes, leftovers of a closed record and calls.
         (
             "OPEN; lea esi, [ebp-16]; rep movsd",
             "OPEN 8d75f0 f3a5",
@@ -863,16 +861,16 @@ fn only_the_save_of_the_prologue_ends_what_an_address_reaches() {
     // A record above the save, where mov ebx, ebp and xor ebp, ebp left another EBP.
     let above = format!("89eb 31ed {OPEN} 89dd {frame}");
     assert_eq!(of(&[&above], &[vec![]]), Reach::Spared);
-    // 39 and 40. The prologue is not in the first block, or saves EBP twice, and then mov ebx, ebp;
+    // The prologue is not in the first block, or saves EBP twice, and then mov ebx, ebp;
     // xor ebp, ebp; mov eax, ebx and a call.
     let twice = "55 89e5 83ec10 89eb 31ed 89d8 known";
     let edges = [vec![(1, false)], vec![]];
     assert_eq!(of(&["85c0", twice], &edges), Reach::Whole);
     assert_eq!(of(&[&format!("55 {twice}")], &[vec![]]), Reach::Whole);
-    // 42. The place of the save goes back and is taken again by sub esp, 20, with lea eax, [esp].
+    // The place of the save goes back and is taken again by sub esp, 20, with lea eax, [esp].
     // That no block goes past it is a part of what the answer rests on.
     assert_eq!(of(&["55 5d 83ec14 8d0424 known"], &[vec![]]), Reach::Spared);
-    // 48 and 50, where the read is of the place itself, with sub esp, 16, lea eax, [ebp-16] and
+    // Here the read is of the place itself, with sub esp, 16, lea eax, [ebp-16] and
     // the space given back and taken again while ESP is not known.
     let text = "55 89e5 53 8b5d00 83ec10 lost 83c418 83ec18 8d45f0 known 8b4d00";
     let points = study(&blocks(&[text], &[vec![]]), &[0]);
@@ -978,9 +976,8 @@ fn the_frame_of_the_function_does_not_depend_on_what_ebp_holds() {
 /// The class of the register through which a program writes, one that may have an address of the
 /// frame or one that has none.
 #[test]
-fn the_programs_of_the_design_write_through_their_registers() {
+fn the_register_that_a_program_writes_through_has_its_class() {
     let cases: &[(&str, &str, Gpr, Class)] = &[
-        // C51, V19, V03, V16, C34 and C87.
         (
             "mov esi, 0x404000; lea edi, [ebp-20]; movsd; movsd",
             "be00404000 8d7dec a5 a5",
@@ -1017,7 +1014,7 @@ fn the_programs_of_the_design_write_through_their_registers() {
             EAX,
             Own,
         ),
-        // C95, C96, C97 and C79, which need no record, and the same through `fs:[18h]`.
+        // Programs that need no record, and the same through `fs:[18h]`.
         (
             "mov edx, fs:[4]; sub edx, 4; mov dword ptr [edx+4], 9",
             "648b1504000000 83ea04 c7420409000000",
@@ -1072,7 +1069,7 @@ fn the_programs_of_the_design_write_through_their_registers() {
             EAX,
             Foreign,
         ),
-        // C56, and C16, whose address left before it came back.
+        // An address that a call may leave in ECX, and one that left before it came back.
         (
             "lea ecx, [ebp-24]; call known; mov dword ptr [ecx+8], 9",
             "8d4de8 known c7410809000000",
@@ -1097,7 +1094,7 @@ fn the_programs_of_the_design_write_through_their_registers() {
 fn a_record_at_an_unknown_place_is_below_what_the_function_uses() {
     use Reach::*;
     let cases: &[(&str, &str, i32, Reach)] = &[
-        // C55, C83, C84, C85, C89 and C90, and addresses that leave before the record or after it.
+        // Addresses that leave before the record or after it.
         (
             "push 0; mov eax, esp; call known; pop ecx; call lost; OPEN",
             "6a00 89e0 known 59 lost OPEN",
@@ -1220,7 +1217,7 @@ fn a_record_at_an_unknown_place_is_below_what_the_function_uses() {
             Spared,
         ),
         (
-            // 66, where the record may be above the address.
+            // The record may be above the address.
             "call lost; add esp, 28; lea eax, [ebp-24]; call known; OPEN; sub esp, 32; call known",
             "lost 83c41c 8d45e8 known OPEN 83ec20 known",
             -32,
@@ -1278,9 +1275,9 @@ fn what_runs_with_an_unknown_stack_pointer_is_told() {
 /// it rests on that never being so.
 #[test]
 fn a_read_of_what_a_lost_push_left_is_told() {
-    // R06, 36 and 34, where mov ebx, [ebp-32] reads the EBP of a record and gives it to a call.
+    // mov ebx, [ebp-32] reads the EBP of a record and gives it to a call.
     let end = "OPEN c745f005000000 8b5de0 89d8 known";
-    // 44, 46 and 49. push 9 over the local, which the function takes again and then reads, a read
+    // push 9 over the local, which the function takes again and then reads, a read
     // of what a callee kept there, and one through a pointer of no known place, which gets no
     // answer.
     let local = "83ec10 c745e005000000";
@@ -1312,11 +1309,12 @@ fn a_closing_out_of_its_record_gives_the_frame_away() {
         ("OPEN CLOSE known", (Reach::Kept, false)),
         ("OPEN 6a00 58 CLOSE known", (Reach::Kept, false)),
         ("OPEN OPEN CLOSE CLOSE known", (Reach::Kept, false)),
-        // 62, one that starts below the record, and one in a function that opens none.
+        // One that starts at the EBP of the record, one that starts below the record, and one in a
+        // function that opens none.
         ("OPEN 83c408 CLOSE known", (Reach::Whole, false)),
         ("OPEN 6a00 CLOSE known", (Reach::Whole, false)),
         ("6a00 6a00 6a00 CLOSE known", (Reach::Whole, false)),
-        // The same as 62 where another record opens later, at the place of the wrong closing.
+        // The first of these where another record opens later, at the place of the wrong closing.
         ("OPEN 83c408 CLOSE known OPEN", (Reach::Whole, false)),
         // The same from two bytes below that EBP and from two above it, so EDX has a half of it.
         ("OPEN 83c406 CLOSE known OPEN", (Reach::Whole, false)),
@@ -1327,7 +1325,7 @@ fn a_closing_out_of_its_record_gives_the_frame_away() {
         ("OPEN 83c404 CLOSE OPEN known", (Reach::Kept, false)),
         // Two records that open at the same place, one after the other.
         ("OPEN CLOSE OPEN CLOSE known", (Reach::Kept, false)),
-        // 61, where the place is not known, and 63, mov eax, [ebp-48] in the record.
+        // One at a place that is not known, and mov eax, [ebp-48] in a record at such a place.
         ("OPEN lost 83c408 CLOSE known", (Reach::Kept, true)),
         ("lost OPEN 8b45d0 known", (Reach::Kept, true)),
     ];
@@ -1342,7 +1340,7 @@ fn a_closing_out_of_its_record_gives_the_frame_away() {
 #[test]
 fn a_position_whose_space_was_given_back_is_told() {
     let cases: &[(&str, &str, i32, bool)] = &[
-        // C71, C72, C77, C92 and C94, and the same by a known amount.
+        // After a call that loses ESP, and by a known amount.
         ("push 5; call lost; push 9", "6a05 lost 6a09", -32, false),
         (
             "call lost; lea esp, [ebp-12]; call lost; push 1; push 9",
@@ -1428,7 +1426,6 @@ fn a_position_whose_space_was_given_back_is_told() {
 #[test]
 fn space_that_goes_back_to_an_unknown_place_is_not_told() {
     let cases: &[(&str, &str, i32)] = &[
-        // C61, C62, C75, C78, C91, C93 and C98, and R01, R22, R23 and R25.
         (
             "push 5; call lost; pop ecx; push 9",
             "6a05 lost 59 6a09",
@@ -1532,7 +1529,6 @@ fn space_that_goes_back_to_an_unknown_place_is_not_told() {
             "lost 89dd 89ec",
             -28,
         ),
-        // 32, 35 and 37.
         (
             "push 0; push 0; call lost; add esp, 8; OPEN; lea esp, [ebp-40]; call lost; CLOSE; push 9",
             "6a00 6a00 lost 83c408 OPEN 8d65d8 lost CLOSE 6a09",
@@ -1569,9 +1565,9 @@ fn a_join_has_what_each_path_gave_back() {
     let end = "c745e405000000 6a09";
     let edges = [vec![(1, false), (2, false)], vec![(2, false)], vec![]];
     let of = |second: &str| given_back(&["FRAME", second, end], &edges, -28);
-    assert!(of("83c404")); // add esp, 4, the program C93
-    assert!(!of("83ec04")); // sub esp, 4, the control C92
-    // C71 and C72. One path loses ESP in a call, and the other may raise it.
+    assert!(of("83c404")); // add esp, 4
+    assert!(!of("83ec04")); // sub esp, 4
+    // One path loses ESP in a call, and the other may raise it.
     let edges = [
         vec![(1, false), (2, false)],
         vec![(3, false)],

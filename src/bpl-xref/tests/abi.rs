@@ -322,7 +322,7 @@ fn templates_can_be_inside_others() {
     }
 }
 
-// Adversarial names of the 4A plan, section 6.1.
+// Names made to look like complete ones.
 #[test]
 fn malformed_names_are_never_complete() {
     for name in [

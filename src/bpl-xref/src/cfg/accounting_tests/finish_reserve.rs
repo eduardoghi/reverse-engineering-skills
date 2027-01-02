@@ -1131,7 +1131,7 @@ fn overlap_resolution_never_empties_a_decoded_flow_for_lack_of_work() {
     assert!(meter.operations <= meter.paid, "{meter:?}");
 }
 
-/// The text of the review where the fallback keeps another instruction
+/// A text where the fallback keeps another instruction
 /// than the exact resolution. `je` at 0 skips to the `ret` at 8, inside the
 /// `mov` at 5, which only the long chain from the `jmp` at 36 reaches. The
 /// exact resolution keeps the `mov` at 5, the lower start that stays

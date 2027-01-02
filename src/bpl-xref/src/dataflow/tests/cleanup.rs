@@ -1,6 +1,6 @@
 //! The variables that a function clears, in programs with the form that the compiler gives them.
-//! F1 to F4 are the ones of the investigation that looked for a field cleared by itself. In F1 and
-//! F2 the supposition is false, and the answer has to list it.
+//! A function may also clear a field of a record by itself. The supposition is then false, and the
+//! answer has to list it.
 
 use super::exposure::{Solution, blocks};
 use super::interpreter::Sample;
@@ -177,7 +177,7 @@ fn kept(local: &Local) -> (bool, bool) {
     (five, rests)
 }
 
-/// F1 to F4. The function gives the address of [`TWELVE`] to a callee and reads what is at
+/// The function gives the address of [`TWELVE`] to a callee and reads what is at
 /// [`READ`].
 #[test]
 fn a_block_ends_at_a_variable_that_the_function_clears() {
@@ -186,12 +186,16 @@ fn a_block_ends_at_a_variable_that_the_function_clears() {
     let (yes, no) = ((true, true), (false, false));
     let cases: &[(&str, String, (bool, bool))] = &[
         ("nothing", "90".into(), no),
-        // F1 has a field cleared in the middle of the block, and F2 at its start.
-        ("F1", at("f8", "clear4"), yes),
-        ("F2", at("f4", "clear4"), yes),
-        ("F3", at("f4", &format!("{RECORD} finalize")), no),
-        ("F4, ten in a group", at("f4", "ba0a000000 clears"), no),
-        ("F4, three in a group", at("f4", "ba03000000 clears"), no),
+        // The function clears a field of the block by itself, or the whole block at once.
+        ("a field in the middle", at("f8", "clear4"), yes),
+        ("a field at the start", at("f4", "clear4"), yes),
+        (
+            "the whole record",
+            at("f4", &format!("{RECORD} finalize")),
+            no,
+        ),
+        ("ten in a group", at("f4", "ba0a000000 clears"), no),
+        ("three in a group", at("f4", "ba03000000 clears"), no),
         ("two in a group", at("f4", "ba02000000 clears"), yes),
         // The position is variables of its own, or their first or last byte.
         ("the position itself", at("fc", "clear4"), yes),
@@ -622,6 +626,30 @@ fn every_last_finally_is_read() {
     assert_eq!(solution.cleanup.len(), 2);
 }
 
+/// The line of a body ends where another body starts, in any order of the frames.
+#[test]
+fn the_order_of_the_frames_changes_no_area() {
+    let texts = [
+        &format!("{FRAME} OPEN"),
+        "8d45ec clear4",
+        "8d45f8 clear4 c3",
+        EPILOGUE,
+    ];
+    let next = |to| vec![(to, false)];
+    let succs = [vec![(1, false), (2, true)], next(2), next(3), vec![]];
+    let mut parts = program(&texts, &succs);
+    parts.0.program.blocks[0].saves_ebp = Some(4);
+    for bodies in [[1, 2], [2, 1]] {
+        let solution = solve(&parts, |solution| {
+            finally(solution, &parts.0, bodies[0], 2, 3);
+            let first = solution.frames[0];
+            finally(solution, &parts.0, bodies[1], 2, 3);
+            solution.frames.push(first);
+        });
+        assert_eq!(solution.cleanup.len(), 1, "{bodies:?}");
+    }
+}
+
 /// The work of reading the areas grows with the function, is paid before it is done, and so are
 /// the bytes.
 #[test]
@@ -667,6 +695,7 @@ fn the_areas_pay_for_their_work_and_bytes() {
         let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
         let held = solution.events.heap_bytes() + space.heap_bytes() + classes.heap_bytes();
         SPENT.with(|spent| spent.set(0));
+        crate::LOOKED.set(0);
         let mut meter = Watched::over(held);
         test_alloc::start();
         let cleanup = Cleanup::of(code, &solution.frames, &types, held, &mut meter);
@@ -674,6 +703,8 @@ fn the_areas_pay_for_their_work_and_bytes() {
         meter.check();
         assert!(report.worst_excess <= 0, "{report:?}");
         assert_eq!(cleanup.unwrap().len(), count);
+        let done = SPENT.with(|spent| spent.get()) + crate::LOOKED.get();
+        assert!(done <= meter.units, "{done} of {}", meter.units);
         meter.units
     };
     for (what, sizes) in [
@@ -762,7 +793,8 @@ fn many_bodies_in_one_line_are_linear() {
             .collect();
         let parts = program(&texts, &succs);
         let solution = solve(&parts, |solution| {
-            for at in 1..bodies {
+            // The last ones first, so that they are not in order.
+            for at in (1..bodies).rev() {
                 // Each one ends where no line gets.
                 finally(solution, &parts.0, at, at, last as usize);
                 solution.frames[0].terminal_rva = 0;
@@ -772,9 +804,15 @@ fn many_bodies_in_one_line_are_linear() {
         });
         let mut meter = Watched::over(0);
         SPENT.with(|spent| spent.set(0));
+        crate::LOOKED.set(0);
+        test_alloc::start();
         let cleanup = Cleanup::of(solution.code(), &solution.frames, &types, 0, &mut meter);
+        let report = test_alloc::stop();
+        assert!(report.worst_excess <= 0, "{report:?}");
         assert_eq!(cleanup.unwrap().len(), 0);
         meter.check();
+        let done = SPENT.with(|spent| spent.get()) + crate::LOOKED.get();
+        assert!(done <= meter.units, "{done} of {}", meter.units);
         meter.units
     };
     // One body that no other shares the line with.

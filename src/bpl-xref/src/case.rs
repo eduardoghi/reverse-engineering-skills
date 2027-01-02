@@ -85,7 +85,8 @@
 //! examination of their claims ([`crate::locate`]) after every first map is
 //! read, paid and checked, so that it takes nothing from them. A new answer
 //! takes the place of the first one only when its text is paid and its reading
-//! is checked. When a quota keeps a site with a start left out from any of
+//! is checked, and only a map takes the place of a map or of an answer that a
+//! quota stopped. When a quota keeps a site with a start left out from any of
 //! that, a map stays and [`CaseReport::unchecked`] counts it, and an answer
 //! that found no map says that the site was not analyzed, since a flow could
 //! find one. What the bytes alone say of the site stays. A map from the flow
@@ -121,7 +122,7 @@ use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
 use crate::locate::{Coverage, Exhaustion, Place};
 use crate::sites::parent_exhaustion;
-use crate::sorting::{sort_by_key, sort_held, sort_moving_by_key, sort_room};
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound, safe_bytes};
 use crate::x86::{
     DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register, format_instruction,
@@ -624,17 +625,19 @@ fn cut(outcome: &mut Option<CaseOutcome>, cause: Exhaustion, unchecked: &mut Unc
 }
 
 /// Answers again, from the claims that `asked` holds now or over the extended
-/// flows, the sites at the positions in `changed`, after their first answers
-/// are read, paid and checked. A new answer takes the place of the first one
-/// only when its text is paid and its reading is checked, and only a map takes
-/// the place of a map. A map that stays when the flow of a function now covers
-/// its jump without giving one says so ([`without_map`]), once its new text is
-/// paid. When a quota keeps a site from that, [`cut`] says what happens to its
-/// first answer. What each new text charges is added to `used`.
+/// flows, the sites at the positions in `changed`, which come by their address
+/// as those of the order do, after their first answers are read, paid and
+/// checked. A new answer takes the place of the first one only when its text is
+/// paid and its reading is checked, and only a map takes the place of a map or
+/// of an answer that a quota stopped. A map that stays when the flow of a
+/// function now covers its jump without giving one says so ([`without_map`]),
+/// once its new text is paid. When a quota keeps a site from that, [`cut`] says
+/// what happens to its first answer. What each new text charges is added to
+/// `used`.
 fn answer_again<'a, 'b>(
     analysis: &mut Analysis<'a, 'b>,
     asked: &Sites<'_>,
-    mut changed: Vec<u32>,
+    changed: &[u32],
     distinct: &mut [Option<CaseOutcome>],
     text: &mut Text<'_, 'a, 'b>,
     used: &mut Counters,
@@ -651,17 +654,20 @@ fn answer_again<'a, 'b>(
     let mut counts: Vec<usize> = Vec::new();
     let paid = budget
         .sort(changed.len())
-        .and_then(|()| budget.reserve(sort_room::<u32>(changed.len())))
-        .and_then(|()| budget.sort(changed.len()))
         .and_then(|()| budget.sort(sites.len()))
-        .and_then(|()| budget.work(order.len() as u64))
+        // Two walks of the positions, and a pass for the new answers.
+        .and_then(|()| budget.work(3 * order.len() as u64 + 2 * changed.len() as u64))
         .and_then(|()| budget.allocate(&mut pending, changed.len()))
         .and_then(|()| budget.allocate(&mut again, order.len()))
         .and_then(|()| budget.allocate(&mut counts, order.len()));
-    sort_held(&mut changed);
+    // Both lists are in ascending order of the sites, so one walk of the two
+    // finds the positions. A site asked twice is twice in `changed`.
     let positions = || {
-        (0..order.len()).filter(|&position| {
-            u32::try_from(order[position]).is_ok_and(|at| changed.binary_search(&at).is_ok())
+        let mut rest = changed.iter().map(|&at| sites[at as usize]).peekable();
+        (0..order.len()).filter(move |&position| {
+            let site = sites[order[position]];
+            while rest.next_if(|&other| other < site).is_some() {}
+            rest.peek() == Some(&site)
         })
     };
     if let Err(error) = paid {
@@ -947,7 +953,7 @@ fn answers_of<'a, 'b>(
         answer_again(
             analysis,
             &asked,
-            changed,
+            &changed,
             &mut distinct,
             text,
             used,
@@ -978,7 +984,7 @@ fn answers_of<'a, 'b>(
             answer_again(
                 analysis,
                 &asked,
-                positions,
+                &positions,
                 &mut distinct,
                 text,
                 used,
@@ -2800,6 +2806,32 @@ mod tests {
         };
         let [few, many] = [1_000, 3_000].map(used);
         assert_eq!([many.0 - few.0, many.1 - few.1], [31 * 2_000, 132 * 2_000]);
+    }
+
+    /// The second examination charges a site each time that it was asked, twice
+    /// for the list that [`Analysis::reclaim`] asks through and twice for the
+    /// new answers of [`answer_again`], beside its sorts.
+    #[test]
+    fn a_repeated_site_pays_for_its_second_examination() {
+        let mut pe = Pe::new();
+        let jump = called_switch(&mut pe, 0x1100);
+        let data = pe.build();
+        let used = |copies: usize| {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let at = Va(BASE + u64::from(jump));
+            let report = case_maps(&mut analysis, &vec![at; copies]).unwrap();
+            assert!(matches!(
+                report.outcomes().next(),
+                Some(CaseOutcome::Map(_))
+            ));
+            let mut sorted = Budget::default();
+            sorted.sort(copies).unwrap();
+            // The sorts of one entry for each time that the site was asked.
+            analysis.budget().used().work - 6 * sorted.used().work
+        };
+        assert_eq!(used(3_000) - used(1_000), 77 * 2_000);
     }
 
     /// The check of the map of [`switch`], with `work` units of parent work

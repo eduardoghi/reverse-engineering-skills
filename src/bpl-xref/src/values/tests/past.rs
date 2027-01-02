@@ -374,3 +374,38 @@ fn a_quota_of_the_frame_is_told_in_the_list() {
     }
     assert!(told > 0);
 }
+
+/// The second pass answers many loads, all before the one that the first pass answered, and the
+/// next list has all of them.
+#[test]
+fn a_long_chain_is_listed_whole() {
+    const PLACES: u32 = 90;
+    let mut pe = Pe::new();
+    pe.export("@Unit@Chain$qqrv", CHAIN);
+    // push ebp; mov ebp, esp; sub esp, 1000h, and what [`chain`] has with places further away.
+    let mut code = vec![0x55, 0x89, 0xe5, 0x81, 0xec, 0, 0x10, 0, 0];
+    for place in 1..=PLACES {
+        let place = (-4 * place as i32 - 4).to_le_bytes();
+        code.extend([0x89, 0x85]);
+        code.extend(place);
+        code.extend([0x8d, 0x55, 0xfc, 0xff, 0x11, 0x8b, 0x85]);
+        code.extend(place);
+        code.extend([0x8b, 0]);
+    }
+    let end = code.len() as u32;
+    code.extend([0xc9, 0xc3]);
+    pe.code(CHAIN, &code);
+    let data = pe.build();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let query = DefinitionQuery {
+        function: va(CHAIN),
+        point: Point::Before(va(CHAIN + end)),
+        reg: EAX,
+    };
+    let (found, stats) = lists(&indexed, large(), ALL, &[query, query]);
+    assert_eq!(stats.runs, 2);
+    let is_stored = |origin: &Origin| matches!(origin, Origin::Stored { .. });
+    assert_eq!(count(&found[0], is_stored), PLACES as usize);
+    assert_eq!(found[0], found[1]);
+}

@@ -2,7 +2,9 @@
 //!
 //! A list depends only on what is known of the table and on the offset, so the
 //! calls that agree on both share one. The lists are read in the order of
-//! those two, whatever the order of the calls.
+//! those two, whatever the order of the calls. Those of a class come before
+//! those of every class, so a quota that ends there takes the answers that say
+//! the least first.
 
 use std::ops::Range;
 
@@ -27,13 +29,9 @@ const ABSTRACT_ERROR: &[u8] = b"@System@@AbstractError$qqrv";
 /// Rows that a call of known VMTs may have, one for each.
 const KNOWN_ROWS: usize = DEFINITIONS;
 
-/// The tables that a call may read.
+/// The tables that a call may read, in the order of the lists.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Tables {
-    /// The VMT of any class or the method table of any interface.
-    Any,
-    /// The VMT of any class.
-    AnyVmt,
     Vmt(ClassId),
     /// The VMT of the class or of one below it.
     Below(ClassId),
@@ -41,6 +39,10 @@ pub(super) enum Tables {
     BelowImport(SymbolId),
     /// Only that of the class, which no image has.
     Import(SymbolId),
+    /// The VMT of any class.
+    AnyVmt,
+    /// The VMT of any class or the method table of any interface.
+    Any,
 }
 
 impl Tables {
@@ -372,8 +374,9 @@ impl<'s, 'a> Lists<'s, 'a> {
         self.name_modules(world, budget)?;
         budget.reserve(write::sorting_memory(KNOWN_ROWS))?;
         self.pay_for_texts(traced, sites, budget)?;
-        // Each site may look for as many lists as it has alternatives, twice.
-        // A list has one entry for each time that its rows are written.
+        // A site looks for each of its lists up to five times once a quota
+        // left others unread, twice to be counted and three times to be
+        // written. A list has one entry for each time that its rows are written.
         let mut wanted: Vec<(Tables, i32)> = Vec::new();
         // Most lists that the text of a site puts together.
         let mut joined = 1;
@@ -387,15 +390,15 @@ impl<'s, 'a> Lists<'s, 'a> {
             joined = joined.max(wanted.len() - first);
         }
         budget.sort(wanted.len())?;
-        let looks = 4 * wanted.len() as u64;
+        let looks = 5 * wanted.len() as u64;
         budget.work(looks * search_work(wanted.len()))?;
         sort_by_key(&mut wanted, budget, |&item| item)?;
-        if wanted.is_empty() {
+        let Some(&(last, _)) = wanted.last() else {
             return Ok(());
-        }
+        };
         let distinct = wanted.chunk_by(|one, next| one == next).count();
         budget.allocate(&mut self.lists, distinct)?;
-        let interfaces = match wanted[0].0 {
+        let interfaces = match last {
             Tables::Any => InterfaceWorld::build(world, budget)?,
             _ => InterfaceWorld::default(),
         };

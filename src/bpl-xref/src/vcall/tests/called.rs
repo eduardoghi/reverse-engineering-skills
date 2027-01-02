@@ -298,3 +298,32 @@ fn a_pass_with_nothing_to_examine_costs_one_look_at_each_site() {
     assert_eq!(with.work - without.work, 2);
     assert_eq!(with.memory_bytes, without.memory_bytes);
 }
+
+/// A site that the pass examined is searched among all of its sites for each
+/// time that it was asked, once to have its place, once to be counted and once
+/// to be written, and pays for the three.
+#[test]
+fn a_site_of_the_pass_pays_for_its_searches_each_time_that_it_is_asked() {
+    const ASKED: usize = 64;
+    // What one more question costs the pass when the others are of so many
+    // sites. The lists depend on how many the questions are.
+    let another = |functions: usize| {
+        let mut app = App::new();
+        let sites: Vec<_> = (0..functions)
+            .map(|_| called_with_table(&mut app).1)
+            .collect();
+        let file = app.package.build();
+        let mut free = Budget::default();
+        let image = PeView::parse(&file, &mut free).unwrap();
+        let pass = |questions: usize| {
+            let asked: Vec<_> = sites.iter().copied().cycle().take(questions).collect();
+            let [with, without] = [VcallOptions::default(), refusing(&[NAME])]
+                .map(|options| each_of(&image, &asked, free.limits(), &options).2.work);
+            with - without
+        };
+        pass(ASKED + 1) - pass(ASKED)
+    };
+    let searches = 3 * (search_work(ASKED) - search_work(2));
+    assert!(searches > 0);
+    assert_eq!(another(ASKED) - another(2), searches);
+}

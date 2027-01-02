@@ -78,7 +78,7 @@ pub(crate) struct Block {
     pub return_pop: Option<u16>,
     /// The operation that pushes the frame pointer of the exception frame
     /// that the block opens, when the RTL gives it back to the handlers
-    /// under the evidence of H-EBP-HANDLER.
+    /// under the evidence of `EbpHandler`.
     pub saves_ebp: Option<u32>,
 }
 
@@ -507,7 +507,7 @@ pub(crate) fn iterate(
 /// The positions of a flow from the fixed point of phase 1, at most
 /// [`MAX_KEYS`]. Returns them and how many distinct ones it found.
 ///
-/// An access whose address rests on H-EBP-HANDLER names none. A local that
+/// An access whose address rests on `EbpHandler` names none. A local that
 /// only such code uses holds any value before it, so as a position it would
 /// make a call that may read the whole frame receive a possible frame
 /// address, and the code that opens the exception frame would lose values

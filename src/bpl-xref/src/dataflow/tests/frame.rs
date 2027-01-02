@@ -104,7 +104,7 @@ fn lea_esi(offset: i8) -> [u8; 3] {
 }
 
 /// A copy with one `movsd` has an exact place, and the ones after it two, whichever way the
-/// direction flag points. The programs C51, C58, V19 and V20 of the design.
+/// direction flag points.
 #[test]
 fn a_run_of_string_instructions_has_two_places() {
     let events = framed(&[&lea_edi(-20), MOVSD, MOVSD, MOVSD], vec![]);
@@ -209,7 +209,7 @@ fn a_run_ends_with_what_may_move_the_register_otherwise() {
 }
 
 /// The value of a load has the size of the instruction, and its address the registers that the
-/// dataflow resolves. The program C57 of the design has a negative index.
+/// dataflow resolves. A known index may be negative.
 #[test]
 fn a_known_index_has_an_exact_place() {
     let index: &[u8] = &[0xba, 0xfc, 0xff, 0xff, 0xff]; // mov edx, -4
@@ -326,7 +326,7 @@ fn another_segment_has_places_of_its_own() {
     let kept: &[u8] = &[0x64, 0x8b, 0x4b, 4];
     assert_eq!(load(&[&[0x31, 0xdb], kept]), Spot::Thread(Some(4)));
     assert_eq!(load(&[&[0x31, 0xdb], CALL, kept]), Spot::Thread(None));
-    // mov edx, fs:[4] with an address of 16 bits, the program C97 of the review, and in `gs:`.
+    // mov edx, fs:[4] with an address of 16 bits, and in `gs:`.
     assert_eq!(load(&[&[0x64, 0x67, 0x8b, 0x16, 4, 0]]), Spot::Thread(None));
     assert_eq!(load(&[&[0x65, 0x67, 0x8b, 0x16, 4, 0]]), Spot::OtherSegment);
     // movsd from fs:[si] writes in the plain segment.
@@ -803,7 +803,7 @@ fn the_moves_of_esp_tell_who_moved_it() {
     assert_eq!(stack(&[CALL, CALL]), Some((None, None, Mover::Call)));
 }
 
-/// The program C86 of the review reads `fs:[0]` through ES. The selector went there by a push
+/// The first program reads `fs:[0]` through ES. The selector went there by a push
 /// and a pop.
 #[test]
 fn a_write_of_a_segment_register_is_told() {
@@ -824,8 +824,8 @@ fn a_write_of_a_segment_register_is_told() {
     assert!(!read(&sample, &mut Unmetered).unwrap().segments_change());
 }
 
-/// The program C83 of the review. After a call that loses ESP the function gives the address of
-/// a local away, pops above it and opens a record there. The pop is told with its amount.
+/// After a call that loses ESP the function gives the address of a local away, pops above it and
+/// opens a record there. The pop is told with its amount.
 #[test]
 fn a_rise_from_an_unknown_place_is_told() {
     let code: [&[u8]; 9] = [

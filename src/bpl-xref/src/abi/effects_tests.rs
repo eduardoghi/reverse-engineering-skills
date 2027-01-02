@@ -1,6 +1,6 @@
-//! H-EBP-HANDLER through the effect cache. The bytes that give a routine without a name its
-//! evidence are of the RTL, so no test carries them. Here the routines have the names of an
-//! import, or only the first bytes, and a case with the evidence of the bytes sets it.
+//! The hypothesis `EbpHandler` through the effect cache. The bytes that give a routine without a
+//! name its evidence are of the RTL, so no test carries them. Here the routines have the names of
+//! an import, or only the first bytes, and a case with the evidence of the bytes sets it.
 
 use super::*;
 use crate::cfg::CfgLimits;

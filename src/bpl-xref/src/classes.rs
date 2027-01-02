@@ -23,6 +23,7 @@ use std::fmt;
 
 use crate::cfg::search_work;
 use crate::images::{CellTarget, External, ImageSet, ImageVa};
+use crate::listed::listed;
 use crate::program::{ProgramSet, Supposing, Supposition};
 use crate::rtti::{read_u32_at, section_work};
 use crate::symbols::TableState;
@@ -59,78 +60,53 @@ pub enum ClassLink<'a> {
     Invalid(ProgramSet),
 }
 
-/// Why a list drawn from the images may lack items.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenCause {
-    /// Another module can import a class of the list and descend from it.
-    Exported,
-    /// A class of the images has a parent cell that names no class, or none
-    /// and is not `TObject`, so it may descend from any.
-    InvalidLine,
-    /// An image may have classes that were not found, since its relocations
-    /// are damaged, its file is cut or something in it has the shape of a
-    /// class that [`crate::ClassIndex`] does not take, as one whose name is
-    /// not in ASCII, and names a known class as its parent.
-    UnseenClasses,
-    /// The class asked about is in a module that was not given, which may have
-    /// others below it.
-    ClassNotGiven,
-    /// Any other module can have a class or a table of the kind asked about.
-    OtherModules,
-    /// No structure of its own class ends a table, so the slot may be past its
-    /// end.
-    TableEndUnknown,
-    /// A slot does not hold the address of code, or an import may fill it.
-    UnreadSlot,
-    /// A class has an entry of an interface that may be the one asked about,
-    /// but the images do not have the type of the interface or its line.
-    UnknownInterface,
-    /// A class gives an interface of the kind asked about by a property and
-    /// has no table of methods for it. The call reads that of the object that
-    /// the property gives.
-    MethodTableMissing,
-    /// The table with the interfaces of a class cannot be read.
-    UnreadInterfaces,
-    /// The list has only VMTs, and what is asked about may be the table of an
-    /// interface.
-    InterfaceTables,
+listed! {
+    /// Why a list drawn from the images may lack items.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum OpenCause {
+        /// Another module can import a class of the list and descend from it.
+        Exported = "exported",
+        /// A class of the images has a parent cell that names no class, or none
+        /// and is not `TObject`, so it may descend from any.
+        InvalidLine = "invalid-line",
+        /// An image may have classes that were not found, since its relocations
+        /// are damaged, its file is cut or something in it has the shape of a
+        /// class that [`crate::ClassIndex`] does not take, as one whose name is
+        /// not in ASCII, and names a known class as its parent.
+        UnseenClasses = "unseen-classes",
+        /// The class asked about is in a module that was not given, which may have
+        /// others below it.
+        ClassNotGiven = "class-not-given",
+        /// Any other module can have a class or a table of the kind asked about.
+        OtherModules = "other-modules",
+        /// No structure of its own class ends a table, so the slot may be past its
+        /// end.
+        TableEndUnknown = "table-end-unknown",
+        /// A slot does not hold the address of code, or an import may fill it.
+        UnreadSlot = "unread-slot",
+        /// A class has an entry of an interface that may be the one asked about,
+        /// but the images do not have the type of the interface or its line.
+        UnknownInterface = "unknown-interface",
+        /// A class gives an interface of the kind asked about by a property and
+        /// has no table of methods for it. The call reads that of the object that
+        /// the property gives.
+        MethodTableMissing = "method-table-missing",
+        /// The table with the interfaces of a class cannot be read.
+        UnreadInterfaces = "unread-interfaces",
+        /// The list has only VMTs, and what is asked about may be the table of an
+        /// interface.
+        InterfaceTables = "interface-tables",
+    }
 }
 
 impl OpenCause {
-    pub const ALL: [OpenCause; 11] = [
-        OpenCause::Exported,
-        OpenCause::InvalidLine,
-        OpenCause::UnseenClasses,
-        OpenCause::ClassNotGiven,
-        OpenCause::OtherModules,
-        OpenCause::TableEndUnknown,
-        OpenCause::UnreadSlot,
-        OpenCause::UnknownInterface,
-        OpenCause::MethodTableMissing,
-        OpenCause::UnreadInterfaces,
-        OpenCause::InterfaceTables,
-    ];
-
     const fn bit(self) -> u16 {
         1 << self as u8
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OpenCause::Exported => "exported",
-            OpenCause::InvalidLine => "invalid-line",
-            OpenCause::UnseenClasses => "unseen-classes",
-            OpenCause::ClassNotGiven => "class-not-given",
-            OpenCause::OtherModules => "other-modules",
-            OpenCause::TableEndUnknown => "table-end-unknown",
-            OpenCause::UnreadSlot => "unread-slot",
-            OpenCause::UnknownInterface => "unknown-interface",
-            OpenCause::MethodTableMissing => "method-table-missing",
-            OpenCause::UnreadInterfaces => "unread-interfaces",
-            OpenCause::InterfaceTables => "interface-tables",
-        }
-    }
 }
+
+// Each reason has a bit of its own in the set.
+const _: () = assert!(OpenCause::ALL.len() <= u16::BITS as usize);
 
 /// The reasons why a list may lack items. Without any, the list is complete
 /// under what it supposes and the condition on the shape of the classes in the

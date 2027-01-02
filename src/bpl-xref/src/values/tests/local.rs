@@ -435,9 +435,10 @@ pub(super) fn typed(place: i8, routine: usize, cell: u32) -> Vec<Part> {
     parts
 }
 
-/// F1 to F4 from the bytes of an image, with the names and the records of the types. In F1 and F2
-/// the field that the function clears by itself is of a record that a callee changes whole, so the
-/// supposition is false and the definition lists it.
+/// From the bytes of an image, with the names and the records of the types. The field that the
+/// function clears by itself, in the middle of a record or at its start, is of a record that a
+/// callee changes whole, so the supposition is false and the definition lists it. Where the bytes
+/// that it clears have the place read too, the supposition gives nothing.
 #[test]
 fn a_function_that_clears_a_field_by_itself_lists_the_supposition() {
     let group = |count: u8| {
@@ -448,10 +449,16 @@ fn a_function_that_clears_a_field_by_itself_lists_the_supposition() {
     let nothing = Vec::new;
     let cases = [
         ("nothing", nothing(), 12, nothing(), false),
-        ("F1", nothing(), 12, clear(8, 0), true),
-        ("F2", nothing(), 8, clear(8, 0), true),
-        ("F3", nothing(), 12, typed(12, 2, TYPE_CELL), false),
-        ("F4", nothing(), 8, group(2), false),
+        ("a field in the middle", nothing(), 12, clear(8, 0), true),
+        ("a field at the start", nothing(), 8, clear(8, 0), true),
+        (
+            "the whole record",
+            nothing(),
+            12,
+            typed(12, 2, TYPE_CELL),
+            false,
+        ),
+        ("two in the group", nothing(), 8, group(2), false),
         ("one in the group", nothing(), 8, group(1), true),
         // The initialization of the record says that the field is inside it.
         ("guard", typed(12, 3, TYPE_CELL), 12, clear(8, 0), false),

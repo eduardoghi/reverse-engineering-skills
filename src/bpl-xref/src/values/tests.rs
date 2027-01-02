@@ -1573,11 +1573,9 @@ fn a_larger_limit_never_takes_an_answer_back() {
 
 /// The entries that the loads of the frame read are paid for before they are kept, however many
 /// blocks have one.
-#[test]
-fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
+fn what_the_list_of_the_frame_pays(links: usize) -> u64 {
     const PLAIN: u32 = 0x1100;
     const FRAME: u32 = 0x1e00;
-    const LINKS: usize = 20;
     const LOADS: usize = 40;
     const ENTER: [u8; 4] = [0x55, 0x89, 0xe5, 0x51];
     // `test edx, edx; je NEXT; the loads; NEXT: mov eax, [eax]`
@@ -1592,7 +1590,7 @@ fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
         let test = [0x85, 0xd2, 0x74, 3 * LOADS as u8];
         let link = [&test[..], &load.repeat(LOADS), &[0x8b, 0]].concat();
         // The ceilings grow with the instructions, and these add nothing else.
-        let code = [&ENTER[..], &link.repeat(LINKS), &[0x90; 400], &[0xc9, 0xc3]].concat();
+        let code = [&ENTER[..], &link.repeat(links), &[0x90; 400], &[0xc9, 0xc3]].concat();
         pe.code(function, &code);
     }
     let data = pe.build();
@@ -1602,7 +1600,7 @@ fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
     let mut cfg = CfgBudget::new(&mut parent, large());
     let mut session = ValueSession::new();
     let mut held = |function, buffers: &mut TraceBuffers| {
-        let end = function + (ENTER.len() + LINK * LINKS) as u32;
+        let end = function + (ENTER.len() + LINK * links) as u32;
         let query = DefinitionQuery {
             function: va(function),
             point: Point::Before(va(end)),
@@ -1626,7 +1624,7 @@ fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
         (held.count(), paid)
     };
     // The first list pays for the flow, its solution and the most that the session has at once.
-    assert_eq!(held(FRAME, &mut TraceBuffers::new()).0, LINKS);
+    assert_eq!(held(FRAME, &mut TraceBuffers::new()).0, links);
     // Then lists as long, without loads of the frame, leave only their buffer to grow. They are
     // two because one list and the next one exchange buffers.
     let mut buffers = TraceBuffers::new();
@@ -1634,9 +1632,25 @@ fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
         assert_eq!(held(PLAIN, &mut buffers).0, 0);
     }
     let (found, paid) = held(FRAME, &mut buffers);
-    assert_eq!(found, LINKS);
+    assert_eq!(found, links);
     // Each one has the instruction, the register and two sets of hypotheses.
     let least =
-        LINKS * LOADS * (size_of::<u32>() + size_of::<Gpr>() + 2 * size_of::<HypothesisSet>());
+        links * LOADS * (size_of::<u32>() + size_of::<Gpr>() + 2 * size_of::<HypothesisSet>());
     assert!(paid >= least as u64, "{paid} {least}");
+    // The same list again finds room for all of them, so what it pays less is
+    // what their list paid.
+    held(FRAME, &mut buffers);
+    let (_, again) = held(FRAME, &mut buffers);
+    paid - again
+}
+
+#[test]
+fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
+    // A list that doubles pays about twice as much for twice the loads, and one
+    // that pays a new buffer at each block about four times.
+    let (short, long) = (
+        what_the_list_of_the_frame_pays(10),
+        what_the_list_of_the_frame_pays(20),
+    );
+    assert!(long < 3 * short, "{short} {long}");
 }

@@ -397,6 +397,11 @@ fn a_list_of_interfaces_pays_for_each_entry() {
     let mut virtual_method = 0;
     for count in [300, 600] {
         with_worlds(holders(count, 0), |classes, interfaces| {
+            // The first read of a process builds the tables of the decoder,
+            // which no budget pays.
+            let mut first = SlotReader::new(classes, interfaces, &mut Budget::default()).unwrap();
+            let asked = first.targets(Receiver::AnyInterface, 0, &mut Budget::default());
+            assert_eq!(asked.unwrap().targets.len(), count);
             let mut budget = Budget::default();
             test_alloc::start();
             let mut reader = SlotReader::new(classes, interfaces, &mut budget).unwrap();
