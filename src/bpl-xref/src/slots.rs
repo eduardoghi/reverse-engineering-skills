@@ -53,6 +53,9 @@ pub enum Receiver<'a> {
     AnyClass,
     /// The method table of this interface or of one that descends from it.
     Interface(InterfaceKey),
+    /// The method table of an entry that may be of this interface, or of one
+    /// that descends from it, or not ([`SlotAnswer::untied`]).
+    Untied(InterfaceKey),
     /// The method table of some interface.
     AnyInterface,
 }
@@ -71,6 +74,9 @@ pub struct SlotTarget {
     /// target that is not may be past the end, and what it holds no method of
     /// the class.
     pub bounded: bool,
+    /// What it supposes to be a target of [`Receiver::Interface`], and nothing
+    /// for any other.
+    pub program: ProgramSet,
 }
 
 /// How a slot leads to the code of a [`SlotTarget`]. An entry is a position in
@@ -123,6 +129,13 @@ pub struct SlotAnswer<'r> {
     /// one of the other classes, as when a method of a class turns `Self` into
     /// a class below it.
     pub lacking: usize,
+    /// The class of the first of those tables. Of a class and the ones below
+    /// it, each comes before those below it.
+    pub first_lacking: Option<ClassId>,
+    /// Classes that have the slot in an entry that may be of the interface asked
+    /// about or not, as [`OpenCause::UnknownInterface`] says. Only
+    /// [`Receiver::Untied`] lists them.
+    pub untied: u32,
 }
 
 impl<'r> SlotAnswer<'r> {
@@ -159,6 +172,11 @@ struct Table {
     end: Option<Va>,
 }
 
+/// Whether the table of an interface can have a slot at `offset`.
+pub(crate) fn is_interface_slot(offset: i32) -> bool {
+    offset >= 0 && offset % 4 == 0
+}
+
 /// What a table has at an offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Slot {
@@ -180,7 +198,14 @@ enum Slot {
 struct Facts {
     open: OpenSet,
     program: ProgramSet,
+    /// What it supposes that the entry of an interface being read is of the one
+    /// asked about.
+    tie: ProgramSet,
     lacking: usize,
+    first_lacking: Option<ClassId>,
+    /// The classes of [`SlotAnswer::untied`] and the last one counted.
+    untied: u32,
+    last_untied: Option<ClassId>,
 }
 
 impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
@@ -231,6 +256,8 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
             bound,
             program: facts.program,
             lacking: facts.lacking,
+            first_lacking: facts.first_lacking,
+            untied: facts.untied,
         })
     }
 
@@ -288,13 +315,14 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
                 }
                 Ok(())
             }
-            Receiver::Interface(key) => {
+            Receiver::Interface(key) | Receiver::Untied(key) => {
+                let untied = matches!(receiver, Receiver::Untied(_));
                 let mut standings = std::mem::take(&mut self.standings);
                 let listed = self
                     .interfaces
                     .compare(key, &mut standings, budget)
                     .and_then(|()| {
-                        self.list_entries(Some((key, &standings)), offset, facts, budget)
+                        self.list_entries(Some((key, &standings, untied)), offset, facts, budget)
                     });
                 self.standings = standings;
                 listed
@@ -333,12 +361,13 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
         for &class in classes {
             budget.work(1)?;
             let slot = self.vmt_slot(class, offset, budget)?;
-            if let Some((code, ended)) = facts.keep(slot) {
+            if let Some((code, ended)) = facts.keep(class, slot) {
                 let target = SlotTarget {
                     code,
                     class,
                     path,
                     bounded: bounded && ended,
+                    program: facts.tie,
                 };
                 budget.push(&mut self.targets, target)?;
             }
@@ -347,10 +376,10 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
     }
 
     /// Adds what the interface tables lead to, those of the interface of
-    /// `wanted` or all of them.
+    /// `wanted`, those that may be of it or all of them.
     fn list_entries(
         &mut self,
-        wanted: Option<(InterfaceKey, &[Standing])>,
+        wanted: Option<(InterfaceKey, &[Standing], bool)>,
         offset: i32,
         facts: &mut Facts,
         budget: &mut Budget,
@@ -358,7 +387,7 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
         // Any module can implement an interface.
         let classes = self.classes;
         facts.open = classes.unseen().with(OpenCause::OtherModules);
-        if offset < 0 || offset % 4 != 0 {
+        if !is_interface_slot(offset) {
             return Ok(());
         }
         if self.interfaces.has_unread() {
@@ -367,7 +396,9 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
         for held in self.interfaces.entries() {
             budget.work(1)?;
             let standing = match wanted {
-                Some((key, standings)) => self.interfaces.standing(held, key, standings, budget)?,
+                Some((key, standings, _)) => {
+                    self.interfaces.standing(held, key, standings, budget)?
+                }
                 None => Standing::Yes(ProgramSet::EMPTY),
             };
             if standing == Standing::No {
@@ -375,27 +406,34 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
             }
             let class = held.class;
             let image = classes.vmt(class).image;
-            let slot = match held.methods {
-                Some(methods) => {
-                    let table = Table {
-                        image,
-                        start: methods.start,
-                        end: methods.end,
-                    };
-                    self.slot(table, offset, budget)?
-                }
-                None => {
-                    facts.open = facts.open.with(OpenCause::MethodTableMissing);
-                    Slot::Absent
-                }
-            };
-            let Standing::Yes(program) = standing else {
-                if held.methods.is_none() || slot != Slot::Absent {
+            let Some(methods) = held.methods else {
+                facts.open = facts.open.with(OpenCause::MethodTableMissing);
+                if standing == Standing::Unknown {
                     facts.open = facts.open.with(OpenCause::UnknownInterface);
                 }
                 continue;
             };
-            let Some(((stub, bounded), methods)) = facts.keep(slot).zip(held.methods) else {
+            let table = Table {
+                image,
+                start: methods.start,
+                end: methods.end,
+            };
+            let slot = self.slot(table, offset, budget)?;
+            let untied = matches!(wanted, Some((.., true)));
+            let program = match standing {
+                Standing::Yes(program) if !untied => program,
+                Standing::Unknown if slot != Slot::Absent => {
+                    facts.open = facts.open.with(OpenCause::UnknownInterface);
+                    let last = facts.last_untied.replace(class);
+                    facts.untied += u32::from(last != Some(class));
+                    if !untied {
+                        continue;
+                    }
+                    ProgramSet::EMPTY
+                }
+                _ => continue,
+            };
+            let Some((stub, bounded)) = facts.keep(class, slot) else {
                 continue;
             };
             facts.program = facts.program.union(program);
@@ -408,6 +446,7 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
                         entry,
                         slot,
                     };
+                    facts.tie = program;
                     self.list_below(class, slot, path, bounded, facts, budget)?;
                     continue;
                 }
@@ -419,6 +458,7 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
                 class,
                 path,
                 bounded,
+                program,
             };
             budget.push(&mut self.targets, target)?;
         }
@@ -531,10 +571,10 @@ fn forget_relocated(
     // between two ends.
     let mut between = 0..0;
     let search = search_work(stops.len());
-    Relocations::scan_highlow(view, budget, |budget, rva| {
+    Relocations::scan_highlow(view, budget, |budget, patched| {
         budget.work(1)?;
         crate::look();
-        let va = view.image_base().0 + u64::from(rva.0);
+        let va = patched.va().0;
         if between.contains(&va) {
             return Ok(());
         }
@@ -597,12 +637,13 @@ fn forget_shorter(
 }
 
 impl Facts {
-    /// The code of `slot` and whether its table has a known end. What the
-    /// slot does not say opens the list.
-    fn keep(&mut self, slot: Slot) -> Option<(Va, bool)> {
+    /// The code of `slot`, of a table of `class`, and whether the table has a
+    /// known end. What the slot does not say opens the list.
+    fn keep(&mut self, class: ClassId, slot: Slot) -> Option<(Va, bool)> {
         let (bounded, code) = match slot {
             Slot::Absent => {
                 self.lacking += 1;
+                self.first_lacking.get_or_insert(class);
                 return None;
             }
             Slot::Code { va, bounded } => (bounded, Some(va)),

@@ -11,7 +11,7 @@ use super::*;
 use crate::code_index::CodeIndex;
 use crate::symbols::ImportTable;
 use crate::x86::Decoder;
-use crate::{Budget, Error, PeView};
+use crate::{Budget, Error, Limits, PeView};
 
 /// Total CFG work and memory ceilings. These are children of the session
 /// [`Budget`], never independent global limits.
@@ -65,7 +65,7 @@ impl Default for CfgLimits {
 
 /// The quota that stopped an operation. Parent budget exhaustion is kept
 /// apart from the CFG's own quotas.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CfgResource {
     /// CFG work for the whole session (`CfgLimits::session_work`).
     SessionWork,
@@ -94,8 +94,27 @@ pub enum CfgResource {
     /// Nesting of exception frames in one flow (`MAX_FRAME_DEPTH`).
     ExceptionDepth,
     /// Work or state memory of the local dataflow of one flow, whose ceilings
-    /// derive from the size of the flow (`crate::dataflow`).
+    /// derive from the size of the flow (`crate::dataflow`), or the places that
+    /// the summary of a callee holds (`crate::dataflow::MOST_LEFT`).
     Dataflow,
+    /// How far the search for the bound of one jump table goes, in the
+    /// instructions of its chain (`MAX_BOUND_CHAIN`) and in what the paths into
+    /// its jump may take.
+    BoundSearch,
+    /// Entries of one jump table (`MAX_TABLE_ENTRIES`).
+    TableEntries,
+    /// Rounds that restore the instructions of a flow that an overlap rejected
+    /// (`MAX_REPAIR_ROUNDS`).
+    OverlapRepairs,
+    /// Instructions of one basic block (`MAX_BLOCK_INSTRUCTIONS`). A longer one is
+    /// split.
+    BlockInstructions,
+    /// Entries of the `on` table of one exception frame (`MAX_ON_ENTRIES`).
+    OnEntries,
+    /// How far the search for what an address or a value comes from goes, when a function may write it
+    /// over the class of an object (the constants of `crate::dataflow::defs::close::reached`), or how many
+    /// bytes of a write of a routine called are told (`crate::dataflow::may::Extent`).
+    AddressSearch,
 }
 
 /// How a quota behaves once it refused a charge, by how its budget counts
@@ -109,8 +128,8 @@ pub enum QuotaKind {
     Cumulative,
     /// The count starts again with each flow or analysis. The work, the
     /// instructions, blocks, edges, span, bytes, recovery rounds and frame
-    /// depth of one flow, the ceilings of its dataflow, and the flows of one
-    /// batch of the locator.
+    /// depth of one flow, the ceilings of its dataflow and of its tables, and
+    /// the flows of one batch of the locator.
     PerOperation,
     /// Live memory, which comes back when a construction ends or a flow
     /// leaves the cache. The temporary, retained and total live bytes.
@@ -133,7 +152,13 @@ impl CfgResource {
             | Self::SingleFlow
             | Self::RecoveryRounds
             | Self::ExceptionDepth
-            | Self::Dataflow => QuotaKind::PerOperation,
+            | Self::Dataflow
+            | Self::BoundSearch
+            | Self::TableEntries
+            | Self::OverlapRepairs
+            | Self::BlockInstructions
+            | Self::OnEntries
+            | Self::AddressSearch => QuotaKind::PerOperation,
         }
     }
 }
@@ -314,6 +339,7 @@ pub enum FaultSite {
     CacheAdminRefused,
     CacheEvict,
     CacheScratch,
+    CacheRefusal,
     CacheDropped,
     LeaseDropped,
     TransferTempToRetained,
@@ -349,6 +375,7 @@ impl FaultSite {
             Self::CacheAdminRefused => "cache-admin-refused",
             Self::CacheEvict => "cache-evict",
             Self::CacheScratch => "cache-scratch",
+            Self::CacheRefusal => "cache-refusal",
             Self::CacheDropped => "cache-dropped",
             Self::LeaseDropped => "lease-dropped",
             Self::TransferTempToRetained => "transfer-temp-to-retained",
@@ -949,7 +976,8 @@ impl<'a> CfgBudget<'a> {
     /// Lends the relocation index of `image`, building it once per image as
     /// session memory. An index of another image is released first. Its
     /// memory is reserved from the directory size before the scan, and the
-    /// excess is released once the real size is known.
+    /// excess is released once the real size is known. The scan may run
+    /// before `finish`, so it spends at most what is left above its reserve.
     pub(crate) fn take_relocations(
         &mut self,
         image: &PeView<'_>,
@@ -964,27 +992,51 @@ impl<'a> CfgBudget<'a> {
         }
         let bound = RelocationIndex::reserve_bound(image);
         self.reserve_bytes(bound, Pool::Session)?;
-        let before = self.parent.used().work;
-        let built = RelocationIndex::build(image, self.parent);
-        let observed = self.observe_decoder_work(before, WorkKind::SessionIndex);
+        let (work, refusal) = self.work_above_reserve();
+        // The scan charges nothing but work.
+        let mut allowance = Budget::new(Limits {
+            file_bytes: 0,
+            read_bytes: 0,
+            memory_bytes: 0,
+            work,
+        });
+        let built = RelocationIndex::build(image, &mut allowance);
+        let charged = self.charge_work(allowance.used().work, WorkKind::SessionIndex);
         let index = match built {
             Ok(index) => index,
             Err(error) => {
                 self.release_session(bound, FaultSite::RelocationsBuildFailed);
-                return Err(CfgStop::Resource(parent_resource(&error)));
+                return Err(match error {
+                    Error::Limit("work") => CfgStop::Resource(refusal),
+                    error => CfgStop::Budget(error),
+                });
             }
         };
         self.release_session(
             bound.saturating_sub(index.bytes()),
             FaultSite::RelocationsExcess,
         );
-        if let Err(stop) = observed {
+        if let Err(stop) = charged {
             let bytes = index.bytes();
             drop(index);
             self.release_session(bytes, FaultSite::RelocationsObserved);
             return Err(stop);
         }
         Ok(index)
+    }
+
+    /// Session work that can be spent now without taking the finish reserve,
+    /// and the quota that refuses more than that.
+    fn work_above_reserve(&self) -> (u64, CfgResource) {
+        let shared = self.shared.borrow();
+        let session = self.limits.session_work.saturating_sub(shared.session_work);
+        let parent = self.parent.remaining_work();
+        let (left, refusal) = if session <= parent {
+            (session, CfgResource::SessionWork)
+        } else {
+            (parent, CfgResource::ParentWork)
+        };
+        (left.saturating_sub(shared.reserved_work), refusal)
     }
 
     pub(crate) fn return_relocations(&mut self, index: RelocationIndex) {
@@ -1025,6 +1077,22 @@ impl<'a> CfgBudget<'a> {
         AccountingMonitor {
             shared: Rc::clone(&self.shared),
         }
+    }
+
+    /// Refuses `units` of construction that the quotas cannot pay, without charging them. Before
+    /// `finish` they stay above its reserve, and in `finish` they are part of what it holds.
+    pub(crate) fn cover_construction(&self, units: u64) -> Result<(), CfgStop> {
+        let shared = self.shared.borrow();
+        let reserve = if shared.finishing {
+            0
+        } else {
+            shared.reserved_work
+        };
+        self.check_work(&shared, units, WorkKind::Construction, reserve)?;
+        if self.parent.remaining_work() < units.saturating_add(reserve) {
+            return Err(CfgStop::Resource(CfgResource::ParentWork));
+        }
+        Ok(())
     }
 
     /// Charges construction work before `finish`, keeping the finish reserve
@@ -1144,6 +1212,8 @@ impl<'a> CfgBudget<'a> {
             WorkKind::Dataflow => shared.stats.dataflow_work += units,
             WorkKind::Construction => shared.stats.construction_work += units,
         }
+        #[cfg(test)]
+        self.assert_reserve_kept(&shared);
         if shared.session_work > self.limits.session_work {
             return Err(CfgStop::Resource(CfgResource::SessionWork));
         }
@@ -1154,6 +1224,19 @@ impl<'a> CfgBudget<'a> {
             return Err(CfgStop::Resource(CfgResource::Redecode));
         }
         Ok(())
+    }
+
+    /// Checks that work charged before `finish` left its reserve whole.
+    #[cfg(test)]
+    fn assert_reserve_kept(&self, shared: &Shared) {
+        let left = (self.limits.session_work.saturating_sub(shared.session_work))
+            .min(self.limits.flow_work.saturating_sub(shared.flow_work))
+            .min(self.parent.remaining_work());
+        assert!(
+            shared.finishing || shared.reserved_work <= left || std::thread::panicking(),
+            "a charge before finish left {left} units for a reserve of {}",
+            shared.reserved_work
+        );
     }
 
     /// Reserves temporary memory. During `finish`, the bytes held for it
@@ -1421,8 +1504,9 @@ impl<'a> CfgBudget<'a> {
         options: FlowOptions,
         kind: BuildKind,
     ) -> Result<FlowLease, CfgError> {
-        let flow =
-            build::build_flow_accounted(image, index, imports, start, options, self, kind, None)?;
+        let flow = build::build_flow_accounted(
+            image, index, imports, start, options, self, kind, None, None,
+        )?;
         Ok(FlowLease::new(flow, Rc::clone(&self.shared)))
     }
 }
