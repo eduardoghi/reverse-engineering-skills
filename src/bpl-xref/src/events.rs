@@ -35,6 +35,9 @@ pub struct EventReport {
     pub skipped_targets: u64,
     pub ambiguous: u64,
     pub uncertain: u64,
+    /// Classes that [`ClassIndex`] does not read, one of which may be that of
+    /// a form.
+    pub unread_classes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -414,6 +417,10 @@ impl<'a> EventResolver<'a> {
         for class in self.index.find(owner, budget)? {
             budget.work(1)?;
             budget.push(&mut vmts, class.vmt)?;
+        }
+        if !owner.is_ascii() {
+            // The name is in another encoding here, so any of them may be it.
+            self.report.unread_classes = self.index.unread(&[], budget)?;
         }
         let vmts = share(vmts, budget)?;
         keep_for_owner(&mut self.vmts_cache, owner, Rc::clone(&vmts), budget)?;

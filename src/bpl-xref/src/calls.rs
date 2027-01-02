@@ -35,7 +35,7 @@ use crate::sites::{DirectSite, parent_exhaustion, scan_direct_sites};
 use crate::strings::{export_names_by_rva, repr_with_budget};
 use crate::symbols::{ExportTarget, TableIssue, TableState};
 use crate::xref::ReferenceSource;
-use crate::{Budget, Error, PeView, Va};
+use crate::{Budget, Error, FileTables, PeView, Va};
 
 /// Options of [`run_calls`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,9 +68,12 @@ pub struct CallsReport {
 
 #[derive(Debug)]
 pub enum CallsError {
-    /// An argument is neither a hex address nor an export name. The text is
-    /// the argument as Python `repr` writes it.
-    Unknown(String),
+    /// `argument`, as Python `repr` writes it, is neither a hex address nor
+    /// one of the export names in `tables`.
+    Unknown {
+        argument: String,
+        tables: Box<FileTables>,
+    },
     Error(Error),
     /// A flow query failed for a reason other than a quota.
     Flow(CfgError),
@@ -231,7 +234,12 @@ pub fn run_calls<W: Write>(
                 };
                 match rva {
                     Some(rva) => Target::Address(Va(image.image_base().0 + u64::from(rva.0))),
-                    None => return Err(CallsError::Unknown(repr_with_budget(arg, budget)?)),
+                    None => {
+                        return Err(CallsError::Unknown {
+                            argument: repr_with_budget(arg, budget)?,
+                            tables: Box::new(analysis.tables_read()),
+                        });
+                    }
                 }
             }
         };

@@ -144,6 +144,14 @@ fn walk(
         };
         let page = Rva(block.virtual_address.get(LE));
         let size = block.size_of_block.get(LE) as usize;
+        if page.0 == 0 && size == 0 {
+            // The terminator, which only zeros can follow.
+            budget.work(remaining.len() as u64)?;
+            if remaining.iter().any(|&byte| byte != 0) {
+                status.damage(TableIssue::RelocationBlock);
+            }
+            break;
+        }
         if size < 8 || !size.is_multiple_of(4) || size > remaining.len() {
             status.damage(TableIssue::RelocationBlock);
             break;
@@ -351,6 +359,56 @@ mod tests {
             );
             assert!(refused.is_err());
             assert_eq!(looked, empty.2);
+        }
+    }
+
+    /// The look at the zeros after a terminator costs one unit for each.
+    #[test]
+    fn the_zeros_of_a_terminator_are_paid_for() {
+        let paid = |zeros: u32| {
+            let mut data = image(3, &[]);
+            let size = 0x98 + 96 + 5 * 8 + 4;
+            data[size..size + 4].copy_from_slice(&zeros.to_le_bytes());
+            let (scanned, work, _) = scan(&data, Limits::default());
+            assert_eq!(scanned.unwrap().1.state(), TableState::Complete);
+            work
+        };
+        assert_eq!(paid(512) - paid(256), 256);
+    }
+
+    /// A block without a page and a size ends the table, alone or after others,
+    /// when only zeros follow it.
+    #[test]
+    fn a_terminator_ends_the_table() {
+        let one = (page(1), vec![highlow(0), 0]);
+        for (blocks, kept) in [(vec![], 0), (vec![one], 1)] {
+            let whole = image(3, &blocks);
+            let size = 0x98 + 96 + 5 * 8 + 4;
+            let end = u32::from_le_bytes(whole[size..size + 4].try_into().unwrap());
+            for zeros in [8u32, 12, 64] {
+                let mut data = whole.clone();
+                data[size..size + 4].copy_from_slice(&(end + zeros).to_le_bytes());
+                let (scanned, work, _) = scan(&data, Limits::default());
+                let (entries, status) = scanned.unwrap();
+                assert_eq!((entries, status.state()), (kept, TableState::Complete));
+                assert_eq!(status.issues().count(), 0);
+                // One unit short of the zeros, none is read.
+                let short = Limits {
+                    work: work - 1,
+                    ..Limits::default()
+                };
+                assert!(scan(&data, short).0.is_err());
+                // The last byte is not of a terminator.
+                data[HEADERS + (end + zeros) as usize - 1] = 1;
+                let (entries, status) = scan(&data, Limits::default()).0.unwrap();
+                let state = match kept {
+                    0 => TableState::Invalid,
+                    _ => TableState::Partial,
+                };
+                assert_eq!((entries, status.state()), (kept, state), "{zeros}");
+                let issues: Vec<_> = status.issues().collect();
+                assert_eq!(issues, [(TableIssue::RelocationBlock, 1)]);
+            }
         }
     }
 

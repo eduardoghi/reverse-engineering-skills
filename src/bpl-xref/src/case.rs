@@ -298,6 +298,10 @@ pub struct CaseReport {
     /// left the check of its reading unmade, and the quota of the first.
     pub unchecked: u64,
     pub unchecked_cause: Option<Exhaustion>,
+    /// Distinct sites whose table was refused in a flow that a limit cut
+    /// short, so the refusal is not proven, with the first of them.
+    pub cut_short: u64,
+    pub cut_short_at: Option<(Va, Exhaustion)>,
 }
 
 /// The maps of `sites`, in their order. The claims of the distinct sites
@@ -430,10 +434,21 @@ pub fn case_maps(
     })?;
     answered.map_err(AnalysisError::Flow)?;
     let mut not_analyzed = 0;
+    let mut cut_short = 0;
+    let mut cut_short_at = None;
     for (&at, outcome) in order.iter().zip(&distinct) {
-        if let Some(CaseOutcome::NotAnalyzed(cause)) = *outcome {
-            not_analyzed += 1;
-            stopped_at.get_or_insert((sites[at], cause));
+        match outcome {
+            Some(CaseOutcome::NotAnalyzed(cause)) => {
+                not_analyzed += 1;
+                stopped_at.get_or_insert((sites[at], *cause));
+            }
+            Some(CaseOutcome::Refused { weakness, .. }) => {
+                if let Some(cause) = weakness.and_then(|weakness| weakness.limit()) {
+                    cut_short += 1;
+                    cut_short_at.get_or_insert((sites[at], cause));
+                }
+            }
+            _ => {}
         }
     }
     let mut outcomes = Vec::new();
@@ -471,6 +486,8 @@ pub fn case_maps(
         stopped_at,
         unchecked: unchecked.map_or(0, |(count, _)| count),
         unchecked_cause: unchecked.map(|(_, cause)| cause),
+        cut_short,
+        cut_short_at,
     })
 }
 

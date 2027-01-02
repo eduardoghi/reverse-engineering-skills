@@ -364,6 +364,16 @@ pub enum ReferenceSummary {
     Unpaid { references: u64 },
 }
 
+impl ReferenceSummary {
+    /// Whether a quota left a reference out or without its claims.
+    pub fn incomplete(&self) -> bool {
+        match self {
+            Self::Attributed(work) => work.incomplete(),
+            Self::Unpaid { .. } => true,
+        }
+    }
+}
+
 impl fmt::Display for ReferenceSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let work = match self {

@@ -1225,6 +1225,40 @@ fn operand_sites_need_an_exact_field_that_encodes_the_target() {
 }
 
 #[test]
+fn a_weakness_that_comes_from_a_quota_or_a_limit_names_it() {
+    let partial = |reason| Weakness::Partial {
+        status: FlowStatus::Partial(reason),
+    };
+    for (weakness, limit) in [
+        (Weakness::Greedy, Some(CfgResource::FlowWork)),
+        (
+            partial(PartialReason::Resource(CfgResource::Redecode)),
+            Some(CfgResource::Redecode),
+        ),
+        (
+            partial(PartialReason::Resource(CfgResource::Instructions)),
+            Some(CfgResource::Instructions),
+        ),
+        (
+            partial(PartialReason::CacheThrash),
+            Some(CfgResource::RetainedMemory),
+        ),
+        (partial(PartialReason::InvalidInstruction), None),
+        (partial(PartialReason::StructuralConflict), None),
+        (partial(PartialReason::UnresolvedTarget), None),
+        (Weakness::OpenPath { edge: None }, None),
+        (
+            Weakness::Unreliable {
+                status: FlowStatus::Complete,
+            },
+            None,
+        ),
+    ] {
+        assert_eq!(weakness.limit(), limit.map(Exhaustion::Cfg), "{weakness:?}");
+    }
+}
+
+#[test]
 fn a_flow_that_a_budget_weakened_marks_the_claim_and_a_structural_limit_does_not() {
     let winner = exact(0x40_1008, WEAK, START);
     let flow_work = Some(Exhaustion::Cfg(CfgResource::FlowWork));

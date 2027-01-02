@@ -239,6 +239,16 @@ fn table(notices: &mut String, name: &str, state: TableState, issues: &[(TableIs
         for (issue, count) in issues {
             let _ = writeln!(notices, "{name} {} ({count})", issue.as_str());
         }
+        missing(notices, true);
+    }
+}
+
+/// The line of a run that the command line ends with status 2.
+const MISSING: &str = "a part of the answer is missing\n";
+
+fn missing(notices: &mut String, part: bool) {
+    if part {
+        notices.push_str(MISSING);
     }
 }
 
@@ -341,6 +351,7 @@ fn answer(
             table(notices, "exports", report.exports, &report.export_issues);
             if let Some(summary) = &report.references {
                 let _ = writeln!(notices, "{summary}");
+                missing(notices, summary.incomplete());
             }
         }
         Command::Calls => {
@@ -357,8 +368,9 @@ fn answer(
                     if matches!(enumeration, Enumeration::Interrupted { .. }) {
                         notices.push_str("incomplete\n");
                     }
+                    missing(notices, report.summary.incomplete());
                 }
-                Err(CallsError::Unknown(_)) => notices.push_str("unknown target\n"),
+                Err(CallsError::Unknown { .. }) => notices.push_str("unknown target\n"),
                 Err(CallsError::Error(error)) => return Err(error.to_string()),
                 Err(CallsError::Flow(error)) => return Err(format!("flow {error:?}")),
             }
@@ -473,11 +485,13 @@ fn answer(
             if report.not_analyzed > 0 {
                 let _ = writeln!(notices, "{} not analyzed", report.not_analyzed);
             }
+            let parts = report.not_analyzed + report.unchecked + report.cut_short;
+            missing(notices, parts > 0);
         }
         Command::Fingerprint => {
             let functions = args.exports.clone();
             match fingerprint::run(out, &image, &functions, 3, budget) {
-                Ok(()) => {}
+                Ok(report) => missing(notices, report.first.is_some()),
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -522,7 +536,8 @@ fn broken(run: &Run) -> Vec<String> {
     faults
 }
 
-/// Whether a smaller budget gave another answer with no more warnings. Each
+/// Whether a smaller budget gave another answer with no more warnings, or one
+/// that the command line would not end with status 2. Each
 /// answer of `values` says by itself whether a quota left it incomplete, so it
 /// is not compared.
 fn silent(command: Command, full: &Run, less: &Run) -> bool {
@@ -530,7 +545,7 @@ fn silent(command: Command, full: &Run, less: &Run) -> bool {
         && full.answered
         && less.answered
         && full.output != less.output
-        && warnings(less) <= warnings(full)
+        && (warnings(less) <= warnings(full) || !less.notices.contains(MISSING))
 }
 
 /// What the runs of one command over one image break.
@@ -669,6 +684,17 @@ fn the_command_line_writes_no_control_character_and_keeps_its_status() {
         let status = done.status.code();
         if !matches!(status, Some(0..=2)) {
             faults.push(format!("{label}: status {status:?}"));
+        }
+        let told = String::from_utf8_lossy(&done.stderr);
+        if status == Some(2) && told.is_empty() {
+            faults.push(format!("{label}: status 2 without a reason"));
+        }
+        if status != Some(2)
+            && ["limit exceeded", "(budget ", "(quota "]
+                .iter()
+                .any(|cut| told.contains(cut))
+        {
+            faults.push(format!("{label}: status {status:?} after a quota"));
         }
         for (stream, text) in [("stdout", &done.stdout), ("stderr", &done.stderr)] {
             // The fields of `strings` have tabs between them.

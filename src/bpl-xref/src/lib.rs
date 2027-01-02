@@ -72,9 +72,9 @@ pub use code_index::{
 };
 pub use commands::{
     CommandError, CommandReport, DfmCommandError, DfmOptions, DfmReport, EnumCommandError,
-    EnumReport, FlagsReport, ReferenceSummary, TableSummary, VmtCommandError, VmtOptions,
-    VmtReport, run_dfm as dfm_command, run_enum as enum_command, run_flags as flags_command,
-    run_str as str_command, run_vmt as vmt_command,
+    EnumReport, FileTables, FlagsReport, ReferenceSummary, TableSummary, VmtCommandError,
+    VmtOptions, VmtReport, run_dfm as dfm_command, run_enum as enum_command,
+    run_flags as flags_command, run_str as str_command, run_vmt as vmt_command,
 };
 pub use events::{DfmEvent, EventReport};
 pub use image::{AddressRegion, CodeClass, ImageBytes, ImageId, PeKind, PeView, Section};
@@ -118,6 +118,14 @@ impl fmt::Display for Error {
             Self::Overflow(where_) => write!(f, "PE arithmetic overflow ({where_})"),
             Self::Malformed(reason) => write!(f, "invalid PE ({reason})"),
         }
+    }
+}
+
+impl Error {
+    /// Whether a quota or a limit ended the work, so a larger one or a smaller
+    /// question may have the answer. The other errors are of the file.
+    pub fn is_limit(&self) -> bool {
+        matches!(self, Self::Limit(_) | Self::Allocation)
     }
 }
 

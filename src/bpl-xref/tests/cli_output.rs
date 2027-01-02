@@ -21,6 +21,15 @@ use std::sync::Mutex;
 mod locate_images;
 use locate_images::*;
 
+#[path = "support/class_images.rs"]
+mod class_images;
+
+#[path = "support/probe_image.rs"]
+mod probe_image;
+
+#[path = "cli_output/status.rs"]
+mod status;
+
 const CLOSED_PIPE: i32 = 141;
 
 /// One command of every name, each with an answer on stdout for [`image`].

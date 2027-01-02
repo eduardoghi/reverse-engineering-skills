@@ -689,11 +689,11 @@ fn enumerations_and_class_qualified_names() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let queries = [
-        Some(b"tcolorish".to_vec()),
-        Some(b"TWarm".to_vec()),
-        Some(b"towner.tkind".to_vec()),
-        Some(b"TKind".to_vec()),
-        Some(b"Missing".to_vec()),
+        b"tcolorish".to_vec(),
+        b"TWarm".to_vec(),
+        b"towner.tkind".to_vec(),
+        b"TKind".to_vec(),
+        b"Missing".to_vec(),
     ];
     let scan = bpl_xref::enumerated_types(&view, &imports, &queries, &mut budget).unwrap();
     let found = &scan.types;
@@ -712,6 +712,64 @@ fn enumerations_and_class_qualified_names() {
     assert!(found[4].is_empty());
 }
 
+/// Bytes that look like a type but whose name has other characters than
+/// letters are data, also when a query is equal to them.
+#[test]
+fn a_name_outside_ascii_that_is_no_name_does_not_count() {
+    for (name, unread) in [("TÉtat", 1), ("T\u{20ac}tat", 0), ("\u{20ac}", 0)] {
+        let mut text = Section::default();
+        text.put(&[3]);
+        text.short_string(name);
+        text.put(&[1]);
+        text.u32(0);
+        text.u32(2);
+        text.put(&[0; 16]);
+        let data = image(&text.body, &[], &[]);
+        let (view, mut budget) = parse(&data);
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let queries = [name.as_bytes().to_vec()];
+        let scan = bpl_xref::enumerated_types(&view, &imports, &queries, &mut budget).unwrap();
+        assert!(scan.types[0].is_empty());
+        assert_eq!(scan.unread, unread, "{name}");
+    }
+}
+
+/// Many bytes look like a type with letters outside ASCII. Only the numbers after
+/// the name of one are read, however long it is, and the letters only when those
+/// numbers are of a type.
+#[test]
+fn a_name_outside_ascii_costs_more_only_in_what_looks_like_a_type() {
+    const COUNT: usize = 500;
+    let work = |letters: &str, length: usize, kind: u8| {
+        let mut text = Section::default();
+        for _ in 0..COUNT {
+            text.put(&[3, length as u8]);
+            text.put(letters.repeat(length / letters.len()).as_bytes());
+            text.put(&[kind]);
+            text.u32(0);
+            text.u32(1);
+            text.u32(0);
+        }
+        let data = image(&text.body, &[], &[]);
+        let (view, mut budget) = parse(&data);
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let before = budget.used().work;
+        let query = [b"Missing".to_vec()];
+        bpl_xref::enumerated_types(&view, &imports, &query, &mut budget).unwrap();
+        (budget.used().work - before) as usize
+    };
+    for length in [8, 80, 240] {
+        // A name that ASCII letters cannot make either.
+        let none = work("!!", length, 9);
+        assert_eq!(work("é", length, 9) - none, 13 * COUNT);
+        let read = work("é", length, 1) - none;
+        assert!(
+            read > 13 * COUNT && read <= COUNT * (4 * length + 40),
+            "{length} {read}"
+        );
+    }
+}
+
 #[test]
 fn enum_scan_charges_the_file_and_fails_under_a_tight_budget() {
     let mut text = Section::default();
@@ -723,8 +781,8 @@ fn enum_scan_charges_the_file_and_fails_under_a_tight_budget() {
         ..Limits::default()
     });
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
-    let error = bpl_xref::enumerated_types(&view, &imports, &[Some(b"T".to_vec())], &mut budget)
-        .unwrap_err();
+    let error =
+        bpl_xref::enumerated_types(&view, &imports, &[b"T".to_vec()], &mut budget).unwrap_err();
     assert!(matches!(error, bpl_xref::Error::Limit("work")));
 }
 
@@ -771,6 +829,41 @@ fn vmt_command_lists_names_and_details() {
         String::from_utf8(out).unwrap(),
         format!("0x{code:08x} TBase.Run\n")
     );
+}
+
+/// A file with a copy of its types at its end has each one twice. The look for
+/// the ones of the copy grows with the file, and not with the pairs of types.
+#[test]
+fn the_types_of_a_copy_after_the_image_cost_as_much_as_their_bytes() {
+    let work = |count: usize, copied: usize| {
+        let mut text = Section::default();
+        for at in 0..count {
+            text.put(&[3]);
+            text.short_string("TKind");
+            text.put(&[1]);
+            text.u32(0);
+            text.u32(0);
+            text.u32(0);
+            text.short_string(&format!("kValue{at:05}"));
+        }
+        let mut data = image(&text.body, &[], &[]);
+        assert_eq!(text.body.len(), 32 * count);
+        data.extend_from_slice(&text.body[..32 * copied]);
+        let (view, mut budget) = parse(&data);
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let before = budget.used().work;
+        let query = [b"TKind".to_vec()];
+        let scan = bpl_xref::enumerated_types(&view, &imports, &query, &mut budget).unwrap();
+        assert_eq!((scan.types[0].len(), scan.unmapped), (count, 0));
+        budget.used().work - before
+    };
+    let (once, twice) = (work(1_000, 1_000), work(2_000, 2_000));
+    // Twice the types are less than twice the file, and a tenth is to spare.
+    assert!(10 * twice <= 21 * once, "{once} {twice}");
+    // One type of the copy has each one of the image read, once for its hash
+    // and once more for the one that is equal to it.
+    let read = |count: usize| work(count, 1) - work(count, 0);
+    assert_eq!(read(2_000) - read(1_000), 1_000 * 2 * (32 + 1));
 }
 
 #[test]
@@ -901,8 +994,7 @@ fn an_offset_with_two_rvas_is_reported_as_ambiguous() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let scan =
-        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TAmbig".to_vec())], &mut budget)
-            .unwrap();
+        bpl_xref::enumerated_types(&view, &imports, &[b"TAmbig".to_vec()], &mut budget).unwrap();
     assert_eq!(scan.ambiguous, 1);
     assert!(scan.types[0].is_empty());
 }
@@ -999,8 +1091,7 @@ fn an_enum_without_names_or_a_valid_base_is_unrecovered() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let scan =
-        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TBroken".to_vec())], &mut budget)
-            .unwrap();
+        bpl_xref::enumerated_types(&view, &imports, &[b"TBroken".to_vec()], &mut budget).unwrap();
     assert_eq!(scan.unrecovered, 1);
     assert!(matches!(
         scan.types[0][0].values,
@@ -1162,8 +1253,7 @@ fn a_subrange_outside_its_base_is_not_confirmed() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let scan =
-        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TBadRange".to_vec())], &mut budget)
-            .unwrap();
+        bpl_xref::enumerated_types(&view, &imports, &[b"TBadRange".to_vec()], &mut budget).unwrap();
     assert_eq!(scan.unrecovered, 1);
     assert!(matches!(
         scan.types[0][0].values,
@@ -1189,7 +1279,7 @@ fn an_imported_enum_base_is_external_and_not_validated() {
     let scan = bpl_xref::enumerated_types(
         &view,
         &imports,
-        &[Some(b"TExternalSubrange".to_vec())],
+        &[b"TExternalSubrange".to_vec()],
         &mut budget,
     )
     .unwrap();
@@ -1254,7 +1344,7 @@ fn a_local_base_needs_valid_value_names() {
     let scan = bpl_xref::enumerated_types(
         &view,
         &imports,
-        &[Some(b"TChildOfBadNames".to_vec())],
+        &[b"TChildOfBadNames".to_vec()],
         &mut budget,
     )
     .unwrap();

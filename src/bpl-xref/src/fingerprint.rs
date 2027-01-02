@@ -36,7 +36,7 @@ use crate::sha256::Sha256;
 use crate::strings::{self, LiteralSpan};
 use crate::symbols::{ExportKind, ImportTarget};
 use crate::x86::{Instruction, Mnemonic, OperandKind};
-use crate::{Budget, Error, PeView, Rva, Va};
+use crate::{Budget, Error, FileTables, PeView, Rva, Va};
 
 /// Version of the digest, printed before it.
 pub const VERSION: &str = "v2";
@@ -112,6 +112,17 @@ impl fmt::Display for Cause {
 pub struct Partial {
     pub callee: Option<Va>,
     pub cause: Cause,
+}
+
+impl Partial {
+    /// Whether a quota or a limit left the function without a digest, and
+    /// not its code.
+    pub fn limited(&self) -> bool {
+        match self.cause {
+            Cause::Flow(weakness) => weakness.limit().is_some(),
+            Cause::Budget(_) | Cause::Limit(_) => true,
+        }
+    }
 }
 
 impl fmt::Display for Partial {
@@ -1396,8 +1407,12 @@ impl<'a> Names<'_, 'a> {
 #[derive(Debug)]
 pub enum CommandError {
     /// The argument is neither a hex address nor an export name. The lines
-    /// of the arguments before it are already written.
-    Unknown(String),
+    /// of the arguments before it are already written, and `report` counts
+    /// them.
+    Unknown {
+        name: String,
+        report: Box<Report>,
+    },
     Analysis(AnalysisError),
     Io(io::Error),
 }
@@ -1405,7 +1420,7 @@ pub enum CommandError {
 impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unknown(name) => {
+            Self::Unknown { name, .. } => {
                 let mut quoted = String::new();
                 strings::push_py_repr(&mut quoted, name);
                 write!(f, "{quoted} is neither a hex address nor an export name")
@@ -1434,6 +1449,17 @@ impl From<io::Error> for CommandError {
     }
 }
 
+/// What `fingerprint` reports besides its output.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    /// The lines written, and those without a digest because of a quota or a
+    /// limit ([`Partial::limited`]), with the first of them.
+    pub functions: u64,
+    pub not_analyzed: u64,
+    pub first: Option<(Va, Partial)>,
+    pub tables: FileTables,
+}
+
 /// The `fingerprint` command. Each of `functions`, a hex address or an
 /// exact export name, gets one line, in order, as the Python command prints
 /// it, with `v2:` before the digest.
@@ -1443,9 +1469,10 @@ pub fn run<'a, W: io::Write>(
     functions: &[String],
     depth: u32,
     budget: &mut Budget,
-) -> Result<(), CommandError> {
+) -> Result<Report, CommandError> {
     let mut analysis = Analysis::new(image, budget);
     let mut fingerprinter = Fingerprinter::new(depth);
+    let mut report = Report::default();
     for function in functions {
         let va = match python_hex(function) {
             Some(va) => Va(va),
@@ -1453,14 +1480,25 @@ pub fn run<'a, W: io::Write>(
                 Some(va) => va,
                 None => {
                     out.flush()?;
-                    return Err(CommandError::Unknown(function.clone()));
+                    report.tables = analysis.tables_read();
+                    let name = function.clone();
+                    let report = Box::new(report);
+                    return Err(CommandError::Unknown { name, report });
                 }
             },
         };
         let (result, label) = fingerprinter.query(&mut analysis, va, None)?;
         write_line(out, va, result, label)?;
+        report.functions += 1;
+        if let Fingerprint::Partial(partial) = result
+            && partial.limited()
+        {
+            report.not_analyzed += 1;
+            report.first.get_or_insert((va, partial));
+        }
     }
-    Ok(())
+    report.tables = analysis.tables_read();
+    Ok(report)
 }
 
 /// The output line of `va`.
@@ -1547,6 +1585,21 @@ fn python_hex(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_digest_that_a_quota_refused_is_apart_from_one_that_the_code_refuses() {
+        for (cause, limited) in [
+            (Cause::Budget(CfgResource::ParentWork), true),
+            (Cause::Limit("read"), true),
+            (Cause::Flow(Weakness::Greedy), true),
+            (Cause::Flow(Weakness::OpenPath { edge: None }), false),
+        ] {
+            for callee in [None, Some(Va(0x40_1000))] {
+                let partial = Partial { callee, cause };
+                assert_eq!(partial.limited(), limited, "{partial}");
+            }
+        }
+    }
 
     #[test]
     fn hex_arguments_follow_python_int_base_16() {

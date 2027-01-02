@@ -62,7 +62,7 @@ use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
 use crate::types::{self, MissingSet, ObjectReader};
-use crate::{Budget, Error, PeView, Va};
+use crate::{Budget, Error, FileTables, PeView, Va};
 
 mod flows;
 mod lists;
@@ -350,6 +350,8 @@ pub struct VcallReport {
     pub incomplete: Cut,
     /// Those with one that what was left unread could have narrowed.
     pub unread: Cut,
+    /// The tables of every image, or none when a quota ended before them.
+    pub tables: FileTables,
 }
 
 /// The distinct sites that the quotas cut something of.
@@ -780,6 +782,11 @@ fn solve<T>(
         if let Some(cause) = place.unread {
             report.unread.add(site, cause);
         }
+    }
+    for image in set.iter().flat_map(ImageSet::images) {
+        report.tables.add_exports(image.exports());
+        report.tables.add_imports(image.imports());
+        report.tables.add_relocations(image.classes());
     }
     then(report, &solved, &asked.places)
 }

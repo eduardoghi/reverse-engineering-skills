@@ -15,14 +15,14 @@ pub(crate) use self::describe::{Describer, write_detail};
 use self::describe::{Plan, Reference};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::cfg::search_work;
-use crate::dfm::{json_form, list_line, read_forms, safe_text, text_lines};
+use crate::dfm::{DfmForm, json_form, list_line, read_forms, safe_text, text_lines};
 use crate::events::EventResolver;
 use crate::rtti::{
     ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, PublishedMethod, enumerated_types,
     identifier, imported_class, method_target,
 };
 use crate::strings::{
-    CatalogLiteral, StringCatalog, all_literals, budgeted_sort, export_name,
+    CatalogLiteral, LiteralTexts, Runs, StringCatalog, all_literals, budgeted_sort, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
     safe_bytes,
 };
@@ -40,6 +40,10 @@ pub struct CommandReport {
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub exports: TableState,
     pub export_issues: Vec<(TableIssue, u64)>,
+    /// Literals left out for their length, any of which may have the text.
+    pub long_literals: u64,
+    /// The same for the PChar strings.
+    pub long_pchars: u64,
     /// Attribution of the references in code, `None` when there is none.
     pub references: Option<ReferenceSummary>,
 }
@@ -61,6 +65,9 @@ pub struct DfmOptions {
 pub struct DfmReport {
     pub resources: TableState,
     pub resource_issues: Vec<(TableIssue, u64)>,
+    /// Forms of the answer that could not be read, or of the file when the
+    /// names asked for select none.
+    pub unreadable: u64,
     pub events: Option<crate::events::EventReport>,
 }
 
@@ -86,6 +93,10 @@ impl From<std::io::Error> for DfmCommandError {
 pub struct FlagsReport {
     pub thunks: usize,
     pub strings: usize,
+    /// Literals left out for their length.
+    pub long_literals: u64,
+    /// The same for the PChar strings.
+    pub long_pchars: u64,
     pub relocations: TableState,
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub imports: TableState,
@@ -104,7 +115,7 @@ impl From<Error> for CommandError {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TableSummary {
     pub state: TableState,
     pub issues: Vec<(TableIssue, u64)>,
@@ -139,6 +150,44 @@ impl TableSummary {
         self.state = worse_state(self.state, status.state());
         Ok(())
     }
+
+    /// As [`TableSummary::merge`], without a charge. There are never more
+    /// entries than kinds of issue.
+    fn add(&mut self, state: TableState, issues: impl IntoIterator<Item = (TableIssue, u64)>) {
+        for (issue, count) in issues {
+            match self.issues.iter_mut().find(|(known, _)| *known == issue) {
+                Some((_, total)) => *total = total.saturating_add(count),
+                None => self.issues.push((issue, count)),
+            }
+        }
+        self.state = worse_state(self.state, state);
+    }
+}
+
+/// How the tables of the files of one answer were read.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FileTables {
+    pub exports: TableSummary,
+    pub imports: TableSummary,
+    pub relocations: TableSummary,
+}
+
+impl FileTables {
+    pub(crate) fn add_exports(&mut self, exports: &ExportTable<'_>) {
+        let status = exports.status();
+        self.exports.add(status.state(), status.issues());
+    }
+
+    pub(crate) fn add_imports(&mut self, imports: &ImportTable<'_>) {
+        let status = imports.status();
+        self.imports.add(status.state(), status.issues());
+    }
+
+    /// The relocations, as the search for classes read them.
+    pub(crate) fn add_relocations(&mut self, classes: &ClassIndex) {
+        let issues = classes.relocation_issues().iter().copied();
+        self.relocations.add(classes.relocation_state(), issues);
+    }
 }
 
 fn state_rank(state: TableState) -> u8 {
@@ -168,6 +217,10 @@ pub struct VmtReport {
     pub interfaces: TableSummary,
     pub ancestry: TableSummary,
     pub skipped_methods: u64,
+    /// Published methods whose name is not an identifier in ASCII.
+    pub unread_methods: u64,
+    /// Classes that the answer is about and [`ClassIndex`] does not read.
+    pub unread_classes: u64,
 }
 
 #[derive(Debug)]
@@ -188,6 +241,7 @@ pub struct EnumReport {
     pub ambiguous: u64,
     pub unmapped: u64,
     pub unrecovered: u64,
+    pub unread: u64,
 }
 
 #[derive(Debug)]
@@ -234,6 +288,8 @@ pub fn run_str<W: Write>(
             catalog.resource_issues.clone(),
             catalog.relocation_state,
             catalog.relocation_issues.clone(),
+            catalog.long_literals,
+            catalog.long_pchars,
         );
         (any_match, tables)
     };
@@ -248,7 +304,8 @@ pub fn run_str<W: Write>(
     }
     let exports = analysis.exports()?;
     let export_issues = exports.status().issues().collect::<Vec<_>>();
-    let (resources, resource_issues, relocations, relocation_issues) = tables;
+    let (resources, resource_issues, relocations, relocation_issues, long_literals, long_pchars) =
+        tables;
     Ok(CommandReport {
         matched: any_match,
         resources,
@@ -257,6 +314,8 @@ pub fn run_str<W: Write>(
         relocation_issues,
         exports: exports.status().state(),
         export_issues,
+        long_literals,
+        long_pchars,
         references: claimed.summary,
     })
 }
@@ -511,6 +570,7 @@ pub fn run_dfm<W: Write>(
         return Err(DfmCommandError::NoForms(Box::new(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            unreadable: 0,
             events: None,
         })));
     }
@@ -543,6 +603,7 @@ pub fn run_dfm<W: Write>(
             return Err(DfmCommandError::NoSelection(Box::new(DfmReport {
                 resources: report.resources,
                 resource_issues: report.resource_issues,
+                unreadable: unreadable(&report.forms),
                 events: None,
             })));
         }
@@ -574,9 +635,11 @@ pub fn run_dfm<W: Write>(
         return Ok(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            unreadable: unreadable(&report.forms),
             events: Some(resolver.report()),
         });
     };
+    let unreadable = unreadable(selected.iter().copied());
 
     if options.json {
         let mut items = Vec::new();
@@ -606,6 +669,7 @@ pub fn run_dfm<W: Write>(
         return Ok(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            unreadable,
             events: None,
         });
     }
@@ -653,6 +717,7 @@ pub fn run_dfm<W: Write>(
         return Ok(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            unreadable,
             events: Some(resolver.report()),
         });
     }
@@ -665,8 +730,14 @@ pub fn run_dfm<W: Write>(
     Ok(DfmReport {
         resources: report.resources,
         resource_issues: report.resource_issues,
+        unreadable,
         events: None,
     })
+}
+
+fn unreadable<'f, 'a: 'f>(forms: impl IntoIterator<Item = &'f DfmForm<'a>>) -> u64 {
+    let forms = forms.into_iter();
+    forms.filter(|form| form.object.is_none()).count() as u64
 }
 
 pub fn run_flags<W: Write>(
@@ -718,11 +789,15 @@ pub fn run_flags<W: Write>(
         Ok(())
     })?;
 
-    let (literals, pchars, status) = if let Some((lo, hi)) = range {
-        let (literals, pchars, status) = range_literals(image, lo, hi, budget)?;
-        (literals, pchars, status)
-    } else {
-        all_literals(image, budget)?
+    let LiteralTexts {
+        literals,
+        pchars,
+        long,
+        long_pchars,
+        relocations: status,
+    } = match range {
+        Some((lo, hi)) => range_literals(image, lo, hi, budget)?,
+        None => all_literals(image, budget)?,
     };
     let mut strings = 0usize;
     for literal in &literals {
@@ -756,6 +831,8 @@ pub fn run_flags<W: Write>(
     Ok(FlagsReport {
         thunks,
         strings,
+        long_literals: long,
+        long_pchars,
         relocations: status.state(),
         relocation_issues,
         imports: imports.status().state(),
@@ -1246,7 +1323,7 @@ fn range_literals(
     lo: u64,
     hi: u64,
     budget: &mut Budget,
-) -> CommandResult<(Vec<CatalogLiteral>, Vec<CatalogLiteral>, TableStatus)> {
+) -> CommandResult<LiteralTexts> {
     let mut targets = Vec::new();
     let status = Relocations::scan_highlow(image, budget, |budget, rva| {
         let va = Va(image.image_base().0 + u64::from(rva.0));
@@ -1267,17 +1344,27 @@ fn range_literals(
     targets.dedup();
     let mut literals = Vec::new();
     let mut pchars = Vec::new();
+    let mut long = 0;
+    let mut long_pchars = 0;
+    let mut runs = Runs::default();
     for va in targets.iter().copied() {
-        if let Some(literal) = literal_catalog_at(image, va, budget)? {
+        if let Some(literal) = literal_catalog_at(image, va, &mut long, &mut runs, budget)? {
             budget.push(&mut literals, literal)?;
         }
     }
+    let mut runs = Runs::default();
     for va in targets {
-        if let Some(pchar) = pchar_catalog_at(image, va, budget)? {
+        if let Some(pchar) = pchar_catalog_at(image, va, &mut long_pchars, &mut runs, budget)? {
             budget.push(&mut pchars, pchar)?;
         }
     }
-    Ok((literals, pchars, status))
+    Ok(LiteralTexts {
+        literals,
+        pchars,
+        long,
+        long_pchars,
+        relocations: status,
+    })
 }
 
 fn range_targets_absent(
@@ -1331,7 +1418,7 @@ fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option
     }
 }
 
-fn vmt_report(index: &ClassIndex, budget: &mut Budget) -> Result<VmtReport> {
+fn vmt_report(index: &ClassIndex, wanted: &[String], budget: &mut Budget) -> Result<VmtReport> {
     let mut issues = Vec::new();
     for &(issue, count) in index.relocation_issues() {
         budget.push(&mut issues, (issue, count))?;
@@ -1339,6 +1426,7 @@ fn vmt_report(index: &ClassIndex, budget: &mut Budget) -> Result<VmtReport> {
     let mut report = VmtReport {
         relocations: index.relocation_state(),
         relocation_issues: issues,
+        unread_classes: index.unread(wanted, budget)?,
         ..VmtReport::default()
     };
     for class in index.classes() {
@@ -1355,7 +1443,7 @@ pub fn run_vmt<W: Write>(
     budget: &mut Budget,
 ) -> std::result::Result<VmtReport, VmtCommandError> {
     let index = ClassIndex::discover(image, budget)?;
-    let mut report = vmt_report(&index, budget)?;
+    let mut report = vmt_report(&index, &options.classes, budget)?;
     if index.is_empty() {
         return Err(VmtCommandError::NoClasses(Box::new(report)));
     }
@@ -1564,6 +1652,7 @@ fn write_vmt_names<W: Write>(
         report.methods.merge(&method_table.status, budget)?;
         for method in method_table.methods {
             if !identifier(&method.name) {
+                report.unread_methods = report.unread_methods.saturating_add(1);
                 continue;
             }
             if !matches!(
@@ -1616,29 +1705,20 @@ pub fn run_enum<W: Write>(
     for name in types {
         budget.work(name.len() as u64)?;
         budget.reserve(name.len() as u64)?;
-        let mut query = Vec::with_capacity(name.len());
-        let mut possible = true;
-        for character in name.chars() {
-            match u8::try_from(u32::from(character)) {
-                Ok(byte) => query.push(byte),
-                Err(_) => {
-                    possible = false;
-                    break;
-                }
-            }
-        }
-        budget.push(&mut queries, possible.then_some(query))?;
+        budget.push(&mut queries, name.as_bytes().to_vec())?;
     }
     let EnumScan {
         types: found,
         ambiguous,
         unmapped,
         unrecovered,
+        unread,
     } = enumerated_types(image, imports, &queries, budget)?;
     let report = EnumReport {
         ambiguous,
         unmapped,
         unrecovered,
+        unread,
     };
     let mut any = false;
     for result in found {
