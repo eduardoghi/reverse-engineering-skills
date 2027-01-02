@@ -308,7 +308,9 @@ what it left running goes on. While a tool runs, nothing it starts can leave its
 For a tool written in Rust the script of `bin/` is a shell launcher, and the program follows it without a shell. It
 starts the executable of `bin\native\windows-amd64`, or the Python version when `<TOOL>_BACKEND` is `python`, such as
 `UE_SAVE_BACKEND`. When the executable of a release is missing or damaged, the tool ends with status 127, on Windows
-and on Linux, and doesn't run the Python version unless that variable asks for it. Install the plugin again.
+and on Linux, and doesn't run the Python version unless that variable asks for it. Install the plugin again. A clone
+without these programs can't run such a script with Python. Run `python src\<tool>\reference\<tool>` there, or the
+executable of `bin\native\windows-amd64` once it is built.
 
 The program takes `python.exe` and `bash.exe` from the first absolute directory of `PATH` that has one, never from the
 current directory, which can hold files under analysis. The `python.bat` of pyenv-win stands for the `python.exe` of
