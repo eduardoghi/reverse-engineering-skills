@@ -34,5 +34,6 @@ jobs:
           node-version: "24"
       - run: npm install --global @anthropic-ai/claude-code@2.1.358 @openai/codex@0.179.0
       - run: python trial/published.py ${{ matrix.part }} ${{ matrix.address }}
-      - run: pip install --only-binary=:all: -r requirements-test.txt
+      - run: |
+          pip install --only-binary=:all: -r requirements-test.txt
       - run: python trial/published.py tools ${{ matrix.address }}
