@@ -55,6 +55,51 @@ pub(super) fn opening(image: &PeView<'_>, rva: u32) -> Option<Opening> {
     })
 }
 
+/// The handler of the frame that the `mov fs:[r], esp` at `link` opens, when the bytes before it
+/// are those of an opening.
+pub(crate) fn opening_handler(image: &PeView<'_>, link: u32) -> Option<u32> {
+    [9, 13].into_iter().find_map(|offset| {
+        let form = opening(image, link.checked_sub(offset)?)?;
+        if form.link_offset != offset {
+            return None;
+        }
+        let handler = image.va_to_rva(Va(u64::from(form.handler_va)))?;
+        Some(handler.0)
+    })
+}
+
+/// Whether the bytes at `stub` jump to `@HandleFinally`, as the handler of a finally frame does.
+pub(crate) fn is_finally_stub(
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    stub: u32,
+) -> bool {
+    image
+        .tail(Rva(stub))
+        .ok()
+        .and_then(|bytes| direct_jump(bytes, stub))
+        .and_then(|target| rtl::identify(image, index, imports, target))
+        .is_some_and(|(routine, _)| routine == Routine::HandleFinally)
+}
+
+/// The body of the finally frame whose handler stub is at `handler`, which jumps to
+/// `@HandleFinally` and then back to the body.
+pub(crate) fn finally_body(
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    handler: u32,
+) -> Option<u32> {
+    if !matches!(image.tail(Rva(handler)).ok()?.first(), Some(0xe9))
+        || !is_finally_stub(image, index, imports, handler)
+    {
+        return None;
+    }
+    let after = handler.checked_add(5)?;
+    direct_jump(image.tail(Rva(after)).ok()?, after).filter(|&body| body < handler)
+}
+
 /// One recognized frame opening in a round.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct FrameRecord {
@@ -130,6 +175,11 @@ impl FrameRecord {
             .then_some((self.terminal, self.cont))
     }
 
+    /// Points of the frame in [`FramePoints`].
+    pub fn points(&self) -> usize {
+        1 + usize::from(self.terminal != 0) + self.count as usize
+    }
+
     /// The bytes of an `on` table, while the frame is active.
     pub fn table_range(&self) -> Option<(u32, u32)> {
         (self.reason.is_none() && self.table_end != 0).then_some((self.body, self.table_end))
@@ -171,7 +221,7 @@ fn bare(record: &FrameRecord) -> FrameRecord {
 }
 
 impl FrameSet {
-    fn same(&self, left: &FrameRecord, other: &Self, right: &FrameRecord) -> bool {
+    pub(super) fn same(&self, left: &FrameRecord, other: &Self, right: &FrameRecord) -> bool {
         bare(left) == bare(right)
             && self.targets(left) == other.targets(right)
             && self.entries(left) == other.entries(right)
@@ -341,12 +391,12 @@ impl<'a> Builder<'a, '_, '_> {
         &mut self,
         resolution: &Resolution,
         current: &FrameSet,
-        scan: &KeptScan,
+        scan: &mut KeptScan,
     ) -> Result<FrameSet, CfgStop> {
         if scan.frames.is_empty() {
             return Ok(FrameSet::default());
         }
-        self.recognize_frame_sites(resolution, current, &scan.frames, &scan.jumps)
+        self.recognize_frame_sites(resolution, current, &scan.frames, &mut scan.jumps)
     }
 
     fn recognize_frame_sites(
@@ -354,7 +404,7 @@ impl<'a> Builder<'a, '_, '_> {
         resolution: &Resolution,
         current: &FrameSet,
         sites: &[usize],
-        jumps: &[(u32, u32)],
+        jumps: &mut Vec<(u32, u32)>,
     ) -> Result<FrameSet, CfgStop> {
         let mut set = FrameSet::default();
         let mut relocations: Option<RelocationIndex> = None;
@@ -431,11 +481,13 @@ impl<'a> Builder<'a, '_, '_> {
 
     /// Reads the continuation of every active finally frame, once per body,
     /// since frames that share a body share its candidates. The work of each
-    /// body is charged before its candidates are read.
-    fn read_continuations(
+    /// body is charged before its candidates are read. Only this pass needs
+    /// `jumps` sorted by their targets, so it keeps the ones that go to where
+    /// the bodies are and sorts them.
+    pub(super) fn read_continuations(
         &mut self,
         resolution: &Resolution,
-        jumps: &[(u32, u32)],
+        jumps: &mut Vec<(u32, u32)>,
         set: &mut FrameSet,
     ) -> Result<(), CfgStop> {
         let count = set
@@ -458,18 +510,35 @@ impl<'a> Builder<'a, '_, '_> {
                         .then_some((record.body, position))
                 }),
         );
-        bodies.sort_unstable();
-        let mut result = Ok(());
+        let mut result = self
+            .sort_counted(&mut bodies)
+            .and_then(|()| self.budget.charge_reserved_work(jumps.len() as u64));
+        if result.is_ok() {
+            let (first, last) = (bodies[0].0, bodies[count - 1].0);
+            jumps.retain(|&(target, _)| (first..=last).contains(&target));
+            result = self.sort_counted(jumps);
+        }
         let mut start = 0;
-        while start < bodies.len() {
+        while result.is_ok() && start < bodies.len() {
             let body = bodies[start].0;
             let end = start
                 + bodies[start..]
                     .iter()
                     .take_while(|&&(other, _)| other == body)
                     .count();
-            let first = jumps.partition_point(|&(target, _)| target < body);
-            let last = jumps.partition_point(|&(target, _)| target <= body);
+            if let Err(stop) = self.budget.charge_reserved_work(search_work(jumps.len())) {
+                result = Err(stop);
+                break;
+            }
+            let first = jumps.partition_point(|&(target, _)| {
+                crate::look();
+                target < body
+            });
+            let last = first
+                + jumps[first..]
+                    .iter()
+                    .take_while(|&&(target, _)| target == body)
+                    .count();
             let work = (1 + (last - first) as u64).saturating_mul(CONTINUATION_PROBE_WORK);
             if let Err(stop) = self.budget.charge_reserved_work(work) {
                 result = Err(stop);
@@ -603,7 +672,11 @@ impl<'a> Builder<'a, '_, '_> {
         match kind {
             FrameKind::Finally => {
                 // The second stub jump leads back to the finally body.
-                let body = direct_jump(self.bytes_at(after_stub), after_stub).unwrap_or(0);
+                let back = self.bytes_at(after_stub);
+                if back.first() == Some(&0xeb) {
+                    record.flags |= FRAME_SHORT_BACK;
+                }
+                let body = direct_jump(back, after_stub).unwrap_or(0);
                 if body >= handler || body < record.link_end {
                     record.reject(UnresolvedReason::ExceptionStub);
                     return Ok(record);
@@ -870,7 +943,7 @@ impl<'a> Builder<'a, '_, '_> {
             )?;
             push_accounted(&mut set.targets, handler, self.budget, &mut self.temp_bytes)?;
         }
-        set.targets[first..].sort_unstable();
+        self.sort_counted(&mut set.targets[first..])?;
         let mut write = first;
         for read in first..set.targets.len() {
             if write == first || set.targets[read] != set.targets[write - 1] {
@@ -951,8 +1024,8 @@ impl Builder<'_, '_, '_> {
     /// recognized. An `on` table that intersects a jump table, or another `on`
     /// table with other bytes, rejects both structures. A handler or table
     /// target inside the data of an `on` table, or a handler target inside a
-    /// jump table, rejects its structure. The memory and the work are charged
-    /// before the vectors are built.
+    /// jump table, rejects its structure. The memory, the pass, the sorts and
+    /// every search are charged before they are used.
     pub(super) fn structure_conflicts(
         &mut self,
         state: &mut StructureState,
@@ -971,14 +1044,51 @@ impl Builder<'_, '_, '_> {
             + state.frames.records.len()
             + state.tables.records.len()) as u64;
         self.temp_reserve(bytes)?;
-        let targets = state.frames.targets.len() + state.tables.targets.len();
-        let work = ((ranges + targets) as u64).saturating_mul(STRUCTURE_SCAN_WORK);
-        if let Err(stop) = self.budget.charge_reserved_work(work) {
-            self.temp_release(bytes);
-            return Err(stop);
-        }
-        mark_structure_conflicts(state);
+        let result = self.find_structure_conflicts(state, on_tables, table_ranges);
         self.temp_release(bytes);
+        result
+    }
+
+    fn find_structure_conflicts(
+        &mut self,
+        state: &mut StructureState,
+        on_tables: usize,
+        table_ranges: usize,
+    ) -> Result<(), CfgStop> {
+        let handlers = state.frames.targets.len() as u64;
+        let targets = state.tables.targets.len() as u64;
+        let ranges = (on_tables + table_ranges) as u64;
+        let pass = (ranges + handlers + targets).saturating_mul(STRUCTURE_SCAN_WORK);
+        // Each `on` table and each handler target is looked for among the jump
+        // tables, and each jump table and each target among the `on` tables.
+        let among_jump = (on_tables as u64 + handlers).saturating_mul(search_work(table_ranges));
+        let among_on =
+            (table_ranges as u64 + handlers + targets).saturating_mul(search_work(on_tables));
+        let work = pass.saturating_add(among_jump).saturating_add(among_on);
+        self.budget.charge_reserved_work(work)?;
+        let mut on: Vec<(u32, u32, usize)> = Vec::with_capacity(on_tables);
+        on.extend(
+            (state.frames.records.iter().enumerate()).filter_map(|(position, record)| {
+                record
+                    .table_range()
+                    .map(|(start, end)| (start, end, position))
+            }),
+        );
+        let mut jump: Vec<(u32, u32, usize)> = Vec::with_capacity(table_ranges);
+        jump.extend(
+            (state.tables.records.iter().enumerate())
+                .filter(|(_, record)| record.reason.is_none())
+                .flat_map(|(position, record)| {
+                    record
+                        .ranges()
+                        .into_iter()
+                        .flatten()
+                        .map(move |(start, end, _)| (start, end, position))
+                }),
+        );
+        self.sort_counted(&mut on)?;
+        self.sort_counted(&mut jump)?;
+        mark_structure_conflicts(state, SortedRanges::new(on), SortedRanges::new(jump));
         Ok(())
     }
 }
@@ -990,8 +1100,8 @@ struct SortedRanges {
 }
 
 impl SortedRanges {
-    fn new(mut ranges: Vec<(u32, u32, usize)>) -> Self {
-        ranges.sort_unstable();
+    /// The ranges of `ranges`, which is sorted.
+    fn new(ranges: Vec<(u32, u32, usize)>) -> Self {
         let mut end = 0u32;
         let reach = ranges
             .iter()
@@ -1005,7 +1115,10 @@ impl SortedRanges {
 
     /// Whether some range intersects `[start, end)`.
     fn intersects(&self, start: u32, end: u32) -> bool {
-        let below = self.ranges.partition_point(|&(other, _, _)| other < end);
+        let below = self.ranges.partition_point(|&(other, _, _)| {
+            crate::look();
+            other < end
+        });
         below > 0 && self.reach[below - 1] > start
     }
 
@@ -1014,36 +1127,11 @@ impl SortedRanges {
     }
 }
 
-fn mark_structure_conflicts(state: &mut StructureState) {
+/// Rejects the structures whose data conflict, from the ranges of the `on`
+/// tables and of the jump tables.
+fn mark_structure_conflicts(state: &mut StructureState, on: SortedRanges, jump: SortedRanges) {
     let frames = &state.frames;
     let tables = &state.tables;
-    let on = SortedRanges::new(
-        frames
-            .records
-            .iter()
-            .enumerate()
-            .filter_map(|(position, record)| {
-                record
-                    .table_range()
-                    .map(|(start, end)| (start, end, position))
-            })
-            .collect(),
-    );
-    let jump = SortedRanges::new(
-        tables
-            .records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| record.reason.is_none())
-            .flat_map(|(position, record)| {
-                record
-                    .ranges()
-                    .into_iter()
-                    .flatten()
-                    .map(move |(start, end, _)| (start, end, position))
-            })
-            .collect(),
-    );
     let mut frame_conflict = vec![false; frames.records.len()];
     let mut table_conflict = vec![None; tables.records.len()];
     // Equal `on` ranges are one table shared by frames with the same stub.
@@ -1177,6 +1265,19 @@ impl FramePoints {
             .map(|&(_, role, record)| (role, record as usize))
     }
 
+    /// The points at `rva`, from `reached`, the first point that no earlier
+    /// call passed. The calls give addresses that never go back, so together
+    /// they pass each point once.
+    pub fn seek(&self, reached: &mut usize, rva: u32) -> &[(u32, PointRole, u32)] {
+        while self.points.get(*reached).is_some_and(|point| point.0 < rva) {
+            crate::look();
+            *reached += 1;
+        }
+        let rest = &self.points[*reached..];
+        let count = rest.iter().take_while(|point| point.0 == rva).count();
+        &rest[..count]
+    }
+
     pub fn has(&self, rva: u32, role: PointRole) -> bool {
         self.at(rva).any(|(found, _)| found == role)
     }
@@ -1187,18 +1288,16 @@ impl Builder<'_, '_, '_> {
     /// work are charged before the vector is built.
     pub(super) fn frame_points(&mut self) -> Result<FramePoints, CfgStop> {
         let frames = &self.structures.frames;
-        let count: usize = frames
-            .active()
-            .map(|record| 1 + usize::from(record.terminal != 0) + record.count as usize)
-            .sum();
+        let count: usize = frames.active().map(FrameRecord::points).sum();
         if count == 0 {
             return Ok(FramePoints::empty());
         }
         let active = frames.active().count();
         let bytes = (count * size_of::<(u32, PointRole, u32)>()
             + active * size_of::<(u32, u32, u32)>()) as u64;
+        // One pass lists the points and another walks them with the blocks.
         self.budget
-            .charge_work(count as u64, WorkKind::Construction)?;
+            .charge_work(2 * count as u64, WorkKind::Construction)?;
         self.temp_reserve(bytes)?;
         let frames = &self.structures.frames;
         let mut points = Vec::with_capacity(count);
@@ -1220,7 +1319,12 @@ impl Builder<'_, '_, '_> {
                 points.push((target, entry, position));
             }
         }
-        points.sort_unstable();
+        if let Err(stop) = self.sort_counted(&mut points) {
+            drop(points);
+            self.temp_release(bytes);
+            return Err(stop);
+        }
+        let frames = &self.structures.frames;
         // Records are in opening order.
         let mut spans = Vec::with_capacity(active);
         let (mut any, mut finally) = (0, 0);

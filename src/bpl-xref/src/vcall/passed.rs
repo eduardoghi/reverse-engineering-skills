@@ -1,0 +1,573 @@
+//! Of what class is what the callers of a function pass to it.
+//!
+//! A function that nothing names does not say what it receives, and the
+//! branches to it do ([`Analysis::callers`]). The type of what it receives is
+//! the join of those of the register right before each branch. A caller that
+//! only hands on what it received undeclared is asked the same way, once for
+//! each register, so callers that call one another end.
+//!
+//! The answer rests on what a closed list of callers supposes ([`CLOSED`]).
+//! When the list is open, the callers found say only what the function may
+//! receive, and [`Missing::EveryCaller`] is missing. One value without a type
+//! leaves the function without one, whatever the others are, and ends the
+//! search for it.
+
+use std::collections::BTreeMap;
+
+use super::flows::Open;
+use crate::abi::Target;
+use crate::analysis::{Analysis, AnalysisError};
+use crate::callers::{CLOSED, Caller, CallerState, EdgeKind, Param};
+use crate::cfg::search_work;
+use crate::dataflow::{Gpr, HypothesisSet};
+use crate::images::ImageVa;
+use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
+use crate::sorting::sort_by_key;
+use crate::types::{
+    Basis, Handed, Missing, ObjectReader, Passed, Through, Type, TypeAnswer, TypeEvidence, Unknown,
+};
+use crate::values::{DefinitionQuery, Point, Refusal, TraceReader, Traced};
+use crate::{Budget, Result, Va};
+
+/// Functions whose lists are read before the answers that already have a value
+/// without a type leave the search.
+const FUNCTION_LOT: usize = 8;
+
+/// Bytes charged for one function and register visited, as for the entries of
+/// the effects.
+const SEEN_ENTRY: u64 = 2 * size_of::<((Va, Param), u32)>() as u64;
+
+/// Why the name of a function does not give the interface that it receives.
+const NOT_GIVEN: &str = ", and no file given has its type by the unit and the name";
+const SEVERAL: &str = ", and the files given have more than one type of that unit and name";
+
+const UNDECLARED: TypeAnswer = TypeAnswer::unknown(Unknown::NoSignature);
+
+/// The evidence of what only a pass of its own reads ([`LAST`](super::trace::second::LAST)).
+const INTERFACE: TypeEvidence = TypeEvidence::Unknown(Unknown::Interface);
+const CREATED: TypeEvidence = TypeEvidence::Unknown(Unknown::Created);
+
+/// What one function receives in one register.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Pair {
+    function: Va,
+    param: Param,
+    /// The join of what was read so far.
+    found: TypeAnswer,
+    /// The first quota that left a part of it out.
+    stopped: Option<Exhaustion>,
+    branches: u32,
+    first: Option<Va>,
+    /// The variables that part of what was read comes from.
+    through: Option<Through>,
+    /// Whether its callers were asked for.
+    asked: bool,
+}
+
+impl Pair {
+    /// Whether a value without a type is among those that it can be. Nothing
+    /// read later changes that.
+    fn is_settled(&self) -> bool {
+        self.found.hint().is_none()
+    }
+}
+
+/// The register of a caller right before its branch to the function of a pair.
+#[derive(Clone, Copy)]
+struct Edge {
+    query: DefinitionQuery,
+    pair: u32,
+}
+
+/// `upper` is a function that hands what it received on to `lower`.
+#[derive(Clone, Copy)]
+struct Hand {
+    upper: u32,
+    lower: u32,
+}
+
+#[derive(Default)]
+struct Search {
+    pairs: Vec<Pair>,
+    seen: BTreeMap<(Va, Param), u32>,
+    hands: Vec<Hand>,
+}
+
+impl Search {
+    fn pair(&mut self, function: Va, param: Param, budget: &mut Budget) -> Result<u32> {
+        budget.work(search_work(self.seen.len()))?;
+        if let Some(&at) = self.seen.get(&(function, param)) {
+            return Ok(at);
+        }
+        let at = self.pairs.len() as u32;
+        let pair = Pair {
+            function,
+            param,
+            found: TypeAnswer::nothing(),
+            stopped: None,
+            branches: 0,
+            first: None,
+            through: None,
+            asked: false,
+        };
+        budget.push(&mut self.pairs, pair)?;
+        budget.reserve(SEEN_ENTRY)?;
+        self.seen.insert((function, param), at);
+        Ok(at)
+    }
+
+    /// Adds to `edges` the branches of `callers`, the ones found for the pair at
+    /// `at`, whose list is as `state` says.
+    fn ask(
+        &mut self,
+        at: u32,
+        state: CallerState,
+        callers: &[Caller],
+        edges: &mut Vec<Edge>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let pair = &mut self.pairs[at as usize];
+        let supposed = pair.found.under(Basis::on(CLOSED));
+        pair.found = match state {
+            CallerState::Closed => supposed,
+            CallerState::Open(_) => supposed.lacking(Missing::EveryCaller),
+            CallerState::Refused(cause) => {
+                pair.stopped = Some(cause);
+                return Ok(());
+            }
+        };
+        pair.branches = callers.len() as u32;
+        pair.first = callers.first().map(|caller| caller.site);
+        let param = pair.param;
+        budget.work(callers.len() as u64)?;
+        // The branch takes one from the register after the value was read.
+        let changed = |caller: &Caller| caller.kind == EdgeKind::Loop && param == Param::Ecx;
+        if callers.iter().any(changed) {
+            pair.found = UNDECLARED;
+        }
+        if pair.is_settled() {
+            return Ok(());
+        }
+        for caller in callers {
+            let query = DefinitionQuery {
+                function: caller.function,
+                point: Point::Before(caller.site),
+                reg: param.reg(),
+            };
+            budget.push(edges, Edge { query, pair: at })?;
+        }
+        Ok(())
+    }
+
+    /// Counts what the caller of `edge` has in the register.
+    fn read(&mut self, edge: &Edge, passes: &Passes, budget: &mut Budget) -> Result<()> {
+        let (found, through) = match passes {
+            Passes::Type(found, through) => (*found, *through),
+            Passes::Handed(Handed { found, entries }, through) => {
+                for param in entries.iter().filter_map(|&reg| Param::of(reg)) {
+                    let upper = self.pair(edge.query.function, param, budget)?;
+                    let lower = edge.pair;
+                    budget.push(&mut self.hands, Hand { upper, lower })?;
+                }
+                (*found, *through)
+            }
+            Passes::Unknown => (UNDECLARED, None),
+            Passes::Stopped(cause) => {
+                let stopped = &mut self.pairs[edge.pair as usize].stopped;
+                stopped.get_or_insert(*cause);
+                return Ok(());
+            }
+        };
+        let pair = &mut self.pairs[edge.pair as usize];
+        pair.found = pair.found.join(found);
+        pair.through = Through::join(pair.through, through);
+        Ok(())
+    }
+
+    /// Joins what each function received to what those that it hands it on to
+    /// did, until nothing changes. A function comes after the ones that it was
+    /// found by, so the last ones go first and one pass is enough when no
+    /// callers call one another.
+    fn settle(&mut self, budget: &mut Budget) -> Result<()> {
+        loop {
+            let mut changed = false;
+            budget.work(4 * self.hands.len() as u64 + 1)?;
+            for at in (0..self.hands.len()).rev() {
+                let Hand { upper, lower } = self.hands[at];
+                let from = self.pairs[upper as usize];
+                let pair = &mut self.pairs[lower as usize];
+                let joined = Pair {
+                    found: pair.found.join(from.found),
+                    stopped: pair.stopped.or(from.stopped),
+                    through: Through::join(pair.through, from.through),
+                    ..*pair
+                };
+                changed |= joined != *pair;
+                *pair = joined;
+            }
+            if !changed {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Reads what the callers of each of `wanted`, functions of the first image,
+/// pass, and keeps it in `objects`. Gives the quota that stands for the rest of
+/// the session when one ends the work, and then nothing is kept.
+pub(super) fn read(
+    analysis: &mut Analysis<'_, '_>,
+    objects: &mut ObjectReader<'_, '_, '_>,
+    wanted: &[(Va, Param)],
+) -> std::result::Result<Option<Exhaustion>, AnalysisError> {
+    let mut search = Search::default();
+    for &(function, param) in wanted {
+        let code = code(function);
+        let budget = analysis.budget();
+        if objects.passed(code, param.reg(), budget)?.is_none() {
+            let at = search.pair(function, param, budget)?;
+            search.pairs[at as usize].asked = true;
+        }
+    }
+    let mut level: Vec<u32> = Vec::new();
+    analysis.budget().allocate(&mut level, search.pairs.len())?;
+    level.extend(0..search.pairs.len() as u32);
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut callers: Vec<Caller> = Vec::new();
+    while !level.is_empty() {
+        edges.clear();
+        for &at in &level {
+            let budget = analysis.budget();
+            budget.work(1)?;
+            let Pair { function, .. } = search.pairs[at as usize];
+            callers.clear();
+            let state = analysis.copy_callers(function, &mut callers)?;
+            if let CallerState::Refused(cause) = state
+                && cause.spent()
+            {
+                return Ok(Some(cause));
+            }
+            search.ask(at, state, &callers, &mut edges, analysis.budget())?;
+        }
+        analysis.budget().sort(edges.len())?;
+        sort_by_key(&mut edges, analysis.budget(), |edge| {
+            (edge.query, edge.pair)
+        })?;
+        let mut rest = &edges[..];
+        while !rest.is_empty() {
+            let functions = rest.chunk_by(|one, next| one.query.function == next.query.function);
+            let count = functions.take(FUNCTION_LOT).map(<[Edge]>::len).sum();
+            let (lot, others) = rest.split_at(count);
+            rest = others;
+            if let Some(cause) = trace(analysis, objects, &mut search, lot)? {
+                return Ok(Some(cause));
+            }
+        }
+        search.settle(analysis.budget())?;
+        // What a caller received counts only for a function that may still have
+        // a type.
+        level.clear();
+        analysis.budget().work(search.hands.len() as u64)?;
+        for &Hand { upper, lower } in &search.hands {
+            let needed = !search.pairs[lower as usize].is_settled();
+            if needed && !search.pairs[upper as usize].asked {
+                search.pairs[upper as usize].asked = true;
+                analysis.budget().push(&mut level, upper)?;
+            }
+        }
+    }
+    for pair in search.pairs.iter().filter(|pair| pair.asked) {
+        let Pair { found, stopped, .. } = *pair;
+        let answer = match (found.hint(), stopped) {
+            (None, _) if matches!(found.evidence(), INTERFACE | CREATED) => found,
+            (None, _) => UNDECLARED,
+            (Some(_), Some(cause)) => TypeAnswer::incomplete(cause),
+            // It has no callers, or they only call one another.
+            (Some((found, _)), None) if *found == Type::NONE => UNDECLARED,
+            (Some(_), None) => found,
+        };
+        let passed = Passed {
+            answer,
+            branches: pair.branches,
+            first: pair.first,
+            through: pair.through,
+        };
+        let budget = analysis.budget();
+        objects.keep_passed(code(pair.function), pair.param.reg(), passed, budget)?;
+    }
+    Ok(None)
+}
+
+/// What a caller has in a register right before its branch.
+enum Passes {
+    /// With the variables that it comes from.
+    Type(TypeAnswer, Option<Through>),
+    Handed(Handed, Option<Through>),
+    Unknown,
+    Stopped(Exhaustion),
+}
+
+struct PassReader<'r, 'w, 's, 'a> {
+    objects: &'r mut ObjectReader<'w, 's, 'a>,
+    /// In the order of the queries.
+    found: Vec<(DefinitionQuery, Passes)>,
+}
+
+impl TraceReader for PassReader<'_, '_, '_, '_> {
+    fn wants(&mut self, target: Target, budget: &mut Budget) -> Result<bool> {
+        self.objects.wants(0, target, budget)
+    }
+
+    fn past(&self) -> Option<(HypothesisSet, ProgramSet)> {
+        self.objects.past()
+    }
+
+    fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()> {
+        budget.work(traced.queries.len() as u64)?;
+        let trace = match traced.list {
+            Ok(trace) => trace,
+            Err(refusal) => {
+                for &query in traced.queries {
+                    let passes = match refusal {
+                        Refusal::Incomplete(cause) => Passes::Stopped(cause),
+                        Refusal::Degraded(_) | Refusal::NotAnalyzed(_) => Passes::Unknown,
+                    };
+                    budget.push(&mut self.found, (query, passes))?;
+                }
+                return Ok(());
+            }
+        };
+        let objects = self.objects.read(0, trace, budget)?;
+        for (at, (&query, asked)) in traced.queries.iter().zip(trace.asked()).enumerate() {
+            let answer = objects.get(at);
+            let from = query.function;
+            let passes = match (answer.evidence(), asked) {
+                (TypeEvidence::Incomplete(cause), _) => Passes::Stopped(cause),
+                // No branch gets here. It is an instruction of the exact flow that has the caller,
+                // and every block of a flow is on a path from its start, so the point has
+                // definitions. A list with a refusal would say as little as no list at all.
+                (_, Err(_)) => Passes::Unknown,
+                (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, Ok(asked)) => {
+                    let through = objects.through(trace, from, asked, answer, budget)?;
+                    Passes::Type(*answer, through)
+                }
+                (INTERFACE | CREATED, Ok(_)) => Passes::Type(*answer, None),
+                (_, Ok(asked)) => match objects.handed(trace, asked, budget)? {
+                    Some(handed) => {
+                        let found = &handed.found;
+                        let through = objects.through(trace, from, asked, found, budget)?;
+                        Passes::Handed(handed, through)
+                    }
+                    None => Passes::Unknown,
+                },
+            };
+            budget.push(&mut self.found, (query, passes))?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads the registers of `edges`, in order, for the pairs that may still have
+/// a type. Gives the quota that stands for the rest of the session.
+fn trace(
+    analysis: &mut Analysis<'_, '_>,
+    objects: &mut ObjectReader<'_, '_, '_>,
+    search: &mut Search,
+    edges: &[Edge],
+) -> std::result::Result<Option<Exhaustion>, AnalysisError> {
+    let open = |search: &Search, edge: &Edge| !search.pairs[edge.pair as usize].is_settled();
+    let mut queries: Vec<DefinitionQuery> = Vec::new();
+    let budget = analysis.budget();
+    budget.work(2 * edges.len() as u64)?;
+    budget.allocate(&mut queries, edges.len())?;
+    let asked = edges.iter().filter(|edge| open(search, edge));
+    queries.extend(asked.map(|edge| edge.query));
+    let mut reader = PassReader {
+        objects,
+        found: Vec::new(),
+    };
+    analysis.traces(&queries, &mut reader)?;
+    let mut found = reader.found.iter().peekable();
+    for edge in edges {
+        // The list has each query once, in the order of the edges.
+        while found.next_if(|(query, _)| *query < edge.query).is_some() {}
+        let Some((query, passes)) = found.peek() else {
+            break;
+        };
+        if *query != edge.query {
+            continue;
+        }
+        if let Passes::Stopped(cause) = passes
+            && cause.spent()
+        {
+            return Ok(Some(*cause));
+        }
+        search.read(edge, passes, analysis.budget())?;
+    }
+    Ok(None)
+}
+
+/// What [`read`] found of a value that a function received.
+pub(super) enum Said {
+    Type,
+    /// The callers leave it without one.
+    Nothing,
+    /// One of them passes this, which has a pass of its own.
+    Later(Open),
+    /// The quota that ended what it needs.
+    Stopped(Exhaustion),
+}
+
+/// What the callers of `function` say of a value that is what it received in
+/// one of `params`.
+pub(super) fn say(
+    objects: &ObjectReader<'_, '_, '_>,
+    function: Va,
+    params: Params,
+    budget: &mut Budget,
+) -> Result<Said> {
+    let mut said = Said::Nothing;
+    for param in params.iter() {
+        let passed = objects.passed(code(function), param.reg(), budget)?;
+        let evidence = passed.map_or(UNDECLARED.evidence(), |passed| passed.answer.evidence());
+        said = match (said, evidence) {
+            _ if evidence == UNDECLARED.evidence() => return Ok(Said::Nothing),
+            (Said::Stopped(cause), _) | (_, TypeEvidence::Incomplete(cause)) => {
+                Said::Stopped(cause)
+            }
+            (_, CREATED) => Said::Later(Open::Created),
+            (Said::Later(open), _) => Said::Later(open),
+            (_, INTERFACE) => Said::Later(Open::Interface),
+            _ => Said::Type,
+        };
+    }
+    Ok(said)
+}
+
+/// The registers of [`Param`] that a function received.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Params([bool; Param::ALL.len()]);
+
+impl Params {
+    pub fn iter(self) -> impl Iterator<Item = Param> {
+        let all = Param::ALL.into_iter();
+        all.filter(move |&param| self.0[param as usize])
+    }
+}
+
+/// What a value that a function received needs to have a type.
+#[derive(Clone, Copy)]
+pub(super) enum Needs {
+    /// What the callers pass in these registers, in none of them when that is
+    /// not all.
+    Callers(Params),
+    /// Nothing, since the callers were read for another value or the calls
+    /// that use a variable say it.
+    Nothing,
+    /// The calls that use the variable of this cell are not of one class, so
+    /// nothing gives it one.
+    Divided(ImageVa),
+    /// The interface that the function says to receive, which the files do not
+    /// give for this reason.
+    Interface(&'static str),
+    /// This, which has a pass of its own.
+    Later(Open),
+    /// A quota left it unread.
+    Stopped(Exhaustion),
+}
+
+impl Needs {
+    /// Of a value that nothing can give a type.
+    pub const NONE: Self = Needs::Callers(Params([false; Param::ALL.len()]));
+}
+
+/// Reads what values need.
+struct NeedReader<'r, 'w, 's, 'a> {
+    objects: &'r mut ObjectReader<'w, 's, 'a>,
+    /// In the order of the queries.
+    found: Vec<Needs>,
+}
+
+impl TraceReader for NeedReader<'_, '_, '_, '_> {
+    fn wants(&mut self, target: Target, budget: &mut Budget) -> Result<bool> {
+        self.objects.wants(0, target, budget)
+    }
+
+    fn past(&self) -> Option<(HypothesisSet, ProgramSet)> {
+        self.objects.past()
+    }
+
+    fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()> {
+        budget.work(traced.queries.len() as u64)?;
+        let trace = match traced.list {
+            Ok(trace) => trace,
+            Err(refusal) => {
+                let found = match refusal {
+                    Refusal::Incomplete(cause) => Needs::Stopped(cause),
+                    Refusal::Degraded(_) | Refusal::NotAnalyzed(_) => Needs::NONE,
+                };
+                let each = traced.queries.iter().map(|_| found);
+                self.found.extend(each);
+                return Ok(());
+            }
+        };
+        let objects = self.objects.read(0, trace, budget)?;
+        for at in 0..traced.queries.len() {
+            let mut params = Params::default();
+            for reg in objects.undeclared(trace, at, budget)? {
+                if let Some(param) = Param::of(reg) {
+                    params.0[param as usize] = true;
+                }
+            }
+            let divided = objects.divided(trace, at, budget)?;
+            self.found
+                .push(match (objects.get(at).evidence(), divided) {
+                    (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, _) => Needs::Nothing,
+                    (TypeEvidence::Incomplete(cause), _) => Needs::Stopped(cause),
+                    (INTERFACE, _) => Needs::Later(Open::Interface),
+                    (CREATED, _) => Needs::Later(Open::Created),
+                    (TypeEvidence::Unknown(Unknown::InterfaceNotGiven), _) => {
+                        Needs::Interface(NOT_GIVEN)
+                    }
+                    (TypeEvidence::Unknown(Unknown::SeveralInterfaces), _) => {
+                        Needs::Interface(SEVERAL)
+                    }
+                    (_, Some(cell)) => Needs::Divided(cell),
+                    (_, None) => Needs::Callers(params),
+                });
+        }
+        Ok(())
+    }
+}
+
+/// What each of `values` needs to have a type. They are registers of a function
+/// right before an instruction, distinct and in ascending order.
+pub(super) fn needs(
+    analysis: &mut Analysis<'_, '_>,
+    objects: &mut ObjectReader<'_, '_, '_>,
+    values: impl ExactSizeIterator<Item = (Va, Va, Gpr)>,
+) -> std::result::Result<Vec<Needs>, AnalysisError> {
+    let mut queries: Vec<DefinitionQuery> = Vec::new();
+    let mut found = Vec::new();
+    analysis.budget().allocate(&mut queries, values.len())?;
+    analysis.budget().allocate(&mut found, values.len())?;
+    queries.extend(values.map(|(function, at, reg)| DefinitionQuery {
+        function,
+        point: Point::Before(at),
+        reg,
+    }));
+    let mut reader = NeedReader { objects, found };
+    analysis.traces(&queries, &mut reader)?;
+    if reader.found.len() != queries.len() {
+        return Err(crate::Error::Malformed("a register without an answer").into());
+    }
+    Ok(reader.found)
+}
+
+pub(super) fn code(function: Va) -> ImageVa {
+    ImageVa {
+        image: 0,
+        va: function,
+    }
+}

@@ -104,10 +104,17 @@ impl View {
     }
 }
 
+/// The segment of a memory operand. The others are flat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Segment {
+    Flat,
+    Fs,
+    Gs,
+}
+
 /// A memory operand. `size` is the number of bytes, zero when the extent is
 /// not fixed. `bit` is the register that moves the access away from the
 /// address, above or below it, by a signed bit offset ([`bit_offset`]).
-/// `segment` is an `fs:` or `gs:` access, which never addresses the stack.
 /// `prefixed` when a prefix names the segment, whichever it is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Mem {
@@ -116,7 +123,7 @@ pub(crate) struct Mem {
     pub scale: u8,
     pub size: u8,
     pub bit: u8,
-    pub segment: bool,
+    pub segment: Segment,
     pub prefixed: bool,
     pub disp: u32,
 }
@@ -128,7 +135,7 @@ impl Mem {
         scale: 1,
         size: 0,
         bit: NO_REG,
-        segment: false,
+        segment: Segment::Flat,
         prefixed: false,
         disp: 0,
     };
@@ -141,7 +148,7 @@ impl Mem {
             scale: 1,
             size,
             bit: NO_REG,
-            segment: false,
+            segment: Segment::Flat,
             prefixed: false,
             disp: disp as u32,
         }
@@ -184,7 +191,8 @@ pub(crate) enum Op {
     /// decoder could not list every access, or the instruction gives the
     /// control to other code, which destroys every register and position.
     /// `load` is the memory it reads and `store` the memory it writes, with a
-    /// value it does not model.
+    /// value it does not model, but for `adds`, the constant that an `add` or a
+    /// `sub` of memory adds to what is there, 0 when it is not one of a byte.
     Generic {
         reads: u8,
         writes: u8,
@@ -192,6 +200,7 @@ pub(crate) enum Op {
         conditional: u8,
         untracked: bool,
         incomplete: bool,
+        adds: i8,
         load: Option<Mem>,
         store: Option<Mem>,
     },
@@ -358,9 +367,9 @@ fn view(register: Register) -> Option<View> {
     Some(View { reg, part })
 }
 
-/// The memory operand of a 32-bit address, `Mem::UNKNOWN` for an address the
-/// operation cannot follow (16-bit addressing, a register outside the
-/// general ones).
+/// The memory operand of a 32-bit address, `Mem::UNKNOWN` in its segment for
+/// an address the operation cannot follow (16-bit addressing, a register
+/// outside the general ones).
 #[allow(clippy::too_many_arguments)]
 fn mem_of(
     segment: Register,
@@ -372,6 +381,11 @@ fn mem_of(
     address_size: CodeSize,
     repeated: bool,
 ) -> Mem {
+    let segment = match segment {
+        Register::FS => Segment::Fs,
+        Register::GS => Segment::Gs,
+        _ => Segment::Flat,
+    };
     let part = |register: Register| match register {
         Register::None => Some(NO_REG),
         register if register.size() == 4 => gpr(register),
@@ -379,7 +393,10 @@ fn mem_of(
     };
     let (Some(base), Some(index), CodeSize::Code32) = (part(base), part(index), address_size)
     else {
-        return Mem::UNKNOWN;
+        return Mem {
+            segment,
+            ..Mem::UNKNOWN
+        };
     };
     Mem {
         base,
@@ -391,7 +408,7 @@ fn mem_of(
             size as u8
         },
         bit: NO_REG,
-        segment: matches!(segment, Register::FS | Register::GS),
+        segment,
         prefixed: false,
         disp,
     }
@@ -416,7 +433,7 @@ fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
 
 /// Whether a repeat prefix makes the extent of the memory accesses depend
 /// on ECX.
-fn repeated(instruction: &Instruction) -> bool {
+pub(super) fn repeated(instruction: &Instruction) -> bool {
     instruction
         .prefixes
         .contains(Prefixes::REP | Prefixes::REPE | Prefixes::REPNE)
@@ -444,14 +461,14 @@ fn dst(kind: OperandKind) -> Option<View> {
     }
 }
 
-fn reads(access: OpAccess) -> bool {
+pub(super) fn reads(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
     )
 }
 
-fn writes(access: OpAccess) -> bool {
+pub(super) fn writes(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
@@ -482,7 +499,7 @@ fn bit_offset(instruction: &Instruction) -> u8 {
 /// processor that another one loaded, such as XMM registers, MXCSR or the
 /// address of an operand of the FPU, which the decoder does not list as a
 /// read. That state may hold a frame address, or a part of one. `fnstsw` and
-/// `fnstcw` are left out, as the known limit of the README tells.
+/// `fnstcw` are left out, which `private-locals` supposes of no address.
 fn reads_unlisted_state(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
@@ -580,6 +597,11 @@ fn generic(instruction: &Instruction) -> Op {
     } else {
         0
     };
+    let adds = match (instruction.mnemonic, instruction.operands()) {
+        (Mnemonic::Add, [_, by]) => immediate(by.kind),
+        (Mnemonic::Sub, [_, by]) => immediate(by.kind).wrapping_neg(),
+        _ => 0,
+    };
     Op::Generic {
         reads: access.read_gpr.0 as u8,
         writes: writes & full,
@@ -587,8 +609,16 @@ fn generic(instruction: &Instruction) -> Op {
         conditional: access.conditional_write_gpr.0 as u8 | kept,
         untracked: more_loads || other_read || reads_unlisted_state(instruction.mnemonic),
         incomplete: !instruction.lists_its_changes(),
+        adds: i8::try_from(adds).unwrap_or(0),
         load,
         store,
+    }
+}
+
+fn immediate(kind: OperandKind) -> i32 {
+    match kind {
+        OperandKind::Immediate { value, .. } => value as i32,
+        _ => 0,
     }
 }
 
@@ -786,6 +816,9 @@ fn is_setcc(mnemonic: Mnemonic) -> bool {
             | M::Sets
     )
 }
+
+/// The most memory operands of one operation, those of `pushad` and `popad`.
+pub(crate) const MEMORY_OPERANDS: usize = 8;
 
 /// Calls `f` with every memory operand that `op` reads or writes, the stack
 /// accesses of pushes and pops included, with the state before it.

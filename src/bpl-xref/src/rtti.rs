@@ -11,6 +11,8 @@ use memchr::memchr_iter;
 use object::pe;
 
 use crate::cfg::search_work;
+use crate::hash_bytes::charge_growth;
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{budgeted_sort, decode_cp1252, for_each_section_bytes, in_code};
 use crate::symbols::{
     ImportSlot, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
@@ -185,6 +187,9 @@ pub struct ClassIndex {
     /// Whether as many classes fit one layout as the other.
     tied: bool,
     classes: Vec<ClassEntry>,
+    /// The names of the classes that are not in `classes`, as they have
+    /// letters outside ASCII.
+    unread: Vec<Vec<u8>>,
     by_name: Vec<(Vec<u8>, u32)>,
     marks: Vec<u64>,
     source: CandidateSource,
@@ -211,7 +216,8 @@ impl ClassIndex {
                     Vec::new(),
                 ),
                 Ok(Some(_)) => {
-                    let status = Relocations::scan_highlow(image, budget, |budget, rva| {
+                    let status = Relocations::scan_highlow(image, budget, |budget, patched| {
+                        let rva = patched.rva;
                         let from = |(first, bytes): (Rva, &'a [u8])| {
                             let at = rva.0.checked_sub(first.0)?;
                             bytes.get(at as usize..).filter(|rest| !rest.is_empty())
@@ -269,8 +275,13 @@ impl ClassIndex {
         };
         let offsets = layout.offsets();
         let mut classes = Vec::new();
+        let mut unread = Vec::new();
         budget.allocate(&mut classes, candidates.len())?;
         for (vmt, name) in candidates {
+            if !name.is_ascii() {
+                budget.push(&mut unread, name)?;
+                continue;
+            }
             // The three reads of its interfaces and the eight fields of its
             // structure that `build_marks` reads.
             budget.work(11 * section_work)?;
@@ -309,12 +320,28 @@ impl ClassIndex {
             layout,
             tied,
             classes,
+            unread,
             by_name,
             marks,
             source,
             relocation_state,
             relocation_issues,
         })
+    }
+
+    /// How many classes the index leaves out for the letters outside ASCII of
+    /// their names. With `wanted`, only those with one of these names, in any
+    /// case.
+    pub fn unread(&self, wanted: &[String], budget: &mut Budget) -> Result<u64> {
+        let mut count = 0;
+        for name in &self.unread {
+            let mut counts = wanted.is_empty();
+            for wanted in wanted {
+                counts |= foreign_suffix(name, wanted.as_bytes(), budget)? == Some(true);
+            }
+            count += u64::from(counts);
+        }
+        Ok(count)
     }
 
     pub(crate) fn image_id(&self) -> ImageId {
@@ -379,11 +406,12 @@ impl ClassIndex {
         budget: &mut Budget,
         mut visit: impl FnMut(&mut Budget, Va) -> Result<()>,
     ) -> Result<()> {
+        const LAYOUTS: [VmtLayout; 2] = [VmtLayout::Delphi2To2007, VmtLayout::Delphi2009OrLater];
         let section_work = section_work(image);
         let index_work = search_work(self.classes.len());
         let mut consider = |budget: &mut Budget, va: Va, value: u32| -> Result<()> {
             let vmt = Va(u64::from(value));
-            for layout in [VmtLayout::Delphi2To2007, VmtLayout::Delphi2009OrLater] {
+            for layout in LAYOUTS {
                 let offsets = layout.offsets();
                 let at = |offset: i32| vmt.0.checked_add_signed(i64::from(offset)).map(Va);
                 if at(offsets.self_) != Some(va) {
@@ -406,13 +434,20 @@ impl ClassIndex {
             Ok(())
         };
         budget.work(1 + image.sections().len() as u64)?;
+        let before = LAYOUTS.map(|layout| u64::from(layout.offsets().self_.unsigned_abs()));
         for (first, bytes) in image.mapped_parts() {
             budget.work(bytes.len() as u64)?;
             let first = image.image_base().0 + u64::from(first.0);
             for (at, raw) in bytes.array_windows::<4>().enumerate() {
                 crate::look();
                 let va = Va(first + at as u64);
-                consider(budget, va, u32::from_le_bytes(*raw))?;
+                let value = u32::from_le_bytes(*raw);
+                // Every byte gets here, and almost none is at the right distance
+                // before the address that it starts.
+                let distance = u64::from(value).wrapping_sub(va.0);
+                if distance == before[0] || distance == before[1] {
+                    consider(budget, va, value)?;
+                }
             }
         }
         Ok(())
@@ -922,12 +957,16 @@ pub struct EnumScan {
     pub ambiguous: u64,
     pub unmapped: u64,
     pub unrecovered: u64,
+    /// Types that a query names and that have letters outside ASCII.
+    pub unread: u64,
 }
 
+/// Finds the enumerated types that `queries` name in UTF-8. Only a type whose
+/// name is ASCII is read, and the others are counted.
 pub fn enumerated_types(
     image: &PeView<'_>,
     imports: &ImportTable<'_>,
-    queries: &[Option<Vec<u8>>],
+    queries: &[Vec<u8>],
     budget: &mut Budget,
 ) -> Result<EnumScan> {
     let mut scan = EnumScan::default();
@@ -936,6 +975,9 @@ pub fn enumerated_types(
         scan.types.push(Vec::new());
     }
     let data = image.data();
+    // The records of the image, and those of the bytes that no section has.
+    let mut inside: Vec<&[u8]> = Vec::new();
+    let mut outside: Vec<&[u8]> = Vec::new();
     budget.work(data.len() as u64)?;
     for position in memchr_iter(TK_ENUMERATION, data) {
         let Some(&length) = data.get(position + 1) else {
@@ -952,7 +994,8 @@ pub fn enumerated_types(
             continue;
         };
         budget.work(name.len() as u64)?;
-        if !qualified(name) {
+        let read = qualified(name);
+        if !read && name.is_ascii() {
             continue;
         }
         let Some(after) = end.checked_add(13) else {
@@ -972,17 +1015,28 @@ pub fn enumerated_types(
         if !(0..MAX_ENUM_VALUES).contains(&difference) {
             continue;
         }
+        // Most bytes that look like a type have no such numbers, so the letters
+        // of their names are not looked at.
+        if !read && !foreign(name, budget)? {
+            continue;
+        }
         let mut matches = Vec::new();
         for (index, query) in queries.iter().enumerate() {
-            let Some(query) = query.as_deref() else {
-                continue;
-            };
             budget.work((name.len().min(query.len()) + 1) as u64)?;
-            if suffix_matches(name, query) {
+            let found = if read {
+                suffix_matches(name, query)
+            } else {
+                foreign_suffix(name, query, budget)?.is_some()
+            };
+            if found {
                 budget.push(&mut matches, index)?;
             }
         }
         if matches.is_empty() {
+            continue;
+        }
+        if !read {
+            scan.unread = scan.unread.saturating_add(1);
             continue;
         }
         let count = difference as usize + 1;
@@ -1002,7 +1056,7 @@ pub fn enumerated_types(
                 continue;
             }
             OffsetMapping::Unmapped => {
-                scan.unmapped = scan.unmapped.saturating_add(1);
+                budget.push(&mut outside, &data[position..][..total_length as usize])?;
                 continue;
             }
         };
@@ -1018,6 +1072,7 @@ pub fn enumerated_types(
             scan.unmapped = scan.unmapped.saturating_add(1);
             continue;
         };
+        budget.push(&mut inside, span)?;
         let values = if values_complete {
             EnumValues::Names(enum_value_names(span, after - position, count, budget)?)
         } else {
@@ -1052,6 +1107,24 @@ pub fn enumerated_types(
             };
             budget.work(1)?;
             budget.push(&mut scan.types[index], item)?;
+        }
+    }
+    // The copy of a program after itself says nothing that the image does not.
+    if outside.is_empty() {
+        return Ok(scan);
+    }
+    // The set has its whole table from the start, so each record is read once
+    // for its hash and once for the one that is equal to it.
+    budget.reserve(crate::hash_bytes::table_bytes::<&[u8]>(inside.len()))?;
+    let mut known = HashSet::with_capacity(inside.len());
+    for record in inside {
+        budget.work(2 * (record.len() as u64 + 1))?;
+        known.insert(record);
+    }
+    for record in outside {
+        budget.work(2 * (record.len() as u64 + 1))?;
+        if !known.contains(record) {
+            scan.unmapped = scan.unmapped.saturating_add(1);
         }
     }
     Ok(scan)
@@ -1374,7 +1447,11 @@ fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Ve
         return Ok(None);
     };
     let name = &raw[1..];
-    if name.len() != length || !name.iter().all(|&byte| (0x21..=0x7E).contains(&byte)) {
+    if name.is_ascii() {
+        if !name.iter().all(|&byte| (0x21..=0x7E).contains(&byte)) {
+            return Ok(None);
+        }
+    } else if !foreign(name, budget)? {
         return Ok(None);
     }
     budget.work(name.len() as u64)?;
@@ -1384,7 +1461,7 @@ fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Ve
 
 fn sort_candidates(candidates: &mut Vec<(Va, Vec<u8>)>, budget: &mut Budget) -> Result<()> {
     budget.sort(candidates.len())?;
-    candidates.sort_unstable_by_key(|left| left.0);
+    sort_moving_by_key(candidates, budget, |left| left.0)?;
     budget.work(candidates.len() as u64)?;
     let mut last: Option<Va> = None;
     candidates.retain(|(vmt, _)| {
@@ -1609,7 +1686,7 @@ fn build_marks(
         }
     }
     budget.sort(marks.len())?;
-    marks.sort_unstable();
+    sort_by_key(&mut marks, budget, |&item| item)?;
     marks.dedup();
     Ok(marks)
 }
@@ -1649,26 +1726,11 @@ fn class_name_in(
     })
 }
 
-/// Upper bound of the heap of a hash table with room for `capacity` entries
-/// of `size` bytes. The table has a power of two of buckets and at least
-/// seven eighths of them can be used. Each bucket has an entry and one control
-/// byte, besides one more group of control bytes and the alignment.
-fn table_bytes(capacity: usize, size: usize) -> u64 {
-    let buckets = (capacity as u64)
-        .saturating_add(capacity as u64 / 7)
-        .saturating_add(1);
-    buckets.saturating_mul(size as u64 + 1).saturating_add(32)
-}
-
 /// Makes room for one more address. A full table is replaced by one with
 /// twice the buckets, whose memory is charged whole before it exists, since
 /// both are there while the entries move.
 fn reserve_one(seen: &mut HashSet<u64>, budget: &mut Budget) -> Result<()> {
-    if seen.len() < seen.capacity() {
-        return Ok(());
-    }
-    let next = (2 * seen.capacity() + 1).max(3);
-    budget.reserve(table_bytes(next, size_of::<u64>()))?;
+    charge_growth::<u64>(budget, seen.len(), seen.capacity())?;
     seen.try_reserve(1).map_err(|_| Error::Allocation)
 }
 
@@ -1825,6 +1887,24 @@ fn qualified(name: &[u8]) -> bool {
     !name.is_empty() && name.split(|&byte| byte == b'.').all(identifier)
 }
 
+/// Whether `name` is a name of the language with letters outside ASCII, which
+/// the files have in UTF-8.
+fn foreign(name: &[u8], budget: &mut Budget) -> Result<bool> {
+    if name.is_ascii() {
+        return Ok(false);
+    }
+    budget.work(name.len() as u64)?;
+    let Ok(text) = str::from_utf8(name) else {
+        return Ok(false);
+    };
+    // The marks are those of a nested and of a generic type.
+    let mut letters = text.chars();
+    Ok(letters
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && letters.all(|c| c.is_alphanumeric() || "_.<>,{}`$[]".contains(c)))
+}
+
 fn suffix_matches(name: &[u8], query: &[u8]) -> bool {
     if query.is_empty() || query.len() > name.len() {
         return false;
@@ -1833,12 +1913,43 @@ fn suffix_matches(name: &[u8], query: &[u8]) -> bool {
     if !name[split..].eq_ignore_ascii_case(query) {
         return false;
     }
-    split == 0 || (name[split - 1] == b'.' && qualified(&name[..split - 1]))
+    split == 0 || name[split - 1] == b'.'
+}
+
+/// Whether `query` is a name that ends `name`, which is [`foreign`], in any
+/// case of any letter, and if so whether it is all of it.
+fn foreign_suffix(name: &[u8], query: &[u8], budget: &mut Budget) -> Result<Option<bool>> {
+    // The query comes from the command line and may have any length. In lower case
+    // a name has at most one letter for each of its bytes, and one of the query
+    // takes at most four.
+    if query.len() > 4 * name.len() {
+        budget.work(1)?;
+        return Ok(None);
+    }
+    // Both texts are read whole, and then their letters.
+    budget.work(2 * (name.len() as u64 + query.len() as u64 + 1))?;
+    let (Ok(name), Ok(query)) = (str::from_utf8(name), str::from_utf8(query)) else {
+        return Ok(None);
+    };
+    let mut name = lower_from_the_end(name);
+    if query.is_empty() || !lower_from_the_end(query).all(|c| name.next() == Some(c)) {
+        return Ok(None);
+    }
+    Ok(match name.next() {
+        None => Some(true),
+        Some('.') => Some(false),
+        Some(_) => None,
+    })
+}
+
+fn lower_from_the_end(text: &str) -> impl Iterator<Item = char> {
+    text.chars().rev().flat_map(|c| c.to_lowercase().rev())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash_bytes::table_bytes;
 
     /// The budget counts these records by their size, so another size would
     /// move the point where a command that runs out of memory stops.
@@ -1856,7 +1967,7 @@ mod tests {
         let mut seen = HashSet::new();
         let mut paid = 0;
         for address in 0..14_337u64 {
-            let before = table_bytes(seen.capacity(), size_of::<u64>());
+            let before = table_bytes::<u64>(seen.capacity());
             crate::test_alloc::start();
             reserve_one(&mut seen, &mut budget).unwrap();
             assert!(seen.insert(address));
@@ -1864,7 +1975,7 @@ mod tests {
             let charged = budget.used().memory_bytes - paid;
             paid += charged;
             assert!(peak <= charged, "{address}: {peak} bytes for {charged}");
-            assert!(table_bytes(seen.capacity(), size_of::<u64>()) <= before.max(charged));
+            assert!(table_bytes::<u64>(seen.capacity()) <= before.max(charged));
             // The bound is not loose, so that a deep line still fits.
             assert!(charged <= 2 * peak, "{address}: {charged} for {peak}");
         }
@@ -1877,6 +1988,36 @@ mod tests {
         assert_eq!(imported_class(b"@A@B@C@"), b"C");
         assert_eq!(imported_class(b"@TForm@"), b"@TForm@");
         assert_eq!(imported_class(b"plain"), b"plain");
+    }
+
+    /// A query comes from the command line, so it may be much longer than any
+    /// name, and then it is not read for each of them.
+    #[test]
+    fn a_name_outside_ascii_pays_for_a_query_that_may_match() {
+        for (query, found) in [
+            ("tkind".to_owned(), None),
+            ("TÉTAT".to_owned(), Some(false)),
+            ("ÉTAT".to_owned(), None),
+            (String::new(), None),
+            ("É".repeat(24), None),
+        ] {
+            let mut budget = Budget::default();
+            let name = "TOwner.Tétat";
+            let answer = foreign_suffix(name.as_bytes(), query.as_bytes(), &mut budget);
+            assert_eq!(answer.unwrap(), found);
+            assert!(budget.used().work >= (name.len() + query.len()) as u64);
+        }
+        let mut budget = Budget::default();
+        let long = "É".repeat(1 << 16);
+        let answer = foreign_suffix("TÉtat".as_bytes(), long.as_bytes(), &mut budget);
+        assert_eq!((answer.unwrap(), budget.used().work), (None, 1));
+        // The letters that take the most and the fewest bytes in each case.
+        for (name, query) in [("ékkk", "É\u{212a}\u{212a}\u{212a}"), ("İ", "i\u{307}")] {
+            let answer = foreign_suffix(name.as_bytes(), query.as_bytes(), &mut budget);
+            assert_eq!(answer.unwrap(), Some(true), "{name}");
+        }
+        let empty = foreign_suffix("TÉtat.".as_bytes(), b"", &mut budget);
+        assert_eq!(empty.unwrap(), None);
     }
 
     #[test]

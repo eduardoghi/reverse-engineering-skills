@@ -29,6 +29,9 @@ mod exception_images;
 #[path = "values/definitions.rs"]
 mod definitions;
 
+#[path = "values/traces.rs"]
+mod traces;
+
 const CALLER: u32 = 0x1100;
 const LEAF: u32 = 0x1200;
 const WEAK: u32 = 0x1300;
@@ -110,7 +113,7 @@ fn image_with(clobber: bool) -> Vec<u8> {
             0x31, 0xc9, 0x41, 0x83, 0xf9, 0x0a, 0x75, 0xfa, 0x89, 0xc8, 0xc3,
         ],
     );
-    // push eax; ret, which returns with another stack
+    // push eax; ret, which returns to what EAX had
     pe.code(UNBALANCED, &[0x50, 0xc3]);
     pe.build()
 }
@@ -514,10 +517,10 @@ fn points_outside_the_instructions_or_the_flow_are_not_analyzed() {
         "{weak:?}"
     );
     assert!(weak.assert().is_none() && weak.hint().is_none());
-    // a return with another stack conflicts
+    // a return to what a register had
     assert_eq!(
         find(reg(UNBALANCED, Point::After(va(UNBALANCED)), ESP)).evidence(),
-        Evidence::Degraded(DegradeCause::StackConflict)
+        Evidence::Degraded(DegradeCause::ReturnsElsewhere)
     );
     // the loop joins ECX, while ESP stays known
     let joined = find(reg(LOOP, Point::Before(va(LOOP + 8)), ECX));
@@ -1040,6 +1043,92 @@ fn a_body_read_by_the_analysis_of_its_function_is_not_read_again() {
         value(&at(&got, Point::After(va(0x1109)), EBX)),
         Value::Top(_)
     ));
+}
+
+/// The preparation goes three times over the stubs of the exception frames, each time with a
+/// search, and a function that calls nothing pays for them alone.
+#[test]
+fn the_preparation_pays_for_each_stub_of_a_function_without_calls() {
+    use exception_images::{Code, Mode, Terminal, finally, image, nop};
+    let start = 0x1200;
+    for (frames, search) in [(1u64, 2u64), (2, 3), (5, 4), (9, 5)] {
+        let mut code = Code::new(Mode::Signature);
+        let mut pc = code.at(start, &[0x55, 0x8b, 0xec]);
+        for _ in 0..frames {
+            pc = finally(&mut code, pc, Terminal::Ret, nop).cont;
+        }
+        code.at(pc, &[0x5d, 0xc3]);
+        let data = image(&code, None);
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let query = [reg(start, Point::Before(va(pc)), EBP)];
+        analysis.values(&query).unwrap();
+        let paid = analysis.value_stats().prepare_work;
+        assert_eq!(paid, 3 * search * frames, "{frames}");
+    }
+}
+
+/// Two functions that call nothing and have an exception frame each. The second one prepares
+/// its own stub, though the cache already has its image and no call asks for an effect.
+#[test]
+fn a_second_function_with_only_exception_frames_prepares_its_stub() {
+    use exception_images::{Code, Mode, Terminal, finally, image, nop};
+    let mut code = Code::new(Mode::Signature);
+    let bodies = [0x1200, 0x1300].map(|start| {
+        let open = code.at(start, &[0x55, 0x8b, 0xec]);
+        let layout = finally(&mut code, open, Terminal::Ret, nop);
+        code.at(layout.cont, &[0x5d, 0xc3]);
+        (start, layout.body)
+    });
+    let data = image(&code, None);
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    for (start, body) in bodies {
+        let query = [reg(start, Point::Before(va(body)), EBP)];
+        let got = analysis.values(&query).unwrap().answers;
+        assert!(matches!(value(&got[0]), Value::Top(_)), "{got:?}");
+    }
+}
+
+/// A body with a handler that receives its frame pointer. The analysis of the
+/// function knows it there, and the facts it keeps of the body are those of
+/// `read_body`, which supposes nothing of the RTL.
+#[test]
+fn the_kept_body_of_a_function_with_a_handler_does_not_rest_on_its_frame_pointer() {
+    use exception_images::{Code, Mode, Rtl, except, image, nop};
+    let start = 0x1200;
+    let mut code = Code::new(Mode::Name);
+    code.at(start, &[0x55, 0x8b, 0xec, 0x53, 0x33, 0xdb]);
+    let layout = except(&mut code, start + 6, Rtl::HandleAnyException, nop, nop);
+    // pop ebx; mov esp, ebp; pop ebp; ret
+    code.at(layout.cont, &[0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+    let data = image(&code, None);
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let query = [reg(start, Point::Before(va(layout.body)), EBP)];
+    let got = analysis.values(&query).unwrap().answers;
+    let Evidence::Proven { hypotheses, .. } = got[0].evidence() else {
+        panic!("{got:?}");
+    };
+    assert!(hypotheses.contains(Hypothesis::EbpHandler));
+    let kept = *analysis.effects().kept_body(start).unwrap();
+    let mut budget = Budget::new(generous());
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, limits);
+    let mut flows = FlowCache::new();
+    let options = FlowOptions::LOCATE;
+    let flow = flows
+        .get(&image, &index, &imports, va(start), options, &mut cfg)
+        .unwrap();
+    assert_eq!(kept, read_body(&mut cfg, &image, flow).unwrap().unwrap());
 }
 
 /// Two images with the same RVAs and leaves that remove different counts.
@@ -2242,6 +2331,8 @@ fn a_function_that_runs_its_finally_body_by_a_call_keeps_no_register_that_it_doe
         let after = code.short(handler + 5, 0xeb, body);
         code.push(push, after);
         code.set_handler(open, handler);
+        // jmp to itself, where the real routine goes on
+        code.at(code.rtl(Rtl::RaiseExcept) + 0x23, &[0xeb, 0xfe]);
         // the end of the frame raises, and only the call returns
         let end = code.call_rtl(after, Rtl::RaiseExcept);
         code.jmp(leave, end);

@@ -7,7 +7,7 @@ use super::super::domain::{
 use super::super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::state::{Keys, State, overwritten};
-use super::super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Src, UnOp, View};
+use super::super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Segment, Src, UnOp, View};
 
 /// The dword at ESP plus `disp`.
 fn stack(disp: i32, size: u8) -> Mem {
@@ -17,7 +17,7 @@ fn stack(disp: i32, size: u8) -> Mem {
         scale: 1,
         size,
         bit: NO_REG,
-        segment: false,
+        segment: Segment::Flat,
         prefixed: false,
         disp: disp as u32,
     }
@@ -61,7 +61,8 @@ fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
             }
         }
         Place::AnyFrame
-            if mem.index == NO_REG
+            if mem.segment == Segment::Flat
+                && mem.index == NO_REG
                 && mem.bit == NO_REG
                 && mem.base < 8
                 && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. }) =>
@@ -84,14 +85,26 @@ fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
         }
         // While the escape is off the value is not a frame address, if the
         // hypotheses of the memory hold.
-        Place::Other | Place::Segment => Value::new(
-            Kind::Origin {
-                site,
-                kind: OriginKind::Load,
-                frame: state.escaped,
-            },
-            hypotheses.union(state.memory),
-        ),
+        Place::Other | Place::Thread(_) => {
+            // Only the four bytes at 2Ch of the block of the thread are as other memory.
+            let variables = match (place, mem.size) {
+                (Place::Thread(None), _) | (Place::Thread(_), 0) => false,
+                (Place::Thread(Some(at)), size) => {
+                    hypotheses.is_empty()
+                        && (0x2c..0x30).contains(&u64::from(at))
+                        && u64::from(at) + u64::from(size) <= 0x30
+                }
+                _ => true,
+            };
+            Value::new(
+                Kind::Origin {
+                    site,
+                    kind: OriginKind::Load,
+                    frame: state.escaped || !variables,
+                },
+                hypotheses.union(state.memory),
+            )
+        }
     }
 }
 
@@ -110,7 +123,12 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
         state.memory = state.memory.union(new.hypotheses()).union(hypotheses);
     };
     match place {
-        Place::Segment => untracked(state),
+        Place::Thread(Some(at))
+            if mem.size != 0 && u64::from(at) + u64::from(mem.size) <= 0x1000 =>
+        {
+            state.assume_all_reference(keys, hypotheses, hypotheses);
+            untracked(state);
+        }
         Place::Frame(offset) if mem.size != 0 => {
             let size = i32::from(mem.size);
             let low = keys.partition_point(|&key| key <= offset.saturating_sub(4));
@@ -157,16 +175,17 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
         // The incoming arguments list `NoAlias` as when a pointer outside
         // the frame cannot reach them, so the result only rises with the
         // state.
-        Place::Frame(_) | Place::AnyFrame => {
+        Place::Frame(_) | Place::AnyFrame | Place::Thread(_) => {
             smash(state, new, hypotheses, cx);
             untracked(state);
         }
         Place::Other => {
-            let alias = hypotheses.with(Hypothesis::NoAlias);
             if state.escaped {
                 smash(state, new, hypotheses, cx);
             } else {
                 // No position changes unless the hypotheses that say so fail.
+                let hypotheses = hypotheses.with(Hypothesis::PrivateFrame);
+                let alias = hypotheses.with(Hypothesis::NoAlias);
                 state.assume_all_reference(keys, hypotheses, alias);
             }
             untracked(state);
@@ -175,9 +194,10 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
 }
 
 /// Every position unknown after `new` was written at an unknown place, the
-/// incoming arguments under H-NOALIAS too.
+/// incoming arguments under `NoAlias` too.
 fn smash(state: &mut State, new: Value, hypotheses: HypothesisSet, cx: &Cx<'_>) {
     let keys = cx.keys;
+    let hypotheses = hypotheses.with(Hypothesis::PrivateFrame);
     let alias = hypotheses.with(Hypothesis::NoAlias);
     for (index, &key) in keys.iter().enumerate() {
         let old = state.slot(index, keys);
@@ -249,6 +269,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             conditional,
             untracked,
             incomplete,
+            adds,
             load: loaded,
             store: stored,
         } => {
@@ -269,9 +290,16 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
                 hypotheses = hypotheses.union(loaded.hypotheses());
                 frame |= loaded.may_be_frame();
             }
-            let new = Value::any(frame, hypotheses);
+            let moved = match loaded.map(Value::kind) {
+                Some(from @ Kind::Arg { offset: 0, .. }) if adds != 0 => {
+                    Some(domain::add(from, Kind::Const(i32::from(adds) as u32)))
+                }
+                _ => None,
+            };
+            let any = Value::any(frame, hypotheses);
+            let new = moved.map_or(any, |kind| Value::new(kind, hypotheses));
             if let Some(mem) = stored {
-                store(state, mem, new, false, cx);
+                store(state, mem, new, moved.is_some(), cx);
             }
             let before = state.regs;
             for reg in 0..GPRS as u8 {
@@ -599,14 +627,14 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// it, any of the incoming arguments. Only a callee that removes some bytes
 /// bounds by the convention what it reads. One that removes none, or an
 /// unknown amount, may also read every position above ESP, the incoming
-/// arguments included, since the caller removes its arguments. Under H-ABI
+/// arguments included, since the caller removes its arguments. Under `AbiAssumed`
 /// it reads there only what the function wrote, and a frame address that
 /// the function wrote where no position follows it already made the frame
 /// escape, so there the bytes no position covers do not count. When what
 /// it receives may hold a frame address, the callee may keep it, return it
 /// or store it, so the escape turns on, every position becomes unknown and
 /// the destroyed registers `TopF`, a result `Origin(site, CallResult, true)`.
-/// Otherwise, under H-ABI, the results are `Origin(site, CallResult, false)`
+/// Otherwise, under `AbiAssumed`, the results are `Origin(site, CallResult, false)`
 /// and the other destroyed registers `Top`, and the positions above the
 /// arguments keep their values. A destroyed register may also hold its old
 /// value, since the callee may write it on some paths only. The positions below
@@ -614,6 +642,8 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
 /// removes may reach the incoming ones, or ESP is an unknown frame address.
+/// A callee that leaves an exception frame in the stack of its caller removes
+/// an unknown amount, turns the escape on and makes every position unknown.
 fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     let keys = cx.keys;
     let esp = state.reg(ESP);
@@ -625,8 +655,8 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     // pointer.
     let end = offset.map(|at| match summary.stack {
         StackDelta::CalleePops(bytes) => at.saturating_add(i32::from(bytes)),
-        StackDelta::Unknown if at < 0 => 0,
-        StackDelta::Unknown => i32::MAX,
+        StackDelta::Unknown | StackDelta::LinksFrame if at < 0 => 0,
+        StackDelta::Unknown | StackDelta::LinksFrame => i32::MAX,
     });
     // What the callee receives, and the hypotheses that say it holds no
     // frame address.
@@ -650,7 +680,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     // dwords that no position covers.
     let count = match summary.stack {
         StackDelta::CalleePops(_) => summary.stack_hypotheses,
-        StackDelta::Unknown => HypothesisSet::EMPTY,
+        StackDelta::Unknown | StackDelta::LinksFrame => HypothesisSet::EMPTY,
     };
     let mut received = state.memory.union(esp.hypotheses()).union(count);
     for reg in [EAX, ECX, EDX] {
@@ -679,7 +709,10 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
             .iter()
             .filter(|(preserved, _)| *preserved == reg)
             .fold(None, |set: Option<HypothesisSet>, (_, preservation)| {
-                Some(set.unwrap_or_default().union(preservation.hypotheses()))
+                Some(
+                    set.unwrap_or_default()
+                        .union(summary.keeping(*preservation)),
+                )
             });
         state.regs[usize::from(reg)] = match kept {
             Some(hypotheses) if destroyed & (1 << reg) == 0 => {
@@ -708,15 +741,16 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
             domain::add(esp.kind(), Kind::Const(u32::from(bytes))),
             esp.hypotheses().union(summary.stack_hypotheses),
         ),
-        StackDelta::Unknown => Value::top_f(HypothesisSet::EMPTY),
+        StackDelta::Unknown | StackDelta::LinksFrame => Value::top_f(HypothesisSet::EMPTY),
     };
     let reaches_args = match end {
         Some(end) => end > 0,
         None => esp.may_be_frame(),
     };
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
+    let stack = stack.with(Hypothesis::PrivateFrame);
     let alias = stack.with(Hypothesis::NoAlias);
-    if given {
+    if given || summary.stack == StackDelta::LinksFrame {
         state.forget_reference(keys, stack, alias);
         state.escaped = true;
         state.memory = state.memory.union(abi);

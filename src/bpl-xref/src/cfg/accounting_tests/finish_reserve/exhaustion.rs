@@ -127,6 +127,40 @@ fn a_held_address_never_costs_the_flow_in_finish() {
     assert!(stopped > 100, "{stopped}");
 }
 
+/// The work held for `finish` pays the order of the points of the frames. At
+/// every quota, a flow with frames keeps its blocks, and `finish` charges
+/// nothing above what it holds.
+#[test]
+fn the_points_of_the_frames_never_cost_the_flow_in_finish() {
+    warm_up();
+    let options = options(true, true);
+    let mut framed = [0; 2];
+    for (name, data) in [
+        ("one after the other", except_seq(40)),
+        ("nested", nested_seq(32)),
+        ("on tables", on_seq(16, 2)),
+    ] {
+        let full = roomy(&data, exc::TEXT_RVA, options);
+        assert!(full.frames >= 16, "{name}: {full:?}");
+        for permille in 0..=1_000 {
+            let limits = CfgLimits {
+                flow_work: 3 * full.work * permille / 1_000,
+                ..CfgLimits::default()
+            };
+            let r = run(&data, exc::TEXT_RVA, options, None, limits);
+            let context = format!("{name}, {permille}");
+            assert_eq!(r.losses, [0; 5], "{context}: {r:?}");
+            assert!(r.coherent, "{context}: {r:?}");
+            assert_eq!(r.blocks > 0, r.probe.decoded > 0, "{context}: {r:?}");
+            assert_eq!(r.probe.above_work, 0, "{context}: {r:?}");
+            assert!([0, full.frames].contains(&r.frames), "{context}: {r:?}");
+            framed[usize::from(r.frames > 0)] += u32::from(r.blocks > 0);
+        }
+    }
+    // Quotas that stop the flow before its frames settle, and ones that do not.
+    assert!(framed.iter().all(|&runs| runs > 100), "{framed:?}");
+}
+
 /// Capacity of a flow with one overlap at its start under the default
 /// limits. Up to 30,393 candidates it decodes entirely and keeps the exact
 /// result. Up to 31,300 it decodes entirely and ends in the fallback. Past

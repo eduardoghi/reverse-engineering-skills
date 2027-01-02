@@ -49,6 +49,8 @@ fn candidate(via: Via, reliable: bool, open: Option<UnresolvedReason>, says: Say
         via,
         reliable,
         open,
+        extendable: false,
+        contested: false,
         says,
         operand: None,
     }
@@ -103,6 +105,7 @@ fn evidence(va: u64, candidates: &[Candidate], cut: bool) -> Evidence<'_> {
         cut,
         relocated: true,
         candidates,
+        limit: None,
     }
 }
 
@@ -299,6 +302,7 @@ fn greedy_partial_open_and_unreliable_flows_never_reach_confirm_or_drop() {
             both.owner,
             OwnerClaim::Probable {
                 start: Va(0x40_1000),
+                strength: Strength::of(weak.start.evidence),
                 weakness,
                 examined: 1,
                 stop: Stop::Span,
@@ -346,6 +350,7 @@ fn competitors_of_the_winning_strength_that_hold_the_address_conflict() {
         OwnerClaim::Conflict {
             first: Va(0x40_1008),
             second: Va(0x40_1000),
+            strength: Strength::Weak,
             reached: 2,
         }
     );
@@ -357,6 +362,7 @@ fn competitors_of_the_winning_strength_that_hold_the_address_conflict() {
         OwnerClaim::Conflict {
             first: Va(0x40_1008),
             second: Va(0x40_1000),
+            strength: Strength::Weak,
             reached: 1,
         }
     );
@@ -588,6 +594,34 @@ fn a_competitor_that_is_not_exhaustive_excludes_nothing() {
     assert!(!both.site.is_omitted(), "{both:?}");
 }
 
+/// A refused extension that holds the jump is a doubt of any other start,
+/// whatever its own strength, and no start that reaches the jump.
+#[test]
+fn a_refused_extension_that_holds_the_jump_is_only_a_doubt() {
+    let winner = exact(0x40_1008, MEDIUM, START);
+    let other = Va(0x40_1000);
+    for bits in [WEAK, MEDIUM, STRONG] {
+        // The flow without the extension does not get to the jump.
+        let refused = Candidate {
+            contested: true,
+            ..open(other.0, bits, Says::NotCovered)
+        };
+        let claim = decide_jump(&evidence(SITE, &[winner, refused], false));
+        assert_eq!(
+            claim.owner,
+            OwnerClaim::Reached {
+                start: Va(0x40_1008),
+                strength: Strength::Medium,
+                link: Link::Flow,
+                gap: Gap::WeakCover { other },
+            }
+        );
+        let reaching: Vec<Va> = claim.site.exact.into_iter().flatten().collect();
+        assert_eq!(reaching, [Va(0x40_1008)]);
+        assert_eq!((claim.site.weak, claim.site.contested), (None, Some(other)));
+    }
+}
+
 #[test]
 fn a_checked_stub_start_confirms_the_site_and_links_the_frame() {
     let frame = exact(0x40_1000, WEAK, stub(SITE, BRANCH));
@@ -787,6 +821,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
             cut: false,
             relocated: true,
             candidates: &[],
+            limit: None,
         },
         None,
     );
@@ -801,6 +836,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
             cut: false,
             relocated: true,
             candidates: &[],
+            limit: None,
         },
         None,
     );
@@ -810,6 +846,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
         none.owner,
         OwnerClaim::NotRecovered {
             nearest: None,
+            limit: None,
             examined: 0,
             stop: Stop::Span,
         }
@@ -826,6 +863,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
         far.owner,
         OwnerClaim::NotRecovered {
             nearest: Some(Va(0x40_1000)),
+            limit: None,
             examined: 1,
             stop: Stop::Window,
         }
@@ -1225,6 +1263,40 @@ fn operand_sites_need_an_exact_field_that_encodes_the_target() {
 }
 
 #[test]
+fn a_weakness_that_comes_from_a_quota_or_a_limit_names_it() {
+    let partial = |reason| Weakness::Partial {
+        status: FlowStatus::Partial(reason),
+    };
+    for (weakness, limit) in [
+        (Weakness::Greedy, Some(CfgResource::FlowWork)),
+        (
+            partial(PartialReason::Resource(CfgResource::Redecode)),
+            Some(CfgResource::Redecode),
+        ),
+        (
+            partial(PartialReason::Resource(CfgResource::Instructions)),
+            Some(CfgResource::Instructions),
+        ),
+        (
+            partial(PartialReason::CacheThrash),
+            Some(CfgResource::RetainedMemory),
+        ),
+        (partial(PartialReason::InvalidInstruction), None),
+        (partial(PartialReason::StructuralConflict), None),
+        (partial(PartialReason::UnresolvedTarget), None),
+        (Weakness::OpenPath { edge: None }, None),
+        (
+            Weakness::Unreliable {
+                status: FlowStatus::Complete,
+            },
+            None,
+        ),
+    ] {
+        assert_eq!(weakness.limit(), limit.map(Exhaustion::Cfg), "{weakness:?}");
+    }
+}
+
+#[test]
 fn a_flow_that_a_budget_weakened_marks_the_claim_and_a_structural_limit_does_not() {
     let winner = exact(0x40_1008, WEAK, START);
     let flow_work = Some(Exhaustion::Cfg(CfgResource::FlowWork));
@@ -1291,4 +1363,93 @@ fn a_flow_that_a_budget_weakened_marks_the_claim_and_a_structural_limit_does_not
         budget_cause(FlowStatus::Complete, OverlapResolution::Exact),
         None
     );
+}
+
+/// Which states of a site a second examination may not answer over a first
+/// one. A jump through a table has the ones of its site, and a reference keeps
+/// its mark, so none of its states is one.
+#[test]
+fn only_a_claim_that_denies_the_site_turns_a_second_examination_down() {
+    let by = Va(0x40_1000);
+    let status = Weakness::Partial {
+        status: FlowStatus::Complete,
+    };
+    let weak = |start| {
+        SiteClaim::Unverified(SiteDoubt::WeakOnly {
+            by,
+            weakness: status,
+            start,
+        })
+    };
+    let stub = |check| {
+        SiteClaim::Unverified(SiteDoubt::Stub {
+            handler: by,
+            by,
+            check,
+        })
+    };
+    let inside = Coverage::Inside { start: by, len: 5 };
+    let denying = [
+        SiteClaim::InsideInstruction {
+            start: by,
+            len: 5,
+            by,
+        },
+        SiteClaim::InsideData {
+            start: by,
+            len: 8,
+            kind: DataKind::AddressTable,
+            by,
+        },
+        SiteClaim::Unverified(SiteDoubt::ProbablyInside {
+            by,
+            within: inside,
+            gap: Gap::StrongerCovers { other: by },
+        }),
+        SiteClaim::Unverified(SiteDoubt::Conflict {
+            first: by,
+            second: by,
+        }),
+        weak(false),
+        stub(StubCheck::NotStubStart),
+    ];
+    let jump = |site| JumpClaim {
+        site,
+        exact: [None; MAX_CANDIDATES],
+        weak: None,
+        contested: Some(by),
+    };
+    for claim in denying {
+        assert!(claim.denies() && jump(claim).denies(), "{claim:?}");
+    }
+    let keeping = [
+        weak(true),
+        stub(StubCheck::WeakFlow(status)),
+        stub(StubCheck::NotDirectBranch),
+        stub(StubCheck::TargetMismatch { target: by }),
+        SiteClaim::Unverified(SiteDoubt::NoCoverage {
+            examined: 4,
+            stop: Stop::Window,
+        }),
+    ];
+    for claim in keeping {
+        assert!(!claim.denies() && !jump(claim).denies(), "{claim:?}");
+    }
+
+    let weak = |encodes| {
+        OperandClaim::Unverified(OperandDoubt::WeakOnly {
+            by,
+            weakness: status,
+            at: inside,
+            encodes,
+        })
+    };
+    let other = OperandClaim::Unverified(OperandDoubt::NotEncoded { by, at: inside });
+    let disagrees = OperandClaim::Unverified(OperandDoubt::Conflict {
+        first: by,
+        second: by,
+    });
+    for claim in [other, disagrees, weak(false), weak(true)] {
+        assert!(!claim.denies(), "{claim:?}");
+    }
 }

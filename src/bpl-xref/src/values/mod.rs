@@ -9,6 +9,12 @@
 //! ([`Evidence`]). Only a `Proven` answer may be stated
 //! ([`ValueAnswer::assert`]).
 //!
+//! The flow of a class constructor is exact only under a supposition about
+//! the program ([`Supposition::ConstructorFrame`]), which every value given of
+//! it carries ([`ValueAnswer::program`]). A session that does not accept it
+//! ([`crate::analysis::Analysis::supposing`]) never looks for the frame, and
+//! the function stays `Degraded`.
+//!
 //! [`crate::analysis::Analysis::values`] asks the queries in batches, each
 //! function once with all its queries. Per function, the flow comes from the
 //! session's flow cache, the targets of its calls are prepared with that
@@ -34,33 +40,39 @@
 
 mod answer;
 mod definition;
+#[cfg(test)]
+pub(crate) mod local;
 mod query;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 pub use answer::{
     Atom, Atoms, Evidence, NotAnalyzed, Symbol, SymbolKind, TopCause, Value, ValueAnswer,
 };
 pub(crate) use answer::{Resolve, present, present_work};
 pub use definition::{DefEvidence, DefinitionAnswer, DefinitionQuery, Load};
-pub(crate) use definition::{answer_definitions, unasked};
+pub(crate) use definition::{TraceBuffers, answer_definitions, trace_function, unasked};
 pub use query::{Location, Point, ValueQuery, Width};
+pub use trace::{AskedValue, Refusal, Trace, TraceReader, Traced};
 
 use crate::PeView;
 use crate::Va;
-use crate::abi::{BodyReader, EffectCache};
+use crate::abi::{BodyReader, ConstructorFrame, EffectCache, Owed, constructor_frame};
 use crate::analysis::FlowTables;
 use crate::cfg::{
     CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowFailure, FlowKey, FlowOptions,
-    FlowStatus, WorkKind, search_work as searched,
+    FlowStatus, FrameKind, WorkKind, search_work as searched,
 };
+use crate::dataflow::frame::LocalStats;
 pub(crate) use crate::dataflow::points::Buffers;
 use crate::dataflow::points::{self, Finder, Located, Position, Read, Reads, Wanted};
 use crate::dataflow::{
     self, DataflowOptions, DataflowResult, DefinitionStats, DegradeCause, EBP, FlowEvidence, Gpr,
-    HypothesisSet, KeptAtReturns, Observe, Part, SET_ATOMS, Solution, VisitOrder,
+    HypothesisSet, KeptAtReturns, Observe, Part, Positions, SET_ATOMS, Solution, VisitOrder,
 };
 use crate::locate::Exhaustion;
+use crate::program::{ProgramSet, Supposition};
 use crate::x86::{FlowControl, Instruction};
 use crate::{ExportTable, ImportTable};
 use std::collections::BTreeMap;
@@ -129,6 +141,8 @@ pub struct ValueStats {
 /// What the value queries keep in a session.
 pub(crate) struct ValueSession {
     pub(crate) effects: EffectCache,
+    /// What the answers may suppose about the program.
+    pub(crate) accepted: ProgramSet,
     /// The quota that refused each function, given again to every later
     /// query of that function.
     refused: BTreeMap<Va, Exhaustion>,
@@ -136,20 +150,27 @@ pub(crate) struct ValueSession {
     slot: bool,
     pub(crate) stats: ValueStats,
     pub(crate) definitions: DefinitionStats,
+    pub(crate) locals: LocalStats,
+    /// What the pass over the frame found in each function that a list went past it in.
+    positions: BTreeMap<Va, Positions>,
     /// The calls of a function that still need preparation.
     calls: Vec<CallRef>,
-    /// The stubs of the try/finally frames of a function.
-    stubs: Vec<u32>,
+    /// The stubs of the exception frames of a function whose routine still
+    /// has to show its bytes.
+    stubs: Vec<(u32, FrameKind)>,
 }
 
 impl ValueSession {
     pub(crate) fn new() -> Self {
         Self {
             effects: EffectCache::new(),
+            accepted: ProgramSet::of(Supposition::ConstructorFrame),
             refused: BTreeMap::new(),
             slot: false,
             stats: ValueStats::default(),
             definitions: DefinitionStats::default(),
+            locals: LocalStats::default(),
+            positions: BTreeMap::new(),
             calls: Vec::new(),
             stubs: Vec::new(),
         }
@@ -176,7 +197,8 @@ pub(crate) fn search_work(entries: usize) -> u64 {
 /// and by the reader of the body, and whether the points were replayed.
 struct Fused<'v, 'f> {
     finder: Finder<'v>,
-    reader: BodyReader<'f>,
+    /// `None` for a constructor, whose body proves nothing to its callers.
+    reader: Option<BodyReader<'f>>,
     replayed: bool,
     /// The proof of the registers the body keeps, on the program of the
     /// analysis, when the body needs its dataflow.
@@ -186,7 +208,9 @@ struct Fused<'v, 'f> {
 impl Observe for Fused<'_, '_> {
     fn instruction(&mut self, block: usize, instruction: &Instruction) {
         self.finder.instruction(block, instruction);
-        self.reader.instruction(block, instruction);
+        if let Some(reader) = &mut self.reader {
+            reader.instruction(block, instruction);
+        }
     }
 }
 
@@ -257,7 +281,7 @@ pub(crate) fn answer_function(
         Phase::Points => &mut stats.refused_points,
         Phase::Answers => &mut stats.refused_answers,
     } += 1;
-    debug_assert!(out[start..].iter().all(|answer| answer.assert().is_none()));
+    debug_assert!(out[start..].iter().all(|answer| answer.hint().is_none()));
     if !stopped {
         session.refused.insert(function, exhaustion);
         session.slot = false;
@@ -290,6 +314,31 @@ pub(crate) enum Phase {
     Points,
     /// The forming of its answers.
     Answers,
+}
+
+/// What `flow` allows the answers to state, with the frame of the
+/// constructor that it is when its orphan is explained by one and `accepted`
+/// has the supposition that this needs. A quota that stops the search for the
+/// frame is the evidence, and never the orphan.
+fn evidence(
+    accepted: ProgramSet,
+    tables: &FlowTables<'_, '_>,
+    cfg: &mut CfgBudget<'_>,
+    flow: &Flow,
+) -> Result<(FlowEvidence, Option<ConstructorFrame>), CfgError> {
+    let evidence = dataflow::flow_evidence(flow);
+    if evidence != FlowEvidence::Degraded(DegradeCause::FrameOrphans)
+        || !accepted.contains(Supposition::ConstructorFrame)
+    {
+        return Ok((evidence, None));
+    }
+    match constructor_frame(cfg, tables.image, tables.index, tables.imports, flow) {
+        Ok(frame) => Ok((dataflow::evidence_with(flow, frame), frame)),
+        Err(CfgError::Exhausted(resource)) => {
+            Ok((FlowEvidence::Incomplete(Exhaustion::Cfg(resource)), None))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The answers of one function not refused before. Returns the quota that
@@ -368,7 +417,17 @@ fn answer(
         all(out, Evidence::NotAnalyzed(NotAnalyzed::InvalidStart));
         return Ok(None);
     }
-    match dataflow::flow_evidence(flow) {
+    // A solution is kept only of a flow that allowed it.
+    let fact = fact.filter(|solution| solution.program().is_subset(session.accepted));
+    let (evidence, frame) = if fact.is_some() {
+        (FlowEvidence::Exact, None)
+    } else {
+        let work = cfg.session_work();
+        let found = evidence(session.accepted, tables, cfg, flow);
+        session.stats.flow_work += cfg.session_work() - work;
+        found?
+    };
+    match evidence {
         FlowEvidence::Exact => {}
         FlowEvidence::Degraded(cause) => {
             all(out, Evidence::Degraded(cause));
@@ -396,16 +455,16 @@ fn answer(
         };
     }
 
-    // Three passes over the calls and the stubs of the try/finally frames,
-    // each a search among the effects, two to list the targets not prepared
-    // yet and one for the quota that their effects owe, after the
-    // preparation adds at most one effect per call and two per stub.
+    // Three passes over the calls and the stubs of the exception frames, each
+    // a search among the effects, two to list the targets not prepared yet
+    // and one for the quota that their effects owe, after the preparation
+    // adds at most one effect per call and one per stub.
     let calls = flow.calls.len();
-    let stubs = EffectCache::finally_stubs(flow).count();
+    let stubs = EffectCache::handler_stubs(flow).count();
     let work = cfg.session_work();
     let scanned = cfg.charge_work(
         CALL_PASSES
-            .saturating_mul(session.effects.search_work(calls + 2 * stubs))
+            .saturating_mul(session.effects.search_work(calls + stubs))
             .saturating_mul((calls + stubs) as u64),
         WorkKind::Query,
     );
@@ -424,7 +483,7 @@ fn answer(
         );
     }
     session.stubs.clear();
-    session.stubs.extend(EffectCache::finally_stubs(flow));
+    session.stubs.extend(EffectCache::handler_stubs(flow));
     let needed = flow
         .calls
         .iter()
@@ -469,17 +528,7 @@ fn answer(
                 cfg,
                 &session.calls,
             )
-            .and_then(|()| {
-                session.effects.prepare_handlers(
-                    image,
-                    index,
-                    tables.exports,
-                    imports,
-                    cache,
-                    cfg,
-                    &session.stubs,
-                )
-            });
+            .and_then(|()| session.effects.prepare_handlers(image, cfg, &session.stubs));
         session.stats.prepare_work += cfg.session_work() - work;
         prepared?;
         let key = FlowKey {
@@ -498,7 +547,7 @@ fn answer(
             }
             Err(error) => return Err(error),
         };
-        match dataflow::flow_evidence(flow) {
+        match dataflow::evidence_with(flow, frame) {
             FlowEvidence::Exact => {}
             FlowEvidence::Degraded(_) => {
                 return Err(CfgError::Internal("an exact flow built again is not exact"));
@@ -507,8 +556,14 @@ fn answer(
         }
         flow
     };
-    if let Some(exhaustion) = session.effects.refusal_of(&flow.calls)? {
-        return refuse(out, exhaustion, Phase::Effects);
+    let explained = frame.and_then(|frame| frame.call_in(flow));
+    match session.effects.owed(&flow.calls, explained)? {
+        Some(Owed::LinkedFrame) => {
+            all(out, Evidence::Degraded(DegradeCause::FrameLinkedByCall));
+            return Ok(None);
+        }
+        Some(Owed::Quota(exhaustion)) => return refuse(out, exhaustion, Phase::Effects),
+        None => {}
     }
     if let Some(exhaustion) = session.effects.handler_refusal(&session.stubs)? {
         return refuse(out, exhaustion, Phase::Effects);
@@ -520,6 +575,7 @@ fn answer(
         session,
         image,
         flow,
+        frame,
         cfg,
         buffers,
         |cfg, placed, solution| {
@@ -567,11 +623,14 @@ pub(crate) enum Failed {
 /// analysis, which decodes each once. The proof of the registers that the
 /// body keeps, which serves only later callers, is paid after `form`, so it
 /// never takes what the answers of this function need, and is not made when
-/// a quota refused them.
+/// a quota refused them. The body of a constructor, analysed with its
+/// `frame`, is not read, since an effect has nowhere to say what that
+/// supposes.
 pub(crate) fn analyse(
     session: &mut ValueSession,
     image: &PeView<'_>,
     flow: &Flow,
+    frame: Option<ConstructorFrame>,
     cfg: &mut CfgBudget<'_>,
     buffers: &mut Buffers,
     form: impl FnOnce(&mut CfgBudget<'_>, Placed<'_>, &Solution) -> Result<Formed, CfgError>,
@@ -599,7 +658,10 @@ pub(crate) fn analyse(
     }
     let mut observer = Fused {
         finder: Finder::new(vas, located),
-        reader: BodyReader::new(cfg, image, flow),
+        reader: match frame {
+            Some(_) => None,
+            None => Some(BodyReader::new(cfg, image, flow)),
+        },
         replayed: false,
         proof: None,
     };
@@ -607,6 +669,7 @@ pub(crate) fn analyse(
         cfg,
         image,
         flow,
+        frame,
         OPTIONS,
         &mut observer,
         |budget, program, solution, observer| -> Result<Result<Formed, Exhaustion>, CfgError> {
@@ -635,8 +698,10 @@ pub(crate) fn analyse(
                 reads: reads.reads,
             };
             let formed = form(budget, placed, solution)?;
-            if formed.is_ok() && observer.reader.needs_dataflow() {
-                observer.proof = dataflow::kept_in_program(budget, flow, program, solution);
+            let reader = observer.reader.as_ref();
+            if formed.is_ok() && reader.is_some_and(BodyReader::needs_dataflow) {
+                let proof = dataflow::kept_in_program(budget, flow, program, solution);
+                observer.proof = Some(proof);
             }
             Ok(Ok(formed))
         },
@@ -667,21 +732,23 @@ pub(crate) fn analyse(
     };
     // A body whose proof needs the dataflow is kept only with the proof that
     // the analysis made, and is read again for a call otherwise.
-    if reader.complete() {
-        let needs_dataflow = reader.needs_dataflow();
-        let facts = reader.finish(cfg)?;
-        let found = match proof {
-            Some(Ok(found)) => found,
-            _ => None,
-        };
-        if let Ok(facts) = facts
-            && (!needs_dataflow || proof.is_some_and(|proof| proof.is_ok()))
-        {
-            let facts = crate::abi::with_proof(flow, facts, found);
-            session.effects.keep_body(image, flow, facts, cfg);
+    match reader {
+        Some(reader) if reader.complete() => {
+            let needs_dataflow = reader.needs_dataflow();
+            let facts = reader.finish(cfg)?;
+            let found = match proof {
+                Some(Ok(found)) => found,
+                _ => None,
+            };
+            if let Ok(facts) = facts
+                && (!needs_dataflow || proof.is_some_and(|proof| proof.is_ok()))
+            {
+                let facts = crate::abi::with_proof(flow, facts, found);
+                session.effects.keep_body(image, flow, facts, cfg);
+            }
         }
-    } else {
-        reader.discard(cfg);
+        Some(reader) => reader.discard(cfg),
+        None => {}
     }
     Ok(match analysed? {
         (DataflowResult::Exact(solution), Some(formed)) => match formed? {
@@ -965,6 +1032,7 @@ fn points_into(
         states,
         reads,
     } = points;
+    let program = solution.program();
     let start = out.len();
     let mut next_read = 0usize;
     for query in queries {
@@ -982,7 +1050,10 @@ fn points_into(
             }
             None => None,
         };
-        let not = |cause| without(query, Evidence::NotAnalyzed(cause));
+        let not = |cause| match settled(cause, program) {
+            Ok(cause) => without(query, Evidence::NotAnalyzed(cause)),
+            Err(cause) => without(query, Evidence::Degraded(cause)),
+        };
         let Located::Start { control, .. } = located[at] else {
             out.push(match located[at] {
                 Located::Inside => not(NotAnalyzed::InsideInstruction),
@@ -1036,12 +1107,28 @@ fn points_into(
         let answer = match present(value, &atoms[..count], ebp, extra, resolve) {
             Some((found, hypotheses)) => {
                 ValueAnswer::proven(found, hypotheses, registers.reach_hypotheses())
+                    .supposing(program)
             }
             None => not(NotAnalyzed::Unreached),
         };
         out.push(answer);
     }
     Ok(Ok(()))
+}
+
+/// The doubt that `program` settles in the flow of a function analysed under it. An answer without
+/// a value is read without what it supposes, so a constructor keeps the doubt where the reason
+/// would say that no execution gets there.
+pub(crate) fn doubt(program: ProgramSet) -> Option<DegradeCause> {
+    (!program.is_empty()).then_some(DegradeCause::FrameOrphans)
+}
+
+/// Why a point has no answer in a flow analysed under `program`.
+fn settled(cause: NotAnalyzed, program: ProgramSet) -> Result<NotAnalyzed, DegradeCause> {
+    match doubt(program) {
+        Some(doubt) if cause == NotAnalyzed::Unreached => Err(doubt),
+        _ => Ok(cause),
+    }
 }
 
 /// Whether `point` is the one after its instruction, which passes the control as `control` says,

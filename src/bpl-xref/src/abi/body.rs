@@ -87,7 +87,8 @@ const EBP_BIT: u16 = 1 << crate::dataflow::EBP;
 pub enum StackWrites {
     #[default]
     None,
-    /// Only by amounts that its instructions tell, such as a `push` or `add esp, 8`, or back to
+    /// It writes the word at ESP, the return address while nothing moves ESP, or it moves ESP
+    /// only by amounts that its instructions tell, such as a `push` or `add esp, 8`, or back to
     /// its frame, such as `mov esp, ebp` or `leave`, when EBP holds nothing else in the body.
     Counted,
     /// By another value too, such as `sub esp, eax`.
@@ -113,6 +114,9 @@ pub enum ReturnStack {
     Unknown,
     /// Two paths of the body leave it at known places that differ, or one leaves it elsewhere.
     Conflict,
+    /// A `ret` finds a known address that is not the one of the call, and so it goes to another
+    /// place than the one after it.
+    Elsewhere,
 }
 
 /// Facts of an exact body.
@@ -131,13 +135,16 @@ pub struct BodyFacts {
     pub pops_conflict: bool,
     /// Where those `ret` instructions find their return address, which the counts rest on.
     pub stack: ReturnStack,
+    /// Whether any of what the dataflow found of the kept registers and of the stack rests on
+    /// [`Hypothesis::PrivateFrame`], which `kept`, `kept_under_abi` and `stack` do not say.
+    pub private: bool,
     pub stack_writes: StackWrites,
     /// Jumps to another function.
     pub tails: u32,
     /// Calls whose target the flow does not resolve, indirect calls included.
     pub unresolved_calls: u32,
     /// Blocks without a normal successor that end neither in a normal `ret` nor in a call the CFG
-    /// cuts, such as a far return or a finally terminal whose continuation the flow lacks.
+    /// cuts, such as a finally terminal whose continuation the flow lacks.
     pub other_exits: u32,
     /// Blocks that end in a call the CFG cuts.
     pub noreturn_calls: u32,
@@ -270,19 +277,29 @@ pub(crate) fn with_proof(
                 facts.stack = ReturnStack::Conflict;
                 return facts;
             };
+            if found.elsewhere {
+                facts.stack = ReturnStack::Elsewhere;
+                return facts;
+            }
             if found.reached == 0 {
                 facts.stack = unproven;
                 return facts;
             }
             let convention = HypothesisSet::of(Hypothesis::AbiAssumed);
-            facts.stack = match found.stack {
+            let mut private = false;
+            let mut rest = |found: HypothesisSet| {
+                private |= found.contains(Hypothesis::PrivateFrame);
+                let others = found.iter().filter(|&one| one != Hypothesis::PrivateFrame);
+                others.fold(HypothesisSet::EMPTY, HypothesisSet::with)
+            };
+            facts.stack = match found.stack.map(&mut rest) {
                 Some(hypotheses) if hypotheses.is_empty() => ReturnStack::Proven,
                 Some(hypotheses) if hypotheses.is_subset(convention) => ReturnStack::UnderAbi,
                 Some(_) => ReturnStack::Unknown,
                 None => unproven,
             };
             for (register, kept) in SAVED.into_iter().zip(found.kept) {
-                match kept {
+                match kept.map(&mut rest) {
                     Some(hypotheses) if hypotheses.is_empty() => facts.kept.insert(register),
                     Some(hypotheses) if hypotheses.is_subset(convention) => {
                         facts.kept_under_abi.insert(register)
@@ -291,6 +308,7 @@ pub(crate) fn with_proof(
                 }
                 facts.unrestored.remove(register);
             }
+            facts.private = private;
         }
     }
     facts
@@ -683,7 +701,7 @@ impl<'f> BodyReader<'f> {
         }
         let facts = &mut self.facts;
         facts.ret_pops = self.pops.filter(|_| !facts.pops_conflict);
-        // a far return or another exit may leave with another count
+        // another exit may leave with another count
         facts.pops = facts
             .ret_pops
             .filter(|_| facts.tails == 0 && facts.other_exits == 0);
@@ -851,7 +869,19 @@ fn sets_ebp_as_data(instruction: &Instruction) -> bool {
         }
 }
 
-/// How `instruction` changes ESP, `None` for a call or a return.
+/// Whether `instruction` writes the word at ESP by an address from ESP.
+fn writes_at_esp(instruction: &Instruction) -> bool {
+    instruction.operands().iter().any(|operand| {
+        matches!(operand.kind, OperandKind::Memory(memory)
+            if memory.base == Register::ESP && (memory.displacement as i32) < 4)
+            && !matches!(
+                operand.access,
+                OpAccess::Read | OpAccess::CondRead | OpAccess::None
+            )
+    })
+}
+
+/// How `instruction` changes ESP or the word there, `None` for a call or a return.
 fn stack_writes(instruction: &Instruction) -> StackWrites {
     let access = &instruction.access;
     let written = access.write_gpr.0 | access.conditional_write_gpr.0;
@@ -861,7 +891,11 @@ fn stack_writes(instruction: &Instruction) -> StackWrites {
             FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
         )
     {
-        return StackWrites::None;
+        return if writes_at_esp(instruction) {
+            StackWrites::Counted
+        } else {
+            StackWrites::None
+        };
     }
     let operand = |at: usize| instruction.operands().get(at).map(|operand| operand.kind);
     let esp = |at| operand(at) == Some(OperandKind::Register(Register::ESP));

@@ -457,7 +457,8 @@ fn what_an_answer_rests_on_reaches_every_part_of_it() {
     let lacks = TypeAnswer::proven(Type::NIL, values)
         .lacking(Missing::InstanceMethod)
         .lacking(Missing::NotHelper)
-        .lacking(Missing::ParameterHome);
+        .lacking(Missing::EveryCaller)
+        .lacking(Missing::VariableType);
     let all = Missing::ALL
         .map(MissingSet::of)
         .into_iter()
@@ -466,7 +467,12 @@ fn what_an_answer_rests_on_reaches_every_part_of_it() {
     assert_eq!(rests_on(&lacks), (values, Missing::ALL.to_vec()));
     assert_eq!(
         Missing::ALL.map(Missing::as_str),
-        ["instance-method", "not-a-helper", "parameter-home"]
+        [
+            "instance-method",
+            "not-a-helper",
+            "every-caller",
+            "variable-type"
+        ]
     );
 }
 
