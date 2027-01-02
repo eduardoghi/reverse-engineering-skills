@@ -60,7 +60,7 @@ TOOLS = {
     "src/ue-thing/Cargo.toml": CRATE.format("ue-thing"), "src/ue-thing/main.rs": "one\n",
     "src/ue-thing/rust-toolchain.toml": (ROOT / "src/ue-locres/rust-toolchain.toml").read_text("utf-8"),
     "src/ue-thing/reference/ue-thing": "python\n", "src/ue-thing/THIRD-PARTY-NOTICES": "a crate\n",
-    "bin/ue-thing": ". $bin/../src/native/launch.sh\n", "bin/ue-thing.cmd": "launcher\n",
+    "bin/ue-thing": ". $bin/../src/native/launch.sh\n",
     "src/new-thing/Cargo.toml": CRATE.format("new-thing"), "bin/new-thing": "python\n",
     # The program that starts the tools on Windows.
     "src/entry/Cargo.toml": CRATE.format("entry") + 'systems = ["windows"]\nstarts = ["tool", "ue-thing"]\n',
@@ -80,7 +80,7 @@ PLUGIN = {
     ".claude-plugin/plugin.json": json.dumps({"name": "plugin", "repository": "https://example.invalid/plugin", "version": "0.1.0"}),
     MARKETPLACE: json.dumps({"name": "market", "plugins": [{"name": "plugin", "source": "./"}]}, indent=4) + "\n",
     ".gitattributes": "*.cmd text eol=crlf\n*.txt text\n", ".gitignore": "bin/native/\n", ".github/workflows/ci.yml": "x\n",
-    "LICENSE": "MIT\n", "README.md": "plugin\n", "bin/tool": "#!/bin/sh\n", "bin/tool.cmd": "@tool\n", "skills/é a/SKILL.md": "a\n",
+    "LICENSE": "MIT\n", "README.md": "plugin\n", "bin/tool": "#!/bin/sh\n", "skills/é a/SKILL.md": "a\n",
     "skills/é a/run.cmd": "@tool\n",
     "src/go-inspect/build.py": BUILD, "src/go-inspect/main.txt": "one\n", "src/go-inspect/THIRD-PARTY-NOTICES": "Go\n",
     "src/other/tests/data": "x\n", "requirements-test.txt": "x\n", "tests/run_ci.py": SUITE,

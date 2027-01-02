@@ -34,10 +34,11 @@ MARKETPLACE = ".claude-plugin/marketplace.json"
 # Where a release waits until its pull request is merged, because whoever installs from the distribution repository
 # receives what its main branch has.
 BRANCH = "candidate"
-# What only serves to develop the plugin, and the marketplace file, which names the previous release. A .cmd or a
-# .bat of bin/ is left out too, because it is not how a tool of bin/ is started on Windows.
+# What only serves to develop the plugin, and the marketplace file, which names the previous release.
 LEFT_OUT = re.compile(r"tests/|src/[^/]+/tests/|src/release/|\.github/|\.gitignore$|\.gitattributes$|requirements-test\.txt$"
-                      r"|\.claude-plugin/marketplace\.json$|(?i:bin/[^/]*\.(?:cmd|bat))$")
+                      r"|\.claude-plugin/marketplace\.json$")
+# A tool of bin/ is started on Windows only through its .exe, so a source with one of these there is refused.
+NOT_IN_BIN = re.compile(r"(?i)bin/[^/]*\.(?:cmd|bat)$")
 VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 README = """\
 # {name}
@@ -111,6 +112,8 @@ def source_files(source):
         mode, path = entry.split(" ", 1)[0], entry.split("\t", 1)[1]
         if LEFT_OUT.match(path):
             continue
+        if NOT_IN_BIN.match(path):
+            sys.exit(f"release: {path!r} can't be published, because a tool of bin/ starts on Windows through its .exe")
         if mode not in ("100644", "100755") or re.search(r'["\\\n]', path):
             sys.exit(f"release: {path!r} is a link or has a name that not every system can store")
         files[path] = (mode, (source / path).read_bytes())

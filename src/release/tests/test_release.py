@@ -41,6 +41,19 @@ class Release(Repositories):
                          {name.removeprefix("plugin/"): hashlib.sha256(self.published(name)).hexdigest()
                           for name in modes if name.startswith("plugin/") and name != "plugin/SHA256SUMS"})
 
+    def test_a_script_of_cmd_in_bin_is_refused(self):
+        for path in ("bin/tool.cmd", "bin/Tool.BAT"):
+            with self.subTest(path):
+                self.commit({path: "@tool\n"})
+                p = self.run_tool("release.py", "--version", "0.2.0", "--dist", str(self.dist))
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(p.stderr.splitlines()[-1], f"release: {path!r} can't be published, because a tool "
+                                 "of bin/ starts on Windows through its .exe")
+                self.assertEqual(self.git("for-each-ref", cwd=self.dist), "")
+                self.git("rm", "-q", path)
+                self.git("commit", "-qm", "without it")
+        self.release("0.2.0")
+
     def test_marketplace_of_the_release_repository(self):
         marketplace = {"name": "market", "owner": {"name": "é"}, "plugins": [{"name": "plugin", "source": "./", "description": "a"}]}
         pinned = {"source": "git-subdir", "url": "https://example.invalid/x.git", "path": "plugin", "sha": "0" * 40}
@@ -205,8 +218,7 @@ class ThisRepository(Repositories):
         self.assertFalse([name for name in names if name.startswith(("tests/", ".github/", "src/release/", "src/bpl-xref/tests/"))])
         tracked = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", "HEAD", "bin", "skills", "ghidra_scripts", "LICENSE"],
                                  cwd=ROOT, check=True, capture_output=True).stdout.decode().split("\0")[:-1]
-        left_out = {path for path in tracked if path.startswith("bin/") and path.lower().endswith((".cmd", ".bat"))}
-        self.assertLessEqual(set(tracked) - left_out, names)
+        self.assertLessEqual(set(tracked), names)
         self.assertFalse([name for name in names if name.startswith("bin/") and name.lower().endswith((".cmd", ".bat"))])
         # One program under the name of each tool that it starts, and the names are written here too, so that one that
         # leaves the release is missed.
