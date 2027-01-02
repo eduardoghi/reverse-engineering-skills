@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use bpl_xref::images::{CellTarget, External, ImageSet, ImageVa, ModuleLink, Unresolved};
+use bpl_xref::images::{
+    CellTarget, External, ImageSet, ImageTables, ImageVa, ModuleLink, Unresolved,
+};
 use bpl_xref::program::{ProgramSet, Supposing, Supposition};
 use bpl_xref::{
     Budget, Error, ForwarderTarget, ImportTarget, Limits, PeKind, PeView, TableState, Va,
@@ -56,6 +58,14 @@ fn why<'a>(set: &ImageSet<'a>, image: usize, cell: u32) -> Unresolved<'a> {
     }
 }
 
+/// A module with the one symbol that the tests import.
+fn with_thing(name: &str) -> Vec<u8> {
+    let mut lib = Package::new(name);
+    let thing = lib.method();
+    lib.export("Thing", thing);
+    lib.build()
+}
+
 /// The image that each import descriptor of the first image leads to.
 fn links(files: &[Vec<u8>]) -> Vec<(Vec<u8>, ModuleLink)> {
     let views = views(files);
@@ -66,7 +76,7 @@ fn links(files: &[Vec<u8>]) -> Vec<(Vec<u8>, ModuleLink)> {
 
 #[test]
 fn an_image_given_twice_counts_once() {
-    let lib = Package::new("lib.bpl").build();
+    let lib = with_thing("lib.bpl");
     let mut app = Package::new("app.bpl");
     app.import("lib.bpl", "Thing");
     let app = app.build();
@@ -87,7 +97,7 @@ fn a_module_is_found_by_the_name_of_its_exports_without_case() {
         app.import(module, "Thing");
     }
     assert_eq!(
-        links(&[app.build(), Package::new("Lib70.BPL").build()]),
+        links(&[app.build(), with_thing("Lib70.BPL")]),
         [
             (b"lib70.bpl".to_vec(), ModuleLink::Given(1)),
             (b"LIB70.bpl".to_vec(), ModuleLink::Given(1)),
@@ -134,20 +144,208 @@ fn ordinals_holes_and_absent_symbols_are_apart() {
     let by_name = app.import("lib.bpl", "First");
     let by_ordinal = app.import_ordinal("lib.bpl", unnamed);
     let of_hole = app.import_ordinal("lib.bpl", hole);
-    let past_end = app.import_ordinal("lib.bpl", unnamed + 1);
-    let absent = app.import("lib.bpl", "Absent");
     let files = [app.build(), lib.build()];
     let views = views(&files);
     let set = set(&views);
+    // Nothing says that Windows refuses an empty ordinal.
+    assert_eq!(set.mismatches(), []);
+    assert_eq!(why(&set, 0, of_hole), Unresolved::NotExported);
     assert_eq!(
         set.images()[1].exports().status().state(),
         TableState::Complete
     );
     assert_eq!(follow(&set, 0, by_name), given(1, first));
     assert_eq!(follow(&set, 0, by_ordinal), given(1, second));
-    for slot in [of_hole, past_end, absent] {
-        assert_eq!(why(&set, 0, slot), Unresolved::NotExported);
+    for lacking in [
+        ImportTarget::Ordinal(0),
+        ImportTarget::Ordinal(unnamed + 1),
+        ImportTarget::Name {
+            hint: 0,
+            name: b"Absent",
+        },
+    ] {
+        let mut app = Package::new("app.bpl");
+        app.import("lib.bpl", "First");
+        for _ in 0..2 {
+            match lacking {
+                ImportTarget::Ordinal(ordinal) => app.import_ordinal("lib.bpl", ordinal),
+                ImportTarget::Name { .. } => app.import("lib.bpl", "Absent"),
+            };
+        }
+        let files = [app.build(), lib.build()];
+        assert_eq!(
+            apart(&files),
+            (vec![0], vec![(1, 0, 2, named(lacking), Some(0))])
+        );
+        let links = links(&files);
+        assert!(links.iter().all(|(_, link)| *link == ModuleLink::Missing));
     }
+}
+
+/// The positions of the images in the set and those of its mismatches, with
+/// the count of the imports, the first one and the image that stays.
+type Apart = (Vec<usize>, Vec<(usize, usize, u32, String, Option<usize>)>);
+
+fn apart(files: &[Vec<u8>]) -> Apart {
+    let views = views(files);
+    let set = set(&views);
+    let place = |image: &ImageTables<'_>| {
+        let mut ids = views.iter().map(PeView::id);
+        ids.position(|id| id == image.view().id()).unwrap()
+    };
+    let mismatches = set.mismatches().iter();
+    (
+        set.images().iter().map(place).collect(),
+        mismatches
+            .map(|one| {
+                (
+                    one.module,
+                    one.importer,
+                    one.lacking,
+                    named(one.first),
+                    one.kept,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// A package that exports `has` and imports each symbol of another one.
+fn tied(module: &str, has: &[&str], takes: &[(&str, &str)]) -> Vec<u8> {
+    let mut package = Package::new(module);
+    let code = package.method();
+    for name in has {
+        package.export(name, code);
+    }
+    for (from, name) in takes {
+        package.import(from, name);
+    }
+    package.build()
+}
+
+fn named(target: ImportTarget<'_>) -> String {
+    match target {
+        ImportTarget::Name { name, .. } => String::from_utf8(name.to_vec()).unwrap(),
+        ImportTarget::Ordinal(ordinal) => format!("#{ordinal}"),
+    }
+}
+
+/// The first image stays, whichever of the two lacks the symbol. What the
+/// others lack of one that leaves the set takes nobody else out.
+#[test]
+fn an_image_that_cannot_be_loaded_with_the_first_one_is_left_out() {
+    let app = tied("app.bpl", &["Here"], &[("one.bpl", "Lost")]);
+    let one = tied("one.bpl", &["Kept"], &[]);
+    let two = tied("two.bpl", &["Kept"], &[("one.bpl", "Gone")]);
+    let back = tied("back.bpl", &[], &[("app.bpl", "Away"), ("two.bpl", "Kept")]);
+    let files = [app.clone(), app, one, two, back];
+    let lost = (2, 0, 1, "Lost".to_owned(), Some(0));
+    let away = (0, 4, 1, "Away".to_owned(), Some(0));
+    assert_eq!(apart(&files), (vec![0, 3], vec![lost, away]));
+}
+
+/// Nothing says which of two is wrong when the imports of the first image lead
+/// to both or to none.
+#[test]
+fn two_images_that_cannot_be_loaded_together_are_both_left_out() {
+    let app = |last: &str| {
+        let takes = ["one.bpl", "three.bpl", last].map(|module| (module, "Kept"));
+        tied("app.bpl", &[], &takes)
+    };
+    let one = tied("one.bpl", &["Kept"], &[]);
+    let two = tied(
+        "two.bpl",
+        &["Kept"],
+        &[("one.bpl", "Gone"), ("one.bpl", "Kept")],
+    );
+    let three = tied("three.bpl", &["Kept"], &[("none.bpl", "Kept")]);
+    let gone = (1, 2, 1, "Gone".to_owned(), None);
+    let files = [app("two.bpl"), one, two, three];
+    assert_eq!(apart(&files), (vec![0, 3], vec![gone.clone()]));
+    let [_, one, two, three] = files;
+    let far = tied("app.bpl", &[], &[("three.bpl", "Kept")]);
+    assert_eq!(apart(&[far, one, two, three]), (vec![0, 3], vec![gone]));
+}
+
+/// Windows does not load what no import of the first image leads to, so such an
+/// image takes none of the others out. One that leaves leads to nothing.
+#[test]
+fn an_image_that_the_first_one_does_not_lead_to_is_the_wrong_one() {
+    let app = tied("app.bpl", &[], &[("mid.bpl", "Kept")]);
+    let mid = tied("mid.bpl", &["Kept"], &[("low.bpl", "Kept")]);
+    let low = tied("low.bpl", &["Kept"], &[("out.bpl", "Kept")]);
+    let far = tied("far.bpl", &["Kept"], &[("low.bpl", "Gone")]);
+    let gone = (2, 3, 1, "Gone".to_owned(), Some(2));
+    let files = [app, mid, low, far.clone()];
+    assert_eq!(apart(&files), (vec![0, 1, 2], vec![gone]));
+    // What lacks the symbol can be the one outside.
+    let app = tied("app.bpl", &[], &[("low.bpl", "Kept"), ("far.dll", "Kept")]);
+    let low = tied("low.bpl", &["Kept"], &[("far.bpl", "Kept")]);
+    let old = tied("far.bpl", &["Other"], &[]);
+    let missing = (2, 1, 1, "Kept".to_owned(), None);
+    assert_eq!(
+        apart(&[app.clone(), low.clone(), old]),
+        (vec![0], vec![missing])
+    );
+    // The module of both files that go together with the first one stays.
+    let away = tied("low.bpl", &["Kept"], &[("app.bpl", "Away")]);
+    let first = (0, 1, 1, "Away".to_owned(), Some(0));
+    let alone = tied("two.bpl", &["Kept"], &[("far.bpl", "Gone")]);
+    let last = (3, 2, 1, "Gone".to_owned(), None);
+    assert_eq!(
+        apart(&[app, away, alone, far]),
+        (vec![0], vec![first, last])
+    );
+}
+
+/// When one of two images with a name leaves, the other one is the module of
+/// that name and its symbols count.
+#[test]
+fn an_image_that_is_no_longer_ambiguous_is_compared() {
+    let app = tied("app.bpl", &[], &[("lib.bpl", "Thing")]);
+    let one = tied("lib.bpl", &["Thing"], &[("app.bpl", "Away")]);
+    let two = tied("lib.bpl", &["Other"], &[]);
+    let away = (0, 1, 1, "Away".to_owned(), Some(0));
+    let thing = (2, 0, 1, "Thing".to_owned(), Some(0));
+    assert_eq!(
+        apart(&[app.clone(), one, two]),
+        (vec![0], vec![away, thing])
+    );
+    // Two that stay are ambiguous and nobody says which one lacks it.
+    let two = [["Thing"], ["Other"]].map(|has| tied("lib.bpl", &has, &[]));
+    let [one, two] = two;
+    assert_eq!(apart(&[app, one, two]), (vec![0, 1, 2], vec![]));
+}
+
+/// A report writes the name of the symbol that is lacking, so its length is paid.
+#[test]
+fn a_long_name_that_is_lacking_is_paid() {
+    let lib = tied("lib.bpl", &["Thing"], &[]);
+    let [short, long] = [10, 1010].map(|length| {
+        let name = "N".repeat(length);
+        let files = [tied("app.bpl", &[], &[("lib.bpl", &name)]), lib.clone()];
+        let views = views(&files);
+        let given: Vec<_> = views.iter().collect();
+        let mut budget = Budget::default();
+        let set = ImageSet::build(&given, &mut budget).unwrap();
+        assert_eq!(set.mismatches().len(), 1);
+        budget.used().memory_bytes
+    });
+    // A character of the name can have four in the text, and the text can have
+    // twice the room that it needs.
+    assert_eq!(long - short, 8 * 1000);
+}
+
+/// An image that imports from itself says nothing of the ones given.
+#[test]
+fn an_image_that_lacks_what_it_imports_from_itself_stays() {
+    let app = tied(
+        "app.bpl",
+        &["Here"],
+        &[("app.bpl", "Away"), ("lib.bpl", "Thing")],
+    );
+    let lib = tied("lib.bpl", &["Thing"], &[("lib.bpl", "Away")]);
+    assert_eq!(apart(&[app, lib]), (vec![0, 1], vec![]));
 }
 
 #[test]
@@ -234,12 +432,13 @@ fn an_answer_says_that_it_supposes_the_image_given_for_a_module() {
     lib.export("Twice", thing);
     lib.export("Twice", thing + 1);
     lib.forward("Taken", "core.Real");
+    let hole = lib.export_ordinal(0);
     let mut app = Package::new("app.bpl");
     let here = app.method();
     app.align();
     let own = app.pointer(here);
     let found = app.import("lib.bpl", "Thing");
-    let absent = app.import("lib.bpl", "Absent");
+    let absent = app.import_ordinal("lib.bpl", hole);
     let twice = app.import("lib.bpl", "Twice");
     let taken = app.import("lib.bpl", "Taken");
     let missing = app.import("none.bpl", "Thing");
@@ -403,4 +602,44 @@ fn a_smaller_budget_refuses_and_never_changes_an_answer() {
         ..Limits::default()
     };
     assert!(answer(&mut Budget::new(limits)).is_ok());
+}
+
+/// A symbol that the image given takes from another module is one that it
+/// exports, even when the other one lacks it.
+#[test]
+fn a_forwarded_symbol_is_not_lacking() {
+    let mut lib = Package::new("lib.bpl");
+    lib.forward("Thing", "core.Real");
+    let app = tied("app.bpl", &[], &[("lib.bpl", "Thing")]);
+    let files = [app, lib.build(), tied("core.dll", &["Other"], &[])];
+    assert_eq!(apart(&files), (vec![0, 1, 2], vec![]));
+}
+
+/// A program loads without what it imports late.
+#[test]
+fn a_delayed_import_takes_no_image_out() {
+    let mut app = Package::new("app.bpl");
+    app.import("lib.bpl", "Thing");
+    let rva = |va: u32| va - class_images::BASE;
+    app.align();
+    let module = app.put(b"lib.bpl\0");
+    app.align();
+    let name = app.put(b"\0\0Late\0");
+    app.align();
+    let names = app.dword(rva(name));
+    app.dword(0);
+    // The addresses are RVAs, and the slots are those of the names.
+    let table = app.dword(1);
+    for value in [rva(module), 0, rva(names), rva(names), 0, 0, 0] {
+        app.dword(value);
+    }
+    app.put(&[0; 32]);
+    let mut data = app.build();
+    let header = u32::from_le_bytes(data[0x3c..0x40].try_into().unwrap()) as usize;
+    // The directory of the delayed imports is the one at 13.
+    let directory = header + 24 + 96 + 13 * 8;
+    data[directory..directory + 4].copy_from_slice(&rva(table).to_le_bytes());
+    data[directory + 4..directory + 8].copy_from_slice(&64u32.to_le_bytes());
+    let files = [data, tied("lib.bpl", &["Thing"], &[])];
+    assert_eq!(apart(&files), (vec![0, 1], vec![]));
 }

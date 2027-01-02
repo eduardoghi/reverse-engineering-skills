@@ -317,7 +317,7 @@ const fn measured(
 }
 
 /// 32 bytes from 64 lowercase hexadecimal digits.
-const fn hex32(text: &str) -> [u8; 32] {
+pub(super) const fn hex32(text: &str) -> [u8; 32] {
     const fn nibble(byte: u8) -> u8 {
         match byte {
             b'0'..=b'9' => byte - b'0',

@@ -2,4 +2,5 @@
 //! values. It depends on the decoded instruction only.
 
 pub(crate) mod flags;
+pub(crate) mod notes;
 pub(crate) mod ops;

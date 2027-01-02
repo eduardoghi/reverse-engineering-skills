@@ -336,6 +336,91 @@ fn every_construction_event_is_covered_by_the_charge() {
     assert!(super::build::GROWTHS.with(std::cell::Cell::get) > growths);
 }
 
+/// Two jumps through tables, the second one bounded by a test above the first.
+/// The entries of the first alternate between two ways to the second, so each
+/// is a run of its own, but the ones of 4, 5 and 6 are one. With `split`, the 5
+/// goes into the first jump by a way of its own, and that run leaves two states
+/// on the other way. The flow asked before it has a jump that nothing bounds,
+/// so the cache keeps that its extension is refused.
+fn behind_a_table(entries: u32, split: bool) -> Case {
+    let mut text = tab::Text::new();
+    // `cmp eax, 2 / ja X / cmp eax, n-1 / ja X / J: jmp [eax*4+T]`, and before
+    // the jump, to split, cmp eax, 5 / je J / nop
+    text.at(0x1000, &[0x83, 0xf8, 0x02]);
+    text.short(0x1003, 0x77, 0x1040);
+    text.at(0x1005, &[0x3d]);
+    text.dword(0x1006, entries - 1);
+    text.short(0x100a, 0x77, 0x1040);
+    let mut jump = 0x100c;
+    if split {
+        text.at(jump, &[0x83, 0xf8, 0x05, 0x74, 0x01, 0x90]);
+        jump += 6;
+    }
+    text.table_jump(jump, 0x85, 0x1380);
+    text.at(0x1040, &[0xc3]);
+    // Two ways to and eax, 3 / jmp [eax*4+U]
+    text.short(0x1044, 0xeb, 0x1048);
+    text.short(0x1046, 0xeb, 0x1048);
+    text.at(0x1048, &[0x83, 0xe0, 0x03]);
+    text.table_jump(0x104b, 0x85, 0x1360);
+    text.table(0x1360, &[0x1040; 4]);
+    let ways: Vec<u32> = (0..entries)
+        .map(|entry| 0x1044 + 2 * u32::from(entry % 2 == 1 && entry != 5))
+        .collect();
+    text.table(0x1380, &ways);
+    text.table_jump(0x1060, 0x85, 0x1360);
+    text_case("a table in a region", text, vec![0x1060, 0x1000])
+}
+
+/// Asks for the extended flow of every start of `case`, in one session, and
+/// checks every allocation event.
+fn probe_extensions(case: &Case) -> (Report, ExtensionStats) {
+    let mut parent = Budget::default();
+    let indexes = indexes(&case.data, &mut parent);
+    let index = CodeIndex::build(
+        &indexes.view,
+        &indexes.exports,
+        &indexes.imports,
+        &indexes.classes,
+        &mut parent,
+    )
+    .unwrap();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let mut cache = FlowCache::new();
+    test_alloc::start();
+    for &start in &case.starts {
+        cache
+            .get_extended(
+                &indexes.view,
+                &index,
+                &indexes.imports,
+                Va(BASE + u64::from(start)),
+                FlowOptions::EXTENDED,
+                &mut budget,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_conserved(&budget, &[], &cache);
+    }
+    let extensions = cache.stats.extensions;
+    drop(cache);
+    assert!(budget.accounting_consistent());
+    drop(budget);
+    (test_alloc::stop(), extensions)
+}
+
+#[test]
+fn every_extension_event_is_covered_by_the_charge() {
+    warm_up();
+    for (entries, split) in [(2, false), (40, false), (120, false), (60, true)] {
+        let case = behind_a_table(entries, split);
+        let (report, extensions) = probe_extensions(&case);
+        assert_covered(&format!("{} of {entries}, {split}", case.name), report);
+        let ended = (extensions.accepted, extensions.refused);
+        assert_eq!(ended, (1, 1), "{entries} {split} {extensions:?}");
+    }
+}
+
 /// The same builds with the tree algorithm from the start of every overlap
 /// resolution. It reserves its own arrays when it starts, and each of its
 /// allocations stays within the charge.
@@ -1239,6 +1324,130 @@ fn the_relocation_index_is_built_within_its_reservation() {
     let report = test_alloc::stop();
     assert!(report.events > 0);
     assert!(report.worst_excess <= 0, "{report:?}");
+}
+
+/// The relocation index is built in the middle of a flow, for its first
+/// table. Wherever a quota ends, the scan leaves the finish reserve whole,
+/// which the test build checks at every charge, and the session never spends
+/// more than its own limit.
+#[test]
+fn the_relocation_index_leaves_the_finish_reserve_whole() {
+    let case = relocated_jump_table();
+    let run = |work: u64, session_work: u64| {
+        let mut parent = Budget::new(crate::Limits {
+            work,
+            ..crate::Limits::default()
+        });
+        let indexes = indexes(&case.data, &mut parent);
+        let index = CodeIndex::build(
+            &indexes.view,
+            &indexes.exports,
+            &indexes.imports,
+            &indexes.classes,
+            &mut parent,
+        )
+        .unwrap();
+        let before = parent.used().work;
+        let limits = CfgLimits {
+            session_work,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let status = FlowCache::new()
+            .get(
+                &indexes.view,
+                &index,
+                &indexes.imports,
+                Va(BASE + 0x1000),
+                options(true, false),
+                &mut budget,
+            )
+            .map(|flow| flow.status);
+        let session = budget.session_work();
+        let scan = budget.stats().session_index_work;
+        drop(budget);
+        let spent = parent.used().work - before;
+        assert_eq!(spent, session);
+        assert!(session <= session_work);
+        (before, spent, scan, status)
+    };
+    let free = crate::Limits::default().work;
+    let session_work = CfgLimits::default().session_work;
+    let (before, whole, scan, status) = run(free, session_work);
+    let unresolved = FlowStatus::Partial(PartialReason::UnresolvedTarget);
+    assert_eq!(status.unwrap(), unresolved);
+    assert!(scan > 0);
+    let mut refused = [0u64; 2];
+    for cut in 0..whole {
+        let cuts = [
+            (run(free, cut), CfgResource::SessionWork),
+            (run(before + cut, session_work), CfgResource::ParentWork),
+        ];
+        for (side, ((_, _, partial, status), quota)) in cuts.into_iter().enumerate() {
+            match status {
+                Ok(status) => {
+                    assert_eq!(
+                        status,
+                        FlowStatus::Partial(PartialReason::Resource(quota)),
+                        "cut at {cut}"
+                    );
+                }
+                Err(CfgError::Exhausted(resource)) => assert_eq!(resource, quota, "cut at {cut}"),
+                Err(error) => panic!("cut at {cut}: {error:?}"),
+            }
+            refused[side] += u64::from(partial > 0 && partial < scan);
+        }
+    }
+    // The session is the first to refuse when both end at the same unit.
+    let (.., status) = run(before + whole - 1, whole - 1);
+    let both = FlowStatus::Partial(PartialReason::Resource(CfgResource::SessionWork));
+    assert_eq!(status.unwrap(), both);
+    // Some cuts end inside the scan, on each side.
+    assert!(refused.iter().all(|&cuts| cuts > 0), "{refused:?}");
+}
+
+/// The scan of the relocations is work of the session and not of the flow that
+/// asks for it first. A flow limit that ends below the cost of the scan never
+/// stops it halfway.
+#[test]
+fn the_flow_limit_does_not_bound_the_relocation_scan() {
+    let case = relocated_jump_table();
+    let run = |flow_work: u64| {
+        let mut parent = Budget::default();
+        let indexes = indexes(&case.data, &mut parent);
+        let index = CodeIndex::build(
+            &indexes.view,
+            &indexes.exports,
+            &indexes.imports,
+            &indexes.classes,
+            &mut parent,
+        )
+        .unwrap();
+        let limits = CfgLimits {
+            flow_work,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        // A flow refused by its limit is an error, and its charges stay.
+        let _ = FlowCache::new().get(
+            &indexes.view,
+            &index,
+            &indexes.imports,
+            Va(BASE + 0x1000),
+            options(true, false),
+            &mut budget,
+        );
+        (budget.flow_work(), budget.stats().session_index_work)
+    };
+    let (whole, scan) = run(CfgLimits::default().flow_work);
+    assert!(scan > 0);
+    let mut scans = [0; 2];
+    for limit in 0..=2 * whole {
+        let (_, paid) = run(limit);
+        assert!(paid == 0 || paid == scan, "{limit}: {paid} of {scan}");
+        scans[usize::from(paid > 0)] += 1;
+    }
+    assert!(scans.iter().all(|&runs| runs > 0), "{scans:?}");
 }
 
 /// A long jump table whose case bodies are runs of `nop`, over 1 000

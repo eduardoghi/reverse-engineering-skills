@@ -10,7 +10,8 @@ fn parse(data: &[u8]) -> PeView<'_> {
 }
 
 /// Besides its tables, a set pays for the comparison of each identity, for
-/// the bytes of a repeated image and for each pair of module names.
+/// the bytes of a repeated image, for each pair of module names and for each
+/// import, with its search among the exports of another image.
 #[test]
 fn a_set_pays_for_the_images_that_it_compares() {
     let long = "m".repeat(200);
@@ -20,6 +21,8 @@ fn a_set_pays_for_the_images_that_it_compares() {
         for other in 0..4 {
             package.import(&format!("{long}{other}"), "X");
         }
+        let code = package.method();
+        package.export("X", code);
         files.push(package.build());
     }
     files.push(files[1].clone());
@@ -35,9 +38,11 @@ fn a_set_pays_for_the_images_that_it_compares() {
     }
     let identities = 1 + 2 + 3;
     let names = 3 * 4 * 3 * (long.len() as u64 + 1 + 1);
+    // Each name has one byte and is compared once, and its end counts too.
+    let imports = 3 * 4 + 3 * 2 * (search_work(1) + 2 + 2);
     assert_eq!(
         budget.used().work - tables.used().work,
-        identities + files[3].len() as u64 + names
+        identities + files[3].len() as u64 + names + imports
     );
     for (at, tables) in set.images().iter().enumerate() {
         let links: Vec<_> = tables.modules().map(|(_, link)| link).collect();
@@ -68,7 +73,7 @@ fn two_images_with_one_identity_are_refused() {
 }
 
 /// The memory of a set is that of its tables, of the records of its images
-/// and of the links of its modules.
+/// and of their places, and of the links of its modules.
 #[test]
 fn the_heap_of_a_set_is_charged() {
     let mut lib = Package::new("lib.bpl");
@@ -97,7 +102,7 @@ fn the_heap_of_a_set_is_charged() {
     }
     let links: usize = set.images().iter().map(|t| t.modules().count()).sum();
     assert_eq!(links, 3);
-    let images = 4 * size_of::<ImageTables<'_>>();
+    let images = 4 * (size_of::<ImageTables<'_>>() + size_of::<usize>());
     assert_eq!(
         paid - tables.used().memory_bytes,
         (images + links * size_of::<ModuleLink>()) as u64

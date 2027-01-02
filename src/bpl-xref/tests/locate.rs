@@ -12,8 +12,8 @@ use bpl_xref::locate::{
     Coverage, DataEvidence, DecodedAt, Exhaustion, Locator, MAX_BATCH_FLOWS, Owner, Place, Symbol,
 };
 use bpl_xref::{
-    Budget, ClassIndex, CodeIndex, ExportKind, ExportTable, ImportTable, ImportTarget, Limits,
-    PeView, Va,
+    Budget, ClassIndex, CodeIndex, Error, ExportKind, ExportTable, ImportTable, ImportTarget,
+    Limits, PeView, Va,
 };
 
 #[path = "support/locate_images.rs"]
@@ -1783,4 +1783,209 @@ fn code_evidence_at_a_data_address_keeps_it_code() {
         assert!(!matches!(answer, DecodedAt::NotCode(_)), "{answer:?}");
         assert!(budget.stats().initial_decodes > 0);
     }
+}
+
+/// The flow of a start that needs its caller counts under the ceiling too.
+#[test]
+fn batch_flow_ceiling_counts_the_starts_that_need_their_caller() {
+    let answer = |functions: u32| {
+        // Four-byte functions, constants that end as no function does, and a
+        // function that only its caller tells about.
+        let mut pe = Pe::new();
+        let function = [0x55, 0x8b, 0xec, 0xc3];
+        for at in 0..functions {
+            pe.code(TEXT_RVA + 4 * at, &function);
+        }
+        let next = TEXT_RVA + 4 * functions + 0x10;
+        pe.code(next - 4, b"\x03ABC").code(next, &function);
+        let rel = 0u32.wrapping_sub(9);
+        pe.code(next + 4, &[0xe8])
+            .code(next + 5, &rel.to_le_bytes())
+            .code(next + 9, &[0xc3]);
+        let data = pe.build();
+        let (indexes, parent) = parse(&data);
+        let session = session(&indexes, parent);
+        assert!(session.index.start(va(next)).unwrap().needs_its_caller());
+        let mut scratch = Budget::default();
+        let locator = session.locator(&mut scratch);
+        let mut vas: Vec<Va> = (0..functions).map(|at| va(TEXT_RVA + 4 * at + 1)).collect();
+        vas.push(va(next + 1));
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(
+            &mut parent,
+            CfgLimits::for_budget(&Budget::default(), 64 << 20),
+        );
+        let answers = locator
+            .decoded_at_many(&mut FlowCache::new(), &mut budget, &vas)
+            .unwrap();
+        answers.into_iter().next_back().unwrap()
+    };
+    let ceiling = MAX_BATCH_FLOWS as u32;
+    assert!(matches!(
+        answer(ceiling - 1),
+        DecodedAt::Start { len: 2, .. }
+    ));
+    // Without room for its flow, the address keeps the first answer.
+    assert_eq!(answer(ceiling), DecodedAt::NotRecovered { candidates: 4 });
+}
+
+/// A flow of the second examination that a quota cut holds the address, and
+/// the address keeps the first answer.
+#[test]
+fn a_flow_that_a_quota_cut_answers_nothing_in_the_second_examination() {
+    // A function, constants, and a long one that only its caller tells about.
+    let mut pe = Pe::new();
+    pe.code(TEXT_RVA, &[0x55, 0x8b, 0xec, 0xc3]);
+    let next = TEXT_RVA + 0x20;
+    pe.code(next - 4, b"\x03ABC")
+        .code(next, &[0x55, 0x8b, 0xec]);
+    pe.code(next + 3, &[0x90; 200])
+        .code(next + 203, &[0x5d, 0xc3]);
+    let call = TEXT_RVA + 0x900;
+    let rel = next.wrapping_sub(call + 5);
+    pe.code(call, &[0xe8])
+        .code(call + 1, &rel.to_le_bytes())
+        .code(call + 5, &[0xc3]);
+    let data = pe.build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    assert!(session.index.start(va(next)).unwrap().needs_its_caller());
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let (mut kept, mut answered) = (false, false);
+    for flow_work in (1..=2000).map(|step| step * 100) {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            flow_work,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let answers = locator
+            .decoded_at_many(&mut FlowCache::new(), &mut budget, &[va(next + 3)])
+            .unwrap();
+        match answers[0] {
+            DecodedAt::Start { via, .. } => {
+                assert_eq!(via.status, FlowStatus::Complete, "{flow_work}");
+                answered = true;
+            }
+            ref other => {
+                // The first examination alone, which has one candidate.
+                assert!(
+                    matches!(
+                        other,
+                        DecodedAt::Absent { .. } | DecodedAt::NotRecovered { candidates: 1 }
+                    ),
+                    "{flow_work}: {other:?}"
+                );
+                kept = true;
+            }
+        }
+        if answered {
+            break;
+        }
+    }
+    assert!(kept && answered, "{kept} {answered}");
+}
+
+/// The second examination of an address builds no more flows than it has
+/// candidates, however many starts need their caller.
+#[test]
+fn an_address_in_no_function_is_examined_again_with_four_starts_at_most() {
+    let fetched = |count: u32| {
+        // A function, then `count` that only their callers tell about, data,
+        // and the calls.
+        let mut pe = Pe::new();
+        let function = [0x55, 0x8b, 0xec, 0xc3];
+        pe.code(TEXT_RVA, &function);
+        for number in 0..count {
+            let at = TEXT_RVA + 0x10 + 8 * number;
+            pe.code(at, b"\x03ABC").code(at + 4, &function);
+            let call = TEXT_RVA + 0x1000 + 8 * number;
+            let rel = (at + 4).wrapping_sub(call + 5);
+            pe.code(call, &[0xe8])
+                .code(call + 1, &rel.to_le_bytes())
+                .code(call + 5, &[0xc3]);
+        }
+        let data = pe.build();
+        let (indexes, parent) = parse(&data);
+        let session = session(&indexes, parent);
+        let waiting = session.index.starts().iter();
+        assert_eq!(
+            waiting.filter(|start| start.needs_its_caller()).count(),
+            count as usize
+        );
+        let mut scratch = Budget::default();
+        let locator = session.locator(&mut scratch);
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(
+            &mut parent,
+            CfgLimits::for_budget(&Budget::default(), 64 << 20),
+        );
+        let mut cache = FlowCache::new();
+        let address = va(TEXT_RVA + 0x10 + 8 * count + 0x20);
+        let answers = locator
+            .decoded_at_many(&mut cache, &mut budget, &[address])
+            .unwrap();
+        assert!(
+            matches!(
+                answers[0],
+                DecodedAt::Absent { .. } | DecodedAt::NotRecovered { .. }
+            ),
+            "{answers:?}"
+        );
+        cache.stats.misses
+    };
+    // The one function, and then the four nearest.
+    for count in [4, 16, 256] {
+        assert_eq!(fetched(count), 5, "{count}");
+    }
+    assert_eq!(fetched(0), 1);
+}
+
+/// A quota that ends at the six bytes of a thunk is an error of the caller,
+/// and never a target without a name.
+#[test]
+fn a_quota_never_takes_the_name_of_an_import() {
+    let data = sample().build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let named = |work: u64| {
+        let mut budget = Budget::new(Limits {
+            work,
+            ..Limits::default()
+        });
+        let mut symbols = 0;
+        let name = locator.call_target_name(va(THUNK), &mut budget);
+        let name = name.map(|name| name.is_some());
+        let mut budget = Budget::new(budget.limits());
+        let seen = locator.symbols_at(va(THUNK), &mut budget, |_| symbols += 1);
+        (name, seen.map(|()| symbols))
+    };
+    let (name, whole) = named(1_000);
+    assert!(name.unwrap() && whole.is_ok());
+    let whole = whole.unwrap();
+    let mut refused = [0; 2];
+    for work in 0..100 {
+        let (name, symbols) = named(work);
+        match name {
+            Ok(name) => assert!(name, "{work}"),
+            Err(error) => {
+                assert!(matches!(error, Error::Limit("work")), "{error}");
+                refused[0] += 1;
+            }
+        }
+        match symbols {
+            Ok(symbols) => assert_eq!(symbols, whole, "{work}"),
+            Err(error) => {
+                assert!(matches!(error, Error::Limit("work")), "{error}");
+                refused[1] += 1;
+            }
+        }
+    }
+    assert!(
+        refused.iter().all(|&runs| runs > 0 && runs < 100),
+        "{refused:?}"
+    );
 }

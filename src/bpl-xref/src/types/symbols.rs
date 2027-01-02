@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::cfg::search_work;
+use crate::sorting::sort_with;
 use crate::{Budget, Error, Result};
 
 /// A class of a module that was not given, in one [`Symbols`].
@@ -18,7 +19,6 @@ pub struct ClassSymbol<'a> {
 
 impl ClassSymbol<'_> {
     fn order(&self, other: &ClassSymbol<'_>) -> Ordering {
-        crate::look();
         let lower = |byte: &u8| byte.to_ascii_lowercase();
         let modules = self.module.iter().map(lower);
         self.symbol
@@ -48,7 +48,11 @@ impl<'a> Symbols<'a> {
         let bytes: u64 = symbols.iter().map(ClassSymbol::work).sum();
         budget.sort(symbols.len())?;
         budget.work(2 * search_work(symbols.len()) * bytes)?;
-        symbols.sort_unstable_by(ClassSymbol::order);
+        sort_with(
+            &mut symbols,
+            |one, other| one.order(other).is_lt(),
+            |room, half| budget.allocate(room, half),
+        )?;
         symbols.dedup_by(|one, other| one.order(other).is_eq());
         let count = u32::try_from(symbols.len()).map_err(|_| Error::Limit("symbol count"))?;
         let mut order = Vec::new();
@@ -85,9 +89,10 @@ impl<'a> Symbols<'a> {
         budget: &mut Budget,
     ) -> Result<std::result::Result<usize, usize>> {
         budget.work(search_work(self.order.len()) * symbol.work())?;
-        Ok(self
-            .order
-            .binary_search_by(|&at| self.symbols[at as usize].order(&symbol)))
+        Ok(self.order.binary_search_by(|&at| {
+            crate::look();
+            self.symbols[at as usize].order(&symbol)
+        }))
     }
 
     /// The number of the symbol, when it has one.
