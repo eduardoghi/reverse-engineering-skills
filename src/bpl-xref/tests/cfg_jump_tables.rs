@@ -657,6 +657,38 @@ fn overlapping_tables_with_different_bases_reject_both() {
 }
 
 #[test]
+fn a_table_that_crosses_one_of_another_base_is_rejected() {
+    // Three sites, each with the first entry of its table and how many it has.
+    let kept = |tables: [(u32, u8); 3]| {
+        let mut text = Text::new();
+        text.short(0x1000, 0x74, 0x1020);
+        text.short(0x1002, 0x78, 0x1040);
+        for (at, (table, entries)) in [0x1004, 0x1020, 0x1040].into_iter().zip(tables) {
+            text.at(at, &[0x83, 0xf8, entries - 1]);
+            text.short(at + 3, 0x77, 0x1058);
+            text.table_jump(at + 5, 0x85, table);
+        }
+        text.at(0x1058, &[0xc3]);
+        text.table(0x1060, &[0x1080; 8]);
+        text.at(0x1080, &[0xc3]);
+        let flow = build(&image(&text, None), true);
+        let sites: Vec<u32> = flow
+            .jump_tables
+            .iter()
+            .map(|table| table.site_rva)
+            .collect();
+        let rejected = vec![UnresolvedReason::JumpTableOverlap; 3 - sites.len()];
+        assert_eq!(flow.reasons(), rejected, "{flow:?}");
+        sites
+    };
+    // The last table is inside the longer of the two that share a base, and
+    // past the shorter one.
+    assert_eq!(kept([(0x1060, 2), (0x1060, 8), (0x1070, 2)]), [0x1009]);
+    // The first table reaches both of the two that share a base.
+    assert_eq!(kept([(0x1060, 4), (0x1068, 4), (0x1068, 6)]), []);
+}
+
+#[test]
 fn oscillating_tables_are_left_unsettled() {
     // A mask table whose extent covers the start of a second table that is
     // reached only through the first one. Rejecting both removes the second

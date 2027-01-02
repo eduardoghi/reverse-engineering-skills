@@ -11,8 +11,9 @@ use std::hash::Hasher;
 use super::address_map::AddressMap;
 use super::exceptions::FrameSet;
 use super::overlap;
+use super::region::Transfers;
 use super::rtl::Mark;
-use super::tables::TableSet;
+use super::tables::{TableRecord, TableSet};
 use super::*;
 use crate::code_index::sort_bound;
 use crate::strings::counted_sort_bound;
@@ -56,6 +57,35 @@ impl StructureState {
             .chain(self.frame_targets())
     }
 
+    /// Whether every active table of `settled` is here, unchanged.
+    fn keeps_tables(&self, settled: &Self) -> bool {
+        settled.tables.active().all(|record| {
+            let peer = self.tables.record(record.site);
+            peer.is_some_and(|peer| self.tables.same(peer, &settled.tables, record))
+        })
+    }
+
+    /// Whether every active table of `before` is still active, with no
+    /// selector value less, and every active frame is unchanged.
+    fn grows(&self, before: &Self) -> bool {
+        let ends = |state: &Self, site: u32, bound: u32| {
+            let low = i64::from(state.tables.low(site));
+            (low, low + i64::from(bound))
+        };
+        let tables = before.tables.active().all(|record| {
+            self.tables.record(record.site).is_some_and(|peer| {
+                let (low, end) = ends(before, record.site, record.bound);
+                let (now_low, now_end) = ends(self, record.site, peer.bound);
+                peer.reason.is_none() && now_low <= low && now_end >= end
+            })
+        });
+        tables
+            && before.frames.active().all(|record| {
+                let peer = self.frames.record(record.site);
+                peer.is_some_and(|peer| self.frames.same(peer, &before.frames, record))
+            })
+    }
+
     /// Rejects structures that are not confirmed. Returns whether any record
     /// changed.
     fn reject_unconfirmed(&mut self) -> bool {
@@ -71,6 +101,15 @@ impl StructureState {
     fn bytes(&self) -> u64 {
         self.tables.bytes() + self.frames.bytes()
     }
+}
+
+/// What a round of the second phase leaves.
+enum Extended {
+    /// Another round has to look at the state, which grew.
+    Grew,
+    /// A fixed point.
+    Settled,
+    Refused,
 }
 
 /// Successor edges and data ranges that a resolution uses, from one state.
@@ -183,6 +222,8 @@ pub(super) struct KeptScan {
     /// continuations of the finally frames sort them.
     pub jumps: Vec<(u32, u32)>,
     pub addresses: Addresses,
+    /// What the regions read, only in the second phase of an extended flow.
+    pub transfers: Option<Transfers>,
     bytes: u64,
 }
 
@@ -225,6 +266,12 @@ impl Resolution {
             .rev()
             .take_while(|&candidate| self.keys[candidate] >= floor)
             .find(|&candidate| self.kept[candidate])
+    }
+
+    /// The position of the kept instruction that starts at `rva`.
+    pub(super) fn position(&self, rva: u32) -> Option<usize> {
+        let found = self.keys.binary_search(&rva).ok();
+        found.filter(|&index| self.kept[index])
     }
 }
 
@@ -286,7 +333,11 @@ impl Builder<'_, '_, '_> {
             // not a fixed point.
             if next == current && !next.reject_unconfirmed() {
                 self.drop_state(next);
-                self.settle_final(current, resolution);
+                if self.can_extend(&current) {
+                    self.extend(current, resolution, rounds, decoder, kind);
+                } else {
+                    self.settle_final(current, resolution);
+                }
                 return;
             }
             self.release_resolution(resolution);
@@ -309,6 +360,184 @@ impl Builder<'_, '_, '_> {
             }
             current = next;
         }
+    }
+
+    /// Whether the settled `state` leaves a site that a region may bound. It
+    /// does not ask whether the request reads exception frames, because an
+    /// extension without them runs and is always refused.
+    fn can_extend(&self, state: &StructureState) -> bool {
+        let lacks_bound =
+            |record: &TableRecord| record.reason.is_some_and(UnresolvedReason::lacks_bound);
+        self.extension.is_some() && state.tables.records.iter().any(lacks_bound)
+    }
+
+    /// Second phase of an extended flow. The rounds go on from the settled
+    /// state with regions, and every state must keep what the one before
+    /// accepted. The flow is the one of a fixed point that keeps every
+    /// instruction of the first phase, if `finish` finds it exhaustive.
+    /// Anything else is refused, with the flow of the last round that grew or
+    /// an empty one. The flow of the first phase is another request.
+    fn extend(
+        &mut self,
+        settled: StructureState,
+        resolution: Resolution,
+        rounds: u32,
+        decoder: &mut Decoder<'_>,
+        kind: WorkKind,
+    ) {
+        self.region_work = Some(region::MAX_FLOW_WORK);
+        let outcome = self.extended(&settled, &resolution, rounds, decoder, kind);
+        self.region_work = None;
+        self.release_resolution(resolution);
+        self.drop_state(settled);
+        match outcome {
+            Ok(Some((state, extended, ended))) => {
+                self.end_extension(ended);
+                self.settle_final(state, extended);
+            }
+            refused => {
+                if let Err(stop) = refused {
+                    self.stop(stop);
+                }
+                self.end_extension(Ended::Refused);
+                self.withdrawn = Some(self.stop.unwrap_or(PartialReason::UnresolvedTarget));
+            }
+        }
+    }
+
+    fn extended(
+        &mut self,
+        settled: &StructureState,
+        first: &Resolution,
+        rounds: u32,
+        decoder: &mut Decoder<'_>,
+        kind: WorkKind,
+    ) -> Result<Option<(StructureState, Resolution, Ended)>, CfgStop> {
+        let mut state = self.intersect(settled, settled)?;
+        let mut grown = None;
+        let mut left = Ok(Extended::Refused);
+        for round in rounds + 1..=MAX_RECOVERY_ROUNDS {
+            self.metrics.recovery_rounds = round;
+            left = self.extension_round(settled, first, &mut state, &mut grown, decoder, kind);
+            if !matches!(left, Ok(Extended::Grew)) {
+                break;
+            }
+        }
+        let ended = match left {
+            Ok(Extended::Settled) => Ended::Accepted,
+            _ => Ended::Refused,
+        };
+        if let Some(resolution) = grown {
+            // A refused flow still shows where its start may go. The tables that
+            // it followed are in the bytes, and only their size is not proven.
+            if left.is_ok() {
+                return Ok(Some((state, resolution, ended)));
+            }
+            self.release_resolution(resolution);
+        }
+        self.drop_state(state);
+        left.map(|_| None)
+    }
+
+    /// One round of the second phase. `state` is what the kept set `grown`
+    /// was resolved with, and `None` there is the kept set of the first
+    /// phase.
+    fn extension_round(
+        &mut self,
+        settled: &StructureState,
+        first: &Resolution,
+        state: &mut StructureState,
+        grown: &mut Option<Resolution>,
+        decoder: &mut Decoder<'_>,
+        kind: WorkKind,
+    ) -> Result<Extended, CfgStop> {
+        let seen = grown.as_ref().unwrap_or(first);
+        if !self.returns_from_calls(seen)? {
+            return Ok(Extended::Refused);
+        }
+        let mut next = self.recognize_state(seen, state, decoder)?;
+        if let Err(stop) = self.charge_comparisons(settled, state, &next) {
+            self.drop_state(next);
+            return Err(stop);
+        }
+        if next == *state && !next.reject_unconfirmed() {
+            self.drop_state(next);
+            // Without a kept set of its own, the regions bounded nothing.
+            let holds = match grown {
+                Some(grown) => self.keeps_all(first, grown)?,
+                None => false,
+            };
+            return Ok(if holds {
+                Extended::Settled
+            } else {
+                Extended::Refused
+            });
+        }
+        // A region that gives no table changes nothing, not even the reason
+        // of the site.
+        let news =
+            grown.is_some() || next.tables.active().count() != settled.tables.active().count();
+        if !news || !next.keeps_tables(settled) || !next.grows(state) {
+            self.drop_state(next);
+            return Ok(Extended::Refused);
+        }
+        self.drop_state(std::mem::replace(state, next));
+        if let Some(old) = grown.take() {
+            self.release_resolution(old);
+        }
+        self.set_structure_reserve(state)?;
+        self.enqueue_roots(state);
+        self.decode(decoder, kind);
+        if self.stop.is_some() {
+            return Ok(Extended::Refused);
+        }
+        let structure = self.structure(state)?;
+        let resolved = self.resolve_kept(&structure);
+        self.release_structure(structure);
+        *grown = Some(resolved?);
+        Ok(Extended::Grew)
+    }
+
+    /// Pays the comparisons of a round, `next == state`,
+    /// `next.keeps_tables(settled)` and `next.grows(state)`.
+    fn charge_comparisons(
+        &mut self,
+        settled: &StructureState,
+        state: &StructureState,
+        next: &StructureState,
+    ) -> Result<(), CfgStop> {
+        let read = settled.items() + 2 * state.items() + next.items();
+        // A record is looked for in the other state, and its bound in both.
+        let found = search_work(next.records().max(state.records()));
+        let looks = ((settled.records() + state.records()) as u64).saturating_mul(3 * found);
+        self.budget.charge_reserved_work(
+            read.saturating_add(looks)
+                .saturating_mul(STATE_COMPARE_WORK),
+        )
+    }
+
+    /// Whether every instruction kept in `first` is kept in `second`, whose
+    /// candidates hold the ones of `first`.
+    fn keeps_all(&mut self, first: &Resolution, second: &Resolution) -> Result<bool, CfgStop> {
+        let read = (first.keys.len() + second.keys.len()) as u64;
+        self.budget
+            .charge_reserved_work(read.saturating_mul(STRUCTURE_SCAN_WORK))?;
+        let mut peers = second.keys.iter().zip(&second.kept);
+        Ok(first
+            .keys
+            .iter()
+            .zip(&first.kept)
+            .filter(|&(_, &kept)| kept)
+            .all(|(key, _)| peers.any(|(peer, &kept)| peer == key && kept)))
+    }
+
+    /// Whether no kept call is one that the flow takes as never returning.
+    fn returns_from_calls(&mut self, resolution: &Resolution) -> Result<bool, CfgStop> {
+        let read = resolution.keys.len() as u64;
+        self.budget
+            .charge_reserved_work(read.saturating_mul(STRUCTURE_SCAN_WORK))?;
+        let mut records = resolution.records.iter().zip(&resolution.kept);
+        Ok(!records.any(|(record, &kept)| kept && record.mark == Mark::NoReturn))
     }
 
     /// Ends recovery without structures after a quota stop. The final
@@ -483,9 +712,11 @@ impl Builder<'_, '_, '_> {
             } else {
                 Addresses::Marks(vec![false; marks])
             },
+            transfers: None,
             bytes,
         };
-        match self.fill_scan(&mut scan, resolution, current) {
+        let filled = self.fill_scan(&mut scan, resolution, current);
+        match filled.and_then(|()| self.list_transfers(&mut scan, resolution, current)) {
             Ok(()) => Ok(scan),
             Err(stop) => {
                 self.drop_scan(scan);
@@ -604,7 +835,7 @@ impl Builder<'_, '_, '_> {
     }
 
     pub(super) fn drop_scan(&mut self, scan: KeptScan) {
-        let bytes = scan.bytes;
+        let bytes = scan.bytes + scan.transfers.as_ref().map_or(0, Transfers::bytes);
         drop(scan);
         self.temp_release(bytes);
     }

@@ -221,7 +221,7 @@ fn bare(record: &FrameRecord) -> FrameRecord {
 }
 
 impl FrameSet {
-    fn same(&self, left: &FrameRecord, other: &Self, right: &FrameRecord) -> bool {
+    pub(super) fn same(&self, left: &FrameRecord, other: &Self, right: &FrameRecord) -> bool {
         bare(left) == bare(right)
             && self.targets(left) == other.targets(right)
             && self.entries(left) == other.entries(right)

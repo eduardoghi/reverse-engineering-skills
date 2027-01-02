@@ -14,6 +14,7 @@ use iced_x86::{ConditionCode, FlowControl};
 
 use super::budget::{FaultSite, LoanError, parent_resource};
 use super::*;
+use crate::claim::budget_cause;
 use crate::code_index::{CodeIndex, StartEvidence};
 use crate::symbols::{ImportSlot, ImportTable};
 use crate::x86::{
@@ -28,6 +29,8 @@ mod exceptions;
 mod overlap;
 #[cfg(test)]
 pub(crate) use overlap::{take_meter, with_ceiling};
+mod paths;
+mod region;
 mod rounds;
 mod rtl;
 mod tables;
@@ -311,6 +314,13 @@ struct Builder<'a, 'b, 'c> {
     structural_roots: bool,
     /// The decoded instructions that a round reads.
     candidates: Candidates,
+    /// Work that the regions of the flow may still do. Only the second phase
+    /// of an extended flow has regions.
+    region_work: Option<u64>,
+    /// Why the second phase did not settle, which leaves the flow empty.
+    withdrawn: Option<PartialReason>,
+    /// Where an extended flow says how it ended and what its regions proved.
+    extension: Option<&'b mut Extension>,
     #[cfg(test)]
     reverse_pending: bool,
     /// Push candidates examined for finally continuations.
@@ -322,7 +332,9 @@ struct Builder<'a, 'b, 'c> {
 }
 
 /// Builds the flow of `start`. `make_room`, given by the cache, can evict
-/// cached flows when the finished flow does not fit the retained quota.
+/// cached flows when the finished flow does not fit the retained quota. Only
+/// options that ask for the extension use `extension`, whose bounds count in
+/// the bytes of the flow.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     image: &'a PeView<'a>,
@@ -333,6 +345,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     budget: &'b mut CfgBudget<'c>,
     build_kind: BuildKind,
     make_room: Option<MakeRoom<'b>>,
+    extension: Option<&'b mut Extension>,
 ) -> Result<Flow, CfgError> {
     let decode_kind = WorkKind::from(build_kind);
     if image.id() != index.image_id() || image.id() != imports.image_id() {
@@ -365,6 +378,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     let mut builder = Builder::new(image, index, imports, options, start_rva.0, end_rva, budget);
     builder.span_limited = span_end <= section_end;
     builder.make_room = make_room;
+    builder.extension = extension.filter(|_| options.extend);
     if let Err(stop) = builder.temp_reserve(FLOW_TREE_BYTES) {
         builder.stop(stop);
         return Ok(builder.finish(key));
@@ -428,6 +442,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             resolved: false,
             structural_roots: false,
             candidates: Candidates::default(),
+            region_work: None,
+            withdrawn: None,
+            extension: None,
             #[cfg(test)]
             reverse_pending: false,
             #[cfg(test)]
@@ -1011,6 +1028,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let pending_bytes = QUEUE_BYTES.saturating_mul(self.pending.len() as u64);
         self.pending = BTreeSet::new();
         self.temp_release(pending_bytes);
+        if let Some(reason) = self.withdrawn {
+            self.decoded = BTreeMap::new();
+            return self.empty_result(key, reason);
+        }
         #[cfg(test)]
         if !self.decoded.is_empty() {
             self.budget.arm_finish_probe(self.decoded.len());
@@ -1646,13 +1667,19 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 return self.empty_result(key, resource_reason(stop));
             }
         };
-        // A table shared by several sites keeps one range with the largest
-        // extent, the first of them in this order.
+        // A table shared by several sites keeps one range with every entry that
+        // they reach. Only the sites of regions start at different entries.
         if let Err(stop) = self.sort_counted(&mut data_ranges) {
             drop((blocks, block_index, out_edges, calls, unresolved));
             return self.empty_result(key, resource_reason(stop));
         }
-        data_ranges.dedup_by_key(|range| (range.start_rva, range.kind as u8));
+        data_ranges.dedup_by(|next, kept| {
+            let meets = next.kind == kept.kind && next.start_rva < kept.start_rva + kept.len;
+            if meets {
+                kept.len = kept.len.max(next.start_rva + next.len - kept.start_rva);
+            }
+            meets
+        });
         let mut flow = Flow {
             key,
             status,
@@ -1669,14 +1696,17 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             metrics: self.metrics,
             overlap_resolution: self.overlap_resolution(),
         };
+        let mut bounds = std::mem::take(&mut self.structures.tables.bounds);
         if flow.blocks.is_empty() {
             clear_to_empty_vectors(&mut flow);
-        } else if flow_retained_bytes(&flow) > self.budget.limits.single_flow_bytes {
+        } else if retained_with(&flow, &mut bounds) > self.budget.limits.single_flow_bytes {
             #[cfg(test)]
             note_finish_loss(PartialReason::Resource(CfgResource::SingleFlow));
             clear_to_empty(&mut flow, PartialReason::Resource(CfgResource::SingleFlow));
+        } else {
+            self.check_extended(&mut flow);
         }
-        let final_live = flow_retained_bytes(&flow);
+        let final_live = retained_with(&flow, &mut bounds);
         if final_live > self.temp_bytes {
             let extra = final_live - self.temp_bytes;
             match self.budget.reserve_temp(extra) {
@@ -1689,7 +1719,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
             }
         }
-        let final_live = flow_retained_bytes(&flow);
+        let final_live = retained_with(&flow, &mut bounds);
         let mut transferred = self.budget.transfer_temp_to_retained(final_live);
         if matches!(
             transferred,
@@ -1708,7 +1738,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             // The transferred bytes are no longer temporary for this builder.
             self.temp_bytes -= final_live.min(self.temp_bytes);
         }
-        flow.live_bytes = flow_retained_bytes(&flow);
+        flow.live_bytes = retained_with(&flow, &mut bounds);
+        if let Some(extension) = self.extension.as_mut() {
+            extension.bounds = bounds;
+        }
         flow.metrics.instructions = flow
             .blocks
             .iter()
@@ -1732,6 +1765,33 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         self.temp_release(self.temp_bytes);
         self.budget.end_finish();
         flow
+    }
+
+    /// Refuses an extended flow that is not exhaustive. The one that a quota
+    /// stopped is no refusal, since it says nothing of what more of the quota
+    /// would give.
+    fn check_extended(&mut self, flow: &mut Flow) {
+        let accepted = |extension: &&mut Extension| extension.ended == Ended::Accepted;
+        if !self.extension.as_ref().is_some_and(accepted)
+            || budget_cause(flow.status, flow.overlap_resolution).is_some()
+        {
+            return;
+        }
+        let work = flow.exhaustive_work();
+        if let Err(stop) = self.budget.charge_work(work, WorkKind::Construction) {
+            let reason = resource_reason(stop);
+            #[cfg(test)]
+            note_finish_loss(reason);
+            clear_to_empty(flow, reason);
+        } else if !flow.exhaustive() {
+            self.end_extension(Ended::Refused);
+        }
+    }
+
+    fn end_extension(&mut self, ended: Ended) {
+        if let Some(extension) = self.extension.as_mut() {
+            extension.ended = ended;
+        }
     }
 
     /// Final resolution, unless recovery already applied it. While exploration
@@ -2309,6 +2369,15 @@ fn flow_retained_bytes(flow: &Flow) -> u64 {
         + flow.data_ranges.capacity() as u64 * size_of::<DataRange>() as u64
         + flow.exception_frames.capacity() as u64 * size_of::<ExceptionFrame>() as u64
         + flow.on_entries.capacity() as u64 * size_of::<OnEntry>() as u64
+}
+
+/// The bytes of `flow` with the ones of what its regions proved, which an
+/// emptied flow drops.
+fn retained_with(flow: &Flow, bounds: &mut Vec<RegionBound>) -> u64 {
+    if flow.blocks.is_empty() {
+        *bounds = Vec::new();
+    }
+    flow_retained_bytes(flow) + bounds.capacity() as u64 * size_of::<RegionBound>() as u64
 }
 
 fn block_index_find(block_index: &[u32], target: u32) -> Option<usize> {
