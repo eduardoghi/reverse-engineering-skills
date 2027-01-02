@@ -317,6 +317,28 @@ fn a_write_of_a_bit_is_told_by_the_most_that_its_offset_can_be() {
     assert_eq!(told(&indexed, write), (4, Extent::Bytes(44)));
 }
 
+/// A byte that may be a part of an address of the frame bounds a bit offset. As a count or an index
+/// of a write that starts in the frame of the routine it is as one of no known bits, which stays there.
+#[test]
+fn a_count_or_an_index_of_a_byte_stays_in_the_frame_it_starts_in() {
+    // mov ecx, esp; and ecx, 0xff
+    let byte: [&[u8]; 2] = [&[0x8b, 0xcc], &[0x81, 0xe1, 0xff, 0, 0, 0]];
+    for (write, count) in [
+        // lea edi, [esp-32]; rep stosb
+        (&[&[0x8d, 0x7c, 0x24, 0xe0][..], &[0xf3, 0xaa]][..], 0),
+        // mov [esp+ecx-32], al
+        (&[&[0x88, 0x44, 0x0c, 0xe0]], 0),
+        // bts [esp-32], ecx and bts [esp-16], ecx
+        (&[&[0x0f, 0xab, 0x4c, 0x24, 0xe0]], 0),
+        (&[&[0x0f, 0xab, 0x4c, 0x24, 0xf0]], 1),
+        // mov edi, eax; rep stosb
+        (&[&[0x8b, 0xf8], &[0xf3, 0xaa]], 1),
+    ] {
+        let list = line(&[&byte, write].concat());
+        assert_eq!(list.len(), count, "{write:02x?}: {list:?}");
+    }
+}
+
 #[test]
 fn a_string_instruction_goes_either_way() {
     // lea edi, [eax+16]; movsd four times

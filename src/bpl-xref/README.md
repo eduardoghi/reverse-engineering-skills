@@ -1264,9 +1264,11 @@ and may not return.
   load read from the same place too, with the ones between the load and it. An index is taken to
   stay within what its known bits allow. So is the bit offset of a `bts`, `btr` or `btc`, which
   moves the write by whole dwords. With an offset of a byte, as in a routine that takes an element
-  out of a set, the write is in the 32 bytes from the address on. A write by an index of no known
-  bits, one that may change more than 255 bytes, and a repeated one whose count is not known may
-  change every position from where they start up to the address that the routine received. Past it
+  out of a set, the write is in the 32 bytes from the address on. A byte that may be a part of an
+  address of the frame bounds only the bit offset, and as an index or a count it is as one of no
+  known bits. A write by an index of no known bits, one that may change more than 255 bytes, and a
+  repeated one whose count is not known may change every position from where they start up to the
+  address that the routine received. Past it
   they get as far as anyone who has that address (see `upward-blocks` and `cleanup-bounds`). One
   by an index that starts in the frame of the routine may change every position of the caller when
   what is known of the index lets it get past the return address, and is taken to stay in the

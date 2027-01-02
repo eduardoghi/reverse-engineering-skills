@@ -146,7 +146,6 @@ fn limits(kind: Kind, sets: &Sets) -> Option<(u32, u32)> {
     let (least, most) = match kind {
         Kind::Const(number) => (number, number),
         Kind::Bits { mask, value } => (value, value | !mask),
-        Kind::Byte => (0, 0xff),
         Kind::Set(set) => {
             let mut numbers = sets.atoms(set).iter().map(|atom| match atom.kind() {
                 Kind::Const(number) => Some(number),
@@ -625,7 +624,12 @@ fn indexed(
     // operand of 16.
     let (whole, bits) = match usize::from(mem.bit) < GPRS {
         true => {
-            let bits = limits(state.reg(mem.bit).kind(), sets);
+            // Of a count or an index such a byte tells nothing, so a write that starts in the frame of
+            // the routine is taken to stay there.
+            let bits = match state.reg(mem.bit).kind() {
+                Kind::Byte => Some((0, 0xff)),
+                kind => limits(kind, sets),
+            };
             let bits = bits.filter(|&(_, most)| most <= i16::MAX as u32);
             let dwords = bits.map(|(least, most)| (least / 32 * 4, most / 32 * 4));
             (Some(DWORD.into()), dwords)
