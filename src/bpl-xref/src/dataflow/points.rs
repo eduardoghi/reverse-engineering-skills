@@ -332,6 +332,7 @@ fn replay_block(
     let mut cx = Cx {
         summaries: &solution.summaries,
         keys: &solution.keys,
+        changes: &solution.changes,
         arena: Arena::Reading(&solution.sets),
         pay: &mut pay,
         ranks: None,

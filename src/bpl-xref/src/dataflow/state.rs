@@ -47,6 +47,22 @@ pub struct State {
 }
 
 impl State {
+    /// Whether this state over `sets` is `other` over `others`.
+    pub(crate) fn same(&self, sets: &Sets, other: &State, others: &Sets) -> bool {
+        let (left, right) = (self.slots.listed(), other.slots.listed());
+        let same = |(&one, &two)| sets.same(one, two, others);
+        self.base == other.base
+            && self.escaped == other.escaped
+            && self.memory == other.memory
+            && self.needs_return == other.needs_return
+            && self.regs.iter().zip(&other.regs).all(same)
+            && left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|((at, one), (to, two))| at == to && same((one, two)))
+    }
+
     pub const UNREACHED: State = State {
         regs: [Value::BOT; GPRS],
         slots: Slots::EMPTY,
@@ -865,6 +881,19 @@ pub(crate) fn spend(_units: u64) {
     SPENT.with(|spent| spent.set(spent.get() + _units));
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DEFERRED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tells the tests that `units` of what was paid are for a later step, and less than none of them
+/// when that step comes.
+#[inline]
+pub(crate) fn defer(_units: i64) {
+    #[cfg(test)]
+    DEFERRED.with(|deferred| deferred.set(deferred.get() + _units));
+}
+
 /// What a position that a state does not list holds. Locals hold `TopF`,
 /// incoming arguments their entry value until every position is forgotten,
 /// each with the hypotheses of its side. A side without keys has none, and
@@ -1073,6 +1102,11 @@ struct List {
     tops: [u8; 2],
 }
 
+/// Most bytes of the list of a state over `keys` positions.
+pub(crate) fn list_bytes(keys: usize) -> usize {
+    size_of::<List>() + keys * size_of::<(u8, Value)>()
+}
+
 impl List {
     /// The counts of `entries`, positions of `keys`, which their building already paid.
     fn new(entries: Vec<(u8, Value)>, keys: &Keys) -> List {
@@ -1133,6 +1167,10 @@ impl List {
 
 impl Slots {
     pub(crate) const EMPTY: Slots = Slots(None);
+
+    fn listed(&self) -> &[(u8, Value)] {
+        self.0.as_deref().map_or(&[], |list| &list.entries)
+    }
 
     /// The list of `entries`, positions of `keys`, none when there are none.
     fn of(entries: Vec<(u8, Value)>, keys: &Keys) -> Slots {
@@ -1210,9 +1248,9 @@ impl Slots {
     }
 
     fn heap_bytes(&self) -> u64 {
-        self.0.as_ref().map_or(0, |list| {
-            (size_of::<List>() + list.entries.capacity() * size_of::<(u8, Value)>()) as u64
-        })
+        self.0
+            .as_ref()
+            .map_or(0, |list| list_bytes(list.entries.capacity()) as u64)
     }
 }
 

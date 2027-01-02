@@ -25,7 +25,7 @@ import test_bpl_xref as fixtures
 
 COMMANDS = ("str", "calls", "flags", "strings", "dfm", "vmt", "vcall", "enum", "case", "fingerprint")
 # Commands that a candidate may still lack while the migration goes on.
-PORTABLE = ("calls", "case", "fingerprint")
+PORTABLE = ("calls", "case", "fingerprint", "vcall")
 OPTIONS = {
     "dfm": ("--all", "--events", "--json", "--no-geometry"),
     "vmt": ("--names",),
@@ -47,10 +47,15 @@ class Case:
     thunk_prefix: bool = False
     # Exact lines of the candidate output that state less than the
     # reference, each of which must appear (see `str_caveats` and `calls_caveats`).
+    # For `vcall`, the level of each answer (see `vcall_forms`).
     candidate: tuple[str, ...] = ()
     # Lines of a version 2 candidate that replace the reference line of the
     # same address, for flows that the candidate does not trust.
     partial: tuple[str, ...] = ()
+    # The exit status and the stderr of a candidate that tells what its answer
+    # lacks, where the reference ends with `status` and says nothing.
+    candidate_status: int | None = None
+    candidate_stderr: str = ""
 
 
 def pe32plus(source, output):
@@ -121,10 +126,10 @@ def corpus(root):
 
     def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False,
             reference_only=False, reference_traceback=False, thunk_prefix=False, candidate=(),
-            partial=()):
+            partial=(), candidate_status=None, candidate_stderr=""):
         cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone,
                           reference_only, reference_traceback, thunk_prefix, tuple(candidate),
-                          tuple(partial)))
+                          tuple(partial), candidate_status, candidate_stderr))
 
     add("help", "--help", mode="help", evidence=COMMANDS)
     add("missing command", mode="diagnostic", status=2, evidence=("usage", "required", "command"))
@@ -204,7 +209,8 @@ def corpus(root):
     add("dfm event in executable", "dfm", exe, "--events", "TFORDEREDIT")
     add("dfm json precedence", "dfm", "--json", orders, "fghost", "--events", mode="json")
     add("dfm json stripped", "dfm", orders, "--json", "--no-geometry", mode="json")
-    add("dfm malformed payload", "dfm", damaged, "--json", mode="json")
+    add("dfm malformed payload", "dfm", damaged, "--json", mode="json", status=0,
+        candidate_status=2, candidate_stderr="bpl-xref: dfm: 1 forms could not be read\n")
     add("dfm absent form", "dfm", orders, "missing", mode="diagnostic", status=1, evidence=("no form",))
     add("dfm no resources", "dfm", tables, mode="diagnostic", status=1, evidence=("no form resources",))
     add("vmt absent", "vmt", tables, mode="diagnostic", status=1, evidence=("no VMTs found",))
@@ -217,10 +223,12 @@ def corpus(root):
     add("vmt names delphi 2009", "vmt", "--names", unicode, "tfbaseedit")
     add("vmt names missing class", "vmt", exe, "missing", "--names",
         mode="diagnostic", status=1, evidence=("no class",))
-    add("vcall text", "vcall", audit, f"{a['site_slot0']:x}")
+    add("vcall text", "vcall", audit, f"{a['site_slot0']:x}", candidate=("candidate",))
     add("vcall json repeated packages", "vcall", audit, f"{a['site_slot4']:x}",
-        f"{a['site_slot0']:x}", f"--with={moved}", "--with", orders, "--json", mode="json")
-    add("vcall valid and invalid sites", "vcall", audit, f"{a['site_slot0']:x}", "0", "--json", mode="json")
+        f"{a['site_slot0']:x}", f"--with={moved}", "--with", orders, "--json", mode="json",
+        candidate=("candidate", "candidate"))
+    add("vcall valid and invalid sites", "vcall", audit, f"{a['site_slot0']:x}", "0", "--json", mode="json",
+        candidate=("candidate",))
     add("vcall invalid dependency", "vcall", audit, f"{a['site_slot0']:x}", "--with", bad,
         mode="diagnostic", status=1, evidence=(bad.name, "PE"))
     add("vcall bad hex", "vcall", audit, "no", mode="diagnostic", status=1, evidence=("no", "hex address"))
@@ -228,8 +236,14 @@ def corpus(root):
         evidence=(f"0x{t['color']:08x} TColorish (0..2)", "0 clRed\n    1 clGreen\n    2 clBlue", "subrange of TColorish"))
     add("enum class-qualified and short name", "enum", audit, "TOwner.TKind", "tkind")
     add("enum absent", "enum", tables, "missing", mode="diagnostic", status=1, evidence=("no enumerated type",))
+    # The exports of the fixture have plain names, which don't say whether they
+    # name a function or data, so the candidate checks each reading.
     add("case two shapes and partial failure", "case", tables, f"{t['jmp_plain']:x}", f"{t['jmp_two']:x}", "0",
-        evidence=(f"    0, 2 -> 0x{t['one']:08x}", f"    0, 3 -> 0x{t['second']:08x}", "byte table"))
+        evidence=(f"    0, 2 -> 0x{t['one']:08x}", f"    0, 3 -> 0x{t['second']:08x}", "byte table"),
+        candidate=(*(f"    selector after {step} {FROM_THE_BYTES}" for step in ("dec eax", "and eax, 0x7f")),
+                   *(f"    no other value comes by the paths of the flow of 0x{t[start]:08x}; for the program this assumes "
+                     f"known-addresses (nothing else goes into 0x{t[jump] - before:08x}..0x{t[jump] + 6:08x})"
+                     for start, jump, before in (("plain", "jmp_plain", 4), ("two_level", "jmp_two", 10)))))
     add("fingerprint export and hex", "fingerprint", tables, "PlainCase", f"{t['two_level']:x}")
     add("fingerprint depth", "fingerprint", "--depth=1", audit, f"{a['calls_three']:x}")
     add("fingerprint relocated", "fingerprint", moved, f"{m['calls_three']:x}", "--depth", "1")
@@ -237,8 +251,20 @@ def corpus(root):
         mode="diagnostic", status=2, evidence=("--depth", "one", "int"))
     add("strings fixture oracle", "strings", orders)
     add("vcall interface dispatch", "vcall", audit, f"{a['site_slot0']:x}", "--json", mode="json",
-        evidence=(str(a["get_base"]), str(a["get_sub"]), str(a["stub_reg"])))
+        evidence=(str(a["get_base"]), str(a["get_sub"]), str(a["stub_reg"])), candidate=("candidate",))
     return cases
+
+
+# The qualifier of a candidate case for a start that the image does not state,
+# such as an export whose name has no signature and so does not say whether it
+# names a function or data. The reference takes every export as a start.
+FROM_THE_BYTES = "(read from the bytes, since the function start or flow is unverified)"
+CASE_CAVEATS = (
+    ("unverified start", re.compile(rf"^(    selector after .+) {re.escape(FROM_THE_BYTES)}$", re.M), r"\1"),
+    ("assumed of the program",
+     re.compile(r"^    no other value comes by the paths of the flow of 0x[0-9a-f]{8}; for the program this assumes "
+                r"[a-z-]+(?:, [a-z-]+)* \(nothing else goes into .+\)(?:\n|\Z)", re.M), ""),
+)
 
 
 # What the candidate str says that the reference with Capstone does not
@@ -282,6 +308,27 @@ def str_caveats(case, result):
         raise AssertionError(f"{count} attribution summaries\n{result[2]}")
     if count:
         applied.append("attribution summary")
+    return (status, stdout, stderr), applied
+
+
+def case_caveats(case, result):
+    """The candidate case result in the reference form, and the caveats applied.
+
+    Every line that a caveat rewrites must be one of `case.candidate`, and
+    every line of `case.candidate` must be in the output, as for str.
+    """
+    status, stdout, stderr = result
+    lines = stdout.splitlines()
+    found = [line for line in lines if any(p.fullmatch(line) for _, p, _ in CASE_CAVEATS)]
+    unexpected = [line for line in found if line not in case.candidate]
+    missing = [line for line in case.candidate if line not in lines]
+    if unexpected or missing:
+        raise AssertionError(f"caveat lines, unexpected {unexpected!r}, missing {missing!r}\n{stdout}")
+    applied = []
+    for name, pattern, replacement in CASE_CAVEATS:
+        stdout, count = pattern.subn(replacement, stdout)
+        if count:
+            applied.append(name)
     return (status, stdout, stderr), applied
 
 
@@ -388,6 +435,101 @@ def calls_caveats(case, result):
     if count:
         applied.append("work summary")
     return (status, stdout, stderr), applied
+
+
+# What the reference writes for one table of `vcall` text, and the candidate for
+# one address.
+VCALL_ROW = re.compile(r"      (0x[0-9a-f]{8}) (\S+) \((.*), ([^,()]+)\)(?: (\S+))?")
+VCALL_ADDRESS = re.compile(r"      (0x[0-9a-f]{8}) ([^\s,]+)(?: (\S+))?, (\d+) class(?:es)?: (.*?)(?: and \d+ more)?")
+VCALL_NO_END = ", end of the table unknown"
+# What the candidate `vcall` adds to the keys of the reference.
+VCALL_KEYS = {"evidence", "assumptions", "missing", "function", "reach", "form",
+              "candidates", "open", "modules", "without_slot", "quota"}
+
+
+def vcall_text(text, row):
+    """The call, the offset, and the addresses of each answer of `vcall`, with
+    the module, the method and the classes of each address in order."""
+    answers = []
+    for line in text.splitlines():
+        if not line.startswith(" "):
+            answers.append([line, None, {}])
+        elif found := re.match(r"    (?:targets|candidates) at offset (\S+): (\d+)", line):
+            answers[-1][1] = found.groups()
+        elif found := row.fullmatch(line):
+            if row is VCALL_ROW:
+                address, name, _, module, method = found.groups()
+                names = [name]
+            else:
+                address, module, method, count, shown = found.groups()
+                names = re.findall(r"(\w+) at 0x[0-9a-f]{8} \(", shown)
+                names += [None] * (int(count) - len(names))
+            classes = answers[-1][2].setdefault((address, module, method), [])
+            classes.extend(name for name in names if name is None or name not in classes)
+    return answers
+
+
+def vcall_forms(case, original, result):
+    """The `vcall` results of both in one form, with the differences between them.
+
+    `case.candidate` has the level of each answer of the candidate in order,
+    and every other field that both have must agree.
+    """
+    if case.mode == "text":
+        levels = re.findall(r"^    evidence: (\w+)", result[1], re.M)
+        expected = vcall_text(original[1], VCALL_ROW)
+        found = vcall_text(result[1], VCALL_ADDRESS)
+        for (*_, theirs), (*_, ours) in zip(expected, found):
+            for address, names in ours.items():
+                # Only the first classes of an address have a name in the text.
+                known = theirs.get(address, [])
+                if len(names) == len(known):
+                    ours[address] = [name or other for name, other in zip(names, known)]
+        original, shown = ((status, repr(answers) + "\n", stderr) for (status, _, stderr), answers
+                           in ((original, expected), (result, found)))
+    else:
+        documents = [json.loads(original[1]), json.loads(result[1])]
+        levels = [answer["evidence"] for answer in documents[1] if "error" not in answer]
+        for answer in documents[1]:
+            if "error" in answer:
+                continue
+            missing = VCALL_KEYS - set(answer)
+            if missing:
+                raise AssertionError(f"no {sorted(missing)} in {answer}")
+            if answer["targets"] and answer["candidates"]:
+                raise AssertionError(f"targets and candidates in {answer}")
+            answer["targets"] = [[*row[:3], row[3].replace(VCALL_NO_END, ""), row[4]]
+                                 for row in answer["targets"] + answer["candidates"]]
+            for key in VCALL_KEYS:
+                del answer[key]
+            for one in answer["alternatives"]:
+                if "module" not in one or one["type"] is None and one["module"] is not None:
+                    raise AssertionError(f"wrong module in {one}")
+                del one["module"]
+        for document in documents:
+            for answer in document:
+                if "error" in answer:
+                    answer["error"] = ""
+                    continue
+                for one in (answer, *answer["alternatives"]):
+                    if not one.pop("steps"):
+                        raise AssertionError(f"no steps in {answer}")
+                    one.pop("origin", None)
+                    one.pop("assumptions", None)
+        original, shown = ((status, json.dumps(document), stderr) for (status, _, stderr), document
+                           in zip((original, result), documents))
+    if tuple(levels) != case.candidate:
+        raise AssertionError(f"levels {levels}, expected {case.candidate}\n{result[1]}")
+    return original, shown, ["levels of evidence"]
+
+
+def incomplete_caveat(case, result):
+    """The candidate result with the status and the stderr of the reference,
+    and the caveat applied. Both must be those that the case says."""
+    status, stdout, stderr = result
+    if (status, stderr) != (case.candidate_status, case.candidate_stderr):
+        raise AssertionError(f"status {status}, expected {case.candidate_status}\n{stderr}")
+    return (case.status, stdout, ""), [f"status {status}: {stderr.rstrip()}"]
 
 
 def observe(case, result, *, reference=False):
@@ -568,10 +710,17 @@ def check(candidate=None, select=(), report=None, pending=None):
                         # The candidate prints version 2 digests.
                         original = fingerprint_v2(case, root)
                         expected = observe(case, original, reference=True)
+                    if case.args[0] == "vcall" and case.mode in ("text", "json"):
+                        original, result, caveats = vcall_forms(case, original, result)
+                        expected = observe(case, original, reference=True)
                     if case.args[0] == "str":
                         result, caveats = str_caveats(case, result)
                     elif case.args[0] == "calls":
                         result, caveats = calls_caveats(case, result)
+                    elif case.args[0] == "case" and case.mode == "text":
+                        result, caveats = case_caveats(case, result)
+                    if case.candidate_status is not None:
+                        result, caveats = incomplete_caveat(case, result)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:

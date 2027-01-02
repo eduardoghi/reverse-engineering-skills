@@ -173,6 +173,16 @@ pub(super) fn identify(
         .map(|signature| (signature.routine, Evidence::Signature))
 }
 
+/// The routine that starts at `rva`, as [`identify`] finds it.
+pub(crate) fn routine_at(
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    rva: u32,
+) -> Option<Routine> {
+    identify(image, index, imports, rva).map(|(routine, _)| routine)
+}
+
 /// Mark of a call to an RTL routine with a known effect on the flow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
