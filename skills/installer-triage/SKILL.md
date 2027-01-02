@@ -19,15 +19,12 @@ it also rules out reading the target with an interpreter started from inside its
 
 ## Setup
 
-<<<<<<< HEAD
 - `bin/nsis-script`, a compiled program on Linux and Windows on x86-64, and Python 3 standard library only
   elsewhere
 - `bin/inno-unpack`, Python 3 standard library only
-=======
 - `bin/nsis-script`, Python 3 standard library only
 - `bin/inno-unpack`, a compiled program on Linux and Windows on x86-64, and Python 3 standard library only
   elsewhere
->>>>>>> origin/switch-inno-unpack
 - `bin/hsp-unpack`, Python 3 standard library only
 - `pefile` for the checks on binaries
 - `xxhash` to verify files from a modified build, `pycryptodome` for decrypting anything large, both only for
