@@ -1060,3 +1060,80 @@ fn a_stream_that_fails_decides_the_status_of_an_incomplete_answer() {
     #[cfg(target_os = "linux")]
     assert_eq!(run(&file, &absent, Sink::Read, Sink::Full).status, Some(1));
 }
+
+/// The limit of a single flow holds in every run, and what it takes from a call is told.
+#[test]
+fn a_flow_that_a_limit_cuts_ends_vcall_with_2() {
+    for tables in [10, 40] {
+        let mut package = Package::new("Rounds.bpl");
+        let start = package.here();
+        package.export("Start", start);
+        for _ in 0..tables {
+            // cmp ecx, 1; ja to a ret after the table; jmp [ecx*4+table]
+            package.put(&[0x83, 0xf9, 1, 0x77, 15, 0xff, 0x24, 0x8d]);
+            package.pointer(package.here() + 4);
+            package.pointer(package.here() + 9);
+            package.pointer(package.here() + 5);
+            package.put(&[0xc3]);
+        }
+        // mov edx, [eax]; call [edx + 4]; ret
+        package.put(&[0x8b, 0x10]);
+        let call = package.put(&[0xff, 0x52, 4, 0xc3]);
+        let file = File::new("rounds", &package.build());
+        let (status, stdout, stderr) = told(&file, &["vcall", "{file}", &format!("{call:x}")]);
+        let answer = if tables == 10 {
+            "evidence: candidate for "
+        } else {
+            "no owner was found for this address"
+        };
+        assert!(stdout.contains(answer), "{stdout}");
+        if tables == 10 {
+            assert_eq!((status, stderr.as_str()), (0, ""), "{stdout}");
+            continue;
+        }
+        let line = format!(
+            "bpl-xref: vcall: 1 of 1 sites not settled by a flow that a limit cut short \
+             (limit RecoveryRounds for 1, lowest address 0x{call:08x})\n"
+        );
+        assert_eq!((status, stderr), (2, line), "{stdout}");
+    }
+}
+
+/// A call without an owner is counted when a limit cut any start that could hold it, not only the
+/// nearest one.
+#[test]
+fn a_limit_of_a_start_behind_the_nearest_is_told_for_a_call_without_an_owner() {
+    for tables in [10, 40] {
+        let mut package = Package::new("Behind.bpl");
+        let start = package.here();
+        package.export("Start", start);
+        for _ in 0..tables {
+            // cmp ecx, 1; ja to a ret after the table; jmp [ecx*4+table]
+            package.put(&[0x83, 0xf9, 1, 0x77, 15, 0xff, 0x24, 0x8d]);
+            package.pointer(package.here() + 4);
+            package.pointer(package.here() + 9);
+            package.pointer(package.here() + 5);
+            package.put(&[0xc3]);
+        }
+        // The nearest start, whose flow is whole and ends before the call.
+        let near = package.here();
+        package.export("Near", near);
+        package.put(&[0xc3]);
+        // mov edx, [eax]; call [edx + 4]; ret
+        package.put(&[0x8b, 0x10]);
+        let call = package.put(&[0xff, 0x52, 4, 0xc3]);
+        let file = File::new("behind", &package.build());
+        let (status, stdout, stderr) = told(&file, &["vcall", "{file}", &format!("{call:x}")]);
+        let unowned = format!("no owner was found for this address (nearest start 0x{near:08x})");
+        assert!(stdout.contains(&unowned), "{stdout}");
+        if tables == 10 {
+            assert_eq!((status, stderr.as_str()), (0, ""), "{stdout}");
+            continue;
+        }
+        let line = format!(
+            "bpl-xref: vcall: 1 of 1 sites not settled by a flow that a limit cut short \
+             (limit RecoveryRounds for 1, lowest address 0x{call:08x})\n"
+        );
+        assert_eq!((status, stderr), (2, line), "{stdout}");
+    }
+}

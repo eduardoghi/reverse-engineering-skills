@@ -36,12 +36,13 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use super::DegradeCause;
 use super::domain::{Arena, EBP, ESP, GPRS, Kind, Sets, VALUE_HEIGHT, Value};
 use super::effects::CallSummary;
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::state::{Keys, MAX_KEYS, State, search_work};
 use super::transfer::{
-    self, Cx, MEMORY_OPERANDS, NO_REG, Op, Place, Ranks, Segment, apply, known_esp,
+    self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, apply, known_esp, load,
 };
 use crate::cfg::{CfgBudget, WorkKind, sort_work};
 use crate::locate::Exhaustion;
@@ -115,23 +116,29 @@ impl Program {
     }
 
     /// The state after the operations of `block` from `entry`, uniting into
-    /// `seen` the hypotheses of the state at every point, and the frame
-    /// pointer that its handlers receive, under its hypothesis. The copy of
-    /// the entry is paid to `cx` before it runs.
+    /// `seen` the hypotheses of the state at every point, the frame pointer
+    /// that its handlers receive, under its hypothesis, and whether the return
+    /// that ends it goes elsewhere ([`is_elsewhere`]). The copy of the entry is
+    /// paid to `cx` before it runs.
     pub(crate) fn exit_seen(
         &self,
         block: &Block,
         entry: &State,
         cx: &mut Cx<'_>,
         seen: &mut HypothesisSet,
-    ) -> Result<(State, Option<Value>), Exhaustion> {
+    ) -> Result<(State, Option<Value>, bool), Exhaustion> {
         let mut state = transfer::start(entry, cx)?;
         *seen = seen.union(state.hypotheses());
         let mut saved = None;
+        let mut elsewhere = false;
         for (at, (op, &site)) in self.ops(block).iter().zip(self.sites(block)).enumerate() {
             if block.saves_ebp == Some(at as u32) {
                 let handler = HypothesisSet::of(Hypothesis::EbpHandler);
                 saved = Some(state.reg(EBP).assuming(handler));
+            }
+            if matches!(op, Op::Ret { .. }) && block.return_pop.is_some() {
+                let address = load(&state, Mem::stack(0, 4), site, cx)?;
+                elsewhere = is_elsewhere(address, cx.arena.sets());
             }
             apply(&mut state, op, site, cx)?;
             *seen = seen.union(if touches_memory(op) {
@@ -140,7 +147,21 @@ impl Program {
                 regs_hypotheses(&state)
             });
         }
-        Ok((state, saved))
+        Ok((state, saved, elsewhere))
+    }
+}
+
+/// Whether a return that finds `address` may go to a known place that is not
+/// the one that the caller gave. What is not known may be that one.
+fn is_elsewhere(address: Value, sets: &Sets) -> bool {
+    let of_the_caller = Kind::Arg {
+        offset: 0,
+        delta: 0,
+    };
+    match address.kind() {
+        Kind::Set(set) => sets.atoms(set).iter().any(|&one| is_elsewhere(one, sets)),
+        known @ (Kind::Const(_) | Kind::Entry { .. } | Kind::Arg { .. }) => known != of_the_caller,
+        _ => false,
     }
 }
 
@@ -278,7 +299,9 @@ pub struct PhaseCounts {
 #[derive(Debug)]
 pub(crate) struct Fixpoint {
     pub entry: Vec<State>,
-    /// ESP after the operations of each block, from its last visit.
+    /// ESP after the operations of each block, from its last visit, and no
+    /// value (`Value::BOT`) where the block ends with a return that goes
+    /// elsewhere ([`StackCheck::returns_elsewhere`]).
     pub exit_esp: Vec<Value>,
     /// Counts of phase 2.
     pub counts: Counts,
@@ -421,7 +444,7 @@ pub(crate) fn iterate(
         counts.block_visits += 1;
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
-        let (exit, saved) = {
+        let (exit, saved, elsewhere) = {
             let mut pay = |units| {
                 charge(&mut *meter, &mut counts.work, units)?;
                 counts.positions += units;
@@ -436,7 +459,7 @@ pub(crate) fn iterate(
             };
             program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses)?
         };
-        exit_esp[at] = exit.reg(ESP);
+        exit_esp[at] = if elsewhere { Value::BOT } else { exit.reg(ESP) };
         // The sets that the visit made count even if no successor changes.
         let now = held(heap, sets);
         peak = peak.max(now);
@@ -682,6 +705,9 @@ pub(crate) fn solve_with(
 pub struct StackCheck {
     /// Returns whose ESP is known and is not the entry ESP.
     pub unbalanced_returns: u32,
+    /// Returns that find a known address other than the one that the function
+    /// received.
+    pub returns_elsewhere: u32,
     /// Blocks with two normal predecessors whose final ESP are known and
     /// differ.
     pub conflicting_joins: u32,
@@ -692,8 +718,14 @@ pub struct StackCheck {
 }
 
 impl StackCheck {
-    pub fn conflict(&self) -> bool {
-        self.unbalanced_returns > 0 || self.conflicting_joins > 0
+    pub fn conflict(&self) -> Option<DegradeCause> {
+        if self.returns_elsewhere > 0 {
+            Some(DegradeCause::ReturnsElsewhere)
+        } else if self.unbalanced_returns > 0 || self.conflicting_joins > 0 {
+            Some(DegradeCause::StackConflict)
+        } else {
+            None
+        }
     }
 }
 
@@ -724,6 +756,7 @@ pub(crate) fn check_stack(
             );
             match known_esp(at_return) {
                 Some(Kind::Entry { reg: ESP, delta: 0 }) => {}
+                _ if exit == Value::BOT => check.returns_elsewhere += 1,
                 Some(_) => check.unbalanced_returns += 1,
                 None => check.unknown_returns += 1,
             }

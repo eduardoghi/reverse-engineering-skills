@@ -2091,11 +2091,17 @@ pub fn degrade_text(cause: DegradeCause) -> String {
                 .to_owned()
         }
         DegradeCause::FrameLinkedByCall => {
-            "a routine that it calls returns with an exception frame that it links".to_owned()
+            "a routine that it calls may return with an exception frame that it links".to_owned()
         }
         DegradeCause::Traps => "it has a trap, and what runs after it is not known".to_owned(),
+        DegradeCause::FarBranch => {
+            "it goes to another code segment, and what runs there is not known".to_owned()
+        }
         DegradeCause::StackConflict => {
             "two of its paths leave different stack pointers".to_owned()
+        }
+        DegradeCause::ReturnsElsewhere => {
+            "it returns to an address that is not the one of its caller".to_owned()
         }
     }
 }

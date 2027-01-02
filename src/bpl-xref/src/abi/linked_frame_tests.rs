@@ -265,16 +265,26 @@ fn the_ways_that_join_keep_a_frame_of_any_of_them() {
 
 #[test]
 fn each_way_out_of_the_routine_is_looked_at() {
-    let ways: [(&str, &[u8]); 5] = [
+    let ways: [(&str, &[u8]); 4] = [
         ("ret", &[0xc3]),
         ("bytes that do not decode", &[0xff, 0xff]),
-        ("int3", &[0xcc]),
         ("a jump by a register", &[0xff, 0xe0]),
         ("a jump before the routine", &[0xeb, 0x80]),
     ];
     for (name, way) in ways {
         assert!(says(&[&LINK, way]), "{name}");
         assert!(!says(&[&LINK, &UNLINK, way]), "{name}");
+    }
+    // int3; ud2; retf; iretd; jmp 1b:0
+    let lost = [
+        &[0xcc][..],
+        &[0x0f, 0x0b],
+        &[0xcb],
+        &[0xcf],
+        &[0xea, 0, 0, 0, 0, 0x1b, 0],
+    ];
+    for way in lost {
+        assert!(says(&[way]), "{way:x?}");
     }
 }
 

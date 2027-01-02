@@ -405,7 +405,8 @@ fn a_join_of_two_stack_depths_is_a_conflict() {
         (0x1004, &[0x50]),       // push eax
         (0x1005, &[0xc3]),
     ]);
-    let unbalanced = text(&[(0x1000, &[0x50, 0xc3])]);
+    // push [ecx]; ret
+    let unbalanced = text(&[(0x1000, &[0xff, 0x31, 0xc3])]);
     for (data, joins, returns) in [(join, 1, 0), (unbalanced, 0, 1)] {
         with_flow(
             &data,
@@ -950,7 +951,7 @@ fn no_combination_turns_doubt_into_a_fact() {
                                 DataflowResult::Exact(solution) => {
                                     seen[0] += 1;
                                     assert_eq!(evidence, FlowEvidence::Exact);
-                                    assert!(!solution.metrics().stack.conflict());
+                                    assert_eq!(solution.metrics().stack.conflict(), None);
                                 }
                                 DataflowResult::Degraded { cause, diagnostic } => {
                                     seen[1] += 1;
@@ -961,7 +962,11 @@ fn no_combination_turns_doubt_into_a_fact() {
                                             assert_eq!(*cause, flow_cause)
                                         }
                                         FlowEvidence::Exact => {
-                                            assert_eq!(*cause, DegradeCause::StackConflict)
+                                            assert!(matches!(
+                                                cause,
+                                                DegradeCause::StackConflict
+                                                    | DegradeCause::ReturnsElsewhere
+                                            ))
                                         }
                                         FlowEvidence::Incomplete(_) => panic!("{result:?}"),
                                     }

@@ -350,8 +350,9 @@ pub struct CallEffect {
     /// quota that refused the body of this target alone is in `body`
     /// (`BodyRefusal::Exhausted`).
     pub refused: Option<Exhaustion>,
-    /// The routine returns with an exception frame that it links (`linked_frame`), so the
-    /// dataflow states nothing of a function that calls it.
+    /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap or
+    /// a way to another code segment, past which it may link one, or returns to another place than
+    /// the one after the call. So the dataflow states nothing of a function that calls it.
     pub links_frame: bool,
 }
 
@@ -408,6 +409,12 @@ pub fn target_of(call: &CallRef) -> Target {
     }
 }
 
+/// Whether a direct call to `target` runs what the image does not have as code. It may do all that
+/// a routine does.
+fn leaves_the_code(target: Target) -> bool {
+    matches!(target, Target::Unresolved(reason) if reason != UnresolvedReason::Indirect)
+}
+
 /// The bytes that a body removes, with the source that where its returns find the stack gives
 /// the count.
 fn count_of_body(facts: &BodyFacts) -> Option<(u16, EffectEvidence)> {
@@ -415,7 +422,7 @@ fn count_of_body(facts: &BodyFacts) -> Option<(u16, EffectEvidence)> {
         ReturnStack::Proven => EffectEvidence::BodyProven,
         ReturnStack::UnderAbi => EffectEvidence::BodyUnderAbi,
         ReturnStack::Assumed => EffectEvidence::AbiAssumed,
-        ReturnStack::Unknown | ReturnStack::Conflict => return None,
+        ReturnStack::Unknown | ReturnStack::Conflict | ReturnStack::Elsewhere => return None,
     };
     facts.pops.map(|pops| (pops, source))
 }
@@ -445,7 +452,7 @@ pub fn combine(
         conflicts |= Conflicts::BODY_RETURNS;
     }
     let stack = body.map(|facts| facts.stack);
-    if stack == Some(ReturnStack::Conflict) {
+    if matches!(stack, Some(ReturnStack::Conflict | ReturnStack::Elsewhere)) {
         conflicts |= Conflicts::BODY_STACK;
     }
     let body_pops = body.and_then(count_of_body);
@@ -565,7 +572,8 @@ pub struct EffectCache {
 /// What the answers of a function owe to the routines that it calls, when they cannot be given.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Owed {
-    /// One returns with an exception frame that it links.
+    /// One returns with an exception frame that it links, or may do it, since no flow shows all of
+    /// it ([`CallEffect::links_frame`], [`leaves_the_code`]).
     LinkedFrame,
     /// A quota refused what one of them does.
     Quota(Exhaustion),
@@ -793,7 +801,11 @@ impl EffectCache {
     ) -> Result<Option<Owed>, CfgError> {
         let mut quota = None;
         for (at, call) in calls.iter().enumerate() {
-            let Some(key) = key(target_of(call)) else {
+            let target = target_of(call);
+            if leaves_the_code(target) {
+                return Ok(Some(Owed::LinkedFrame));
+            }
+            let Some(key) = key(target) else {
                 continue;
             };
             match self.entries.get(&key) {
@@ -1213,14 +1225,28 @@ impl EffectCache {
         if let Err(exhaustion) = self.list_callees(flow, budget) {
             return Ok(Err(exhaustion));
         }
+        let leaves = flow
+            .calls
+            .iter()
+            .any(|call| leaves_the_code(target_of(call)));
         self.stats.bodies += 1;
         let redecode = budget.redecode_work();
         let mut body = read_body(budget, image, flow)?;
         self.stats.body_redecode += budget.redecode_work() - redecode;
+        // what a limit cut of the flow may link a frame
+        if let Err(BodyRefusal::NotExact(_)) = body
+            && let Some(cut) = cut_by_quota(flow)
+        {
+            body = Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut)));
+        }
         // a body that calls a routine that returns with a frame linked proves nothing, as a
         // flow of its own that the dataflow refuses
         if body.is_ok() {
-            match self.calls_a_linker(image, index, imports, flows, budget)? {
+            let linked = match leaves {
+                true => Ok(true),
+                false => self.calls_a_linker(image, index, imports, flows, budget)?,
+            };
+            match linked {
                 Ok(false) => {}
                 Ok(true) => {
                     body = Err(BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall));
@@ -1418,6 +1444,8 @@ impl EffectCache {
             _ => None,
         };
         let (fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        // it may go back to another place of the caller
+        effect.links_frame |= facts.is_some_and(|facts| facts.stack == ReturnStack::Elsewhere);
         if let (Some(row), Some(facts)) = (table, facts.as_ref()) {
             let proven = saved_bits(facts.kept) | saved_bits(facts.kept_under_abi);
             let unrestored = saved_bits(facts.unrestored);

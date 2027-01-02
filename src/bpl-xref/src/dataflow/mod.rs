@@ -160,13 +160,20 @@ pub enum DegradeCause {
     /// handler may run on a path without a modeled edge.
     FrameOrphans,
     /// A routine that the function calls returns with an exception frame that
-    /// it links, so the handler of that frame may come back into the function.
+    /// it links, or no flow shows that it does not, so the handler of that
+    /// frame may come back into the function.
     FrameLinkedByCall,
     /// The flow holds a trap, whose successor is not modeled.
     Traps,
+    /// The flow holds a jump or a return to another code segment, whose code
+    /// may come back to it.
+    FarBranch,
     /// A return or a join of the final states has two different known stack
     /// pointers.
     StackConflict,
+    /// A return finds a known address that is not the one that the function
+    /// received, so it does not go on after the call.
+    ReturnsElsewhere,
 }
 
 /// What the flow alone allows the dataflow to state.
@@ -198,6 +205,8 @@ pub fn flow_evidence(flow: &Flow) -> FlowEvidence {
         FlowEvidence::Degraded(DegradeCause::FrameOrphans)
     } else if flow.metrics.traps > 0 {
         FlowEvidence::Degraded(DegradeCause::Traps)
+    } else if flow.leaves_the_segment() {
+        FlowEvidence::Degraded(DegradeCause::FarBranch)
     } else {
         FlowEvidence::Exact
     }
@@ -787,6 +796,9 @@ pub struct KeptAtReturns {
     /// return address where the call left it, `None` when ESP may be
     /// elsewhere.
     pub stack: Option<HypothesisSet>,
+    /// A return finds a known address that is not the one of the caller, and
+    /// the other fields say nothing.
+    pub elsewhere: bool,
 }
 
 /// [`KeptAtReturns`] of `flow`, `None` when a return or a join of its paths
@@ -829,11 +841,11 @@ pub(crate) fn kept_at_returns(
         }
         (
             DataflowResult::Degraded {
-                cause: DegradeCause::StackConflict,
+                cause: cause @ (DegradeCause::StackConflict | DegradeCause::ReturnsElsewhere),
                 ..
             },
             _,
-        ) => Ok(None),
+        ) => Ok(nothing_kept(cause)),
         (DataflowResult::Degraded { .. }, _) => {
             return Err(CfgError::Internal("a proof of a flow that is not exact"));
         }
@@ -917,8 +929,8 @@ pub(crate) fn kept_in_program(
             &mut sets,
         )?;
         let stack = solve::check_stack(program, &fixpoint, &mut meter)?;
-        if stack.conflict() {
-            return Ok(None);
+        if let Some(cause) = stack.conflict() {
+            return Ok(nothing_kept(cause));
         }
         returns_kept(
             meter.budget,
@@ -933,6 +945,14 @@ pub(crate) fn kept_in_program(
     drop((summaries, sets));
     meter.budget.release_temp(temp, FaultSite::DataflowTemp);
     run
+}
+
+/// [`kept_at_returns`] of a flow that `cause` refuses once it is solved.
+fn nothing_kept(cause: DegradeCause) -> Option<KeptAtReturns> {
+    (cause == DegradeCause::ReturnsElsewhere).then(|| KeptAtReturns {
+        elsewhere: true,
+        ..KeptAtReturns::default()
+    })
 }
 
 /// The registers that every reached normal return of `program` gives back,
@@ -950,6 +970,7 @@ fn returns_kept(
         reached: 0,
         kept: [Some(HypothesisSet::EMPTY); 4],
         stack: Some(HypothesisSet::EMPTY),
+        elsewhere: false,
     };
     for (at, block) in program.blocks.iter().enumerate() {
         let entry = &states[at];
@@ -1106,11 +1127,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
         }
     };
     let summaries = std::mem::take(&mut program.summaries);
-    let cause = match (degraded, stack.conflict()) {
-        (Some(cause), _) => Some(cause),
-        (None, true) => Some(DegradeCause::StackConflict),
-        (None, false) => None,
-    };
+    let cause = degraded.or(stack.conflict());
     let solve::Fixpoint {
         entry: states,
         exit_esp,
@@ -1332,7 +1349,7 @@ pub(crate) fn audit_program(
                 + solve::JOIN_WORK * audit_join_work(keys.len()) * u64::from(block.succs),
         )?;
         let mut seen = HypothesisSet::EMPTY;
-        let (exit, saved) = {
+        let (exit, saved, _) = {
             let mut pay = |units| meter.charge(units);
             let mut cx = Cx {
                 summaries: &program.summaries,

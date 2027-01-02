@@ -155,6 +155,7 @@ fn a_map_keeps_one_doubt_of_the_starts_that_the_first_claim_names() {
     };
     let nobody = OwnerClaim::NotRecovered {
         nearest: Some(low),
+        limit: None,
         examined: 1,
         stop: Stop::Span,
     };
@@ -286,6 +287,7 @@ fn two_flows_hold_a_jump_that_one_of_them_reads() {
     };
     let nobody = OwnerClaim::NotRecovered {
         nearest: Some(low),
+        limit: None,
         examined: 1,
         stop,
     };

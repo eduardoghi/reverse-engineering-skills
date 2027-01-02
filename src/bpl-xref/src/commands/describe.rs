@@ -1151,6 +1151,7 @@ mod tests {
         // Python reference without a decoder.
         let not_recovered = OwnerClaim::NotRecovered {
             nearest: Some(start),
+            limit: None,
             examined: 1,
             stop: Stop::Span,
         };

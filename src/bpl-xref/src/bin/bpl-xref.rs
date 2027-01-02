@@ -1417,36 +1417,44 @@ fn vcall_answer<'a>(
     if let Some(text) = unanswered(report) {
         answer.missing(format_args!("bpl-xref: vcall: {text}"))?;
     }
+    let what = "not settled by a flow that a limit cut short";
+    if let Some(text) = told(report, &report.limited, what, "limit") {
+        answer.missing(format_args!("bpl-xref: vcall: {text}"))?;
+    }
     Ok(answer)
 }
 
 /// What the quotas of a run left without an answer, or with one that more work
 /// could have narrowed.
 fn unanswered(report: &VcallReport) -> Option<String> {
-    let told = |cut: &Cut, what: &str| {
-        let (site, _) = cut.lowest?;
-        let quotas = cut.quotas.iter();
-        let quotas: Vec<_> = quotas
-            .map(|&(cause, sites)| format!("{} for {sites}", exhaustion_text(cause)))
-            .collect();
-        Some(format!(
-            "{} of {} sites {what} (quota {}, lowest address 0x{:08x})",
-            cut.sites,
-            report.distinct,
-            quotas.join(", "),
-            site.0
-        ))
-    };
     let cuts = [
-        told(&report.incomplete, "without an answer"),
+        told(report, &report.incomplete, "without an answer", "quota"),
         told(
+            report,
             &report.unread,
             "answered without all that could narrow them",
+            "quota",
         ),
     ];
     let cuts: Vec<_> = cuts.into_iter().flatten().collect();
     let all = cuts.join(" and ");
     (!cuts.is_empty()).then(|| format!("{all}. Ask for fewer sites in each run"))
+}
+
+/// How many sites are in `cut`, which are `what`, by the `kind` of each cause.
+fn told(report: &VcallReport, cut: &Cut, what: &str, kind: &str) -> Option<String> {
+    let (site, _) = cut.lowest?;
+    let causes = cut.quotas.iter();
+    let causes: Vec<_> = causes
+        .map(|&(cause, sites)| format!("{} for {sites}", exhaustion_text(cause)))
+        .collect();
+    Some(format!(
+        "{} of {} sites {what} ({kind} {}, lowest address 0x{:08x})",
+        cut.sites,
+        report.distinct,
+        causes.join(", "),
+        site.0
+    ))
 }
 
 fn run_vmt(path: &Path, options: &VmtOptions) -> Result<Answer, Failure> {

@@ -44,7 +44,10 @@ letters outside ASCII and counted. What the command found is written before,
 and a line on standard error always says what is missing. A search that found nothing also
 ends with 2 when a part of it is missing, since the absence is not proven. A doubt that the
 answer itself describes, such as `ref?`, `probably`, `reached from`, `owners disagree`, a line
-of `evidence:` or `partial: open path`, is not a missing part.
+of `evidence:` or `partial: open path`, is not a missing part. Neither is `nearest prologue` nor
+`no owner was found` in `calls`, `str` and `case`, though a limit of a single flow, such as the
+one of its edges, may have emptied the flow that held the address. Only `vcall` and `fingerprint`
+tell that limit.
 
 A quota or a limit that stops a command before its end, as `FILE: memory limit exceeded` or
 `FILE: file size limit exceeded` says on standard error, also ends it with 2, in every command
@@ -918,8 +921,9 @@ and may not return.
   tells its amount, as in a loop that reserves a large frame page by page. One that moves ESP by
   a value, such as `sub esp, eax` with no frame to restore it, gives no count, and its name
   gives none either, since it may reserve a block of the stack for its caller, as `StackAlloc`
-  of the `Grids` unit does. One that leaves ESP at another known place contradicts the table and
-  the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  of the `Grids` unit does. One that leaves ESP at another known place, or whose `ret` finds a
+  known address that is not the one of the call (`ReturnStack::Elsewhere`), contradicts the table
+  and the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
   other exit. A callee-saved register it writes while it cannot give the entry value back (no
   load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
   on some paths only, so its old value stays possible after the call. A read and a reload prove
@@ -928,8 +932,9 @@ and may not return.
   stack or from another register, with no hypothesis (`BodyProven`) or only with the convention
   for its calls (`BodyProvenUnderAbi`). Any other hypothesis, such as `NoAlias`, proves nothing,
   and since those calls leave the stack unknown a save that crosses a call is not proven. A body
-  that writes none of the four, nor ESP but by its calls and returns, and has no exception
-  handler keeps them without the dataflow, under the convention when it makes calls. This
+  that writes none of the four, nor the word at ESP, nor ESP but by its calls and returns, and
+  has no exception handler keeps them without the dataflow, under the convention when it makes
+  calls. This
   dataflow has the ceilings of a flow of its own, apart from those of the analysis of the
   function, so a function whose body needs it may pay both. A body with an instruction that
   gives the control to other code (Local dataflow) proves no register kept. A quota that stops
@@ -1533,8 +1538,8 @@ bound what one flow can spend.
 A branch to a kept instruction boundary splits the block, and blocks are never
 emitted with overlapping ranges. Blocks end at branch targets, after conditional
 or unconditional transfers and after terminators. Interrupt, exception and
-indirect-branch instructions end the flow without a fallthrough. A far branch is
-recorded as `FarBranch` without following a target.
+indirect-branch instructions end the flow without a fallthrough. A far branch and a far
+return (`retf`, `iretd`) are recorded as `FarBranch` without following a target.
 
 Every required successor of a block end is either an edge or an unresolved
 reference of that site. `OutsideSpan` marks a successor beyond the span or
@@ -1623,23 +1628,14 @@ refuse the bound. The map of `case` has a line of evidence about these:
 
 Nothing in the map tells about these, unless the flow also has one of the above:
 
-- an address that the program calculates, reads from data or gets from another
-  function, and then calls, jumps to or returns to, as when a routine changes
-  the address that it returns to, and a TLS callback, which the loader calls;
-- code that a call of the flow reaches, near or far, as a routine that goes into
-  the chain instead of returning, and any other code that the flow does not hold
-  and any other function that `case` did not compare as an owner of the jump,
-  when it jumps, calls or falls into the middle of the chain or starts there;
-- a function that starts after the jump and goes back to it, even one with a name,
-  since only the starts at or before an address are examined ([Location
-  queries](#location-queries)). This holds for every map of `case`, whatever gave
+- what enters the chain past the start of the function by a way that the flow does
+  not show, which every flow supposes that nothing does ([Local
+  dataflow](#local-dataflow)). This holds for every map of `case`, whatever gave
   its bound;
 - the flow of a start that only a call or a jump gives, which no claim reads when
   another start holds the jump ([Location queries](#location-queries)), unless the
   first answer about the jump named it ([Bounds from every
   path](#bounds-from-every-path));
-- code whose address the flow holds and does not explore, as with a `push` of it
-  followed by `ret`, `retf` or `iretd`;
 - the handler of a frame that the flow does not show ([Local
   dataflow](#local-dataflow) lists these frames);
 - the code after a call to a routine that is taken as one that does not return,
@@ -1892,7 +1888,7 @@ structure families, a `Complete` status, no trap (`FlowMetrics::traps`, a kept
 `int`, `int3`, `ud2`, `xbegin` or the like), no frame transition of a frame the
 flow does not hold (`FlowMetrics::frame_orphans`), and no unresolved reference
 other than an unresolved call or a direct jump to another function
-(`TargetFunction`). An indirect or far branch, a target outside the span or the
+(`TargetFunction`). An indirect or far branch, a far return, a target outside the span or the
 code, a deferred or overlapping target and a rejected jump table or exception
 frame leave a successor unknown.
 
@@ -2142,7 +2138,7 @@ invalid instruction, and a flow with a path left open (an unresolved jump
 with an unknown target, a branch into another instruction or a rejected
 overlap, an unsettled structure, `claim::opens`) are weak. A weak flow never
 reaches an owner, confirms a site or drops one, but it counts against a claim.
-Only a tail jump to another function, a far branch, a target outside
+Only a tail jump to another function, a far branch or return, a target outside
 file-backed code or outside the image and an invalid instruction end a path,
 and an unresolved call, which returns to the next instruction, leaves none
 open.
@@ -2453,8 +2449,8 @@ answers depend on the set of addresses and the budget, not on their order.
   with a path left open) gives its table under `evidence: flow is partial`.
 - An exact flow does not follow the code after an interrupt (`int`, `into`), a
   trap (`int3`, `ud2`) or a transaction start (`xbegin`), nor the handler of an exception
-  frame that it does not recognize, nor where a far `jmp` goes, nor another
-  function that a `jmp` or a `jcc` goes to. The program may go on there and come
+  frame that it does not recognize, nor where a far `jmp` or return goes, nor
+  another function that a `jmp` or a `jcc` goes to. The program may go on there and come
   back to the table jump with a value past the bound. The map then carries the
   line `evidence: the flow of 0x... does not follow ...`, with the first of
   these that the flow has (`Flow::unfollowed`). The flow stays exact for its
@@ -2585,7 +2581,7 @@ values are the same.
 
 The jump keeps the first answer when the flow does not show every way into it.
 That is a flow with an interrupt or a trap, an exception frame that it does not
-recognize, a far `jmp`, an indirect `jmp` through no table, another table that
+recognize, a far `jmp` or return, an indirect `jmp` through no table, another table that
 is still refused, two instructions over the same bytes, or a call that it takes
 as one that never returns. So what refuses a table may be in another part of its
 function. The flow that is given up is still a doubt for the jumps that it
@@ -2790,12 +2786,12 @@ interface of the files, so such a call has candidates and no target.
   - the hypotheses of the values and of the reach, such as `abi-assumed` for `AbiAssumed` ([Local
     dataflow](#local-dataflow)).
 - An answer is about the executions that enter at the start of the function that it names and
-  reach the call. When every path to it has a call before that may not return, the answer says so
+  reach the call, and supposes what every one does ([Local dataflow](#local-dataflow)). When every path to it has a call before that may not return, the answer says so
   there (`returns`). When another function may have the call too, the text says `reached from
   0x..., not proven exclusive (...)`, as `case` does, and the level stays. When two functions are
   known to have it, the answer names none and is `unknown`.
 - The function counts as the only one against the starts before the call that the claim
-  examines (Claims), so a later function that jumps back into it is not seen.
+  examines (Claims).
 - The text has one line for each address of each module, with the first three classes that
   have it. The JSON has every class, and the `module` of the class of each alternative. Its rows
   keep the five elements of the Python reference and add the VMT and an object of marks
@@ -2829,7 +2825,14 @@ interface of the files, so such a call has candidates and no target.
   `missing` says that the type of the object is not known.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
-  only narrow it.
+  only narrow it. It also names the limit of a single flow (blocks, edges, span, recovery rounds,
+  exception depth) that cut the flow of the function of a call, whose level is `unknown`.
+- A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
+  is counted on standard error with the limit, and the exit status is 2. Fewer sites in a run do not
+  change that. A caller whose flow a limit cut is not counted, since the answer says that it lacks
+  a caller or the type. A routine called whose flow a limit cut leaves the answer `incomplete`
+  ([Local dataflow](#local-dataflow)). Neither the text nor the JSON says which calls without a
+  function are in that count, and the line gives only the lowest address of all that it counts.
 - After all of that, the second examination ([Location queries](#location-queries)) looks for the
   function of each
   site that has none, and what it finds goes through all of the above. It supposes `called-start`,
@@ -2902,7 +2905,9 @@ the Python walker, which decodes those bytes, separates them.
 
 Only an exact flow gets a digest, under the rule of the claims
 (`claim::flow_doubt`). It is complete, from the exact overlap resolution,
-reliable and with every path followed. Any other flow prints
+reliable and with every path followed, except the code after an interrupt, a trap or a far jump
+or return. That code is not in the digest, so two functions that differ only there have the same
+one. Any other flow prints
 `0xADDRESS: partial: REASON` instead of a digest, and a refused shared quota
 prints `partial: not analyzed (work budget RESOURCE)` as its reason, with
 `ParentWork` and `ParentMemory` for the work and memory of the parent budget.
@@ -3063,6 +3068,10 @@ the same place, and when a limit of the stack or the address of the block of
 the thread comes from a register or from memory. The engine then keeps a
 local that a write changes, and lists no hypothesis for it.
 
+Every answer supposes one thing of the program that it does not list. A function is entered only
+at its start and where its flow shows, and every normal `ret` goes to the instruction after the
+call.
+
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
 the RTL), `NoAlias` and `EbpHandler`. The convention (`AbiAssumed`) also supposes that a
@@ -3076,8 +3085,10 @@ reached only after the instruction that opens its frame, so a call before it
 marks the handler too. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
-frames and jump tables, without frame orphans or traps, and whose final
-states agree on the stack pointer; a weak flow is `Degraded` with its cause,
+frames and jump tables, without frame orphans, traps or a jump or return to
+another code segment, and whose final states agree on the stack pointer and have no return that finds a known address
+other than the one that the function received (`ReturnsElsewhere`); a weak flow
+is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
 rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,
 and does not list it. One orphan does not stop the
@@ -3150,16 +3161,30 @@ last. A constant takes one out too, and after one that is written while a frame 
 what is put back may link a frame again. A routine that links more than three frames at a
 time, or whose flow does not know where a finally body goes on, is taken to return linked.
 The call of `ClassCreate` that the frame of a constructor explains does not count. A flow
-that a quota cut, and that may return linked, leaves the answer incomplete with that quota.
+that a quota or a limit of its own cut does not show that the routine links nothing, so it
+leaves the answer incomplete with that quota or limit. What no flow shows may link too. So a
+routine whose flow has an interrupt, a trap or a far jump or return is taken to return linked,
+and a direct call that does not go to code of the image, as one to its data, past its end or by a
+far pointer, refuses the function that makes it. A routine whose `ret` finds a known address
+other than the one of the call, as after `add dword [esp], 5`, goes to another place of the
+function, and is taken to return linked too. That is seen only in a routine that makes no call,
+leaves only by `ret` and has no instruction of unknown effects, as `in` or `enter`, and only when
+it writes a known address over the one of the call, or adds a constant of a byte to that whole
+dword or takes one from it. Even then it may go unseen, as after `pushad`, an `and esp` or a write
+through a copy of ESP. After any other change the `ret` is taken to go back to the call, as after
+an `adc`, a write of one byte of the address, a sum made in a loop, a write through an address
+that the routine received or one that the dataflow does not know.
 
-The body of a routine that calls such a routine proves nothing either, so who calls it
-takes the default. For those callees, the flow is built only when a reading of the
+The body of a routine that calls one that may link proves nothing either, so who calls it
+takes the default. One that calls a routine that returns to another place is read as any other.
+For those callees, the flow is built only when a reading of the
 instructions of the routine does not show that every way out of it has unlinked the frames
 that it linked. The reading leaves the answer to the flow for a frame of the Delphi opening
 whose handler is not that of a `finally`, a link without that opening inside another frame,
 more than three frames linked at a time, what takes out the frame of an opening without the
 push of its closing, a link put back after a constant, a finally body whose `ret` goes
-where it did not see, a jump through a table and more than 1,024 readings of instructions.
+where it did not see, an interrupt, a trap or a far jump or return, a jump through a table and
+more than 1,024 readings of instructions.
 It takes a frame for one of a `finally` when its handler stub jumps to
 `@System@@HandleFinally` and back to code before it. The reading is made once for each
 routine in a session and is charged to the parent budget, 32 units for each look for that
@@ -3167,6 +3192,8 @@ routine included, not to the quotas of the session.
 
 The rule does not see the forms below, and in them an answer may be `Proven` and wrong:
 
+- a link past a jump that the flow of the routine does not follow, as `jmp eax` or a jump by a
+  table without a proven bound;
 - a routine that is imported or called through a register;
 - a link two calls below, or in a routine that the callee jumps to;
 - an address of the stack that is read from memory, which is taken for a saved link, as
@@ -3179,6 +3206,7 @@ The rule does not see the forms below, and in them an answer may be `Proven` and
 - a frame of a form that the flow holds, left linked at the return, as one that is built in
   the form of a `finally` and returns from inside it;
 - a handler replaced after its frame is linked;
+- a `ret` to another place in a routine, or after a change, where that is not seen;
 - a frame that a routine links inside another of its own with a write of the form of that
   frame's unlinking, as `mov ecx, esp; mov fs:[eax], ecx`.
 
@@ -3214,8 +3242,9 @@ a value.
   are, which the answer leaves out on purpose to keep its size.
   An answer about a class constructor supposes `constructor-frame` (Local
   dataflow), and no other supposes anything about the program.
-- `Degraded` gives the cause of a weak flow, of a stack conflict or of a routine that
-  returns with a frame linked, without a value. A constructor is `Degraded` in a session
+- `Degraded` gives the cause of a weak flow, of a stack conflict, of a return to a known
+  address that is not the one of the caller or of a routine that returns with a frame linked,
+  without a value. A constructor is `Degraded` in a session
   that does not accept what it supposes (`Analysis::supposing`), and so is a point of one
   that the dataflow does not reach, since that is said without a value to suppose anything
   of.

@@ -3,10 +3,10 @@
 //! answers about a function that calls one, the body of a routine that calls one, and the forms
 //! that are not seen. Names are of the standard RTL or synthetic.
 
-use bpl_xref::abi::{BodyInfo, BodyRefusal, CallEffect, EffectCache, EffectStats};
+use bpl_xref::abi::{BodyInfo, BodyRefusal, CallEffect, EffectCache, EffectStats, ReturnStack};
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions};
-use bpl_xref::dataflow::{DegradeCause, EDI, ESI};
+use bpl_xref::dataflow::{DegradeCause, EDI, ESI, StackDelta};
 use bpl_xref::values::{Evidence, Location, Point, Value, ValueAnswer, ValueQuery};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Va};
 
@@ -1667,31 +1667,235 @@ fn a_body_that_a_quota_refused_leaves_the_answer_incomplete() {
     assert!(refused > 0);
 }
 
-/// A call into the data, where a flow does not start and the reading finds a link, is answered
-/// the same for each body that makes it.
+/// The bytes of a direct call that does not go to the code of the image, in the order of the
+/// names.
+fn calls_out_of_the_code(here: u32) -> [(&'static str, Vec<u8>); 5] {
+    let near = |to: u32| {
+        let distance = to.wrapping_sub(here + 5);
+        [&[0xe8][..], &distance.to_le_bytes()].concat()
+    };
+    [
+        ("to the data", near(DATA_RVA + 0x80)),
+        (
+            "to code that the file does not have",
+            near(TEXT_RVA + 0x2100),
+        ),
+        ("past the image", near(0x10_0000)),
+        // call 1b:callee
+        (
+            "by a far pointer",
+            [
+                &[0x9a][..],
+                &(BASE as u32 + TEXT_RVA).to_le_bytes(),
+                &[0x1b, 0],
+            ]
+            .concat(),
+        ),
+        // call rel16, whose target loses its high half
+        ("by 16 bits", vec![0x66, 0xe8, 0, 0]),
+    ]
+}
+
+/// What such a call runs may link a frame, so the function that makes it has no answer, and the
+/// body that makes it proves nothing.
 #[test]
-fn a_callee_that_no_flow_has_is_answered_the_same_twice() {
-    let mut code = Code::default();
-    caller(&mut code, |code| {
-        code.call("one").call("two");
-    });
-    code.align();
-    for name in ["one", "two"] {
-        code.place(name);
-        let to = DATA_RVA + 0x80;
-        let relative = to.wrapping_sub(code.here() + 5);
-        code.put(&[0xe8]).put(&relative.to_le_bytes()).put(&[0xc3]);
-        code.align();
+fn a_direct_call_that_leaves_the_code_refuses_who_makes_it() {
+    let cause = BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall);
+    for at in 0..5 {
+        let out = |code: &mut Code| {
+            let (name, bytes) = &calls_out_of_the_code(code.here())[at];
+            println!("{name}");
+            code.put(bytes);
+        };
+        let data_of = |code: &Code| {
+            let mut pe = image_of(code);
+            pe.text_virtual = 0x2800;
+            pe.build()
+        };
+        let mut code = Code::default();
+        caller(&mut code, out);
+        runtime(&mut code);
+        let data = data_of(&code);
+        refused(answers(&data, None, code.at("start"), code.at("back"), EDI));
+        let code = calling(|code| {
+            out(code);
+            code.put(&[0xc3]);
+        });
+        let limits = CfgLimits::for_budget(&Budget::default(), 0x1000);
+        let (found, _) = prepared_image(&data_of(&code), code.at("start"), limits).unwrap();
+        assert_eq!(found[0].body, BodyInfo::Refused(cause));
     }
-    runtime(&mut code);
-    let mut pe = image_of(&code);
-    pe.data[0x80..0x88].copy_from_slice(&[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3]);
-    let limits = CfgLimits::for_budget(&Budget::default(), 0x1000);
-    let (found, _) = prepared_image(&pe.build(), code.at("start"), limits).unwrap();
-    assert!(
-        matches!(found[0].body, BodyInfo::Facts(_)),
-        "{:?}",
-        found[0].body
-    );
-    assert_eq!(found[0].body, found[1].body);
+}
+
+/// `test eax, eax; jz over; way; over:`.
+fn on_one_path(code: &mut Code, way: &[u8]) {
+    code.put(&[0x85, 0xc0]).short(0x74, "over").put(way);
+    code.place("over");
+}
+
+/// `jmp 1b:0`, `retf`, `retf 8` and `iretd`.
+const FAR_WAYS: [&[u8]; 4] = [
+    &[0xea, 0, 0, 0, 0, 0x1b, 0],
+    &[0xcb],
+    &[0xca, 8, 0],
+    &[0xcf],
+];
+
+/// What runs after a trap or in another code segment may link a frame, in a routine that the
+/// function calls or in one that a body calls.
+#[test]
+fn a_way_that_no_flow_shows_in_the_routine_refuses_who_calls_it() {
+    let cause = BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall);
+    // int3, int 2dh, ud2
+    let traps = [&[0xcc][..], &[0xcd, 0x2d], &[0x0f, 0x0b]];
+    for way in traps.into_iter().chain(FAR_WAYS) {
+        println!("{way:x?}");
+        let routine = |code: &mut Code| {
+            on_one_path(code, way);
+            code.put(&[0xc3]);
+        };
+        refused(edi(&calling(routine)));
+        assert_eq!(effects(&through(routine))[0].body, BodyInfo::Refused(cause));
+    }
+}
+
+/// The code of another segment may come back anywhere in the function that goes to it.
+#[test]
+fn a_function_that_goes_to_another_segment_has_no_answer() {
+    for way in FAR_WAYS {
+        let mut code = Code::default();
+        caller(&mut code, |code| on_one_path(code, way));
+        runtime(&mut code);
+        let evidence = edi(&code).evidence();
+        let cause = DegradeCause::FarBranch;
+        assert_eq!(evidence, Evidence::Degraded(cause), "{way:x?}");
+    }
+}
+
+/// Routines whose `ret` finds a known address that is not the one that the call left.
+const ELSEWHERE: [(&str, Program); 8] = [
+    ("past the instruction after the call", |code| {
+        // add dword ptr [esp], 5; ret
+        code.put(&[0x83, 0x04, 0x24, 5, 0xc3]);
+    }),
+    ("a constant", |code| {
+        // mov dword ptr [esp], word; ret
+        code.put(&[0xc7, 0x04, 0x24]);
+        code.put(&WORD.to_le_bytes()).put(&[0xc3]);
+    }),
+    ("a constant on one path", |code| {
+        code.put(&[0x85, 0xc0]).short(0x74, "same");
+        code.put(&[0xc7, 0x04, 0x24]).put(&WORD.to_le_bytes());
+        code.place("same").put(&[0xc3]);
+    }),
+    ("a constant that it pushes", |code| {
+        // push word; ret
+        code.put(&[0x68]).put(&WORD.to_le_bytes()).put(&[0xc3]);
+    }),
+    ("by the frame pointer", |code| {
+        // push ebp; mov ebp, esp; mov dword ptr [ebp+4], word; pop ebp; ret
+        code.put(&[0x55, 0x8b, 0xec, 0xc7, 0x45, 4]);
+        code.put(&WORD.to_le_bytes()).put(&[0x5d, 0xc3]);
+    }),
+    ("less than the address of the call", |code| {
+        // push ebx; sub dword ptr [esp+4], 5; pop ebx; ret
+        code.put(&[0x53, 0x83, 0x6c, 0x24, 4, 5, 0x5b, 0xc3]);
+    }),
+    ("an argument", |code| {
+        // mov eax, [esp+4]; mov [esp], eax; ret
+        code.put(&[0x8b, 0x44, 0x24, 4, 0x89, 0x04, 0x24, 0xc3]);
+    }),
+    ("what a register had", |code| {
+        // xchg [esp], eax; ret
+        code.put(&[0x87, 0x04, 0x24, 0xc3]);
+    }),
+];
+
+/// Routines whose `ret` finds the address that the call left.
+const BACK: [(&str, Program); 5] = [
+    ("with nothing added", |code| {
+        // add dword ptr [esp], 0; ret
+        code.put(&[0x83, 0x04, 0x24, 0, 0xc3]);
+    }),
+    ("taken out and put back", |code| {
+        // pop ecx; push ecx; ret
+        code.put(&[0x59, 0x51, 0xc3]);
+    }),
+    ("put back over the arguments that it takes out", |code| {
+        // pop ecx; pop eax; push ecx; ret
+        code.put(&[0x59, 0x58, 0x51, 0xc3]);
+    }),
+    ("copied over itself", |code| {
+        // mov eax, [esp]; mov [esp], eax; ret
+        code.put(&[0x8b, 0x04, 0x24, 0x89, 0x04, 0x24, 0xc3]);
+    }),
+    ("under what it writes", |code| {
+        // mov dword ptr [esp+4], 0; ret
+        code.put(&[0xc7, 0x44, 0x24, 4, 0, 0, 0, 0, 0xc3]);
+    }),
+];
+
+/// Routines whose `ret` finds another word, which the dataflow does not know and takes for the
+/// address that the call left. The answer about who calls them may be false.
+const UNSEEN: [(&str, Program); 2] = [
+    ("by an address that ESP does not tell", |code| {
+        // mov eax, esp; mov dword ptr [eax], word; ret
+        code.put(&[0x8b, 0xc4, 0xc7, 0x00]);
+        code.put(&WORD.to_le_bytes()).put(&[0xc3]);
+    }),
+    ("loaded from the memory", |code| {
+        // mov eax, [word]; mov [esp], eax; ret
+        code.put(&[0xa1]).put(&WORD.to_le_bytes());
+        code.put(&[0x89, 0x04, 0x24, 0xc3]);
+    }),
+];
+
+/// A routine that returns to another place may come back anywhere in the function that calls it.
+#[test]
+fn a_routine_that_returns_elsewhere_refuses_who_calls_it() {
+    for (name, routine) in ELSEWHERE {
+        println!("{name}");
+        refused(edi(&calling(routine)));
+        let callee = effects(&calling(routine))[0];
+        assert!(callee.links_frame);
+        assert!(
+            matches!(callee.body, BodyInfo::Facts(facts) if facts.stack == ReturnStack::Elsewhere)
+        );
+        assert_eq!(callee.fields.stack.value, StackDelta::Unknown);
+    }
+    for (name, routine) in BACK {
+        println!("{name}");
+        gives_one(edi(&calling(routine)));
+        assert!(!effects(&calling(routine))[0].links_frame);
+    }
+}
+
+/// This is a limit of the rule. Who calls these routines should have no value.
+#[test]
+fn a_return_to_a_word_that_is_not_known_goes_unseen() {
+    for (name, routine) in UNSEEN {
+        println!("{name}");
+        gives_one(edi(&calling(routine)));
+        assert!(!effects(&calling(routine))[0].links_frame);
+    }
+}
+
+/// The flow of a function shows each way back into it only when it returns to its caller.
+#[test]
+fn a_function_that_returns_elsewhere_has_no_answer() {
+    let asked = |last: &[u8]| {
+        let mut code = Code::default();
+        // mov edi, 1
+        code.place("start").put(&[0xbf, 1, 0, 0, 0]);
+        code.place("back").put(last).put(&[0xc3]);
+        runtime(&mut code);
+        edi(&code)
+    };
+    // add dword ptr [esp], 5; push word
+    for last in [&[0x83, 0x04, 0x24, 5][..], &[0x68, 0x40, 0x40, 0x40, 0]] {
+        let cause = DegradeCause::ReturnsElsewhere;
+        assert_eq!(asked(last).evidence(), Evidence::Degraded(cause));
+    }
+    // pop ecx; push ecx
+    gives_one(asked(&[0x59, 0x51]));
 }

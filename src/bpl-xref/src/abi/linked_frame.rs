@@ -38,7 +38,7 @@
 use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, CfgStop, Edge, FLOW_LIMIT,
     Flow, FlowStatus, PartialReason, RedecodeKind, UnresolvedReason, Visit, WorkKind, finally_body,
-    goes_on, is_finally_stub, opening_handler, search_work, starts_a_function, table_form,
+    goes_on, is_finally_stub, is_trap, opening_handler, search_work, starts_a_function, table_form,
 };
 use crate::claim::budget_cause;
 use crate::code_index::CodeIndex;
@@ -332,8 +332,8 @@ fn writes(access: OpAccess) -> bool {
 /// answers `true` for a way that leaves the routine with a frame linked, for a frame whose handler
 /// is code of its own, for a link inside a frame that is not of a finally, for what takes out the
 /// frame of an opening without the push of its closing, for a link put back after a constant, for a
-/// finally body whose `ret` goes where it did not see, for a jump through a table and past
-/// [`READ_LIMIT`] readings.
+/// finally body whose `ret` goes where it did not see, for a trap, for a way to another code segment,
+/// for a jump through a table and past [`READ_LIMIT`] readings.
 /// Each reading is charged to the parent budget before it is decoded, and each look for the routine
 /// of a handler before it is made.
 pub(crate) fn may_link<'a>(
@@ -462,7 +462,8 @@ impl Reading<'_, '_> {
         rva: u32,
         mut state: State,
     ) -> Result<bool, CfgError> {
-        if table_form(instruction).is_some() {
+        let far = instruction.flow == FlowControl::Return && instruction.mnemonic != Mnemonic::Ret;
+        if table_form(instruction).is_some() || is_trap(instruction.flow) || far {
             return Ok(false);
         }
         let next = rva.checked_add(u32::from(instruction.len));
@@ -517,6 +518,10 @@ impl Reading<'_, '_> {
                     OperandKind::NearBranch { target, .. } => Some(target),
                     _ => None,
                 });
+            // to another code segment
+            if target.is_none() {
+                return Ok(false);
+            }
             match target.and_then(|target| self.inside(target)) {
                 // a flow leaves where a function starts, and a frame linked here stays so
                 Some(to)
@@ -649,7 +654,8 @@ fn charge_a_look(budget: &mut CfgBudget<'_>) -> Result<(), CfgError> {
         .map_err(|error| CfgError::Exhausted(CfgStop::Budget(error).resource()))
 }
 
-/// Whether the routine of `flow` returns with a frame that it links. The bytes of each block and,
+/// Whether the routine of `flow` returns with a frame that it links, as one that has a trap or goes
+/// to another code segment is taken to, since what runs there may link. The bytes of each block and,
 /// of the ones that have the prefix of `fs`, the decoding and the buffers are charged before they
 /// run, and so is each walk of a block when some write may link. Nothing for a flow without frame
 /// orphans, unless it does not know where a finally body goes on, whose code may link. A flow that
@@ -660,6 +666,9 @@ pub(crate) fn returns_linked<'a>(
     flow: &Flow,
     walk: &mut Walk,
 ) -> Result<bool, CfgError> {
+    if flow.metrics.traps > 0 || flow.leaves_the_segment() {
+        return Ok(true);
+    }
     let lacks_a_continuation = lacks_a_continuation(budget, flow)?;
     if flow.metrics.frame_orphans == 0 && !lacks_a_continuation {
         return Ok(false);

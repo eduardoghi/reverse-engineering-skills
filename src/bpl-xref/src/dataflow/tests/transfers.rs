@@ -190,6 +190,7 @@ pub(super) fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usiz
             conditional: 0,
             untracked: below(random, 3) == 0,
             incomplete: below(random, 20) == 0,
+            adds: [0, 5, -4][below(random, 3) as usize],
             load: (below(random, 2) == 0).then(|| {
                 let base = marked.filter(|_| below(random, 2) == 0).unwrap_or(base);
                 moved(random, Mem { base, ..place })

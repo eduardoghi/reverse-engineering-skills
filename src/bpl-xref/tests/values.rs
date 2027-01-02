@@ -113,7 +113,7 @@ fn image_with(clobber: bool) -> Vec<u8> {
             0x31, 0xc9, 0x41, 0x83, 0xf9, 0x0a, 0x75, 0xfa, 0x89, 0xc8, 0xc3,
         ],
     );
-    // push eax; ret, which returns with another stack
+    // push eax; ret, which returns to what EAX had
     pe.code(UNBALANCED, &[0x50, 0xc3]);
     pe.build()
 }
@@ -517,10 +517,10 @@ fn points_outside_the_instructions_or_the_flow_are_not_analyzed() {
         "{weak:?}"
     );
     assert!(weak.assert().is_none() && weak.hint().is_none());
-    // a return with another stack conflicts
+    // a return to what a register had
     assert_eq!(
         find(reg(UNBALANCED, Point::After(va(UNBALANCED)), ESP)).evidence(),
-        Evidence::Degraded(DegradeCause::StackConflict)
+        Evidence::Degraded(DegradeCause::ReturnsElsewhere)
     );
     // the loop joins ECX, while ESP stays known
     let joined = find(reg(LOOP, Point::Before(va(LOOP + 8)), ECX));
@@ -2331,6 +2331,8 @@ fn a_function_that_runs_its_finally_body_by_a_call_keeps_no_register_that_it_doe
         let after = code.short(handler + 5, 0xeb, body);
         code.push(push, after);
         code.set_handler(open, handler);
+        // jmp to itself, where the real routine goes on
+        code.at(code.rtl(Rtl::RaiseExcept) + 0x23, &[0xeb, 0xfe]);
         // the end of the frame raises, and only the call returns
         let end = code.call_rtl(after, Rtl::RaiseExcept);
         code.jmp(leave, end);

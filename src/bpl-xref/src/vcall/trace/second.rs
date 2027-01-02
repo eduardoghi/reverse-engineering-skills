@@ -68,7 +68,7 @@ pub(in crate::vcall) enum Pass<'p> {
 
 impl Pass<'_> {
     fn takes(self, trace: &Trace, at: usize) -> bool {
-        let open = trace.sites[at].1.facts.and_then(|facts| facts.open);
+        let open = trace.sites[at].1.facts.ok().and_then(|facts| facts.open);
         match (open, self) {
             (None, _) => false,
             (Some(open), Pass::Others) => !LAST.contains(&open),
@@ -214,7 +214,7 @@ impl Second {
         budget.work(first.sites.len() as u64 * (1 + search))?;
         let unanswered = Traced {
             text: (0, 0),
-            facts: None,
+            facts: Err(None),
         };
         for at in (0..first.sites.len()).filter(|&at| pass.takes(first, at)) {
             budget.push(&mut self.sites, (at, Outcome::Waiting))?;
@@ -255,12 +255,12 @@ impl Second {
         analysis.budget().allocate(&mut asked, lot.len())?;
         for &Turn { at, .. } in lot {
             let facts = first.sites[self.sites[at].0].1.facts;
-            let Some(function) = facts.and_then(|facts| facts.function) else {
+            let Some(function) = facts.ok().and_then(|facts| facts.function) else {
                 continue;
             };
             // One that only the callers can say needs no list when they cannot
             // be known.
-            if facts.is_some_and(|facts| facts.open == Some(Open::Callers)) {
+            if facts.is_ok_and(|facts| facts.open == Some(Open::Callers)) {
                 match without_callers(analysis, function.start, tracer.options)? {
                     None => {}
                     Some(Needs::Stopped(cause)) if cause.spent() => {
@@ -286,7 +286,7 @@ impl Second {
                     call,
                     function: function.start,
                     gap: function.gap,
-                    again: facts.is_some_and(|facts| CALLED.is_subset(facts.assumed)),
+                    again: facts.is_ok_and(|facts| CALLED.is_subset(facts.assumed)),
                 });
             }
         }
@@ -304,7 +304,7 @@ impl Second {
         for (one, needs) in asked.iter().zip(&mut needs) {
             // Another one was looked at above.
             let facts = first.sites[self.sites[one.at].0].1.facts;
-            let through = facts.is_some_and(|facts| facts.open != Some(Open::Callers));
+            let through = facts.is_ok_and(|facts| facts.open != Some(Open::Callers));
             if let Needs::Callers(params) = needs
                 && through
                 && params.iter().next().is_some()
@@ -379,7 +379,7 @@ impl Second {
         }
         let stop = tracer.answer(analysis, &mut better)?;
         for one in &better {
-            let Some(facts) = tracer.trace.sites[one.at].1.facts else {
+            let Ok(facts) = tracer.trace.sites[one.at].1.facts else {
                 continue;
             };
             self.sites[one.at].1 = match facts.stopped {

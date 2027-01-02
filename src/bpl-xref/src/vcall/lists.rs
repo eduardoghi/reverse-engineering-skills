@@ -372,7 +372,7 @@ impl<'s, 'a> Lists<'s, 'a> {
             self.unwritten = at + 1;
             let paid = write::site_bytes(traced, self, at, budget).and_then(|own| {
                 let facts = traced.sites[at].1.facts.as_ref();
-                let lists = facts.is_some_and(|facts| facts.form.reads_table());
+                let lists = facts.is_ok_and(|facts| facts.form.reads_table());
                 let bytes = own + if lists { modules } else { 0 };
                 self.pay(bytes, copies.len(), budget)
             });

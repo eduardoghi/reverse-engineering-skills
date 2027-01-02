@@ -11,8 +11,9 @@ use bpl_xref::abi::{
 use bpl_xref::cfg::{BuildKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOptions};
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
-    self, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, EAX, EBP, EBX, ECX, EDI,
-    EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, Preservation, StackDelta, VisitOrder,
+    self, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause, EAX, EBP,
+    EBX, ECX, EDI, EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, Preservation, StackDelta,
+    VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::x86::GprMask;
@@ -175,12 +176,13 @@ type Sources = (
     Vec<Option<StackKnowledge>>,
 );
 
-const STACKS: [ReturnStack; 5] = [
+const STACKS: [ReturnStack; 6] = [
     ReturnStack::Proven,
     ReturnStack::UnderAbi,
     ReturnStack::Assumed,
     ReturnStack::Unknown,
     ReturnStack::Conflict,
+    ReturnStack::Elsewhere,
 ];
 
 fn sources() -> Sources {
@@ -286,7 +288,7 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                     && !conflicts.has(Conflicts::TABLE_BODY)
                 {
                     let stands = match facts.stack {
-                        ReturnStack::Conflict => false,
+                        ReturnStack::Conflict | ReturnStack::Elsewhere => false,
                         ReturnStack::Unknown => {
                             row.is_some_and(|row| row.pops.is_some())
                                 || facts.stack_writes != StackWrites::Other
@@ -313,7 +315,9 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                 }
                 assert_eq!(
                     conflicts.has(Conflicts::BODY_STACK),
-                    body.is_some_and(|facts| facts.stack == ReturnStack::Conflict)
+                    body.is_some_and(|facts| {
+                        matches!(facts.stack, ReturnStack::Conflict | ReturnStack::Elsewhere)
+                    })
                 );
                 // a body that contradicts a count never lets it through
                 if let StackDelta::CalleePops(count) = summary.stack
@@ -430,7 +434,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         HypothesisSet::of(Hypothesis::AbiAssumed),
     ));
     // the call is at the fourth byte
-    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 33] = [
+    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 34] = [
         ("ret", ret.to_vec(), ReturnStack::Proven, proven),
         (
             "push eax; pop ecx; ret",
@@ -548,7 +552,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "push eax; ret",
             [&[0x50], ret].concat(),
-            ReturnStack::Conflict,
+            ReturnStack::Elsewhere,
             None,
         ),
         (
@@ -635,6 +639,13 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
             ReturnStack::Unknown,
             None,
         ),
+        // push edx; push dword ptr [ecx]; ret 4
+        (
+            "a word from the memory over the return address",
+            [&[0x52, 0xff, 0x31], ret].concat(),
+            ReturnStack::Conflict,
+            None,
+        ),
         // the call, mov ebp, eax; mov esp, ebp
         (
             "a call and a stack from another value of EBP",
@@ -663,7 +674,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
             };
             assert_eq!((facts.pops, facts.stack), (Some(4), stack), "{name}");
             let conflict = effect.conflicts.has(Conflicts::BODY_STACK);
-            assert_eq!(conflict, stack == ReturnStack::Conflict, "{name}");
+            let differs = matches!(stack, ReturnStack::Conflict | ReturnStack::Elsewhere);
+            assert_eq!(conflict, differs, "{name}");
             let found = (effect.fields.stack.value != StackDelta::Unknown).then(|| {
                 assert_eq!(effect.fields.stack.value, pops(4), "{name}");
                 (
@@ -1650,50 +1662,33 @@ fn a_body_that_ends_in_raise_except_does_not_return() {
     assert_eq!(effect.fields.stack.value, pops(0));
 }
 
-// A far return is an exit the reader does not model, so no count stands and the call may not
-// return, while the `ret` still contradicts another count.
+// The flow of a body with a far return is not exact, so the body proves nothing, and what runs in
+// the other code segment may link a frame. The name still gives its count under the convention.
 #[test]
-fn a_far_return_leaves_the_stack_unknown() {
+fn a_far_return_leaves_the_body_unread() {
+    let refused = BodyInfo::Refused(BodyRefusal::NotExact(DegradeCause::FarBranch));
     // test eax, eax; jz over a ret 8 to a retf 4
-    let mut pe = Pe::new();
-    pe.export("@Unit@Fn$qqrd", CALLEE);
-    let effect = one(
-        &mut pe,
-        CALLEE,
-        &[0x85, 0xc0, 0x74, 0x03, 0xc2, 0x08, 0x00, 0xca, 0x04, 0x00],
-    );
-    let BodyInfo::Facts(facts) = effect.body else {
-        panic!("{effect:?}");
-    };
-    assert_eq!(
-        (facts.other_exits, facts.pops, facts.ret_pops),
-        (1, None, Some(8))
-    );
-    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
-    // the name agrees with the `ret`, so it still gives its count under the convention
-    assert_eq!(effect.fields.stack.value, pops(8));
-    assert_eq!(
-        effect.summary().stack_hypotheses,
-        HypothesisSet::of(Hypothesis::AbiAssumed)
-    );
-
-    // a far return alone is no normal return and proves no count
-    let mut pe = Pe::new();
-    let effect = one(&mut pe, CALLEE, &[0xca, 0x04, 0x00]);
-    let BodyInfo::Facts(facts) = effect.body else {
-        panic!("{effect:?}");
-    };
-    assert_eq!(
-        (
-            facts.returns,
-            facts.other_exits,
-            facts.no_return,
-            facts.ret_pops
-        ),
-        (0, 1, false, None)
-    );
-    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
-    assert_eq!(effect.fields.stack.value, StackDelta::Unknown);
+    let both = [0x85, 0xc0, 0x74, 0x03, 0xc2, 0x08, 0x00, 0xca, 0x04, 0x00];
+    for (code, name, stack) in [
+        (&both[..], Some("@Unit@Fn$qqrd"), pops(8)),
+        (&both, None, StackDelta::Unknown),
+        (&both[7..], None, StackDelta::Unknown),
+    ] {
+        let mut pe = Pe::new();
+        if let Some(name) = name {
+            pe.export(name, CALLEE);
+        }
+        let effect = one(&mut pe, CALLEE, code);
+        assert_eq!(effect.body, refused);
+        assert!(effect.links_frame);
+        assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+        assert_eq!(effect.fields.stack.value, stack);
+        let expected = name.map(|_| Hypothesis::AbiAssumed);
+        assert_eq!(
+            effect.summary().stack_hypotheses,
+            expected.map_or(HypothesisSet::EMPTY, HypothesisSet::of)
+        );
+    }
 }
 
 // The terminal `ret` of a finally body returns to the continuation, not to the caller.

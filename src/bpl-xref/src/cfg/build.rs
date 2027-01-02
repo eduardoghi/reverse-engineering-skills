@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 
-use iced_x86::{ConditionCode, FlowControl};
+use iced_x86::{ConditionCode, FlowControl, Mnemonic};
 
 use super::budget::{FaultSite, LoanError, parent_resource};
 use super::*;
@@ -579,6 +579,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
                 None => (None, None, CallClass::None),
             },
+            // it goes where the code segment that it takes from the stack is
+            FlowControl::Return if instruction.mnemonic != Mnemonic::Ret => {
+                (None, Some(UnresolvedReason::FarBranch), CallClass::None)
+            }
             _ => (self.held_address(instruction), None, CallClass::None),
         };
         let mut decoded = Decoded {
@@ -1285,10 +1289,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         }
                     }
                 }
-                if matches!(
-                    decoded.flow,
-                    FlowControl::Interrupt | FlowControl::Exception | FlowControl::XbeginXabortXend
-                ) {
+                if is_trap(decoded.flow) {
                     self.metrics.traps = self.metrics.traps.saturating_add(1);
                 }
                 if matches!(
@@ -1320,6 +1321,18 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         }
                     }
                     Mark::NoReturn | Mark::FrameLink | Mark::FinallyReturn | Mark::None => {}
+                }
+                if let (FlowControl::Return, Some(reason)) = (decoded.flow, decoded.issue) {
+                    let edge = UnresolvedEdge {
+                        site_rva: site,
+                        target_rva: 0,
+                        target_known: false,
+                        reason,
+                    };
+                    if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
                 }
                 if decoded.flow == FlowControl::IndirectBranch {
                     let terminal = points
@@ -2558,6 +2571,14 @@ fn writes_fs(instruction: &Instruction) -> bool {
                     | OpAccess::ReadCondWrite
             )
     })
+}
+
+/// Whether an instruction of the kind `flow` has a successor that no flow models.
+pub(crate) fn is_trap(flow: FlowControl) -> bool {
+    matches!(
+        flow,
+        FlowControl::Interrupt | FlowControl::Exception | FlowControl::XbeginXabortXend
+    )
 }
 
 /// Whether a flow goes on to the next instruction after one of the kind `flow`, unless it is a

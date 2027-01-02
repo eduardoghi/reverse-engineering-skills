@@ -846,6 +846,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
         none.owner,
         OwnerClaim::NotRecovered {
             nearest: None,
+            limit: None,
             examined: 0,
             stop: Stop::Span,
         }
@@ -862,6 +863,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
         far.owner,
         OwnerClaim::NotRecovered {
             nearest: Some(Va(0x40_1000)),
+            limit: None,
             examined: 1,
             stop: Stop::Window,
         }
