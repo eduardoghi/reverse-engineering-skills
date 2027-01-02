@@ -798,6 +798,8 @@ sys.exit(not (attached and kernel.GenerateConsoleCtrlEvent(0, 0)))
                 with self.subTest(asked):
                     self.refused(self.run_entry(**{ASKED: asked}),
                                  f"{RUST}: the backend is '{asked}', and has to be rust or python\n")
+            # Half of a pair of UTF-16 is not text, and not the same as no value.
+            self.refused(self.run_entry(**{ASKED: "\ud800"}), ", and has to be rust or python\n")
 
         def test_only_the_launcher_of_the_tool_is_taken(self):
             good = self.launcher("rust")
@@ -897,19 +899,28 @@ sys.exit(not (attached and kernel.GenerateConsoleCtrlEvent(0, 0)))
             self.assertNotIn(ASKED.encode(), done.stderr)
 
         def test_a_clone_compares_the_executable_with_the_source(self):
-            (self.plugin / ".git").mkdir()
-            self.addCleanup((self.plugin / ".git").rmdir)
+            git = self.plugin / ".git"
+            self.write(git, None)
             seen = Path(self.temporary()) / "seen"
             self.write(self.plugin / "src" / "native" / "build.py",
                        b"import json, os, sys\n"
                        b"json.dump([sys.argv[1:], sys.flags.isolated, sys.flags.no_site], open(os.environ['STUB_SEEN'], 'w'))\n"
                        b"print('said by the check')\n"
                        b"sys.exit(int(os.environ['STUB_CHECK']))\n")
-            done = self.run_entry(STUB_SEEN=str(seen), STUB_CHECK="0")
-            self.ran_native(done, stderr=b"said by the check\r\n")
-            self.assertEqual(json.loads(seen.read_text()), [["--check", "--target", "windows-amd64", RUST], 1, 1])
-            done = self.run_entry(STUB_SEEN=str(seen), STUB_CHECK="1")
-            self.assertEqual((done.returncode, done.stdout, done.stderr), (127, b"", b"said by the check\r\n"))
+            # A worktree has a file in place of the directory.
+            for kind, create in (("directory", git.mkdir), ("file", lambda: git.write_bytes(b"gitdir: elsewhere\n"))):
+                with self.subTest(kind):
+                    create()
+                    done = self.run_entry(STUB_SEEN=str(seen), STUB_CHECK="0")
+                    self.ran_native(done, stderr=b"said by the check\r\n")
+                    self.assertEqual(json.loads(seen.read_text()),
+                                     [["--check", "--target", "windows-amd64", RUST], 1, 1])
+                    for status in ("1", "2", "3", "255"):
+                        done = self.run_entry(STUB_SEEN=str(seen), STUB_CHECK=status)
+                        self.assertEqual((done.returncode, done.stdout, done.stderr),
+                                         (127, b"", b"said by the check\r\n"), status)
+                if git.is_dir():
+                    git.rmdir()
             self.refused(self.run_entry(path=[self.system]), f"{RUST}: python.exe is not on PATH\n")
             seen.unlink()
             self.ran_python(self.run_entry(**{ASKED: "python"}, STUB_SEEN=str(seen), STUB_CHECK="1"))

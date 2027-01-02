@@ -295,6 +295,14 @@ mod tests {
             backend(OsStr::new(""), Backend::Python),
             Some(Backend::Python)
         );
+        // A name that is not text is not the empty one.
+        #[cfg(unix)]
+        let broken: &OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff");
+        #[cfg(windows)]
+        let broken: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        #[cfg(windows)]
+        let broken: &OsStr = &broken;
+        assert_eq!(backend(broken, Backend::RustOrPython), None);
     }
 
     #[test]

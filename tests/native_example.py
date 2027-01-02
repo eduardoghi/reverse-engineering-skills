@@ -9,6 +9,7 @@ They need Cargo with the toolchain of the example, which src/entry also has, and
 x86_64-pc-windows-gnu target. The workflow native-tools.yml has both. `unittest discover` doesn't find this file.
 """
 import ctypes
+import itertools
 import os
 import re
 import shutil
@@ -402,6 +403,22 @@ class LauncherTests(ExampleTests):
         self.assertEqual((status, out), (127, ""))
         self.assertIn(f"{TOOL}: the executable was built from another version of the source", text)
 
+    def test_a_clone_refuses_whatever_status_the_check_fails_with(self):
+        self.change(self.root / "src" / "native" / "build.py",
+                    b"import os, sys\nsys.exit(int(os.environ['STUB_CHECK']))\n")
+        git = self.root / ".git"
+        # A worktree has a file in place of the directory.
+        for kind, create, remove in (("directory", git.mkdir, git.rmdir),
+                                     ("file", lambda: git.write_bytes(b"gitdir: elsewhere\n"), git.unlink)):
+            create()
+            for command in self.shells():
+                with self.subTest(kind, command=command):
+                    self.assertEqual(self.launch("one", command=command, STUB_CHECK="0"), (0, "one\n", ""))
+                    for status in (1, 2, 3, 255):
+                        done = self.launch("one", command=command, STUB_CHECK=str(status))
+                        self.assertEqual(done, (127, "", ""), status)
+            remove()
+
     def test_only_a_clone_needs_python(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(os.environ["SystemRoot"], "System32") if os.name == "nt" else directory
@@ -439,16 +456,20 @@ class LauncherTests(ExampleTests):
             return directory.name + os.pathsep + os.environ["PATH"]
 
         def test_a_system_that_the_releases_do_not_have_says_it_once(self):
+            manifest = self.root / "bin" / "native" / "release.json"
             for shell in self.SHELLS:
                 if self.launch("-c", "uname", command=shell, PATH=self.system("of PATH"))[1] != "of PATH\n":
                     continue  # The busybox of Ubuntu runs its own uname
-                for name in ("Darwin arm64", "Linux aarch64", "FreeBSD amd64"):
-                    with self.subTest(shell, system=name):
+                for name, release in itertools.product(("Darwin arm64", "Linux aarch64", "FreeBSD amd64"), (False, True)):
+                    with self.subTest(shell, system=name, release=release):
                         place, options = self.fall_back(), {"command": [*shell, self.launcher], "PATH": self.system(name)}
+                        if release:
+                            manifest.write_bytes(b"{}\n")
+                            self.addCleanup(manifest.unlink)
                         text = self.in_python(place, said=1, **options)
                         self.assertIn(f"{TOOL}: there is no working executable for {name}, so", text)
-                        # build.py has no name for the last one.
-                        self.assertEqual("build.py" in text, not name.startswith("FreeBSD"), text)
+                        # build.py has no name for the last one, and nothing of a release is built.
+                        self.assertEqual("build.py" in text, not release and not name.startswith("FreeBSD"), text)
                         self.in_python(place, said=0, **options)
                         self.assertEqual([entry.name for entry in place.iterdir()], [f"{TOOL}-python-{os.getuid()}"])
                         self.doCleanups()
