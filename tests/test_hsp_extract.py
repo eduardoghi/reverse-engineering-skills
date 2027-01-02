@@ -1104,6 +1104,8 @@ if hasattr(os, "listxattr"):
             asks = "linux_mount" if sys.platform == "linux" else "mac_mount"
             files = [("b.bin", NEW), ("c.bin", NEW), ("new.bin", NEW)]
             for mount, reason in ((hsp.Mount("cifs", "rw"), "as on a mount of the type cifs"),
+                                  (hsp.Mount("apfs", "noowners"), "as on a mount with noowners"),
+                                  (hsp.Mount("smbfs", "noowners"), "as on a mount of the type smbfs"),
                                   (None, "since the system doesn't tell what is mounted there")):
                 with self.subTest(reason), mock.patch.object(hsp, asks, return_value=mount) as asked:
                     for name in ("b.bin", "c.bin"):

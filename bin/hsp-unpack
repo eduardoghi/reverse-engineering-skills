@@ -1911,7 +1911,12 @@ def is_told(mount, file, is_mac=False):
 
 
 def mount_not_told(path, mount):
-    where = f"as on a mount of the type {escape(mount.kind)}" if mount else "since the system doesn't tell what is mounted there"
+    if not mount:
+        where = "since the system doesn't tell what is mounted there"
+    elif mount.kind in SHOWN_MOUNTS_OF_MAC and mount.options == "noowners":  # the type alone is accepted
+        where = "as on a mount with noowners"
+    else:
+        where = f"as on a mount of the type {escape(mount.kind)}"
     return HspError(f"{escape(path)}: this folder doesn't tell whether the old one has an owner, access lists, audit entries "
                     f"or attributes that a new file can't keep, {where}, so the old one stays. Extract into another folder")
 
