@@ -86,6 +86,8 @@ and game files. New skills get added as they're needed.
 - `bin/ue-locres`: prints the strings of an Unreal Engine `.locres` file, any format version, and
   filters them by key or text. It exits with 1, after printing everything, when entries or their texts are
   missing from what the file has.
+  It is written in Rust, as a crate without dependencies in `src/ue-locres`, and a version in Python runs where
+  there is no executable, as described under Setup.
 - `bin/ue-save`: reads Unreal Engine save files (GVAS), also inside Unreal's compressed chunk format
   with zlib or Oodle, and lists the header and the properties with their values (`props`) or writes
   the plain GVAS (`unpack`). `props` exits with status 1 when it has to mark something as unreadable.
@@ -464,7 +466,7 @@ Requirements for `delphi-bpl`:
 Requirements for `unreal-engine`:
 
 - The .NET 10 SDK to build CUE4Parse and the small exporter the skill shows
-- `ue-locres`, which needs only Python 3
+- `ue-locres`, which needs nothing where its executable runs and Python 3 elsewhere (see Setup)
 - `kismet-trace`, below
 - `ue-save`, which needs only Python 3, and the Oodle library the exporter downloads for Oodle-compressed saves
 
