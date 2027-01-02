@@ -32,7 +32,7 @@ pub struct Census {
     pub outside_keys: u64,
     /// Register values at the points that say something (not `TopF`).
     pub values: u64,
-    /// Those that list H-ABI.
+    /// Those that list `AbiAssumed`.
     pub abi_values: u64,
     /// Locations of the loop heads that the join without `alpha` leaves a
     /// set or `Bits` and `alpha` makes `Top`.
@@ -75,6 +75,7 @@ pub(crate) fn census(
         let mut cx = Cx {
             summaries: &solution.summaries,
             keys,
+            changes: &solution.changes,
             arena: Arena::Reading(solution.sets()),
             pay: &mut |_| Ok(()),
             ranks: None,
@@ -133,7 +134,7 @@ fn count(census: &mut Census, state: &State, op: &transfer::Op, cx: &Cx<'_>) {
                 census.frame_accesses += 1;
                 census.outside_keys += 1;
             }
-            Place::Other | Place::Segment => {}
+            Place::Other | Place::Thread(_) => {}
         }
     });
 }

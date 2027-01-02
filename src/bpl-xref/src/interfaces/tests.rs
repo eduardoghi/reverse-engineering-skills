@@ -244,3 +244,79 @@ fn a_line_is_followed_up_to_a_bound() {
         assert!(others.iter().all(|&standing| standing == yes));
     });
 }
+
+/// The types are sorted once, which pays for the bytes of the names and the
+/// units at each comparison, and a question pays for a search. Two types of one
+/// name are one only by the GUID.
+#[test]
+fn a_name_is_found_by_types_that_are_sorted_once() {
+    const NAME: &str = "IInterfaceWithANameLongerThanItsNumber";
+    const UNIT: &[u8] = b"Unit.With.Dots";
+    for count in [1, 40, 700] {
+        let mut app = Package::new("app.bpl");
+        for number in 0..count {
+            // Out of order, each one twice.
+            let name = format!("{NAME}{:04}", number * 7919 % count);
+            for copy in 0..2 {
+                app.interface_type(&name, 0, guid(number + 9 * (number % 2) * copy));
+                app.put(&[UNIT.len() as u8]);
+                app.put(UNIT);
+            }
+        }
+        let data = app.build();
+        let bytes = (NAME.len() + 4 + UNIT.len()) as u64;
+        with_world(&data, |classes, _| {
+            let interfaces = Interfaces::default();
+            interfaces.get(classes, &mut Budget::default()).unwrap();
+            let ask = |name: &str, unit: &[u8]| {
+                counted(|budget| {
+                    let name = (unit, name.as_bytes());
+                    interfaces.named(classes, name, budget).unwrap()
+                })
+            };
+            let mut budget = Budget::default();
+            test_alloc::start();
+            let unknown = (&b"Unit"[..], &b"I"[..]);
+            let found = interfaces.named(classes, unknown, &mut budget).unwrap();
+            let peak = test_alloc::stop().peak_real;
+            assert_eq!(found, Named::None);
+            assert!(peak <= budget.used().memory_bytes as i64);
+            let again = Interfaces::default();
+            again.get(classes, &mut Budget::default()).unwrap();
+            let types = u64::from(2 * count);
+            let ask_unknown = || counted(|budget| again.named(classes, unknown, budget));
+            let (first, second) = (ask_unknown(), ask_unknown());
+            // What only the first question does, with every name as long as the
+            // others.
+            let (paid, looked) = (first.0 - second.0, first.1 - second.1);
+            let view = classes.set().images()[0].view();
+            let world = again.read().unwrap();
+            let kind = &world.types[0];
+            let (_, sections, unit) = counted(|_| kind.unit(view));
+            assert_eq!(unit, Some(UNIT));
+            // The sort looks once more at each pair than the one that compares
+            // the neighbours.
+            let pairs = types - 1;
+            let sorted = (looked - types * sections - pairs) / 2;
+            let compared = sorted + pairs;
+            assert_eq!(paid, types * section_work(view) + compared * (1 + bytes));
+            assert!(compared <= types * (u64::from(types.ilog2()) + 2));
+            for number in [0, count / 2, count - 1] {
+                let name = format!("{NAME}{:04}", number * 7919 % count);
+                let (paid, looked, found) = ask(&name, b"UNIT@with@Dots");
+                let search = search_work(count as usize);
+                assert_eq!(paid, search * (1 + bytes));
+                assert!(looked <= search, "{looked}");
+                match found {
+                    Named::One(one) if number % 2 == 0 => {
+                        assert_eq!(one.index() as u32, 2 * number);
+                    }
+                    Named::Several if number % 2 == 1 => {}
+                    found => panic!("{number} of {count} is {found:?}"),
+                }
+                assert_eq!(ask(&name, b"Unit@With@Dot").2, Named::None);
+                assert_eq!(ask(&name[1..], b"Unit@With@Dots").2, Named::None);
+            }
+        });
+    }
+}

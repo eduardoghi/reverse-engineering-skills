@@ -1,5 +1,6 @@
 use crate::{Budget, FileOffset, Result, Rva};
 
+#[derive(Clone, Copy)]
 pub(crate) struct FileMapping {
     pub start: FileOffset,
     pub end: u64,

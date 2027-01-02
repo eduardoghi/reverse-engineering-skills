@@ -132,6 +132,7 @@ mod tests {
             .map(|at| &*format!("n{at}").leak())
             .collect();
         assert_covers_every_size(|at| (names[at], at));
+        assert_covers_every_size(|at| (names[at], ()));
     }
 
     #[test]

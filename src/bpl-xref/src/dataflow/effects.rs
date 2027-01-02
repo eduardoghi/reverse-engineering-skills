@@ -11,6 +11,7 @@
 
 use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::left::Left;
 use crate::cfg::{CallRef, ExceptionFrame, Flow};
 use crate::x86::GprMask;
 
@@ -49,6 +50,12 @@ impl Preservation {
 pub enum StackDelta {
     CalleePops(u16),
     Unknown,
+    /// The callee links an exception frame that it leaves in the stack of its
+    /// caller, so its address stays in the chain of frames. How many bytes it
+    /// removes is not taken from any source, and any position may change
+    /// there and later. Only the analysis gives it, to the call of
+    /// `ClassCreate` in a constructor.
+    LinksFrame,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -84,24 +91,103 @@ pub struct CallSummary {
     /// results, the destroyed registers and the memory. A delta measured in
     /// the RTL carries `RtlMeasured`, one proven by the body is empty, one
     /// assumed or proven under the convention carries `AbiAssumed` or
-    /// `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF` and does not use
-    /// the field, so `ConservativeEffects` leaves it empty.
+    /// `AbiBodyUnderAbi`. A delta that is not a count makes ESP `TopF` and does
+    /// not use the field, so `ConservativeEffects` leaves it empty.
     pub stack_hypotheses: HypothesisSet,
     /// The callee works in the frame of its caller, by the frame pointer that
     /// it receives in EBP, so it may write any stack position and keep the
     /// address of one. The convention does not hold there, whatever else
     /// says so.
     pub caller_frame: bool,
+    /// What the proof of the registers that the body of the callee keeps rests on besides the
+    /// convention ([`Hypothesis::PrivateFrame`]).
+    pub proof: HypothesisSet,
+    /// What the callee leaves for certain in what it receives.
+    pub left: Left,
+    /// The callee writes nothing in memory but below the frame of its caller.
+    pub writes_nothing: bool,
+    /// The callee may leave ESP over the frame of its caller, since its body calls nothing and
+    /// does not show where its returns find it. Then nothing is supposed of where the caller
+    /// writes by the stack after the call.
+    pub moves_stack: bool,
+    /// What its body shows that it gives back in EAX. A constructor that gives back a class made no
+    /// object.
+    pub gives_eax: GivesBack,
+    /// EAX, ECX and EDX that the body of the callee uses as it receives them.
+    pub uses: GprMask,
+}
+
+/// What a body shows that every return has in EAX.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GivesBack {
+    #[default]
+    Unknown,
+    /// What it received there.
+    Received,
+    Number(u32),
+    /// The address of a dword of the module where the block of the return put this number last.
+    Object(u32),
+    /// One of the two, by the path.
+    NumberOrReceived(u32),
+    ObjectOrReceived(u32),
+}
+
+impl GivesBack {
+    /// What both of two ways show. Two that differ in more than what was received show nothing.
+    pub(crate) fn join(self, other: Self) -> Self {
+        use GivesBack as G;
+        match (self, other) {
+            (one, other) if one == other => one,
+            (G::Received, G::Number(at) | G::NumberOrReceived(at))
+            | (G::Number(at) | G::NumberOrReceived(at), G::Received) => G::NumberOrReceived(at),
+            (G::Received, G::Object(table) | G::ObjectOrReceived(table))
+            | (G::Object(table) | G::ObjectOrReceived(table), G::Received) => {
+                G::ObjectOrReceived(table)
+            }
+            (G::Number(one), G::NumberOrReceived(other))
+            | (G::NumberOrReceived(one), G::Number(other))
+                if one == other =>
+            {
+                G::NumberOrReceived(one)
+            }
+            (G::Object(one), G::ObjectOrReceived(other))
+            | (G::ObjectOrReceived(one), G::Object(other))
+                if one == other =>
+            {
+                G::ObjectOrReceived(one)
+            }
+            _ => G::Unknown,
+        }
+    }
 }
 
 impl CallSummary {
+    /// What a register kept on `preservation`, one of `preserved`, depends on.
+    pub fn keeping(&self, preservation: Preservation) -> HypothesisSet {
+        let own = preservation.hypotheses();
+        match preservation {
+            Preservation::BodyProven | Preservation::BodyProvenUnderAbi => own.union(self.proof),
+            Preservation::Measured | Preservation::Assumed => own,
+        }
+    }
+
     /// The effect of `call` when its target has this one, which the dataflow
     /// uses. `TryFinallyExit` runs a finally body of the caller, which works
-    /// in the frame of the caller and may write any register but EBP.
+    /// in the frame of the caller and may write any register but EBP. Nothing
+    /// comes back from a call to the next instruction, and the word that it
+    /// pushed is still there.
     pub fn at(mut self, call: &CallRef) -> Self {
         if call.runs_finally {
             self.caller_frame = true;
             self.clobbers.0 |= 1 << EBX | 1 << ESI | 1 << EDI;
+            self.writes_nothing = false;
+            self.gives_eax = GivesBack::Unknown;
+        }
+        if call.goes_to_the_next() {
+            self.stack = StackDelta::Unknown;
+            self.stack_hypotheses = HypothesisSet::EMPTY;
+            self.gives_eax = GivesBack::Unknown;
+            self.uses = GprMask(0);
         }
         self
     }
@@ -113,9 +199,9 @@ pub trait CallEffects {
     /// tells ([`CallSummary::at`]).
     fn effect(&self, site: &CallRef) -> CallSummary;
 
-    /// Whether the RTL routine of the stub of `frame`, a try/finally frame
-    /// of `flow`, has the evidence of H-EBP-HANDLER, so its handler receives
-    /// the frame pointer that the frame saved. None by default.
+    /// Whether the RTL routine of the stub of `frame`, a frame of `flow`, has
+    /// the evidence of `EbpHandler`, so its handlers receive the frame
+    /// pointer that the frame saved. None by default.
     fn handler_ebp(&self, _flow: &Flow, _frame: &ExceptionFrame) -> bool {
         false
     }
@@ -142,6 +228,12 @@ impl ConservativeEffects {
         flow: CallFlow::MayNotReturn,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
+        left: Left::NOTHING,
+        writes_nothing: false,
+        moves_stack: false,
+        gives_eax: GivesBack::Unknown,
+        uses: GprMask(0),
     };
 }
 
@@ -163,4 +255,10 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     flow: CallFlow::MayNotReturn,
     stack_hypotheses: HypothesisSet::EMPTY,
     caller_frame: false,
+    proof: HypothesisSet::EMPTY,
+    left: Left::NOTHING,
+    writes_nothing: false,
+    moves_stack: false,
+    gives_eax: GivesBack::Unknown,
+    uses: GprMask(0),
 };
