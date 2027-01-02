@@ -282,7 +282,7 @@ def check_suite(dist, new, work):
     system = "windows" if os.name == "nt" else "linux"
     for name, tool in container.switched(plugin).items():
         if system in tool.systems:
-            launcher = plugin / "bin" / (name + ".cmd" if os.name == "nt" else name)
+            launcher = plugin / "bin" / (name + ".exe" if os.name == "nt" else name)
             # Without this a launcher that finds no executable could run the Python code.
             env = {**os.environ, name.upper().replace("-", "_") + "_BACKEND": "rust"}
             subprocess.run([sys.executable, "src/native/suite.py", name, "--exe", str(launcher)], cwd=plugin, env=env, check=True)
