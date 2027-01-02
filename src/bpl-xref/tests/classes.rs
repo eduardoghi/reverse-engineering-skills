@@ -284,6 +284,7 @@ fn a_parent_field_that_an_import_fills_is_not_read_from_the_file() {
     let beyond = lib.import("core.bpl", "@Core@TObject@");
     lib.export("Cell", base.cell);
     lib.export("Beyond", beyond);
+    lib.forward("None", "core.None");
     let empty = lib.dword(0x10);
     lib.export("Empty", empty);
     let mut app = Package::new("app.bpl");

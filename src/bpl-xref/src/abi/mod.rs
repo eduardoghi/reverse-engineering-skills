@@ -10,11 +10,16 @@
 //! Self), it is `Loc::Unknown`, and the stack the callee removes is a `Range` or `Unknown`.
 //! Effects of a call (registers destroyed or kept, stack, return) come from `effects`, which
 //! joins the name with the RTL table (`rtl_table`) and with what the body of a local callee
-//! proves (`body`), and implements `crate::dataflow::CallEffects`.
+//! proves (`body`), and implements `crate::dataflow::CallEffects`. They also tell which callees are
+//! the routines that clear, initialize or copy managed values (`managed`).
 
 mod body;
+mod constructor;
 mod demangle;
 mod effects;
+mod handlers;
+mod linked_frame;
+mod managed;
 pub mod rtl_table;
 mod signature;
 
@@ -22,12 +27,16 @@ mod signature;
 pub(crate) use body::read_work;
 pub use body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body};
 pub(crate) use body::{BodyReader, with_proof};
+pub(crate) use constructor::{ConstructorFrame, constructor_frame};
 pub(crate) use demangle::head;
 pub use demangle::{Grammar, MAX_DEPTH, MAX_PARAMS, TRUNCATION_FLOOR};
+pub(crate) use effects::Owed;
 pub use effects::{
     BodyInfo, CallEffect, Conflicts, EffectCache, EffectEvidence, EffectStats, Fields, NameInfo,
     Sourced, TableInfo, Target, VOLATILE, combine, target_of,
 };
+pub(crate) use managed::managed_type;
+pub(crate) use signature::{after_flag, interface};
 pub use signature::{settle_self, signature};
 
 use crate::Error;
@@ -150,7 +159,10 @@ pub enum Marker {
 
 /// Type modifiers of a parameter, letters `p r x u w z y n`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Mods(pub u8);
+pub struct Mods {
+    bits: u8,
+    pointers: u8,
+}
 
 impl Mods {
     pub const POINTER: u8 = 1;
@@ -163,8 +175,19 @@ impl Mods {
     pub const CLOSURE: u8 = 64;
     pub const NEAR: u8 = 128;
 
+    /// The modifiers of `bits`, with `pointers` letters `p`.
+    pub fn new(bits: u8, pointers: u8) -> Self {
+        Self { bits, pointers }
+    }
+
     pub fn has(self, bit: u8) -> bool {
-        self.0 & bit != 0
+        self.bits & bit != 0
+    }
+
+    /// Whether the value is one pointer to the type, maybe `const`. An array and a pointer to a
+    /// pointer have two, and a parameter by reference has the address of its value.
+    pub fn is_pointer(self) -> bool {
+        self.pointers == 1 && self.bits & !Self::CONST == Self::POINTER
     }
 }
 

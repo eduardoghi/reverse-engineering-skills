@@ -1728,7 +1728,9 @@ fn a_class_below_an_import_is_a_helper_until_data_shows_otherwise() {
             };
             let base = class(base, root.cell);
             let above = class(b"TAbove", base.cell);
+            let other = class(b"TOther", root.cell);
             lib.export("@Unit@TAbove@", above.vmt);
+            lib.export("@Unit@TOther@", other.vmt);
             let code = lib.method();
             lib.export("@Unit@TAbove@$bctr$qqrv", code);
             lib.build()

@@ -3,6 +3,7 @@
 use super::super::domain::{self, EAX, EBP, EBX, ECX, EDX, ESI, ESP, Kind, OriginKind, Value};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
+use super::super::left::{Left, Put, Received, Write};
 use super::super::state::State;
 use super::super::transfer;
 use super::lattice::op;
@@ -22,6 +23,13 @@ fn callee(evidence: Preservation, stack: HypothesisSet) -> CallSummary {
         flow: CallFlow::Returns,
         stack_hypotheses: stack,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
+        left: crate::dataflow::Left::NOTHING,
+        may: crate::dataflow::MayLeave::NOTHING,
+        writes_nothing: false,
+        moves_stack: false,
+        gives_eax: crate::dataflow::GivesBack::Unknown,
+        uses: GprMask(0),
     }
 }
 
@@ -198,8 +206,9 @@ fn a_line_cleared_by_its_address_reaches_every_position() {
     }
 }
 
-/// The known limit of the README. The carry copies an address of the frame bit by bit, and the
-/// engine takes the copy for no address of the frame. The processor gives 5 in ECX here.
+/// What [`Hypothesis::PrivateFrame`] says does not happen. The carry copies an address of the frame
+/// bit by bit, and the engine takes the copy for no address of the frame. The processor gives 5 in
+/// ECX here.
 #[test]
 fn an_address_copied_through_the_carry_is_the_known_limit() {
     let keys = [-8, -4];
@@ -224,7 +233,8 @@ fn an_address_copied_through_the_carry_is_the_known_limit() {
         none,
         &keys,
     );
-    assert_eq!(state.reg(ECX), Value::constant(1));
+    let private = HypothesisSet::of(Hypothesis::PrivateFrame);
+    assert_eq!(state.reg(ECX), Value::constant(1).assuming(private));
 }
 
 /// The same limit through the status word of the FPU, 16 bits at a time.
@@ -411,7 +421,7 @@ fn what_a_call_gives_back_lists_the_evidence_of_the_count() {
             run(&mut state, &write, summary, keys);
             assert_eq!(
                 state.reg(EDX),
-                Value::constant(1).assuming(wanted),
+                Value::constant(1).assuming(wanted.with(Hypothesis::PrivateFrame)),
                 "{bytes}"
             );
         }
@@ -505,4 +515,184 @@ fn a_destroyed_register_may_hold_its_old_value() {
         }
         assert!(state.slot(1, &keys).may_be_frame(), "{reg}");
     }
+}
+
+/// What a callee leaves by an address that rests on a hypothesis is a store under it, when every
+/// position rests on the same after the call. By an address that rests on anything else it leaves
+/// nothing.
+#[test]
+fn what_a_callee_leaves_lists_what_its_address_rests_on() {
+    let keys = [-12, -10, -4];
+    let write = Write {
+        disp: 0,
+        size: 4,
+        value: Some(Put::Number(5)),
+        ..Write::default()
+    };
+    let left = Left::of(Received::Register(EBP), &[write], false);
+    let shared = HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame);
+    for (rests, number) in [
+        (HypothesisSet::EMPTY, true),
+        (shared, true),
+        (MEASURED, true),
+        (BODY, false),
+        (HypothesisSet::of(Hypothesis::NoAlias), false),
+    ] {
+        let mut state = State::entry();
+        state.regs[usize::from(ESP)] = Value::entry(ESP, -16);
+        state.regs[usize::from(EBP)] = Value::entry(ESP, -12).assuming(rests);
+        for (index, value) in [1, 2, 3].into_iter().enumerate() {
+            state.set_slot(index, Value::constant(value), &keys);
+        }
+        let callee = CallSummary {
+            left,
+            ..callee(Preservation::BodyProven, MEASURED)
+        };
+        run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
+        let [written, over, other] = [0, 1, 2].map(|index| state.slot(index, &keys));
+        let all = shared.union(MEASURED);
+        assert_eq!(other, Value::constant(3).assuming(all), "{rests:?}");
+        if number {
+            assert_eq!(written, Value::constant(5).assuming(rests));
+            assert_eq!(over, Value::top(all));
+        } else {
+            assert_eq!(written, Value::constant(1).assuming(all));
+            assert_eq!(over, Value::constant(2).assuming(all));
+        }
+    }
+}
+
+/// The address that a callee receives in an argument is read by the ESP of the call.
+#[test]
+fn what_a_callee_leaves_by_an_argument_lists_what_the_stack_pointer_rests_on() {
+    let keys = [-16, -12];
+    let write = Write {
+        disp: 0,
+        size: 4,
+        value: Some(Put::Number(5)),
+        ..Write::default()
+    };
+    let mut state = State::entry();
+    state.regs[usize::from(ESP)] = Value::entry(ESP, -16).assuming(BODY);
+    state.set_slot(0, Value::entry(ESP, -12), &keys);
+    let callee = CallSummary {
+        left: Left::of(Received::Argument(4), &[write], false),
+        ..callee(Preservation::BodyProven, HypothesisSet::EMPTY)
+    };
+    run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
+    assert_eq!(state.slot(1, &keys), Value::constant(5).assuming(BODY));
+}
+
+/// What a callee received and leaves on some paths, with a number on the others, is no value that the
+/// caller has there. It is what was there when that is what the caller passes.
+#[test]
+fn what_a_callee_leaves_on_some_paths_is_not_known() {
+    let keys = [-12];
+    let left = |or_other| {
+        let write = Write {
+            disp: 0,
+            size: 4,
+            value: Some(Put::Received(Received::Register(EDX), 0)),
+            or_other,
+        };
+        Left::of(Received::Register(EBP), &[write], false)
+    };
+    let after = |or_other, passed| {
+        let mut state = State::entry();
+        state.regs[usize::from(ESP)] = Value::entry(ESP, -16);
+        state.regs[usize::from(EBP)] = Value::entry(ESP, -12);
+        state.regs[usize::from(EDX)] = Value::constant(passed);
+        state.set_slot(0, Value::constant(1), &keys);
+        let callee = CallSummary {
+            left: left(or_other),
+            ..callee(Preservation::BodyProven, HypothesisSet::EMPTY)
+        };
+        run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
+        state.slot(0, &keys).kind()
+    };
+    assert_eq!(after(false, 5), Kind::Const(5));
+    assert!(matches!(after(true, 5), Kind::Top));
+    for or_other in [false, true] {
+        assert_eq!(after(or_other, 1), Kind::Const(1));
+    }
+}
+
+/// What a callee leaves where its paths differ is another value when the caller knows each one and
+/// none is what was there. A value inside bytes of which only the change is told is told apart.
+#[test]
+fn a_callee_leaves_every_value_of_a_place() {
+    let keys = [-20, -16, -12];
+    let from = |reg, or_other| Write {
+        disp: 4,
+        size: 4,
+        value: Some(Put::Received(Received::Register(reg), 0)),
+        or_other,
+    };
+    let around = Write {
+        disp: 0,
+        size: 12,
+        ..Write::default()
+    };
+    let after = |writes: &[Write], edx, ebx| {
+        let mut state = State::entry();
+        state.regs[usize::from(ESP)] = Value::entry(ESP, -24);
+        state.regs[usize::from(EBP)] = Value::entry(ESP, -20);
+        state.regs[usize::from(EDX)] = edx;
+        state.regs[usize::from(EBX)] = ebx;
+        for slot in 0..keys.len() {
+            state.set_slot(slot, Value::constant(1), &keys);
+        }
+        let callee = CallSummary {
+            left: Left::of(Received::Register(EBP), writes, false),
+            ..callee(Preservation::BodyProven, HypothesisSet::EMPTY)
+        };
+        run(&mut state, &[&[0xe8, 0, 0, 0, 0]], callee, &keys);
+        [0, 1, 2].map(|slot| state.slot(slot, &keys).kind())
+    };
+    let [one, five, six] = [1, 5, 6].map(Value::constant);
+    let unknown = Value::entry(ESI, 0);
+    let both = [from(EDX, true), from(EBX, true)];
+    let [kept, other] = [Kind::Const(1), Kind::Top];
+    assert_eq!(after(&both, five, six), [kept, other, kept]);
+    for (edx, ebx) in [(five, one), (one, five), (five, unknown), (unknown, five)] {
+        assert_eq!(after(&both, edx, ebx), [kept; 3]);
+        let writes = [around, both[0], both[1]];
+        assert_eq!(after(&writes, edx, ebx), [other, kept, other]);
+    }
+    let writes = [around, from(EDX, false)];
+    assert_eq!(after(&writes, five, six), [other, Kind::Const(5), other]);
+    assert_eq!(after(&writes, one, six), [other, kept, other]);
+}
+
+/// The dwords with a value are told apart from the bytes around them, each byte once.
+#[test]
+fn what_is_left_around_the_values_is_told_once() {
+    let value = |disp, value| Write {
+        disp,
+        size: 4,
+        value: Some(value),
+        or_other: false,
+    };
+    let bytes = |disp, size| Write {
+        disp,
+        size,
+        ..Write::default()
+    };
+    let number = value(0, Put::Number(7));
+    let given = value(8, Put::Received(Received::Register(EDX), 0));
+    let parts = |writes: &[Write]| {
+        let left = Left::of(Received::Register(EBP), writes, false);
+        let parts = left.parts(&mut |_| Ok(())).unwrap();
+        let parts: Vec<Write> = parts.places().flatten().copied().collect();
+        assert!(parts.len() <= left.most_parts());
+        parts
+    };
+    let around = [bytes(-4, 4), bytes(4, 4), bytes(12, 4)];
+    assert_eq!(
+        parts(&[number, bytes(-4, 20), given, bytes(40, 3)]),
+        [number, around[0], around[1], around[2], given, bytes(40, 3)]
+    );
+    // Nothing is around one that ends or starts with a value.
+    assert_eq!(parts(&[number, bytes(0, 4)]), [number]);
+    assert_eq!(parts(&[number, given]), [number, given]);
 }
