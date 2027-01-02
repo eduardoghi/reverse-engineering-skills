@@ -218,17 +218,9 @@ fn main() {
                     &flow.calls,
                 )
                 .unwrap();
-            let stubs: Vec<u32> = EffectCache::finally_stubs(flow).collect();
+            let stubs: Vec<_> = EffectCache::handler_stubs(flow).collect();
             effects
-                .prepare_handlers(
-                    &image,
-                    &index,
-                    &exports,
-                    &imports,
-                    &mut effects_flows,
-                    &mut effects_cfg,
-                    &stubs,
-                )
+                .prepare_handlers(&image, &mut effects_cfg, &stubs)
                 .unwrap();
         }
         let before = (free.stats().dataflow_work, free.redecode_work());

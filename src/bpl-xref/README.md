@@ -890,10 +890,13 @@ and may not return.
   (`abi::settle_self`).
 
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
-`CallEffects::effect` takes no budget. `EffectCache::prepare_handlers` prepares in the same
-way the routine that the stub of each try/finally frame jumps to. The evidence of
-H-EBP-HANDLER is the row of `HandleFinally` applied at that routine (its name, its bytes and
-the marks of Delphi 5); a stub that jumps elsewhere or to an import has none, and the value
+`CallEffects::effect` takes no budget. The evidence of H-EBP-HANDLER is about the RTL routine
+that the stub of an exception frame jumps to, `HandleFinally`, `HandleAnyException`,
+`HandleOnException` or `HandleAutoException`. The name of an export or of an import gives it,
+on the supposition that a routine of that name does what the measured ones do. A routine that
+the flow knows by its first bytes has it only with the measured bytes up to where it gives
+control to the handler, compared by digest with the relocated fields as zero, for the kind of
+the frame. `EffectCache::prepare_handlers` checks those bytes, once per stub, and the value
 queries refuse a function whose stub a cumulative quota left unprepared. A cache belongs to the image of its first
 preparation, and the evidence of the version with it, so it refuses another image
 (`CfgError::ImageMismatch`). A `CallRef` does not carry its image and the effect is found by
@@ -2403,7 +2406,8 @@ bytes that the engine does not see.
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
 first fixed point without them and then solved with them, when there are
-any. A store through a frame address replaces the position it covers or
+any. An access that finds the frame only under `EbpHandler` names none. A
+store through a frame address replaces the position it covers or
 makes the positions it may reach unknown. When the address rests on a
 hypothesis, such as an EBP that a call keeps under `AbiBodyUnderAbi`, every
 other position takes that hypothesis, since the write lands elsewhere if it
@@ -2439,10 +2443,15 @@ rests on the hypotheses of ESP, and the value of a position that stays does
 not list them. If the real ESP is above it, only the system writes there on
 its own, for an exception or an asynchronous call, since the next `push` or
 `call` makes every position list the hypotheses of ESP. An exception handler
-starts with every register and position `TopF` and the escape on. The finally
-body of a try/finally keeps the frame pointer that its frame saved, under
-`EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
-H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
+starts with every register and position `TopF` and the escape on. Only EBP
+may be known there. The finally body, the except body, each `on` handler and
+the safecall body receive the word that the function pushed as its EBP when
+it opened the frame, under `EbpHandler`, when `CallEffects::handler_ebp` gives
+the evidence of H-EBP-HANDLER and the block of the edge holds that `push ebp`.
+The hypothesis also covers that nothing changed the word on the stack, and
+that the function reaches `TryFinallyExit` with the EBP that the frame saved,
+since that routine runs the finally body with the EBP of its caller. A
+handler that serves more than one frame joins what each of them saved.
 
 One kind of copy lets the engine state a wrong value without a hypothesis
 that says so, and a command that shows its values repeats it. The engine
@@ -2474,7 +2483,9 @@ marks the handler too. The result is
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans or traps, and whose final
 states agree on the stack pointer; a weak flow is `Degraded` with its cause,
-and a quota gives `Incomplete` with no state. The work is charged to the
+and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
+rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,
+and does not list it. The work is charged to the
 session before it runs and is bounded per analysis of a flow, both phases together, by
 `72 * instructions + 4096` units (64 per instruction until the 4B-2, which charged the
 searches, copies and rebuilds of the positions, proportional to their number, and

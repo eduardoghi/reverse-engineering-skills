@@ -55,11 +55,11 @@
 //! same quota to every later call, and the targets after it are still prepared. Effects already
 //! prepared stay as they are. An exhausted quota is never read as a fact or as an absence.
 //!
-//! Handlers. [`EffectCache::prepare_handlers`] prepares the routine that the stub of each
-//! try/finally frame jumps to as a call target, and the dataflow gives the finally body the
-//! frame pointer that the frame saved (H-EBP-HANDLER) only when the row of `HandleFinally`
-//! applies at that routine. Except and `on` frames have no row, so their handlers keep EBP
-//! unknown.
+//! Handlers. The dataflow gives the handlers of an exception frame, of any kind, the frame
+//! pointer that the frame saved (H-EBP-HANDLER) when the routine of its stub has evidence. A
+//! routine that an export or an import names has it by the name. One that the flow knows by its
+//! first bytes has it only when [`EffectCache::prepare_handlers`] finds the measured bytes up
+//! to where it gives control to the handler (`handlers`).
 //!
 //! Image. A `CallRef` does not name its image, and an entry is found by the RVA of its target.
 //! So the cache keeps to the image of its first preparation and gives its effects to the
@@ -70,12 +70,13 @@
 use std::collections::BTreeMap;
 
 use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
+use super::handlers::gives_frame_pointer;
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::signature::constructed_class;
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
-    CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, Flow, FlowCache, FlowOptions,
-    FrameKind, UnresolvedReason, WorkKind,
+    CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, FRAME_STUB_BY_NAME,
+    FRAME_STUB_BY_SIGNATURE, Flow, FlowCache, FlowOptions, FrameKind, UnresolvedReason, WorkKind,
 };
 use crate::code_index::CodeIndex;
 use crate::dataflow::{
@@ -528,9 +529,10 @@ pub struct EffectCache {
     image: Option<ImageId>,
     /// Facts of the bodies of local targets that an analysis of their own flow read, by RVA.
     bodies: BTreeMap<u32, BodyFacts>,
-    /// The local routine that the stub of a try/finally frame jumps to, by the RVA of the stub,
-    /// `None` for a stub that jumps elsewhere ([`EffectCache::prepare_handlers`]).
-    stubs: BTreeMap<u32, Option<u32>>,
+    /// The kind of the frames whose handlers receive their EBP from the routine of a stub, by
+    /// the RVA of the stub, `None` when its bytes are not the measured ones
+    /// ([`EffectCache::prepare_handlers`]).
+    stubs: BTreeMap<u32, Option<FrameKind>>,
 }
 
 /// Counters of [`EffectCache::prepare`].
@@ -620,10 +622,11 @@ impl EffectCache {
         self.bodies.get(&rva)
     }
 
-    /// Work of one search among the effects, while `more` of them may still
-    /// be added.
+    /// Work of one search among the effects or the stubs, while `more` of
+    /// them may still be added.
     pub(crate) fn search_work(&self, more: usize) -> u64 {
-        crate::values::search_work(self.entries.len().saturating_add(more))
+        let most = self.entries.len().max(self.stubs.len());
+        crate::values::search_work(most.saturating_add(more))
     }
 
     /// Whether `call` has a target that needs preparation and was not prepared.
@@ -818,120 +821,92 @@ impl EffectCache {
         Ok(())
     }
 
-    /// The stubs of the try/finally frames of `flow`, by their RVA, which
-    /// [`EffectCache::prepare_handlers`] takes.
-    pub fn finally_stubs(flow: &Flow) -> impl Iterator<Item = u32> + '_ {
+    /// The stubs that [`EffectCache::prepare_handlers`] takes, by their RVA, each with the kind
+    /// of its frame. They are the ones whose routine `flow` knows by its first bytes.
+    pub fn handler_stubs(flow: &Flow) -> impl Iterator<Item = (u32, FrameKind)> + '_ {
         flow.exception_frames
             .iter()
-            .filter(|frame| frame.kind == FrameKind::Finally)
-            .map(|frame| frame.handler_rva)
+            .filter(|frame| frame.flags & FRAME_STUB_BY_SIGNATURE != 0)
+            .map(|frame| (frame.handler_rva, frame.kind))
     }
 
     /// Whether a stub of `stubs` needs [`EffectCache::prepare_handlers`].
-    pub(crate) fn needs_stubs(&self, stubs: &[u32]) -> bool {
-        stubs.iter().any(|stub| !self.stubs.contains_key(stub))
+    pub(crate) fn needs_stubs(&self, stubs: &[(u32, FrameKind)]) -> bool {
+        stubs.iter().any(|(stub, _)| !self.stubs.contains_key(stub))
     }
 
-    /// Prepares the RTL routine that each stub of `stubs` (`EffectCache::finally_stubs`) jumps
-    /// to with `jmp rel32`, as the target of a call, so the dataflow gives the finally body the
-    /// frame pointer that the frame saved (H-EBP-HANDLER) when the routine has the evidence of
-    /// the table, the name and the bytes of the `HandleFinally` row and the marks of Delphi 5
-    /// (`TableInfo::Applied`). A stub that jumps elsewhere, an import included, gives no
-    /// evidence. The five bytes of each stub (parent work) and the bytes of its entry (parent
-    /// memory) are charged here, and a quota that refuses them ends the preparation as a
-    /// cumulative quota does in [`EffectCache::prepare`], with the same image checks.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_handlers<'a>(
+    /// Checks the bytes of the RTL routine that each stub of `stubs`
+    /// ([`EffectCache::handler_stubs`]) jumps to with `jmp rel32`, up to where it gives control
+    /// to the handler, so the dataflow gives the handler the frame pointer that the frame saved
+    /// (H-EBP-HANDLER). The bytes of each stub and of its routine (parent work) and the bytes of
+    /// its entry (parent memory) are charged here, and a quota that refuses them ends the
+    /// preparation as a cumulative quota does in [`EffectCache::prepare`].
+    pub fn prepare_handlers(
         &mut self,
-        image: &'a PeView<'a>,
-        index: &CodeIndex<'a>,
-        exports: &ExportTable<'a>,
-        imports: &ImportTable<'a>,
-        flows: &mut FlowCache,
+        image: &PeView<'_>,
         budget: &mut CfgBudget<'_>,
-        stubs: &[u32],
+        stubs: &[(u32, FrameKind)],
     ) -> Result<(), CfgError> {
         let id = image.id();
-        if id != index.image_id()
-            || id != exports.image_id()
-            || id != imports.image_id()
-            || *self.image.get_or_insert(id) != id
-        {
+        if *self.image.get_or_insert(id) != id {
             return Err(CfgError::ImageMismatch);
         }
-        for &stub in stubs {
+        for &(stub, kind) in stubs {
             if self.refused.is_some() {
                 return Ok(());
             }
             if self.stubs.contains_key(&stub) {
                 continue;
             }
-            let entry = size_of::<(u32, Option<u32>)>() as u64 * 2;
-            if let Err(error) = budget.parent_mut().reserve(entry) {
-                self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
-                return Ok(());
-            }
-            self.stats.bytes += entry;
-            let target = match image.read(Rva(stub), 5, budget.parent_mut()) {
-                Ok([0xe9, rel @ ..]) => {
-                    let rel = u32::from_le_bytes([rel[0], rel[1], rel[2], rel[3]]);
-                    Some(stub.wrapping_add(5).wrapping_add(rel))
+            let entry = size_of::<(u32, Option<FrameKind>)>() as u64 * 2;
+            let parent = budget.parent_mut();
+            let found =
+                parent
+                    .reserve(entry)
+                    .and_then(|()| match image.read(Rva(stub), 5, parent) {
+                        Ok([0xe9, a, b, c, d]) => {
+                            let rel = u32::from_le_bytes([*a, *b, *c, *d]);
+                            let routine = Rva(stub.wrapping_add(5).wrapping_add(rel));
+                            gives_frame_pointer(kind, image, routine, parent)
+                        }
+                        Ok(_) | Err(crate::Error::Malformed(_)) => Ok(false),
+                        Err(error) => Err(error),
+                    });
+            match found {
+                Ok(found) => {
+                    self.stats.bytes += entry;
+                    self.stubs.insert(stub, found.then_some(kind));
                 }
-                Ok(_) | Err(crate::Error::Malformed(_)) => None,
                 Err(error) => {
                     self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
                     return Ok(());
                 }
-            };
-            self.stubs.insert(stub, target);
-            if let Some(target) = target {
-                self.prepare_target(
-                    image,
-                    index,
-                    exports,
-                    imports,
-                    flows,
-                    budget,
-                    Target::Local(target),
-                )?;
             }
         }
         Ok(())
     }
 
-    /// The quota that the frame pointer of the finally bodies of `stubs` owes its evidence to,
-    /// the cumulative quota that stopped [`EffectCache::prepare_handlers`] before a stub or its
-    /// routine. With more budget the evidence could hold, so a value that rests on such a
-    /// handler is not a fact. A stub that needs preparation and has none is an error.
-    pub(crate) fn handler_refusal(&self, stubs: &[u32]) -> Result<Option<Exhaustion>, CfgError> {
-        for stub in stubs {
-            let prepared = match self.stubs.get(stub) {
-                None => false,
-                Some(None) => true,
-                Some(Some(target)) => self.entries.contains_key(&(0, *target)),
-            };
-            if !prepared {
-                return match self.refused {
-                    Some(exhaustion) => Ok(Some(exhaustion)),
-                    None => Err(CfgError::Internal("a finally stub was not prepared")),
-                };
-            }
+    /// The quota that the frame pointer of the handlers of `stubs` owes its evidence to, the
+    /// cumulative quota that stopped [`EffectCache::prepare_handlers`] before a stub. With more
+    /// budget the evidence could hold, so a value that rests on such a handler is not a fact. A
+    /// stub that needs preparation and has none is an error.
+    pub(crate) fn handler_refusal(
+        &self,
+        stubs: &[(u32, FrameKind)],
+    ) -> Result<Option<Exhaustion>, CfgError> {
+        if !self.needs_stubs(stubs) {
+            return Ok(None);
         }
-        Ok(None)
+        match self.refused {
+            Some(exhaustion) => Ok(Some(exhaustion)),
+            None => Err(CfgError::Internal("a handler stub was not prepared")),
+        }
     }
 
     /// Whether the routine of the stub of `frame` has the evidence of H-EBP-HANDLER.
     fn handler_evidence(&self, frame: &ExceptionFrame) -> bool {
-        frame.kind == FrameKind::Finally
-            && self
-                .stubs
-                .get(&frame.handler_rva)
-                .copied()
-                .flatten()
-                .and_then(|target| self.entries.get(&(0, target)))
-                .is_some_and(|effect| {
-                    matches!(effect.table, TableInfo::Applied(row) if row.name == HANDLE_FINALLY)
-                })
+        frame.flags & FRAME_STUB_BY_NAME != 0
+            || self.stubs.get(&frame.handler_rva) == Some(&Some(frame.kind))
     }
 
     /// Prepares `target` as [`EffectCache::prepare`] prepares the target of a call, when it
@@ -1268,9 +1243,6 @@ impl CallEffects for Bound<'_> {
         self.0.handler_evidence(frame)
     }
 }
-
-/// Name of the RTL routine whose row gives the evidence of H-EBP-HANDLER.
-const HANDLE_FINALLY: &[u8] = b"@System@@HandleFinally$qqrv";
 
 /// Key of a target that needs preparation.
 fn key(target: Target) -> Option<(u8, u32)> {

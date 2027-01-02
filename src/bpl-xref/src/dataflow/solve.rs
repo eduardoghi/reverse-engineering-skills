@@ -72,6 +72,10 @@ pub(crate) struct Block {
     /// address, when the block returns from the function. A finally terminal
     /// returns into its continuation and has none.
     pub return_pop: Option<u16>,
+    /// The operation that pushes the frame pointer of the exception frame
+    /// that the block opens, when the RTL gives it back to the handlers
+    /// under the evidence of H-EBP-HANDLER.
+    pub saves_ebp: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,9 +83,6 @@ pub(crate) struct Succ {
     pub target: u32,
     /// An exception handler edge, which delivers `havoc`.
     pub exceptional: bool,
-    /// For a handler edge with the evidence of H-EBP-HANDLER, the operation
-    /// of the block that pushes the frame pointer the RTL gives back.
-    pub ebp_at: Option<u32>,
 }
 
 /// The micro-operations and successors of one flow. `sites` holds the RVA of
@@ -110,27 +111,23 @@ impl Program {
     }
 
     /// The state after the operations of `block` from `entry`, uniting into
-    /// `seen` the hypotheses of the state at every point, with the frame
-    /// pointers that its handler edges ask for. The copy of the entry is paid to
-    /// `cx` before it runs.
+    /// `seen` the hypotheses of the state at every point, and the frame
+    /// pointer that its handlers receive, under its hypothesis. The copy of
+    /// the entry is paid to `cx` before it runs.
     pub(crate) fn exit_seen(
         &self,
         block: &Block,
         entry: &State,
         cx: &mut Cx<'_>,
         seen: &mut HypothesisSet,
-        ebps: &mut Vec<(u32, Value)>,
-    ) -> Result<State, Exhaustion> {
+    ) -> Result<(State, Option<Value>), Exhaustion> {
         let mut state = transfer::start(entry, cx)?;
         *seen = seen.union(state.hypotheses());
-        let wanted = self
-            .succs(block)
-            .iter()
-            .filter_map(|succ| succ.ebp_at)
-            .collect::<Vec<_>>();
+        let mut saved = None;
         for (at, (op, &site)) in self.ops(block).iter().zip(self.sites(block)).enumerate() {
-            if wanted.contains(&(at as u32)) {
-                ebps.push((at as u32, state.reg(EBP)));
+            if block.saves_ebp == Some(at as u32) {
+                let handler = HypothesisSet::of(Hypothesis::EbpHandler);
+                saved = Some(state.reg(EBP).assuming(handler));
             }
             apply(&mut state, op, site, cx)?;
             *seen = seen.union(if touches_memory(op) {
@@ -139,7 +136,7 @@ impl Program {
                 regs_hypotheses(&state)
             });
         }
-        Ok(state)
+        Ok((state, saved))
     }
 }
 
@@ -369,7 +366,10 @@ fn held(entry_heap: u64, sets: &Sets) -> u64 {
 /// marks the loop heads.
 pub(crate) fn iterate(
     program: &Program,
-    summaries: &[CallSummary],
+    Given {
+        summaries,
+        handlers,
+    }: Given<'_>,
     keys: &Keys,
     priority: &[u64],
     heads: &[bool],
@@ -405,7 +405,6 @@ pub(crate) fn iterate(
         heap += ranks.bytes();
     }
     let mut peak = 0u64;
-    let mut ebps = Vec::new();
     while let Some(Reverse((_, at))) = queue.pop() {
         let at = at as usize;
         queued[at] = false;
@@ -416,8 +415,7 @@ pub(crate) fn iterate(
         counts.block_visits += 1;
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
-        ebps.clear();
-        let exit = {
+        let (exit, saved) = {
             let mut pay = |units| {
                 charge(&mut *meter, &mut counts.work, units)?;
                 counts.positions += units;
@@ -430,7 +428,7 @@ pub(crate) fn iterate(
                 pay: &mut pay,
                 ranks: ranks.as_ref(),
             };
-            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps)?
+            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses)?
         };
         exit_esp[at] = exit.reg(ESP);
         if let Some(ranks) = &mut ranks {
@@ -448,11 +446,7 @@ pub(crate) fn iterate(
             // handler runs only after the whole block.
             let havoc;
             let incoming = if succ.exceptional {
-                let ebp = succ.ebp_at.and_then(|op| {
-                    ebps.iter()
-                        .find(|(at, _)| *at == op)
-                        .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
-                });
+                let ebp = saved.filter(|_| handlers);
                 havoc = State::havoc(exit.needs_return, ebp, keys);
                 &havoc
             } else {
@@ -501,6 +495,12 @@ pub(crate) fn iterate(
 
 /// The positions of a flow from the fixed point of phase 1, at most
 /// [`MAX_KEYS`]. Returns them and how many distinct ones it found.
+///
+/// An access whose address rests on H-EBP-HANDLER names none. A local that
+/// only such code uses holds any value before it, so as a position it would
+/// make a call that may read the whole frame receive a possible frame
+/// address, and the code that opens the exception frame would lose values
+/// that do not depend on the hypothesis.
 fn find_keys(
     program: &Program,
     summaries: &[CallSummary],
@@ -531,7 +531,9 @@ fn find_keys(
                 if matches!(mem.base, ESP | EBP)
                     && mem.index == NO_REG
                     && !mem.segment
-                    && let (Place::Frame(offset), _) = transfer::place(&state, mem, cx.arena.sets())
+                    && let (Place::Frame(offset), hypotheses) =
+                        transfer::place(&state, mem, cx.arena.sets())
+                    && !hypotheses.contains(Hypothesis::EbpHandler)
                 {
                     found.push(offset);
                 }
@@ -558,13 +560,26 @@ pub(crate) fn solve(
     meter: &mut dyn Meter,
     sets: &mut Sets,
 ) -> Result<Fixpoint, Exhaustion> {
-    solve_with(program, &program.summaries, order, meter, sets)
+    let given = Given {
+        summaries: &program.summaries,
+        handlers: true,
+    };
+    solve_with(program, given, order, meter, sets)
 }
 
-/// [`solve`] with other call effects.
+/// What the calls and the handlers of a program give, apart from its code.
+#[derive(Clone, Copy)]
+pub(crate) struct Given<'a> {
+    pub summaries: &'a [CallSummary],
+    /// Whether the handlers receive the frame pointer of
+    /// [`Block::saves_ebp`].
+    pub handlers: bool,
+}
+
+/// [`solve`] with other effects.
 pub(crate) fn solve_with(
     program: &Program,
-    summaries: &[CallSummary],
+    given: Given<'_>,
     order: VisitOrder,
     meter: &mut dyn Meter,
     sets: &mut Sets,
@@ -573,14 +588,15 @@ pub(crate) fn solve_with(
     let mut first_sets = Sets::default();
     let first = iterate(
         program,
-        summaries,
+        given,
         &[],
         &priority,
         &heads,
         &mut first_sets,
         meter,
     )?;
-    let (keys, found_keys, key_work) = find_keys(program, summaries, &first, &first_sets, meter)?;
+    let (keys, found_keys, key_work) =
+        find_keys(program, given.summaries, &first, &first_sets, meter)?;
     let first_counts = first.counts;
     // Without positions the second phase would repeat the first, so its
     // fixed point is the first one.
@@ -590,7 +606,7 @@ pub(crate) fn solve_with(
     } else {
         drop(first);
         drop(first_sets);
-        iterate(program, summaries, &keys, &priority, &heads, sets, meter)?
+        iterate(program, given, &keys, &priority, &heads, sets, meter)?
     };
     let phases = PhaseCounts {
         first: first_counts,

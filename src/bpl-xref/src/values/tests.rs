@@ -16,6 +16,10 @@ mod locate_images;
 
 use locate_images::{BASE, Pe};
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../tests/support/exception_images.rs"]
+mod exception_images;
+
 const CALLER: u32 = 0x1100;
 const LEAF: u32 = 0x1200;
 const BRANCHY: u32 = 0x1300;
@@ -281,6 +285,57 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         drop(analysed);
         assert_eq!(cfg.temp_bytes(), 0);
     }
+}
+
+/// A session whose effects a quota stopped before the stub of a function. The function is refused
+/// with that quota, though the budget of the query pays for all of it.
+#[test]
+fn a_function_with_a_refused_stub_has_no_answer() {
+    use exception_images::{Code, Mode, Terminal, finally, nop};
+    const FRAMED: u32 = 0x1200;
+    let mut code = Code::new(Mode::Signature);
+    let open = code.at(FRAMED, &[0x55, 0x8b, 0xec]);
+    let layout = finally(&mut code, open, Terminal::Ret, nop);
+    code.at(layout.cont, &[0x5d, 0xc3]);
+    let data = exception_images::image(&code, None);
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let mut cache = FlowCache::new();
+    let mut cfg = CfgBudget::new(&mut parent, large());
+    let query = [reg(FRAMED, Point::Before(va(open)), EAX)];
+    let flow = lease(&indexed, &mut cfg, FRAMED);
+    let stubs: Vec<_> = EffectCache::handler_stubs(&flow).collect();
+    assert_eq!(stubs.len(), 1);
+
+    let mut session = ValueSession::new();
+    let limits = crate::Limits {
+        work: 4,
+        ..crate::Limits::default()
+    };
+    let mut spent = Budget::new(limits);
+    let mut spent = CfgBudget::new(&mut spent, large());
+    session
+        .effects
+        .prepare_handlers(&indexed.view, &mut spent, &stubs)
+        .unwrap();
+    let quota = session.effects.handler_refusal(&stubs).unwrap().unwrap();
+    let mut got = Vec::new();
+    let refused = answer_function(
+        &mut session,
+        &tables(&indexed),
+        &mut cache,
+        &mut cfg,
+        &query,
+        &mut Buffers::default(),
+        &mut got,
+        false,
+    );
+    assert_eq!(refused.unwrap(), Some(quota));
+    assert_eq!(got[0].evidence(), Evidence::Incomplete(quota));
+
+    let mut session = ValueSession::new();
+    let got = ask(&mut session, &indexed, &mut cache, &mut cfg, &query);
+    assert!(matches!(got[0].evidence(), Evidence::Proven { .. }));
 }
 
 /// Two images with the same RVAs and exports, whose leaf differs, share one

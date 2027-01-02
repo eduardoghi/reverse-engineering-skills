@@ -90,7 +90,7 @@ pub use state::{MAX_KEYS, State, StateView};
 
 use crate::cfg::{
     BLOCK_FINALLY_RETURN, CfgBudget, CfgError, CfgResource, CfgSessionHandle, EDGE_EXC_HANDLER,
-    FaultSite, Flow, FlowKey, FrameKind, RedecodeKind, Visit, WorkKind, search_work,
+    FaultSite, Flow, FlowKey, RedecodeKind, Visit, WorkKind, search_work,
 };
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
@@ -613,20 +613,18 @@ fn program(
         }
         let first_succ = index(program.succs.len())?;
         let first = block.edge_first as usize;
+        let mut saves_ebp = None;
         for edge in &flow.edges[first..first + usize::from(block.edge_count)] {
             let target = starts
                 .binary_search(&edge.target_rva)
                 .map_err(|_| Stop::Error(CfgError::Internal("edge to no block start")))?;
             let exceptional = edge.kind == EDGE_EXC_HANDLER;
-            let ebp_at = if exceptional {
-                handler_ebp(flow, effects, &program, first_op, edge.target_rva)
-            } else {
-                None
-            };
+            if exceptional && saves_ebp.is_none() {
+                saves_ebp = Some(handler_ebp(flow, effects, &program, first_op));
+            }
             program.succs.push(Succ {
                 target: index(target)?,
                 exceptional,
-                ebp_at,
             });
         }
         let op_count = index(program.ops.len())? - first_op;
@@ -642,6 +640,7 @@ fn program(
             first_succ,
             succs: index(program.succs.len())? - first_succ,
             return_pop,
+            saves_ebp: saves_ebp.flatten(),
         });
     }
     let entry = image
@@ -654,20 +653,24 @@ fn program(
     Ok(program)
 }
 
-/// The operation of the block from `first_op` that pushes the frame pointer
-/// of the try/finally frame whose body is `target`, when `effects` has the
-/// evidence of H-EBP-HANDLER for the routine of its stub.
+/// The operation of the block from `first_op`, the last one lowered, that
+/// pushes the frame pointer of the exception frame that the block opens, when
+/// `effects` has the evidence of H-EBP-HANDLER for the routine of its stub.
+/// The block ends as it links the frame, so its handler edges are all of that
+/// frame, and a handler of more than one frame joins what each of them saved.
 fn handler_ebp(
     flow: &Flow,
     effects: &dyn CallEffects,
     program: &Program,
     first_op: u32,
-    target: u32,
 ) -> Option<u32> {
-    let frame = flow
-        .exception_frames
-        .iter()
-        .find(|frame| frame.kind == FrameKind::Finally && frame.body_rva == target)?;
+    let sites = &program.sites[first_op as usize..];
+    let (&start, &link) = (sites.first()?, sites.last()?);
+    let frames = &flow.exception_frames;
+    let after = frames.partition_point(|frame| frame.open_rva <= link);
+    let frame = frames[..after]
+        .last()
+        .filter(|frame| frame.open_rva >= start)?;
     if !effects.handler_ebp(flow, frame) {
         return None;
     }
@@ -804,37 +807,26 @@ pub(crate) fn kept_at_returns(
 /// [`kept_at_returns`] of the exact `flow` on `program`, which an exact
 /// analysis of it with other call effects decoded, so its blocks are not
 /// decoded again. `solution` is that analysis. When each of its calls has
-/// the conservative effect its fixed point is the one of [`kept_at_returns`]
-/// and only the returns are replayed. Otherwise the work is charged as
+/// the conservative effect and no handler has the frame pointer of
+/// H-EBP-HANDLER, its fixed point is the one of [`kept_at_returns`] and only
+/// the returns are replayed. Otherwise the work is charged as
 /// [`kept_at_returns`] charges it, the setup of the program included, so
 /// both meet the ceilings of the flow alike, and the temporary bytes of the
-/// solver are reserved before it runs. `None`, with no work, when a handler
-/// edge of the program depends on the effects it was built with (the frame
-/// pointer of H-EBP-HANDLER), so only [`kept_at_returns`] gives the proof.
+/// solver are reserved before it runs.
 pub(crate) fn kept_in_program(
-    budget: &mut CfgBudget<'_>,
-    flow: &Flow,
-    program: &Program,
-    solution: &Solution,
-) -> Option<Result<Option<KeptAtReturns>, Exhaustion>> {
-    if program.succs.iter().any(|succ| succ.ebp_at.is_some()) {
-        return None;
-    }
-    Some(solved_kept(budget, flow, program, solution))
-}
-
-fn solved_kept(
     budget: &mut CfgBudget<'_>,
     flow: &Flow,
     program: &Program,
     solution: &Solution,
 ) -> Result<Option<KeptAtReturns>, Exhaustion> {
     let calls = solution.summaries.len();
-    if solution
-        .summaries
-        .iter()
-        .zip(&flow.calls)
-        .all(|(summary, call)| *summary == ConservativeEffects::SUMMARY.at(call))
+    let handlers = program.blocks.iter().any(|block| block.saves_ebp.is_some());
+    if !handlers
+        && solution
+            .summaries
+            .iter()
+            .zip(&flow.calls)
+            .all(|(summary, call)| *summary == ConservativeEffects::SUMMARY.at(call))
     {
         return returns_kept(
             budget,
@@ -879,7 +871,10 @@ fn solved_kept(
         )?;
         let fixpoint = solve::solve_with(
             program,
-            &summaries,
+            solve::Given {
+                summaries: &summaries,
+                handlers: false,
+            },
             VisitOrder::ReversePostorder,
             &mut meter,
             &mut sets,
@@ -1280,9 +1275,8 @@ pub(crate) fn audit_program(
             solve::STEP_WORK * u64::from(block.ops)
                 + solve::JOIN_WORK * audit_join_work(keys.len()) * u64::from(block.succs),
         )?;
-        let mut ebps = Vec::new();
         let mut seen = HypothesisSet::EMPTY;
-        let exit = {
+        let (exit, saved) = {
             let mut pay = |units| meter.charge(units);
             let mut cx = Cx {
                 summaries: &program.summaries,
@@ -1291,16 +1285,11 @@ pub(crate) fn audit_program(
                 pay: &mut pay,
                 ranks: None,
             };
-            program.exit_seen(block, entry, &mut cx, &mut seen, &mut ebps)?
+            program.exit_seen(block, entry, &mut cx, &mut seen)?
         };
         for succ in program.succs(block) {
             let incoming = if succ.exceptional {
-                let ebp = succ.ebp_at.and_then(|op| {
-                    ebps.iter()
-                        .find(|(at, _)| *at == op)
-                        .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
-                });
-                State::havoc(exit.needs_return(), ebp, keys)
+                State::havoc(exit.needs_return(), saved, keys)
             } else {
                 exit.clone()
             };

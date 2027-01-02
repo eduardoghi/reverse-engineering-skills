@@ -15,6 +15,7 @@
 mod body;
 mod demangle;
 mod effects;
+mod handlers;
 pub mod rtl_table;
 mod signature;
 
