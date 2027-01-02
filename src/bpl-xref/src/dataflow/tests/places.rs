@@ -858,6 +858,55 @@ fn a_record_without_a_place_is_near_what_goes_anywhere() {
     assert!(!of("OPEN"));
 }
 
+/// A write at one known place, below the last ESP that is known, may be over a record that has none,
+/// whatever loses ESP. A push and a write by ESP are not, and neither is one of a local.
+#[test]
+fn one_place_below_the_last_esp_is_over_a_record_without_a_place() {
+    // A callee, and esp, -8, sub esp, eax and mov eax, esp; and eax, -8; mov esp, eax
+    for loses in ["lost", "83e4f8", "29c4", "89e0 83e0f8 89c4"] {
+        let start = format!("FRAME {loses} OPEN");
+        for (low, expected) in [(-20, false), (-28, false), (-29, true), (-400, true)] {
+            for write in [
+                // mov [ebp+low], eax, and lea edi, [ebp+low]; stosd
+                format!("8985{}", dword(low)),
+                format!("8dbd{} ab", dword(low)),
+                // and the second of two
+                format!("8dbd{} ab ab", dword(low - 4)),
+            ] {
+                let expected = expected || write.ends_with("ab ab") && low - 4 < -28;
+                let found = changes(&[&start, &write], "90");
+                assert_eq!(found, (expected, expected), "{loses} {write}");
+            }
+        }
+        // An ESP that comes from another register may be above the record.
+        let by_esp = ["50 50", "83ec08 890424"].into_iter();
+        for write in by_esp.filter(|_| !loses.ends_with("89c4")) {
+            assert_eq!(changes(&[&start, write], "90"), (false, false), "{write}");
+        }
+    }
+    // and esp, -8 as the last of its block
+    let write = format!("8985{}", dword(-400));
+    let found = changes(&["FRAME 83e4f8", "OPEN", &write], "90");
+    assert_eq!(found, (true, true));
+    // After a loss whose ESP comes back, and only with the record linked
+    assert!(changes(&["FRAME lost 8d65dc lost OPEN", "8945e0"], "90").0);
+    assert!(!changes(&["FRAME lost 8d65dc OPEN", "8945e0"], "90").0);
+    assert!(!changes(&["FRAME lost 8945c0 OPEN", "90"], "90").0);
+    // lea ecx, [ebp+low] and a callee that leaves a number there
+    let write = Write {
+        disp: 0,
+        size: 4,
+        value: Some(Put::Number(5)),
+        or_other: false,
+    };
+    let left = Left::of(Received::Register(ECX), &[write], false);
+    for (low, expected) in [(-28, false), (-29, true)] {
+        let text = format!("8d8d{} known", dword(low));
+        let found = after(&["FRAME lost OPEN", &text], "90", left);
+        assert_eq!(found.handler.is_some(), expected, "{low}");
+    }
+}
+
 /// A write of 8 or 16 bits of a register leaves no known place in it.
 #[test]
 fn a_part_of_an_address_takes_its_place_away() {

@@ -101,6 +101,8 @@ struct Lot<'a> {
     handler: Option<HypothesisSet>,
     /// The records whose EBP another one replaces, by their bits.
     frames: u64,
+    /// The last ESP that is known, `None` when every record has a place.
+    lost: Option<i32>,
     /// Where EDI is after the string instructions of the block, which the dataflow does not follow,
     /// and what that rests on. The convention leaves the direction flag clear, so they go up.
     edi: Option<(i64, HypothesisSet)>,
@@ -183,6 +185,7 @@ pub(super) fn search(
     let held = states + (list + visits) as u64;
     meter.hold(held)?;
     let mut records = Vec::with_capacity(count);
+    let mut is_placed = true;
     for at in (0..blocks).filter(|&at| opens(at)) {
         let block = &program.blocks[at];
         let esp = fixpoint.exit_esp[at];
@@ -191,6 +194,7 @@ pub(super) fn search(
             // One path may still say how far it is from the record outside it.
             _ => None,
         };
+        is_placed &= known.is_some();
         records.push(Record {
             block: at as u32,
             op: block.first_op + block.ops - 1,
@@ -250,10 +254,21 @@ pub(super) fn search(
         first.dedup_by_key(|&mut (site, _)| site);
     }
     let loads = first.capacity() * size_of::<(u32, i32)>();
+    // The last ESP that is known. A record without a place is below it, unless a callee removes what it
+    // did not receive. ESP is lost too where paths with other ones meet, but there the locals may be
+    // below it, as after a loop of pushes.
+    let lost = match is_placed {
+        true => None,
+        false => {
+            meter.charge(blocks as u64)?;
+            let lost = fixpoint.notes.iter().map(|noted| noted.lost).max();
+            lost.filter(|&lost| lost != i32::MIN)
+        }
+    };
     let Places {
         writes: reaches,
         links,
-    } = places::places(code, &records, &first, held + loads as u64, meter)?;
+    } = places::places(code, &records, &first, lost, held + loads as u64, meter)?;
     if !first.is_empty() {
         let sites = first.iter().filter(|&&(_, at)| at == UNTOLD);
         untold.reserve_exact(sites.clone().count());
@@ -295,6 +310,7 @@ pub(super) fn search(
                 lot
             }
         };
+        lot.lost = lost;
         lot.look(code, written, leaves.any, meter)?;
         if let Some(under) = lot.handler {
             found.handler = Some(least(found.handler, under));
@@ -325,6 +341,7 @@ fn first_load(op: &Op) -> Option<Mem> {
 impl<'a> Lot<'a> {
     fn with(records: &'a mut [Record], entry: Vec<Linked>, seen: Vec<bool>) -> Self {
         Lot {
+            lost: None,
             records,
             entry,
             seen,
@@ -489,7 +506,6 @@ impl<'a> Lot<'a> {
             let ats = self.records.iter().enumerate();
             let ats = ats.filter(|&(index, _)| linked & 1 << index != 0);
             let ats = ats.filter_map(|(_, record)| record.at);
-            // No write with a known place goes to a record without one.
             let (lowest, highest) = ats.fold((i64::MAX, i64::MIN), |(low, high), at| {
                 (low.min(at), high.max(at))
             });
@@ -505,7 +521,9 @@ impl<'a> Lot<'a> {
             let through = through || reaches.get(reach).is_some_and(|reach| reach.op <= last);
             meter.charge(if leaves { block.ops.into() } else { 0 })?;
             let left = leaves && program.ops(block).iter().any(left);
+            // A record without a place is below the last ESP that is known.
             let is_near = i64::from(noted.low) < highest.saturating_add(END)
+                || self.is_below(noted.low.into(), linked)
                 || i64::from(noted.high) > lowest
                 || noted.has(Marks::BLIND)
                 || through
@@ -744,6 +762,9 @@ impl<'a> Lot<'a> {
         {
             self.edi = Some((at + size, under));
         }
+        if mem.base != ESP {
+            self.write_below(at, linked, under);
+        }
         self.write(code, state, Write { at, size, value }, linked, under, pay)
     }
 
@@ -876,6 +897,9 @@ impl<'a> Lot<'a> {
                 value,
             };
             if let Some((base, under)) = base {
+                if framed.is_some() {
+                    self.write_below(base + i64::from(left.disp), linked, under);
+                }
                 self.write(code, state, write(base), linked, under, pay)?;
                 continue;
             }
@@ -890,6 +914,26 @@ impl<'a> Lot<'a> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether a write at `at` is where only a record of `linked` without a place may be.
+    fn is_below(&self, at: i64, linked: u64) -> bool {
+        let mut records = self.records.iter().enumerate();
+        self.lost.is_some_and(|lost| at < lost.into())
+            && records.any(|(index, record)| linked & 1 << index != 0 && record.at.is_none())
+    }
+
+    /// Takes a write at `at`, not by ESP, as one over each record without a place when it is below the
+    /// last ESP that is known. A local is above that, and what was pushed after it is written by ESP.
+    fn write_below(&mut self, at: i64, linked: Linked, under: HypothesisSet) {
+        if !self.is_below(at, linked.records) {
+            return;
+        }
+        self.handler = Some(least(self.handler, under));
+        for (index, record) in self.records.iter().enumerate() {
+            let is_lost = record.at.is_none() && linked.records & 1 << index != 0;
+            self.frames |= u64::from(is_lost) << index;
+        }
     }
 
     /// Looks at one write, by an address under `under`, while the records of `linked` are there.

@@ -478,7 +478,7 @@ fn the_costs_of_the_places_in_the_answers() {
     let file = made.app.package.build();
     let received = [&[][..], &["indexed-owners"]].map(|names| costs(&file, site, names));
     assert_eq!([place, both], [[9209, 30210], [10501, 34071]]);
-    assert_eq!(received, [[28504, 112350], [2681, 17413]]);
+    assert_eq!(received, [[28504, 112354], [2681, 17413]]);
 }
 
 /// A list ends at a place that the dataflow lost, and does not go on to who gave the EBP of the

@@ -171,6 +171,7 @@ impl Program {
         *noted = Noted::default();
         let changed = cx.changed;
         let mut pushed = Vec::new();
+        let mut esp = i32::MIN;
         for (at, (op, &site)) in self.ops(block).iter().zip(self.sites(block)).enumerate() {
             if block.saves_ebp == Some(at as u32) {
                 let handler = HypothesisSet::of(Hypothesis::EbpHandler);
@@ -189,6 +190,7 @@ impl Program {
                     .strays
                     .calls(&state, by.unwrap_or(NO_REG), cx.arena.sets());
             }
+            noted.esp_is(state.reg(ESP), &mut esp);
             noted.note(&state, op, at, cx.summaries, cx.arena.sets());
             noted.strays.note(&state, op, cx.arena.sets());
             if noted.over_table.is_none() && self.writes_table(&state, op, cx)? {
@@ -212,6 +214,7 @@ impl Program {
                 regs_hypotheses(&state)
             });
         }
+        noted.esp_is(state.reg(ESP), &mut esp);
         noted.changed = cx.changed - changed;
         Ok((state, saved))
     }
@@ -283,6 +286,8 @@ pub(crate) struct Noted {
     pub low: i32,
     /// The end of the highest position that it pushes in, or that the return address of a call is in.
     pub high: i32,
+    /// The highest ESP that is known right before an operation that loses it, `i32::MIN` for none.
+    pub lost: i32,
     /// EBP where [`Block::saves_ebp`] says.
     pub ebp: Option<Value>,
     /// The parts of the frame that its calls may change ([`Cx::changed`]).
@@ -304,6 +309,7 @@ impl Default for Noted {
             links: 0,
             low: i32::MAX,
             high: i32::MIN,
+            lost: i32::MIN,
             ebp: None,
             changed: 0,
             strays: Strays::default(),
@@ -313,6 +319,18 @@ impl Default for Noted {
 }
 
 impl Noted {
+    /// Notes that ESP is `esp` now. `last` is what it was before, `i32::MIN` where it is not known.
+    fn esp_is(&mut self, esp: Value, last: &mut i32) {
+        let now = match esp.kind() {
+            Kind::Entry { reg: ESP, delta } => delta,
+            _ => i32::MIN,
+        };
+        if now == i32::MIN && !esp.is_bot() {
+            self.lost = self.lost.max(*last);
+        }
+        *last = now;
+    }
+
     /// Notes `op`, the one at `index` of its block, which runs in `state`.
     pub(super) fn note(
         &mut self,

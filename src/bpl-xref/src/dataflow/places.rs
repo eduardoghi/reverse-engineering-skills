@@ -533,7 +533,7 @@ pub(super) struct Reach {
     pub high: i32,
     pub by: By,
     pub under: HypothesisSet,
-    /// It may start below the ESP of a call after which that is not known, as no local does.
+    /// It may start below the last ESP that is known, as no local does.
     pub is_below: bool,
 }
 
@@ -730,9 +730,6 @@ struct Pass<'a> {
     first: &'a [(u32, i32)],
     kept: Kept,
     pushed: Pushed,
-    /// The highest known ESP of a call after which it is not known. A record opened later is below it,
-    /// unless the callee removes what it receives.
-    lost: Option<i32>,
     /// The block that is visited.
     block: u32,
     /// What each visit of a block gave.
@@ -740,11 +737,12 @@ struct Pass<'a> {
 }
 
 /// The writes of the program that may go to one of `records` and that the dataflow does not place.
-/// `first` has the loads of `fs:[0]` while a record is linked.
+/// `first` has the loads of `fs:[0]` while a record is linked, and `lost` is the last ESP that is known.
 pub(super) fn places(
     code: Code<'_>,
     records: &[Record],
     first: &[(u32, i32)],
+    lost: Option<i32>,
     held: u64,
     meter: &mut dyn Meter,
 ) -> Result<Places, Exhaustion> {
@@ -784,7 +782,6 @@ pub(super) fn places(
         first,
         kept: Kept::default(),
         pushed: Pushed::default(),
-        lost: None,
         block: 0,
         given: Vec::new(),
     };
@@ -874,7 +871,7 @@ pub(super) fn places(
         let given = given.start as usize..given.end as usize;
         let writes = pass.given[given].iter();
         found.writes.extend(writes.map(|&reach| Reach {
-            is_below: pass.lost.is_some_and(|lost| reach.low < lost),
+            is_below: lost.is_some_and(|lost| reach.low < lost),
             ..reach
         }));
     }
@@ -1385,9 +1382,6 @@ impl Pass<'_> {
                     StackDelta::CalleePops(bytes) => set(ESP, old.moved(by(bytes.into()))),
                     // How much it removes is not known.
                     StackDelta::Unknown => {
-                        if let Kind::Entry { reg: ESP, delta } = state.reg(ESP).kind() {
-                            self.lost = self.lost.max(Some(delta));
-                        }
                         set(ESP, old.moved(None));
                     }
                     // The record that it links is at ESP.
