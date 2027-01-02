@@ -174,7 +174,8 @@ and needs `codex plugin add reverse-engineering-skills@reverse-engineering-skill
 
 ## Roll back
 
-Open a pull request that sets the `sha` of the earlier release, with this line in a commit message:
+Open a pull request that sets the `sha` of the earlier release, never 0.3.0 or one before it, because 0.4.0 fixed a flaw
+of their `.cmd` files. It has this line in a commit message:
 
 ```text
 Rollback-to: X.Y.Z

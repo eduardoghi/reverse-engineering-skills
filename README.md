@@ -390,12 +390,12 @@ codex plugin add reverse-engineering-skills@reverse-engineering-skills
 ```
 
 When a release is bad, the usual update commands bring its replacement, which can be a newer release or an earlier
-one put back. 0.3.0 is the first release that can be installed from the release repository, so there is none before it
-to put back. If it has to be withdrawn before another one exists, the address of the development repository goes back
-to installing the files of its own `main` branch, without executables, and the usual update commands bring them to the
-copies installed from there. A copy from the release repository stays on the withdrawn release until a newer one is
-published. To leave it sooner, change to the address of the development repository. This helps only once the release is
-withdrawn there, because until then both addresses install the same one:
+one put back. 0.3.0 is never put back, because its `.cmd` files have a flaw that 0.4.0 fixed, so there is none before
+0.4.0 to put back. If that one has to be withdrawn before another one exists, the address of the development
+repository goes back to installing the files of its own `main` branch, without executables, and the usual update
+commands bring them to the copies installed from there. A copy from the release repository stays on the withdrawn
+release until a newer one is published. To leave it sooner, change to the address of the development repository. This
+helps only once the release is withdrawn there, because until then both addresses install the same one:
 
 ```sh
 claude plugin marketplace remove reverse-engineering-skills
