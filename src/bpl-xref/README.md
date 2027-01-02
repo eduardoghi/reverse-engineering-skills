@@ -1,16 +1,16 @@
-# bpl-xref PE foundation
+# bpl-xref
 
-This crate implements the PE layer for the Rust migration. The public `bin/bpl-xref`
-launcher continues to run the Python CLI. The development executables read a PE and
-either report the time, counts, and analysis budget of its headers and symbol tables
-or run the experimental `strings` command.
+This crate builds two programs. `bpl-xref` has the commands `strings`, `str`, `calls`,
+`flags`, `dfm`, `vmt`, `vcall`, `enum`, `case` and `fingerprint`. `bpl-pe-inspect` reports
+the time, the counts and the analysis budget of the headers and symbol tables of a PE. The
+public `bin/bpl-xref` launcher runs the Python command.
 
 ```sh
 python src/bpl-xref/build.py
 python src/bpl-xref/check_fixtures.py
 python src/bpl-xref/check_strings.py
 src/bpl-xref/target/tools/bpl-pe-inspect FILE
-src/bpl-xref/target/tools/bpl-xref strings FILE
+src/bpl-xref/target/tools/bpl-xref COMMAND FILE [ARGUMENT...]
 ```
 
 Use `bpl-pe-inspect --tables` to inspect individual ordinals, aliases, forwarders, IAT
@@ -21,6 +21,41 @@ and safe to write to a terminal. The text is a development format.
 
 The first `--` ends the options of every command, so a file or a needle that starts with
 a dash can follow it, as in `bpl-xref str FILE -- -x`. It stands after the command name.
+
+The exit status says whether the answer is whole. The first row that holds gives it.
+
+| Case | Status |
+| --- | --- |
+| The reader of a stream left, unless standard output failed in another way | 141 |
+| The command line is wrong. No file is opened | 2 |
+| The file cannot be read or is malformed, or a stream did not take what the command had to say | 1 |
+| Something that the command gives is missing from the answer, or a quota stopped the command | 2 |
+| There is no answer, as for a name that the file does not have | 1 |
+| Any other case | 0 |
+
+`vcall` reads its addresses after its files, as the Python command does, so an address that is
+not hexadecimal ends it with 1.
+
+An answer lacks something when a quota or a limit ended before the whole of it, when a table
+or the resources of the file were read in part, when a file of `--with` was not used because it
+cannot be loaded with the others ([Images and classes](#images-and-classes)), when the file ends before the bytes that its
+sections declare, when a form that it names cannot be read, when `enum` or `vmt --names`
+skipped a structure, and when a literal, a class or a type was left out for its length or for
+letters outside ASCII and counted. What the command found is written before,
+and a line on standard error always says what is missing. A search that found nothing also
+ends with 2 when a part of it is missing, since the absence is not proven. A doubt that the
+answer itself describes, such as `ref?`, `probably`, `reached from`, `owners disagree`, a line
+of `evidence:` or `partial: open path`, is not a missing part. Neither is `nearest prologue` nor
+`no owner was found` in `calls` and `str`, though a limit of a single flow, such as the one of
+its edges, may have emptied the flow that held the address. `case`, `vcall` and `fingerprint`
+tell that limit, and `case` also tells the ones of the search for the bound of a table.
+
+A quota or a limit that stops a command before its end, as `FILE: memory limit exceeded` or
+`FILE: file size limit exceeded` says on standard error, also ends it with 2, in every command
+and for a file of `--with` too, whether a part of the answer is written or not. The status 1 of a
+search always comes from a search of all that the command reads in the file. What it never reads,
+such as a PChar with a letter outside ASCII, is in its section below.
+The Python command does not make this difference, and ends with 0 when a part is missing.
 
 When the reader of standard output leaves, as in `bpl-xref ... | head`, the command ends
 without a message and with status 141, the one a shell shows for a program that
@@ -39,9 +74,9 @@ ignores `EBADF`. The command then exits as if the answer had been read, with sta
 when it succeeds.
 
 Diagnostics go to standard error under the same rules. A reader that left there, as in
-`2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a
-failed run with its status 1 or 2, and makes a run that would have succeeded exit with
-status 1, since its summary or warnings are gone. When standard output also fails, the
+`2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a wrong
+command line with its status 2, and makes any other run exit with status 1, since its
+summary, its warnings or what its answer lacks are gone. When standard output also fails, the
 status is the one of its failure, whatever happens on standard error. A full disk on
 standard output with a closed pipe on standard error gives status 1, and a closed pipe
 on standard output with a full disk on standard error gives status 141.
@@ -60,11 +95,20 @@ IDs, so two builds can be compared with `diff`. The Rust command reproduces the 
 contract, including AnsiString and UnicodeString headers, PChar and PWideChar candidates
 found through relocated pointers, CP1252 and UTF-16LE decoding with the reference
 replacement rules, control-character escaping, and RT_STRING entries labelled with the
-exported name of their TResStringRec record. A file without a relocation directory uses
-the header scan and the aligned word-pair fallback for records. Malformed resources and
-records are skipped or reported as partial instead of hiding the usable entries.
+exported name of their TResStringRec record. A literal has at most 65,536 characters. The longer
+ones are counted on stderr, by `str` and `flags` too, and so is a PChar of more than 4,095
+characters or a PWideChar of more than 4,096. They are all read to their end, to tell them from
+data, until what each kind of text has past its limit adds up to the size of the file. After
+that, as when sections share bytes, a literal counts as too long by its header and other texts
+by their first bytes, read again at each address. A PChar with a letter outside ASCII is not
+recognized. A file without a relocation directory uses
+the header scan and the aligned word-pair fallback for records. Such a file gets no PChar or
+PWideChar line from `strings`, nor a flag for one from `flags` without a range, and neither
+command warns about it. With a range, `flags` reads a pointer at every address in it and still
+finds them. Malformed resources and records are skipped or reported as partial instead of
+hiding the usable entries.
 
-The resource walker is bounded by the declared directory span, a per-directory entry
+The resource walker is bounded by a per-directory entry
 count, a cumulative entry count, a depth limit and a cycle check per path. Metadata and
 payloads are validated separately. A directory that leaves its declared span is still
 walked when its bytes are mapped, and the anomaly marks the table as partial. Literal
@@ -77,18 +121,21 @@ among the slots without an address. Relocation targets are read through
 `Relocations::scan_highlow`, which avoids materializing one record per relocation in
 large packages. That pass checks each target against the headers or the section that
 held the previous one, and searches the section table, paying first, only for a target
-outside them. A consumer that reads the dword at a target searches the section table
-again, without paying. Unicode printability comes from a generated table for Python
+outside them. `Patched` gives each consumer the dword at the target from the region that
+the pass found, and only bytes that start in another region take, and pay for, one more
+search. Unicode printability comes from a generated table for Python
 3.14.10 `unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid
 resource and relocation recovery is kept in the analysis result and reported on stderr,
 while stdout stays identical for valid files.
 
 ## Reference index, str and flags
 
-`str` and `flags` share a compact inverse reference index. With a relocation table,
+`str`, `calls` and the lists of callers use a compact inverse reference index, and
+`flags` reads the relocations by itself. With a relocation table,
 one pass over the HIGHLOW slots stores `(target, site)` pairs sorted by target, so each
 query is a binary search instead of another full scan. Without a relocation table the
-fallback scans code once for the requested targets and caches the result. Complete,
+fallback scans code once for the requested targets and caches the result, and `str`
+requests the targets of all its needles together. Complete,
 partial, invalid and absent relocation states remain distinct. A partial table only
 indexes validated slots, and an invalid table does not fall back to code scanning.
 
@@ -110,6 +157,12 @@ The owner line says no more than the owner claim:
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
 | `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
 
+When only a call or a jump says that a function starts where the line names one
+(`Strength::Caller`, see [Code index](#code-index)), the next line is `only a
+call or a jump says a function starts there`, or `only calls or jumps say that
+functions start there` below `owners disagree`. It stands where the prologue
+line would, which these claims do not print.
+
 `str` places each raw match by binary search. A match inside a string table is
 left to the resourcestring lines, and one that starts past the first byte of a
 literal or PChar holding the needle is part of that text. The string tables are
@@ -124,7 +177,9 @@ The export names that `str` and `calls` read are paid too. The list of the
 exports around a site pays each name before classifying it, whether or not it is
 listed. A resourcestring line of `str` pays each search before making it, of its
 id among the texts and the records and, for each record, of its export name and
-of its references.
+of its references. The records of an id come in the order in which the scan of the
+relocations, or of the aligned pairs without them, finds them. The Python
+reference takes the relocations from a set.
 
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
@@ -145,14 +200,14 @@ would be refused rather than charged to nobody. stderr ends with the owner line 
 mark. A budget that pays the lines but not the owner bound, or a quota that
 stops the query itself, prints the lines without owner lines and with every
 reference in code marked `?`, since no flow confirmed any operand, and says so
-on stderr. A partial attribution exits 0.
+on stderr. Neither answer is whole (see [Command line](#command-line)).
 
 `flags` prints no reference lines, as in the Python reference, so it does not
 use the claims. It reproduces the Rizin flag names, import thunks, literal
 sanitization, collision suffixes, range mode and stderr counts. The two tables
 that keep the flag names unique are paid in full before each growth, from a
 bound on what the standard hash table requests, with the old table still charged
-while the entries are copied. The experimental commands use a bounded memory and
+while the entries are copied. The commands use a bounded memory and
 work floor so dense small packages with large relocation tables still fit, while
 the absolute caps remain.
 
@@ -167,8 +222,10 @@ which takes a dash before a digit as a value. `sites::scan_direct_sites`
 finds the same sites as the Python scan, every `E8`/`E9`, `0F 8x` and `7x`/`EB` whose
 target is queried, in the file bytes of each executable section. It shares the loop
 over direct calls with the code index, charges three units per byte for each block of
-4 KiB before reading it and one search per candidate, and keeps the last address of the
-last block scanned in full when a quota stops it. A `jcc rel32` that ends at the last
+4 KiB before reading it, one search per candidate and 13 units per site found, which
+pay for its place in the order of its block, and keeps the last address of the
+last block scanned in full when a quota stops it. The sites found by then are in
+order. A `jcc rel32` that ends at the last
 byte of its section counts, which the Python scan misses by one byte. Pointers come from
 the reference index, as in `str`.
 
@@ -195,8 +252,7 @@ that more may exist. Both lines name the quota that stopped the enumeration, `(w
 budget)` or `(memory budget)`, the cause of the enumeration line in stderr. The sites left out as inside another instruction or table are
 counted only in stderr. A target whose every site was left out says that it has no
 references, as the reference does for the jumps it drops, so stdout keeps the text
-of the reference where both agree. Exit 0 for a partial result, 1 for an unknown name
-or a data error, 2 for a usage error.
+of the reference where both agree.
 
 ## DFM forms
 
@@ -212,8 +268,9 @@ have a nonzero exponent and the explicit integer bit set. A nonzero exponent wit
 clear integer bit is an unnormal, which x87 does not support, so it becomes NaN while
 its bytes stay in the tree. Exponent zero with a clear integer bit is the canonical
 subnormal encoding, and a clear integer bit with an all-ones exponent is a
-pseudo-infinity or pseudo-NaN, also reported as NaN. This corrects the intermediate
-`ldexp` underflow and the `mantissa << 1` test in the Python command. Currency is divided by 10000 with a single correctly rounded integer
+pseudo-infinity or pseudo-NaN, also reported as NaN. The Python command differs
+in the underflow of an intermediate `ldexp` and in its `mantissa << 1` test.
+Currency is divided by 10000 with a single correctly rounded integer
 ratio, so converting the integer to f64 first cannot round twice. A child position must be
 an integer value; any other type is rejected so no unescaped text reaches the serializer.
 The `--no-geometry` filter removes geometry properties from objects and collection items,
@@ -253,9 +310,7 @@ parser and serializer accounting while the absolute caps remain in force.
 
 ## Instruction decoder
 
-The `x86` module is the bounded 32-bit decoder built on `iced-x86`. It is an
-internal foundation for the later commands and does not add a public CLI
-command yet.
+The `x86` module is the bounded 32-bit decoder built on `iced-x86`.
 
 Decoding reads at most 15 bytes from one mapped, file-backed, executable RVA
 region. It never crosses a section boundary, never reads zero-fill or truncated
@@ -291,8 +346,8 @@ original bytes and charges the work to the budget. The fixed arrays for other
 registers and implicit memory are bounded; `Access::is_complete` is false when
 an exceptional instruction such as SKINIT, PUSHAD or ENTER with maximum nesting
 exceeds them, so a truncated access list is never presented as complete.
-Consumers must check `Access::is_complete`, and stage 4 must recover the full
-implicit memory effects before using them in dataflow.
+Consumers must check `Access::is_complete`, as the dataflow and the reading of
+a body do.
 
 `Decoder::new` charges the iced factory collections before semantic
 collection. iced has no API to reserve these capacities. The generated
@@ -355,6 +410,19 @@ within the same mapped region. A file-backed executable section start is a
 structural boundary with `SECTION_START` evidence, not a confirmed function.
 The heuristic remains a heuristic.
 
+A direct call or a prologue target enters only with that boundary, with one
+exception. The target of a direct call (`e8`) or of a direct jump (`e9`, `eb`)
+that is aligned to four bytes and whose first three bytes are the prologue
+enters without it, with `boundary` false and the `PROLOGUE` and
+`BRANCH_WITHOUT_BOUNDARY` bits (`FunctionStart::needs_its_caller`), and
+`DIRECT_CALL` for a call. Delphi puts the constants of a function after its
+`ret`, and a `ShortString`, a GUID or a real number does not end as a function
+does, so the function that follows is known only by its callers, or by the
+interface stub that jumps to it. A target without that prologue, after such
+constants, adds no start. A start that an export or a class gave keeps the
+evidence it has, and such a branch does not outweigh what names an address data
+(`Place::KnownData`).
+
 The index records export and relocation table states, published-method table
 states, import states, virtual classes without a known end, truncated or
 unreadable executable sections and counts of rejected call and prologue
@@ -370,8 +438,8 @@ sorting. The sort of the starts is charged by its worst case before it runs, sin
 order in which the table yields them changes between processes, so the work of a build
 depends only on the image. Queries by binary search are not charged by the index.
 Consumers that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
-repeat `previous_start`/`next_start` must charge their own work first. No CFG, block
-recovery, exception handler or jump-table logic is part of this stage.
+repeat `previous_start`/`next_start` must charge their own work first. The index
+builds no flow and reads no exception frame or jump table.
 
 ## VMT and RTTI
 
@@ -393,7 +461,8 @@ tables bound virtual slots and published tables, so a slot past the next structu
 not reported.
 
 The relocation state is kept in the index. An absent directory allows the aligned
-dword fallback. A present directory, even one that is damaged or has no readable
+dword fallback, and so does one of size 0, whatever its address, as the loader
+takes it. A present directory, even one that is damaged or has no readable
 bytes, is never silently replaced by that fallback. Partial relocations only expose
 validated records, and `vmt` reports the state and issue counts on stderr. Candidates
 also record whether they came from relocations or from the dword scan.
@@ -415,13 +484,17 @@ table and a validated base stay distinct from a structure whose names or base co
 not be recovered. The output labels the last case instead of claiming a subrange.
 A file offset that maps to more than one RVA is reported as ambiguous and skipped.
 The whole record must fit in one mapped region; overlay candidates without an RVA are
-reported and skipped, avoiding the Python traceback.
+reported and skipped, avoiding the Python traceback. One with the same bytes as a record of the
+image, as in a file with a copy of itself at its end, is not reported.
 
 `vmt --names` only exports published methods whose address is a plausible byte in
 file-backed executable code. Import slots, zero-fill, padding without content,
 truncated regions and addresses outside executable sections are counted and reported
-on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
-function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
+on stderr, not sent to Ghidra. So are the methods whose name is not an identifier in ASCII.
+`vmt` builds no flow, so it does not confirm that the byte is a real function
+start. `vmt`, `enum` and `dfm --events` read
+only classes and types whose names are ASCII. Those that the answer is about and that have letters
+outside it, in UTF-8, are counted on stderr. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
 for absent classes and types, and escape names from the file before writing.
 
 ## Images and classes
@@ -435,10 +508,22 @@ An import names a module, which is looked up without case among the names that t
 themselves in their export directories. An import that leads to no address of the set says why:
 
 - no image has the name of the module, or more than one has it
-- the module does not export the symbol, which only a complete export table can say
+- the module has no address for the symbol, which only a complete export table can say
 - the module exports the name more than once and not always at the same address
 - the module takes the symbol from another one, since forwarders are not followed
 - the export table is damaged where the symbol should be
+
+Windows does not load a program when a module lacks a symbol that is imported from it. So when the
+complete export table of an image lacks one that another image of the set imports, one of the two is
+not of that program, and it is left out (`ImageSet::mismatches`). The first image is the one asked
+about, so it always stays and the other one leaves. Windows loads what the imports of the first
+image lead to, straight or through others, so of one that they lead to and one that they do not, the
+latter leaves. Between two others nothing says which one is wrong, and both leave. Those pairs are
+taken in that order, and what is left is compared again after each kind. An import by ordinal counts
+as one by name when the ordinal is past those of the table. An empty ordinal between others does
+not, and neither does a symbol that the image takes from another module, which is not followed.
+Delay-loaded imports are not read, since a program loads without them. The imports from an image
+that left are those of a module that was not given.
 
 A cell is read from the file only when no import fills a byte of it, because the loader replaces
 what the file has there. When the import table is damaged, a lost import could fill any cell, so
@@ -471,8 +556,8 @@ open when:
 `ClassIndex` takes only names of printable ASCII, one VMT layout for the whole image, and only the
 relocated addresses or, without relocations, the aligned dwords. `ClassWorld` looks again without
 these conditions at every byte that the file has for the headers and the sections, in a scan of its
-own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
-open.
+own. Of the commands only `vcall` runs it. `Descendants::complete_under` gives the list only when it
+is not open.
 
 A closed list still supposes two things of the images, which hold for the whole tool and which the
 answers do not repeat. A class named `TObject` without a parent is the root, and not a class that
@@ -487,7 +572,7 @@ first one below the known class has it as its parent.
 ## Slots of a VMT
 
 `SlotReader` lists the code that a call through a VMT can reach, that of an object or of a class
-reference. No command uses it yet. The caller says what it knows of the receiver and the offset
+reference, for `vcall`. The caller says what it knows of the receiver and the offset
 that the call reads. The receiver is an exact class, a class or one below it, the class of an import
 that the images do not have or one below that, or any class. The methods of `TObject` are at
 negative offsets, between `vmtParent` and the VMT.
@@ -535,7 +620,9 @@ image, so the end of a shorter table is not known.
 ### Slots of an interface
 
 `InterfaceWorld` reads the interface types of the images, by address and never by name, with the line
-of each one up to the root, and the entries of the interface table of every class. With it a
+of each one up to the root, and the entries of the interface table of every class. A decorated name
+has only the unit and the name of an interface, which `named` looks for among those types. Several
+types with one GUID are one interface, and any others leave the name without one. With the world a
 `SlotReader` also answers for a call through an interface, by its type or its GUID, or through any
 interface. Such a list is never closed, since any module can implement an interface.
 
@@ -553,7 +640,9 @@ An entry has the interface of its GUID, whatever type the table names for it, as
 looks it up. A `dispinterface` with that GUID has a line of its own, and counts only when no other
 type of the images declares the GUID. The type counts only for an entry without a GUID. A generic
 interface without a GUID has one type in each module that uses it, and a question about one does not
-list the entries of the other. Three reasons open the list besides those above:
+list the entries of the other. `Receiver::Untied` lists the entries that may be of the interface or
+not, which the answer about the interface only counts. Three reasons open the list besides those
+above:
 
 - `unknown-interface`, an entry may be of the interface asked about, but the images do not have its
   type or a type of its line, or have only a `dispinterface` with its GUID, whose line is another
@@ -566,7 +655,7 @@ list the entries of the other. Three reasons open the list besides those above:
 
 From Delphi 2010 on, the table of methods of a class has a second part with a record for each method
 that the compiler describes. `MethodWorld` reads it and finds the records of a routine by its
-address. No command uses it yet. A record gives the kind of the method, which is static, instance,
+address, for the types of `vcall`. A record gives the kind of the method, which is static, instance,
 class, constructor or destructor, and its entry gives the convention and where each parameter is,
 in a register or in the frame. Parameters whose places do not fit the format leave the entry without
 a signature.
@@ -583,13 +672,13 @@ published ones by default, and a unit can ask for more or for none.
 `Type` is what a value can be when it is an object, a class reference or an interface. It is a set of
 alternatives, each with its class exact or as the one that it descends from, and it says apart
 whether the value can be `nil`. A class is its VMT, or a symbol of its module when the module was not
-given, and an interface is the identity that `InterfaceWorld` gives it. No command uses the types
-yet.
+given, and an interface is the identity that `InterfaceWorld` gives it. `vcall` uses the types.
 
 A `TypeAnswer` is a type with what it rests on, or the reason why there is none, and `level` puts it
 in one of five:
 
-- `Proven`, by the files and the code alone
+- `Proven`, by the files and the flow of the function alone. It says nothing of an execution of the
+  program, and who states one also supposes `known-addresses`, as `vcall` does
 - `Conditional`, proven under the hypotheses of the values, those of reaching the point, or the
   suppositions about the program that the answer lists
 - `Candidate`, which would be proven if what it lists as missing held
@@ -660,8 +749,10 @@ The layout of an image is the one that more of its classes fit. When as many fit
 image without classes, a name says only what it says in the later layout, and the body adds nothing.
 
 All of it supposes `declared-types`. The routine is what its name or its record says, and each value
-is of the declared class, which a cast or a routine in assembly can break. The names of Delphi 2005
-to 2007 do not tell a static method of a class from an instance one, and the supposition covers it.
+is of the declared class, which a cast or a routine in assembly can break. The flag that the
+constructor of a class receives in DL says whether EAX has a class or an object. The names of Delphi
+2005 to 2007 do not tell a static method of a class from an instance one, and the supposition covers
+it.
 A routine of a module that was not given is of a class only when some image imports the VMT of that
 class. Otherwise it can be of a record, and the answer is a candidate that lacks `instance-method`,
 even when the name tells the kind.
@@ -686,12 +777,160 @@ a class without data right below the true one, which only a helper is meant to b
 The constructor of a helper of a record receives no flag in DL, as that of the record, so its first
 parameter is not in ECX. That register is not said when `Self` is of no class or of a type that
 cannot be read, nor when the class is a helper and the record does not have the type. When the class
-can be a helper, the register is a candidate that lacks `not-a-helper`.
+can be a helper, the register is a candidate that lacks `not-a-helper`, and a call of the
+constructor is not taken for one that gives back an object.
+
+### Objects of a function
+
+`ObjectReader` reads the list of a function that `Analysis::traces` gives (see Register definitions)
+and says what each register asked can be. It reads the list and not the code. The type of a
+definition is that of what any execution of it left in the register, for the executions that start
+at the function:
+
+| definition | type |
+|---|---|
+| entry of the function | what `EntryReader` says of EAX, and the declared class or `nil` for a parameter passed by value in EAX, EDX or ECX. When nothing declares it, what the callers pass, for whoever gave that to the reader (`ObjectReader::keep_passed`) |
+| zero | `nil` |
+| a constant that is the address of a VMT | a reference to exactly that class |
+| a load from the slot of the import of a class, or from the pointer that a VMT has to itself | the same. Any other cell can be a variable, whatever it has in the file |
+| a load from the slot of the import of a variable, and a load at offset 0 of what it gave | what the calls that use the variable say, only as a candidate and only for a reader made with `ObjectReader::with_variables` |
+| a load at offset 0 of an object | a reference to its class |
+| a load at the offset of a published field | `nil` or an object of the class of the field, supposing `published-field` |
+| a constructor called with a class reference in EAX and 1 to 0x7F in DL | an object of that class, exact when the reference is |
+| the same with 0 in DL | what EAX had |
+| a constructor whose body shows that it made no object (see Call effects) | none, and the answer names it |
+| in a class constructor, its call of `@ClassCreate` | an object of the class of the constructor or of one below it, supposing `plain-new-instance` |
+| the cast of `as` | an object of the class in EDX, or `nil` |
+| a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
+
+Any other definition has no type, and the answer has the reason. Nothing is taken from the result of
+a call only because it defines EAX, nor from the field that some other code writes.
+
+`Objects::sources` says which definitions gave the class, from the nearest one back, and
+`EntryReader::declaration` whether what a function receives is declared by a record or by a name.
+
+- The class of a parameter comes from the record of the routine or from its name, by the rules of
+  `EntryReader` for the routines whose names and records do not agree. A name gives a class only when
+  the image of the routine exports or imports that symbol. A class of the same name in another file
+  may be another one, so the answer is then `ClassNotNamed`.
+- The name of a method places its parameters only when the image exports or imports its class, since
+  a record and a unit with a dot in its name can be in the same place of the name. Without the class
+  the answer is a candidate that lacks `instance-method`, since a routine without `Self` has each
+  parameter one register before, and for a constructor there is none. That of a record and that of
+  the helper of one take no flag, so their parameters are in other registers. In the layout of
+  Delphi 2 to 2007, `declared-types` covers a unit `My.U` in the same image as a class `U` of a unit
+  `My`. Both have one symbol, and a routine of the unit is taken for a method of the class.
+- No file gives the type of a variable of another module, so its class comes from the calls of the
+  same file that hand its value in EAX to a method that is known to receive an object. The answer is
+  always a candidate that lacks `variable-type`. All the relocated places with the address of the
+  slot are read, and each one only along a straight line up to the first call, so a jump into the
+  middle of
+  that line is not seen. A file whose relocations cannot all be read has none of those places. When
+  the methods are of more than one class there is no type, even if one class is below the other,
+  since nothing says which of the calls had a cast before. A method that only may receive an object
+  gives no class, and one of another class takes the type away. `TObject` counts as another class,
+  so a call of its `Free` next to one of a method of a class below it leaves no type, though both
+  can be right. An image reads the places of its imports once, and those of a variable once.
+- The class of a variable can be wrong, and then the target of the call may not be in the list. That
+  is so when all the calls have a cast to one class. It is so without any cast too, when a static
+  method receives the variable as its first parameter, since the name of one is that of a method
+  with an object in the layout of Delphi 2 to 2007. And it is so when two variables of different
+  classes are in one place, by `absolute` or in the variant part of a record, and only one of them
+  is in those calls. The answer says that the target may be missing, and `--without declared-types`
+  gives the list with every class.
+- By a name, only one pointer to a class is an object. An open array and a pointer to an object have
+  two.
+- A constant or a fixed address is that of a class only when it follows the image, by a relocation or
+  because the image cannot move. In an image that has relocations, one without them is a number.
+- What the frame holds comes from the states of the dataflow right before the load. Whenever the
+  dataflow does not give the value there as the one of an entry or as a constant, the load has the
+  type of the registers that were stored in the place, by the pass over the frame (Stack positions),
+  and supposes `private-locals` at least, so it is never proven. That is so after a write that the
+  dataflow cannot place, and also
+  of the result of a constructor that is loaded right after it was stored. Only who asks for it has
+  it (`ObjectReader::with_places`). Zero stored there is `nil`. A place that may also have something
+  else has no type, nor has one with another constant, an address of the frame or the value of an
+  entry with something added. A `pop` is not followed.
+- A constructor calls the `NewInstance` of the class, which can be any routine and is not read. The
+  answer supposes `plain-new-instance` unless the slot of an exact class has the one of `TObject` or
+  of `TInterfacedObject`, by name or because it is the one of the class at the top of the line.
+- A load through `nil` fails, so what follows it has only the other alternatives, unless the offset
+  is large enough to reach memory in use.
+- An exact class has no field past the size of its objects, and two published fields with different
+  classes at one offset contradict each other. Both are conflicts, and none is chosen.
+- Inside a class constructor every type supposes `constructor-frame` besides its own suppositions
+  (Local dataflow), and so does each side of a conflict.
+- What a class constructor receives in EAX is a class or an object, and past its call of
+  `@ClassCreate` it is an object on every way. The call creates the object when DL is above zero and
+  gives back the one that it received when DL is below, and with zero the constructor jumps over it.
+  The object is never of exactly one class, since the constructor also runs for the classes below
+  its own. It has no type when the code before the test of DL has another way out, reads the EAX
+  that the constructor received or writes EAX or EDX, nor when no name or record says that the
+  function is the constructor of a class. Who reads for something else can leave it without one too
+  (`ObjectReader::with_created`), and `Objects::has_created` says of a definition whether what it
+  leaves can come from it.
+- The reader does not look for callers. `Objects::undeclared` gives the registers for which only they
+  can say the type of an answer, and `Objects::handed` splits a value in what the function received
+  undeclared, unchanged, and the rest. `vcall` asks them.
+
+What the files declare is not used when the function itself denies it (`Unknown::Overwritten`). That
+is so when what it writes last in the first dword of the object before the read, on every way to it,
+can be the table of no class that the object may have. A number or an address says by itself whether
+it can. A value that the function received, loaded or got from a call and that is not known can be
+any table, so it denies nothing. One that the function calculates in a way that is not followed can
+only be a table that it has at hand. So it denies the class when nothing in the function gives the
+table of one that the object may have, which is its address in the code, a dword of the file that has
+it, or a load before the write that may be of the first dword of an object. A write of part of the
+dword counts as such a value too, and so do two changes in place that undo each other. So does a
+copy that goes through a register that is not a general one, as by `movd`, `movq` or `fild`, and one
+that calculations give back as it was, as two `bswap` do. An object whose own table is put back that
+way may lose its class. The list has these writes (`Trace::written` and `Trace::sources`), and only
+of a flow that shows every way.
+
+What holds only under a hypothesis denies nothing, since one supposition cannot deny another. So the
+type stays when one way has no such write, when the address may be the table of a class that was not
+read, and when something after the write may have changed the dword. A call may, unless the body of
+the routine was read and writes nothing in memory (`CallSummary::writes_nothing`). So may a write
+that may not happen and one through an address that is not known to be of another part of the object
+or of the frame of the function, below ESP at its entry. When such a write puts a number that the
+code gives, its bytes say which tables it can leave there at any distance from the start of the
+object. If none of them is of a class that the object may have, the class is denied all the same. A
+write in the frame is passed over only when the object is not in it. That is known of an object that
+the function received, and of any other while no address of the frame may have left the function. A
+`push` is a write in the object when ESP got an address there from another register, EBP too when
+that has more than the frame.
+
+Some writes are not followed to the object, and compilers make none of them there. The class of an
+object without a last write that is known is denied when the function has one of them, wherever it
+is. They are a `push` at a place that is not known, in a function that puts in ESP what another
+register has, a write with the object in the index of its address and something not known in the
+base, and one that puts the table of a class that the object cannot have in the first dword of what
+a place of the frame has.
+
+The object of the write is that of the read when one definition gives both, straight or through a
+place of the frame, with a number added once or not, or when both were loaded from one place that
+nothing changed between. A store in a dword of the file and the load of the same dword right after
+it have one value. An index is a part of the displacement when the code alone gives its value, and
+so is the base when the object is in an index without a scale. A `rep stosd` writes one dword when
+the code alone puts 1 in ECX. A write in the object with any other index or count, a write in a
+field and what a routine that the function calls writes are not seen. An object that the function
+puts in a published field denies the class of the field only when the function also wrote its table,
+since what created the object may have changed that. The load has to follow the store in one block,
+with nothing between them that may write in the field.
+
+The definitions of a loop read each other. They start with no value and each one is read again when
+one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
+type is followed apart, which makes the answer the same in any order. An answer rests on all that
+its links rest on, the hypotheses of the values included, while those of reaching the point are only
+those of the point asked and of the loads of the frame. The reason of an answer without a type is
+that of the definition where it starts and does not depend on what else was asked. What a routine
+receives and gives back is read once, however many calls reach it, since a routine can have
+thousands of records.
 
 ## Borland names and Delphi signatures
 
 `abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out
-its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
+its parameters for the Delphi 32-bit conventions. The call effects use it. It follows the grammar
 of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
 packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
 `%...%` templates) and, in later ones, templates in the arguments of others. A method pointer is
@@ -721,43 +960,69 @@ measured package uses them.
 ## Call effects
 
 `abi::EffectCache` gives the dataflow the effect of each call (`dataflow::CallEffects`), with
-the source of every field (`abi::EffectEvidence`). No command uses it yet. The sources are the
+the source of every field (`abi::EffectEvidence`). `vcall` uses it. The sources are the
 body of a local callee, the RTL table (`abi::rtl_table`), the decorated name and the register
 convention. Without a source the effect is the one of `ConservativeEffects`, which destroys
 EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
 and may not return.
 
-- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends
-  on another routine. Its normal `ret N` give the bytes removed when they agree and the body has
-  no tail and no other exit, such as a far return. The `ret` of a finally body goes to the
-  pushed continuation and is left out. That count rests on where those `ret` find ESP
-  (`abi::ReturnStack`), which the dataflow of the body shows. It carries nothing when ESP is
-  back where the call left it, `AbiBodyUnderAbi` when that needs the convention for the calls of
-  the body, as in a frame that ends with `mov esp, ebp`, and `AbiAssumed` when the body makes
-  calls and changes ESP only by amounts that its instructions tell, so only its calls may have
-  moved it. That holds if the routines called and the body itself follow the convention, also
-  when a loop or two paths that meet left ESP unknown before a call. A body without calls gives
-  no count when the dataflow does not show where its `ret` find ESP, even if each instruction
-  tells its amount, as in a loop that reserves a large frame page by page. One that moves ESP by
-  a value, such as `sub esp, eax` with no frame to restore it, gives no count, and its name
-  gives none either, since it may reserve a block of the stack for its caller, as `StackAlloc`
-  of the `Grids` unit does. One that leaves ESP at another known place contradicts the table and
-  the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
-  other exit. A callee-saved register it writes while it cannot give the entry value back (no
-  load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
-  on some paths only, so its old value stays possible after the call. A read and a reload prove
-  no restore. The dataflow of the body, every call of it under `ConservativeEffects`, proves a
-  register kept when every normal `ret` it reaches holds the entry value, restored from the
-  stack or from another register, with no hypothesis (`BodyProven`) or only with the convention
-  for its calls (`BodyProvenUnderAbi`). Any other hypothesis, such as `NoAlias`, proves nothing,
-  and since those calls leave the stack unknown a save that crosses a call is not proven. A body
-  that writes none of the four, nor ESP but by its calls and returns, and has no exception
-  handler keeps them without the dataflow, under the convention when it makes calls. This
-  dataflow has the ceilings of a flow of its own, apart from those of the analysis of the
-  function, so a function whose body needs it may pay both. A body with an instruction that
-  gives the control to other code (Local dataflow) proves no register kept. A quota that stops
-  it refuses the whole body, the bytes removed included, and the callers take the default effect
-  with that quota as its cause.
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends on
+  another routine. The flow of a class constructor is not exact, so its callers take nothing from
+  its body. The normal `ret N` of a body give the bytes removed when they agree and the body has no
+  tail and no other exit, such as a far return. The `ret` of a finally body goes to the pushed
+  continuation and is left out. That count rests on where those `ret` find ESP (`abi::ReturnStack`),
+  which the dataflow of the body shows. It carries nothing when ESP is back where the call left it,
+  `AbiBodyUnderAbi` when that needs the convention for the calls of the body, as in a frame that
+  ends with `mov esp, ebp`, and `AbiAssumed` when the body makes calls and changes ESP only by
+  amounts that its instructions tell, so only its calls may have moved it. That holds if the
+  routines called and the body itself follow the convention, also when a loop or two paths that meet
+  left ESP unknown before a call. A body without calls gives no count when the dataflow does not
+  show where its `ret` find ESP, even if each instruction tells its amount, as in a loop that
+  reserves a large frame page by page. Such a body may leave ESP over the frame of its caller, so
+  nothing is supposed of where the caller writes by the stack after the call
+  (`CallSummary::moves_stack`), unless it has an `enter`, which the dataflow does not follow. One
+  that moves ESP by a value, such as `sub esp, eax` with no frame to restore it, gives no count, and
+  its name gives none either, since it may reserve a block of the stack for its caller, as
+  `StackAlloc` of the `Grids` unit does. One that leaves ESP at another known place, or whose `ret`
+  finds a known address that is not the one of the call (`ReturnStack::Elsewhere`), contradicts the
+  table and the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved
+  call or other exit. A callee-saved register it writes while it cannot give the entry value back
+  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
+  on some paths only, so its old value stays possible after the call. A read and a reload prove no
+  restore. They deny one only when nothing that goes into what each reached `ret` has in the
+  register can bring its old value, as when the body saves it and then loads another one, and the
+  register is destroyed then too. A load from memory out of the frame of the body is taken as
+  another value, although the caller may have left the old one there before the call, which is not
+  seen. The register stays under the convention when the body may choose what it leaves there by the
+  old value, as in `cmp ebx, 5` before a `cmovne` or a `jne`, unless it only chooses from where to
+  load and does not write there, when the old value may choose where the body writes and it then
+  loads what it leaves, when the body may have put it there itself, when it makes a call and loads
+  or calculates the value, when it gives the register back on some of its paths, and when the value
+  comes from a calculation with the old one, with a flag or in another block than the one of the
+  `ret`, from an instruction that may not write or from a handler of an exception, and when it holds
+  only under a hypothesis. The dataflow of the body, every call of it under `ConservativeEffects`,
+  proves a register kept when every normal `ret` it reaches holds the entry value, restored from the
+  stack or from another register, with no hypothesis but `PrivateFrame` (`BodyProven`) or also with
+  the convention for its calls (`BodyProvenUnderAbi`). `CallSummary::proof` has `PrivateFrame` when
+  some register of the body rests on it, and then every one that the call keeps lists it. Any other
+  hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack unknown a
+  save that crosses a call is not proven. A body whose `ret` are not shown to find ESP where the
+  call left it, and whose calls do not explain it, may leave by another stack, as the switch of a
+  fiber does. It proves none of the four kept. A body that calls nothing, moves ESP by a value that
+  its instructions do not tell and returns by a stack that nobody can tell, or by a known place that
+  is not the one of the call, gives back none of the registers that it writes, so they are
+  destroyed. A `mov esp, ebp` or a `leave` moves ESP by a value unless EBP is there an address of
+  the stack of the call, which the received EBP and a word taken from the stack may not be. That
+  takes too the ones of a routine that aligns the stack or reserves a block by a value and restores
+  ESP from memory. One that makes calls, has an `enter` or moves ESP only by amounts that its
+  instructions tell, as in a loop, destroys only the ones that it writes and does not read, since
+  what it saved may come back when the other side switches again. A body that writes none of the
+  four, nor the word at ESP, nor ESP but by its calls and returns, and has no exception handler
+  keeps them without the dataflow, under the convention when it makes calls. This dataflow has the
+  ceilings of a flow of its own, apart from those of the analysis of the function, so a function
+  whose body needs it may pay both. A body with an instruction that gives the control to other code
+  (Local dataflow) proves no register kept. A quota that stops it refuses the whole body, the bytes
+  removed included, and the callers take the default effect with that quota as its cause.
 - A body that uses the EBP it receives works in the frame of its caller
   (`CallSummary::caller_frame`), so it may write any position there and keep the address of one.
   A use is the received value in an address, a copy, a store or a result that depends on it, on
@@ -780,9 +1045,50 @@ and may not return.
   that local. One that has no frame and calls or jumps to a routine that reads `[ebp]`, as one
   that only loads EAX before the jump. The body of a routine that ends by a jump gives no count,
   so there the caller loses the positions of its stack unless a name or the table gives one.
-- A routine may write the words above its own return address, which are its arguments and the
-  stack of its caller. The caller takes them as kept under the convention (`AbiAssumed`), also
-  when the body shows the write.
+- A routine may write the words above its own return address, which are its arguments and the stack
+  of its caller. The caller takes them as kept under the convention (`AbiAssumed`), unless the body
+  shows that one of them has another value at every `ret`, or jump to other code, that it reaches
+  (`CallSummary::left`). The body shows that when the last write of the dword is a number, by an
+  address told by what it received in ESP, in another register or in an argument, with no
+  hypothesis but the ones that every position of the caller rests on after the call, `AbiAssumed`
+  and `PrivateFrame`. So one that calls another routine and then writes by its own frame pointer is
+  read. In the caller that address may rest on what every position of it rests on after the call,
+  as the ESP that an earlier call gives back does, and the value then lists it. The caller has that
+  number there, as after a store of its own, or an unknown value over the bytes of the write when
+  the number depends on the path or the write is not of a dword. An object of the same class is
+  another value too, so the class of what was there is lost with it. The answer is then a
+  candidate, and a step of it names the call that left the value, and what its address rests on.
+  After a call of which nothing is known the ESP of the caller is not known either. A routine that
+  then writes by ESP above the arguments that it removes may write over any position, also when it
+  writes in its own arguments and leaves them to its caller, as a `cdecl` routine does. Nothing is
+  supposed of the positions, and a step of the answer names that call too. What may have changed
+  the dword hides the write, which is a later write by an address told by something else, one of a
+  part of it, which is told in its place, one that may not happen or a call. A variable of the
+  module and the block of the thread are no place of a frame, so a write there hides nothing. The
+  code that a jump leads to is not read, and keeps the frame by the convention, as a routine that
+  is called does. A routine that is only the jump leaves what that code leaves, which is read once
+  for all the routines that only jump there. A write by `fs` of no exception frame of the flow
+  keeps a body from being exact, and what it leaves is read too when it returns with no frame
+  linked. A value of any size that an instruction writes without reading memory, as `stosd`,
+  `movd`, `movq` and `fstp` do, and a register with one of some numbers leave an unknown one there.
+  A write of any other value that is not known tells nothing, since it may put back what was there.
+  So a routine that writes on some paths only, one that writes by ESP after it moved it in a loop
+  or after a call, one that calls another routine after the write, one that writes a value that the
+  dataflow does not follow, as an `add` or a `cmpxchg` of memory, an `imul` and a `rep stosd` of
+  more than one do, and one that calculates the address leave the convention in the answer. A
+  routine that leaves more than 32 values, or that writes numbers in more than 512 places, has a
+  summary with a mark that it is cut (`dataflow::MOST_LEFT`). Then an answer that needs a position
+  of the caller after the call is `Incomplete` with the quota of the dataflow.
+- The body also shows when every `ret` that it reaches has in EAX what the routine received there
+  (`CallSummary::gives_eax`), or one number, whatever hypotheses it rests on. A constructor that
+  receives a class reference and gives it back made no object, so it gives no type, and a step of
+  the answer says why. The caller has to pass what is known to be a class reference, since a
+  constructor may also receive an object. The same holds for one that gives back the address of a
+  VMT of its image. One that gives back another number may have an object there that was made
+  before, so its answer does not change, and neither does the one of a constructor that gives back
+  a class by a load of a variable, by its parts, by a word that crosses a call or by a jump to
+  other code. The constructors of the compiler create the object by a call and their flow is not
+  exact, so this takes nothing from them.
 - The constructor of a record has the name form of the one of a class and takes no flag in DL,
   so with two parameters or more it removes 4 bytes less than the name of the other says. When
   the two readings of a name differ, its count is used only if the image shows that the owner is
@@ -822,15 +1128,19 @@ and may not return.
   the table gives `Measured`, first among the sources, unless the body disagrees with it on
   the stack or its returns disagree. Then a proof of the body with no hypothesis gives
   `BodyProven`, a proof under the convention gives `BodyProvenUnderAbi`, and the rest stays
-  `Assumed`. So `BodyProven` appears only where no row applies. The count the body removes
+  `Assumed`. So `BodyProven` appears for a
+  register only where no applied row gives `Measured`. The count the body removes
   also settles the reading of Self of a member whose first parameter is a metaclass
   (`abi::settle_self`).
 
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
-`CallEffects::effect` takes no budget. `EffectCache::prepare_handlers` prepares in the same
-way the routine that the stub of each try/finally frame jumps to. The evidence of
-H-EBP-HANDLER is the row of `HandleFinally` applied at that routine (its name, its bytes and
-the marks of Delphi 5); a stub that jumps elsewhere or to an import has none, and the value
+`CallEffects::effect` takes no budget. The evidence of `EbpHandler` is about the RTL routine
+that the stub of an exception frame jumps to, `HandleFinally`, `HandleAnyException`,
+`HandleOnException` or `HandleAutoException`. The name of an export or of an import gives it,
+on the supposition that a routine of that name does what the measured ones do. A routine that
+the flow knows by its first bytes has it only with the measured bytes up to where it gives
+control to the handler, compared by digest with the relocated fields as zero, for the kind of
+the frame. `EffectCache::prepare_handlers` checks those bytes, once per stub, and the value
 queries refuse a function whose stub a cumulative quota left unprepared. A cache belongs to the image of its first
 preparation, and the evidence of the version with it, so it refuses another image
 (`CfgError::ImageMismatch`). A `CallRef` does not carry its image and the effect is found by
@@ -840,23 +1150,28 @@ the flow with its call, all of which refuse a flow of another image before readi
 Their flows (`FlowOptions::LOCATE`), the reading of their bodies and of their names and the
 bytes of the rows are charged to the session. Each export name at a target pays one unit per
 walk of them, whatever it says. A refusal is classed by how its quota counts. The
-work of the session and of the parent, the re-decode work and the memory of the parent only
-grow (cumulative), the quotas of one flow start again with the next (per operation) and the
-temporary, retained and live memory comes back when a construction ends or a flow leaves the
-cache (temporary). The first cumulative quota that refuses a charge ends the preparation, and
+work of the session and of the parent, the re-decode work and the memory of the parent
+(`SessionWork`, `ParentWork`, `Redecode` and `ParentMemory`) only grow and never come back once
+spent (cumulative), the quotas of one flow, the ceiling of its dataflow included, start again
+with the next (per operation) and the temporary, retained and live memory comes back when a
+construction ends or a flow leaves the cache (temporary).
+The first cumulative quota that refuses a charge ends the preparation, and
 every target not prepared keeps the default with that quota as its cause. A quota of one flow or
 of the live memory refuses the body of its target only, and keeps the quota
-(`BodyRefusal::Exhausted`). An effect that a quota refused, either way, has the default fields and
-summary (`CallEffect::summary`, the one that `analyse`, `audit` and the value queries read),
+(`BodyRefusal::Exhausted`). A fixed limit that leaves out a part of the body does the same, with
+`Span` for a jump in the section of the start to 256 KiB or more past it, and `Edges` for a table of
+more than 4096 entries, one whose bound may be further up than the `MAX_BOUND_CHAIN` instructions
+before its jump and an `on` table of more than `MAX_ON_ENTRIES`. The edge that is not followed keeps
+it (`UnresolvedEdge::limit`). The part may give back another EBP, remove any number of bytes or
+return with a frame linked, so every answer of a caller names the limit, one before the call
+included, and the exit code is 2. An effect that a quota refused, either way, has the default fields
+and summary (`CallEffect::summary`, the one that `analyse`, `audit` and the value queries read),
 whatever its name and the table say, since its body could contradict them. The name and the row
 stay in the effect as what they said, and `CallEffect::refusal` gives the quota, apart from a
-default for want of evidence (no name, a target outside the code, an invalid start). The user
-authorized this default, during the integration of the value queries (4C-1), in place of the
-reading of the name and the table that the 4A-2 kept for a body refused by a quota of its flow. Its
-entry stays, so it is not prepared again and gives the same quota to every
-later call, the targets after it are still prepared, and the effects prepared before it stay.
-The preparation of the 4A-2 also ended at a quota of the live memory. The user authorized, during
-the integration of the value queries (4C-1), that only a cumulative quota end it. The analysis of
+default for want of evidence (no name, a target outside the code, an invalid start). The entry
+of a body that a quota of its flow refused stays, so it is not prepared again and gives the same
+quota to every later call, the targets after it are still prepared, and the effects prepared
+before it stay. The analysis of
 a value query reads the body of its own function while it decodes the flow, and the cache keeps those facts, which are the ones
 `read_body` gives for the same flow, so a later call to that function needs neither its flow
 nor another reading.
@@ -914,7 +1229,9 @@ site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` ma
   allocates by `(t + 1) * (c + c / 7 + 1) + 32` bytes. The maps of the DFM event
   index and the map of the properties of the DFM JSON charge it before the table
   is made or grows, so the old table and the new one are both covered while both
-  live, and charge apart the text and the lists that the entries own. The sets of
+  live, and charge apart the text and the lists that the entries own. So do the
+  tables of `flags`, of `fingerprint`, of the ancestors of a class and of the starts of the
+  code index. The sets of
   the dataflow count their table by it, as Local dataflow describes. Counting
   allocator tests compare the bound with the real allocations at every size up
   to 14,337 for the entries charged, or for others of the same size. The maps
@@ -922,6 +1239,11 @@ site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` ma
   tested at the sizes around each growth. The layout is not one that the
   standard library promises, so those tests are what a new toolchain has to
   pass.
+- `Budget::sort` charges `n` items `n * (log2(n) + 1)` units, with the logarithm
+  rounded down, before their sort runs. The merge of `src/sorting.rs` never
+  compares more than that, whatever the order of the items. A list of more than
+  33 items out of order also takes up to the memory of half of it, and a list
+  whose items own memory takes four bytes for each. Both are charged first.
 
 Sources for the mapping policy are Microsoft's format, the Corkami samples and
 the Wine implementation, with repository fixtures and real Delphi binaries as
@@ -987,7 +1309,7 @@ not read.
 
 `cfg` builds control-flow graphs on demand from a validated `PeView` and its
 `CodeIndex`. It stores compact blocks and edges, not the 184-byte `Instruction`
-IR. Instructions are re-decoded from the mapped image when a later stage needs
+IR. Instructions are re-decoded from the mapped image when a query needs
 operands, text or accesses. A `Flow` keeps 16-byte `BasicBlock` records, 8-byte
 `Edge` records, 12-byte `CallRef` records, 12-byte `UnresolvedEdge` records and a
 sorted block index. `CallRef` and `UnresolvedEdge` keep an explicit presence flag
@@ -1093,8 +1415,7 @@ buffer until the copy ends, which is 136 bytes rounded up to 144. The first
 growth of the five vectors that grow per instruction allocates four elements
 each, which is the part per flow. A table or frame target outside the span is
 one unresolved reference with no decoded instruction behind it, so its share
-covers that reference twice plus its capacity, and one edge. It needs about 36
-bytes on the tables measured with every target beyond the span. The 128 per
+covers that reference twice plus its capacity, and one edge. The 128 per
 table or frame is a fixed amount, not derived from the sizes. The first growth
 of the table, range and frame vectors is covered by it together with the margin
 of the instructions of the site, which the tests check on the first table
@@ -1105,9 +1426,7 @@ ones it released never exceeded what it held, and the tests build the shapes
 that need the most per instruction, per flow and per target, including tables
 whose targets are all beyond the span, at sizes just above every doubling of
 the vectors and on parents swept around the smallest memory that completes the
-flow. Across every indexed start of the 21 binaries of the corpus, in both
-option profiles and with ample limits, `finish` used at most 75% of the held
-bytes and lost nothing. The retained quota and `single_flow_bytes` still refuse a finished flow
+flow. The retained quota and `single_flow_bytes` still refuse a finished flow
 on purpose, as described below.
 
 Work cannot be given back once charged, so the work reserve is only kept out of
@@ -1144,8 +1463,7 @@ makes at most 48 comparisons in its priority queue, 30 steps in the windows of
 14 candidates on each side, 18 in the binary search of a branch target and 14
 more for its arrays, marks and map operations. A map insertion or removal
 counts as one unit, as elsewhere in the CFG work. The tests count each of these
-operations, and below 131 072 candidates the shapes they build need at most 55
-per candidate. A flow built with a larger `max_instructions` holds 4 units more
+operations. A flow built with a larger `max_instructions` holds 4 units more
 per candidate for each bit of its candidate count above 17, for the three
 comparisons of a deeper queue level and the one of a longer search, so 121
 units from 131 072 candidates and 125 from 262 144. Decoding holds and the
@@ -1155,8 +1473,7 @@ at a power of two is checked against the quotas like any other.
 The share of the fallback is a cost in capacity. With the default limits, a
 flow with one overlap at its start keeps the exact result up to about 30 400
 candidates and ends in the fallback up to 31 300, where decoding stops and the
-fallback keeps that prefix. The tests fix these limits. Without the share, the
-same flow made of `nop` instructions decoded about 55 500 candidates.
+fallback keeps that prefix. The tests fix these limits.
 Leader and block collections, edge capacity, reachability arrays and in-place
 normalization are charged before the operation. Normalization compacts blocks,
 edges and calls without changing the ordered block index until all reachability
@@ -1188,21 +1505,12 @@ again. Leases and the cache share the retained limit.
 The parent pays the peak live memory of a session, not every construction, so a
 session that builds and drops flows one after another keeps the same parent
 charge once it has seen its largest flow. What bounds a long session is then
-its explicit work quota (`session_work`, eight times the executable bytes
-between 4 and 256 MiB) and the per-flow quotas, not the parent's memory.
+its explicit work quota (`session_work`, eight units for each byte of the
+image, between 4 and 256 Mi units) and the per-flow quotas, not the parent's memory.
 Consumers that walk a whole binary (calls, fingerprints, interprocedural
 analysis) can stay in one session as far as memory goes. Work is still
 cumulative, so very large binaries may still need several sessions or a work
 policy of their own.
-
-Building every indexed start with `FlowOptions::LOCATE` in one session with
-the default limits completes 42 430 of 63 063 flows on private package A, 29 074
-of 29 173 on package B and 34 236 of 35 261 on package C, stopped by
-`SessionWork` (and `FlowWork` for a few flows of B). The CFG leaves 14.7, 13.3
-and 2.3 MB in the parent, its peak live memory, where every reservation used to
-leave 130.8, 88.7 and 29.7 MB after 12 980, 7 805 and 5 515 flows. The peak is
-dominated by the bytes held for finishing the largest flows, so it is above the
-real heap of construction, which stayed within 7 MB above the indexes.
 
 ### Cache
 
@@ -1295,7 +1603,7 @@ each flow (8 Mi units),
 and `redecode_work` (half the session quota, at most 32 Mi units) caps
 reconstructions inside the window. A consumer that alternates over more than 32
 flows pays full construction for each miss until one of these quotas stops it.
-`PartialReason::CacheThrash` is not produced yet.
+Nothing produces `PartialReason::CacheThrash`.
 
 A flow keeps no instructions. `CfgBudget::visit_block`, `instruction_in_block`
 and `visit_range` decode the instructions of a block again from the image, with
@@ -1332,7 +1640,10 @@ one is rejected. Reachability is recomputed after each rejection, so targets,
 calls and references that depended only on a rejected candidate disappear with
 it. Conflicts are settled one at a time in address order. A rejected candidate
 that is reached again without being covered by a kept instruction is restored,
-for at most 16 repair rounds. Blocks, edges, calls and unresolved references are
+for at most 16 repair rounds. When one more could keep other candidates, the flow is
+partial with `OverlapRepairs`. When the conflicts reject again exactly what the last
+round restored, any number of rounds gives the same instructions, and the flow is not
+partial for the rounds. Blocks, edges, calls and unresolved references are
 derived only from the kept instructions, and every reference starts at a kept
 instruction inside a kept block. The result does not depend on discovery order
 when no quota stops construction.
@@ -1360,8 +1671,8 @@ bound what one flow can spend.
 A branch to a kept instruction boundary splits the block, and blocks are never
 emitted with overlapping ranges. Blocks end at branch targets, after conditional
 or unconditional transfers and after terminators. Interrupt, exception and
-indirect-branch instructions end the flow without a fallthrough. A far branch is
-recorded as `FarBranch` without following a target.
+indirect-branch instructions end the flow without a fallthrough. A far branch and a far
+return (`retf`, `iretd`) are recorded as `FarBranch` without following a target.
 
 Every required successor of a block end is either an edge or an unresolved
 reference of that site. `OutsideSpan` marks a successor beyond the span or
@@ -1396,8 +1707,7 @@ flow entry is never treated as an exit.
 
 A fallthrough is not a transfer and does not consult function metadata. Code
 that falls into a following strong start (for example after a call that does
-not return) continues inline and can stay complete. None of the 20 303 metadata
-flows sampled from six real Delphi binaries does this.
+not return) continues inline and can stay complete.
 
 A call reference is created only from a kept instruction. Each entry keeps its
 own site, optional target and classification (`Local`, `ImportUnambiguous`,
@@ -1444,26 +1754,28 @@ for another function or goes through a far pointer. Its address may not be a
 go there. Only what the flow itself holds is checked, so other ways in do not
 refuse the bound. The map of `case` has a line of evidence about these:
 
-- the code after an interrupt, a trap, a transaction start (`xbegin`) or a far
-  jump, the handler of a frame that the flow does not recognize, and another
-  function that the flow jumps to;
+- what an exact flow does not follow, as the code after an interrupt, which
+  [case](#case) lists;
 - an address inside an instruction of the chain, which leaves the flow in
   `StructuralConflict`.
 
-Nothing in the map tells about these, unless the flow also has one of the above:
+The line of the map with `for the program this assumes` is about these. Nothing
+else in the map tells about them, unless the flow also has one of the above:
 
-- an address that the program calculates or reads from data;
-- code that a call of the flow reaches, near or far, and any other function that
-  `case` did not compare as an owner of the jump, when it jumps, calls or falls
-  into the middle of the chain or starts there;
-- code whose address the flow holds and does not explore, as with a `push` of it
-  followed by `ret`, `retf` or `iretd`;
-- the handler of a frame that is linked without a write through `fs`, that is
-  linked inside a recognized frame, where the write looks like its unlinking, or
-  that a called routine opens and the flow does not unlink;
+- what enters the chain past the start of the function by a way that the flow does
+  not show, which every flow supposes that nothing does ([Local
+  dataflow](#local-dataflow)). This holds for every map of `case`, whatever gave
+  its bound;
+- the flow of a start that only a call or a jump gives, which no claim reads when
+  another start holds the jump ([Location queries](#location-queries)), unless the
+  first answer about the jump named it ([Bounds from every
+  path](#bounds-from-every-path));
+- the handler of a frame that the flow does not show ([Local
+  dataflow](#local-dataflow) lists these frames);
 - the code after a call to a routine that is taken as one that does not return,
   and does;
-- the code after a fault that the handler of another function resumes.
+- the code that the handler of another function goes on with after a fault, at the
+  same instruction or at another one, with other values in the registers.
 
 The accepted bounds are these:
 
@@ -1561,7 +1873,10 @@ jump's section (`JumpTableUnbacked`, `JumpTableTruncated`). When the image has a
 relocation directory, the displacement of the jump, the displacement of the
 index load and every address entry must carry a HIGHLOW relocation, and a
 damaged directory rejects every table (`JumpTableUnrelocated`). The relocation
-index is built once per session and image as session memory. Every entry must
+index is built once per session and image as session memory. Its scan spends only
+the work that the session and the parent have above the reserve of `finish`, and
+the quota that refuses it is the one of the two with less left. Relocations out
+of order also pay for the comparisons and the moves that sort them. Every entry must
 point into executable code, and no target inside the span may start inside a
 kept instruction, at a failed decode or inside table data
 (`JumpTableTargetInvalid`).
@@ -1616,9 +1931,9 @@ base register in both `fs` instructions, or the same sequence with absolute
 `fs:[0]` operands, and all four instructions must be kept. A kept `push ebp`
 that starts the bytes of an opening whose other instructions are not kept is
 `ExceptionOpening`. `H` is a stub `jmp rel32` to the routine or to an import
-thunk `jmp dword [slot]` of it, the only stub form found in the Inno Setup
-binaries and packages A, B and C. Parts of the frame placed after the stub
-start at the end of that instruction. The routine is identified by its export
+thunk `jmp dword [slot]` of it, the only stub form that is recognized. Parts
+of the frame placed after the stub start at the end of that instruction. The
+routine is identified by its export
 name, by the name of the import behind the thunk, or by the byte signature of
 the Delphi 2009 to 12 RTL. Names must be decorated
 (`@System@@HandleFinally$qqrv` and the like). The code index resolves the export
@@ -1651,11 +1966,9 @@ routine gives the kind.
   range.
 
 For every kind the stub comes after the opening, as the finally body does.
-Requiring also the closing and the `jmp` past the handler right before the
-stub was measured on the Inno Setup binaries and packages A, B and C and would
-reject real frames (24 except, 20 `on` and all 50 safecall frames have other
-code there, such as a closing in dead code after the `jmp` or `pop eax; xor
-ebx, ebx` before it), so it is not required.
+The closing and the `jmp` past the handler are not required right before the
+stub, since real except, `on` and safecall frames have other code there, such
+as a closing in dead code after the `jmp` or `pop eax; xor ebx, ebx` before it.
 
 An `on` table is a data range of the resolution, under the rule of jump
 tables. A kept instruction that intersects it loses unless the opening is
@@ -1683,9 +1996,12 @@ not explored and their block carries `BLOCK_NORETURN_CALL`. Calls to
 `DoneExcept` and `TryFinallyExit` only mark their block. Block flags also mark
 openings, handler and finally entries and finally terminals. `FlowMetrics`
 counts opening sites (also with the option off) and recognized frames. Frame
-recognition charges each opening, each `on` entry, each identified call and
-each continuation candidate in advance, and the finish reserve grows with the
-frames of the state. The continuation is read once per finally body, so frames
+recognition charges each opening, each `on` entry, each identified call,
+each continuation candidate, each search and each pass over the tables in
+advance. A sort starts only when the quotas cover the most comparisons that it
+may make, and pays for the ones that it makes. The finish reserve grows with the
+frames of the state, and holds the sort of their addresses and the passes over
+them. The continuation is read once per finally body, so frames
 that share a body do not multiply the jumps that lead into it.
 
 One finally that follows another costs one more round when the first
@@ -1694,10 +2010,10 @@ frames than `MAX_RECOVERY_ROUNDS` ends with `RecoveryRounds`.
 
 ### States
 
-`Complete` means complete within the enabled scope. Exception handlers when
-`include_exceptions` is off, jump tables when `include_jump_tables` is off and
-the final `stack_pointer_increment` model are not implemented, so a flow that
-reaches only ordinary code is still complete. An unresolved indirect call or
+`Complete` means complete within the enabled scope. A flow does not recover
+exception handlers when `include_exceptions` is off, nor jump tables when
+`include_jump_tables` is off, and can be complete without them.
+An unresolved indirect call or
 indirect branch does not make the intraprocedural flow incomplete.
 
 `Complete` therefore does not mean that an address missing from the flow is not
@@ -1707,7 +2023,7 @@ structure families, a `Complete` status, no trap (`FlowMetrics::traps`, a kept
 `int`, `int3`, `ud2`, `xbegin` or the like), no frame transition of a frame the
 flow does not hold (`FlowMetrics::frame_orphans`), and no unresolved reference
 other than an unresolved call or a direct jump to another function
-(`TargetFunction`). An indirect or far branch, a target outside the span or the
+(`TargetFunction`). An indirect or far branch, a far return, a target outside the span or the
 code, a deferred or overlapping target and a rejected jump table or exception
 frame leave a successor unknown.
 
@@ -1728,8 +2044,10 @@ recognized frame, and a call to `TryFinallyExit` outside every recognized
 finally frame count as frame orphans. An entry whose paths never leave such a
 region normally, because they all raise or exit through `TryFinallyExit`, shows
 no transition and is not told apart. A frame opened by a called routine counts
-as one the flow does not hold, so a Delphi constructor that unlinks the frame of
-`ClassCreate` with `pop fs:[0]` is never exhaustive. A finally body with no
+as one the flow does not hold where the function unlinks it outside of the
+recognized frames, so a Delphi constructor that unlinks the frame of
+`ClassCreate` with `pop fs:[0]` is never exhaustive. Only the dataflow explains
+that orphan (Local dataflow). A finally body with no
 `ret` or `pop r; jmp r` right before its stub leaves the continuation unknown
 (`FinallyContinuation`), which is not the unreached continuation of a body that
 always raises. An exhaustive flow therefore says nothing about other functions.
@@ -1737,23 +2055,48 @@ It does not prove that an absent address is data, that no other function holds
 it, that every function of the image was recovered, or that exceptional
 execution is fully described.
 
+The flow does not show the handler of every frame. It may be exhaustive without
+one, and then what the dataflow says of the function may be false for an
+execution that comes back from that handler. [Local dataflow](#local-dataflow)
+lists these frames and says which functions the value queries refuse because of
+one.
+
 `FlowOptions::LOCATE` is the profile of the location queries, shared so they
 reuse the same cached flows. It has the default limits and recovers exception
 handlers and jump tables. A function with more sequential finally frames than
 `MAX_RECOVERY_ROUNDS` is therefore partial in this profile and complete
 without it. `FlowOptions::default()` keeps both families off.
 
+`FlowOptions::EXTENDED` is the profile of the second pass of `case` ([Bounds
+from every path](#bounds-from-every-path)). Construction settles the flow of
+`LOCATE` first. When a table there lacks a bound, it goes on in the rounds that
+are left, where the region of a jump, which is the code between it and the tests
+on every path into it, may give the bound. The extended flow has every
+instruction, table and frame of the first one, unchanged, and is exhaustive.
+Otherwise the extension is refused, and the answer is the flow of `LOCATE`. The
+regions of one flow do at most 524,288 units of work, and the search for one
+jump at most 65,536 in a round. `FlowCache::get_extended` gives the flow with
+what its regions proved (`RegionBound`), and `FlowCache::get` never gives an
+extended flow. An extension that is refused after it found some bound shows its
+flow to the caller before it goes, since a jump that it holds is not proven
+exclusive to another start, and the next request builds it again. The cache
+keeps the last 128 of the other refusals, with the limits that their regions came
+to, and builds no extension for them. A
+quota is no refusal. It leaves the flow partial with its resource, as in any
+other profile.
+
 `Partial` carries a reason, either a resource or a structural cause. Resources
 keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,
 `Redecode`, `TempMemory`, `RetainedMemory`, `LiveMemory` (total live),
-`SingleFlow`, `Span`, `Instructions`, `Blocks` and `Edges` belong to the CFG, and
+`SingleFlow`, `Span`, `Instructions`, `Blocks`, `Edges`, `RecoveryRounds`,
+`OverlapRepairs` and `ExceptionDepth` belong to the CFG, and
 `ParentWork` and `ParentMemory` mean that the parent `Budget` refused a charge.
 Structural causes are `InvalidInstruction`, `StructuralConflict` and
 `UnresolvedTarget`. The first decoding stop wins, then structural causes in
 address order. `Failed` is reserved for an invalid start, image mismatch or
 internal inconsistency. `SessionMismatch` rejects a cache bound to a different
-budget session. A quota failure never surfaces as an error. It becomes a partial
-flow, also for a cache query. When one charge exceeds several work quotas, the
+budget session. A quota never makes the construction of a flow fail, nor a request to
+the cache. It gives a partial flow. When one charge exceeds several work quotas, the
 reason follows the order `SessionWork`, `FlowWork`, `Redecode`, both in the
 check before a charge and in the record after it.
 
@@ -1788,8 +2131,9 @@ under the session `Budget`, the list of exports that may name code.
 - `decoded_at`, `decoded_at_many`, `owner_of`, `owner_of_many` and `describe`
   read flows.
 
-The candidates of a code address are at most four index starts at or before it,
-in its section and less than `FLOW_LIMIT` bytes before it. Every candidate flow
+The candidates of a code address are at most four (`MAX_CANDIDATES`) index starts
+at or before it, in its section and less than `FLOW_LIMIT` bytes before it.
+Every candidate flow
 is built with `FlowOptions::LOCATE`, and the block that covers the address is
 re-decoded as a boundary query. Every candidate is always examined, so an answer
 depends only on the address. It does not depend on the cache, on the order of a
@@ -1801,6 +2145,34 @@ candidate flows would pass the ceiling is answered `Budget(BatchFlows)` before
 any flow is built, and a later address that needs fewer new flows, or none,
 still goes ahead.
 
+A stray `e8`, `e9` or `eb` can name the middle of a function, so a start that
+needs its caller is left out of those four. An address that none of their flows
+holds, or is a stub in, is examined again with the four nearest starts that the
+first examination left out, of any kind, when there are any. Both observations
+then answer together, up to eight candidates, and only when one of the second
+flows holds the address and no quota stopped or weakened them. The second
+examination only adds an owner. The joined answer counts only when it gives
+one, does not deny what was asked of a site (proven or probably inside another
+instruction or table, flows that disagree on it, weak flows none of which starts
+an instruction there, or inside a frame stub but not at its start) and passes
+over no start that needs its caller and holds the address, which then has to be
+the owner it names. A reference keeps its mark whatever its operand reads, so
+only the last two apply to it. Otherwise the
+first answer stands. A start that needs its caller therefore never disputes an
+address that another candidate of the first examination holds, not even one of
+a function that runs into it, and it is never a competitor of that owner. It
+can still speak alone for bytes that no other start holds, data among them when
+a branch in the raw bytes happens to name a prologue there. The second
+examination builds at most four more flows for an address. A session, which
+makes it after every batch, observes the first candidates again only for the
+addresses that a left-out start holds.
+
+The second examination comes after the first one of every address of the batch,
+so it takes no quota from them. Its flows count under `MAX_BATCH_FLOWS` after
+all the first ones, and an address beyond it keeps its first answer. This is the
+batch query. The commands ask through the [analysis session](#analysis-session),
+which says when a quota cut the second examination of an address.
+
 The answers belong to the caller. Before any other work, their memory is
 charged to the parent `Budget`, with the work of placing every address twice
 (once to plan it and once to answer it from its place alone). When the parent
@@ -1811,10 +2183,14 @@ that point a batch never fails for a quota. Its working memory is reserved as
 temporary CFG memory in two parts, the order and slot of every requested
 address (8 bytes each) and, once the batch is sorted, the planning of every
 distinct address, so repeated addresses are planned once. Both sorts are
-charged before they run. When a reservation or a sort charge does not fit,
+charged before they run, and one of more than 33 items out of order holds up to
+the memory of half of them more while it runs. When a reservation or a sort
+charge does not fit,
 every code address is answered `Budget` and every other address `NotCode`, as
 a single query with the same quota would answer, and the working memory is
-released after every working buffer is dropped.
+released after every working buffer is dropped. The addresses examined again
+reserve their planning a second time, and without room for it every address
+keeps its first answer.
 
 A flow answers for its instructions only as far as its status allows. A flow
 that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
@@ -1850,9 +2226,11 @@ observations (a start in one flow and an interior, another instruction or
 table data in another, reliable or not), `Insufficient` when only unreliable
 flows cover the address, `Budget` and `NotCode`. When no candidate covers the
 address, the answer is `Absent` only if the candidates are every index start
-of the section within the span, every candidate is reliable and exhaustive and
-none of them leaves the address in code it knows of but does not explore (the gap after a call that does not return, an unreached finally
-continuation or the stub of a recognized frame, which only the RTL enters).
+of the section within the span that needs no caller, every candidate is
+reliable and exhaustive and none of them leaves the address in code it knows of
+but does not explore (the gap after a call that does not return, an unreached
+finally continuation or the stub of a recognized frame, which only the RTL
+enters).
 Otherwise it is `NotRecovered`. `Absent` is an answer about the examined flows.
 It does not prove that the address is data, that a function whose start is not
 one of the candidates does not hold it, or that the address is dead, and
@@ -1862,7 +2240,8 @@ not a proof like `Place::KnownData`. Every positive answer carries the
 behind it. `owner_of` counts table data as covered and ranks reliable covering
 flows by the strength of their start (exported function or published method,
 then VMT slot or unclassified export, then call target, prologue or section
-start) before distance, so a weak start never wins over a stronger one that
+start, and last a start that only a call or a jump gives) before
+distance, so a weak start never wins over a stronger one that
 covers the address. When the strongest covering flow is not reliable, the
 answer is `Insufficient` with its observation, even if a weaker reliable flow
 covers the address. Within the winning strength, the nearest start wins when
@@ -1895,7 +2274,7 @@ invalid instruction, and a flow with a path left open (an unresolved jump
 with an unknown target, a branch into another instruction or a rejected
 overlap, an unsettled structure, `claim::opens`) are weak. A weak flow never
 reaches an owner, confirms a site or drops one, but it counts against a claim.
-Only a tail jump to another function, a far branch, a target outside
+Only a tail jump to another function, a far branch or return, a target outside
 file-backed code or outside the image and an invalid instruction end a path,
 and an unresolved call, which returns to the next instruction, leaves none
 open.
@@ -1904,8 +2283,10 @@ What every examined candidate says about the address is gathered first and
 decided together. A candidate holds the address in a block, in table data it
 recognized, or in the stub of an exception frame it recognized. A stub is
 structural evidence, not reach, since the flow pushes the stub start as a handler
-address and does not decode the stub. The owner of an address in the stub
-is linked to the frame (`Link::FrameStub`, against `Link::Flow` for an
+address and does not decode the stub. The stub of a `finally` frame holds its
+two jumps, and it ends where `jmp L` does, short or near. The owner of an
+address in the stub is linked to the frame (`Link::FrameStub`, against
+`Link::Flow` for an
 address that a block or table of the flow holds). At the stub start, the
 Locator decodes the first instruction under the re-decode quota, and the site
 is confirmed (`SiteProof::FrameStub`, against `SiteProof::Flow`) only when
@@ -1937,23 +2318,28 @@ file-backed code.
 
 Exclusivity is relative. The competitors are the starts of the `CodeIndex`
 before the address in its section within `FlowOptions::LOCATE.max_span`
-(256 KiB), the farthest a flow reaches. A function whose start is not in the
-index is never excluded. The Locator examines the nearest `MAX_CANDIDATES`
-starts, so whenever the window left a start of the section out within the
-span, exclusivity stays unknown, whatever the strength of that start, since
-its flow could jump over the examined ones. Only starts with evidence at
-least as strong as the owner compete (`Strength`), and a competitor is
+(256 KiB), the farthest a flow reaches. A start that needs its caller competes
+only in the second examination. A function whose start is not in the
+index is never excluded. The Locator examines only some of the
+nearest starts, in one examination or two ([Location queries](#location-queries)),
+so whenever the window left a start of the section out within the span,
+exclusivity stays unknown, whatever the strength of that start, since its flow
+could jump over the examined ones.
+Only starts with evidence at
+least as strong as the owner compete (`Strength`, whose weakest is `Caller`,
+a start that only a call or a jump gives), and those that need their caller,
+whatever their strength, since one that does not hold the address may still
+fail to exclude it. A competitor is
 excluded only when its flow does not hold the address and is settled,
 reliable and exhaustive (`Flow::exhaustive`, the same requirement as
-`DecodedAt::Absent`), or when its start decodes nothing. A trap, a frame
-transition of a frame the flow does not hold and a branch left unresolved
-other than a call or a tail jump leave a successor unmodeled, so such a flow
+`DecodedAt::Absent`), or when its start decodes nothing. A flow that is
+not exhaustive ([States](#states)) leaves a successor unmodeled, so it
 excludes nothing (`Gap::NotExhaustive`), and neither does a flow that knows
 of code at the address without exploring it (`Gap::Unexplored`). No
 contiguity of functions is assumed. `OwnerClaim::exclusion_request` and
 `SiteClaim::exclusion_request` describe what an on-demand proof would have to
 examine when only unexamined or unsettled starts keep a claim unproven, and
-`Exclusion::OnDemand` is reserved for that proof. No claim produces it yet.
+`Exclusion::OnDemand` is reserved for that proof. No claim produces it.
 
 The site axis depends on what a scan found. A branch, or any site where an
 instruction must start, gets a `SiteClaim`. The operand of a reference to data
@@ -1979,13 +2365,13 @@ or table, every other examined candidate of any strength either holding the
 site the same way with an exact flow or excluded as for owners, every one
 analyzed, no flow of any quality that starts an instruction
 there, holds the site in a recognized stub or knows of code there that it
-does not explore, and no start left out of the window. The size of a jump
-table comes from the nearest bound of the selector, which may admit entries
-past its end, so only an entry that carries a relocation drops a site. The
-bytes of an index table and those of an address table in an image without
-relocations never do. The code that entries past the end reach is not told
-apart. It stays in the flow, with the owner that the flow gives, and its
-instructions can still drop a site read inside them. Every other site is
+does not explore, and no start left out of the window. A jump table may
+have entries past its end, and the flow takes the code that they reach for code
+of the function ([Jump tables](#jump-tables)). So only an entry that carries a
+relocation drops a site. The bytes of an index table and those of an address
+table in an image without relocations never do. The code that entries past the
+end reach is not told apart, so its instructions can still drop a site read
+inside them. Every other site is
 kept as `Unverified` with its `SiteDoubt`. The doubt is a site probably
 inside, with the instruction or table that holds it (`within`) and the gap
 that kept the omission unproven, a conflict between a
@@ -2002,13 +2388,19 @@ fallback after the exact resolution ran out of work) is kept apart in
 `AddressClaim::weakened`. That flow counts as any weak flow, and a command
 whose answer must not change with the budget reads the mark. The structural
 limits of a flow (instructions, blocks, edges, span, recovery rounds,
-exception depth) do not depend on the budget and leave no mark.
+overlap repairs, exception depth) and the ones of its tables do not depend on the
+budget and leave no mark there. `AddressClaim::limit` keeps the one that ended the
+search for the bound of the jump at the address, or else the first one that cut short
+the flow of a candidate or refused its extension. The limit of another reference of
+the flow (`UnresolvedEdge::limit`) counts only when the flow does not hold the address
+as a jump, or when the refused extension bounded that jump.
 
 ### Analysis session
 
 `analysis::Analysis` holds what the commands of one image share, the
-exports, imports, classes, code index, reference index, string literal
-catalog, Locator tables, CFG session and flow cache, and builds each part the
+exports, imports, classes, code index, reference index, index of direct
+branches, string literal catalog, Locator tables, CFG session and flow cache,
+and builds each part the
 first time a query needs it, at the same charge as building it by hand.
 `Analysis::builds` counts the builds, so a test can show that a query built
 nothing it does not use. The CFG session opens at the first flow query with
@@ -2030,7 +2422,8 @@ of two claims, 4 bytes of order and the query itself (8 bytes for an address,
 16 for a branch or operand site). On 64-bit targets that is 236 bytes for
 `claims`, 244 for `branch_claims`, 212 for `operand_claims` and 108 for
 `owner_claims`, and the buffer is fixed at 128 answers (14 KiB, or 12 KiB for
-`operand_claims`). The
+`operand_claims`). Queries out of order take up to 2 bytes more each, for their
+sort. The
 queries are deduplicated and sorted, then
 asked in batches of `CLAIM_BATCH` (128) in ascending order. The first batch
 with a query whose claim has a refusal, or that the parent refused as a
@@ -2050,8 +2443,202 @@ the stderr summary of a command never reads an interrupted enumeration as
 complete. It writes the owner line and, for a command that confirms or drops
 scan candidates, the site line.
 
-`str` is the first command on the session (see "Reference index, str and
-flags"). The commands that need flows start on it, as `calls` and `case` do.
+The second examination of the addresses that no candidate holds
+([Location queries](#location-queries)) is made after every batch of the first
+one, in batches of their own in ascending order, and it replaces only claims
+without an owner, when it only adds one. A quota that keeps it from being made
+whole for an address with starts left out is not silent. The owner claim of the
+address becomes not analyzed, with the quota, and no longer says that nothing
+covers it. That holds on both axes. A site that said only that no candidate
+holds it becomes not analyzed too, so the two counts agree, and a site with any
+other doubt keeps it. The same holds after a quota stopped the batches of the first
+examination, after which there is no second one, and for a claim whose new text
+cannot be paid. Searching the index for the starts left out of each address
+without an owner, and listing those addresses, are charged to the parent first,
+and a refusal gives its quota to every address without an owner.
+
+`calls` and `case` first pay what writing their first answers charges, text and
+names included, so that the second examination takes nothing from them. `calls`
+pays it with the `owner not determined` line that a cut adds under each address
+without an owner. When only the text of the first answers fits, there is no
+second examination, that text is written without the line and the addresses
+with starts left out count as not analyzed in the summary on stderr. The lines
+of such an address claim nothing (`nearest prologue 0x..., not checked to reach
+it`). The note on the lines marked `?` in `calls`, and the one on stderr in
+`str`, ends with `and for some of them the work budget kept that from being
+checked`, or the budget that ended, when a quota left one of those sites
+unchecked. `str` pays its lines and a bound on every owner line before it asks any
+claim. `vcall` has every answer of the first examination before it makes a second
+one ([vcall](#vcall)).
+
+`str`, `calls`, `case`, `vcall` and `fingerprint` run on the session. The other commands
+need no flow and build what they use by themselves.
+
+### Callers
+
+`Analysis::branches` gives the direct branches of the executable sections to every start of
+the code index, by target and then by address (`sites::BranchIndex`). It scans the image once,
+at the first question, and keeps 12 bytes for each branch. A quota that stops the scan leaves
+no part of a list, and the later questions get the same quota without another scan.
+
+The index has more than `calls` lists, which stays as it is.
+
+- `loop`, `loope`, `loopne` and `jecxz` (`E0..E3 rel8`).
+- The branches with a 16-bit operand size (`66`), whose target is the low half of the address,
+  so that only an image loaded below 64 KiB has any to a start.
+- The branches past the declared size of an executable section, in the bytes that the file has
+  for the rest of its last page. The loader maps them, and code added to a finished file often
+  goes there. One whose bytes go on past those of the section is read as it is mapped, with the
+  zeros that complete the page and the start of the next section.
+- Every other `call rel32` to an address of an executable section, which may enter the middle of
+  a function.
+
+A branch is listed at its opcode, after any prefix, and `EntrySite::is` tells whether an
+instruction that starts before it is that branch. The bytes alone do not say that an
+instruction starts there, as in `calls`.
+
+`Analysis::callers` lists the callers of a function, each one with the start of an exact flow
+that has the branch, and says whether they are all of them (`callers` module). A branch that
+two flows have gives two callers, since an owner claim would name only the strongest one. The
+list is closed only when all of these hold.
+
+- The address is a start of the code index.
+- The image does not export it, by name or by ordinal, and its export table is not damaged.
+- It is not the entry point nor a TLS callback, and the TLS directory can be read.
+- The table of relocations is complete and changes no dword twice or in part, and no relocated
+  dword has the address.
+- No flow of another start holds the first instruction of the function, not even a weak one. A
+  jump to a start of weak evidence, such as a prologue, is followed, so the flow of a jump to
+  the function leaves the list open when its start is one of those examined for the function.
+- Every branch of the index to the function either is an instruction of an exact flow, and in no
+  other flow otherwise, or may be omitted under the rule of the claims. A branch with prefixes
+  is the instruction that starts at the first of them.
+- No start examined for the function or for one of the branches has a flow with an open path.
+- When the function is the first of its section, the code at the end of the section before does not
+  run into it.
+- There is at least one caller.
+- More than a call or a jump says that the function starts there (`called-only`). Without the end
+  of another function, a name or a table, what comes before may run into it.
+- Nothing enters a caller past its start and goes on to the branch, because a register would then
+  have another value there than the one read from the start. An export or a published method there,
+  the entry point or a TLS callback, a relocated dword with such an address, a `call` to it or a
+  jump to it leaves the list open (`inside-named`, `inside-loader`, `inside-pointed`,
+  `inside-called` and `inside-jumped`). An export counts with any name and with none. An address in
+  the 64 bytes before a part of the caller counts as one of that part when the bytes from there on,
+  read as code, get to the part past no `jmp`, no `ret` and no instruction of the caller, as from
+  padding or from the middle of the instruction before it. Who goes farther back into the middle of
+  an instruction, and from there runs into the part, is not seen. A named or relocated address there
+  may be of data, as of a string, so it counts only when an exact flow has an instruction at it or
+  has a `call` by the dword with the address. An export there with only an ordinal counts too, since
+  no name tells that it is data. The dwords of a jump table that the flow of the caller recognizes
+  do not count, nor do the two `push` that give an address of an exception frame to the RTL, nor
+  does an address that is another caller by the same branch, nor the start of a block from which the
+  edges of the flow do not lead to the branch. Any other dword with the address of such a table than
+  the operand of its jump leaves the list open too when the table leads to the middle, since who has
+  it, or who the caller gives it to, may jump by the table. A jump or a `call` counts when an exact
+  flow has it as an instruction or when something that runs gets to it, which is looked for from it
+  back. The bytes that run to it are read, then the branches, the jump tables and the exception
+  frames that lead to one of them, and so on, with no limit of distance. It is certain when this
+  gets to the entry of the loader, to a function that the image itself tells of, to a branch by
+  which the function itself leaves its flow or to the start of an exact flow. Past a `call`, which
+  may not return, only an exact flow will do, and a `call` to a routine whose flow is exact is
+  looked for as the jump is. A flow is as good as an exact one there when all that it leaves out is
+  where its jumps go out of it, as to before its start. The search takes at most the work of one
+  flow, and the list is refused with `FlowWork` when that is not enough and nothing else opens it.
+  The other bytes of a jump are what `indexed-owners` speaks of. A jump does not count when the flow
+  of another caller by the same branch follows it, since the registers that it brings are read
+  there. The function itself is held to this when it goes back to its own start. The bytes of a
+  `call` to the middle do not count inside another instruction of an exact flow, which
+  `indexed-owners` says that nothing decodes otherwise.
+- No one that is certain to goes to one of the 64 bytes before the function and from there runs into
+  it, as from its padding or from the middle of the instruction before it (`entered-before`).
+  `indexed-owners` speaks of any other.
+- Neither the function nor a caller has a call through a register, or a place of its frame by EBP,
+  that has the address of the function on every way by the code alone (`called-by-register`), as one
+  that the code computes. An address past its start counts too, and so does one past the start of a
+  caller from which the edges of the flow lead to the branch. A call through a place of the stack by
+  ESP leaves the list open whatever is there, since that often rests on what a routine called before
+  gives back. A value that the code puts in memory and takes back, or calls through, before the next
+  call is the same whatever the register of that place has, so it is followed to the register that
+  had it. A value that is known only because a routine called before keeps the register is left to
+  `known-addresses`, and so is a place that another write may have changed. The callers of a caller
+  are only read when the class comes from there. Then their calls count for every list on the way
+  (`Analysis::calls_near`), and for no list that the class does not come through. A session reads
+  each function once for all the lists. For one list, the registers are read in functions with up to
+  4,096 instructions in all, in the order of their addresses. When one is left past that and no
+  other opens the list, the list is refused by its quota of instructions, as when any other quota
+  ends. The answer of `vcall` is then the one without the callers, and the run says so and ends with
+  2.
+
+A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads it to
+accept that. `known-addresses` is that only the code of the executable sections runs, and that it
+enters a function, at its start, past it or in the 64 bytes before it, only by a near direct branch
+(`call`, `jmp`, one with a condition, `loop` or `jecxz`), a relocated address or an address that the
+image gives to who loads it, as an export, the entry point or a TLS callback. Code in a section of
+data or in the headers, a far branch, `xbegin` and an address that the code computes or that no
+relocation shows, as one that `push` and `ret` go to, are not looked for, but for the calls by a
+register or a place of the frame or of the stack of the function and of its callers. Nor is a table of the
+function that another one reads from an address out of the table, as `jmp [table - 4 + eax*4]`, nor,
+on the way to a branch into a caller, a table that is read from an address in another row of relocated
+dwords, as `jmp [table - 8 + eax*4]` with the pointer of something else before the table. Nor
+is code that begins inside an instruction, one of the function too, more than 64 bytes before a part
+of the function and runs from there into the part. Nor is code that no flow examines and that takes
+the `jmp` or the `ret` that guards the part for bytes of another instruction. It also has the
+conditions of what runs inside a function:
+
+- no handler goes on inside a function after a fault or an exception, except where the flow of the
+  function shows, nor gives it back with anything changed in its registers, flags or frame;
+- a call gives the control back once, and only to the instruction after it, and a routine that by
+  its name does not give the control back does not;
+- nothing else that runs at the same time changes the frame of a function;
+- the code and the tables of the files do not change while the program runs, and an object keeps
+  the table that it was created with.
+
+`indexed-owners` is that no code outside of the examined flows, which code that the index does not
+have never is, runs into the function or into one of its callers, whether it falls into them, jumps past their start or begins to decode inside an instruction. That instruction may be
+one of the function itself, as a `call` whose four bytes of distance have the ones of a `loop`. For
+each address the flows of the 4 nearest starts of the index before it are examined. The flow of a
+start that only a call or a jump gives is not examined, so for an address that another flow holds it
+is one of those too. So is a branch into a caller that does not count as certain above, as one that
+comes only after a `call` in a function whose flow leaves another path open, or one in such a
+function that nothing certain gets to, and so is the running of a flow that is not exact into what
+comes after it.
+
+The reasons are looked for in that order, from the cheapest, and the first one ends the search, with
+the branches asked by lots of 128. So an open list has some callers, or none that were looked for. A
+quota gives `Refused` and never a shorter list, closed or open, also when it only weakened a flow or
+when another branch of the lot has a reason. So does a fixed limit of one flow that the search
+reads, as the one of its blocks, which no budget changes (`Flow::first_limit`), but only when
+nothing else opens the list. A `call` into the middle that the limit may hide opens it when the flow
+already had a `jmp eax`, since that flow would leave the `call` open without the limit too. When its
+bytes are inside an instruction of an exact flow, only the limited one may have it as code, and the
+limit is told. When the limit came first, whether there is a `jmp eax` after it is not known, and
+the limit is told. The span is a limit only for a jump that stays in the section, since a flow ends
+there anyway. A way into a caller that a quota or a limit left open counts only when it goes on to
+the branch. An answer is kept for the session, unless a quota shared by the session refused it.
+
+`Analysis::received` says what a function receives in EAX, EDX or ECX, by the value of the
+register before each branch of its closed list of callers. Each part names the caller and the
+branch, and its value is in the terms of that caller.
+
+- A caller that hands on what it received, unchanged, is asked the same of its own callers, also
+  when that is one value of a set. Each function is asked once for each register, so callers
+  that call one another end, and a cycle adds nothing by itself.
+- A caller whose own list is open is named apart, with the register that it hands on and the
+  reason. No part says what it received, so whoever reads the answer has to look at both lists.
+- A value without a name ends the answer (`Unnamed`). That is any value, some known bits, what
+  another register or a changed entry had, and what a flow that states no facts gives or that no
+  known path reaches. A load and the result of a call count, by where they come from.
+- `loop`, `loope` and `loopne` take one from ECX when they jump, so ECX has no name there.
+- A function whose callers are all in a cycle that nothing enters receives `Nothing`.
+- When the list of the function asked is open, the parts are what its known callers pass, and
+  `Received::every` never gives them.
+- The hypotheses are those of every value read, also of the callers that only handed the
+  register on, and so is what the values suppose about the program (`Received::program`), as
+  `constructor-frame` when a caller is a class constructor. `Received::every` asks who reads it
+  to accept them and the two suppositions of a closed list. It does not ask for those of
+  `Received::reach`, which say that some branch is reached only if a call returns. Without them
+  a caller may not be one, so the answer may have more than the function receives and never less.
 
 ### case
 
@@ -2070,12 +2657,13 @@ answers depend on the set of addresses and the budget, not on their order.
   the claim, which is either evidence against the owner (a stronger start
   holds it with a weak flow, a competitor is not exhaustive or knows of code
   there that it does not explore) or a start that was not examined (the
-  search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
-  path left open) gives its table under `evidence: flow is partial`.
+  search window, an unsettled competitor). The second question has [two more
+  reasons](#bounds-from-every-path). A weak owner (partial, greedy, unreliable or
+  with a path left open) gives its table under `evidence: flow is partial`.
 - An exact flow does not follow the code after an interrupt (`int`, `into`), a
-  trap (`int3`, `ud2`) or a transaction start, nor the handler of an exception
-  frame that it does not recognize, nor where a far `jmp` goes, nor another
-  function that a `jmp` or a `jcc` goes to. The program may go on there and come
+  trap (`int3`, `ud2`) or a transaction start (`xbegin`), nor the handler of an exception
+  frame that it does not recognize, nor where a far `jmp` or return goes, nor
+  another function that a `jmp` or a `jcc` goes to. The program may go on there and come
   back to the table jump with a value past the bound. The map then carries the
   line `evidence: the flow of 0x... does not follow ...`, with the first of
   these that the flow has (`Flow::unfollowed`). The flow stays exact for its
@@ -2084,6 +2672,56 @@ answers depend on the set of addresses and the budget, not on their order.
   constructor that unlinks the frame of `ClassCreate` gives the line too. A far
   `call` returns, so it adds none. A map without the line may still have other
   ways in, which [Jump tables](#jump-tables) lists.
+- A map of an exact flow has the line `no other value comes by the paths of the
+  flow of 0x...; for the program this assumes ... (nothing else goes into
+  0x...)`. The first part is proven. The names are the ones that [vcall](#vcall)
+  has too, and [Callers](#callers) says what each one supposes. The addresses
+  are the first and the last byte of the code between the tests and the jump,
+  where who goes in may bring another value. It starts past the first byte of
+  the `cmp`, the `test`, the `and` or the `mov` that bounds the value, since any
+  value may get there, or at a jump by another table that bounds it. `known-addresses` is in every such map.
+  `indexed-owners` is there when the image shows something that may go into that
+  code and is not certain to. It may be the bytes of a branch in no exact flow,
+  in the middle of another instruction, of the function itself or of another
+  exact flow, or in a table of the function. Those in the middle of an
+  instruction of that code itself do not count, since who runs them went into it
+  before and was looked for there. It may also be
+  something other than its jump with the address of a table of the function that
+  leads there, or who goes to bytes before that code that may be data or may not
+  run into it. It is also there when a part of that code, apart from the start
+  of the function, comes right after something else than a `jmp` or a `ret` of
+  an exact flow or the handler of an exception frame of the function, as code
+  that no flow has. Up to 64 bytes of padding in between are looked through. A
+  map under `evidence: flow is partial` or `evidence: unanchored` has no such
+  line, since not even its first part is proven.
+- Before that line is written, the image is searched for who goes into that code
+  by no edge of the flow, which is a name, the loader, a relocated address or a
+  near direct branch that is certain (`Analysis::ways_into`). Who goes to one of
+  the 64 bytes before a part of that code counts when the bytes from there on
+  run into it. [Callers](#callers) says which branches are certain and how far they
+  are looked for. When there is one, what the line
+  assumes is false. A map bounded by every path is then refused, and the refusal
+  says who goes in. A map bounded by a comparison or a mask stays, with that as
+  a line of `evidence:` in place of this one. The jumps of the other starts of
+  the map are no such way, since the map has their values.
+- `--without NAME` leaves one of the two names out, or both with `all`. A map that
+  needs it is refused or has a line of `evidence:`, as when the image shows who goes
+  in.
+- The search is the last work of the command, so it takes nothing from any answer. When
+  the budget ends before it, or when a fixed limit cuts short a flow that the search
+  reads, the map says so in a line of `evidence:`, one line on stderr counts these
+  maps, and the exit status is 2. A budget of the whole command leaves the maps after it
+  unsearched too, and a limit or the work of one flow only the maps that need that flow.
+  A way in that is certain and was found before the budget ended still counts.
+- A map under `evidence: flow is partial` is searched after those, and only for the bytes
+  of a near branch that go to that code and that a quota or a limit left open, as a jump
+  past a table that a limit refused. The code there may go into the jump without the test,
+  so the line of `evidence:`, the count and the status are the same ones. A flow that a
+  limit cut and that has no such bytes counts for nothing, and neither does a branch that
+  is certain and that no limit touches, since that map proves nothing of who else gets to
+  its jump. When a limit left open whether the branch runs, or another way to it, the limit
+  is told also if the branch is certain by a way that the search found. A map that
+  already names a limit of its own flow is not searched.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every
@@ -2094,6 +2732,27 @@ answers depend on the set of addresses and the budget, not on their order.
   or `evidence: unanchored` when no flow reaches the jump any more. A selector
   changed after its bound (`FillChar` and `Move` in the RTL) is refused, where
   the Python reference prints a map that the jump does not follow.
+- Every answer that cites the flow of a start that only a call or a jump gives,
+  a map, a refusal for partial flow or a competitor that keeps an owner from
+  being exclusive, carries the line
+  `evidence: only a call or a jump says that a function starts at 0x...`.
+  The sites that no function owns are answered again after all of them are read,
+  paid and checked. A new answer takes the place of the first one only when its
+  text is paid and its reading is checked (below), and only a map takes the
+  place of a map read without a flow or of `not analyzed (work budget)`. A map
+  that stays then says that the flow of that start gives no map there, with why
+  when it refused the table, or that the flows of two starts both hold it,
+  instead of `since no owner was found for it`. When a quota keeps a site with a
+  start left out from any of this, a map stays and is counted as not checked,
+  `no owner was found for this address` and a bound that the bytes do not show
+  become `not analyzed (work budget)`, and a first answer that the bytes alone
+  give (`no jump at`, `not a jump through a table`) stays. The kept map then says
+  `since the budget ParentWork ended before the flow of a function could answer`,
+  with the quota that ended. When not even the text of the first answers fits,
+  the part that still prints says the same of every address without an owner. An
+  address that such a start and another one reach, or that such a start holds
+  inside an instruction, stays without an owner, and the answer does not say
+  which starts hold it.
 - Two owners of the same strength print `owners disagree (0x... or 0x...)`,
   since the claim does not resolve a conflict and the bytes before the jump
   cannot see the entry of either flow.
@@ -2112,21 +2771,454 @@ answers depend on the set of addresses and the budget, not on their order.
   it is unknown. When the steps are all `add reg, imm` on a 32-bit selector
   right after a load of the selector in the same block, the Pascal labels are
   printed with the slot in parentheses.
+- The image states where a function starts only for an export of a function and
+  a published method, and only an exact flow from one of them is taken as it
+  reads. An export of the `Unknown` kind (see Code index) may point at data. When
+  the flow that answers is partial or starts anywhere else (such an export, a
+  VMT slot, a prologue or a call found in the bytes), its reading of the
+  arithmetic is listed only when the decodings of the bytes before it reach it
+  and none runs over it, with the qualifier `(read from the bytes, since the
+  function start or flow is unverified)`. Otherwise the arithmetic is unknown
+  and no label is derived, since the start may lie inside an instruction. The
+  line then shows in parentheses what the flow reads, which the bytes do not
+  confirm, as `(the flow reads add eax, -0x22)` or `(the flow reads none)`.
+  The decodings begin at the 15 offsets that end 0x20 bytes before the reading,
+  and the ones that meet invalid bytes count for nothing. The agreement is
+  evidence that the reading is aligned and not proof, which data among those
+  bytes would break. A mask of such a flow takes the qualifier without a check.
+- The flow goes on after a `call`. When the routine called does not come back
+  to the next instruction and data follows, what the flow reads past it is
+  wrong, also in an exact flow from an export of a function.
+- The check of a reading runs after every map of the query is read. It reads
+  bytes and builds no flow, so it is charged to the process budget alone and no
+  session quota stops it or counts it. It costs at most 46 decodes for each map
+  and runs after the text of the maps is paid, so it takes nothing from their
+  printing. When the process budget cannot pay it, the map is printed with its
+  arithmetic unknown, `since the budget ParentWork ended before it was checked`
+  (or `ParentMemory`), and without labels, and a mask whose start it cannot
+  look up takes the qualifier. A line on stderr counts these maps and those that
+  a quota kept from the second examination or from the [second
+  question](#bounds-from-every-path), `N of M sites not checked`, apart from the
+  one for the addresses that are not analyzed, and the exit status is 2.
 - A target that the flow keeps outside its span is marked `(outside the flow
   span)`. A mask bound prints the mask and no default.
 
-Each address gets one answer and the exit status stays 0. An address outside
+Each address gets one answer. An address outside
 file-backed code, inside an instruction or table data of a flow, or stopped by
-a quota has its own line. The budget never decides an answer. When a quota
-stopped the work for an address, refused one of its candidates or weakened
-the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
-budget)`, so a smaller quota of any kind only turns answers into that line. A quota leaves every later address `not analyzed
-(work budget)` and writes one summary line on stderr. A malformed address is
-a usage error with exit 2, where the Python reference ends with a traceback.
-A hexadecimal address is always read as an address. A far `jmp` (which Capstone
-names `ljmp`) prints the `no jump at` line of the Python reference unless an
-exact flow starts an instruction there, since nothing else shows that its
-bytes are code.
+a quota has its own line. The budget never turns one answer into another. When
+a quota stopped the work for an address, refused one of its candidates or
+weakened the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
+budget)`, so a smaller budget only turns answers into that line, the
+arithmetic of a map into unknown or its mask into a qualified one. It can also
+leave the map read from the bytes where the second examination or the second
+question gives the map of a flow, which the line of the maps not checked counts.
+A quota leaves every later address `not analyzed (work budget)`. The exit status
+is then 2, and one line on stderr counts those addresses. It is also 2, with a
+line of its own, when a quota left the reading of a map unchecked and when a
+limit cut short the flow of a site, another table of the flow of its map or the
+block of its `cmp`, or refused its table, since a longer flow could accept a table
+that this one refused or bring other ways into the jump, also when a map read from
+the bytes answers the site. A malformed address is a usage error with exit 2, where the Python
+reference ends with a traceback. A hexadecimal address is always read as an
+address. A far `jmp` (which Capstone names `ljmp`) prints the `no jump at` line
+of the Python reference unless an exact flow starts an instruction there, since
+nothing else shows that its bytes are code.
+
+The limits that no budget changes are told too, and the exit status is then 2. A
+limit takes the place of an answer that says that nothing gives a map, as `no owner
+was found for this address` or a bound that was not found. The line is `not analyzed
+(limit NAME)`, and the other sites go on. A map stays, with the limit in its
+`evidence:` line when it was read from the bytes or its flow is partial. The refusal
+of a table that no bound would change stays as it is. The name is the one of the
+limit that ended the search for the jump itself, or else of the first limit met:
+
+- `BoundSearch` when the search for a bound went as far as it goes, which is 32
+  instructions above the jump or one of the ceilings of [Bounds from every
+  path](#bounds-from-every-path);
+- `TableEntries` when the bound found is above 4,096 entries. The refusal `the bound
+  exceeds 4096 entries` keeps its line;
+- `RecoveryRounds` when the tables of a flow did not settle in 16 rounds;
+- `OverlapRepairs` when the instructions of a flow that overlap did not settle in 16
+  rounds and more rounds could keep other ones. When they repeat what the last round
+  did, no number of rounds settles them, and that is no limit;
+- `BlockInstructions` when the steps on the selector before the `cmp` go through the
+  4,096 instructions of a block. The map says that the arithmetic is unknown;
+- `OnEntries` when the `on` table of an exception frame has more than the entries that
+  a flow reads, and its handlers may lead to the site;
+- `Instructions`, `Blocks`, `Edges`, `Span` and `ExceptionDepth` when the flow of a
+  start near the site stopped there. It is also `Span` when every known start before
+  the site is farther than a flow goes.
+
+The limit may be of the flow of another start than the one that holds the site,
+since past the limit that flow could reach it. When the site has a map, that counts as
+[who else goes into its code](#case) does. A jump beyond the span counts. One to
+before the start of its flow or to another section does not, since no span takes a
+flow there.
+
+A flow may have a limit at one table, or at one jump beyond the span, and go on. A
+jump that the flow holds without a bound does not take that limit, since more ways
+into it give it none, and its line and the status stay. A jump that the flow does not
+hold does take it, because the way that the limit hides may lead there with a bound.
+The command does not tell whether it does.
+
+These stay a doubt of the line and leave the status at 0. Only the nearest starts are
+looked at, and a line of `evidence:` says so in a map, but `no owner was found` does
+not. Without a flow, the bytes are read from at most 0x40 before the jump.
+
+#### Bounds from every path
+
+A jump whose table has no bound right above it is asked a second time, over all
+the paths of the flow, as for the tests of a signed range in
+`cmp eax, 3; jg X; test eax, eax; jl X; jmp [eax*4 + table]`. So is a jump that
+only such a table leads to, when it has no map or only one read from the bytes.
+There is a map when every path into the jump gives the selector a constant or
+passes tests of it that end its values, and the values of all the paths make one
+range without a gap. The width of a value is no test here, so a mask, a `movzx`
+or a shift alone never ends a table, and a call between the tests and the jump
+leaves no map. The map has the line `bound from every path into the jump in the
+flow of 0x...`, its values are signed, and `other values` shows where the tests
+send the rest.
+
+When known starts reach such a jump with different values, the map has the
+values of all of them, and the `evidence:` line has the range of each. What the
+flow of one of them does not follow has a line of its own, even when all the
+values are the same.
+
+The jump keeps the first answer when the flow does not show every way into it.
+That is a flow with an interrupt or a trap, an exception frame that it does not
+recognize, a far `jmp` or return, an indirect `jmp` through no table, another table that
+is still refused, two instructions over the same bytes, or a call that it takes
+as one that never returns. So what refuses a table may be in another part of its
+function. The flow that is given up is still a doubt for the jumps that it
+holds, even the ones behind a table whose bound was lost, because that table is
+in the bytes and only its size is not proven. The map that another start gives
+to one of them then has an `evidence:` line with `not proven exclusive` and the
+start of that flow. The doubt never takes away or changes a value.
+
+A start that the first answer named and that the new map does not come from stays
+in its `evidence:` line too, as `the weak flow of 0x... holds it`, or as `the flow
+of 0x... holds it too` when that flow is exact. The first answer may be a map read
+from the bytes that names a flow without a map. The line has room for one start.
+It is this one and not the one of a flow that was given up, and of two that the
+first answer named it is the one at the lower address.
+
+The second question comes when the text of every other answer is paid, so it
+takes no map from the command. A new map takes the place of an answer only when
+its own text is paid and, if it has arithmetic, its reading is checked. A jump
+that a quota keeps from it is `not analyzed (work budget)` and no longer has its
+refusal, since a larger budget could give the map. `flows disagree on the
+instruction here` stays, because one of those flows is exact and no bound changes
+it.
+
+The jumps with a map read from the bytes are asked after all the others. When the
+flows that then hold the jump give no map either, that one stays and says that
+they give none, unless its line names a flow already. When a quota keeps a jump
+from the question, its map stays and is counted as not checked, and a line that
+names no flow says that the budget ended before the flow of a function could
+answer.
+
+The two questions read two flows of a function, and only the second one has
+these tables. In one run the line of a site may then call the flow of a start
+partial or unsettled while the line of another site reads the flow of the same
+start as exact. Each line is true of the flow that it was read from.
+
+The line speaks of the flow of one function, and not of the program. What is
+proven is that an execution that enters at the start cited and goes only by the
+paths of that flow brings no other value. That a value goes to the target listed
+for it depends on no path. That the program brings no other value is not proven,
+and the line `for the program this assumes` names what that supposes. The ways into
+the jump that a map only supposes not to exist, which [Jump tables](#jump-tables)
+lists, are not in that flow, and may bring a value that the map leaves out. Here the chain is the
+instructions between the tests and the jump. Only the code after a call that is
+taken as one that does not return is no such way here, since a flow with that call
+gives no map.
+
+In 21 binaries and 17 public Delphi packages, nothing was found that goes into
+the middle of the code of a table that this gives. Code that hides its control
+flow may do it by an address that the program calculates, reads or gets, from
+code that the flow does not hold or after a fault, and there the map needs a check
+by hand. The first question refuses these jumps, so what it leaves as a refusal is
+then an incomplete map.
+
+An address that the flow shows does count. When it is one of the instructions
+between the tests and the jump, or is inside one of them, there is no map. Nor is
+there one when an exported function, a published method, a VMT slot or the entry
+point of the image is one of those instructions.
+
+The search has a ceiling for its instructions, its steps, the values and the tests
+that it keeps, the entries and its work, for each jump and for all the ones of a
+flow. A jump that one of them leaves without a map is `not analyzed (limit
+BoundSearch)`, or `TableEntries` for the entries, and never has a map with less than
+the paths bring. What the search does not tell apart, such as values with a gap, a
+call on the way or a test that it does not read, is a refusal and not a limit.
+
+A map may also have more values than the table, because the search stops at the
+nearest tests that end the values. A tighter test farther from the jump, one made
+in memory before the value was read, and a division that traps are not read.
+
+### vcall
+
+`vcall FILE ADDR... [--with FILE] [--without NAME] [--json]` says what the register of each
+`call dword [reg + offset]` holds and lists the methods that the tables of the files have at
+that offset (`vcall` module). The class of the object that the table was loaded from has the rules
+of `ObjectReader` (Objects of a function). Without a class the table may be of any class or
+interface of the files, so such a call has candidates and no target.
+
+- Each answer has one level. `conditional` proves the class or the interface of the object, under
+  the assumptions listed beside it, and lists the targets that the files have, which may be none.
+  `proven` would do that without an assumption, and no answer has it, since what a flow says of a
+  register always rests on `known-addresses` ([Callers](#callers)). The call goes to one of them for
+  sure only when `open` is empty. `candidate` lists what the call may reach, and `incomplete` ran out
+  of a quota before the answer. `unknown` has no table to look at, or only tables without the slot,
+  which are those of a known class and of the ones below it in the files. The files may not have the
+  table of the known class.
+  It is also the level of an exact class whose slot does not hold the address of code.
+- The level speaks of the class and `open` of the list. An object of a class or of one below it can
+  be of a class of another module when the class is exported, so the line of its targets ends
+  with `more may exist (exported)`. Giving that module can add rows and change `open`, and the
+  level stays. A class whose table is not known from the files, as when its module was not given or
+  when two different files are that module, lists the ones below it in the files, which may be none.
+  A line of the text then says that what the class has at the slot is not known, with the module to
+  give with `--with` when no file is it, and in the JSON `open` has `class-not-given` and the
+  alternative has the module. A method of the class is still listed when a class below it inherits
+  it.
+- When a class that the object can be of has no such slot, or its slot cannot be told from
+  what follows the table, the answer is a `candidate` that lacks `slot` or `table-end`. The text
+  names the first class without the slot, before any below it, and `without_slot` in the JSON has
+  how many there are. An interface that a class gives by a property has no table there, and is not
+  one of them.
+- `maybe` before the class says that something lacks to prove it, which `missing` names
+  (`instance-method`, `not-a-helper`, `every-caller`, `variable-type`). When that is
+  `instance-method`, the function can also be a class method, a static one or one of a record, and
+  what it receives can be one register before. The candidates are those of that class only, and not
+  every one that has the slot.
+- The class of an object is shown with where it comes from, a line for each place. That is the
+  name or the RTTI of the function for what it receives, or the branches to it, a published field, a
+  constructor, the call of `@ClassCreate` in a constructor, the cast of `as` or the reference of a
+  class. After four places it says that there are others.
+- A parameter that the name of the function says to be an interface, given by value or as `const`,
+  gives the interface, under `declared-types`. The targets are what the classes of the files have in
+  the tables of that interface and of the ones that descend from it. `open` always has
+  `other-modules`, since any module can implement it. The JSON has `interface` as the `kind`. The
+  type info that gives it has to have the unit and the name that the function names, and it is under
+  `given-modules` when another file has it. When no file has one, or when they have several that no
+  GUID ties, a line says so and the list has every class with the slot. An interface by `var` or
+  `out`, in a field or given back by a call has no type, and neither has a value that can be of an
+  interface or of something else.
+- The files do not always say of what interface the entry of a class is, as for one without a GUID
+  up to Delphi 2010 ([Slots of an interface](#slots-of-an-interface)). When some entry is known to
+  be of the interface and has the slot, the list has only the known ones, and a line says how many
+  classes have an unlisted entry that may be of it. One of those can be in the list by another
+  entry. When none is known, the answer is a `candidate` that lacks `entry-type`, with the ones that
+  may be. With neither, the list is empty and the level stays. A line then says that no class that
+  the files show has an entry for the interface, that one gives it by a property or that the
+  interfaces of some class cannot be read. The method can still be of the files, when a class of
+  theirs has the interface from one above it, in a module that was not given. No table of an
+  interface has a slot at a negative offset or at one that is not a multiple of 4, so the answer
+  there is `unknown` and lacks `slot`.
+- An object that a variable of another module holds has the class of the methods that the file of
+  the call calls on it. That is never proven, so the answer is a `candidate` that lacks
+  `variable-type`, and a line says how many calls there are, where the first one is and that the
+  target may be missing from the list. When they are of more than one class, the list has every
+  class with the slot, and a line names the first two classes and a call of each. A routine whose
+  name does not tell a method from a routine of a unit with a dot in its name is named by the start
+  of its name instead. The class of a variable of the file itself is not looked for. What a caller
+  passes can come from a variable too, and then a line names the first one, with its calls, and
+  another one says when there are others.
+- What the class of the object rests on is part of the answer. With `--without` of any of it, the
+  whole class goes away. The answer is then the one with every class, and `missing` has what was
+  refused. When the class would come from the callers, from a variable or from a place of the frame
+  that the dataflow lost, or the interface from the name of the function, `missing` has
+  `object-type` or `class-value` instead, as if they had not been read.
+- The class of a VMT is also known when every instruction that gives the register its value is a
+  `mov` of the address of a VMT that the image relocates, or of any in an image whose headers say
+  that it has no relocations and that has no table. A table of relocations with a repeated entry,
+  two that overlap or one that is not of a whole dword proves no address of its image.
+- A class that is known exactly gives one target, by a `mov`, by its reference or by its
+  constructor, when its table is known from the files and the slot holds the address of code.
+- When the slot that the call reads does not follow its image, in the table of the class, of one
+  below it or of an interface, the class is known and the target is not, so the answer is a
+  `candidate` and `missing` has `slot-relocation`. The same goes for the operand of a jump to an
+  import that the slot leads to, and for the two addresses that lead from a class to the table of
+  its interface. The slot is still listed as the file has it. An image without a table of
+  relocations does not say which address moves. There only those of an exact class are refused,
+  unless the headers say that the image has no relocations.
+- The table of relocations is read as the file has it. An entry that changes the code, or another
+  entry of the table itself, is not recognized. No linker writes one.
+- A register that the call also hands over in EAX is taken for a class reference. Without a class,
+  its list has only VMTs, and `open` says `interface-tables` because the value may be the table of
+  an interface.
+- When the flow of the function does not state what the registers hold, the answer is
+  `unknown` and a step says why.
+- Inside a class constructor every answer that says something of the register assumes
+  `constructor-frame` ([Local dataflow](#local-dataflow)). When it is refused, or when the
+  constructor does not have the call that links the frame and the `pop` that unlinks it in the
+  form that the compilers give them, the answer is that of a flow that states nothing.
+- The tables and the code are read as the files have them, so a program that writes over its
+  own, even in the function of the call, is not followed.
+- What a function that declares nothing received in EAX, EDX or ECX is of the classes that its
+  callers pass (Callers), by the type of the register right before each branch. A caller that only
+  hands on what it received undeclared, in a register or through its frame, is asked for its own
+  callers. The class rests on all that was read there and on `known-addresses` and `indexed-owners`.
+  A caller that passes something without a type leaves the call without a class, whatever the others
+  pass, and so does a field read from an object that the caller itself received undeclared. When the
+  list of callers is open, the classes that those found pass are candidates that lack
+  `every-caller`, and without any found there is no class. An answer that lacks `every-caller`
+  says that another caller may pass another class and that the target may then be missing from the
+  list, in the line of the variable when it has one. The branches that it counts are the confirmed
+  ones, and `calls` may show others with `?`.
+- An object that the function keeps in its frame has the class of what was stored there, even after
+  an address of the frame left the function, as when another local was passed by `var`. A place that
+  such an address can reach has no class from it. The answer then assumes `private-locals`, and
+  `upward-blocks`, `stack-below-locals` or `cleanup-bounds` when it needs them (Stack positions).
+  A step says which load reads what each instruction stored, and whether some of it was in another
+  place of the frame before. A store of zero has no step, nor has one in the frame of a caller. A
+  register that a caller fills from its frame has its class in the same way, and so has an object
+  whose field gives the one of the call.
+- A call of a nested procedure, which gets the EBP of the function that contains it, may change
+  every variable of that function, since what the procedure does to them is not read. So what was
+  stored in a variable before such a call gives no class to the object that is read from it after
+  the call, even when the procedure only reads. Neither does what is stored after the call, once
+  another call comes before the load. The answer is then a `candidate` with every class that has the
+  slot, and `missing` has `object-type`. An object that stays in a register through the call keeps
+  its class.
+- An object keeps the class that it was created with, unless what the function itself last writes in
+  place of its table, on every way to the call, can be the table of no class that it may have
+  ([Objects of a function](#objects-of-a-function)). The answer is then a `candidate` with every
+  class that has the slot. A write in a routine that the function calls is not seen.
+- The class that a routine declares for what it receives is taken from the routine, and no caller is
+  asked whether it passes another one. A test of the table before the call is not read either, so
+  the classes that it excludes are still in the answer.
+- `--without NAME` refuses an assumption by the name that the answers give it, and `all`
+  refuses every one. What rests on it goes away and `missing` names it, so refusing only
+  lowers an answer. These are the names, with the section that explains each one:
+  - `given-modules`, that a module given with `--with` is the one that will be loaded ([Images and
+    classes](#images-and-classes)). Of two that cannot be loaded together at least one is not used,
+    standard error names both with the first symbol, and the exit status is 2;
+  - `declared-types`, `published-field` and `plain-new-instance`, about the class of an object
+    ([Types of values](#types-of-values) and [Objects of a function](#objects-of-a-function));
+  - `constructor-frame`, about the flow of a class constructor, so without it `missing` has
+    `exact-flow` ([Local dataflow](#local-dataflow));
+  - `private-locals`, `upward-blocks`, `stack-below-locals` and `cleanup-bounds`, about what is kept
+    in the frame ([Stack positions](#stack-positions));
+  - `known-addresses` and `indexed-owners`, about what enters a function and what runs inside it
+    ([Callers](#callers)). Every answer that has a value of a register rests on the first;
+  - `called-start`, about the second examination, which is below;
+  - the hypotheses of the values and of the reach, such as `abi-assumed` for `AbiAssumed` ([Local
+    dataflow](#local-dataflow)).
+- An answer is about the executions that enter at the start of the function that it names and
+  reach the call, and supposes what every one does ([Local dataflow](#local-dataflow)). When every path to it has a call before that may not return, the answer says so
+  there (`returns`). When another function may have the call too, the text says `reached from
+  0x..., not proven exclusive (...)`, as `case` does, and the level stays. When two functions are
+  known to have it, the answer names none and is `unknown`.
+- The function counts as the only one against the starts before the call that the claim
+  examines (Claims).
+- The text has one line for each address of each module, with the first three classes that
+  have it. The JSON has every class, and the `module` of the class of each alternative. Its rows
+  keep the five elements of the Python reference and add the VMT and an object of marks
+  (`import`, `abstract`). Only a call with targets has rows in `targets`, and the others have
+  theirs in `candidates`.
+- The sites are traced by lots of 8 functions, and a list is read once for all the calls that
+  need it, so an answer does not depend on the order or the repetition of the sites. The
+  functions with fewer bytes for each site asked go first, by the distance between the starts
+  around it, so a large function with few sites does not leave the others without an answer.
+  The lists of a class are read before those of every class, so a quota that ends there takes the
+  answers that say the least first.
+- The callers of a function, the calls that use a variable and what was stored in a place that the
+  dataflow lost can only narrow an answer, so they are read once every site of the run has its
+  answer, in the same order. When a quota ends there, or
+  before it, the answers that they could still narrow stay as they are, each one says that not all of
+  it was read, and the exit status is 2. `--without indexed-owners` leaves the callers out, `--without
+  declared-types` leaves out the calls that use a variable, and `--without private-locals` leaves the
+  lost places out.
+- The interface that the name of a function gives is looked for after all of that, and after the
+  second examination below too. Reading the types of the files can take most of a quota, and a quota
+  that ends there also leaves the answers as they are, with the same line and the exit status 2.
+  `--without declared-types` leaves the interfaces out.
+- The object of a class constructor is looked for last, after the interfaces, when the first reading
+  of the constructor does not get to it. That is when the constructor keeps it in a place that the
+  dataflow lost or passes it to a function that declares nothing, and when the object of the call
+  can also be something else that none of the readings above knew. A quota that ends there does the
+  same, so this takes nothing from any other answer. `--without declared-types` and `--without
+  plain-new-instance` leave it out.
+- The ways to the call past the start of its function are looked for at the end of the run, once for
+  each function that has an answer with targets. They are an export or a published method, the entry
+  point or a TLS callback, a relocated dword with the address and the bytes of a `call`, a `jmp`, a
+  branch with a condition, `loop` or `jecxz` to it. Only what goes on to the call by the edges of the
+  flow counts. A `call` of the function to the instruction after it, by which code gets its own
+  address, does not when the flow goes on there, since the dataflow keeps nothing of the stack past
+  it. One that is certain, as a branch in an exact flow, leaves the answer a `candidate`
+  that lacks `base-definition`, and a step says where it is. The answer names `indexed-owners` when
+  something is not certain:
+  - bytes that no exact flow has are right before a part of the function that goes on to the call.
+    The padding between the two is looked through as for the callers ([Callers](#callers)), and a
+    branch to it is a way to the call too. Nothing falls out of a `jmp` or a `ret` of an exact flow;
+  - bytes read as a branch to it, and it is not certain that they are one, by the same rule as for
+    the callers. They may be inside another instruction, one of the function too. A branch read
+    inside of an instruction of the function that itself goes on to the call adds nothing, since who
+    runs those bytes is already on a path to the call;
+  - a name or a relocated address leads to the bytes right before such a part, which may be data and
+    would run into the part as code;
+  - a relocated dword that is not the operand of the jump of the function has the address of a table
+    of the function that leads to the call;
+  - the image has no relocations, or the exports or the entries of the loader were not all read;
+  - a quota ended the search or came before it, or the search ran into a fixed limit of one flow.
+    The answer keeps its level, `quota` names it and the exit status is 2.
+
+  What the search reads of the flow of the function is kept from the time of its answer, if it fits in
+  what the quota has left, and paid for then. The cache lets go of the flow before the end of a large
+  run, and building it again costs more.
+
+  `--without indexed-owners` does not leave the search out, and an answer that would name it is a
+  `candidate`.
+- An object that the caller keeps in a field of a record of its own stack, or in a variable there,
+  and whose address it passes is not followed. The call then has every class with the slot, and
+  `missing` says that the type of the object is not known.
+- `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
+  `incomplete` there is no list. With any other, the answer holds as it is under what it assumes,
+  and more work could narrow it, take a name from it or find that something enters the function past
+  its start. It also names the limit of a single flow (blocks, edges, span, recovery rounds, overlap
+  repairs, exception depth, entries of a jump table or of an `on` table, search for the bound of a
+  table) that cut the flow of the function of a call, or left out a part of it, such as the cases of
+  a jump, whose level is `unknown`, or a flow that leaves
+  open who calls a function. A limit found after another reason is named only when the code, as a
+  `jmp eax`, does not keep that flow from being exact as well.
+- A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
+  is counted on standard error with the limit, and the exit status is 2. The limit is the span
+  when every known start before a call is farther than a flow goes. Fewer sites in a run do not
+  change that. So is one whose answer could be narrower if a limit did not leave open who calls a
+  function. A routine called whose flow a limit cut leaves the answer `incomplete` ([Local
+  dataflow](#local-dataflow)). Neither the text nor the JSON says which calls without a function
+  are in that count, and the line gives only the lowest address of all that it counts.
+- After all of that, the second examination ([Location queries](#location-queries)) looks for the
+  function of each
+  site that has none, and what it finds goes through all of the above. It supposes `called-start`,
+  that what reads as a call or a jump is one and that the address that it goes to starts a function
+  though nothing else says so, and it takes nothing from the other answers. The bytes of that call
+  may be inside an instruction of another function, and nobody looks. A site gets no function
+  when such a start and any other one hold it, or when the flow of one of them puts it inside another
+  instruction. A quota that keeps it from a site
+  without a function, when such a start was left out before it, leaves that site `incomplete` and
+  the exit status is 2, since code that covers it may exist. With `--without called-start` there is
+  no second examination, and a site without a function says when such a start was left out.
+- The list of the callers of a function that only a call or a jump gives never closes, so what they
+  pass gives at most a `candidate` that lacks `every-caller`. A branch that only such a start would
+  hold still leaves the list of callers open, of any function.
+- The first quota that stands for the rest of the session ends the questions. The sites left
+  are `incomplete`, never with a shorter list, which the exit status shows. One quota serves all
+  the sites of a run, so ask for those left again in more runs with fewer sites in each. In a
+  large file 100 sites may not fit in one run.
+- What is written costs one unit of work for each byte and, in the text, one more for each
+  comparison that puts its rows in order. The price is that of the costlier format, so it is the
+  same in both, and it is paid as many times as the site is asked. Measuring it before costs one
+  more for each byte, once for each site and, in both formats, once for each list. The answers for
+  every call of a large package do not fit in one
+  run, so most of them are `incomplete`, and the sites have to be divided among more runs.
+- The claims read the basic block of a call again for every 128 sites asked in it, so a block
+  with more than a thousand of them may spend the quota of that reading before any site has an
+  answer.
+- A site that is not such a call gets an error of its own, also after a quota ended, which is
+  an answer.
 
 ### Fingerprints
 
@@ -2171,12 +3263,19 @@ the Python walker, which decodes those bytes, separates them.
 
 Only an exact flow gets a digest, under the rule of the claims
 (`claim::flow_doubt`). It is complete, from the exact overlap resolution,
-reliable and with every path followed. Any other flow prints
+reliable and with every path followed, except the code after an interrupt, a trap or a far jump
+or return. That code is not in the digest, so two functions that differ only there have the same
+one. Any other flow prints
 `0xADDRESS: partial: REASON` instead of a digest, and a refused shared quota
 prints `partial: not analyzed (work budget RESOURCE)` as its reason, with
 `ParentWork` and `ParentMemory` for the work and memory of the parent budget.
 Any other limit of the parent prints `partial: not analyzed (limit NAME)`. A digest
-therefore never depends on the budget, only whether there is one.
+therefore never depends on the budget, only whether there is one. A line on stderr counts the
+functions without a digest because of a quota or a limit, `flow quota`, `greedy overlap
+resolution` and `cache thrash` included, and names the first. The other reasons do not change
+the status. All but one come from the code, as a jump whose target is not known. `open path
+(OutsideSpan)` may come from the reach of the tool instead, when a path leaves the 256 KiB that a
+flow covers from its start, which no quota extends.
 
 With `--depth N`, a direct near call to a function in code without a name
 becomes `function DIGEST`, the fingerprint of the callee at depth `N - 1`,
@@ -2195,20 +3294,23 @@ within that depth, so the results are kept by `(f, d, chain ∩ R(f, d))`, with
 the positions of those ancestors, and the answer does not depend on the order
 of the queries. The evaluation uses an explicit stack. Its work grows with the
 distinct functions and keys reached, not with the paths, and the parent pays
-for the summaries, the reach sets and the memo, about 100 bytes per entry plus
-8 to 24 per address it keeps, and for each open frame, its stack entry and
+for the tables of the summaries, the reach sets and the memo by the bound of a
+hash table (see [Reading policy](#reading-policy)), for the addresses that their
+entries keep, and for each open frame, its stack entry and
 the tokens of its callees. The search of the name of each queried address, the
 read of its prologue and the check that it is data are charged by the number of
 names, of sections and of starts before they run. The scan of the chain for a
 recursion and the search of the ancestors in a reach set are charged by the
 length of the chain before they run. The summary of a function reads the calls
-that its flow keeps, so every function is decoded once, by the hashing pass.
+that its flow keeps, so only the hashing pass decodes its blocks again,
+once for each key. The name
+at the end of a line is paid for before any of the line is written.
 
 ### Local dataflow
 
 `dataflow::analyse` computes, for one flow already built, the value of each
 register at the entry of every block, and `Solution::state_before` the
-values before one instruction. No command uses it yet. A value is a constant,
+values before one instruction. `vcall` uses it. A value is a constant,
 the entry value of a register plus a delta (for ESP, a frame address), an
 incoming stack argument plus a delta, some value that one load or one call
 gave (`Origin`, which says whether it may be a frame address), a set of two
@@ -2217,7 +3319,7 @@ to four of those atoms, known bits, any value that is not a frame address
 head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
 its origin through arithmetic on the value or through use as a base or an
-index. The flags carry no such mark (the known limit below).
+index. The flags carry no such mark (the first condition of `PrivateFrame`, below).
 
 An instruction that gives the control to other code and goes on after it makes
 every register and position `TopF` and the escape on, since the decoder does
@@ -2226,7 +3328,9 @@ privileged ones, `bound`, `getsec`, `enclu`, `vmfunc` and the ones of VIA
 PadLock. The ones that the decoder gives as calls (`syscall`, `sysenter`,
 `vmcall`, `vmmcall`, `vmgexit`, `tdcall`, `vmlaunch`, `vmresume` and `vmrun`,
 the last three privileged) count as a call of an unknown target instead, so
-what they leave lists `AbiAssumed`.
+what they leave lists `AbiAssumed`. A write to a segment register other than
+CS has the same effect as the first ones, since no address says any longer
+which memory it reaches. The flow does not treat it so.
 
 What an instruction does also follows the manual where the decoder says less
 or one processor does more. `fxsave`, `xsave`, `xsavec`, `xsaveopt`,
@@ -2243,7 +3347,8 @@ bytes that the engine does not see.
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
 first fixed point without them and then solved with them, when there are
-any. A store through a frame address replaces the position it covers or
+any. An access that finds the frame only under `EbpHandler` names none. A
+store through a frame address replaces the position it covers or
 makes the positions it may reach unknown. When the address rests on a
 hypothesis, such as an EBP that a call keeps under `AbiBodyUnderAbi`, every
 other position takes that hypothesis, since the write lands elsewhere if it
@@ -2272,20 +3377,37 @@ also with `n` zero, since a callee that removes more reads bytes that no
 position covers.
 After an escape a store through an unknown pointer may reach any position,
 a load from memory and the result of a call may give a frame address, and a
-load through such a value keeps only its site. Before an escape a store
+load through such a value keeps only its site. A load through `fs:` is such a
+value too, before any escape, since the block of the thread holds the limits
+of the stack, the last exception record and its own address. Only a load that
+stays in the four bytes at `fs:[2Ch]`, the pointer to the thread variables,
+at an offset proven without a hypothesis, is as any other load from memory. A
+store through `fs:` at a proven offset below 1000h stays in that block and
+changes no position. Any other store through `fs:`, and every access through
+`gs:`, whose segment is flat on a 64-bit Windows, may reach any position.
+Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
 the incoming arguments under `NoAlias`. Positions left below ESP become unknown. Which ones those are
 rests on the hypotheses of ESP, and the value of a position that stays does
 not list them. If the real ESP is above it, only the system writes there on
 its own, for an exception or an asynchronous call, since the next `push` or
 `call` makes every position list the hypotheses of ESP. An exception handler
-starts with every register and position `TopF` and the escape on. The finally
-body of a try/finally keeps the frame pointer that its frame saved, under
-`EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
-H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
+starts with every register and position `TopF` and the escape on. Only EBP
+may be known there. The finally body, the except body, each `on` handler and
+the safecall body receive the word that the function pushed as its EBP when
+it opened the frame, under `EbpHandler`, when `CallEffects::handler_ebp` gives
+the evidence of `EbpHandler` and the block of the edge holds that `push ebp`.
+The hypothesis also covers that nothing changed the word on the stack, and
+that the function reaches `TryFinallyExit` with the EBP that the frame saved,
+since that routine runs the finally body with the EBP of its caller. A
+handler that serves more than one frame joins what each of them saved.
 
-One kind of copy lets the engine state a wrong value without a hypothesis
-that says so, and a command that shows its values repeats it. The engine
+A value kept in a position across a call, or across a write through a pointer
+that is not a frame address, lists `PrivateFrame`, printed `private-locals`.
+So does a register that the body of a callee gives back from its own frame. It
+has the two conditions below, about one value.
+
+The first is about how an address is copied. The engine
 follows a frame address through registers, memory and arithmetic. It does not
 follow one copied in parts through a state smaller than the address, such as
 the flags, the way that a branch went, or the status and control words of the
@@ -2299,10 +3421,23 @@ register keeps the locals that it changes, a load through it is called no
 frame address even where the local holds one, and storing the register or
 giving it to a callee does not make the frame escape.
 
+The second is about where a frame address can come from. Until the frame
+escapes, what the function receives, in EBP, in another register or in an
+argument, and what it loads from other memory than the block of the thread is
+no frame address. That is false when a caller passes an address below its own
+stack pointer, when an earlier call left the address of a local that was in
+the same place, and when a limit of the stack or the address of the block of
+the thread comes from a register or from memory. The engine then keeps a
+local that a write changes.
+
+A solution does not list what every one supposes, that a function is entered only at its start and
+where its flow shows, and that every normal `ret` goes to the instruction after the call. The answers
+of `vcall` name it `known-addresses` ([Callers](#callers)).
+
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
-the RTL) and `NoAlias`. The convention (`AbiAssumed`) also supposes that a
-callee leaves the stack arguments it does not remove as they were.
+the RTL), `NoAlias`, `EbpHandler` and `PrivateFrame`. The convention (`AbiAssumed`) also supposes
+that a callee leaves the stack arguments it does not remove as they were.
 `Solution::hypotheses` unites the sets over every point. A value made
 unknown keeps its hypotheses and takes those of the
 operands that made it so, so every transfer is monotone with the hypotheses
@@ -2312,26 +3447,39 @@ reached only after the instruction that opens its frame, so a call before it
 marks the handler too. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
-frames and jump tables, without frame orphans or traps, and whose final
-states agree on the stack pointer; a weak flow is `Degraded` with its cause,
-and a quota gives `Incomplete` with no state. The work is charged to the
+frames and jump tables, without frame orphans, traps or a jump or return to
+another code segment, and whose final states agree on the stack pointer and have no return that finds a known address
+other than the one that the function received (`ReturnsElsewhere`), nor a call that gives in a
+register other than EBP an address below ESP, where the routine called has the address of its return and may
+write over it (the same cause); a weak flow
+is `Degraded` with its cause,
+and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
+rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,
+and does not list it. One orphan does not stop the
+analysis that the value queries run, the `pop fs:[0]` of a class constructor
+that unlinks the frame of `ClassCreate`. The call that links it at the start of
+the constructor and the `pop` at its end are found in the form that the compilers give them
+(`abi/constructor.rs`), and the solution then supposes `constructor-frame`, that both are of
+one frame (`Solution::program`, `Supposition::ConstructorFrame`), so that every handler of the
+constructor is one that its code shows. That makes the function as sure as one whose
+flow has no orphan. The call of `ClassCreate` leaves ESP and
+every position unknown and turns the escape on, since the chain of frames has
+the address of the frame. The work is charged to the
 session before it runs and is bounded per analysis of a flow, both phases together, by
-`72 * instructions + 4096` units (64 per instruction until the 4B-2, which charged the
-searches, copies and rebuilds of the positions, proportional to their number, and
-recalibrated it), and the entry states, the positions and the
+`72 * instructions + 4096` units, and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
 `CfgResource::Dataflow`. Besides their current buffers the sets count the table
 that the last growth of their index left behind, which also covers the buffer
-that the last growth of their list left. The sets are compared with the ceiling
-only when the entry state of a successor changes. Sets made after the last such
-change are never compared, so a flow can end `exact` while holding more than its
-ceiling. Each operation pays its weight, and each search, walk,
+that the last growth of their list left. The states and the sets are compared with
+the ceiling after each visit of a block, also one that changes no successor, and
+after each change of an entry state. Each operation pays its weight, and each search, walk,
 copy or shift of the positions pays before it runs a bound on its work that the transfer computes in
 constant time, one unit per key or listed position, as does the copy of the entry state of a
 block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
 span, turn the search of a key into one read. The flow builds them at once for a span of at
 most 1024 offsets and, up to 4096, once the searches made without them cost what building
-them costs, and their bytes count toward the memory ceiling.
+them costs, and their bytes count toward the memory ceiling. So does the list of the
+offsets that the first phase finds, with the memory of its sort.
 `examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
 measures the steps, the work and the memory per instruction of every flow,
 counts per exact flow the points with an unknown ESP, the accesses through a
@@ -2347,16 +3495,97 @@ of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,
 `StateView::is_fact`).
 
+The flow does not show the handler of every frame. It may be exhaustive without one
+([States](#states)), and then what the dataflow says of the function may be false for an
+execution that comes back from that handler. The frames are these:
+
+- a frame that is linked without a write through `fs`;
+- one that is linked inside a recognized frame, where the write looks like its unlinking;
+- one whose handler is replaced after it is linked;
+- one that a called routine opens, unless the function unlinks it outside of the recognized
+  frames. In the code of the Microsoft compiler another called routine unlinks it.
+
+The value queries refuse a function that calls a routine that returns with an
+exception frame that it links, whatever the flow of the function says of it, since the
+handler of that frame may come back into the
+function by a path that its flow does not have (`DegradeCause::FrameLinkedByCall`). The
+Microsoft compiler links its frames so, and the RTL of Delphi does at the start of a
+program and of a library. The routine is a local callee of a direct call whose flow has
+frame orphans and that leaves on some way with more links than unlinks
+(`abi/linked_frame.rs`). A write through `fs` may link, unless it stays away from the head
+of the chain, the four bytes at 0, at a fixed address, or it puts back there a link that a
+frame saved. A link is put back as a whole dword, by a `pop` or by a `mov` of a constant or
+of a register. That register has what every way to the write has read from memory, or made
+a constant, and since then it has not been computed nor used as the address of a write, for
+a saved link is no address to write at. ESP and EBP are taken to hold addresses of the
+stack, and what is read at the head of the chain while a frame of the routine may be linked
+is that frame. The address is 0 as it is written or by a base register that holds zero, and
+with any other register it is not known. Each link put back takes out the frame linked
+last. A constant takes one out too, and after one that is written while a frame is linked,
+what is put back may link a frame again. A routine that links more than three frames at a
+time, or whose flow does not know where a finally body goes on, is taken to return linked.
+The call of `ClassCreate` that the frame of a constructor explains does not count. A flow
+that a quota or a limit of its own cut does not show that the routine links nothing, so it
+leaves the answer incomplete with that quota or limit. What no flow shows may link too. So a
+routine whose flow has an interrupt, a trap or a far jump or return is taken to return linked,
+and a direct call that does not go to code of the image, as one to its data, past its end or by a
+far pointer, refuses the function that makes it. A routine whose `ret` finds a known address
+other than the one of the call, as after `add dword [esp], 5`, goes to another place of the
+function, and is taken to return linked too. That is seen only in a routine that makes no call,
+leaves only by `ret` and has no instruction of unknown effects, as `in` or `enter`, and only when
+it writes a known address over the one of the call, or adds a constant of a byte to that whole
+dword or takes one from it. Even then it may go unseen, as after `pushad`, an `and esp` or a write
+through a copy of ESP. After any other change the `ret` is taken to go back to the call, as after
+an `adc`, a write of one byte of the address, a sum made in a loop, a write through an address
+that the routine received or one that the dataflow does not know.
+
+The body of a routine that calls one that may link proves nothing either, so who calls it
+takes the default. One that calls a routine that returns to another place is read as any other.
+For those callees, the flow is built only when a reading of the
+instructions of the routine does not show that every way out of it has unlinked the frames
+that it linked. The reading leaves the answer to the flow for a frame of the Delphi opening
+whose handler is not that of a `finally`, a link without that opening inside another frame,
+more than three frames linked at a time, what takes out the frame of an opening without the
+push of its closing, a link put back after a constant, a finally body whose `ret` goes
+where it did not see, an interrupt, a trap or a far jump or return, a jump through a table and
+more than 1,024 readings of instructions.
+It takes a frame for one of a `finally` when its handler stub jumps to
+`@System@@HandleFinally` and back to code before it. The reading is made once for each
+routine in a session and is charged to the parent budget, 32 units for each look for that
+routine included, not to the quotas of the session.
+
+The rule does not see the forms below, and in them an answer may be `Proven` and wrong:
+
+- a link past a jump that the flow of the routine does not follow, as `jmp eax` or a jump by a
+  table without a proven bound;
+- a routine that is imported or called through a register;
+- a link two calls below, or in a routine that the callee jumps to;
+- an address of the stack that is read from memory, which is taken for a saved link, as
+  after `push esp; pop eax`, `push esp; pop dword fs:[0]`, the head stored while a frame is
+  linked and loaded again, or a frame that the caller builds and whose address it passes on
+  the stack, unless the routine first writes the old link through the register that it then
+  links;
+- the same saved link put back twice;
+- writes and reads of the chain through the TEB (`fs:[18h]`);
+- a frame of a form that the flow holds, left linked at the return, as one that is built in
+  the form of a `finally` and returns from inside it;
+- a handler replaced after its frame is linked;
+- a `ret` to another place in a routine, or after a change, where that is not seen;
+- a frame that a routine links inside another of its own with a write of the form of that
+  frame's unlinking, as `mov ecx, esp; mov fs:[eax], ecx`.
+
 ### Value queries
 
 `Analysis::values` answers the value of a location before or after an
 instruction of a function, or after a call (`values::ValueQuery`). The
 location is a register, a part of one (`AL`, `AH`, `AX`), the dword at an
 offset from the entry stack pointer (`Stack`) or the dword at an offset from
-EBP (`Frame`). No command uses it yet. The answer is read only through
-`ValueAnswer::assert`, which gives the value of a `Proven` answer alone, and
-`ValueAnswer::hint`, which gives any value with its evidence. In this version
-only a `Proven` answer has a value.
+EBP (`Frame`). No command uses it. The answer is read only through
+`ValueAnswer::assert`, which gives the value of a `Proven` answer that supposes
+nothing about the program, `ValueAnswer::assert_under`, which gives it to who
+accepts what it supposes, and `ValueAnswer::hint`, which gives any value with
+its evidence and what both suppose. Only a `Proven` answer has
+a value.
 
 - `Proven` comes from an exact flow and an exact dataflow that reached the
   point. Its value is a constant, a number that lands at an address the
@@ -2375,8 +3604,14 @@ only a `Proven` answer has a value.
   the point is reached only if a call returns. For the calls crossed it
   names every kind of evidence the value rests on, never which calls they
   are, which the answer leaves out on purpose to keep its size.
-- `Degraded` gives the cause of a weak flow or of a stack conflict, without a
-  value.
+  An answer about a class constructor supposes `constructor-frame` (Local
+  dataflow), and no other supposes anything about the program.
+- `Degraded` gives the cause of a weak flow, of a stack conflict, of a return to a known
+  address that is not the one of the caller or of a routine that returns with a frame linked,
+  without a value. A constructor is `Degraded` in a session
+  that does not accept what it supposes (`Analysis::supposing`), and so is a point of one
+  that the dataflow does not reach, since that is said without a value to suppose anything
+  of.
 - `Incomplete` gives the quota that stopped the flow, the effect of one of its
   calls, the analysis or the query, without a value.
 - `NotAnalyzed` is a start where no flow begins, a point outside the
@@ -2431,19 +3666,15 @@ each call it names, and a part of a register the known bits of a set.
 A function that a quota
 refused is refused again with that quota by every later query of the session,
 without any work, so a repeated query repeats its refusals. A cumulative quota
-of the session (`SessionWork`, `ParentWork`, `ParentMemory`, `Redecode`), which
-never comes back once spent, ends the batches of the query after the one that
+([Call effects](#call-effects)) ends the batches of the query after the one that
 it refused, so the answers of its last function in later batches are replaced.
 The functions after it in that batch are still asked, and a refusal of one of
 them is not kept, as for the later batches, since its quota stays spent and
 the parent would pay for an entry per function. A later query is asked again,
-and a spent quota refuses its functions only as their work reaches it. The memory of the session comes back when a flow
-leaves, and the quotas of one flow (`FlowWork`, the ceiling of the dataflow)
-start again with the next flow, so they refuse the queries of their function
-alone. The effects keep the policy of their preparation (Call effects), with
-the same classes of quotas. A body refused by the memory or by a quota of its
-flow leaves the callers of that target alone `Incomplete`, and a cumulative
-quota that stops the preparation leaves the calls not prepared yet without an
+and a spent quota refuses its functions only as their work reaches it. The
+other quotas refuse the queries of their function alone. In the effects of the calls, a body
+that one of them refused leaves the callers of that target alone `Incomplete`, and a
+cumulative quota that stops the preparation leaves the calls not prepared yet without an
 effect, and their functions `Incomplete`.
 `Analysis::value_stats` and
 `Analysis::effect_stats` count the work of each phase and the reuse of flows,
@@ -2458,7 +3689,7 @@ frame position 8 and the stack position -4 before it, and with
 
 `Analysis::definitions` answers which instruction left the value of a register at a point of a
 function (`values::DefinitionQuery`), also where the value itself is unknown, such as one loaded
-through an address that may be in the frame. No command uses it yet. The answer
+through an address that may be in the frame. The answer
 (`dataflow::Definitions`) is one definition that reaches the point through every path, two to
 four of them, or `Unknown`. A definition (`DefSite`) is an instruction and the register that it
 wrote, the entry of the function or the entry of a handler, which are apart even where the
@@ -2466,17 +3697,19 @@ handler starts with an instruction that writes the same register.
 
 - A copy of 32 bits (`mov`, `xchg`) moves the definition with the value. Any other write defines
   the whole register, one of 8 or 16 bits, `cmovcc` and one that gives back the same value
-  included. An instruction that gives the control to other code defines every register.
+  included, except `and` and `or` of a register with itself, which only test it.
+  An instruction that gives the control to other code defines every register.
 - A call defines every register that its effect does not keep, EAX included, and a call to
   `TryFinallyExit` also EBX, ESI and EDI, which the finally body that it runs may write. The callee
   may not have written it, so the value may be the old one. That the routine gives a result is not
   in the answer. Who takes a type from it has to prove that from the signature or the body.
 - A register that a call keeps also keeps its definition, and the answer lists the hypothesis of
   that evidence (`AbiAssumed`, `AbiBodyUnderAbi` or `RtlMeasured`, none for a proof of the body
-  alone). `assert_under` gives the definitions only to who accepts every hypothesis listed. The
-  reach of the point (`Returns`) is listed apart. A proof by the code alone still supposes what an
-  exact flow does (`Flow::exhaustive`), and every answer is about the executions that start at the
-  entry of the function asked.
+  alone). `assert_under` gives the definitions only to who accepts every hypothesis listed and
+  what the answer supposes about the program, `constructor-frame` in a class constructor and
+  nothing elsewhere. The reach of the point (`Returns`) is listed apart. A proof by the code alone
+  still supposes what an exact flow does (`Flow::exhaustive`), and every answer is about the
+  executions that start at the entry of the function asked.
 - With a single definition the register holds what the last execution of that instruction left in
   this activation of the function, inside a loop too, so two registers with the same single
   definition at one point hold the same value there. With a few, the value is what some execution of one of them left, not always the
@@ -2491,8 +3724,34 @@ bits through one register other than ESP and EBP (`mov ecx, [eax]`), what define
 right before the load. A call through a table has the object there. Each answer is the one that a
 second query at the load would have, found in the same pass, without decoding the flow again.
 
+`Analysis::traces` follows the definitions further. For each function it lends to a `TraceReader` a
+list (`values::Trace`) with the registers asked and every definition that their answers can need.
+`vcall` reads the registers of its calls from it.
+Each definition has what its instruction did (`dataflow::Origin`), such as a load with the
+definitions of its base, a constant or a call with those of EAX and EDX. The reader says by its
+target which calls matter, so the arguments of the others are not followed and the engine knows no
+name. The list also has the tables that the function writes in the objects that it reads
+(`Trace::written`), which can deny a type (Objects of a function). The reader is not asked about the
+call that links the frame of a class constructor (Local dataflow),
+whose result is the object of the constructor (`Origin::Created`) as long as nothing before it reads
+the EAX that the constructor received or writes EAX or EDX, and only a zero in DL goes around it.
+The list is closed, a definition in it once whatever the paths to it, and one that is not
+followed says why. A load from a place of the frame that the dataflow lost ends the list there,
+unless the reader accepts what the pass over the frame rests on (`TraceReader::past`). Then the list
+goes on through the registers that were stored there (`Origin::Stored`). A session runs that pass at
+most twice for one function, under one ceiling, and keeps what it found. The first time answers the
+loads that the list came to and the second one all the others of the function. It starts again once,
+under the same ceiling, when a reader accepts `cleanup-bounds` after one that did not and the
+function has calls that clear.
+A function without a proof has its refusal and no list. The buffers are kept from
+one function to the next. Each block is read once more at most, and gone over once
+more when it loads from the frame. That work is linear in the blocks read and in the list, and is
+charged to the session and not to the ceiling of the pass. The pass over the frame has a ceiling
+of its own (Stack positions).
+
 The evidence is the one of a value query. A function whose flow is weak is `Degraded`, one that
-a quota stopped is `Incomplete`, and a point that the dataflow does not reach is `NotAnalyzed`.
+a quota stopped is `Incomplete`, and a point that the dataflow does not reach is `NotAnalyzed`, or
+`Degraded` in a class constructor. A list has the same evidence for each register asked.
 The pass is apart from the dataflow and runs only for the functions of a query of definitions,
 over the flow and the call effects of the kept solution. It gives nothing back to the states, to
 the proof of a body or to the effect of a call. A function without a kept solution is analysed
@@ -2510,6 +3769,52 @@ more the blocks that hold one of them, up to the last one. That work is linear, 
 the session and not to the ceiling, and a quota that stops it refuses the answers of the function
 with it.
 `Analysis::definition_stats` counts the functions, the refusals, the work and the visits.
+
+### Stack positions
+
+`dataflow::frame` is a pass of its own that says which operation last changed a stack position
+before a load of four bytes reads it, also after the frame escaped, where the dataflow forgets the
+position. The lists of `Analysis::traces` go on through it, for `vcall`. It gives no value, and
+nothing that it finds goes back to the dataflow.
+
+An answer has up to four definitions, or says that there are more. A definition is what the position
+had when the function took its space, with what the push that took it wrote there, an argument, the
+entry of a handler, a store of the four bytes with where they come from, or an operation that may
+have changed some of them. It also has where the value was before it went through the stack,
+followed from load to load.
+
+An answer lists the hypotheses of the dataflow that it rests on and four suppositions of
+`program::Supposition`, which the documentation there states in full.
+
+- `private-locals`, that nothing reaches a position of the frame, nor gives back or leaves in the
+  memory an address of it, except through an address that the function made and gave away in this
+  activation. That is so of a callee, and of what the function receives in a register or an
+  argument, EBP too, reads from the memory or from a position that it has not written, or takes from
+  a limit of the stack. The other case is an old address that happens to fall in the same place. The
+  same holds for the frame of a callee where it keeps the registers that it gives back, and is said
+  of the callee as a whole, so what a register that it never writes has rests on it too. A position
+  that a callee is seen to leave with another value has that value, and nothing is supposed of it.
+- `upward-blocks`, that a block given away starts at its address, grows up and does not get to the
+  saved EBP. Then an address that left does not reach the positions below it.
+- `stack-below-locals`, that while ESP is unknown the stack is below every position that the
+  function still reads.
+- `cleanup-bounds`, that each call in a `finally` of the function that goes on to its epilogue, to a
+  routine of the RTL that clears strings, interfaces and the like, takes whole variables. Then a
+  block given away does not get to a variable that is cleared above it, nor past the end of what is
+  cleared around its address. The routines are known by their names and the sizes by the records of
+  the types, so this is only for packages and other files with names.
+
+The address of a record of the function, which it
+reads back from `fs:[0]` for the link of the next record, is followed only by the RTL, and only
+whole.
+
+A function that writes a segment register has no answer. The work is charged to the session before
+it runs and is bounded per flow by 4,096 units per instruction plus 65,536
+(`dataflow::frame::local_ceiling`), apart from the other ceilings. All the questions of a query
+about one flow share it. The memory is reserved as temporary memory and released when the pass ends.
+A
+quota that stops a part of the pass makes the answers that need it `Incomplete`, with the values and
+the register definitions of the function as they are.
 
 ### Measurements
 
@@ -2535,13 +3840,6 @@ being so. `BPL_XREF_CFG_ALL_STARTS=1` uses every indexed start instead of the
 metadata starts, and `BPL_XREF_CFG_SESSION_WORK` raises the session quota for
 whole-image sweeps.
 
-On package B, 200 metadata flows took 10.1 ms, 328 KiB peak live
-memory and 2.9 MiB cumulative allocations. Package A took 3.4 ms,
-82 KiB peak and 0.9 MiB cumulative. All 400 flows were complete. Alternating over
-2 000 flows for five rounds with a 32-entry cache keeps retained memory between
-17 and 30 KiB at the end. These caps are initial values to be validated on wider
-corpora, not proven ceilings.
-
 The location probe prints the answers for a list of hexadecimal addresses, one
 session per chunk, counts the work of batches against single queries, and
 answers single queries in order in one session:
@@ -2553,21 +3851,12 @@ cargo run --release --example locate_probe -- session FILE ADDRESSES
 ```
 
 The cost of a location query is the construction of its candidate flows, not the
-re-decoding. On the Inno Setup 6.4.3 compiler DLL, with enlarged limits, 250
-random code addresses cost 11.3 M work units and 735 flow builds as one batch,
-against 21.6 M and 884 builds as single queries sharing one cache, with the same
-1 321 re-decoded instructions. Recovering handlers and jump tables raised these
-from 10.3 M and 14.1 M. With the default limits, single queries of 1 000
-addresses in one session answer `Budget` for 884 of them. In one session of
-single queries with the default limits, the parent memory refuses the answers
-after 729 of 1 009 addresses of Inno Setup 5.5.8 and 780 of 1 012 of ISCC 7.1.1,
-where the profile without structures answered all of them. A candidate start
-that falls in data inside the code section can cost millions of units by itself
-(one flow of that DLL costs 6.6 M), so a consumer that locates many addresses
-must split them over sessions, as for full sweeps. With every candidate flow
+re-decoding, so one batch usually costs less than single queries that share a
+cache. A candidate start that falls in data inside the code section can cost
+millions of units by itself, so a consumer that locates many addresses must
+split them over sessions, as for full sweeps. With every candidate flow
 already in the cache, a single query costs 64 work units per re-decoded
-instruction plus 66 to 160 units for the plan and the cache lookups (194 to
-2 690 units in all on the synthetic image of the tests). Its answer (144 bytes)
+instruction plus 66 to 160 units for the plan and the cache lookups. Its answer (144 bytes)
 belongs to the consumer and is charged to the parent each time, while its
 working memory (about 480 bytes) reuses the charge the session already paid. Each candidate flow also
 costs one unit per unresolved reference for its reliability and, before

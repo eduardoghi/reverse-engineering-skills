@@ -17,6 +17,7 @@ use crate::cfg::search_work;
 use crate::classes::{ClassId, ClassLink, ClassWorld};
 use crate::program::{ProgramSet, Supposition};
 use crate::rtti::{VmtLayout, section_work};
+use crate::sorting::sort_by_key;
 use crate::symbols::{ExportTarget, ImportTarget};
 use crate::{Budget, Result, Va};
 
@@ -104,9 +105,9 @@ impl Helpers {
             }
         }
         budget.sort(shown.len())?;
-        shown.sort_unstable();
+        sort_by_key(&mut shown, budget, |&item| item)?;
         budget.sort(together.len())?;
-        together.sort_unstable();
+        sort_by_key(&mut together, budget, |&item| item)?;
         let mut helpers = Self {
             known: Vec::new(),
             shown,

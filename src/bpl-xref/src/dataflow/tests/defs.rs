@@ -6,14 +6,14 @@ use super::super::defs::{
     self, Asked, DEFINITIONS, DefSite, Defined, Definitions, Effect, FUNCTION, definition_ceiling,
 };
 use super::super::domain::{
-    EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, Part, ShiftOp, Value,
+    EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, ShiftOp, Value,
 };
 use super::super::effects::{CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::points::Located;
 use super::super::solve::{Meter, Program, Unmetered, VisitOrder, xorshift};
 use super::super::state::SPENT;
-use super::super::transfer::{self, BinOp, Mem, NO_REG, Op, Src, UnOp, View};
+use super::super::transfer::{self, BinOp, Mem, NO_REG, Op, Segment, Src, UnOp, View};
 use super::interpreter::build;
 use super::lattice::layouts;
 use super::transfers::{apply, callees, op_on, state_on};
@@ -140,6 +140,11 @@ fn a_call_defines_every_register_that_it_does_not_keep() {
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
+        left: crate::dataflow::Left::NOTHING,
+        writes_nothing: false,
+        moves_stack: false,
+        gives_eax: crate::dataflow::GivesBack::Unknown,
     };
     let none = (None, HypothesisSet::EMPTY);
     let kept = |reg, preservation: Preservation| (Some(reg), preservation.hypotheses());
@@ -219,7 +224,7 @@ fn register_op(random: &mut u64) -> Op {
             scale: 1,
             size: 4,
             bit: NO_REG,
-            segment: false,
+            segment: Segment::Flat,
             prefixed: false,
             disp: 8,
         }),
@@ -344,7 +349,7 @@ fn the_pass_moves_a_definition_only_where_the_transfer_moves_the_value() {
             scale: 1,
             size: 4,
             bit: NO_REG,
-            segment: false,
+            segment: Segment::Flat,
             prefixed: false,
             disp: 0,
         },
@@ -848,4 +853,47 @@ fn the_ceiling_of_the_pass_saturates() {
         1000 * DEFINITION_WORK_PER_INSTRUCTION + DEFINITION_WORK_PER_FLOW
     );
     assert_eq!(definition_ceiling(u64::MAX), u64::MAX);
+}
+
+/// Where the dataflow says what gave the value, what was stored has to come from there.
+#[test]
+fn what_was_stored_has_to_be_what_the_dataflow_names() {
+    use crate::dataflow::defs::agrees;
+    let origin = |site| {
+        let kind = Kind::Origin {
+            site,
+            kind: OriginKind::Load,
+            frame: false,
+        };
+        Value::new(kind, HypothesisSet::EMPTY)
+    };
+    let stored = |sites: &[u64]| {
+        let sites: Vec<_> = sites
+            .iter()
+            .map(|&site| DefSite::Operation(Va(0x40_0000 + site), EAX))
+            .collect();
+        Definitions::of(&sites)
+    };
+    let entry = Definitions::One(DefSite::Entry(EAX));
+    let number = Value::new(Kind::Const(5), HypothesisSet::EMPTY);
+    let two = [origin(1), origin(2)];
+    for (atoms, from, nil, agree) in [
+        (&two[..1], stored(&[1]), false, Some(true)),
+        (&two[..1], stored(&[1]), true, Some(false)),
+        (&two[..1], stored(&[2]), false, Some(false)),
+        (&two[..1], stored(&[1, 2]), false, Some(false)),
+        (&two[..1], entry, false, Some(false)),
+        (&two, stored(&[1, 2]), false, Some(true)),
+        (&two, stored(&[2]), false, Some(true)),
+        (&two, stored(&[2, 3]), false, Some(false)),
+        (
+            &[Value::any(false, HypothesisSet::EMPTY)],
+            entry,
+            true,
+            None,
+        ),
+        (&[two[0], number], stored(&[3]), false, None),
+    ] {
+        assert_eq!(agrees(atoms, 0x40_0000, from, nil), agree, "{atoms:?}");
+    }
 }

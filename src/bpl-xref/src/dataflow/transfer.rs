@@ -11,21 +11,30 @@
 //! - A load from a stack position of the keys gives the value of the
 //!   position. A load through an address that may be in the frame without
 //!   being a known position gives `TopF`, or `Origin(site, Load, true)` when
-//!   the address is one `Origin` plus a displacement. A load from elsewhere,
-//!   `fs:` and `gs:` included, gives `Origin(site, Load, escaped)`. Both
-//!   origins have the hypotheses of the address and of the escape bit. A read
-//!   of a register outside the general registers (XMM, MMX, x87, segment,
-//!   control) gives `TopF`.
+//!   the address is one `Origin` plus a displacement. A load from elsewhere
+//!   gives `Origin(site, Load, escaped)`. Both origins have the hypotheses of
+//!   the address and of the escape bit. A read of a register outside the
+//!   general registers (XMM, MMX, x87, segment, control) gives `TopF`.
 //! - A write to a known position replaces it when it covers it, and makes it
 //!   unknown when it overlaps it. A write through an address that may be in
 //!   the frame without being known, or whose extent is not fixed (a repeated
 //!   string instruction, a bit instruction with its offset in a register),
 //!   makes every position unknown. A write through an address that is not in
 //!   the frame changes no local position while the escape is off, keeps the
-//!   incoming arguments under H-NOALIAS, and makes every position unknown
-//!   once the escape is on. `fs:` and `gs:` never
-//!   touch the stack. A possible frame address written anywhere but a known
-//!   local position turns the escape on.
+//!   incoming arguments under `NoAlias`, and makes every position unknown
+//!   once the escape is on. A possible frame address written anywhere but a
+//!   known local position turns the escape on.
+//! - The block of the thread, which `fs:` addresses, gives the limits of the
+//!   stack, the last exception record and its own address, so a load from it
+//!   gives `Origin(site, Load, true)`. Only the pointer to the thread
+//!   variables, at a proven offset, is as a load from elsewhere. A write at a
+//!   proven offset inside the block changes no position, and any other one is
+//!   a write through an unknown address.
+//! - An access through `gs:` is one through an unknown address, since its
+//!   segment is flat on a 64-bit Windows.
+//! - A write to a segment register makes every register and position unknown
+//!   and turns the escape on, since no address says any longer which memory it
+//!   reaches.
 //! - A push of a segment register into 32 bits gives `TopF`, since current
 //!   processors write only the low 16 and the rest is what the stack held.
 //! - When ESP rises from `Entry(ESP, a)` to `Entry(ESP, b)`, the positions in
@@ -47,11 +56,15 @@ use super::domain::{
 };
 use super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::left;
 use super::state::{Keys, State, overwritten, search_work, spend};
 use crate::locate::Exhaustion;
+use crate::semantics::ops;
 pub(crate) use crate::semantics::ops::{
-    BinOp, Mem, NO_REG, NO_SUMMARY, Op, Src, UNKNOWN_BASE, UnOp, View, lower, memory_operands,
+    Also, BinOp, MEMORY_OPERANDS, Mem, NO_REG, NO_SUMMARY, Op, Segment, Src, UNKNOWN_BASE, UnOp,
+    View, memory_operands,
 };
+use crate::x86::Instruction;
 
 /// What a transfer reads besides the state.
 pub(crate) struct Cx<'a> {
@@ -207,18 +220,84 @@ pub(crate) enum Place {
     AnyFrame,
     /// Not in the frame.
     Other,
-    /// `fs:` or `gs:`.
-    Segment,
+    /// In the block of the thread, at an offset from its start when it is known.
+    Thread(Option<u32>),
 }
 
-/// Where `mem` points in `state`, with the hypotheses of its address.
-pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisSet) {
-    if mem.segment {
-        return (Place::Segment, HypothesisSet::EMPTY);
+/// The bytes of the block of the thread that a write through `fs:` may change
+/// without reaching the stack.
+const THREAD_BLOCK: u32 = 0x1000;
+
+/// The offset in the block of the thread of the pointer to the thread variables.
+const THREAD_VARIABLES: u32 = 0x2c;
+
+/// The micro-operation of `instruction` for the values. A write to a segment
+/// register is one that does not list its changes. The flow, which follows no
+/// address, reads [`ops::lower`].
+pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) -> Op {
+    if instruction.access.write_segments.0 != 0 {
+        return Op::Generic {
+            reads: 0,
+            writes: 0,
+            partial: 0,
+            conditional: 0,
+            untracked: true,
+            also: Also::ReadsFlag,
+            incomplete: true,
+            adds: 0,
+            load: None,
+            store: None,
+        };
     }
-    if mem.base == UNKNOWN_BASE {
-        return (Place::AnyFrame, HypothesisSet::EMPTY);
+    ops::lower(instruction, summary)
+}
+
+/// Where `op` writes in memory, by the registers before it. One that may write anywhere gives
+/// [`Mem::UNKNOWN`].
+pub(crate) fn stored(op: &Op) -> Option<Mem> {
+    match *op {
+        Op::Generic {
+            incomplete: true, ..
+        }
+        | Op::Call { .. } => Some(Mem::UNKNOWN),
+        Op::Store { mem, .. } | Op::XchgMem { mem, .. } => Some(mem),
+        Op::Generic { store, .. } => store,
+        // The address is taken with ESP already moved.
+        Op::Pop { store, delta, .. } => store.map(|mem| match mem.base {
+            ESP => Mem {
+                disp: mem.disp.wrapping_add_signed(delta),
+                ..mem
+            },
+            _ => mem,
+        }),
+        Op::Push { delta, .. } | Op::PushAll { delta } => {
+            Some(Mem::stack(delta, delta.unsigned_abs() as u8))
+        }
+        _ => None,
     }
+}
+
+/// Whether `mem` is a known place of the frame of the function, below ESP at its entry, by the
+/// code alone. The return address and the arguments are of the caller.
+pub(crate) fn is_own(state: &State, mem: Mem, sets: &Sets) -> bool {
+    let size = i64::from(mem.size);
+    matches!(place(state, mem, sets), (Place::Frame(at), HypothesisSet::EMPTY)
+        if size != 0 && i64::from(at) + size <= 0)
+}
+
+/// The address of `mem` in `state` with its hypotheses, when it is of the flat segment and no bit
+/// offset moves it.
+pub(crate) fn address(state: &State, mem: Mem, sets: &Sets) -> Option<(Kind, HypothesisSet)> {
+    if mem.base == UNKNOWN_BASE || mem.segment != Segment::Flat || mem.bit != NO_REG {
+        return None;
+    }
+    let (sum, hypotheses, _) = sum(state, mem, sets);
+    Some((sum, hypotheses))
+}
+
+/// The sum of the registers and of the displacement of `mem`, with the hypotheses of all of its
+/// registers, and the one of the bit offset.
+fn sum(state: &State, mem: Mem, sets: &Sets) -> (Kind, HypothesisSet, Value) {
     let operand = |reg: u8| match reg {
         NO_REG => Value::constant(0),
         reg => state.reg(reg),
@@ -239,7 +318,24 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
         .hypotheses()
         .union(index.hypotheses())
         .union(bit.hypotheses());
+    (sum, hypotheses, bit)
+}
+
+/// Where `mem` points in `state`, with the hypotheses of its address.
+pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisSet) {
+    if mem.base == UNKNOWN_BASE || mem.segment == Segment::Gs {
+        let place = match mem.segment {
+            Segment::Fs => Place::Thread(None),
+            Segment::Flat | Segment::Gs => Place::AnyFrame,
+        };
+        return (place, HypothesisSet::EMPTY);
+    }
+    let (sum, hypotheses, bit) = sum(state, mem, sets);
     let place = match sum {
+        Kind::Const(offset) if mem.segment == Segment::Fs && mem.bit == NO_REG => {
+            Place::Thread(Some(offset))
+        }
+        _ if mem.segment == Segment::Fs => Place::Thread(None),
         // The bit offset moves the access to an offset the analysis does not
         // know, as an index that may be a frame address does.
         kind if mem.bit != NO_REG && (domain::is_frame(kind) || bit.may_be_frame()) => {
@@ -255,7 +351,8 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
 /// Whether the address of `mem` is one `Origin` that may be a frame address, plus a
 /// displacement, without an index or a bit offset in a register.
 fn origin_base(state: &State, mem: Mem) -> bool {
-    mem.index == NO_REG
+    mem.segment == Segment::Flat
+        && mem.index == NO_REG
         && mem.bit == NO_REG
         && usize::from(mem.base) < GPRS
         && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. })
@@ -263,9 +360,22 @@ fn origin_base(state: &State, mem: Mem) -> bool {
 
 /// The value that `mem` holds in `state`, loaded by the instruction at
 /// `site`.
-fn load(state: &State, mem: Mem, site: u32, cx: &mut Cx<'_>) -> Result<Value, Exhaustion> {
+pub(crate) fn load(
+    state: &State,
+    mem: Mem,
+    site: u32,
+    cx: &mut Cx<'_>,
+) -> Result<Value, Exhaustion> {
     let sets = cx.arena.sets();
     let (place, hypotheses) = place(state, mem, sets);
+    let origin = |frame| {
+        let kind = Kind::Origin {
+            site,
+            kind: OriginKind::Load,
+            frame,
+        };
+        Value::new(kind, hypotheses.union(state.memory))
+    };
     Ok(match place {
         Place::Frame(offset) => {
             let part = match mem.size {
@@ -297,14 +407,7 @@ fn load(state: &State, mem: Mem, site: u32, cx: &mut Cx<'_>) -> Result<Value, Ex
         // whose load is this one at most, and above it only `TopF`, so naming
         // the load keeps the transfer monotone. A known position is below
         // `TopF` and not below an `Origin`, so no other base may do this.
-        Place::AnyFrame if origin_base(state, mem) => Value::new(
-            Kind::Origin {
-                site,
-                kind: OriginKind::Load,
-                frame: true,
-            },
-            hypotheses.union(state.memory),
-        ),
+        Place::AnyFrame if origin_base(state, mem) => origin(true),
         // Any position, or a value the memory holds while the escape is off.
         Place::AnyFrame => {
             (cx.pay)(below_work(cx.keys, cx.ranks, 0))?;
@@ -314,15 +417,30 @@ fn load(state: &State, mem: Mem, site: u32, cx: &mut Cx<'_>) -> Result<Value, Ex
         }
         // While the escape is off the value is not a frame address, if the
         // hypotheses of the memory hold.
-        Place::Other | Place::Segment => Value::new(
-            Kind::Origin {
-                site,
-                kind: OriginKind::Load,
-                frame: state.escaped,
-            },
-            hypotheses.union(state.memory),
-        ),
+        Place::Other => origin(state.escaped),
+        Place::Thread(offset) => {
+            let variables = hypotheses.is_empty() && thread_variables(offset, mem.size);
+            origin(state.escaped || !variables)
+        }
     })
+}
+
+/// Whether the `size` bytes at `offset` of the block of the thread are of the pointer to the thread
+/// variables, the only field of the block that is known to hold no way to the stack.
+pub(super) fn thread_variables(offset: Option<u32>, size: u8) -> bool {
+    offset.is_some_and(|offset| within(offset, size, THREAD_VARIABLES, 4))
+}
+
+/// Whether the `size` bytes at `offset` from the start of the block of the thread stay in it.
+pub(super) fn thread_block(offset: Option<u32>, size: u8) -> bool {
+    offset.is_some_and(|offset| within(offset, size, 0, THREAD_BLOCK))
+}
+
+/// Whether the `size` bytes at `offset`, zero when they are not known, are in the `length` bytes
+/// from `start` on.
+fn within(offset: u32, size: u8, start: u32, length: u32) -> bool {
+    let last = offset.checked_add(u32::from(size));
+    size != 0 && offset >= start && last.is_some_and(|last| last <= start + length)
 }
 
 /// Writes `new` to `mem`. A strong write replaces a position it covers, a
@@ -346,7 +464,13 @@ fn store(
         state.memory = state.memory.union(new.hypotheses()).union(hypotheses);
     };
     match place {
-        Place::Segment => untracked(state),
+        Place::Thread(offset) if thread_block(offset, mem.size) => {
+            // The write may reach any position when the offset is not the one it seems.
+            if !hypotheses.is_empty() {
+                state.assume_all(keys, hypotheses, hypotheses, &mut cx.pay)?;
+            }
+            untracked(state);
+        }
         Place::Frame(offset) if mem.size != 0 => {
             let size = i32::from(mem.size);
             // The write reaches the keys in `(offset - 4, offset + size)`.
@@ -395,7 +519,7 @@ fn store(
         // The incoming arguments list `NoAlias` as when a pointer outside
         // the frame cannot reach them, so the result only rises with the
         // state.
-        Place::Frame(_) | Place::AnyFrame => {
+        Place::Frame(_) | Place::AnyFrame | Place::Thread(_) => {
             smash(state, new, hypotheses, cx)?;
             untracked(state);
         }
@@ -405,7 +529,9 @@ fn store(
                 smash(state, new, hypotheses, cx)?;
             } else {
                 // No position changes unless the hypotheses that say so fail.
-                state.assume_all(keys, hypotheses, alias, &mut cx.pay)?;
+                let kept = hypotheses.with(Hypothesis::PrivateFrame);
+                let alias = alias.with(Hypothesis::PrivateFrame);
+                state.assume_all(keys, kept, alias, &mut cx.pay)?;
             }
             untracked(state);
         }
@@ -414,7 +540,8 @@ fn store(
 }
 
 /// Every position unknown after `new` was written at an unknown place, the
-/// incoming arguments under H-NOALIAS too.
+/// incoming arguments under `NoAlias` too. All of them list `PrivateFrame`, as
+/// when the write cannot reach them, so the result only rises with the state.
 fn smash(
     state: &mut State,
     new: Value,
@@ -423,6 +550,7 @@ fn smash(
 ) -> Result<(), Exhaustion> {
     let keys = cx.keys;
     let sets = cx.arena.sets();
+    let hypotheses = hypotheses.with(Hypothesis::PrivateFrame);
     let alias = hypotheses.with(Hypothesis::NoAlias);
     (cx.pay)(below_work(keys, cx.ranks, 0))?;
     let split = below(keys, cx.ranks, 0);
@@ -430,7 +558,12 @@ fn smash(
 }
 
 /// The value that `src` reads, zero-extended for a partial register.
-fn read(state: &State, src: Src, site: u32, cx: &mut Cx<'_>) -> Result<Value, Exhaustion> {
+pub(super) fn read(
+    state: &State,
+    src: Src,
+    site: u32,
+    cx: &mut Cx<'_>,
+) -> Result<Value, Exhaustion> {
     match src {
         Src::Reg(view) => Ok(read_view(state, view, cx)),
         Src::Imm(value) => Ok(Value::constant(value)),
@@ -491,7 +624,9 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) -> Result<(), Ex
             partial,
             conditional,
             untracked,
+            also: _,
             incomplete,
+            adds,
             load: loaded,
             store: stored,
         } => {
@@ -515,9 +650,17 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) -> Result<(), Ex
                 hypotheses = hypotheses.union(loaded.hypotheses());
                 frame |= loaded.may_be_frame();
             }
-            let new = Value::any(frame, hypotheses);
+            // of what it adds to, only the return address is followed
+            let moved = match loaded.map(Value::kind) {
+                Some(from @ Kind::Arg { offset: 0, .. }) if adds != 0 => {
+                    Some(domain::add(from, Kind::Const(i32::from(adds) as u32)))
+                }
+                _ => None,
+            };
+            let any = Value::any(frame, hypotheses);
+            let new = moved.map_or(any, |kind| Value::new(kind, hypotheses));
             if let Some(mem) = stored {
-                store(state, mem, new, false, cx)?;
+                store(state, mem, new, moved.is_some(), cx)?;
             }
             let before = state.regs;
             for reg in 0..GPRS as u8 {
@@ -858,14 +1001,14 @@ fn shift(
 /// it, any of the incoming arguments. Only a callee that removes some bytes
 /// bounds by the convention what it reads. One that removes none, or an
 /// unknown amount, may also read every position above ESP, the incoming
-/// arguments included, since the caller removes its arguments. Under H-ABI
+/// arguments included, since the caller removes its arguments. Under `AbiAssumed`
 /// it reads there only what the function wrote, and a frame address that
 /// the function wrote where no position follows it already made the frame
 /// escape, so there the bytes no position covers do not count. When what
 /// it receives may hold a frame address, the callee may keep it, return it
 /// or store it, so the escape turns on, every position becomes unknown, the
 /// results are `Origin(site, CallResult, true)` and the other destroyed
-/// registers `TopF`. Otherwise, under H-ABI, the results are
+/// registers `TopF`. Otherwise, under `AbiAssumed`, the results are
 /// `Origin(site, CallResult, false)` and the other destroyed registers `Top`,
 /// and the positions above the arguments keep their values. A destroyed
 /// register may also hold its old value, since the callee may write it on
@@ -879,6 +1022,12 @@ fn shift(
 /// A callee that works in the frame of its caller
 /// (`CallSummary::caller_frame`) receives the frame address in EBP, against
 /// the convention, so it counts as one that receives it in an argument.
+///
+/// A callee that leaves an exception frame in the stack of its caller
+/// (`StackDelta::LinksFrame`) removes an unknown amount and keeps the address
+/// of that frame, whatever it receives. So the escape turns on and every
+/// position becomes unknown, while the registers follow what it receives, as
+/// after any other callee.
 pub(crate) fn call(
     state: &mut State,
     summary: &CallSummary,
@@ -897,8 +1046,8 @@ pub(crate) fn call(
     // pointer.
     let end = offset.map(|at| match summary.stack {
         StackDelta::CalleePops(bytes) => at.saturating_add(i32::from(bytes)),
-        StackDelta::Unknown if at < 0 => 0,
-        StackDelta::Unknown => i32::MAX,
+        StackDelta::Unknown | StackDelta::LinksFrame if at < 0 => 0,
+        StackDelta::Unknown | StackDelta::LinksFrame => i32::MAX,
     });
     // What the callee receives, and the hypotheses that say it holds no
     // frame address.
@@ -922,7 +1071,7 @@ pub(crate) fn call(
     // dwords that no position covers.
     let count = match summary.stack {
         StackDelta::CalleePops(_) => summary.stack_hypotheses,
-        StackDelta::Unknown => HypothesisSet::EMPTY,
+        StackDelta::Unknown | StackDelta::LinksFrame => HypothesisSet::EMPTY,
     };
     let mut received = state.memory.union(esp.hypotheses()).union(count);
     for reg in [EAX, ECX, EDX] {
@@ -946,6 +1095,7 @@ pub(crate) fn call(
     let abi = received.with(Hypothesis::AbiAssumed);
     let destroyed = (summary.clobbers.0 | summary.result.0) as u8;
     let results = summary.result.0 as u8;
+    let written = left::written(state, summary, keys, cx.pay)?;
     let before = state.regs;
     for reg in (0..GPRS as u8).filter(|&reg| reg != ESP) {
         let kept = summary
@@ -953,7 +1103,10 @@ pub(crate) fn call(
             .iter()
             .filter(|(preserved, _)| *preserved == reg)
             .fold(None, |set: Option<HypothesisSet>, (_, preservation)| {
-                Some(set.unwrap_or_default().union(preservation.hypotheses()))
+                Some(
+                    set.unwrap_or_default()
+                        .union(summary.keeping(*preservation)),
+                )
             });
         state.regs[usize::from(reg)] = match kept {
             Some(hypotheses) if destroyed & (1 << reg) == 0 => {
@@ -978,15 +1131,16 @@ pub(crate) fn call(
             domain::add(esp.kind(), Kind::Const(u32::from(bytes))),
             esp.hypotheses().union(summary.stack_hypotheses),
         ),
-        StackDelta::Unknown => Value::top_f(HypothesisSet::EMPTY),
+        StackDelta::Unknown | StackDelta::LinksFrame => Value::top_f(HypothesisSet::EMPTY),
     };
     let reaches_args = match end {
         Some(end) => end > 0,
         None => esp.may_be_frame(),
     };
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
+    let stack = stack.with(Hypothesis::PrivateFrame);
     let alias = stack.with(Hypothesis::NoAlias);
-    if given {
+    if given || summary.stack == StackDelta::LinksFrame {
         state.forget_paid(keys, stack, alias, &mut cx.pay)?;
         state.escaped = true;
         state.memory = state.memory.union(abi);
@@ -1005,6 +1159,31 @@ pub(crate) fn call(
         state.forget_paid(keys, stack, alias, &mut cx.pay)?;
         state.escaped |= reaches_args;
         state.memory = state.memory.union(abi);
+    }
+    if written.anywhere {
+        state.forget_paid(keys, stack, alias, &mut cx.pay)?;
+    }
+    // The arguments that the callee removes are pruned with the rest below ESP.
+    for one in written.writes.into_iter().flatten() {
+        let (from, to) = (
+            one.at.saturating_sub(3),
+            one.at.saturating_add(i32::from(one.size)),
+        );
+        let near = below(from)..below(to);
+        (cx.pay)(work(from) + work(to))?;
+        let sets = cx.arena.sets();
+        let new = one
+            .value
+            .map_or(Value::top(HypothesisSet::EMPTY), Value::constant);
+        // As the store of the caller itself in `store`.
+        let rests = written.hypotheses;
+        state.rewrite(keys, near, &mut cx.pay, |index, old| {
+            if keys[index] == one.at {
+                new.assuming(rests)
+            } else {
+                overwritten(old, new, rests, sets)
+            }
+        })?;
     }
     // The values after a call that may not return hold for the executions
     // where it returns, so only the reach of the point depends on it.

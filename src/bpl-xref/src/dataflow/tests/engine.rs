@@ -2,14 +2,14 @@
 //! result, the facts at a point, and the quotas.
 
 use super::super::*;
-use crate::cfg::{BuildKind, CfgLimits, FlowLease, FlowOptions, search_work};
+use crate::cfg::{BuildKind, CallKind, CallRef, CfgLimits, FlowLease, FlowOptions, search_work};
 use crate::test_alloc;
 use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable};
 
 // The CFG accounting tests load the same images.
 #[allow(clippy::duplicate_mod)]
 #[path = "../../../tests/support/exception_images.rs"]
-mod exception_images;
+pub(super) mod exception_images;
 #[allow(clippy::duplicate_mod)]
 #[path = "../../../tests/support/table_images.rs"]
 mod table_images;
@@ -19,7 +19,7 @@ use table_images as tab;
 
 const BASE: u64 = 0x40_0000;
 
-fn options(tables: bool, exceptions: bool) -> FlowOptions {
+pub(super) fn options(tables: bool, exceptions: bool) -> FlowOptions {
     FlowOptions {
         include_jump_tables: tables,
         include_exceptions: exceptions,
@@ -27,7 +27,7 @@ fn options(tables: bool, exceptions: bool) -> FlowOptions {
     }
 }
 
-const FULL: DataflowOptions = DataflowOptions {
+pub(super) const FULL: DataflowOptions = DataflowOptions {
     diagnostics: false,
     order: VisitOrder::ReversePostorder,
 };
@@ -37,7 +37,7 @@ const DIAGNOSTICS: DataflowOptions = DataflowOptions {
     order: VisitOrder::ReversePostorder,
 };
 
-fn text(code: &[(u32, &[u8])]) -> Vec<u8> {
+pub(super) fn text(code: &[(u32, &[u8])]) -> Vec<u8> {
     let mut text = tab::Text::new();
     for &(rva, bytes) in code {
         text.at(rva, bytes);
@@ -53,7 +53,7 @@ fn rel32(from: u32, opcode: &[u8], target: u32) -> Vec<u8> {
 }
 
 /// A frame, an address in it, a call and the epilogue.
-fn framed() -> Vec<u8> {
+pub(super) fn framed() -> Vec<u8> {
     text(&[
         (0x1000, &[0x55]),             // push ebp
         (0x1001, &[0x89, 0xe5]),       // mov ebp, esp
@@ -83,7 +83,7 @@ fn shifting_loop(count: u32) -> Vec<u8> {
 /// Writes [`MAX_KEYS`] stack positions, one per dword below and above the entry stack
 /// pointer, so the list holds every key, then makes the frame escape and writes through an
 /// unknown pointer, which rewrites every position, and writes some positions again.
-fn every_position() -> Vec<u8> {
+pub(super) fn every_position() -> Vec<u8> {
     let mut code = vec![0x40]; // inc eax
     for index in 0..MAX_KEYS as i32 {
         code.extend_from_slice(&[0x89, 0x84, 0x24]); // mov [esp+disp32], eax
@@ -131,7 +131,7 @@ fn branches() -> Vec<u8> {
     text(&[(0x1000, &code)])
 }
 
-fn finally() -> Vec<u8> {
+pub(super) fn finally() -> Vec<u8> {
     let mut code = exc::Code::new(exc::Mode::Signature);
     let layout = exc::finally(&mut code, exc::TEXT_RVA, exc::Terminal::Ret, exc::nop);
     code.at(layout.cont, &[0xc3]);
@@ -139,8 +139,8 @@ fn finally() -> Vec<u8> {
 }
 
 /// One image with its indexes.
-struct Setup<'a> {
-    view: PeView<'a>,
+pub(super) struct Setup<'a> {
+    pub(super) view: PeView<'a>,
     index: CodeIndex<'a>,
     imports: ImportTable<'a>,
 }
@@ -171,7 +171,7 @@ fn build(setup: &Setup<'_>, budget: &mut CfgBudget<'_>, options: FlowOptions) ->
         .unwrap()
 }
 
-fn large() -> CfgLimits {
+pub(super) fn large() -> CfgLimits {
     CfgLimits {
         session_work: 1 << 40,
         flow_work: 1 << 40,
@@ -182,7 +182,7 @@ fn large() -> CfgLimits {
 
 /// Runs `check` on the flow of `data` at 0x1000, built with `options` in a
 /// session of its own, and analysed in a second session with `limits`.
-fn with_flow<R>(
+pub(super) fn with_flow<R>(
     data: &[u8],
     options: FlowOptions,
     limits: CfgLimits,
@@ -301,8 +301,10 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
                 ret.reg(ESP),
                 value(Kind::Entry { reg: ESP, delta: 0 }, &assumed)
             );
-            // `pop ebp` loads through ESP, so the value lists what ESP lists.
-            assert_eq!(ret.reg(EBP), value(Kind::TopF, &assumed));
+            // `pop ebp` loads through ESP, so the value lists what ESP lists,
+            // and what the position does since the call.
+            let popped = [&assumed[..], &[Hypothesis::PrivateFrame]].concat();
+            assert_eq!(ret.reg(EBP), value(Kind::TopF, &popped));
             assert_eq!(solution.metrics().stack, StackCheck::default());
             // The values inside the only block list the convention, which
             // no block entry shows.
@@ -312,7 +314,7 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
             assert!(solution.entry_view(flow.blocks.len()).is_none());
             assert_eq!(
                 solution.hypotheses(),
-                HypothesisSet::of(Hypothesis::AbiAssumed)
+                HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::PrivateFrame)
             );
             assert!(solution.is_exact());
             // An address inside an instruction or outside the flow has no state.
@@ -405,7 +407,8 @@ fn a_join_of_two_stack_depths_is_a_conflict() {
         (0x1004, &[0x50]),       // push eax
         (0x1005, &[0xc3]),
     ]);
-    let unbalanced = text(&[(0x1000, &[0x50, 0xc3])]);
+    // push [ecx]; ret
+    let unbalanced = text(&[(0x1000, &[0xff, 0x31, 0xc3])]);
     for (data, joins, returns) in [(join, 1, 0), (unbalanced, 0, 1)] {
         with_flow(
             &data,
@@ -715,6 +718,7 @@ fn the_memory_of_the_definitions_is_reserved_first() {
                     &setup.view,
                     flow,
                     &mut points,
+                    None,
                     &mut stats,
                 );
                 let report = test_alloc::stop();
@@ -755,6 +759,7 @@ fn the_ceiling_of_the_definitions_stops_only_the_pass() {
                         &setup.view,
                         flow,
                         &mut every_register(flow),
+                        None,
                         &mut stats,
                     )
                     .unwrap();
@@ -948,7 +953,7 @@ fn no_combination_turns_doubt_into_a_fact() {
                                 DataflowResult::Exact(solution) => {
                                     seen[0] += 1;
                                     assert_eq!(evidence, FlowEvidence::Exact);
-                                    assert!(!solution.metrics().stack.conflict());
+                                    assert_eq!(solution.metrics().stack.conflict(), None);
                                 }
                                 DataflowResult::Degraded { cause, diagnostic } => {
                                     seen[1] += 1;
@@ -959,7 +964,11 @@ fn no_combination_turns_doubt_into_a_fact() {
                                             assert_eq!(*cause, flow_cause)
                                         }
                                         FlowEvidence::Exact => {
-                                            assert_eq!(*cause, DegradeCause::StackConflict)
+                                            assert!(matches!(
+                                                cause,
+                                                DegradeCause::StackConflict
+                                                    | DegradeCause::ReturnsElsewhere
+                                            ))
                                         }
                                         FlowEvidence::Incomplete(_) => panic!("{result:?}"),
                                     }
@@ -1059,4 +1068,202 @@ fn the_audit_is_charged_and_stops_on_a_quota() {
             });
         }
     }
+}
+
+/// A query that decoded the flow asks the pass about its program. It pays only for the pass, all
+/// of its questions share one ceiling, and what it finds is what the pass finds by itself.
+#[test]
+fn the_locals_of_a_decoded_program_pay_only_for_the_pass() {
+    use super::super::defs::Applied;
+    use super::super::frame::cleanup::Managing;
+    use super::super::frame::events::Noting;
+    use super::super::frame::{Decoded, LocalBuffers, LocalRead, LocalStats, local_ceiling};
+    let mut parts = 0;
+    for data in [framed(), finally(), small_blocks(30)] {
+        with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+                let solution = exact(&result);
+                let applied = Applied { flow, solution };
+                let mut meter = FlowMeter {
+                    budget: &mut *budget,
+                    ceiling: u64::MAX,
+                    spent: 0,
+                    memory: u64::MAX,
+                };
+                let mut noting = Noting {
+                    notes: Vec::new(),
+                    other: &mut Unobserved,
+                };
+                let blocks = flow.blocks.iter();
+                let ops: u64 = blocks.map(|block| u64::from(block.instruction_count)).sum();
+                let program =
+                    program(&mut meter, &setup.view, flow, &applied, ops, &mut noting).ok();
+                let program = program.expect("decoded");
+                let decoded = Decoded {
+                    flow,
+                    program: &program,
+                    notes: &noting.notes,
+                    managing: Managing::NOTHING,
+                    base: BASE,
+                };
+                let asked: Vec<u32> = (0..ops as u32).collect();
+                let mut found = vec![LocalRead::Unreached; asked.len()];
+                let (mut spent, mut stats) = (0, LocalStats::default());
+                let redecoded = budget.redecode_work();
+                test_alloc::start_following_budget();
+                let run = solution
+                    .locals_in(budget, &decoded, &asked, &mut found, &mut spent, &mut stats);
+                let report = test_alloc::stop();
+                assert_eq!(run.unwrap(), Ok(None));
+                assert!(report.events > 0 && report.worst_excess <= 0, "{report:?}");
+                assert_eq!(budget.redecode_work(), redecoded);
+                assert_eq!(budget.temp_bytes(), 0);
+                assert!(
+                    spent > 0 && stats.work == spent && stats.bytes > 0,
+                    "{stats:?}"
+                );
+
+                // The pass that decodes for itself finds the same.
+                let mut vas: Vec<Va> = program.sites.iter().map(|&site| at(site.into())).collect();
+                vas.dedup();
+                let mut points = LocalBuffers {
+                    located: vec![points::Located::Absent; vas.len()],
+                    found: vec![None; vas.len()],
+                    vas,
+                };
+                let mut alone = LocalStats::default();
+                test_alloc::start_following_budget();
+                let run = solution.locals_at(
+                    budget,
+                    &setup.view,
+                    flow,
+                    Managing::NOTHING,
+                    &mut points,
+                    &mut alone,
+                );
+                let report = test_alloc::stop();
+                assert_eq!(run.unwrap(), Ok(None));
+                assert!(report.worst_excess <= 0, "{report:?}");
+                let own: Vec<LocalRead> = points.found.into_iter().flatten().collect();
+                assert_eq!(own, found);
+                assert_eq!(alone.work, spent);
+                assert!(budget.redecode_work() > redecoded);
+
+                // The second question goes on from the work of the first.
+                let first = spent;
+                let run = solution
+                    .locals_in(budget, &decoded, &asked, &mut found, &mut spent, &mut stats);
+                assert_eq!(run.unwrap(), Ok(None));
+                assert_eq!((spent, stats.work), (2 * first, 2 * first));
+                let whole = found.clone();
+                spent = local_ceiling(ops) - 1;
+                let run = solution
+                    .locals_in(budget, &decoded, &asked, &mut found, &mut spent, &mut stats);
+                let stop = Exhaustion::Cfg(CfgResource::Dataflow);
+                assert_eq!(run.unwrap(), Err(stop));
+                assert!(spent < local_ceiling(ops));
+
+                // Wherever the ceiling ends, the pass says it, and so does what it stopped.
+                for left in (0..=first).step_by(1 + first as usize / 500) {
+                    let mut spent = local_ceiling(ops) - left;
+                    let run = solution
+                        .locals_in(budget, &decoded, &asked, &mut found, &mut spent, &mut stats);
+                    let Ok(part) = run.unwrap() else { continue };
+                    let cut = |found: &LocalRead| match found {
+                        LocalRead::Stopped(_) => true,
+                        LocalRead::Found(local) => local.leaves.is_err(),
+                        _ => false,
+                    };
+                    let some = found.iter().any(cut);
+                    assert!(part == some.then_some(stop), "{left} of {first}");
+                    let pairs = found.iter().zip(&whole);
+                    assert!(pairs.clone().all(|(now, whole)| now == whole || cut(now)));
+                    parts += u32::from(some);
+                }
+
+                // A program of another solution is not read.
+                let short = Decoded {
+                    notes: &noting.notes[1..],
+                    ..decoded
+                };
+                let run =
+                    solution.locals_in(budget, &short, &asked, &mut found, &mut 0, &mut stats);
+                assert!(run.is_err());
+            },
+        );
+    }
+    assert!(parts > 0);
+}
+
+/// The word that such a call pushed is still there, whatever the code at its target does with the
+/// stack before its `ret`.
+#[test]
+fn nothing_comes_back_from_a_call_to_the_next_instruction() {
+    let called = |target_rva| {
+        let call = CallRef {
+            site_rva: 0x1000,
+            target_rva,
+            target_known: true,
+            runs_finally: false,
+            kind: CallKind::Local,
+        };
+        let effect = CallSummary {
+            stack: StackDelta::CalleePops(0),
+            stack_hypotheses: HypothesisSet::of(Hypothesis::AbiAssumed),
+            ..effects::UNKNOWN_CALL
+        };
+        let effect = effect.at(&call);
+        (effect.stack, effect.stack_hypotheses)
+    };
+    let nothing = (StackDelta::Unknown, HypothesisSet::EMPTY);
+    assert_eq!(called(0x1005), nothing);
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    assert_eq!(called(0x1006), (StackDelta::CalleePops(0), assumed));
+}
+
+/// A callee that gives EBX, ESI and EDI back from a frame that it supposes private, by each kind of
+/// evidence.
+struct FromItsFrame;
+
+impl CallEffects for FromItsFrame {
+    fn effect(&self, call: &CallRef) -> CallSummary {
+        let proof = HypothesisSet::of(Hypothesis::PrivateFrame);
+        CallSummary {
+            proof,
+            ..Measured.effect(call)
+        }
+    }
+}
+
+/// What the measured table or the convention says of a register does not come from the body.
+#[test]
+fn a_register_that_a_body_gives_back_lists_what_the_body_rests_on() {
+    with_flow(
+        &framed(),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let result = analyse(budget, &setup.view, flow, &FromItsFrame, FULL).unwrap();
+            let pop = exact(&result)
+                .state_before(budget, &setup.view, flow, at(0x100f))
+                .unwrap();
+            let kept: [(_, &[Hypothesis]); 3] = [
+                (EBX, &[Hypothesis::RtlMeasured]),
+                (ESI, &[Hypothesis::PrivateFrame]),
+                (
+                    EDI,
+                    &[Hypothesis::AbiBodyUnderAbi, Hypothesis::PrivateFrame],
+                ),
+            ];
+            for (reg, listed) in kept {
+                let expected = value(Kind::Entry { reg, delta: 0 }, listed);
+                assert_eq!(pop.reg(reg), expected);
+            }
+        },
+    );
 }
