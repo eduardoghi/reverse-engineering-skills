@@ -674,7 +674,7 @@ refused in the same way, and new files are written. Files are replaced on:
   replaced file are lost, as `chattr` flags are elsewhere
 - NFS that shows both the ACL and the `user.*` attributes of the file, which takes version 4.2
 - APFS and HFS+ on macOS, unless the volume ignores ownership (`noowners`), as an external disk can, since it then
-  doesn't show the owner that the disk has for a file
+  doesn't show the owner that the disk has for a file. The reading of that sign from the system has never run on a Mac
 
 So they aren't on a share (`cifs`, `smbfs`), an NTFS volume, a drive of Windows in WSL, any mount of FUSE, such as
 `sshfs` or `fuse-overlayfs`, NFS before 4.2, nor in a folder of the host in a virtual machine or container when it
