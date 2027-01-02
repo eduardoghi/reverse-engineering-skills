@@ -2,7 +2,7 @@
 
 Everywhere, what it starts is checked against bin/. On Windows its behavior is checked too when there is a built
 program, which is the one of ENTRY_EXE, the copies of a release in bin/ or the one of src/native/build.py. Stubs stand
-for the tools and for bash, so nothing of a tool runs.
+for the tools and for bash, so nothing of a tool runs. A copy of Python stands for the executable of a tool in Rust.
 """
 
 import importlib.util
@@ -28,8 +28,11 @@ STARTS = tomllib.loads((ROOT / "src" / "entry" / "Cargo.toml").read_text(encodin
 TOOLS = ["bpl-xref", "go-inspect", "hsp-unpack", "inno-unpack", "java-decompile", "kismet-trace", "nsis-script",
          "pe-emu", "ue-locres", "ue-save"]
 # The first lines that the program knows, and the tools of bin/ that don't run on Windows.
-SHEBANGS = (b"#!/usr/bin/env python3", b"#!/usr/bin/env bash")
+SHEBANGS = (b"#!/usr/bin/env python3", b"#!/usr/bin/env bash", b"#!/bin/sh")
 LINUX_ONLY = {"pe-stacks"}
+# The launcher of a tool in Rust, and what the last line of one has to be.
+EXAMPLE = ROOT / "tests" / "fixtures" / "native" / "example" / "bin" / "example-tool"
+LAUNCH = r'launch {name} (rust|python|rust-or-python) "\$\{{{variable}_BACKEND-\}}" "\$@"'
 
 
 class Bin(unittest.TestCase):
@@ -40,7 +43,11 @@ class Bin(unittest.TestCase):
         self.assertEqual(STARTS, TOOLS)
         for name in STARTS:
             with self.subTest(name):
-                self.assertIn((BIN / name).read_bytes().split(b"\n")[0].rstrip(), SHEBANGS)
+                lines = (BIN / name).read_bytes().rstrip().split(b"\n")
+                self.assertIn(lines[0].rstrip(), SHEBANGS)
+                if lines[0].rstrip() == b"#!/bin/sh":
+                    launch = LAUNCH.format(name=name, variable=name.upper().replace("-", "_"))
+                    self.assertRegex(lines[-1].rstrip().decode("ascii"), rf"\A{launch}\Z")
 
     def test_the_copies_of_a_release_are_one_program(self):
         found = [name for name in TOOLS if (BIN / f"{name}.exe").is_file()]
@@ -100,6 +107,8 @@ def as_a_runtime_of_bash():
 if ready := os.environ.get("STUB_SLEEP"):
     import signal, subprocess
     signal.signal(signal.SIGBREAK, lambda *_: sys.exit(5))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(6))
+    kernel.SetConsoleCtrlHandler(None, False)  # a run can inherit that Ctrl+C is ignored
     started, refused = [left_running(as_a_runtime_of_bash())], 0
     try:
         started.append(left_running(subprocess.CREATE_BREAKAWAY_FROM_JOB))
@@ -128,6 +137,15 @@ if text := os.environ.get("STUB_STDERR"):
     sys.stderr.buffer.write(bytes.fromhex(text))
     sys.stderr.buffer.flush()
 kernel.ExitProcess(ctypes.c_uint(int(os.environ.get("STUB_STATUS", "7"))))
+'''
+    # Ctrl+C can't be sent to a group of processes, so a process joins the console of the program and sends it there.
+    CTRL_C = '''
+import ctypes, sys
+kernel = ctypes.WinDLL("kernel32")
+kernel.FreeConsole()
+attached = kernel.AttachConsole(int(sys.argv[1]))
+kernel.SetConsoleCtrlHandler(None, True)
+sys.exit(not (attached and kernel.GenerateConsoleCtrlEvent(0, 0)))
 '''
     # Characters that a shell reads, quotes, backslashes, blanks, what is outside of ASCII and names such as the ones
     # that a Delphi package exports.
@@ -195,7 +213,9 @@ kernel.ExitProcess(ctypes.c_uint(int(os.environ.get("STUB_STATUS", "7"))))
         return '"' + argument + "\\" * (len(argument) - len(argument.rstrip("\\"))) + '"'
 
 
-    class Windows(unittest.TestCase):
+    class Program(unittest.TestCase):
+        """What the tests of the program share."""
+
         @classmethod
         def setUpClass(cls):
             cls.directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -203,10 +223,6 @@ kernel.ExitProcess(ctypes.c_uint(int(os.environ.get("STUB_STATUS", "7"))))
             cls.root = Path(cls.directory.name).resolve()
             cls.system = Path(os.environ["SystemRoot"]) / "System32"
             cls.python = Path(sys.executable)
-            cls.bash = bash(cls.root / "fake git")
-            cls.bin = cls.root / "check out" / "bin"
-            cls.program = tool(cls.bin, "ue-save")
-            cls.script = cls.bin / "ue-save"
 
         def environment(self, path=None, **variables):
             # Names in any case, because the ones of os.environ are in capitals and a block keeps the first one.
@@ -237,6 +253,51 @@ kernel.ExitProcess(ctypes.c_uint(int(os.environ.get("STUB_STATUS", "7"))))
         def program_of(self, done, report=None):
             self.assertEqual(done.returncode, 7, (done.stdout, done.stderr, report))
             return self.answers(done, 1)[0]["program"]
+
+        def opened(self, identifier):
+            """A handle to wait for a process, which is ended at the end of the test if it is still running."""
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.OpenProcess.restype = ctypes.c_void_p
+            kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            handle = kernel.OpenProcess(0x00100001, False, identifier)  # to wait for it and to end it
+            self.assertTrue(handle)
+            self.addCleanup(kernel.CloseHandle, handle)
+            self.addCleanup(kernel.TerminateProcess, handle, 1)
+            return lambda milliseconds: kernel.WaitForSingleObject(handle, milliseconds) == 0
+
+        def started(self, command=None, **options):
+            """The program with a tool that waits, the identifiers of the tool and of what it started, and the
+            error that Windows gave to its request to start a process outside of the job."""
+            ready = self.root / "ready"
+            ready.unlink(missing_ok=True)
+            process = subprocess.Popen(command or [str(self.program)], env=self.environment(STUB_SLEEP=str(ready)),
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, **options)
+            self.addCleanup(process.kill)
+            deadline = time.monotonic() + 60
+            while not ready.exists():
+                self.assertIsNone(process.poll())
+                self.assertLess(time.monotonic(), deadline, "the tool did not start")
+                time.sleep(0.05)
+            refused, *identifiers = [int(number) for number in ready.read_text().split()]
+            return process, identifiers, refused
+
+        def console(self):
+            """An event of a console reaches its processes, so a run without one has to make it."""
+            kernel = ctypes.WinDLL("kernel32")
+            if not kernel.GetConsoleCP() and kernel.AllocConsole():
+                self.addCleanup(kernel.FreeConsole)
+
+
+    class Windows(Program):
+        @classmethod
+        def setUpClass(cls):
+            super().setUpClass()
+            cls.bash = bash(cls.root / "fake git")
+            cls.bin = cls.root / "check out" / "bin"
+            cls.program = tool(cls.bin, "ue-save")
+            cls.script = cls.bin / "ue-save"
 
         def assert_ran(self, done, program, report=None):
             ran = self.program_of(done, report)
@@ -525,7 +586,7 @@ kernel.ExitProcess(ctypes.c_uint(int(os.environ.get("STUB_STATUS", "7"))))
             done = self.run_line(f'"{bare / "ue-save.exe"}" a')
             self.assertEqual((done.returncode, done.stdout), (127, b""))
             self.assertIn(b"ue-save: can't read", done.stderr)
-            program = tool(self.root / "other interpreter", "ue-save", "#!/bin/sh")
+            program = tool(self.root / "other interpreter", "ue-save", "#!/bin/dash")
             done = self.run_line(f'"{program}" a')
             self.assertEqual((done.returncode, done.stdout), (126, b""))
             self.assertIn(b"names no known interpreter", done.stderr)
@@ -585,35 +646,6 @@ kernel.ExitProcess(ctypes.c_uint(int(os.environ.get("STUB_STATUS", "7"))))
                     self.assertEqual(done.returncode, 7)
                     self.assertEqual(json.loads(report.read_text())["args"], ["a"])
 
-        def opened(self, identifier):
-            """A handle to wait for a process, which is ended at the end of the test if it is still running."""
-            kernel = ctypes.WinDLL("kernel32")
-            kernel.OpenProcess.restype = ctypes.c_void_p
-            kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-            handle = kernel.OpenProcess(0x00100001, False, identifier)  # to wait for it and to end it
-            self.assertTrue(handle)
-            self.addCleanup(kernel.CloseHandle, handle)
-            self.addCleanup(kernel.TerminateProcess, handle, 1)
-            return lambda milliseconds: kernel.WaitForSingleObject(handle, milliseconds) == 0
-
-        def started(self, **options):
-            """The program with a tool that waits, the identifiers of the tool and of what it started, and the
-            error that Windows gave to its request to start a process outside of the job."""
-            ready = self.root / "ready"
-            ready.unlink(missing_ok=True)
-            process = subprocess.Popen([str(self.program)], env=self.environment(STUB_SLEEP=str(ready)),
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, **options)
-            self.addCleanup(process.kill)
-            deadline = time.monotonic() + 60
-            while not ready.exists():
-                self.assertIsNone(process.poll())
-                self.assertLess(time.monotonic(), deadline, "the tool did not start")
-                time.sleep(0.05)
-            refused, *identifiers = [int(number) for number in ready.read_text().split()]
-            return process, identifiers, refused
-
         def test_ending_the_program_ends_the_tool(self):
             process, identifiers, refused = self.started()
             ended = [self.opened(identifier) for identifier in identifiers]
@@ -630,11 +662,289 @@ kernel.ExitProcess(ctypes.c_uint(int(os.environ.get("STUB_STATUS", "7"))))
             self.assertFalse(ended(3_000), "what the tool started ended with it")
 
         def test_ctrl_break_gives_the_status_of_the_tool(self):
-            # The event reaches the processes of a console, which a run without one has to make.
-            kernel = ctypes.WinDLL("kernel32")
-            if not kernel.GetConsoleCP() and kernel.AllocConsole():
-                self.addCleanup(kernel.FreeConsole)
+            self.console()
             process, _, _ = self.started(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+            self.assertEqual(process.wait(60), 5)
+
+
+    # A name with a hyphen, which is not one in the name of its variable.
+    RUST = "inno-unpack"
+    ASKED = "INNO_UNPACK_BACKEND"
+
+
+    class Rust(Program):
+        """A tool in Rust, whose script in bin/ is a shell launcher. A copy of Python is its executable, and gets
+        the stub as its first argument."""
+
+        @classmethod
+        def setUpClass(cls):
+            super().setUpClass()
+            cls.plugin = cls.root / "a 100% plug\u00e7\u00e3o & (x)"
+            cls.bin = cls.plugin / "bin"
+            cls.bin.mkdir(parents=True)
+            cls.program = cls.bin / f"{RUST}.exe"
+            shutil.copyfile(PROGRAM, cls.program)
+            cls.script = cls.bin / RUST
+            cls.script.write_bytes(cls.launcher("rust-or-python"))
+            cls.native = cls.bin / "native" / "windows-amd64"
+            cls.executable = interpreter(cls.native, f"{RUST}.exe")
+            # Beside a python.exe that isn't in a folder of its own, Python says that the prefix is unexpected.
+            (cls.native / "pyvenv.cfg").rename(cls.bin / "native" / "pyvenv.cfg")
+            cls.release = cls.bin / "native" / "release.json"
+            cls.stub = cls.root / "stub.py"
+            cls.reference = cls.plugin / "src" / RUST / "reference" / RUST
+            cls.reference.parent.mkdir(parents=True)
+            for path in (cls.stub, cls.reference):
+                path.write_text(STUB, encoding="utf-8", newline="\n")
+
+        @staticmethod
+        def launcher(default, name=None):
+            name = name or RUST
+            text = EXAMPLE.read_bytes().replace(b"\r\n", b"\n")
+            text = text.replace(b"launch example-tool rust ", f"launch example-tool {default} ".encode())
+            text = text.replace(b"EXAMPLE_TOOL", name.upper().replace("-", "_").encode())
+            return text.replace(b"example-tool", name.encode())
+
+        def environment(self, path=None, **variables):
+            env = super().environment(path, **variables)
+            if ASKED not in variables:
+                env.pop(ASKED, None)
+            return env
+
+        def write(self, path, content):
+            """A file, or None for none, until the test ends."""
+            before = path.read_bytes() if path.is_file() else None
+
+            def restore():
+                if path.is_dir():
+                    path.rmdir()
+                if before is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(before)
+
+            self.addCleanup(restore)
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+
+        def temporary(self):
+            directory = tempfile.TemporaryDirectory(dir=self.root)
+            self.addCleanup(directory.cleanup)
+            return directory.name
+
+        def run_entry(self, text="a", **options):
+            return self.run_line(f'"{self.program}" "{self.stub}" {text}', **options)
+
+        def ran(self, done, program, script, stderr=b""):
+            """Check which program and which script ran, and what was said."""
+            self.assertEqual((done.returncode, done.stderr), (7, stderr))
+            answer = self.answers(done, 1)[0]
+            self.assertTrue(os.path.samefile(answer["program"], program), answer)
+            self.assertTrue(os.path.samefile(answer["script"], script), answer)
+            self.assertTrue(answer["nod"])
+            return answer
+
+        def ran_native(self, done, **expected):
+            return self.ran(done, self.executable, self.stub, **expected)
+
+        def ran_python(self, done, **expected):
+            return self.ran(done, self.python, self.reference, **expected)
+
+        def refused(self, done, why, status=127):
+            self.assertEqual((done.returncode, done.stdout), (status, b""), done.stderr)
+            self.assertIn(why.encode(), done.stderr)
+            self.assertEqual(done.stderr.count(b"\n"), 1, done.stderr)
+
+        def test_the_executable_gets_the_arguments_as_written(self):
+            texts = [*LINES, subprocess.list2cmdline(ARGUMENTS), subprocess.list2cmdline(["@ $ % & ^ !", "", "a b"]), ""]
+            for text in texts:
+                with self.subTest(text=text[:60]):
+                    entry = self.run_entry(text)
+                    direct = self.run_line(f'"{self.executable}" "{self.stub}" {text}')
+                    answer, expected = self.ran_native(entry), self.answers(direct, 1)[0]
+                    self.assertEqual(answer["args"], expected["args"])
+                    self.assertEqual(self.tail(answer, self.stub), text)
+
+        def test_the_status_and_the_streams_are_the_ones_of_the_executable(self):
+            data = bytes(range(256)) * 512 + b"\x1a\r\n\x1a"
+            written = b"warning \xc3\xa9\r\nsecond line\n\x00end"
+            for status in (0, 1, 2, 141, 255, 0xC000013A, 0xC0000005, 0xFFFFFFFF):
+                with self.subTest(status=status):
+                    variables = {"STUB_STATUS": str(status), "STUB_STDERR": written.hex(), "STUB_STDIN": "1"}
+                    entry = self.run_entry(data=data, **variables)
+                    direct = self.run_line(f'"{self.executable}" "{self.stub}" a', data=data,
+                                           NoDefaultCurrentDirectoryInExePath="1", **variables)
+                    self.assertEqual((entry.returncode & 0xFFFFFFFF, entry.stderr), (status, written))
+                    self.assertEqual(entry.stdout, direct.stdout)
+                    self.assertEqual(self.answers(entry, 1)[0]["stdin"][0], len(data))
+
+        def test_the_backend_is_the_one_asked_for_or_the_default(self):
+            self.ran_native(self.run_entry(**{ASKED: ""}))
+            self.ran_native(self.run_entry(**{ASKED: "rust"}))
+            answer = self.ran_python(self.run_entry("q&mark \"\"", **{ASKED: "python"}))
+            self.assertEqual(self.tail(answer, self.reference), f'"{self.stub}" q&mark ""')
+            for default in ("rust", "python", "rust-or-python"):
+                with self.subTest(default):
+                    self.write(self.script, self.launcher(default))
+                    ran = self.ran_python if default == "python" else self.ran_native
+                    ran(self.run_entry())
+                    self.ran_native(self.run_entry(**{ASKED: "rust"}))
+                    self.ran_python(self.run_entry(**{ASKED: "python"}))
+            for asked in ("wine", "Rust", "rust-or-python"):
+                with self.subTest(asked):
+                    self.refused(self.run_entry(**{ASKED: asked}),
+                                 f"{RUST}: the backend is '{asked}', and has to be rust or python\n")
+
+        def test_only_the_launcher_of_the_tool_is_taken(self):
+            good = self.launcher("rust")
+            others = {"of another tool": self.launcher("rust", "ue-save"),
+                      "unknown default": self.launcher("wine"),
+                      "a line after it": good + b"exit 0\n",
+                      "another script": b"#!/bin/sh\necho planted\n"}
+            for name, text in others.items():
+                with self.subTest(name):
+                    self.write(self.script, text)
+                    for asked in ("", "python"):
+                        self.refused(self.run_entry(**{ASKED: asked}), f"isn't a launcher of {RUST}", 126)
+            self.write(self.script, good.replace(b"\n", b"\r\n"))
+            self.ran_native(self.run_entry())
+
+        def test_any_capitals_in_the_name(self):
+            done = self.run_line(f'"{self.bin / (RUST.upper() + ".EXE")}" "{self.stub}" a')
+            self.ran_native(done)
+
+        def test_a_damaged_installation_does_not_change_version(self):
+            self.write(self.release, b"{}\n")
+            temporary = self.temporary()
+            self.ran_native(self.run_entry(TEMP=temporary))
+            expected = (f"{RUST}: the executable for Windows is missing or damaged. Install the plugin again. "
+                        f"To run the Python version, set {ASKED}=python\n")
+
+            def check():
+                self.refused(self.run_entry(TEMP=temporary), expected)
+                self.refused(self.run_entry(TEMP=temporary, **{ASKED: "rust"}), expected)
+                self.ran_python(self.run_entry(TEMP=temporary, **{ASKED: "python"}))
+
+            damaged = {"gone": None, "empty": b"", "a newline": b"\n", "a script": b"#!/bin/sh\n",
+                       "zeros": bytes(4096), "one letter": b"M"}
+            for default in ("rust-or-python", "rust"):
+                self.write(self.script, self.launcher(default))
+                for name, content in damaged.items():
+                    with self.subTest(name, default=default):
+                        self.write(self.executable, content)
+                        check()
+                with self.subTest("a directory", default=default):
+                    self.write(self.executable, None)
+                    self.executable.mkdir()
+                    check()
+                    self.executable.rmdir()
+            # Nothing was remembered, so no call was silent about it.
+            self.assertEqual(os.listdir(temporary), [])
+
+        def test_what_windows_cannot_start_is_an_error_and_never_python(self):
+            for release in (None, b"{}\n"):
+                with self.subTest(release=release):
+                    self.write(self.release, release)
+                    self.write(self.executable, b"MZ")
+                    self.refused(self.run_entry(), f"{RUST}: can't run ", 126)
+                    self.ran_python(self.run_entry(**{ASKED: "python"}))
+
+        def test_a_copy_that_is_not_a_release_says_it_once(self):
+            self.write(self.executable, None)
+            temporary, build = self.temporary(), self.plugin / "src" / "native" / "build.py"
+            missing = f"{RUST}: there is no working executable for Windows"
+            how = f'. To build it, which needs Rust, run: python "{build}" {RUST}'
+            said = f"{missing}, so the Python version runs. This is said once{how}\n".encode()
+            self.ran_python(self.run_entry(TEMP=temporary), stderr=said)
+            self.ran_python(self.run_entry(TEMP=temporary))
+            self.assertEqual(os.listdir(temporary), [f"{RUST}-python"])
+            self.refused(self.run_entry(TEMP=temporary, **{ASKED: "rust"}),
+                         f"{missing}{how}. To run the Python version, set {ASKED}=python\n")
+            # Nothing can remember it here, and a relative TEMP would lead into the current directory.
+            again = f"{missing}, so the Python version runs{how}\n".encode()
+            cwd = Path(self.temporary())
+            (cwd / "relative").mkdir()
+            for place in (str(cwd / "absent"), "relative", "."):
+                with self.subTest(place):
+                    for _ in range(2):
+                        self.ran_python(self.run_entry(TEMP=place, cwd=cwd), stderr=again)
+            self.assertEqual([path.name for path in cwd.rglob("*")], ["relative"])
+
+        def test_a_tool_for_other_systems_has_no_damaged_executable(self):
+            self.write(self.release, b"{}\n")
+            self.write(self.executable, None)
+            self.write(self.plugin / "src" / RUST / "Cargo.toml", b'[package.metadata.native]\nsystems = ["linux"]\n')
+            missing = f"{RUST}: this tool is only for Linux and has no executable for Windows"
+            said = f"{missing}, so the Python version runs. This is said once\n".encode()
+            self.ran_python(self.run_entry(TEMP=self.temporary()), stderr=said)
+            self.refused(self.run_entry(**{ASKED: "rust"}),
+                         f"{missing}. To run the Python version, set {ASKED}=python\n")
+
+        def test_what_is_missing_for_python_is_said(self):
+            self.write(self.executable, None)
+            nowhere = [self.system]
+            self.refused(self.run_entry(path=nowhere), f"{RUST}: there is no working executable for Windows, and "
+                         "python.exe is not on PATH to run the Python version\n")
+            self.refused(self.run_entry(path=nowhere, **{ASKED: "python"}), f"{RUST}: python.exe is not on PATH\n")
+            self.write(self.reference, None)
+            self.refused(self.run_entry(**{ASKED: "python"}), f"{RUST}: the Python version is not in this copy\n")
+            done = self.run_entry(**{ASKED: "rust"})
+            self.refused(done, "there is no working executable for Windows")
+            self.assertNotIn(ASKED.encode(), done.stderr)
+
+        def test_a_clone_compares_the_executable_with_the_source(self):
+            (self.plugin / ".git").mkdir()
+            self.addCleanup((self.plugin / ".git").rmdir)
+            seen = Path(self.temporary()) / "seen"
+            self.write(self.plugin / "src" / "native" / "build.py",
+                       b"import json, os, sys\n"
+                       b"json.dump([sys.argv[1:], sys.flags.isolated, sys.flags.no_site], open(os.environ['STUB_SEEN'], 'w'))\n"
+                       b"print('said by the check')\n"
+                       b"sys.exit(int(os.environ['STUB_CHECK']))\n")
+            done = self.run_entry(STUB_SEEN=str(seen), STUB_CHECK="0")
+            self.ran_native(done, stderr=b"said by the check\r\n")
+            self.assertEqual(json.loads(seen.read_text()), [["--check", "--target", "windows-amd64", RUST], 1, 1])
+            done = self.run_entry(STUB_SEEN=str(seen), STUB_CHECK="1")
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (127, b"", b"said by the check\r\n"))
+            self.refused(self.run_entry(path=[self.system]), f"{RUST}: python.exe is not on PATH\n")
+            seen.unlink()
+            self.ran_python(self.run_entry(**{ASKED: "python"}, STUB_SEEN=str(seen), STUB_CHECK="1"))
+            self.assertFalse(seen.exists())
+
+        def test_nothing_is_taken_from_the_current_directory(self):
+            cwd = Path(self.temporary())
+            planted = cwd / "native" / "windows-amd64"
+            planted.mkdir(parents=True)
+            interpreter(planted, f"{RUST}.exe")
+            interpreter(cwd, "python.exe")
+            (cwd / RUST).write_bytes(b"#!/bin/sh\necho planted\n")
+            self.ran_native(self.run_entry(cwd=cwd))
+            self.write(self.executable, None)
+            self.refused(self.run_entry(cwd=cwd, path=["", "."], TEMP=self.temporary()),
+                         "python.exe is not on PATH to run the Python version")
+
+        def test_ending_the_program_ends_the_executable(self):
+            process, identifiers, refused = self.started([str(self.program), str(self.stub)])
+            ended = [self.opened(identifier) for identifier in identifiers]
+            process.kill()
+            process.wait(60)
+            self.assertEqual([wait(20_000) for wait in ended], [True] * len(ended),
+                             "the executable or what it started went on")
+            self.assertEqual(refused, 5, "a process could be started outside of the job")
+
+        def test_ctrl_c_reaches_the_executable(self):
+            process, _, _ = self.started([str(self.program), str(self.stub)], creationflags=subprocess.CREATE_NO_WINDOW)
+            subprocess.run([sys.executable, "-c", CTRL_C, str(process.pid)], check=True, timeout=60)
+            self.assertEqual(process.wait(60), 6)
+
+        def test_ctrl_break_gives_the_status_of_the_executable(self):
+            self.console()
+            process, _, _ = self.started([str(self.program), str(self.stub)],
+                                         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
             process.send_signal(signal.CTRL_BREAK_EVENT)
             self.assertEqual(process.wait(60), 5)
 
