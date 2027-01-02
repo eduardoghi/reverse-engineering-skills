@@ -657,6 +657,38 @@ fn overlapping_tables_with_different_bases_reject_both() {
 }
 
 #[test]
+fn a_table_that_crosses_one_of_another_base_is_rejected() {
+    // Three sites, each with the first entry of its table and how many it has.
+    let kept = |tables: [(u32, u8); 3]| {
+        let mut text = Text::new();
+        text.short(0x1000, 0x74, 0x1020);
+        text.short(0x1002, 0x78, 0x1040);
+        for (at, (table, entries)) in [0x1004, 0x1020, 0x1040].into_iter().zip(tables) {
+            text.at(at, &[0x83, 0xf8, entries - 1]);
+            text.short(at + 3, 0x77, 0x1058);
+            text.table_jump(at + 5, 0x85, table);
+        }
+        text.at(0x1058, &[0xc3]);
+        text.table(0x1060, &[0x1080; 8]);
+        text.at(0x1080, &[0xc3]);
+        let flow = build(&image(&text, None), true);
+        let sites: Vec<u32> = flow
+            .jump_tables
+            .iter()
+            .map(|table| table.site_rva)
+            .collect();
+        let rejected = vec![UnresolvedReason::JumpTableOverlap; 3 - sites.len()];
+        assert_eq!(flow.reasons(), rejected, "{flow:?}");
+        sites
+    };
+    // The last table is inside the longer of the two that share a base, and
+    // past the shorter one.
+    assert_eq!(kept([(0x1060, 2), (0x1060, 8), (0x1070, 2)]), [0x1009]);
+    // The first table reaches both of the two that share a base.
+    assert_eq!(kept([(0x1060, 4), (0x1068, 4), (0x1068, 6)]), []);
+}
+
+#[test]
 fn oscillating_tables_are_left_unsettled() {
     // A mask table whose extent covers the start of a second table that is
     // reached only through the first one. Rejecting both removes the second
@@ -845,6 +877,49 @@ fn bound_chain_holds_at_most_max_bound_chain_instructions() {
         chain(limit - 2).reasons(),
         vec![UnresolvedReason::JumpTableNoBound]
     );
+    let told = Some(CfgResource::Edges);
+    assert_eq!(chain(limit - 2).unresolved[0].limit, told);
+    // `count` instructions from the entry, none of which bounds the jump that ends them.
+    let bare = |count: u32, last: &[u8]| {
+        let mut text = Text::new();
+        for at in 0..count {
+            text.at(0x1000 + at, &[0x90]);
+        }
+        text.at(0x1000 + count - last.len() as u32, last);
+        let jump = 0x1000 + count;
+        text.table_jump(jump, 0x85, jump + 7);
+        text.table(jump + 7, &[0x1080, 0x1081]);
+        text.at(0x1080, &[0xc3; 2]);
+        let flow = build(&image(&text, None), true);
+        (flow.unresolved[0].reason, flow.unresolved[0].limit)
+    };
+    let without = UnresolvedReason::JumpTableNoBound;
+    assert_eq!(bare(limit - 1, &[]), (without, None), "nothing above");
+    assert_eq!(bare(limit, &[]), (without, told));
+    // add eax, edx, which ends the search before the limit
+    assert_eq!(bare(limit + 8, &[0x01, 0xd0]), (without, None));
+}
+
+/// A mask bounds the jump only when the entry is in reach of the search above it.
+#[test]
+fn a_mask_too_far_from_the_entry_tells_the_limit() {
+    let masked = |nops: u32| {
+        let mut text = Text::new();
+        for at in 0..nops {
+            text.at(0x1000 + at, &[0x90]);
+        }
+        text.at(0x1000 + nops, &[0x83, 0xe0, 0x01]); // and eax, 1
+        let jump = 0x1003 + nops;
+        text.table_jump(jump, 0x85, jump + 7);
+        text.table(jump + 7, &[0x1080, 0x1081]);
+        text.at(0x1080, &[0xc3; 2]);
+        build(&image(&text, None), true)
+    };
+    let limit = bpl_xref::cfg::MAX_BOUND_CHAIN;
+    assert_eq!(masked(limit - 2).jump_tables.len(), 1);
+    let edge = masked(limit - 1).unresolved[0];
+    assert_eq!(edge.reason, UnresolvedReason::JumpTableAmbiguousBound);
+    assert_eq!(edge.limit, Some(CfgResource::Edges));
 }
 
 #[test]

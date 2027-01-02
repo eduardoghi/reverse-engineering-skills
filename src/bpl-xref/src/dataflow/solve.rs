@@ -32,16 +32,25 @@
 //! ever a result. The bytes of the entry states and of the sets are checked
 //! against the ceiling of the flow after every change.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use super::domain::{Arena, EBP, ESP, GPRS, Kind, Sets, VALUE_HEIGHT, Value};
+use super::DegradeCause;
+use super::defs::FirstDwords;
+use super::domain::{
+    Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, HYPOTHESES, Kind, Sets, VALUE_HEIGHT,
+    Value,
+};
 use super::effects::CallSummary;
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::state::{Keys, MAX_KEYS, State, search_work};
-use super::transfer::{self, Cx, NO_REG, Op, Place, Ranks, apply, known_esp};
-use crate::cfg::{CfgBudget, WorkKind};
+use super::transfer::{
+    self, Cx, MEMORY_OPERANDS, Mem, NO_REG, Op, Place, Ranks, Segment, apply, known_esp, load,
+};
+use crate::cfg::{CfgBudget, WorkKind, sort_work};
 use crate::locate::Exhaustion;
+use crate::sorting::sort_held;
 
 /// Work of one transfer step.
 pub(crate) const STEP_WORK: u64 = 8;
@@ -56,11 +65,11 @@ pub(crate) const CHECK_WORK: u64 = 1;
 /// its visits. The locations, the escape bit with its hypotheses and the
 /// reach mark.
 pub fn state_height(keys: usize) -> u32 {
-    (GPRS + keys) as u32 * VALUE_HEIGHT + 1 + 6 + 1
+    (GPRS + keys) as u32 * VALUE_HEIGHT + 1 + HYPOTHESES + 1
 }
 
 /// The height without positions, the bound of phase 1.
-pub const STATE_HEIGHT: u32 = GPRS as u32 * VALUE_HEIGHT + 1 + 6 + 1;
+pub const STATE_HEIGHT: u32 = GPRS as u32 * VALUE_HEIGHT + 1 + HYPOTHESES + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Block {
@@ -72,6 +81,13 @@ pub(crate) struct Block {
     /// address, when the block returns from the function. A finally terminal
     /// returns into its continuation and has none.
     pub return_pop: Option<u16>,
+    /// A direct jump at its end goes to other code, which returns to the caller of the function
+    /// when ESP is where the call left it.
+    pub jumps_out: bool,
+    /// The operation that pushes the frame pointer of the exception frame
+    /// that the block opens, when the RTL gives it back to the handlers
+    /// under the evidence of `EbpHandler`.
+    pub saves_ebp: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,13 +95,11 @@ pub(crate) struct Succ {
     pub target: u32,
     /// An exception handler edge, which delivers `havoc`.
     pub exceptional: bool,
-    /// For a handler edge with the evidence of H-EBP-HANDLER, the operation
-    /// of the block that pushes the frame pointer the RTL gives back.
-    pub ebp_at: Option<u32>,
 }
 
 /// The micro-operations and successors of one flow. `sites` holds the RVA of
-/// the instruction of each operation.
+/// the instruction of each operation, and `first_dwords` says which ones can
+/// write the table of an object.
 #[derive(Debug, Default)]
 pub(crate) struct Program {
     pub blocks: Vec<Block>,
@@ -94,6 +108,7 @@ pub(crate) struct Program {
     pub succs: Vec<Succ>,
     pub entry: u32,
     pub summaries: Vec<CallSummary>,
+    pub first_dwords: FirstDwords,
 }
 
 impl Program {
@@ -110,27 +125,33 @@ impl Program {
     }
 
     /// The state after the operations of `block` from `entry`, uniting into
-    /// `seen` the hypotheses of the state at every point, with the frame
-    /// pointers that its handler edges ask for. The copy of the entry is paid to
-    /// `cx` before it runs.
+    /// `seen` the hypotheses of the state at every point, the frame pointer
+    /// that its handlers receive, under its hypothesis, and whether the return
+    /// that ends it goes elsewhere ([`is_elsewhere`]) or one of its calls may
+    /// ([`may_change_the_return`]). The copy of the entry is paid to `cx` before
+    /// it runs.
     pub(crate) fn exit_seen(
         &self,
         block: &Block,
         entry: &State,
         cx: &mut Cx<'_>,
         seen: &mut HypothesisSet,
-        ebps: &mut Vec<(u32, Value)>,
-    ) -> Result<State, Exhaustion> {
+    ) -> Result<(State, Option<Value>, bool), Exhaustion> {
         let mut state = transfer::start(entry, cx)?;
         *seen = seen.union(state.hypotheses());
-        let wanted = self
-            .succs(block)
-            .iter()
-            .filter_map(|succ| succ.ebp_at)
-            .collect::<Vec<_>>();
+        let mut saved = None;
+        let mut elsewhere = false;
         for (at, (op, &site)) in self.ops(block).iter().zip(self.sites(block)).enumerate() {
-            if wanted.contains(&(at as u32)) {
-                ebps.push((at as u32, state.reg(EBP)));
+            if block.saves_ebp == Some(at as u32) {
+                let handler = HypothesisSet::of(Hypothesis::EbpHandler);
+                saved = Some(state.reg(EBP).assuming(handler));
+            }
+            if matches!(op, Op::Ret { .. }) && block.return_pop.is_some() {
+                let address = load(&state, Mem::stack(0, 4), site, cx)?;
+                elsewhere |= is_elsewhere(address, cx.arena.sets());
+            }
+            if matches!(op, Op::Call { .. }) {
+                elsewhere |= may_change_the_return(&state);
             }
             apply(&mut state, op, site, cx)?;
             *seen = seen.union(if touches_memory(op) {
@@ -139,8 +160,39 @@ impl Program {
                 regs_hypotheses(&state)
             });
         }
-        Ok(state)
+        Ok((state, saved, elsewhere))
     }
+}
+
+/// Whether a return that finds `address` may go to a known place that is not
+/// the one that the caller gave. What is not known may be that one.
+fn is_elsewhere(address: Value, sets: &Sets) -> bool {
+    let of_the_caller = Kind::Arg {
+        offset: 0,
+        delta: 0,
+    };
+    match address.kind() {
+        Kind::Set(set) => sets.atoms(set).iter().any(|&one| is_elsewhere(one, sets)),
+        known @ (Kind::Const(_) | Kind::Entry { .. } | Kind::Arg { .. }) => known != of_the_caller,
+        _ => false,
+    }
+}
+
+/// Whether a routine called at `state` receives an address below ESP in a register other than EBP,
+/// which is taken for the frame of the caller. That is where
+/// the call puts the address of its return, and nothing that the caller gives is there. The register
+/// may be one that the routine does not read, which is not looked at.
+fn may_change_the_return(state: &State) -> bool {
+    let Kind::Entry {
+        reg: ESP,
+        delta: top,
+    } = state.reg(ESP).kind()
+    else {
+        return false;
+    };
+    [EAX, ECX, EDX, EBX, ESI, EDI]
+        .into_iter()
+        .any(|reg| matches!(state.reg(reg).kind(), Kind::Entry { reg: ESP, delta } if delta < top))
 }
 
 fn regs_hypotheses(state: &State) -> HypothesisSet {
@@ -277,7 +329,9 @@ pub struct PhaseCounts {
 #[derive(Debug)]
 pub(crate) struct Fixpoint {
     pub entry: Vec<State>,
-    /// ESP after the operations of each block, from its last visit.
+    /// ESP after the operations of each block, from its last visit, and no
+    /// value (`Value::BOT`) where a return of the block, or one of a routine that
+    /// it calls, goes elsewhere ([`StackCheck::returns_elsewhere`]).
     pub exit_esp: Vec<Value>,
     /// Counts of phase 2.
     pub counts: Counts,
@@ -357,6 +411,8 @@ pub(crate) struct Phase {
     pub counts: Counts,
     pub hypotheses: HypothesisSet,
     pub peak_bytes: u64,
+    /// The bytes that the phase still holds.
+    pub bytes: u64,
 }
 
 /// Bytes of the states of a phase that `solve` checks, besides the vectors
@@ -369,7 +425,10 @@ fn held(entry_heap: u64, sets: &Sets) -> u64 {
 /// marks the loop heads.
 pub(crate) fn iterate(
     program: &Program,
-    summaries: &[CallSummary],
+    Given {
+        summaries,
+        handlers,
+    }: Given<'_>,
     keys: &Keys,
     priority: &[u64],
     heads: &[bool],
@@ -405,7 +464,6 @@ pub(crate) fn iterate(
         heap += ranks.bytes();
     }
     let mut peak = 0u64;
-    let mut ebps = Vec::new();
     while let Some(Reverse((_, at))) = queue.pop() {
         let at = at as usize;
         queued[at] = false;
@@ -416,8 +474,7 @@ pub(crate) fn iterate(
         counts.block_visits += 1;
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
-        ebps.clear();
-        let exit = {
+        let (exit, saved, elsewhere) = {
             let mut pay = |units| {
                 charge(&mut *meter, &mut counts.work, units)?;
                 counts.positions += units;
@@ -430,9 +487,13 @@ pub(crate) fn iterate(
                 pay: &mut pay,
                 ranks: ranks.as_ref(),
             };
-            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps)?
+            program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses)?
         };
-        exit_esp[at] = exit.reg(ESP);
+        exit_esp[at] = if elsewhere { Value::BOT } else { exit.reg(ESP) };
+        // The sets that the visit made count even if no successor changes.
+        let now = held(heap, sets);
+        peak = peak.max(now);
+        meter.hold(now)?;
         if let Some(ranks) = &mut ranks {
             let room = meter.memory().saturating_sub(held(heap, sets)) / 2;
             if ranks.wants_table(keys, room) {
@@ -448,11 +509,7 @@ pub(crate) fn iterate(
             // handler runs only after the whole block.
             let havoc;
             let incoming = if succ.exceptional {
-                let ebp = succ.ebp_at.and_then(|op| {
-                    ebps.iter()
-                        .find(|(at, _)| *at == op)
-                        .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
-                });
+                let ebp = saved.filter(|_| handlers);
                 havoc = State::havoc(exit.needs_return, ebp, keys);
                 &havoc
             } else {
@@ -496,11 +553,21 @@ pub(crate) fn iterate(
         counts,
         hypotheses,
         peak_bytes: peak,
+        bytes: held(heap, sets),
     })
 }
 
 /// The positions of a flow from the fixed point of phase 1, at most
 /// [`MAX_KEYS`]. Returns them and how many distinct ones it found.
+///
+/// An access whose address rests on `EbpHandler` names none. A local that
+/// only such code uses holds any value before it, so as a position it would
+/// make a call that may read the whole frame receive a possible frame
+/// address, and the code that opens the exception frame would lose values
+/// that do not depend on the hypothesis.
+///
+/// The list and what its sort needs are held with the states of phase 1, and
+/// each read of it is charged before.
 fn find_keys(
     program: &Program,
     summaries: &[CallSummary],
@@ -508,16 +575,20 @@ fn find_keys(
     sets: &Sets,
     meter: &mut dyn Meter,
 ) -> Result<(Vec<i32>, u32, u64), Exhaustion> {
-    let mut found = Vec::new();
+    let mut found: Vec<i32> = Vec::new();
     let mut work = 0;
+    // The transfers charge it while the list holds its memory.
+    let meter = RefCell::new(meter);
     for (at, block) in program.blocks.iter().enumerate() {
         let entry = &phase.entry[at];
         if !entry.reached() {
             continue;
         }
-        meter.charge(STEP_WORK * u64::from(block.ops))?;
+        meter
+            .borrow_mut()
+            .charge(STEP_WORK * u64::from(block.ops))?;
         work += STEP_WORK * u64::from(block.ops);
-        let mut pay = |units| charge(&mut *meter, &mut work, units);
+        let mut pay = |units| charge(&mut **meter.borrow_mut(), &mut work, units);
         let mut cx = Cx {
             summaries,
             keys: &[],
@@ -527,11 +598,22 @@ fn find_keys(
         };
         let mut state = transfer::start(entry, &mut cx)?;
         for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
+            if found.capacity() - found.len() < MEMORY_OPERANDS {
+                // The list before stays while the next one takes its items.
+                let next = (2 * found.capacity()).max(64);
+                let bytes = (found.capacity() + next) * size_of::<i32>();
+                meter
+                    .borrow_mut()
+                    .hold(phase.bytes.saturating_add(bytes as u64))?;
+                found.reserve_exact(next - found.len());
+            }
             transfer::memory_operands(op, |mem| {
                 if matches!(mem.base, ESP | EBP)
                     && mem.index == NO_REG
-                    && !mem.segment
-                    && let (Place::Frame(offset), _) = transfer::place(&state, mem, cx.arena.sets())
+                    && mem.segment == Segment::Flat
+                    && let (Place::Frame(offset), hypotheses) =
+                        transfer::place(&state, mem, cx.arena.sets())
+                    && !hypotheses.contains(Hypothesis::EbpHandler)
                 {
                     found.push(offset);
                 }
@@ -539,14 +621,38 @@ fn find_keys(
             apply(&mut state, op, site, &mut cx)?;
         }
     }
-    found.sort_unstable();
+    let meter = meter.into_inner();
+    // One comparison for each one drops the repeated ones.
+    let sort = found.len() as u64 + sort_work(found.len());
+    charge(meter, &mut work, sort)?;
+    let bytes = (found.capacity() + found.len() / 2) * size_of::<i32>();
+    meter.hold(phase.bytes.saturating_add(bytes as u64))?;
+    sort_held(&mut found);
     found.dedup();
     let distinct = found.len() as u32;
     if found.len() > MAX_KEYS {
-        found.sort_by_key(|&key| (key.unsigned_abs(), key));
-        found.truncate(MAX_KEYS);
-        found.sort_unstable();
+        charge(meter, &mut work, search_work(found.len()) + MAX_KEYS as u64)?;
+        // Those next to 0 are together in the list, and the lower one of two
+        // that are as near goes first.
+        let mut kept = {
+            let zero = found.partition_point(|&key| key < 0);
+            zero..zero
+        };
+        while kept.len() < MAX_KEYS {
+            let below = kept.start.checked_sub(1).map(|at| found[at]);
+            let above = found.get(kept.end);
+            if below.is_some_and(|below| {
+                above.is_none_or(|above| below.unsigned_abs() <= above.unsigned_abs())
+            }) {
+                kept.start -= 1;
+            } else {
+                kept.end += 1;
+            }
+        }
+        found.truncate(kept.end);
+        found.drain(..kept.start);
     }
+    found.shrink_to_fit();
     Ok((found, distinct, work))
 }
 
@@ -558,13 +664,26 @@ pub(crate) fn solve(
     meter: &mut dyn Meter,
     sets: &mut Sets,
 ) -> Result<Fixpoint, Exhaustion> {
-    solve_with(program, &program.summaries, order, meter, sets)
+    let given = Given {
+        summaries: &program.summaries,
+        handlers: true,
+    };
+    solve_with(program, given, order, meter, sets)
 }
 
-/// [`solve`] with other call effects.
+/// What the calls and the handlers of a program give, apart from its code.
+#[derive(Clone, Copy)]
+pub(crate) struct Given<'a> {
+    pub summaries: &'a [CallSummary],
+    /// Whether the handlers receive the frame pointer of
+    /// [`Block::saves_ebp`].
+    pub handlers: bool,
+}
+
+/// [`solve`] with other effects.
 pub(crate) fn solve_with(
     program: &Program,
-    summaries: &[CallSummary],
+    given: Given<'_>,
     order: VisitOrder,
     meter: &mut dyn Meter,
     sets: &mut Sets,
@@ -573,14 +692,15 @@ pub(crate) fn solve_with(
     let mut first_sets = Sets::default();
     let first = iterate(
         program,
-        summaries,
+        given,
         &[],
         &priority,
         &heads,
         &mut first_sets,
         meter,
     )?;
-    let (keys, found_keys, key_work) = find_keys(program, summaries, &first, &first_sets, meter)?;
+    let (keys, found_keys, key_work) =
+        find_keys(program, given.summaries, &first, &first_sets, meter)?;
     let first_counts = first.counts;
     // Without positions the second phase would repeat the first, so its
     // fixed point is the first one.
@@ -590,7 +710,7 @@ pub(crate) fn solve_with(
     } else {
         drop(first);
         drop(first_sets);
-        iterate(program, summaries, &keys, &priority, &heads, sets, meter)?
+        iterate(program, given, &keys, &priority, &heads, sets, meter)?
     };
     let phases = PhaseCounts {
         first: first_counts,
@@ -615,6 +735,9 @@ pub(crate) fn solve_with(
 pub struct StackCheck {
     /// Returns whose ESP is known and is not the entry ESP.
     pub unbalanced_returns: u32,
+    /// Blocks with a return that finds a known address other than the one that
+    /// the function received, or with a call that gives an address below ESP.
+    pub returns_elsewhere: u32,
     /// Blocks with two normal predecessors whose final ESP are known and
     /// differ.
     pub conflicting_joins: u32,
@@ -625,8 +748,14 @@ pub struct StackCheck {
 }
 
 impl StackCheck {
-    pub fn conflict(&self) -> bool {
-        self.unbalanced_returns > 0 || self.conflicting_joins > 0
+    pub fn conflict(&self) -> Option<DegradeCause> {
+        if self.returns_elsewhere > 0 {
+            Some(DegradeCause::ReturnsElsewhere)
+        } else if self.unbalanced_returns > 0 || self.conflicting_joins > 0 {
+            Some(DegradeCause::StackConflict)
+        } else {
+            None
+        }
     }
 }
 
@@ -650,6 +779,10 @@ pub(crate) fn check_stack(
             check.unknown_entries += 1;
         }
         let exit = fixpoint.exit_esp[at];
+        if exit == Value::BOT {
+            check.returns_elsewhere += 1;
+            continue;
+        }
         if let Some(pop) = block.return_pop {
             let at_return = Value::new(
                 super::domain::add(exit.kind(), Kind::Const((-4 - i32::from(pop)) as u32)),

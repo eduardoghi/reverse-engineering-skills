@@ -32,14 +32,17 @@ use std::fmt;
 use std::io::Write;
 use std::mem::size_of;
 
-use super::{PROLOGUE, budgeted_format, budgeted_safe_bytes, write_line};
+use super::{PROLOGUE, budgeted_format, write_line};
 use crate::analysis::{Analysis, AnalysisError, Attribution, Enumeration, Refusal, WorkSummary};
 use crate::cfg::CfgResource;
 use crate::claim::{AddressClaim, Gap, Link, OperandClaim, OperandSite, OwnerClaim, Weakness};
-use crate::locate::Exhaustion;
-use crate::strings::{StringCatalog, budgeted_sort, for_each_section_bytes, in_code};
-use crate::symbols::{ExportKind, classify_export_name};
-use crate::{Budget, Counters, Error, Limits, PeView, Result, Rva, Va};
+use crate::locate::{Exhaustion, Strength};
+use crate::sorting::{sort_by_key, sort_moving_by_key};
+use crate::strings::{
+    StringCatalog, budgeted_sort, for_each_section_bytes, in_code, safe_budgeted,
+};
+use crate::symbols::{ExportKind, classify_export_name, classify_work};
+use crate::{Budget, Counters, Error, PeView, Result, Rva, Va};
 
 /// One reference to print, and the target that its bytes encode.
 #[derive(Clone, Copy)]
@@ -80,7 +83,9 @@ impl Plan {
         }
         let end = self.references.len();
         budget.sort(end - start)?;
-        self.references[start..end].sort_unstable_by_key(|reference| reference.site);
+        sort_by_key(&mut self.references[start..end], budget, |reference| {
+            reference.site
+        })?;
         budget.push(&mut self.pieces, Piece::References { start, end })
     }
 
@@ -261,7 +266,7 @@ fn not_analyzed(
     budget.allocate(&mut distinct, sites.len())?;
     budget.sort(sites.len())?;
     distinct.extend(sites.iter().map(|site| site.site));
-    distinct.sort_unstable();
+    sort_by_key(&mut distinct, budget, |&item| item)?;
     distinct.dedup();
     let mut attribution = Attribution::default();
     attribution.owners.not_analyzed = distinct.len() as u64;
@@ -282,12 +287,7 @@ pub(super) fn render<W: Write>(
     claimed: &Claimed,
     prepaid: &mut Prepaid,
 ) -> Result<()> {
-    let mut paid = Budget::new(Limits {
-        file_bytes: u64::MAX,
-        read_bytes: u64::MAX,
-        memory_bytes: prepaid.paid.memory_bytes,
-        work: prepaid.paid.work,
-    });
+    let mut paid = Budget::of(prepaid.paid);
     write_lines(
         out,
         image,
@@ -364,6 +364,16 @@ pub enum ReferenceSummary {
     Unpaid { references: u64 },
 }
 
+impl ReferenceSummary {
+    /// Whether a quota left a reference out or without its claims.
+    pub fn incomplete(&self) -> bool {
+        match self {
+            Self::Attributed(work) => work.incomplete(),
+            Self::Unpaid { .. } => true,
+        }
+    }
+}
+
 impl fmt::Display for ReferenceSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let work = match self {
@@ -395,6 +405,15 @@ impl fmt::Display for ReferenceSummary {
                 "\nbpl-xref: a ref marked ? holds the pointer, but no exact flow confirms \
                  an instruction that reads it",
             )?;
+            if let Some(refusal) = work.attribution.first_refusal
+                && sites.not_analyzed > 0
+            {
+                write!(
+                    f,
+                    ", and for some of them the {} kept that from being checked",
+                    quota(refusal.cause)
+                )?;
+            }
         }
         Ok(())
     }
@@ -447,7 +466,7 @@ impl Describer {
         if !in_code(image, va) {
             let name = if let Some(section) = image.section_at(rva) {
                 let end = section.name.iter().position(|&b| b == 0).unwrap_or(8);
-                budgeted_safe_bytes(&section.name[..end], budget)?
+                safe_budgeted(&section.name[..end], budget)?
             } else {
                 "?".to_owned()
             };
@@ -459,6 +478,12 @@ impl Describer {
         let mut lines = Vec::new();
         if let Some(line) = owner.and_then(owner_line) {
             push_detail(&mut lines, line.render(budget)?, budget)?;
+        }
+        // It takes the place of the prologue line, which such an owner does
+        // not print, so the lines of a reference cost no more.
+        if let Some(text) = owner.and_then(called_start_line) {
+            let line = budgeted_format(budget, 64, || text.to_owned())?;
+            push_detail(&mut lines, line, budget)?;
         }
         let structural = !matches!(
             owner,
@@ -486,7 +511,7 @@ impl Describer {
             let Some((addr, name)) = at.and_then(|at| functions.get(at)) else {
                 continue;
             };
-            let rendered = budgeted_safe_bytes(name, budget)?;
+            let rendered = safe_budgeted(name, budget)?;
             let capacity = rendered.len().saturating_add(32);
             let line = budgeted_format(budget, capacity, || {
                 format!("{which} export 0x{:08x} {rendered}", addr.0)
@@ -567,7 +592,7 @@ fn prologues(image: &PeView<'_>, budget: &mut Budget) -> Result<Prologues> {
         Ok(())
     })?;
     budget.sort(sections.len())?;
-    sections.sort_unstable_by_key(|&(rva, _)| rva);
+    sort_moving_by_key(&mut sections, budget, |&(rva, _)| rva)?;
     Ok(sections)
 }
 
@@ -578,9 +603,9 @@ fn functions(
 ) -> Result<Vec<(Va, Vec<u8>)>> {
     let mut functions = Vec::new();
     for &(rva, _, name) in exports {
-        // Every name is paid before the classification, which scans it at
-        // most twice, also when the name is data or outside code.
-        budget.work((name.len() as u64).saturating_mul(2).saturating_add(1))?;
+        // Every name is paid before the classification, also when it is data
+        // or outside code.
+        budget.work(classify_work(name))?;
         if classify_export_name(name) == ExportKind::Data {
             continue;
         }
@@ -671,8 +696,32 @@ fn owner_line(owner: OwnerClaim) -> Option<OwnerLine> {
     })
 }
 
+/// What to add below the owner line when only a call or a jump says that a
+/// function starts where the line names one.
+fn called_start_line(owner: OwnerClaim) -> Option<&'static str> {
+    match owner {
+        OwnerClaim::Exclusive {
+            strength: Strength::Caller,
+            ..
+        }
+        | OwnerClaim::Reached {
+            strength: Strength::Caller,
+            ..
+        }
+        | OwnerClaim::Probable {
+            strength: Strength::Caller,
+            ..
+        } => Some("only a call or a jump says a function starts there"),
+        OwnerClaim::Conflict {
+            strength: Strength::Caller,
+            ..
+        } => Some("only calls or jumps say that functions start there"),
+        _ => None,
+    }
+}
+
 /// The kind of quota that refused the work for a site.
-fn quota(cause: Exhaustion) -> &'static str {
+pub(crate) fn quota(cause: Exhaustion) -> &'static str {
     match cause {
         // The dataflow never decides an owner, so its quota keeps the work
         // text instead of adding one.
@@ -770,8 +819,8 @@ impl fmt::Display for OwnerLine {
 mod tests {
     use super::super::string_table::{BASE, RVA, image};
     use super::{
-        OWNER_MEMORY, OWNER_WORK, OwnerLine, functions, owner_line, prologue_before, push_detail,
-        write_detail,
+        OWNER_MEMORY, OWNER_WORK, OwnerLine, called_start_line, functions, owner_line,
+        prologue_before, push_detail, write_detail,
     };
     use crate::cfg::{CfgResource, FlowStatus, PartialReason};
     use crate::claim::{Exclusion, Gap, Link, OwnerClaim, Stop, Weakness};
@@ -946,6 +995,60 @@ mod tests {
         }
     }
 
+    /// The line below an owner that only a call or a jump gives takes the
+    /// place of the prologue line, and costs no more than it.
+    #[test]
+    fn only_an_owner_that_a_call_alone_gives_has_a_second_line() {
+        let (start, other) = (Va(0x0040_1000), Va(0x0040_1080));
+        let claims = |strength| {
+            [
+                OwnerClaim::Exclusive {
+                    start,
+                    strength,
+                    link: Link::Flow,
+                    by: Exclusion::Window,
+                },
+                OwnerClaim::Reached {
+                    start,
+                    strength,
+                    link: Link::Flow,
+                    gap: Gap::Window { farthest: other },
+                },
+                OwnerClaim::Probable {
+                    start,
+                    strength,
+                    weakness: Weakness::Greedy,
+                    limit: None,
+                    examined: 1,
+                    stop: Stop::Span,
+                },
+                OwnerClaim::Conflict {
+                    first: start,
+                    second: other,
+                    strength,
+                    reached: 2,
+                },
+            ]
+        };
+        let [one, two, three, conflict] = claims(Strength::Caller).map(called_start_line);
+        let single = "only a call or a jump says a function starts there";
+        assert_eq!([one, two, three], [Some(single); 3]);
+        assert_eq!(
+            conflict,
+            Some("only calls or jumps say that functions start there")
+        );
+        for strength in [Strength::Weak, Strength::Medium, Strength::Strong] {
+            assert_eq!(claims(strength).map(called_start_line), [None; 4]);
+        }
+        let prologue = format!(
+            "nearest prologue 0x{:08x}, not checked to reach it",
+            u32::MAX
+        );
+        for line in [single, conflict.unwrap()] {
+            assert!(line.len() <= prologue.len(), "{line}");
+        }
+    }
+
     /// The line of each owner claim, so that no level reads as another.
     #[test]
     fn every_owner_claim_has_its_own_line() {
@@ -955,7 +1058,9 @@ mod tests {
         let partial = FlowStatus::Partial(PartialReason::UnresolvedTarget);
         let probable = |weakness| OwnerClaim::Probable {
             start,
+            strength: Strength::Weak,
             weakness,
+            limit: None,
             examined: 1,
             stop: Stop::Span,
         };
@@ -1010,6 +1115,7 @@ mod tests {
                 OwnerClaim::Conflict {
                     first: start,
                     second: other,
+                    strength: Strength::Weak,
                     reached: 2,
                 },
                 "owners disagree (0x00401000 or 0x00401080)",
@@ -1047,6 +1153,7 @@ mod tests {
         // Python reference without a decoder.
         let not_recovered = OwnerClaim::NotRecovered {
             nearest: Some(start),
+            limit: None,
             examined: 1,
             stop: Stop::Span,
         };

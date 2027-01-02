@@ -1,6 +1,6 @@
 //! Experimental Rust command line. The public wrapper still runs the Python
 //! implementation; this binary exposes `strings`, `str`, `calls`, `flags`,
-//! `dfm`, `vmt`, `enum`, `case` and `fingerprint`.
+//! `dfm`, `vmt`, `vcall`, `enum`, `case` and `fingerprint`.
 
 #![forbid(unsafe_code)]
 // Every write handles its error, through `write_output`, `note` and `finish`.
@@ -9,21 +9,59 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, BufWriter, StdoutLock, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use bpl_xref::analysis::Analysis;
-use bpl_xref::case::{exhaustion_text, parse_site, run_case};
+use bpl_xref::analysis::{Analysis, AnalysisError};
+use bpl_xref::case::{CaseError, exhaustion_text, parse_site, run_case};
+use bpl_xref::vcall::{Assumptions, Cut, VcallError, VcallOptions, VcallReport, run_vcall};
 use bpl_xref::{
-    Budget, CallsError, CallsOptions, CommandError, DfmCommandError, DfmOptions, EnumCommandError,
-    EventReport, ExportTable, ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue,
-    TableState, VmtCommandError, VmtOptions, calls_command, dfm_command, enum_command, fingerprint,
-    flags_command, str_command, string_analysis, vmt_command,
+    Budget, CallsError, CallsOptions, CommandError, DfmCommandError, DfmOptions, DfmReport,
+    EnumCommandError, Error, EventReport, ExportTable, FileTables, ImageBytes, ImportTable, Limits,
+    PeKind, PeView, TableIssue, TableState, VmtCommandError, VmtOptions, calls_command,
+    dfm_command, enum_command, fingerprint, flags_command, str_command, string_analysis,
+    vmt_command,
 };
 
+/// The streams and the limits of a run, which the tests replace.
+#[cfg(not(test))]
+mod outside {
+    use std::io::{self, StderrLock, StdoutLock};
+
+    pub type Stdout = StdoutLock<'static>;
+
+    pub fn stdout() -> Stdout {
+        io::stdout().lock()
+    }
+
+    pub fn stderr() -> StderrLock<'static> {
+        io::stderr().lock()
+    }
+
+    pub fn limits(limits: bpl_xref::Limits) -> bpl_xref::Limits {
+        limits
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/class_images.rs"]
+mod class_images;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/support/probe_image.rs"]
+mod probe_image;
+#[cfg(test)]
+#[path = "bpl-xref/quotas.rs"]
+mod quotas;
+#[cfg(test)]
+use quotas::outside;
+
 fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
+    run(env::args_os().skip(1))
+}
+
+fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
     match args.next().as_deref() {
         Some(command) if command == OsStr::new("strings") => strings(args.collect()),
         Some(command) if command == OsStr::new("str") => str(args.collect()),
@@ -31,6 +69,7 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("flags") => flags(args.collect()),
         Some(command) if command == OsStr::new("dfm") => dfm(args.collect()),
         Some(command) if command == OsStr::new("vmt") => vmt(args.collect()),
+        Some(command) if command == OsStr::new("vcall") => vcall(args.collect()),
         Some(command) if command == OsStr::new("enum") => enumerated(args.collect()),
         Some(command) if command == OsStr::new("case") => case(args.collect()),
         Some(command) if command == OsStr::new("fingerprint") => fingerprint(args.collect()),
@@ -100,11 +139,11 @@ impl<W: Write> Write for Tracked<W> {
     }
 }
 
-type Output<W = StdoutLock<'static>> = BufWriter<Tracked<W>>;
+type Output<W = outside::Stdout> = BufWriter<Tracked<W>>;
 
 /// Runs `write` over standard output. Every answer goes through here.
 fn write_output<T>(write: impl FnOnce(&mut Output) -> T) -> io::Result<T> {
-    write_through(io::stdout().lock(), write)
+    write_through(outside::stdout(), write)
 }
 
 /// Runs `write` over a buffer of `inner`, flushes it and returns what `write`
@@ -126,7 +165,7 @@ fn write_through<W: Write, T>(inner: W, write: impl FnOnce(&mut Output<W>) -> T)
 }
 
 fn diagnose(message: fmt::Arguments<'_>) -> io::Result<()> {
-    writeln!(io::stderr().lock(), "{message}")
+    writeln!(outside::stderr(), "{message}")
 }
 
 /// Writes a warning or a summary of a run that goes on.
@@ -173,29 +212,178 @@ fn help(text: &str) -> ExitCode {
 enum Failure {
     /// The file could not be read or analysed.
     File(String),
+    /// A quota or a limit ended the command, whatever it had written.
+    Limit(String),
     /// Standard output did not take the answer.
     Output(io::Error),
     /// Standard error did not take a warning or a summary.
     Diagnostic(io::Error),
 }
 
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Self::File(message)
+impl From<AnalysisError> for Failure {
+    fn from(error: AnalysisError) -> Self {
+        let message = error.to_string();
+        if error.is_limit() {
+            Self::Limit(message)
+        } else {
+            Self::File(message)
+        }
     }
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        AnalysisError::Index(error).into()
+    }
+}
+
+impl From<CaseError> for Failure {
+    fn from(error: CaseError) -> Self {
+        match error {
+            CaseError::Analysis(error) => error.into(),
+            CaseError::Io(error) => Self::Output(error),
+        }
+    }
+}
+
+impl From<VcallError> for Failure {
+    fn from(error: VcallError) -> Self {
+        match error {
+            VcallError::Analysis(error) => error.into(),
+            VcallError::Io(error) => Self::Output(error),
+        }
+    }
+}
+
+/// What a command says of a file that has no 32-bit code.
+fn wide_image() -> Failure {
+    Failure::File("64-bit PE, only 32-bit code uses absolute pointers".to_owned())
 }
 
 impl Failure {
     fn exit(self, path: &Path) -> ExitCode {
+        let status = if matches!(self, Self::Limit(_)) { 2 } else { 1 };
         match self {
-            Self::File(message) => finish(
-                1,
-                format_args!("bpl-xref: {}: {message}", shown(path.as_os_str())),
-            ),
+            Self::File(message) | Self::Limit(message) => {
+                let path_text = shown(path.as_os_str());
+                match note(format_args!("bpl-xref: {path_text}: {message}")) {
+                    Ok(()) => ExitCode::from(status),
+                    Err(lost) => lost.exit(path),
+                }
+            }
             Self::Output(error) => output_failed(&error),
             // What the run had to say is lost, so it did not succeed.
             Self::Diagnostic(error) => status_after(&error, 1),
         }
+    }
+}
+
+/// What a command that ran to its end leaves for [`end`]. Its answer is
+/// written already.
+///
+/// A command that has something new to leave out counts it in its report, with
+/// the quota, the limit or the table behind it, and its `run_*` function here
+/// says it once with [`Answer::missing`], after the answer is written. That
+/// line is all that gives the status 2. A doubt that the answer states on its
+/// own line is not a missing part. An error of a quota that ends the command
+/// goes up as [`Failure`], which tells it from an error of the file.
+#[derive(Default)]
+struct Answer {
+    /// Something that the command gives is not in the answer, and stderr says
+    /// what.
+    incomplete: bool,
+    /// Why there is no answer, the last line of stderr.
+    refusal: Option<String>,
+}
+
+impl Answer {
+    /// The answer about the images of `files`, once it is written. What any
+    /// command looks for can be in the bytes that a cut file lost.
+    fn about<'a>(
+        files: impl IntoIterator<Item = (&'a Path, &'a PeView<'a>)>,
+    ) -> Result<Self, Failure> {
+        let mut answer = Self::default();
+        for (path, image) in files {
+            if image.is_cut() {
+                answer.missing(format_args!(
+                    "bpl-xref: {}: the file ends before the bytes that its sections declare",
+                    shown(path.as_os_str())
+                ))?;
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Writes what the answer does not have. Only this marks an answer as
+    /// incomplete, so its status never comes without the reason.
+    fn missing(&mut self, message: fmt::Arguments<'_>) -> Result<(), Failure> {
+        note(message)?;
+        self.incomplete = true;
+        Ok(())
+    }
+
+    /// Writes a summary, which says what is missing when `incomplete`.
+    fn summary(&mut self, incomplete: bool, message: fmt::Arguments<'_>) -> Result<(), Failure> {
+        if incomplete {
+            self.missing(message)
+        } else {
+            note(message)
+        }
+    }
+
+    /// Says that a table of the file was read in part, or not at all.
+    fn table(
+        &mut self,
+        name: &str,
+        state: TableState,
+        issues: &[(TableIssue, u64)],
+    ) -> Result<(), Failure> {
+        if !matches!(state, TableState::Partial | TableState::Invalid) {
+            return Ok(());
+        }
+        self.missing(format_args!("bpl-xref: {name}: {}", state.as_str()))?;
+        for (issue, count) in issues {
+            note(format_args!(
+                "bpl-xref: {name} {} ({count})",
+                issue.as_str()
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn tables(&mut self, tables: &FileTables) -> Result<(), Failure> {
+        for (name, table) in [
+            ("exports", &tables.exports),
+            ("imports", &tables.imports),
+            ("relocations", &tables.relocations),
+        ] {
+            self.table(name, table.state, &table.issues)?;
+        }
+        Ok(())
+    }
+
+    fn refused(mut self, message: fmt::Arguments<'_>) -> Self {
+        self.refusal = Some(message.to_string());
+        self
+    }
+}
+
+/// Ends a command that opened `path`. The status is decided here and nowhere
+/// else, by the first case that holds. The reader of a stream left, the file
+/// was not analysed or a stream did not take what the run had to say, a quota
+/// ended the command or the answer is incomplete, there is no answer.
+fn end(result: Result<Answer, Failure>, path: &Path) -> ExitCode {
+    let told = result.and_then(|answer| {
+        if let Some(refusal) = &answer.refusal {
+            note(format_args!("{refusal}"))?;
+        }
+        Ok(answer)
+    });
+    match told {
+        Err(failure) => failure.exit(path),
+        Ok(answer) if answer.incomplete => ExitCode::from(2),
+        Ok(answer) if answer.refusal.is_some() => ExitCode::from(1),
+        Ok(_) => ExitCode::SUCCESS,
     }
 }
 
@@ -270,6 +458,7 @@ commands:
   strings    print every literal and resourcestring, sorted for diff
   dfm        list form resources or print them as text or JSON
   vmt        list classes or print their published methods and fields
+  vcall      list the methods a virtual or interface call can reach
   enum       print the names of an enumerated type from its RTTI
   case       print the value -> target map of a case jump
   fingerprint
@@ -423,6 +612,63 @@ options:
   -h, --help  show this help message and exit
 ";
 
+const VCALL_USAGE: &str =
+    "usage: bpl-xref vcall [-h] [--with FILE] [--without NAME] [--json] file addr [addr ...]";
+
+const VCALL_HELP: &str = "\
+usage: bpl-xref vcall [-h] [--with FILE] [--without NAME] [--json] file addr [addr ...]
+
+For each `call dword [reg + offset]`, say what the register holds and list the
+methods that the tables of the files have at that offset. The class of the
+object comes from what the function declares, from its callers, from a
+constructor or from a published field, and the answer says from which. Without
+one, the table may be of any class or interface.
+
+Each answer has one level of evidence. `conditional` proves the class of the
+object and names the targets, under what it assumes. No answer is `proven`,
+since every one of those assumes `known-addresses` at least, that nothing which
+the files do not show enters the function or changes what it does. The call goes
+to one of them for sure only when `open` is empty, that is, when the line of the
+targets does not say that more may exist. `candidate` lists what the call may
+reach, without a proof that it reaches any of it. `unknown` has no table to look
+at, or one of a known class without the slot, and `incomplete` ran out of a
+quota. Every answer is about the executions that enter at the start of the
+function that it names and reach the call. When another function may have the
+call too, the answer says why.
+
+Inside a class constructor every answer that says something of the register
+assumes `constructor-frame`, that the exception frame unlinked at the end is the
+one that a routine of the RTL linked at the start, so every handler of the
+constructor is one that its code shows. A call in one that does not have both,
+in the form that the compilers give them, is `unknown`.
+
+The tables and the code are read as the files have them, so a program that
+writes over its own is not followed.
+
+The text has one line for each address, with its method, and names the first
+three classes that have it, each at the address of its VMT. The JSON has every
+class.
+
+positional arguments:
+  file            PE image with the calls
+  addr            hex address of the call instruction
+
+options:
+  -h, --help      show this help message and exit
+  --with FILE     another package or EXE whose classes count (repeat for each)
+  --without NAME  refuse an assumption (repeat for each, or `all`)
+  --json          print the answers as JSON
+
+One quota serves all the sites and what is written of them, and those that look
+cheaper are answered first. What only narrows an answer is read after the last
+one, and then the ways into the function past its start, which can take the
+targets of an answer away or make it assume `indexed-owners`. When the quota
+runs out, the sites left are `incomplete`, or say that not all of that was read,
+and the status is 2. Ask for those again in
+more runs, with fewer sites in each. A large file may need it with 100 sites or
+less.
+";
+
 const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";
 
 /// The arguments of a command whose only option is help, `None` when help is
@@ -466,10 +712,7 @@ fn strings(args: Vec<OsString>) -> ExitCode {
             );
         }
     };
-    match run_strings(&path) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(failure) => failure.exit(&path),
-    }
+    end(run_strings(&path), &path)
 }
 
 fn str(mut args: Vec<OsString>) -> ExitCode {
@@ -511,10 +754,7 @@ fn str(mut args: Vec<OsString>) -> ExitCode {
         };
         needles.push(needle.to_owned());
     }
-    match run_str(&path, &needles) {
-        Ok(code) => code,
-        Err(failure) => failure.exit(&path),
-    }
+    end(run_str(&path, &needles), &path)
 }
 
 const CALLS_USAGE: &str = "usage: bpl-xref calls [-h] file addr [addr ...]";
@@ -581,10 +821,7 @@ fn calls(args: Vec<OsString>) -> ExitCode {
         };
         targets.push(target.to_owned());
     }
-    match run_calls(&path, &targets) {
-        Ok(code) => code,
-        Err(failure) => failure.exit(&path),
-    }
+    end(run_calls(&path, &targets), &path)
 }
 
 fn flags(args: Vec<OsString>) -> ExitCode {
@@ -653,10 +890,7 @@ fn flags(args: Vec<OsString>) -> ExitCode {
             Some((start, end))
         }
     };
-    match run_flags(&path, range) {
-        Ok(code) => code,
-        Err(failure) => failure.exit(&path),
-    }
+    end(run_flags(&path, range), &path)
 }
 
 fn dfm(mut args: Vec<OsString>) -> ExitCode {
@@ -727,10 +961,7 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
         };
         options.forms.push(form.to_owned());
     }
-    match run_dfm(&path, &options) {
-        Ok(code) => code,
-        Err(failure) => failure.exit(&path),
-    }
+    end(run_dfm(&path, &options), &path)
 }
 
 fn vmt(mut args: Vec<OsString>) -> ExitCode {
@@ -784,10 +1015,7 @@ fn vmt(mut args: Vec<OsString>) -> ExitCode {
         classes.push(class.to_owned());
     }
     let options = VmtOptions { classes, names };
-    match run_vmt(&path, &options) {
-        Ok(code) => code,
-        Err(failure) => failure.exit(&path),
-    }
+    end(run_vmt(&path, &options), &path)
 }
 
 fn enumerated(mut args: Vec<OsString>) -> ExitCode {
@@ -835,10 +1063,7 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
         };
         types.push(name.to_owned());
     }
-    match run_enum(&path, &types) {
-        Ok(code) => code,
-        Err(failure) => failure.exit(&path),
-    }
+    end(run_enum(&path, &types), &path)
 }
 
 fn fingerprint(args: Vec<OsString>) -> ExitCode {
@@ -910,9 +1135,72 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
         };
         functions.push(function.to_owned());
     }
-    match run_fingerprint(&path, &functions, depth) {
-        Ok(code) => code,
-        Err(failure) => failure.exit(&path),
+    end(run_fingerprint(&path, &functions, depth), &path)
+}
+
+/// The names that `--without` takes.
+fn assumption_names() -> String {
+    let names: Vec<_> = Assumptions::ALL.names().chain(["all"]).collect();
+    names.join(", ")
+}
+
+fn vcall(args: Vec<OsString>) -> ExitCode {
+    let usage = |message: fmt::Arguments<'_>| {
+        finish(2, format_args!("{VCALL_USAGE}\nbpl-xref: error: {message}"))
+    };
+    let mut options = VcallOptions::default();
+    let mut with_files = Vec::new();
+    let mut positional = Vec::new();
+    let mut literal = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_str().unwrap_or_default();
+        if literal || !text.starts_with('-') || text == "-" || parse_site(text).is_some() {
+            positional.push(arg);
+            continue;
+        }
+        let (option, attached) = match text.split_once('=') {
+            Some((option, value)) => (option, Some(OsString::from(value))),
+            None => (text, None),
+        };
+        match (option, attached.is_some()) {
+            ("--", false) => literal = true,
+            ("-h" | "--help", false) => return help(VCALL_HELP),
+            ("--json", false) => options.json = true,
+            ("--with" | "--without", _) => {
+                let Some(value) = attached.or_else(|| args.next()) else {
+                    return usage(format_args!("argument {option}: expected one argument"));
+                };
+                if option == "--with" {
+                    with_files.push(PathBuf::from(value));
+                    continue;
+                }
+                let refused = match value.to_str() {
+                    Some("all") => Some(Assumptions::ALL),
+                    Some(name) => Assumptions::named(name),
+                    None => None,
+                };
+                let Some(refused) = refused else {
+                    return usage(format_args!(
+                        "argument --without: no assumption '{}' (choose from {})",
+                        shown(&value),
+                        assumption_names()
+                    ));
+                };
+                options.accepted = options.accepted.without(refused);
+            }
+            _ => return usage(format_args!("unrecognized arguments: {}", shown(&arg))),
+        }
+    }
+    if positional.len() < 2 {
+        return usage(format_args!(
+            "the following arguments are required: file, addr"
+        ));
+    }
+    let path = PathBuf::from(positional.remove(0));
+    match run_vcall_command(&path, &with_files, &positional, &options) {
+        Ok(answer) => end(Ok(answer), &path),
+        Err((path, failure)) => end(Err(failure), path),
     }
 }
 
@@ -975,10 +1263,7 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
         };
         sites.push((text.to_owned(), bpl_xref::Va(va)));
     }
-    match run_case_command(&path, &sites) {
-        Ok(code) => code,
-        Err(failure) => failure.exit(&path),
-    }
+    end(run_case_command(&path, &sites), &path)
 }
 
 /// A depth as Python's `int` reads it, without a sign or with `+`. A
@@ -997,31 +1282,62 @@ fn parse_depth(text: &str) -> Option<u32> {
     valid.then(|| digits.replace('_', "").parse().unwrap_or(u32::MAX))
 }
 
-fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<ExitCode, Failure> {
+fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let result = write_output(|out| fingerprint::run(out, &image, functions, depth, &mut budget))
         .map_err(Failure::Output)?;
+    let mut answer = Answer::about([(path, &image)])?;
     match result {
-        Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(err @ fingerprint::CommandError::Unknown(_)) => {
-            Ok(finish(1, format_args!("bpl-xref: {err}")))
+        Ok(report) => {
+            fingerprint_warnings(&mut answer, &report)?;
+            Ok(answer)
         }
-        Err(err) => Err(err.to_string().into()),
+        Err(err) => {
+            let message = err.to_string();
+            let report = match err {
+                fingerprint::CommandError::Unknown { report, .. } => report,
+                fingerprint::CommandError::Analysis(err) => return Err(err.into()),
+                fingerprint::CommandError::Io(err) => return Err(Failure::Output(err)),
+            };
+            fingerprint_warnings(&mut answer, &report)?;
+            Ok(answer.refused(format_args!("bpl-xref: {message}")))
+        }
     }
 }
 
-fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<ExitCode, Failure> {
+fn fingerprint_warnings(answer: &mut Answer, report: &fingerprint::Report) -> Result<(), Failure> {
+    answer.tables(&report.tables)?;
+    if let Some((va, partial)) = report.first {
+        answer.missing(format_args!(
+            "bpl-xref: fingerprint: {} of {} functions without a digest because of a quota or a limit (first 0x{:08x}, {partial})",
+            report.not_analyzed, report.functions, va.0
+        ))?;
+    }
+    Ok(())
+}
+
+fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let mut analysis = Analysis::new(&image, &mut budget);
-    let report = write_output(|out| run_case(out, &mut analysis, sites))
-        .map_err(Failure::Output)?
-        .map_err(|err| err.to_string())?;
+    let report =
+        write_output(|out| run_case(out, &mut analysis, sites)).map_err(Failure::Output)??;
+    let mut answer = Answer::about([(path, &image)])?;
+    answer.tables(&analysis.tables_read())?;
+    if let Some((site, cause)) = report.cut_short_at {
+        answer.missing(format_args!(
+            "bpl-xref: case: {} of {} sites whose flow a limit cut short before their table (limit {}, first at site 0x{:08x})",
+            report.cut_short,
+            report.distinct,
+            exhaustion_text(cause),
+            site.0
+        ))?;
+    }
     if let Some((site, cause)) = report.stopped_at.filter(|_| report.not_analyzed > 0) {
-        note(format_args!(
+        answer.missing(format_args!(
             "bpl-xref: case: {} of {} sites not analyzed (budget {}, stopped at site 0x{:08x})",
             report.not_analyzed,
             report.distinct,
@@ -1029,135 +1345,294 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Exi
             site.0
         ))?;
     }
-    Ok(ExitCode::SUCCESS)
+    if let Some(cause) = report.unchecked_cause {
+        answer.missing(format_args!(
+            "bpl-xref: case: {} of {} sites not checked (budget {})",
+            report.unchecked,
+            report.distinct,
+            exhaustion_text(cause)
+        ))?;
+    }
+    Ok(answer)
 }
 
-fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, Failure> {
+/// Runs `vcall` with the images of `path` and of `with_files` under one budget.
+/// A failure comes with the file that it is about.
+fn run_vcall_command<'p>(
+    path: &'p Path,
+    with_files: &'p [PathBuf],
+    sites: &[OsString],
+    options: &VcallOptions,
+) -> Result<Answer, (&'p Path, Failure)> {
+    let paths = || std::iter::once(path).chain(with_files.iter().map(PathBuf::as_path));
+    fn about<'p, E: Into<Failure>>(path: &'p Path) -> impl Fn(E) -> (&'p Path, Failure) {
+        move |error| (path, error.into())
+    }
+    let mut sizes = Vec::new();
+    for path in paths() {
+        let found = std::fs::metadata(path)
+            .map_err(Error::from)
+            .map_err(about(path))?;
+        sizes.push(found.len());
+    }
+    let mut limits = Limits::for_inputs(sizes).map_err(about(path))?;
+    limits.memory_bytes = limits.memory_bytes.max(256 << 20);
+    limits.work = limits.work.max(512 << 20);
+    let mut budget = Budget::new(outside::limits(limits));
+    let mut files = Vec::new();
+    for path in paths() {
+        let bytes = ImageBytes::open(path, &mut budget).map_err(about(path))?;
+        files.push((path, bytes));
+    }
+    let mut images = Vec::new();
+    for (path, bytes) in &files {
+        let image = PeView::parse(bytes.as_slice(), &mut budget).map_err(about(path))?;
+        if image.kind() != PeKind::Pe32 {
+            return Err((path, wide_image()));
+        }
+        budget
+            .work(image.sections().len() as u64)
+            .map_err(about(path))?;
+        images.push(image);
+    }
+    let views: Vec<_> = images.iter().collect();
+    let mut addresses = Vec::new();
+    for site in sites {
+        let Some(va) = site.to_str().and_then(parse_site) else {
+            return Ok(Answer::default().refused(format_args!(
+                "bpl-xref: '{}' is not a hex address",
+                shown(site)
+            )));
+        };
+        addresses.push(bpl_xref::Va(va));
+    }
+    let report = write_output(|out| run_vcall(out, &views, &addresses, options, &mut budget))
+        .map_err(|err| (path, Failure::Output(err)))?
+        .map_err(about(path))?;
+    let files: Vec<_> = paths().zip(&images).collect();
+    vcall_answer(&files, &report).map_err(|failure| (path, failure))
+}
+
+fn vcall_answer(files: &[(&Path, &PeView<'_>)], report: &VcallReport) -> Result<Answer, Failure> {
+    let mut answer = Answer::about(files.iter().copied())?;
+    for one in &report.mismatches {
+        let name = |at: usize| shown(files[at].0.as_os_str());
+        let (module, importer) = (name(one.module), name(one.importer));
+        let unused = match one.kept {
+            Some(kept) if kept == one.module => format!("{importer} was not used"),
+            Some(_) => format!("{module} was not used"),
+            None => "neither was used".to_owned(),
+        };
+        answer.missing(format_args!(
+            "bpl-xref: vcall: {module} does not export {} of the symbols that {importer} imports \
+             from it, the first one {}, so they cannot be loaded together and {unused}",
+            one.lacking, one.first
+        ))?;
+    }
+    answer.tables(&report.tables)?;
+    if let Some(text) = unanswered(report) {
+        answer.missing(format_args!("bpl-xref: vcall: {text}"))?;
+    }
+    let what = "not settled by a flow that a limit cut short";
+    if let Some(text) = told(report, &report.limited, what, "limit") {
+        answer.missing(format_args!("bpl-xref: vcall: {text}"))?;
+    }
+    Ok(answer)
+}
+
+/// What the quotas of a run left without an answer, or with one that more work
+/// could have narrowed or taken away.
+fn unanswered(report: &VcallReport) -> Option<String> {
+    let cuts = [
+        told(report, &report.incomplete, "without an answer", "quota"),
+        told(
+            report,
+            &report.unread,
+            "answered without all that could narrow them",
+            "quota",
+        ),
+        told(
+            report,
+            &report.unentered,
+            "answered without all that may enter their functions past the start",
+            "quota",
+        ),
+    ];
+    let cuts: Vec<_> = cuts.into_iter().flatten().collect();
+    let all = cuts.join(" and ");
+    // A limit of one flow is the same however many sites are asked.
+    let shared = [&report.incomplete, &report.unread, &report.unentered]
+        .into_iter()
+        .flat_map(|cut| &cut.quotas)
+        .any(|(cause, _)| cause.is_shared());
+    let advice = if shared {
+        ". Ask for fewer sites in each run"
+    } else {
+        ""
+    };
+    (!cuts.is_empty()).then(|| format!("{all}{advice}"))
+}
+
+/// How many sites are in `cut`, which are `what`, by the `kind` of each cause.
+fn told(report: &VcallReport, cut: &Cut, what: &str, kind: &str) -> Option<String> {
+    let (site, _) = cut.lowest?;
+    let causes = cut.quotas.iter();
+    let causes: Vec<_> = causes
+        .map(|&(cause, sites)| format!("{} for {sites}", exhaustion_text(cause)))
+        .collect();
+    Some(format!(
+        "{} of {} sites {what} ({kind} {}, lowest address 0x{:08x})",
+        cut.sites,
+        report.distinct,
+        causes.join(", "),
+        site.0
+    ))
+}
+
+fn run_vmt(path: &Path, options: &VmtOptions) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let imports = ImportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
+    let imports = ImportTable::parse(&image, &mut budget)?;
     let result = write_output(|out| vmt_command(out, &image, &imports, options, &mut budget))
         .map_err(Failure::Output)?;
+    let mut answer = Answer::about([(path, &image)])?;
     match result {
         Ok(report) => {
-            import_warnings(&imports)?;
-            vmt_warnings(&report)?;
+            import_warnings(&mut answer, &imports)?;
+            vmt_warnings(&mut answer, &report)?;
             if report.skipped_methods > 0 {
-                note(format_args!(
+                answer.missing(format_args!(
                     "bpl-xref: vmt names: {} published methods with no direct code target were skipped",
                     report.skipped_methods
                 ))?;
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(answer)
         }
         Err(VmtCommandError::NoClasses(report)) => {
-            import_warnings(&imports)?;
-            vmt_warnings(&report)?;
-            Ok(finish(
-                1,
-                format_args!(
-                    "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
-                ),
-            ))
+            import_warnings(&mut answer, &imports)?;
+            vmt_warnings(&mut answer, &report)?;
+            Ok(answer.refused(format_args!(
+                "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
+            )))
         }
         Err(VmtCommandError::NoClass(report)) => {
-            import_warnings(&imports)?;
-            vmt_warnings(&report)?;
-            Ok(finish(
-                1,
-                format_args!("bpl-xref: no class with that name (run without CLASS to list them)"),
-            ))
+            import_warnings(&mut answer, &imports)?;
+            vmt_warnings(&mut answer, &report)?;
+            Ok(answer.refused(format_args!(
+                "bpl-xref: no class with that name (run without CLASS to list them)"
+            )))
         }
-        Err(VmtCommandError::Error(err)) => Err(err.to_string().into()),
+        Err(VmtCommandError::Error(err)) => Err(err.into()),
     }
 }
 
-fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, Failure> {
+fn run_enum(path: &Path, types: &[String]) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let imports = ImportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
+    let imports = ImportTable::parse(&image, &mut budget)?;
     let result = write_output(|out| enum_command(out, &image, &imports, types, &mut budget))
         .map_err(Failure::Output)?;
+    let mut answer = Answer::about([(path, &image)])?;
     match result {
         Ok(report) => {
-            import_warnings(&imports)?;
-            enum_warnings(&report)?;
-            Ok(ExitCode::SUCCESS)
+            import_warnings(&mut answer, &imports)?;
+            enum_warnings(&mut answer, &report)?;
+            Ok(answer)
         }
         Err(EnumCommandError::NoTypes(report)) => {
-            import_warnings(&imports)?;
-            enum_warnings(&report)?;
-            Ok(finish(
-                1,
-                format_args!(
-                    "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)"
-                ),
-            ))
+            import_warnings(&mut answer, &imports)?;
+            enum_warnings(&mut answer, &report)?;
+            Ok(answer.refused(format_args!(
+                "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)"
+            )))
         }
-        Err(EnumCommandError::Error(err)) => Err(err.to_string().into()),
+        Err(EnumCommandError::Error(err)) => Err(err.into()),
     }
 }
 
-fn event_warnings(report: Option<&EventReport>) -> Result<(), Failure> {
+fn event_warnings(answer: &mut Answer, report: Option<&EventReport>) -> Result<(), Failure> {
     let Some(report) = report else {
         return Ok(());
     };
-    warn("relocations", report.relocations, &report.relocation_issues)?;
-    warn("exports", report.exports.state, &report.exports.issues)?;
-    warn("imports", report.imports.state, &report.imports.issues)?;
-    warn(
+    answer.table("relocations", report.relocations, &report.relocation_issues)?;
+    answer.table("exports", report.exports.state, &report.exports.issues)?;
+    answer.table("imports", report.imports.state, &report.imports.issues)?;
+    answer.table(
         "method tables",
         report.methods.state,
         &report.methods.issues,
     )?;
-    warn("ancestry", report.ancestry.state, &report.ancestry.issues)
+    answer.table("ancestry", report.ancestry.state, &report.ancestry.issues)?;
+    class_warnings(answer, report.unread_classes)
 }
 
-fn vmt_warnings(report: &bpl_xref::VmtReport) -> Result<(), Failure> {
-    warn("relocations", report.relocations, &report.relocation_issues)?;
-    warn(
+fn class_warnings(answer: &mut Answer, unread: u64) -> Result<(), Failure> {
+    if unread > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: {unread} classes have names outside ASCII and were skipped"
+        ))?;
+    }
+    Ok(())
+}
+
+fn vmt_warnings(answer: &mut Answer, report: &bpl_xref::VmtReport) -> Result<(), Failure> {
+    answer.table("relocations", report.relocations, &report.relocation_issues)?;
+    answer.table(
         "method tables",
         report.methods.state,
         &report.methods.issues,
     )?;
-    warn("field tables", report.fields.state, &report.fields.issues)?;
-    warn(
+    answer.table("field tables", report.fields.state, &report.fields.issues)?;
+    answer.table(
         "field class tables",
         report.field_types.state,
         &report.field_types.issues,
     )?;
-    warn(
+    answer.table(
         "interface tables",
         report.interfaces.state,
         &report.interfaces.issues,
     )?;
-    warn("ancestry", report.ancestry.state, &report.ancestry.issues)
+    answer.table("ancestry", report.ancestry.state, &report.ancestry.issues)?;
+    if report.unread_methods > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: vmt names: {} published methods have names that are not ASCII identifiers and were skipped",
+            report.unread_methods
+        ))?;
+    }
+    class_warnings(answer, report.unread_classes)
 }
 
-fn import_warnings(imports: &ImportTable) -> Result<(), Failure> {
+fn import_warnings(answer: &mut Answer, imports: &ImportTable) -> Result<(), Failure> {
     let issues = imports.status().issues().collect::<Vec<_>>();
-    warn("imports", imports.status().state(), &issues)
+    answer.table("imports", imports.status().state(), &issues)
 }
 
-fn enum_warnings(report: &bpl_xref::EnumReport) -> Result<(), Failure> {
+fn enum_warnings(answer: &mut Answer, report: &bpl_xref::EnumReport) -> Result<(), Failure> {
     if report.ambiguous > 0 {
-        note(format_args!(
+        answer.missing(format_args!(
             "bpl-xref: enum: {} structures map to more than one RVA and were skipped",
             report.ambiguous
         ))?;
     }
     if report.unmapped > 0 {
-        note(format_args!(
+        answer.missing(format_args!(
             "bpl-xref: enum: {} structures have no single mapped region and were skipped",
             report.unmapped
         ))?;
     }
     if report.unrecovered > 0 {
-        note(format_args!(
+        answer.missing(format_args!(
             "bpl-xref: enum: {} structures have no recoverable names or base type",
             report.unrecovered
+        ))?;
+    }
+    if report.unread > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: enum: {} structures have names outside ASCII and were skipped",
+            report.unread
         ))?;
     }
     Ok(())
@@ -1183,30 +1658,29 @@ fn open_image<'a>(
     min_memory: u64,
     min_work: u64,
     allow_64: bool,
-) -> Result<PeView<'a>, String> {
-    let size = std::fs::metadata(path)
-        .map_err(|err| err.to_string())?
-        .len();
-    let mut limits = Limits::for_inputs([size]).map_err(|err| err.to_string())?;
+) -> Result<PeView<'a>, Failure> {
+    let size = std::fs::metadata(path).map_err(Error::from)?.len();
+    let mut limits = Limits::for_inputs([size])?;
     limits.memory_bytes = limits.memory_bytes.max(min_memory);
     limits.work = limits.work.max(min_work);
-    *budget = Budget::new(limits);
-    let bytes = ImageBytes::open(path, budget).map_err(|err| err.to_string())?;
+    *budget = Budget::new(outside::limits(limits));
+    let bytes = ImageBytes::open(path, budget)?;
     *file = Some(bytes);
-    let image =
-        PeView::parse(file.as_ref().unwrap().as_slice(), budget).map_err(|err| err.to_string())?;
+    let image = PeView::parse(file.as_ref().unwrap().as_slice(), budget)?;
+    // For the look of `Answer::about` at each section.
+    budget.work(image.sections().len() as u64)?;
     if image.kind() != PeKind::Pe32 && !allow_64 {
-        return Err("64-bit PE, only 32-bit code uses absolute pointers".to_owned());
+        return Err(wide_image());
     }
     Ok(image)
 }
 
-fn run_strings(path: &Path) -> Result<(), Failure> {
+fn run_strings(path: &Path) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 0, 0, false)?;
-    let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
-    let report = string_analysis(&image, &exports, &mut budget).map_err(|err| err.to_string())?;
+    let exports = ExportTable::parse(&image, &mut budget)?;
+    let report = string_analysis(&image, &exports, &mut budget)?;
     write_output(|out| {
         for line in &report.lines {
             out.write_all(line.as_bytes())?;
@@ -1216,35 +1690,52 @@ fn run_strings(path: &Path) -> Result<(), Failure> {
     })
     .and_then(|written| written)
     .map_err(Failure::Output)?;
-    warn("resources", report.resources, &report.resource_issues)?;
-    warn("relocations", report.relocations, &report.relocation_issues)?;
+    let mut answer = Answer::about([(path, &image)])?;
+    answer.table("resources", report.resources, &report.resource_issues)?;
+    answer.table("relocations", report.relocations, &report.relocation_issues)?;
+    let export_issues = exports.status().issues().collect::<Vec<_>>();
+    answer.table("exports", exports.status().state(), &export_issues)?;
+    literal_warnings(&mut answer, report.long_literals, report.long_pchars)?;
+    Ok(answer)
+}
+
+fn literal_warnings(answer: &mut Answer, long: u64, pchars: u64) -> Result<(), Failure> {
+    if long > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: {long} literals of more than 65536 characters were skipped"
+        ))?;
+    }
+    if pchars > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: {pchars} strings were skipped, each a PChar of more than 4095 characters or a PWideChar of more than 4096"
+        ))?;
+    }
     Ok(())
 }
 
-fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, Failure> {
+fn run_str(path: &Path, needles: &[String]) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let mut analysis = Analysis::new(&image, &mut budget);
-    analysis.exports().map_err(|err| err.to_string())?;
-    let report = write_output(|out| str_command(out, &mut analysis, needles))
-        .map_err(Failure::Output)?
-        .map_err(|err| err.to_string())?;
-    warn("resources", report.resources, &report.resource_issues)?;
-    warn("relocations", report.relocations, &report.relocation_issues)?;
-    warn("exports", report.exports, &report.export_issues)?;
-    // A partial attribution is not an error, the summary tells what the
-    // budget left out.
+    analysis.exports()?;
+    let report =
+        write_output(|out| str_command(out, &mut analysis, needles)).map_err(Failure::Output)??;
+    let mut answer = Answer::about([(path, &image)])?;
+    answer.table("resources", report.resources, &report.resource_issues)?;
+    answer.table("relocations", report.relocations, &report.relocation_issues)?;
+    answer.table("exports", report.exports, &report.export_issues)?;
+    literal_warnings(&mut answer, report.long_literals, report.long_pchars)?;
     if let Some(summary) = &report.references {
-        note(format_args!("{summary}"))?;
+        answer.summary(summary.incomplete(), format_args!("{summary}"))?;
     }
     if !report.matched {
-        return Ok(finish(1, format_args!("bpl-xref: no match")));
+        return Ok(answer.refused(format_args!("bpl-xref: no match")));
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(answer)
 }
 
-fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, Failure> {
+fn run_calls(path: &Path, targets: &[String]) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
@@ -1252,65 +1743,73 @@ fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, Failure> {
         calls_command(out, &image, targets, CallsOptions::default(), &mut budget)
     })
     .map_err(Failure::Output)?;
+    let mut answer = Answer::about([(path, &image)])?;
     let report = match result {
         Ok(report) => report,
-        Err(CallsError::Unknown(arg)) => {
-            return Ok(finish(
-                1,
-                format_args!("bpl-xref: {arg} is neither a hex address nor an export name"),
-            ));
+        Err(CallsError::Unknown { argument, tables }) => {
+            answer.tables(&tables)?;
+            return Ok(answer.refused(format_args!(
+                "bpl-xref: {argument} is neither a hex address nor an export name"
+            )));
         }
-        Err(CallsError::Error(err)) => return Err(err.to_string().into()),
-        Err(CallsError::Flow(err)) => return Err(format!("flow query failed ({err:?})").into()),
+        Err(CallsError::Error(err)) => return Err(err.into()),
+        Err(CallsError::Flow(err)) => return Err(AnalysisError::Flow(err).into()),
     };
     if let Some((state, issues)) = &report.relocations {
-        warn("relocations", *state, issues)?;
+        answer.table("relocations", *state, issues)?;
     }
-    warn("exports", report.exports, &report.export_issues)?;
+    answer.table("exports", report.exports, &report.export_issues)?;
     if report.stopped_scan == Some(bpl_xref::StoppedScan::Pointers) {
-        note(format_args!(
+        answer.missing(format_args!(
             "bpl-xref: calls: the pointer lookup stopped, the branch scan did not"
         ))?;
     }
-    note(format_args!("{}", report.summary))?;
-    Ok(ExitCode::SUCCESS)
+    let summary = &report.summary;
+    answer.summary(summary.incomplete(), format_args!("{summary}"))?;
+    Ok(answer)
 }
 
-fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, Failure> {
+fn run_dfm(path: &Path, options: &DfmOptions) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 512 << 20, 512 << 20, true)?;
     let result = write_output(|out| dfm_command(out, &image, options, &mut budget))
         .map_err(Failure::Output)?;
+    let mut answer = Answer::about([(path, &image)])?;
     match result {
         Ok(report) => {
-            warn("resources", report.resources, &report.resource_issues)?;
-            event_warnings(report.events.as_ref())?;
-            Ok(ExitCode::SUCCESS)
+            dfm_warnings(&mut answer, &report)?;
+            Ok(answer)
         }
         Err(DfmCommandError::NoForms(report)) => {
-            warn("resources", report.resources, &report.resource_issues)?;
-            event_warnings(report.events.as_ref())?;
-            Ok(finish(
-                1,
-                format_args!("bpl-xref: no form resources (RCDATA starting with TPF0)"),
-            ))
+            dfm_warnings(&mut answer, &report)?;
+            Ok(answer.refused(format_args!(
+                "bpl-xref: no form resources (RCDATA starting with TPF0)"
+            )))
         }
         Err(DfmCommandError::NoSelection(report)) => {
-            warn("resources", report.resources, &report.resource_issues)?;
-            event_warnings(report.events.as_ref())?;
-            Ok(finish(
-                1,
-                format_args!(
-                    "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
-                ),
-            ))
+            dfm_warnings(&mut answer, &report)?;
+            Ok(answer.refused(format_args!(
+                "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
+            )))
         }
-        Err(DfmCommandError::Error(err)) => Err(err.to_string().into()),
+        Err(DfmCommandError::Error(err)) => Err(err.into()),
     }
 }
 
-fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, Failure> {
+fn dfm_warnings(answer: &mut Answer, report: &DfmReport) -> Result<(), Failure> {
+    answer.table("resources", report.resources, &report.resource_issues)?;
+    event_warnings(answer, report.events.as_ref())?;
+    if report.unreadable > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: dfm: {} forms could not be read",
+            report.unreadable
+        ))?;
+    }
+    Ok(())
+}
+
+fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<Answer, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
@@ -1319,33 +1818,21 @@ fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, Failure
     let report = match result {
         Ok(report) => report,
         Err(CommandError::Outside(address)) => {
-            return Ok(finish(
-                1,
-                format_args!("bpl-xref: 0x{address:08x} is not inside the file"),
-            ));
+            return Ok(Answer::about([(path, &image)])?.refused(format_args!(
+                "bpl-xref: 0x{address:08x} is not inside the file"
+            )));
         }
-        Err(CommandError::Error(err)) => return Err(err.to_string().into()),
+        Err(CommandError::Error(err)) => return Err(err.into()),
     };
     note(format_args!(
         "bpl-xref: {} import thunks, {} string literals",
         report.thunks, report.strings
     ))?;
-    warn("relocations", report.relocations, &report.relocation_issues)?;
-    Ok(ExitCode::SUCCESS)
-}
-
-fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) -> Result<(), Failure> {
-    if !matches!(state, TableState::Partial | TableState::Invalid) {
-        return Ok(());
-    }
-    note(format_args!("bpl-xref: {name}: {}", state.as_str()))?;
-    for (issue, count) in issues {
-        note(format_args!(
-            "bpl-xref: {name} {} ({count})",
-            issue.as_str()
-        ))?;
-    }
-    Ok(())
+    let mut answer = Answer::about([(path, &image)])?;
+    answer.table("relocations", report.relocations, &report.relocation_issues)?;
+    answer.table("imports", report.imports, &report.import_issues)?;
+    literal_warnings(&mut answer, report.long_literals, report.long_pchars)?;
+    Ok(answer)
 }
 
 #[cfg(test)]
@@ -1353,7 +1840,53 @@ mod tests {
     use std::cell::Cell;
     use std::io::{self, Write};
 
-    use super::{Tracked, hidden, parse_depth, reader_left, shown, write_through};
+    use bpl_xref::Va;
+    use bpl_xref::cfg::CfgResource;
+    use bpl_xref::locate::Exhaustion;
+    use bpl_xref::vcall::{Cut, VcallReport};
+
+    use super::{Tracked, hidden, parse_depth, reader_left, shown, unanswered, write_through};
+
+    #[test]
+    fn the_sites_without_an_answer_are_told_by_quota_and_by_their_lowest_address() {
+        let work = Exhaustion::Cfg(CfgResource::ParentWork);
+        let mut report = VcallReport {
+            distinct: 9,
+            functions: 1,
+            incomplete: Cut {
+                sites: 5,
+                lowest: Some((Va(0x40_1000), work)),
+                quotas: vec![(work, 3), (Exhaustion::Cfg(CfgResource::Redecode), 2)],
+            },
+            unread: Cut::default(),
+            ..VcallReport::default()
+        };
+        let text = unanswered(&report).unwrap();
+        let told = "5 of 9 sites without an answer (quota ParentWork for 3, Redecode for 2, lowest address 0x00401000).";
+        assert!(text.starts_with(told), "{text}");
+        report.unread = Cut {
+            sites: 1,
+            lowest: Some((Va(0x40_2000), work)),
+            quotas: vec![(work, 1)],
+        };
+        let both = unanswered(&report).unwrap();
+        let more = " and 1 of 9 sites answered without all that could narrow them (quota ParentWork for 1, lowest address 0x00402000). Ask for fewer";
+        assert!(both.contains(more), "{both}");
+        report.incomplete = Cut::default();
+        let one = unanswered(&report).unwrap();
+        assert!(one.starts_with("1 of 9 sites answered without"), "{one}");
+        let span = Exhaustion::Cfg(CfgResource::Span);
+        report.unread.quotas = vec![(span, 1)];
+        let fixed = unanswered(&report).unwrap();
+        assert!(fixed.contains("quota Span"), "{fixed}");
+        assert!(!fixed.contains("Ask for"), "{fixed}");
+        // Fewer sites do not give more instructions to a list.
+        report.unread.quotas = vec![(Exhaustion::Cfg(CfgResource::Instructions), 1)];
+        let one = unanswered(&report).unwrap();
+        assert!(one.ends_with("0x00402000)"), "{one}");
+        report.unread = Cut::default();
+        assert_eq!(unanswered(&report), None);
+    }
 
     /// Fails each call with the next error of `errors`, then takes the rest.
     struct Failing(Vec<io::ErrorKind>);

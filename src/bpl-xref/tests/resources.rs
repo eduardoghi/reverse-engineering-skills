@@ -91,6 +91,37 @@ fn walks_string_table_entries() {
     assert_eq!(body.len(), 8);
 }
 
+/// A directory of size 0 is empty only when its root says so.
+#[test]
+fn a_directory_without_a_size_is_whole_when_its_root_is_empty() {
+    let parse = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut data = image();
+        put_u32(&mut data, OPTIONAL + 96 + 2 * 8 + 4, 0);
+        change(&mut data);
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let resources = Resources::parse(&view, &mut budget).unwrap();
+        assert!(resources.entries().is_empty());
+        let issues: Vec<_> = resources.status().issues().collect();
+        (resources.status().state(), issues)
+    };
+    let damaged = (
+        TableState::Invalid,
+        vec![(TableIssue::ResourceDirectory, 1)],
+    );
+    assert_eq!(parse(&|_| ()), (TableState::Complete, vec![]));
+    // An entry with a name and one with a number.
+    for count in [12, 14] {
+        assert_eq!(
+            parse(&|data| put_u16(data, at(RESOURCE_RVA) + count, 1)),
+            damaged
+        );
+    }
+    // A root outside the image.
+    let root = OPTIONAL + 96 + 2 * 8;
+    assert_eq!(parse(&|data| put_u32(data, root, 0x7000_0000)), damaged);
+}
+
 #[test]
 fn a_cyclic_directory_is_damaged_without_looping() {
     let mut data = image();

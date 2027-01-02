@@ -11,9 +11,9 @@ use bpl_xref::cfg::{
     CfgBudget, CfgLimits, CfgResource, DataKind, DataRange, EDGE_CONDITIONAL_FALSE,
     EDGE_CONDITIONAL_TRUE, EDGE_EXC_HANDLER, EDGE_EXC_RETURN, EDGE_FLAG_REGION_SUMMARY, EDGE_NEXT,
     EDGE_TABLE_CASE, EDGE_UNCONDITIONAL, Edge, ExceptionFrame, FRAME_CONT_UNREACHED,
-    FRAME_HAS_ELSE, FRAME_INDIRECT_TERMINAL, FRAME_REGION_APPROX, FRAME_STUB_BY_NAME,
-    FRAME_STUB_BY_SIGNATURE, FlowMetrics, FlowOptions, FlowStatus, FrameKind, JumpTable,
-    MAX_FRAME_DEPTH, MAX_ON_ENTRIES, NO_PARENT, OnEntry, PartialReason, UnresolvedEdge,
+    FRAME_HAS_ELSE, FRAME_INDIRECT_TERMINAL, FRAME_REGION_APPROX, FRAME_SHORT_BACK,
+    FRAME_STUB_BY_NAME, FRAME_STUB_BY_SIGNATURE, FlowMetrics, FlowOptions, FlowStatus, FrameKind,
+    JumpTable, MAX_FRAME_DEPTH, MAX_ON_ENTRIES, NO_PARENT, OnEntry, PartialReason, UnresolvedEdge,
     UnresolvedReason,
 };
 use bpl_xref::locate::{Coverage, DecodedAt, Exhaustion, Locator, Owner};
@@ -418,7 +418,7 @@ fn finally_adds_a_summary_edge_and_the_normal_exit() {
             parent: NO_PARENT,
             entries_len: 0,
             kind: FrameKind::Finally,
-            flags: FRAME_REGION_APPROX | FRAME_STUB_BY_SIGNATURE,
+            flags: FRAME_REGION_APPROX | FRAME_STUB_BY_SIGNATURE | FRAME_SHORT_BACK,
         }]
     );
     assert_eq!(
@@ -863,6 +863,8 @@ fn implausible_on_tables_are_rejected() {
         code.at(layout.cont, &[0xc3]);
         mutate(&mut code, &layout, &handlers);
         let flow = build(&code, true);
+        let limit = (name == "count above the limit").then_some(CfgResource::Edges);
+        assert_eq!(flow.unresolved[0].limit, limit, "{name}");
         assert_eq!(
             flow.reasons(),
             vec![UnresolvedReason::ExceptionTable],
@@ -1912,27 +1914,34 @@ fn frame_transition_checks_grow_linearly_with_the_frames() {
 
 #[test]
 fn absent_needs_every_start_within_the_span_among_the_candidates() {
-    let mut code = Code::new(Mode::Signature);
     let target = TEXT_RVA + 0x100;
-    code.jmp(TEXT_RVA, target);
-    let weak: Vec<u32> = (0..4).map(|n| TEXT_RVA + 0x10 + 4 * n).collect();
-    for &start in &weak {
-        code.at(start, &[0x90, 0xc3]);
-    }
-    code.at(target, &[0x90, 0x90, 0xc3]);
-    code.call(0x1b00, TEXT_RVA);
-    for (n, &start) in weak.iter().enumerate() {
-        code.call(0x1b10 + 5 * n as u32, start);
-    }
-    let data = image(&code, None);
-    let whole = build_with(&data, locate_options(), None);
-    assert!(whole.exhaustive && whole.has_instruction(target));
-    // The four nearest starts leave the address out, the fifth holds it.
-    let (decoded, _) = locate_all(&data, &[target]);
-    assert!(
-        matches!(decoded[0], DecodedAt::NotRecovered { candidates: 4 }),
-        "{:?}",
+    let answer = |count: u32| {
+        let mut code = Code::new(Mode::Signature);
+        code.jmp(TEXT_RVA, target);
+        let weak: Vec<u32> = (0..count).map(|n| TEXT_RVA + 0x10 + 4 * n).collect();
+        for &start in &weak {
+            code.at(start, &[0x90, 0xc3]);
+        }
+        code.at(target, &[0x90, 0x90, 0xc3]);
+        code.call(0x1b00, TEXT_RVA);
+        for (n, &start) in weak.iter().enumerate() {
+            code.call(0x1b10 + 5 * n as u32, start);
+        }
+        let data = image(&code, None);
+        let whole = build_with(&data, locate_options(), None);
+        assert!(whole.exhaustive && whole.has_instruction(target));
+        let (decoded, _) = locate_all(&data, &[target]);
         decoded[0]
+    };
+    // The four nearest starts leave the address out, the fifth holds it, and
+    // the second examination looks at the next four.
+    let fifth = answer(4);
+    assert!(matches!(fifth, DecodedAt::Start { .. }), "{fifth:?}");
+    // The ninth is examined by neither.
+    let ninth = answer(8);
+    assert!(
+        matches!(ninth, DecodedAt::NotRecovered { candidates: 4 }),
+        "{ninth:?}"
     );
 }
 

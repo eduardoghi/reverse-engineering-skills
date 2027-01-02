@@ -70,6 +70,32 @@ impl Pe {
         self
     }
 
+    /// A function at `rva` with a try/finally whose stub, 0x26 bytes in, jumps
+    /// to `HandleFinally`, exported at `handle_finally`, and back to the
+    /// finally body with a short jump. Returns the address after its `ret`,
+    /// 9 bytes past the start of the stub.
+    pub fn finally_frame(&mut self, rva: u32, handle_finally: u32) -> u32 {
+        let va = |rva: u32| (BASE as u32 + rva).to_le_bytes();
+        let stub = rva + 0x26;
+        // push ebp; mov ebp, esp; xor eax, eax; push ebp; push stub;
+        // push fs:[eax]; mov fs:[eax], esp; nop * 4; xor eax, eax; pop edx;
+        // pop ecx; pop ecx; mov fs:[eax], edx; push continuation
+        let mut body = vec![0x55, 0x8b, 0xec, 0x31, 0xc0, 0x55, 0x68];
+        body.extend_from_slice(&va(stub));
+        body.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
+        body.extend_from_slice(&[0x90, 0x90, 0x90, 0x90]);
+        body.extend_from_slice(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0x68]);
+        body.extend_from_slice(&va(stub + 7));
+        // The finally body, `mov al, 0xb8; nop`, and its ret.
+        body.extend_from_slice(&[0xb0, 0xb8, 0x90, 0xc3, 0xe9]);
+        body.extend_from_slice(&handle_finally.wrapping_sub(stub + 5).to_le_bytes());
+        // jmp to the finally body; pop ebp; ret
+        body.extend_from_slice(&[0xeb, 0xf5, 0x5d, 0xc3]);
+        self.export("@System@@HandleFinally$qqrv", handle_finally);
+        self.code(rva, &body);
+        rva + body.len() as u32
+    }
+
     pub fn build(&self) -> Vec<u8> {
         let relocated = !self.relocations.is_empty();
         let mut data =
@@ -209,3 +235,36 @@ impl Pe {
         data
     }
 }
+
+/// The file `data` with one more section, of `size` bytes mapped.
+pub fn with_section(mut data: Vec<u8>, rva: u32, bytes: &[u8], size: u32, flags: u32) -> Vec<u8> {
+    let table = OPTIONAL + 96 + 16 * 8;
+    let count = usize::from(data[0x86]);
+    let word = |bytes: &[u8]| u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let mut headers: Vec<[u8; 40]> = data[table..table + 40 * count]
+        .chunks(40)
+        .map(|header| header.try_into().unwrap())
+        .collect();
+    let mut header = [0; 40];
+    header[..5].copy_from_slice(b".more");
+    let fields = [size, rva, bytes.len() as u32, data.len() as u32];
+    for (at, field) in fields.into_iter().enumerate() {
+        put32(&mut header, 8 + 4 * at, field);
+    }
+    put32(&mut header, 36, flags);
+    headers.push(header);
+    headers.sort_by_key(|header| word(header));
+    for (at, header) in headers.iter().enumerate() {
+        data[table + 40 * at..][..40].copy_from_slice(header);
+    }
+    data[0x86] += 1;
+    data.extend_from_slice(bytes);
+    let end = (rva + size).next_multiple_of(0x1000);
+    if end > IMAGE_SIZE + 0x1000 {
+        put32(&mut data, OPTIONAL + 56, end);
+    }
+    data
+}
+
+/// The flags of a section with code.
+pub const CODE: u32 = 0x6000_0020;

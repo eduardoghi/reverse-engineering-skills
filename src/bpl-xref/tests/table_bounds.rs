@@ -9,7 +9,7 @@
 //! and `calls` then drops true sites there.
 
 use bpl_xref::analysis::Analysis;
-use bpl_xref::case::{CaseEvidence, CaseMap, CaseOutcome, case_maps, run_case};
+use bpl_xref::case::{CaseEvidence, CaseMap, CaseOutcome, case_maps, case_maps_with, run_case};
 use bpl_xref::cfg::{
     CfgBudget, CfgLimits, FlowCache, FlowOptions, MAX_BOUND_CHAIN, Unfollowed, UnresolvedReason,
 };
@@ -103,15 +103,22 @@ fn program(entries: u32, write: impl FnOnce(&mut Code<'_>) -> u32) -> (Pe, u32) 
     (pe, site)
 }
 
-fn outcome(data: &[u8], site: u32) -> CaseOutcome {
+/// What `case` says about a jump. `again` asks a flow for the bound of a
+/// region when its chain gives none.
+fn asked(data: &[u8], site: u32, again: bool) -> CaseOutcome {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    let mut report = case_maps(&mut analysis, &[va(site)]).unwrap();
-    report.outcomes.remove(0)
+    let report = case_maps_with(&mut analysis, &[va(site)], again).unwrap();
+    report.outcomes().next().unwrap().clone()
 }
 
-/// Selector values of the map, `None` when `case` gives none.
+/// What the chain before the jump alone gives.
+fn outcome(data: &[u8], site: u32) -> CaseOutcome {
+    asked(data, site, false)
+}
+
+/// Selector values of the map of [`outcome`], `None` when there is none.
 fn values(data: &[u8], site: u32) -> Option<u32> {
     match outcome(data, site) {
         CaseOutcome::Map(map) => Some(map.bound),
@@ -293,6 +300,50 @@ fn a_branch_above_a_mask_leaves_its_table_unknown() {
     // jmp L; ret; L. The mask is reached by a jump only.
     let reached = |code: &mut Code<'_>| code.short(0xeb, START + 3).raw("c3").raw(MASK).dispatch();
     assert_eq!(in_a_flow_and_in_bytes(8, reached), (None, None));
+}
+
+/// First value and number of values of the map that every path into the jump
+/// bounds, for a jump whose chain gives none.
+fn by_paths(entries: u32, write: impl FnOnce(&mut Code<'_>) -> u32) -> Option<(u32, usize)> {
+    let (mut pe, site) = program(entries, write);
+    pe.export("Dispatch", START);
+    let data = pe.build();
+    assert_eq!(values(&data, site), None);
+    match asked(&data, site, true) {
+        CaseOutcome::Map(map) => Some((map.slots[0].value, map.slots.len())),
+        CaseOutcome::Refused { .. } => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn every_path_into_a_mask_gives_what_its_chain_refuses() {
+    // What runs before `and eax, 7; jmp [eax*4 + TABLE]`.
+    let masked = [
+        ("mov eax, 3", "b803000000", Some((3, 1))),
+        ("mov eax, 0x2424448b", "b88b442424", Some((3, 1))),
+        ("xor eax, eax", "8b03 33c0", Some((0, 1))),
+        // How many values there are says nothing of the table.
+        ("shr eax, 0x1d", "c1e81d", None),
+        ("movzx eax, cl; shr eax, 5", "0fb6c1 c1e805", None),
+        ("mov eax, [ebx]", "8b03", None),
+        ("and eax, 5", "83e005", None),
+        ("shl eax, 1", "d1e0", None),
+        ("xchg eax, ecx", "91", None),
+    ];
+    for (text, before, expected) in masked {
+        assert_eq!(
+            by_paths(8, |code| code.raw(before).raw(MASK).dispatch()),
+            expected,
+            "{text}"
+        );
+    }
+    // cmp eax, 5; ja END
+    let tested = |code: &mut Code<'_>| code.raw("83f805").short(JA, END).raw(MASK).dispatch();
+    assert_eq!(by_paths(6, tested), Some((0, 6)));
+    // jmp L; ret; L
+    let reached = |code: &mut Code<'_>| code.short(0xeb, START + 3).raw("c3").raw(MASK).dispatch();
+    assert_eq!(by_paths(8, reached), None);
 }
 
 #[test]
