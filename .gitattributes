@@ -1,4 +1,3 @@
-*.cmd text eol=crlf
 # Fixture files keep their exact bytes. The tests compare them byte for byte or by SHA-256, and the
 # copies taken from other repositories have to match the commits they come from.
 tests/fixtures/inno/src/** -text

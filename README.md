@@ -322,6 +322,16 @@ does. When the program is ended from outside, the tool and what it started end w
 what it left running goes on. While a tool runs, nothing it starts can leave its job object, so a script of
 `pe-emu run` that asks Windows to start a process outside of the job gets an error.
 
+For a tool written in Rust the script of `bin/` is a shell launcher, and the program follows it without a shell. It
+starts the executable of `bin\native\windows-amd64`, or the Python version when `<TOOL>_BACKEND` is `python`, such as
+`UE_SAVE_BACKEND`. When the executable of a release is missing or damaged, the tool ends with status 127, on Windows
+and on Linux, and doesn't run the Python version unless that variable asks for it. Install the plugin again. An
+executable counts as damaged when it doesn't start as a program of the system. One that does and is cut short, or on
+Windows one that holds only `MZ`, is handed to the system, and the Python version doesn't run either. When Windows
+can't start it, the status is 126. On Linux the status is the one of the system, such as 126 or 139. A clone
+without these programs can't run such a script with Python. Run `python src\<tool>\reference\<tool>` there, or the
+executable of `bin\native\windows-amd64` once it is built.
+
 The program takes `python.exe` and `bash.exe` from the first absolute directory of `PATH` that has one, never from the
 current directory, which can hold files under analysis. The `python.bat` of pyenv-win stands for the `python.exe` of
 the version in `PYENV_VERSION` or of the global one, and the `.python-version` of a folder isn't read. Any other
@@ -397,12 +407,12 @@ codex plugin add reverse-engineering-skills@reverse-engineering-skills
 ```
 
 When a release is bad, the usual update commands bring its replacement, which can be a newer release or an earlier
-one put back. 0.3.0 is the first release that can be installed from the release repository, so there is none before it
-to put back. If it has to be withdrawn before another one exists, the address of the development repository goes back
-to installing the files of its own `main` branch, without executables, and the usual update commands bring them to the
-copies installed from there. A copy from the release repository stays on the withdrawn release until a newer one is
-published. To leave it sooner, change to the address of the development repository. This helps only once the release is
-withdrawn there, because until then both addresses install the same one:
+one put back. 0.3.0 is never put back, because its `.cmd` files have a flaw that 0.4.0 fixed, so there is none before
+0.4.0 to put back. If that one has to be withdrawn before another one exists, the address of the development
+repository goes back to installing the files of its own `main` branch, without executables, and the usual update
+commands bring them to the copies installed from there. A copy from the release repository stays on the withdrawn
+release until a newer one is published. To leave it sooner, change to the address of the development repository. This
+helps only once the release is withdrawn there, because until then both addresses install the same one:
 
 ```sh
 claude plugin marketplace remove reverse-engineering-skills

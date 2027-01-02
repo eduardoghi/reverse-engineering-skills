@@ -3,11 +3,12 @@
 #   launch TOOL DEFAULT BACKEND "$@"
 #
 # with $bin as the directory of the launcher. DEFAULT is rust, python, or rust-or-python, which is Python when
-# there is no executable for this machine. BACKEND is what the user asked for in <TOOL>_BACKEND, rust or python,
-# or empty. launch.cmd does the same on cmd and PowerShell.
+# no executable is expected for this machine. BACKEND is what the user asked for in <TOOL>_BACKEND, rust or python,
+# or empty. src/entry does the same on cmd and PowerShell.
 #
-# Python in place of an executable is always said, on one line of stderr. Where nobody expects an executable, only
-# the first call says it. That is a copy that isn't a release, which has bin/native/release.json, a system that the
+# A release, which has bin/native/release.json, that lacks the executable of its system or has a damaged one is an
+# error, and no other version takes its place. Where nobody expects an executable, Python runs with rust-or-python
+# and says it on one line of stderr, only in the first call. That is a copy that isn't a release, a system that the
 # releases don't have, or one that the tool isn't for.
 #
 # The executable replaces the shell, so signals and the exit status are the ones of the tool. The status is 127
@@ -116,12 +117,13 @@ launch() {
             fi
             exec "$exe" "$@"
         fi
-        missing="there is no working executable for $machine" damaged=''
+        missing="there is no working executable for $machine"
         if other_system; then
             # build.py refuses it too.
             missing="this tool is only for $only and has no executable for $machine" build=''
         elif [ -n "$released" ] && [ -e "$native/release.json" ]; then
-            damaged=yes missing="the executable for $machine is missing or damaged" build='. Install the plugin again'
+            # A release has it, so no other version takes its place unless the caller asks.
+            backend=rust missing="the executable for $machine is missing or damaged" build='. Install the plugin again'
         fi
         if [ "$backend" = rust ]; then
             [ ! -f "$reference" ] ||
@@ -129,9 +131,7 @@ launch() {
             refuse "$missing$build"
         fi
         command -v "$python" >/dev/null || refuse "$missing, and $python is not on PATH to run the Python version"
-        if [ -n "$damaged" ]; then
-            say "$missing, so the Python version runs$build"
-        elif [ -e "$native/release.json" ]; then
+        if [ -e "$native/release.json" ]; then
             say_once ''
         else
             say_once "$build"

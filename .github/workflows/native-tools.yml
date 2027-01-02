@@ -91,6 +91,7 @@ jobs:
         run: python tests/test_entry.py -v
         env:
           ENTRY_EXE: bin/native/windows-amd64/entry.exe
+      # On Windows they also build src/entry, which pins the toolchain of the example.
       - name: Run the tests of the build and of the launchers
         if: matrix.tool == 'example-tool'
         run: python tests/native_example.py

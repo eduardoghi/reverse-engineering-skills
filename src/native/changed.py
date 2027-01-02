@@ -4,7 +4,7 @@
   python3 src/native/changed.py [--since REVISION]
 
 Without REVISION it prints the jobs of every tool. The example of tests/fixtures/native, which stands for all of
-them, is there whenever what they share changed.
+them, is there whenever what they share changed, and also for src/entry, which starts its launcher on Windows.
 """
 import argparse
 import json
@@ -28,7 +28,7 @@ def paths(tool):
 def jobs(tools, changed):
     """The jobs for the changed paths, or for everything when `changed` is None."""
     everything = changed is None or any(path.startswith(SHARED) for path in changed)
-    systems = {EXAMPLE: list(RUNNERS)} if everything else {}
+    systems = {EXAMPLE: list(RUNNERS)} if everything or any(path.startswith("src/entry/") for path in changed) else {}
     for tool in tools:
         if everything or any(path.startswith(paths(tool)) for path in changed):
             systems[tool.name] = tool.systems

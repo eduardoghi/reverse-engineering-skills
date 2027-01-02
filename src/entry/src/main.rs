@@ -1,10 +1,13 @@
 //! Starts a tool of bin/ on Windows. It is copied there with the name of each tool, runs the script
 //! of that name with the interpreter that its first line asks for, and gives it the arguments as they
 //! were written. Python gets the command line of the caller, and bash, which reads one by rules of its
-//! own, gets each argument of it in quotes.
+//! own, gets each argument of it in quotes. The script of a tool written in Rust is a shell launcher, for
+//! which native.rs says what to start.
 
 #[cfg(any(windows, test))]
 mod line;
+#[cfg(any(windows, test))]
+mod native;
 #[cfg(windows)]
 mod search;
 #[cfg(any(windows, test))]
@@ -40,15 +43,22 @@ fn run() -> Result<i32, (i32, String)> {
         .map_err(missing)?;
 
     let path = env::var_os("PATH").unwrap_or_default();
-    let (name, found) = match first.trim_ascii_end() {
-        b"#!/usr/bin/env python3" => (
-            "python.exe",
-            search::python(&path).map(|program| (program, None)),
-        ),
-        b"#!/usr/bin/env bash" => (
-            "a bash.exe of Git for Windows, MSYS2 or Cygwin",
-            search::bash(&path).map(|(program, runtime)| (program, Some(runtime))),
-        ),
+    let missing = |name| (NOT_FOUND, format!("{name} is not on PATH"));
+    // The program to start, the script that it gets when it is an interpreter, and the runtime of a bash.
+    let (program, script, bash) = match first.trim_ascii_end() {
+        b"#!/usr/bin/env python3" => {
+            let program = search::python(&path).ok_or_else(|| missing("python.exe"))?;
+            (program, Some(script), None)
+        }
+        b"#!/usr/bin/env bash" => {
+            let name = "a bash.exe of Git for Windows, MSYS2 or Cygwin";
+            let (program, runtime) = search::bash(&path).ok_or_else(|| missing(name))?;
+            (program, Some(script), Some(runtime))
+        }
+        b"#!/bin/sh" => match native::start(&here, &path)? {
+            native::Start::Executable(program) => (program, None, None),
+            native::Start::Python(program, script) => (program, Some(script), None),
+        },
         _ => {
             return Err((
                 CANT_RUN,
@@ -56,19 +66,19 @@ fn run() -> Result<i32, (i32, String)> {
             ));
         }
     };
-    let (program, bash) = found.ok_or_else(|| (NOT_FOUND, format!("{name} is not on PATH")))?;
 
-    // In quotes even without a blank in it, because the bash of Git takes an apostrophe or a brace of a
-    // bare argument for itself, and the directory of the plugin can have one.
-    let mut quoted = OsString::from("\"");
-    quoted.push(&script);
-    quoted.push("\"");
     let line = windows::command_line();
     let mut command = Command::new(&program);
     // So that a program that the tool runs by name doesn't come from the current directory either.
-    command
-        .env("NoDefaultCurrentDirectoryInExePath", "1")
-        .raw_arg(quoted);
+    command.env("NoDefaultCurrentDirectoryInExePath", "1");
+    if let Some(script) = script {
+        // In quotes even without a blank in it, because the bash of Git takes an apostrophe or a brace of a
+        // bare argument for itself, and the directory of the plugin can have one.
+        let mut quoted = OsString::from("\"");
+        quoted.push(script);
+        quoted.push("\"");
+        command.raw_arg(quoted);
+    }
     let rest = line::arguments(&line);
     if let Some(runtime) = bash {
         // The option that has the runtime leave wildcards and @file alone, after what the caller has in it.
@@ -120,7 +130,10 @@ fn main() {
             .as_deref()
             .and_then(|path| path.file_stem())
             .unwrap_or_default();
-        let _ = writeln!(std::io::stderr(), "{}: {why}", name.display());
+        // Empty when what ran has already said why.
+        if !why.is_empty() {
+            let _ = writeln!(std::io::stderr(), "{}: {why}", name.display());
+        }
         status
     });
     std::process::exit(status);
