@@ -70,10 +70,62 @@ impl Pe {
         self
     }
 
+    /// A function at `rva` with a try/finally whose stub, 0x26 bytes in, jumps
+    /// to `HandleFinally`, exported at `handle_finally`, and back to the
+    /// finally body with a short jump. Returns the address after its `ret`,
+    /// 9 bytes past the start of the stub.
+    pub fn finally_frame(&mut self, rva: u32, handle_finally: u32) -> u32 {
+        let va = |rva: u32| (BASE as u32 + rva).to_le_bytes();
+        let stub = rva + 0x26;
+        // push ebp; mov ebp, esp; xor eax, eax; push ebp; push stub;
+        // push fs:[eax]; mov fs:[eax], esp; nop * 4; xor eax, eax; pop edx;
+        // pop ecx; pop ecx; mov fs:[eax], edx; push continuation
+        let mut body = vec![0x55, 0x8b, 0xec, 0x31, 0xc0, 0x55, 0x68];
+        body.extend_from_slice(&va(stub));
+        body.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
+        body.extend_from_slice(&[0x90, 0x90, 0x90, 0x90]);
+        body.extend_from_slice(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0x68]);
+        body.extend_from_slice(&va(stub + 7));
+        // The finally body, `mov al, 0xb8; nop`, and its ret.
+        body.extend_from_slice(&[0xb0, 0xb8, 0x90, 0xc3, 0xe9]);
+        body.extend_from_slice(&handle_finally.wrapping_sub(stub + 5).to_le_bytes());
+        // jmp to the finally body; pop ebp; ret
+        body.extend_from_slice(&[0xeb, 0xf5, 0x5d, 0xc3]);
+        self.export("@System@@HandleFinally$qqrv", handle_finally);
+        self.code(rva, &body);
+        rva + body.len() as u32
+    }
+
+    /// One block per page, each entry `3 << 12 | offset`, padded to 4.
+    fn relocation_blocks(&self) -> Vec<u8> {
+        let mut relocations = self.relocations.clone();
+        relocations.sort_unstable();
+        let mut directory = Vec::new();
+        let mut pages: Vec<u32> = relocations.iter().map(|rva| rva & !0xfff).collect();
+        pages.dedup();
+        for page in pages {
+            let mut words: Vec<u16> = relocations
+                .iter()
+                .filter(|rva| *rva & !0xfff == page)
+                .map(|rva| 0x3000 | (rva & 0xfff) as u16)
+                .collect();
+            if words.len() % 2 == 1 {
+                words.push(0);
+            }
+            directory.extend_from_slice(&page.to_le_bytes());
+            directory.extend_from_slice(&(8 + 2 * words.len() as u32).to_le_bytes());
+            for word in words {
+                directory.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        directory
+    }
+
     pub fn build(&self) -> Vec<u8> {
         let relocated = !self.relocations.is_empty();
-        let mut data =
-            vec![0u8; HEADERS + TEXT_RAW + DATA_RAW + if relocated { RELOC_RAW } else { 0 }];
+        let directory = self.relocation_blocks();
+        let raw = directory.len().next_multiple_of(RELOC_RAW);
+        let mut data = vec![0u8; HEADERS + TEXT_RAW + DATA_RAW + raw];
         data[..2].copy_from_slice(b"MZ");
         put32(&mut data, 0x3c, 0x80);
         data[0x80..0x84].copy_from_slice(b"PE\0\0");
@@ -114,36 +166,15 @@ impl Pe {
         if relocated {
             let header = section + 40;
             data[header..header + 6].copy_from_slice(b".reloc");
-            put32(&mut data, header + 8, RELOC_RAW as u32);
+            put32(&mut data, header + 8, raw as u32);
             put32(&mut data, header + 12, RELOC_RVA);
-            put32(&mut data, header + 16, RELOC_RAW as u32);
+            put32(&mut data, header + 16, raw as u32);
             put32(
                 &mut data,
                 header + 20,
                 (HEADERS + TEXT_RAW + DATA_RAW) as u32,
             );
             put32(&mut data, header + 36, 0x4200_0040);
-            // One block per page, each entry `3 << 12 | offset`, padded to 4.
-            let mut relocations = self.relocations.clone();
-            relocations.sort_unstable();
-            let mut directory = Vec::new();
-            let mut pages: Vec<u32> = relocations.iter().map(|rva| rva & !0xfff).collect();
-            pages.dedup();
-            for page in pages {
-                let mut words: Vec<u16> = relocations
-                    .iter()
-                    .filter(|rva| *rva & !0xfff == page)
-                    .map(|rva| 0x3000 | (rva & 0xfff) as u16)
-                    .collect();
-                if words.len() % 2 == 1 {
-                    words.push(0);
-                }
-                directory.extend_from_slice(&page.to_le_bytes());
-                directory.extend_from_slice(&(8 + 2 * words.len() as u32).to_le_bytes());
-                for word in words {
-                    directory.extend_from_slice(&word.to_le_bytes());
-                }
-            }
             let offset = HEADERS + TEXT_RAW + DATA_RAW;
             data[offset..offset + directory.len()].copy_from_slice(&directory);
             put32(&mut data, OPTIONAL + 96 + 5 * 8, RELOC_RVA);
@@ -209,3 +240,36 @@ impl Pe {
         data
     }
 }
+
+/// The file `data` with one more section, of `size` bytes mapped.
+pub fn with_section(mut data: Vec<u8>, rva: u32, bytes: &[u8], size: u32, flags: u32) -> Vec<u8> {
+    let table = OPTIONAL + 96 + 16 * 8;
+    let count = usize::from(data[0x86]);
+    let word = |bytes: &[u8]| u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let mut headers: Vec<[u8; 40]> = data[table..table + 40 * count]
+        .chunks(40)
+        .map(|header| header.try_into().unwrap())
+        .collect();
+    let mut header = [0; 40];
+    header[..5].copy_from_slice(b".more");
+    let fields = [size, rva, bytes.len() as u32, data.len() as u32];
+    for (at, field) in fields.into_iter().enumerate() {
+        put32(&mut header, 8 + 4 * at, field);
+    }
+    put32(&mut header, 36, flags);
+    headers.push(header);
+    headers.sort_by_key(|header| word(header));
+    for (at, header) in headers.iter().enumerate() {
+        data[table + 40 * at..][..40].copy_from_slice(header);
+    }
+    data[0x86] += 1;
+    data.extend_from_slice(bytes);
+    let end = (rva + size).next_multiple_of(0x1000);
+    if end > IMAGE_SIZE + 0x1000 {
+        put32(&mut data, OPTIONAL + 56, end);
+    }
+    data
+}
+
+/// The flags of a section with code.
+pub const CODE: u32 = 0x6000_0020;

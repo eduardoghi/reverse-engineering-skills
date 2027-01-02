@@ -43,6 +43,8 @@ pub struct Package {
     pub damaged_relocations: bool,
     /// The image has no relocation table.
     pub fixed: bool,
+    /// The headers do not say that the image has no relocation table.
+    pub unmarked: bool,
     /// Whether the relocations of each page go from the last to the first.
     pub backwards: bool,
     /// Data sections after the others.
@@ -51,6 +53,8 @@ pub struct Package {
     pub wide: bool,
     text: Vec<u8>,
     relocations: Vec<u32>,
+    /// Entries of other types.
+    others: Vec<(u32, u16)>,
     exports: Vec<(Option<String>, Export)>,
     /// The lookup table, the module name and the slots of each descriptor.
     imports: Vec<[u32; 3]>,
@@ -109,11 +113,13 @@ impl Package {
             missing_names: 0,
             damaged_relocations: false,
             fixed: false,
+            unmarked: false,
             backwards: false,
             more_sections: 0,
             wide: false,
             text: Vec::new(),
             relocations: Vec::new(),
+            others: Vec::new(),
             exports: Vec::new(),
             imports: Vec::new(),
         }
@@ -151,6 +157,11 @@ impl Package {
     /// One more address in the relocation table.
     pub fn relocate(&mut self, at: u32) {
         self.relocations.push(at - BASE);
+    }
+
+    /// An entry of the type `kind` for `at` in the relocation table.
+    pub fn relocate_as(&mut self, at: u32, kind: u16) {
+        self.others.push((at - BASE, kind));
     }
 
     /// Takes the dword at `at` from the relocation table.
@@ -368,16 +379,18 @@ impl Package {
     fn assemble(mut self, exports: Option<(u32, u32)>, imports: Option<(u32, u32)>) -> Vec<u8> {
         let text = std::mem::take(&mut self.text);
         let reloc_rva = (TEXT_RVA + text.len() as u32).next_multiple_of(0x1000);
-        let mut relocations = std::mem::take(&mut self.relocations);
+        let relocations = std::mem::take(&mut self.relocations);
+        let mut relocations: Vec<_> = relocations.into_iter().map(|rva| (rva, 3)).collect();
+        relocations.append(&mut self.others);
         if self.fixed {
             relocations.clear();
         }
         relocations.sort_unstable();
         let mut reloc = Vec::new();
-        for page in relocations.chunk_by(|a, b| a & !0xfff == b & !0xfff) {
+        for page in relocations.chunk_by(|a, b| a.0 & !0xfff == b.0 & !0xfff) {
             let mut words: Vec<u16> = page
                 .iter()
-                .map(|rva| 0x3000 | (rva & 0xfff) as u16)
+                .map(|&(rva, kind)| kind << 12 | (rva & 0xfff) as u16)
                 .collect();
             if self.backwards {
                 words.reverse();
@@ -385,7 +398,7 @@ impl Package {
             if !words.len().is_multiple_of(2) {
                 words.push(0);
             }
-            reloc.extend_from_slice(&(page[0] & !0xfff).to_le_bytes());
+            reloc.extend_from_slice(&(page[0].0 & !0xfff).to_le_bytes());
             reloc.extend_from_slice(&(8 + 2 * words.len() as u32).to_le_bytes());
             for word in words {
                 reloc.extend_from_slice(&word.to_le_bytes());
@@ -418,7 +431,8 @@ impl Package {
         put16(&mut data, 0x84, 0x14c);
         put16(&mut data, 0x86, sections.len() as u16);
         put16(&mut data, 0x94, (table - OPTIONAL) as u16);
-        put16(&mut data, 0x96, 0x2102);
+        let stripped = self.fixed && !self.unmarked;
+        put16(&mut data, 0x96, 0x2102 | u16::from(stripped));
         put16(&mut data, OPTIONAL, if self.wide { 0x20b } else { 0x10b });
         put32(&mut data, OPTIONAL + if self.wide { 24 } else { 28 }, BASE);
         put32(&mut data, OPTIONAL + 32, 0x1000);

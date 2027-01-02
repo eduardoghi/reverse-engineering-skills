@@ -7,6 +7,7 @@
 
 use iced_x86::{FlowControl, Mnemonic, OpAccess, Register};
 
+use super::notes::is_string;
 use crate::x86::{CodeSize, Instruction, MemoryOperand, OperandKind, Prefixes};
 
 /// Register indexes, in the order of `crate::x86::GprMask`.
@@ -104,10 +105,17 @@ impl View {
     }
 }
 
+/// The segment of a memory operand. The others are flat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Segment {
+    Flat,
+    Fs,
+    Gs,
+}
+
 /// A memory operand. `size` is the number of bytes, zero when the extent is
 /// not fixed. `bit` is the register that moves the access away from the
 /// address, above or below it, by a signed bit offset ([`bit_offset`]).
-/// `segment` is an `fs:` or `gs:` access, which never addresses the stack.
 /// `prefixed` when a prefix names the segment, whichever it is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Mem {
@@ -116,7 +124,7 @@ pub(crate) struct Mem {
     pub scale: u8,
     pub size: u8,
     pub bit: u8,
-    pub segment: bool,
+    pub segment: Segment,
     pub prefixed: bool,
     pub disp: u32,
 }
@@ -128,7 +136,7 @@ impl Mem {
         scale: 1,
         size: 0,
         bit: NO_REG,
-        segment: false,
+        segment: Segment::Flat,
         prefixed: false,
         disp: 0,
     };
@@ -141,11 +149,47 @@ impl Mem {
             scale: 1,
             size,
             bit: NO_REG,
-            segment: false,
+            segment: Segment::Flat,
             prefixed: false,
             disp: disp as u32,
         }
     }
+}
+
+/// What else an [`Op::Generic`] does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Also {
+    Nothing,
+    /// It reads a flag that a calculation leaves, so what it writes may have a bit of another
+    /// value.
+    ReadsFlag,
+    /// It is a `rep stosd`, which writes EAX as many times as ECX says.
+    Fills,
+    /// It is any other string instruction that writes at EDI, which goes on after the element. A
+    /// repeated one, whose memory has no size, may write nothing.
+    Steps(Element),
+    /// Its write to memory may not happen. No instruction does this and reads such a flag.
+    MayStore,
+}
+
+impl Also {
+    /// The size of an element that a string instruction writes at EDI, 0 for any other.
+    pub(crate) fn step(self) -> u8 {
+        match self {
+            Self::Fills | Self::Steps(Element::Dword) => 4,
+            Self::Steps(Element::Word) => 2,
+            Self::Steps(Element::Byte) => 1,
+            Self::Nothing | Self::ReadsFlag | Self::MayStore => 0,
+        }
+    }
+}
+
+/// An element of a string instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Element {
+    Byte,
+    Word,
+    Dword,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,18 +224,22 @@ pub(crate) enum Op {
     /// full writes, `partial` the writes of 8 or 16 bits, `conditional` the
     /// writes that may not happen. `untracked` when the instruction reads a
     /// register outside the general registers or more memory than `load`,
-    /// so a written value may be a frame address. `incomplete` when the
+    /// so a written value may be a frame address. `also` tells what else it
+    /// does. `incomplete` when the
     /// decoder could not list every access, or the instruction gives the
     /// control to other code, which destroys every register and position.
     /// `load` is the memory it reads and `store` the memory it writes, with a
-    /// value it does not model.
+    /// value it does not model, but for `adds`, the constant that an `add` or a
+    /// `sub` of memory adds to what is there, 0 when it is not one of a byte.
     Generic {
         reads: u8,
         writes: u8,
         partial: u8,
         conditional: u8,
         untracked: bool,
+        also: Also,
         incomplete: bool,
+        adds: i8,
         load: Option<Mem>,
         store: Option<Mem>,
     },
@@ -358,9 +406,9 @@ fn view(register: Register) -> Option<View> {
     Some(View { reg, part })
 }
 
-/// The memory operand of a 32-bit address, `Mem::UNKNOWN` for an address the
-/// operation cannot follow (16-bit addressing, a register outside the
-/// general ones).
+/// The memory operand of a 32-bit address, `Mem::UNKNOWN` in its segment for
+/// an address the operation cannot follow (16-bit addressing, a register
+/// outside the general ones).
 #[allow(clippy::too_many_arguments)]
 fn mem_of(
     segment: Register,
@@ -372,6 +420,11 @@ fn mem_of(
     address_size: CodeSize,
     repeated: bool,
 ) -> Mem {
+    let segment = match segment {
+        Register::FS => Segment::Fs,
+        Register::GS => Segment::Gs,
+        _ => Segment::Flat,
+    };
     let part = |register: Register| match register {
         Register::None => Some(NO_REG),
         register if register.size() == 4 => gpr(register),
@@ -379,7 +432,10 @@ fn mem_of(
     };
     let (Some(base), Some(index), CodeSize::Code32) = (part(base), part(index), address_size)
     else {
-        return Mem::UNKNOWN;
+        return Mem {
+            segment,
+            ..Mem::UNKNOWN
+        };
     };
     Mem {
         base,
@@ -391,13 +447,13 @@ fn mem_of(
             size as u8
         },
         bit: NO_REG,
-        segment: matches!(segment, Register::FS | Register::GS),
+        segment,
         prefixed: false,
         disp,
     }
 }
 
-fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
+pub(crate) fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
     let mem = mem_of(
         memory.segment,
         memory.base,
@@ -416,7 +472,7 @@ fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
 
 /// Whether a repeat prefix makes the extent of the memory accesses depend
 /// on ECX.
-fn repeated(instruction: &Instruction) -> bool {
+pub(super) fn repeated(instruction: &Instruction) -> bool {
     instruction
         .prefixes
         .contains(Prefixes::REP | Prefixes::REPE | Prefixes::REPNE)
@@ -444,14 +500,14 @@ fn dst(kind: OperandKind) -> Option<View> {
     }
 }
 
-fn reads(access: OpAccess) -> bool {
+pub(super) fn reads(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
     )
 }
 
-fn writes(access: OpAccess) -> bool {
+pub(super) fn writes(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
@@ -482,7 +538,7 @@ fn bit_offset(instruction: &Instruction) -> u8 {
 /// processor that another one loaded, such as XMM registers, MXCSR or the
 /// address of an operand of the FPU, which the decoder does not list as a
 /// read. That state may hold a frame address, or a part of one. `fnstsw` and
-/// `fnstcw` are left out, as the known limit of the README tells.
+/// `fnstcw` are left out, which `private-locals` supposes of no address.
 fn reads_unlisted_state(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
@@ -510,6 +566,22 @@ pub(crate) fn may_keep_destination(mnemonic: Mnemonic) -> bool {
     matches!(mnemonic, M::Rdsspd | M::Tzcnt | M::Lzcnt | M::Sldt)
 }
 
+/// Whether a mask in a register says which parts of the memory `mnemonic` writes, though the decoder
+/// lists the write of all of them.
+fn masks_its_store(mnemonic: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(
+        mnemonic,
+        M::Maskmovq
+            | M::Maskmovdqu
+            | M::Vmaskmovdqu
+            | M::Vmaskmovps
+            | M::Vmaskmovpd
+            | M::Vpmaskmovd
+            | M::Vpmaskmovq
+    )
+}
+
 fn generic(instruction: &Instruction) -> Op {
     let access = &instruction.access;
     let repeated = repeated(instruction);
@@ -518,6 +590,7 @@ fn generic(instruction: &Instruction) -> Op {
     let mut store = None;
     let mut more_loads = false;
     let mut more_stores = false;
+    let mut may_store = masks_its_store(instruction.mnemonic);
     let mut add = |mem: Mem, access: OpAccess| {
         if reads(access) {
             match load {
@@ -526,6 +599,7 @@ fn generic(instruction: &Instruction) -> Op {
             }
         }
         if writes(access) {
+            may_store |= matches!(access, OpAccess::CondWrite | OpAccess::ReadCondWrite);
             match store {
                 None => store = Some(mem),
                 Some(_) => more_stores = true,
@@ -580,15 +654,46 @@ fn generic(instruction: &Instruction) -> Op {
     } else {
         0
     };
+    let adds = match (instruction.mnemonic, instruction.operands()) {
+        (Mnemonic::Add, [_, by]) => immediate(by.kind),
+        (Mnemonic::Sub, [_, by]) => immediate(by.kind).wrapping_neg(),
+        _ => 0,
+    };
+    let at_edi = store.is_some_and(|mem| mem.base == EDI);
+    let element = match instruction.memory_size.size() {
+        _ if !at_edi || !is_string(instruction.mnemonic) => None,
+        1 => Some(Element::Byte),
+        2 => Some(Element::Word),
+        _ => Some(Element::Dword),
+    };
     Op::Generic {
         reads: access.read_gpr.0 as u8,
         writes: writes & full,
         partial: writes & !full,
         conditional: access.conditional_write_gpr.0 as u8 | kept,
         untracked: more_loads || other_read || reads_unlisted_state(instruction.mnemonic),
+        also: if repeated && instruction.mnemonic == Mnemonic::Stosd {
+            Also::Fills
+        } else if access.read_flags & !iced_x86::RflagsBits::DF != 0 {
+            Also::ReadsFlag
+        } else if let Some(element) = element {
+            Also::Steps(element)
+        } else if may_store {
+            Also::MayStore
+        } else {
+            Also::Nothing
+        },
         incomplete: !instruction.lists_its_changes(),
+        adds: i8::try_from(adds).unwrap_or(0),
         load,
         store,
+    }
+}
+
+fn immediate(kind: OperandKind) -> i32 {
+    match kind {
+        OperandKind::Immediate { value, .. } => value as i32,
+        _ => 0,
     }
 }
 
@@ -786,6 +891,9 @@ fn is_setcc(mnemonic: Mnemonic) -> bool {
             | M::Sets
     )
 }
+
+/// The most memory operands of one operation, those of `pushad` and `popad`.
+pub(crate) const MEMORY_OPERANDS: usize = 8;
 
 /// Calls `f` with every memory operand that `op` reads or writes, the stack
 /// accesses of pushes and pops included, with the state before it.
