@@ -392,8 +392,11 @@ fn an_address_that_a_routine_gives_back_names_none() {
 fn the_limit_of_a_function_is_not_the_one_of_another() {
     // movd ecx, xmm0
     let untold = times(&[0x66, 0x0f, 0x7e, 0xc1], 1);
-    let [limited, gone] = [times(STEP, 33), untold].map(|first| {
-        let before = [first, by_ecx(5), vec![TABLE]].concat();
+    let past = [times(STEP, 33), by_ecx(5)].concat();
+    // mov dword [eax], 5, which takes the class without the limit too
+    let taken = [past.clone(), put(5)].concat();
+    let [limited, untold, taken] = [past, [untold, by_ecx(5)].concat(), taken].map(|first| {
+        let before = [first, vec![TABLE]].concat();
         let sizes = before.iter().map(|one| match one {
             Bytes(bytes) => bytes.len() as u32,
             _ => 5,
@@ -401,12 +404,17 @@ fn the_limit_of_a_function_is_not_the_one_of_another() {
         let site = sizes.sum::<u32>();
         ([&before[..], &[BY_EDX, RET]].concat(), site)
     });
-    for is_first in [true, false] {
+    for (is_first, gone) in [
+        (true, &untold),
+        (false, &untold),
+        (true, &taken),
+        (false, &taken),
+    ] {
         let mut made = Passing::new();
         let mut add = |(code, site): &(Part, u32)| made.leaf_method(code) + site;
         let sites = match is_first {
-            true => [add(&limited), add(&gone)],
-            false => [add(&gone), add(&limited)],
+            true => [add(&limited), add(gone)],
+            false => [add(gone), add(&limited)],
         };
         let file = made.app.package.build();
         let run = ask(&[&file], &sites, &VcallOptions::default());
