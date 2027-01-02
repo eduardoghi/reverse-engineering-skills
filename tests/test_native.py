@@ -495,6 +495,9 @@ class ChangedTests(TreeTests):
         jobs = self.changed.jobs(list(build.tools(self.root).values()), None)
         self.assertEqual(len(jobs), len(everything))
 
+    def test_a_change_of_the_program_of_windows_also_picks_the_example(self):
+        self.assertEqual(self.names("src/entry/src/main.rs"), [("example-tool", "linux"), ("example-tool", "windows")])
+
     def test_a_file_that_moved_counts_under_both_names(self):
         def git(*arguments):
             subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", *arguments], cwd=self.root, check=True,

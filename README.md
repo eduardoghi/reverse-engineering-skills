@@ -305,6 +305,11 @@ does. When the program is ended from outside, the tool and what it started end w
 what it left running goes on. While a tool runs, nothing it starts can leave its job object, so a script of
 `pe-emu run` that asks Windows to start a process outside of the job gets an error.
 
+For a tool written in Rust the script of `bin/` is a shell launcher, and the program follows it without a shell. It
+starts the executable of `bin\native\windows-amd64`, or the Python version when `<TOOL>_BACKEND` is `python`, such as
+`UE_SAVE_BACKEND`. When the executable of a release is missing or damaged, the tool ends with status 127, on Windows
+and on Linux, and doesn't run the Python version unless that variable asks for it. Install the plugin again.
+
 The program takes `python.exe` and `bash.exe` from the first absolute directory of `PATH` that has one, never from the
 current directory, which can hold files under analysis. The `python.bat` of pyenv-win stands for the `python.exe` of
 the version in `PYENV_VERSION` or of the global one, and the `.python-version` of a folder isn't read. Any other

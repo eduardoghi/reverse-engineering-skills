@@ -249,8 +249,9 @@ release can be installed again, with the line "Rollback-to: X.Y.Z" as in "Roll b
 ## When the program that starts the tools is at fault
 
 1. Publish a release with a higher version that fixes it.
-2. When that can't be done in time, revert the commit that added `src/entry` and publish what is left, which has no
-   `.exe` and no `.cmd`. On Windows each tool is then run as `python <bin>\<tool>`, and `java-decompile` with the bash
+2. When that can't be done in time, revert, newest first, the commits that changed `src/entry`, down to the one that
+   added it, and publish what is left, which has no `.exe` and no `.cmd`. On Windows each tool is then run as
+   `python <bin>\<tool>`, a tool in Rust as `<bin>\native\windows-amd64\<tool>.exe`, and `java-decompile` with the bash
    of Git by its whole path, as `& "C:\Program Files\Git\bin\bash.exe" <bin>\java-decompile`. Calling a tool by name
    from PowerShell 5.1 or 7 then runs nothing and may show no error, so the note of the release has to say it. Git Bash,
    Linux and macOS don't change, and from Git Bash a tool in Python runs by name only with a `python3` on `PATH`, without
@@ -270,7 +271,8 @@ release can be installed again, with the line "Rollback-to: X.Y.Z" as in "Roll b
 ## Add an executable
 
 A tool in Rust is in the next release once its launcher is in `bin/` and its Python code in `src/<tool>/reference/`,
-as `src/native/README.md` says. Nothing changes here.
+as `src/native/README.md` says. The program that starts it on Windows goes beside it when `starts` of
+`src/entry/Cargo.toml` names it. Nothing changes here.
 
 Another one goes in `build()` and `contents()` of `release.py`, and what its build needs in
 `.github/workflows/release.yml`, which repeats it on Linux. The build has to give the same bytes on the machine of

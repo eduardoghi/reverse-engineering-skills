@@ -10,7 +10,7 @@ and are not among them.
 | `suite.py` | runs the Python tests of a tool against its executable |
 | `notices.py` | writes the `THIRD-PARTY-NOTICES` of a tool |
 | `changed.py` | picks the tools that a pull request can affect, for `.github/workflows/native-tools.yml` |
-| `launch.sh`, `launch.cmd` | what the launchers of the tools in Rust share |
+| `launch.sh` | what the launchers of the tools in Rust share |
 | `common/` | the Rust code that every tool includes, and `interrupt.rs`, which only a tool that hears interruptions includes |
 | `gen_printable.py` | writes the table of printable characters in `common/` |
 
@@ -46,12 +46,25 @@ MSYS2 and Cygwin read a command line by rules of their own, so for it the progra
 each argument in quotes and turns off the globbing of the runtime, as `src/entry/src/line.rs` says. `bin/` has no `.cmd`
 or `.bat`.
 
+The script of a tool in Rust is a shell launcher, which the program neither runs nor reads as shell. It takes one whose
+first line is `#!/bin/sh` and whose last line is the following, with its own name, the default backend and the variable
+of that name, and refuses any other:
+
+```sh
+launch ue-save rust-or-python "${UE_SAVE_BACKEND-}" "$@"
+```
+
+It then follows the rules of `launch.sh`, and starts the executable itself, by its whole path and with the command line
+as it is. One that Windows can't start ends with status 126. A change in those rules goes into both, and into the tests
+of both.
+
 A job object ends the tool, and what it started, when the program is ended. No process can leave it, because the runtime
 of bash asks to leave a job that allows it, for every program that it starts. Once the tool ends by itself, the program
 takes the limit off, and what the tool left running goes on.
 
 It stands for no tool, so `suite.py` doesn't run for it. Its tests are `tests/test_entry.py`, which the workflow runs on
-Windows with the program that it built, and the release check runs with the published copies.
+Windows with the program that it built, and the release check runs with the published copies. `tests/native_example.py`
+also builds it there, to test the launcher of the example with it.
 
 ## Adding a tool
 
@@ -85,27 +98,29 @@ Run `python3 src/native/notices.py <tool>`. A text file that the crate includes 
 While `bin/<tool>` is the Python tool, nothing uses the executable but the tests. To switch, the Python code moves to
 `src/<tool>/reference/<tool>` and `bin/` gets the shell launcher of `tests/fixtures/native/example/bin`, with the name of
 the tool and `eol=lf`. It runs the executable, and `<TOOL>_BACKEND=python` or `rust` picks one side. `--version` of both
-says which one it is, `(Rust)` or `(Python)`.
+says which one it is, `(Rust)` or `(Python)`. A tool that runs on Windows is also in `starts` of `src/entry/Cargo.toml`.
 
-No tool switches yet. On Windows `bin/<tool>.exe` runs `bin/<tool>` with Python or Bash and doesn't read the shell
-launcher, which it has to learn first. The `.cmd` of the example and `launch.cmd` stay until then.
+No tool switches yet.
 
 The same pull request also carries what only that tool changes:
 
-- `native_default` and the second word after `launch` as `rust-or-python`, while a release doesn't cover every system
+- the second word after `launch` as `rust-or-python`, while a release doesn't cover every system
 - a Python tool that reads a file beside itself finds it from its new directory
 - the description and the requirements of the tool in `README.md`, and a note in each skill that runs it
-- any open pull request that changes `bin/<tool>` or its `.cmd` is merged first, or moved to the new paths
+- any open pull request that changes `bin/<tool>` is merged first, or moved to the new paths
 
-Nothing falls back to Python unless the launcher says `rust-or-python`, and then a line on stderr says it. Where nobody
-expects an executable, only the first call says it, and an empty directory, `<tool>-python-<uid>` in the temporary one,
-remembers that. This is a system that the releases don't have, one that the `systems` of the crate leave out, which
-`launch.sh` says in place of calling the executable missing, or a copy that isn't a release, such as a clone where
-nothing was built or a plugin installed from this repository. A release has `bin/native/release.json`, and when an
-executable of one is missing or damaged, every call says it. A file is damaged when its first bytes aren't the ones of
-an executable of the system. One that has them and that the system can't start, as on Alpine or with a glibc older than
-the one it was built for, is an error and never a fallback, and `<TOOL>_BACKEND=python` picks the other side without a
-message.
+Nothing falls back to Python unless the launcher says `rust-or-python`, and then only where nobody expects an
+executable. This is a system that the releases don't have, one that the `systems` of the crate leave out, which the
+message says in place of calling the executable missing, or a copy that isn't a release, such as a clone where nothing
+was built or a plugin installed from this repository. A line on stderr says it in the first call, and an empty directory
+in the temporary one remembers that, `<tool>-python-<uid>` for `launch.sh` and `<tool>-python` of `TEMP` for the program
+of Windows.
+
+A release has `bin/native/release.json`. When the executable of one is missing or damaged, every call ends with status
+127, asks to install the plugin again and says that `<TOOL>_BACKEND=python` runs the other version. A file is damaged
+when its first bytes aren't the ones of an executable of the system. One that has them and that the system can't start,
+as on Alpine or with a glibc older than the one it was built for, is an error too, and `<TOOL>_BACKEND=python` picks the
+other side without a message.
 
 ## Tests
 
