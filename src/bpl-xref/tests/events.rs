@@ -739,3 +739,50 @@ fn precedence_uncertainty_guards_a_single_published_method() {
     let events = report.events.expect("event report");
     assert!(events.uncertain >= 1);
 }
+
+/// Two classes of one name with a method that has an escape character in its
+/// name, which two exports of another class have too, one of them without code.
+fn hostile() -> Vec<u8> {
+    let mut text = Section::default();
+    let codes = [(); 3].map(|()| {
+        let va = text.va(TEXT_RVA);
+        text.put(b"\xc3");
+        va
+    });
+    for code in [codes[0], codes[1]] {
+        let methods = method_table(&mut text, &[("R\u{1b}n", code)]);
+        vmt(&mut text, "TTwin", 0, methods);
+    }
+    let exports = export_section(&[
+        ("@U@TMix@R\u{1b}n$qqrv", codes[2]),
+        ("@V@TMix@R\u{1b}n$qqrv", BASE + 0x7FFF_0000),
+    ]);
+    let forms = ["TTwin", "TMix", "TNone"]
+        .map(|class| form(class, "F", vec![ident("OnRun", "R\u{1b}n")], Vec::new()));
+    image(&text.body, &exports, &resource_section(&forms))
+}
+
+#[test]
+fn a_method_name_of_the_file_is_escaped_in_every_line_of_an_event() {
+    let options = DfmOptions {
+        forms: Vec::new(),
+        all: false,
+        events: true,
+        json: false,
+        no_geometry: false,
+    };
+    // The export without code leaves every association unproven.
+    let data = hostile();
+    let (view, mut budget) = parse(&data);
+    let said = dfm(&view, &options, &mut budget).0;
+    assert!(!said.contains('\u{1b}'), "{said:?}");
+    for part in [
+        "TTwin.R\\x1bn (published)",
+        "? @V@TMix@R\\x1bn$qqrv (exported,",
+        "2 distinct targets for TTwin.r\\x1bn",
+        "published association for TTwin.r\\x1bn",
+        "so TNone.R\\x1bn is not proven",
+    ] {
+        assert!(said.contains(part), "{part} in {said}");
+    }
+}

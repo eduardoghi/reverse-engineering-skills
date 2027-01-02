@@ -1,8 +1,10 @@
 use std::cmp::{Ordering, Reverse};
 
-use memchr::{memchr, memmem};
+use memchr::memmem;
 
+use crate::code_index::sort_bound;
 use crate::resources::Resources;
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::symbols::{ExportTable, ExportTarget, Relocations, TableIssue, TableState, TableStatus};
 use crate::unicode_printable::is_printable;
 use crate::{Budget, Error, PeView, Result, Rva, Va};
@@ -21,12 +23,93 @@ pub(crate) struct LiteralSpan<'a> {
     pub(crate) wide: bool,
 }
 
+impl LiteralSpan<'_> {
+    /// Whether the text has more than the characters that an answer takes.
+    fn is_long(&self) -> bool {
+        self.text.len() / (1 + usize::from(self.wide)) > MAX_LITERAL as usize
+    }
+}
+
 /// A zero-terminated PChar or PWideChar literal inside one mapped region.
 #[derive(Clone, Copy, Debug)]
 struct PcharSpan<'a> {
     va: Va,
     text: &'a [u8],
     wide: bool,
+}
+
+impl PcharSpan<'_> {
+    /// Whether the text is longer than an answer takes. The terminator of a
+    /// narrow one counts.
+    fn is_long(&self) -> bool {
+        if self.wide {
+            self.text.len() > 2 * MAX_PCHAR
+        } else {
+            self.text.len() >= MAX_PCHAR
+        }
+    }
+}
+
+/// Bytes of text already read, and whether a zero ends them. Many addresses may
+/// be inside one long text. They are read in order, so the last run is enough
+/// for none of them to read it again.
+#[derive(Clone, Copy, Default)]
+struct Run {
+    start: u64,
+    end: u64,
+    zero: bool,
+    /// Bytes that all the texts had past those that tell that one is long.
+    past: usize,
+}
+
+impl Run {
+    /// Reads the text that starts at `va` and at `tail`. `read` gives how many
+    /// bytes of a part of `tail` are text, and whether a zero ends them, and
+    /// `enough` bytes tell that a text is too long for an answer.
+    ///
+    /// Only sections that share bytes of the file have more text past `enough`
+    /// than the file, and one more long text there is not read to its end. It
+    /// is taken for one that goes to the end of `tail`, and each address inside
+    /// it reads at most `enough` bytes.
+    fn read(
+        &mut self,
+        image: &PeView<'_>,
+        va: Va,
+        tail: &[u8],
+        enough: usize,
+        read: impl FnOnce(&[u8]) -> Result<(usize, bool)>,
+    ) -> Result<(usize, bool)> {
+        // No part ends inside a wide character.
+        let most = (enough + image.data().len() - self.past) & !1;
+        let part = &tail[..tail.len().min(most)];
+        let (end, zero) = read(part)?;
+        self.past += end.saturating_sub(enough);
+        if end == part.len() && end < tail.len() {
+            return Ok((tail.len(), true));
+        }
+        if end > 0 {
+            self.start = va.0;
+            self.end = va.0 + end as u64;
+            self.zero = zero;
+        }
+        Ok((end, zero))
+    }
+
+    /// How many of its bytes come from `va` on, and whether a zero ends them,
+    /// when `va` is inside.
+    fn after(&self, va: Va) -> Option<(usize, bool)> {
+        (self.start..self.end)
+            .contains(&va.0)
+            .then(|| ((self.end - va.0) as usize, self.zero))
+    }
+}
+
+/// The last run of each kind of text, for addresses that are read in order.
+#[derive(Default)]
+pub(crate) struct Runs {
+    literal: Run,
+    narrow: Run,
+    wide: Run,
 }
 
 /// A decoded string table entry. The sequence resolves a repeated language,
@@ -45,6 +128,16 @@ pub(crate) struct CatalogLiteral {
     pub(crate) size: usize,
 }
 
+/// The literals that the addresses of a file, or of a range of it, lead to.
+pub(crate) struct LiteralTexts {
+    pub(crate) literals: Vec<CatalogLiteral>,
+    pub(crate) pchars: Vec<CatalogLiteral>,
+    /// The literals and the PChar strings left out for their length.
+    pub(crate) long: u64,
+    pub(crate) long_pchars: u64,
+    pub(crate) relocations: TableStatus,
+}
+
 pub(crate) struct StringCatalog<'a> {
     pub(crate) literals: Vec<CatalogLiteral>,
     pub(crate) pchars: Vec<CatalogLiteral>,
@@ -52,6 +145,8 @@ pub(crate) struct StringCatalog<'a> {
     pub(crate) records: Vec<(i64, Va)>,
     pub(crate) export_names: Vec<(Rva, usize, &'a [u8])>,
     pub(crate) string_ranges: Vec<(u64, u64)>,
+    pub(crate) long_literals: u64,
+    pub(crate) long_pchars: u64,
     pub(crate) resource_state: TableState,
     pub(crate) resource_issues: Vec<(TableIssue, u64)>,
     pub(crate) relocation_state: TableState,
@@ -62,6 +157,10 @@ pub(crate) struct StringCatalog<'a> {
 /// states and issue counts are diagnostics for partial or invalid recovery.
 pub struct StringReport {
     pub lines: Vec<String>,
+    /// Literals left out for their length.
+    pub long_literals: u64,
+    /// PChar strings left out for their length.
+    pub long_pchars: u64,
     pub resources: TableState,
     pub resource_issues: Vec<(TableIssue, u64)>,
     pub relocations: TableState,
@@ -81,11 +180,11 @@ pub fn analyze(
     let samples = relocation_samples(image, &resource_texts, budget)?;
     let relocation_state = samples.relocations.state();
     let relocation_issues = samples.relocations.issues().collect::<Vec<_>>();
-    let literals = literals(image, &samples.targets, budget)?;
-    let pchars = if samples.present {
+    let (literals, long_literals) = literals(image, &samples.targets, budget)?;
+    let (pchars, long_pchars) = if samples.present {
         pchar_literals(image, &samples.targets, &samples.handlers, budget)?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let export_names = export_names_by_rva(exports, budget)?;
     let records = records_from_candidates(samples.candidates, budget)?;
@@ -167,6 +266,8 @@ pub fn analyze(
     )?;
     Ok(StringReport {
         lines,
+        long_literals,
+        long_pchars,
         resources: resource_state,
         resource_issues,
         relocations: relocation_state,
@@ -186,11 +287,11 @@ pub(crate) fn catalog<'a>(
     let samples = relocation_samples(image, &resource_texts, budget)?;
     let relocation_state = samples.relocations.state();
     let relocation_issues = samples.relocations.issues().collect::<Vec<_>>();
-    let literal_spans = literals(image, &samples.targets, budget)?;
-    let pchar_spans = if samples.present {
+    let (literal_spans, long_literals) = literals(image, &samples.targets, budget)?;
+    let (pchar_spans, long_pchars) = if samples.present {
         pchar_literals(image, &samples.targets, &samples.handlers, budget)?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let export_names = export_names_by_rva(exports, budget)?;
     let records = records_from_candidates(samples.candidates, budget)?;
@@ -225,6 +326,8 @@ pub(crate) fn catalog<'a>(
         records,
         export_names,
         string_ranges,
+        long_literals,
+        long_pchars,
         resource_state,
         resource_issues,
         relocation_state,
@@ -232,16 +335,13 @@ pub(crate) fn catalog<'a>(
     })
 }
 
-pub(crate) fn all_literals(
-    image: &PeView<'_>,
-    budget: &mut Budget,
-) -> Result<(Vec<CatalogLiteral>, Vec<CatalogLiteral>, TableStatus)> {
+pub(crate) fn all_literals(image: &PeView<'_>, budget: &mut Budget) -> Result<LiteralTexts> {
     let samples = relocation_samples(image, &[], budget)?;
-    let literal_spans = literals(image, &samples.targets, budget)?;
-    let pchar_spans = if samples.present {
+    let (literal_spans, long_literals) = literals(image, &samples.targets, budget)?;
+    let (pchar_spans, long_pchars) = if samples.present {
         pchar_literals(image, &samples.targets, &samples.handlers, budget)?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let mut literals = Vec::new();
     for span in literal_spans {
@@ -267,17 +367,30 @@ pub(crate) fn all_literals(
             },
         )?;
     }
-    Ok((literals, pchars, samples.relocations))
+    Ok(LiteralTexts {
+        literals,
+        pchars,
+        long: long_literals,
+        long_pchars,
+        relocations: samples.relocations,
+    })
 }
 
+/// The literal at `va`, or one more in `long` when it is too long.
 pub(crate) fn literal_catalog_at(
     image: &PeView<'_>,
     va: Va,
+    long: &mut u64,
+    runs: &mut Runs,
     budget: &mut Budget,
 ) -> Result<Option<CatalogLiteral>> {
-    let Some(span) = literal_at(image, va, budget)? else {
+    let Some(span) = read_literal(image, va, Some(&mut runs.literal), budget)? else {
         return Ok(None);
     };
+    if span.is_long() {
+        *long += 1;
+        return Ok(None);
+    }
     let text = decode_literal(span, budget)?;
     Ok(Some(CatalogLiteral {
         va: span.va,
@@ -286,14 +399,21 @@ pub(crate) fn literal_catalog_at(
     }))
 }
 
+/// The PChar at `va`, or one more in `long` when it is too long.
 pub(crate) fn pchar_catalog_at(
     image: &PeView<'_>,
     va: Va,
+    long: &mut u64,
+    runs: &mut Runs,
     budget: &mut Budget,
 ) -> Result<Option<CatalogLiteral>> {
-    let Some(span) = pchar_at(image, va, budget)? else {
+    let Some(span) = pchar_at(image, va, runs, budget)? else {
         return Ok(None);
     };
+    if span.is_long() {
+        *long += 1;
+        return Ok(None);
+    }
     let text = decode_pchar(span, budget)?;
     Ok(Some(CatalogLiteral {
         va: span.va,
@@ -304,6 +424,15 @@ pub(crate) fn pchar_catalog_at(
 
 pub(crate) fn in_code(image: &PeView<'_>, va: Va) -> bool {
     image.is_code_extent(va)
+}
+
+/// `name` as every output shows it, paid for before it is written.
+pub(crate) fn safe_budgeted(name: &[u8], budget: &mut Budget) -> Result<String> {
+    budget.work(name.len() as u64)?;
+    let capacity = safe_len(name);
+    budget.work(capacity as u64)?;
+    budget.reserve(capacity as u64)?;
+    Ok(safe_bytes(name))
 }
 
 pub(crate) fn safe_bytes(name: &[u8]) -> String {
@@ -338,21 +467,22 @@ fn relocation_samples(
             .is_ok()
     };
     let text_lookup = u64::from((texts.len().max(1) as u64).ilog2() + 1);
-    let state = Relocations::scan_highlow(image, budget, |budget, rva| {
-        let va = Va(image.image_base().0 + u64::from(rva.0));
-        let Some(value) = read_u32_va(image, va, budget)? else {
+    let state = Relocations::scan_highlow(image, budget, |budget, patched| {
+        let (rva, va) = (patched.rva, patched.va());
+        let Some(value) = patched.value(budget)? else {
             return Ok(());
         };
         budget.push(&mut samples.targets, Va(u64::from(value)))?;
-        if let Some(off) = va.0.checked_sub(2)
-            && let Some(bytes) = read_va(image, Va(off), 9, budget)?
+        if let Some(before) = rva.0.checked_sub(2)
+            && let Some(bytes) = patched.read(Rva(before), 9, budget)?
             && bytes[0..2] == [0x55, 0x68]
             && bytes[6..9] == [0x64, 0xff, 0x30]
         {
             budget.push(&mut samples.handlers, Va(u64::from(value)))?;
         }
         if !texts.is_empty()
-            && let Some(ident) = read_u32_va(image, Va(va.0 + 4), budget)?
+            && let Some(after) = rva.0.checked_add(4)
+            && let Some(ident) = patched.dword(Rva(after), budget)?
             && value != 0
         {
             budget.work(text_lookup)?;
@@ -402,10 +532,10 @@ fn relocation_samples(
         })?;
     }
     budget.sort(samples.targets.len())?;
-    samples.targets.sort_unstable();
+    sort_by_key(&mut samples.targets, budget, |&item| item)?;
     samples.targets.dedup();
     budget.sort(samples.handlers.len())?;
-    samples.handlers.sort_unstable();
+    sort_by_key(&mut samples.handlers, budget, |&item| item)?;
     samples.handlers.dedup();
     Ok(samples)
 }
@@ -436,66 +566,35 @@ pub(crate) fn for_each_section_bytes<'a>(
     Ok(())
 }
 
-fn read_va<'a>(
-    image: &PeView<'a>,
-    va: Va,
-    len: usize,
-    budget: &mut Budget,
-) -> Result<Option<&'a [u8]>> {
-    let Some(rva) = image.va_to_rva(va) else {
-        return Ok(None);
-    };
-    let len = u32::try_from(len).map_err(|_| Error::Limit("read length"))?;
-    match image.read(rva, len, budget) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(Error::Malformed(_)) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
-    let Some(raw) = read_va(image, va, 4, budget)? else {
-        return Ok(None);
-    };
-    Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
-}
-
-/// Charge each searched block before touching it, so a short text does not
-/// consume the budget of the whole 4096-byte window.
-fn find_nul(hay: &[u8], budget: &mut Budget) -> Result<Option<usize>> {
-    let mut start = 0usize;
-    while start < hay.len() {
-        let end = (start + 256).min(hay.len());
-        budget.work((end - start) as u64)?;
-        if let Some(index) = memchr(0, &hay[start..end]) {
-            return Ok(Some(start + index));
-        }
-        start = end;
-    }
-    Ok(None)
-}
-
+/// The literals at `targets`, and how many more are too long.
 fn literals<'a>(
     image: &PeView<'a>,
     targets: &[Va],
     budget: &mut Budget,
-) -> Result<Vec<LiteralSpan<'a>>> {
+) -> Result<(Vec<LiteralSpan<'a>>, u64)> {
     let mut result = Vec::new();
+    let mut long = 0;
+    let mut run = Run::default();
     for &va in targets {
-        if let Some(span) = literal_at(image, va, budget)? {
-            budget.push(&mut result, span)?;
+        match read_literal(image, va, Some(&mut run), budget)? {
+            Some(span) if span.is_long() => long += 1,
+            Some(span) => budget.push(&mut result, span)?,
+            None => {}
         }
     }
-    Ok(result)
+    Ok((result, long))
 }
 
+/// The PChar strings at `targets`, and how many more are too long.
 fn pchar_literals<'a>(
     image: &PeView<'a>,
     targets: &[Va],
     handlers: &[Va],
     budget: &mut Budget,
-) -> Result<Vec<PcharSpan<'a>>> {
+) -> Result<(Vec<PcharSpan<'a>>, u64)> {
     let mut result = Vec::new();
+    let mut long = 0;
+    let mut runs = Runs::default();
     let handler_lookup = u64::from((handlers.len().max(1) as u64).ilog2() + 1);
     for &va in targets {
         budget.work(handler_lookup)?;
@@ -508,16 +607,29 @@ fn pchar_literals<'a>(
         if image.section_at(rva).is_none() {
             continue;
         }
-        if let Some(span) = pchar_at(image, va, budget)? {
-            budget.push(&mut result, span)?;
+        match pchar_at(image, va, &mut runs, budget)? {
+            Some(span) if span.is_long() => long += 1,
+            Some(span) => budget.push(&mut result, span)?,
+            None => {}
         }
     }
-    Ok(result)
+    Ok((result, long))
 }
 
 pub(crate) fn literal_at<'a>(
     image: &PeView<'a>,
     va: Va,
+    budget: &mut Budget,
+) -> Result<Option<LiteralSpan<'a>>> {
+    read_literal(image, va, None, budget)
+}
+
+/// The literal at `va`. One that is too long is only read with `run`, the last
+/// text that such a literal had.
+fn read_literal<'a>(
+    image: &PeView<'a>,
+    va: Va,
+    run: Option<&mut Run>,
     budget: &mut Budget,
 ) -> Result<Option<LiteralSpan<'a>>> {
     let Some(header_va) = va.0.checked_sub(8) else {
@@ -541,10 +653,16 @@ pub(crate) fn literal_at<'a>(
     }
     let raw = &header[4..8];
     let n = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    if n == 0 || n > MAX_LITERAL {
+    if n == 0 {
         return Ok(None);
     }
     let n = n as usize;
+    if n > MAX_LITERAL as usize {
+        return match run {
+            Some(run) => read_long_literal(image, va, n, header_tail, run, budget),
+            None => Ok(None),
+        };
+    }
 
     // A UnicodeString structure starts two bytes before the RefCnt header.
     // Require the prefix, header, text and terminator in the same mapped
@@ -601,7 +719,124 @@ pub(crate) fn literal_at<'a>(
     }
 }
 
-fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Option<PcharSpan<'a>>> {
+/// The literal at `va` of `n` characters, more than an answer takes. The first
+/// one that is not text ends its reading, and each block is paid before the look
+/// at it, so a length that is not one costs little.
+///
+/// No text is read again and again for the headers inside it. The four bytes 0xff
+/// of a header are no wide text, and an ANSI text is in `run`.
+fn read_long_literal<'a>(
+    image: &PeView<'a>,
+    va: Va,
+    n: usize,
+    header_tail: &'a [u8],
+    run: &mut Run,
+    budget: &mut Budget,
+) -> Result<Option<LiteralSpan<'a>>> {
+    // Neither form of the text goes past what an index can say.
+    if n.checked_mul(2).is_none_or(|bytes| bytes > usize::MAX - 12) {
+        return Ok(None);
+    }
+    budget.work(12)?;
+    let prefix = va.0.checked_sub(10).and_then(|va| image.va_to_rva(Va(va)));
+    if let Some(tail) = prefix.and_then(|rva| image.tail(rva).ok())
+        && tail.starts_with(&[2, 0])
+        && tail.get(2..10) == Some(&header_tail[..8])
+        && let Some(text) = tail.get(10..10 + 2 * n)
+        && tail.get(10 + 2 * n..12 + 2 * n) == Some(&[0, 0])
+    {
+        // The addresses inside `run` are of ANSI texts.
+        let ansi = *run;
+        let (end, _) = run.read(image, va, text, 0, |part| long_utf16_end(part, budget))?;
+        *run = Run {
+            past: run.past,
+            ..ansi
+        };
+        return Ok((end == text.len()).then_some(LiteralSpan {
+            va,
+            text,
+            wide: true,
+        }));
+    }
+    let Some(text) = header_tail.get(8..8 + n) else {
+        return Ok(None);
+    };
+    if header_tail.get(8 + n) != Some(&0) {
+        return Ok(None);
+    }
+    let (end, _) = match run.after(va) {
+        Some(known) => known,
+        None => run.read(image, va, text, 0, |part| {
+            text_end(part, |byte| literal_char_ok(cp1252(byte)), budget)
+        })?,
+    };
+    Ok((end >= n).then_some(LiteralSpan {
+        va,
+        text,
+        wide: false,
+    }))
+}
+
+/// How many bytes of `text` are what [`utf16_acceptable`] takes, paid by the
+/// block. No zero ends them.
+fn long_utf16_end(text: &[u8], budget: &mut Budget) -> Result<(usize, bool)> {
+    let units = text.as_chunks::<2>().0.iter();
+    let mut chars = char::decode_utf16(units.map(|unit| u16::from_le_bytes(*unit)));
+    let (mut at, mut paid) = (0, 0);
+    while at < text.len() {
+        // A character takes at most two units.
+        if at + 4 > paid {
+            budget.work(256)?;
+            paid += 256;
+        }
+        let Some(next) = chars.next() else {
+            break;
+        };
+        let c = next.unwrap_or('\u{fffd}');
+        if !literal_char_ok(c) {
+            break;
+        }
+        at += 2 * c.len_utf16();
+    }
+    Ok((at, false))
+}
+
+/// How many bytes of `tail` are the text that `ok` takes, and whether a zero
+/// ends them. Each block is paid before the look at it.
+fn text_end(tail: &[u8], ok: fn(u8) -> bool, budget: &mut Budget) -> Result<(usize, bool)> {
+    for (index, block) in tail.chunks(256).enumerate() {
+        budget.work(block.len() as u64)?;
+        if let Some(at) = block.iter().position(|&byte| !ok(byte)) {
+            return Ok((256 * index + at, block[at] == 0));
+        }
+    }
+    Ok((tail.len(), false))
+}
+
+fn pchar_byte_ok(byte: u8) -> bool {
+    (0x20..0x7f).contains(&byte) || matches!(byte, b'\t' | b'\r' | b'\n')
+}
+
+/// How many bytes of `tail` are wide text, and whether a zero ends them.
+fn wide_end(tail: &[u8], budget: &mut Budget) -> Result<(usize, bool)> {
+    let mut end = 0;
+    while let Some(&[low, high]) = tail.get(end..end + 2) {
+        budget.work(2)?;
+        if high != 0 || !wide_char_ok(latin1(low)) {
+            return Ok((end, low == 0 && high == 0));
+        }
+        end += 2;
+    }
+    Ok((end, false))
+}
+
+/// The PChar or PWideChar at `va`, whatever its length is.
+fn pchar_at<'a>(
+    image: &PeView<'a>,
+    va: Va,
+    runs: &mut Runs,
+    budget: &mut Budget,
+) -> Result<Option<PcharSpan<'a>>> {
     let Some(rva) = image.va_to_rva(va) else {
         return Ok(None);
     };
@@ -610,31 +845,21 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
         Err(Error::Malformed(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if literal_at(image, va, budget)?.is_some() {
+    if read_literal(image, va, Some(&mut runs.literal), budget)?.is_some() {
         return Ok(None);
     }
 
-    let mut end = 0usize;
-    let limit = 2 * MAX_PCHAR;
-    let mut wide = true;
-    loop {
-        if end + 1 >= tail.len() {
-            wide = false;
-            break;
+    // The other half of a wide character starts no text.
+    let (end, zero) = match runs.wide.after(va) {
+        Some((left, zero)) if left % 2 == 0 => {
+            budget.work(2)?;
+            (left, zero)
         }
-        budget.work(2)?;
-        let low = tail[end];
-        let high = tail[end + 1];
-        if low == 0 && high == 0 {
-            break;
-        }
-        if end >= limit || high != 0 || !wide_char_ok(latin1(low)) {
-            wide = false;
-            break;
-        }
-        end += 2;
-    }
-    if wide && end + 1 < tail.len() && tail[end] == 0 && tail[end + 1] == 0 && end >= 6 {
+        _ => runs.wide.read(image, va, tail, 2 * MAX_PCHAR + 2, |part| {
+            wide_end(part, budget)
+        })?,
+    };
+    if zero && end >= 6 {
         return Ok(Some(PcharSpan {
             va,
             text: &tail[..end],
@@ -642,28 +867,33 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
         }));
     }
 
-    let hay = &tail[..tail.len().min(MAX_PCHAR)];
-    let Some(end) = find_nul(hay, budget)? else {
-        return Ok(None);
+    let (end, zero) = match runs.narrow.after(va) {
+        Some(known) => {
+            budget.work(1)?;
+            known
+        }
+        None => runs.narrow.read(image, va, tail, MAX_PCHAR, |part| {
+            text_end(part, pchar_byte_ok, budget)
+        })?,
     };
-    let raw = &tail[..end];
-    if raw.len() < 4
-        || !(0x20..0x7f).contains(&raw[0])
-        || (usize::from(raw[0]) < raw.len()
-            && short_name_fullmatch(&raw[1..1 + usize::from(raw[0])]))
-    {
+    if !zero {
         return Ok(None);
+    }
+    let raw = &tail[..end];
+    if raw.len() < 4 || !(0x20..0x7f).contains(&raw[0]) {
+        return Ok(None);
+    }
+    if let Some(name) = raw[1..].get(..usize::from(raw[0])) {
+        // An address inside a text that was read before has not paid for them.
+        budget.work(name.len() as u64)?;
+        if short_name_fullmatch(name) {
+            return Ok(None);
+        }
     }
     let value = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     let low = image.image_base().0;
     let high = low + u64::from(image.declared_image_size());
     if (low..high).contains(&u64::from(value)) {
-        return Ok(None);
-    }
-    if !raw
-        .iter()
-        .all(|&byte| (0x20..0x7f).contains(&byte) || matches!(byte, b'\t' | b'\r' | b'\n'))
-    {
         return Ok(None);
     }
     Ok(Some(PcharSpan {
@@ -748,10 +978,12 @@ fn resource_strings(
     }
     budget.sort(texts.len())?;
     // For a repeated language the last table in the file wins.
-    texts.sort_unstable_by_key(|text| (text.id, text.language, Reverse(text.sequence)));
+    sort_moving_by_key(&mut texts, budget, |text| {
+        (text.id, text.language, Reverse(text.sequence))
+    })?;
     texts.dedup_by(|a, b| a.id == b.id && a.language == b.language);
     budget.sort(texts.len())?;
-    texts.sort_unstable_by_key(|text| (text.id, text.language));
+    sort_moving_by_key(&mut texts, budget, |text| (text.id, text.language))?;
     Ok((texts, ranges))
 }
 
@@ -769,7 +1001,7 @@ fn records_from_candidates(
         }
     }
     budget.sort(records.len())?;
-    records.sort_unstable_by_key(|&(id, _)| id);
+    sort_by_key(&mut records, budget, |&(id, _)| id)?;
     Ok(records)
 }
 
@@ -779,7 +1011,7 @@ fn common_module(candidates: &[(i64, u32, Va)], budget: &mut Budget) -> Result<O
         budget.push(&mut modules, (module, index))?;
     }
     budget.sort(modules.len())?;
-    modules.sort_unstable();
+    sort_by_key(&mut modules, budget, |&item| item)?;
     let mut best: Option<(u32, usize, usize)> = None;
     let mut index = 0;
     while index < modules.len() {
@@ -814,7 +1046,7 @@ pub(crate) fn export_names_by_rva<'a>(
         }
     }
     budget.sort(names.len())?;
-    names.sort_unstable_by_key(|&(rva, index, _)| (rva, index));
+    sort_by_key(&mut names, budget, |&(rva, index, _)| (rva, index))?;
     Ok(names)
 }
 
@@ -1077,6 +1309,83 @@ where
     Ok(())
 }
 
+// Items that the insertions of `counted_sort` move, which nothing charges.
+#[cfg(test)]
+thread_local! {
+    static MOVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The longest list that [`counted_sort`] sorts by insertion, which moves at most its square.
+const INSERTION_ITEMS: usize = 32;
+
+/// Sorts `items` in place and returns the comparisons that it made, one less than their number
+/// when they are in order and at most `sort_bound` more in any order. A short list is sorted by
+/// binary insertion, and a long one by a heapsort that takes the root down to a leaf and then up
+/// to its place, so on average each makes about half of that bound.
+pub(crate) fn counted_sort<T: Ord>(items: &mut [T]) -> u64 {
+    let mut compared = 0;
+    let mut less = |left: &T, right: &T| {
+        crate::look();
+        compared += 1;
+        left < right
+    };
+    if items.len() <= INSERTION_ITEMS {
+        for at in 1..items.len() {
+            if less(&items[at], &items[at - 1]) {
+                let place = items[..at - 1].partition_point(|item| !less(&items[at], item));
+                #[cfg(test)]
+                MOVED.with(|moved| moved.set(moved.get() + (at - place) as u64));
+                items[place..=at].rotate_right(1);
+            }
+        }
+        return compared;
+    }
+    if items.is_sorted_by(|left, right| !less(right, left)) {
+        return compared;
+    }
+    for start in (0..items.len() / 2).rev() {
+        sift_through(items, start, &mut less);
+    }
+    for end in (1..items.len()).rev() {
+        items.swap(0, end);
+        sift_through(&mut items[..end], 0, &mut less);
+    }
+    compared
+}
+
+/// The most comparisons that [`counted_sort`] makes on `entries` items.
+pub(crate) fn counted_sort_bound(entries: usize) -> Result<u64> {
+    let pass = entries.saturating_sub(1) as u64;
+    Ok(pass.saturating_add(sort_bound(entries)?))
+}
+
+/// Sorts `items` and charges the comparisons that it made, once `budget` covers the most that it
+/// may make.
+pub(crate) fn sort_counted<T: Ord>(items: &mut [T], budget: &mut Budget) -> Result<()> {
+    if budget.remaining_work() < counted_sort_bound(items.len())? {
+        return Err(Error::Limit("work"));
+    }
+    budget.work(counted_sort(items))
+}
+
+/// Moves the item at `root` to its place in the heap below it, with at most two comparisons for
+/// each level.
+fn sift_through<T>(items: &mut [T], root: usize, less: &mut impl FnMut(&T, &T) -> bool) {
+    let mut at = root;
+    while 2 * at + 1 < items.len() {
+        let child = 2 * at + 1;
+        let right = child + 1 < items.len() && less(&items[child], &items[child + 1]);
+        at = child + usize::from(right);
+    }
+    while at != root && less(&items[at], &items[root]) {
+        at = (at - 1) / 2;
+    }
+    while at != root {
+        items.swap(root, at);
+        at = (at - 1) / 2;
+    }
+}
+
 fn sift_down<T, C, F>(
     items: &mut [T],
     mut root: usize,
@@ -1147,6 +1456,35 @@ mod tests {
     use crate::Limits;
 
     use super::locate_images::{Pe, TEXT_RVA};
+
+    /// The largest item of a full heap goes down to a leaf and back up to the root.
+    #[test]
+    fn a_root_that_stays_costs_two_comparisons_for_each_level() {
+        for levels in 1..10u32 {
+            let heap: Vec<u32> = (1..1 << levels).rev().collect();
+            let mut items = heap.clone();
+            let mut compared = 0;
+            sift_through(&mut items, 0, &mut |left, right| {
+                compared += 1;
+                left < right
+            });
+            assert_eq!((items, compared), (heap, 2 * (levels - 1)));
+        }
+    }
+
+    /// The records of one identifier stay in the order of their addresses. The
+    /// list is longer than those that an unstable sort leaves in order too.
+    #[test]
+    fn the_records_of_an_identifier_keep_their_order() {
+        let candidates: Vec<_> = (0..60u32)
+            .map(|at| (i64::from(at % 3), 1, Va(0x1000 + u64::from(at))))
+            .collect();
+        let records = records_from_candidates(candidates, &mut Budget::default()).unwrap();
+        let expected: Vec<_> = (0..3)
+            .flat_map(|id| (0..20).map(move |at| (id, Va(0x1000 + 3 * at + id as u64))))
+            .collect();
+        assert_eq!(records, expected);
+    }
 
     #[test]
     fn cp1252_undefined_bytes_stay_controls() {
@@ -1232,6 +1570,20 @@ mod tests {
         assert_eq!(decode_pchar(span, &mut exact).unwrap().len(), 4);
     }
 
+    /// Only a short list is sorted by insertion, so the moves that nothing
+    /// charges stay in proportion to the items.
+    #[test]
+    fn a_counted_sort_moves_few_items_for_each_one() {
+        for count in [32u64, 33, 1_000] {
+            let mut list: Vec<u64> = (0..count).rev().collect();
+            MOVED.set(0);
+            counted_sort(&mut list);
+            assert!(list.is_sorted());
+            assert_eq!(MOVED.get() > 0, count <= 32, "{count}");
+            assert!(MOVED.get() <= 16 * count, "{count}: {}", MOVED.get());
+        }
+    }
+
     #[test]
     fn sorting_long_shared_prefixes_charges_the_comparison_width() {
         let mut items = vec!["x".repeat(1000), "x".repeat(1000)];
@@ -1268,6 +1620,82 @@ mod tests {
         assert!(!utf16_acceptable(&[
             0x00, 0xd8, 0x01, 0xd8, 0x00, 0xdc, 0x81, 0x00
         ]));
+    }
+
+    /// Reads the addresses of `text` at `places`, in that order and with the
+    /// same runs, and gives what each one finds and what it pays.
+    fn pchars(text: &[u8], places: &[u32]) -> Vec<(Option<(usize, bool)>, u64)> {
+        let mut pe = Pe::new();
+        pe.code(TEXT_RVA, text);
+        let data = pe.build();
+        let mut parse = Budget::default();
+        let image = PeView::parse(&data, &mut parse).unwrap();
+        let mut runs = Runs::default();
+        places
+            .iter()
+            .map(|&at| {
+                let mut budget = Budget::default();
+                let va = image.rva_to_va(Rva(TEXT_RVA + at)).unwrap();
+                let found = pchar_at(&image, va, &mut runs, &mut budget).unwrap();
+                (
+                    found.map(|text| (text.text.len(), text.wide)),
+                    budget.used().work,
+                )
+            })
+            .collect()
+    }
+
+    /// The other half of a wide character finds no text, and the next address
+    /// still finds the text that was read before it.
+    #[test]
+    fn the_other_half_of_a_wide_character_leaves_the_text_that_was_read() {
+        let text = [b"a\0".repeat(600), vec![0, 0, 1]].concat();
+        let read = pchars(&text, &[8, 13, 16]);
+        assert_eq!(
+            [read[0].0, read[1].0, read[2].0],
+            [Some((1_192, true)), None, Some((1_184, true))]
+        );
+        // The first eight bytes of each address are for the header of a literal.
+        assert_eq!(read[0].1, 8 + 1_194);
+        assert_eq!(read[2].1, 8 + 2);
+    }
+
+    #[test]
+    fn an_address_inside_a_text_pays_for_the_look_at_it() {
+        let text = [b" ".repeat(600), vec![0, 0, 1]].concat();
+        let read = pchars(&text, &[8, 13]);
+        assert_eq!(read[0].0, Some((592, false)));
+        assert_eq!(read[1].0, Some((587, false)));
+        // The look for a wide text finds none in the first two bytes, and a
+        // space is the length of a name of 32.
+        assert_eq!(read[1].1, 8 + 2 + 1 + 32);
+    }
+
+    #[test]
+    fn a_wide_text_has_three_characters_at_least() {
+        for (count, found) in [(2, None), (3, Some((6, true)))] {
+            let text = [vec![1; 8], b"a\0".repeat(count), vec![0, 0, 1]].concat();
+            assert_eq!(pchars(&text, &[8])[0].0, found, "{count}");
+        }
+    }
+
+    /// Each unit of a long wide text is paid, also the two of a character
+    /// outside the first plane.
+    #[test]
+    fn a_long_wide_text_pays_for_each_of_its_units() {
+        for unit in ["a", "\u{1f600}"] {
+            let text: Vec<u8> = unit
+                .repeat(5_000)
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let mut budget = Budget::default();
+            let read = long_utf16_end(&text, &mut budget).unwrap();
+            assert_eq!(read, (text.len(), false));
+            let paid = budget.used().work;
+            let size = text.len() as u64;
+            assert!((size..size + 512).contains(&paid), "{unit} {paid}");
+        }
     }
 
     #[test]
