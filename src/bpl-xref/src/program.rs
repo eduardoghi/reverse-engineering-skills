@@ -84,7 +84,9 @@ pub enum Supposition {
     /// of its callers, whether it falls into them, jumps past their start or
     /// begins to decode inside an instruction. A flow is examined when its
     /// start is in the index of the starts and near enough before the
-    /// address, so code that the index does not have is never examined.
+    /// address, so code that the index does not have is never examined. One
+    /// that only a call or a jump gives ([`Supposition::CalledStart`]) is not
+    /// examined for an address that another flow holds.
     IndexedOwners,
     /// Each call to a routine of the RTL that clears managed values, in a `finally` of the function
     /// that goes on to its epilogue, takes whole variables, from the address given up to the end of
@@ -95,10 +97,15 @@ pub enum Supposition {
     /// the program looks the same. Code there that clears a part of a variable, as a field of a
     /// record, would show the same too.
     CleanupBounds,
+    /// What reads as a call or a jump is one, and the address that it goes to
+    /// starts a function, though the bytes before that address do not look
+    /// like the end of another one and nothing else says so. Whatever the
+    /// second examination of an address adds supposes it.
+    CalledStart,
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 11] = [
+    pub const ALL: [Supposition; 12] = [
         Supposition::GivenModules,
         Supposition::Declared,
         Supposition::PublishedField,
@@ -110,6 +117,7 @@ impl Supposition {
         Supposition::KnownAddresses,
         Supposition::IndexedOwners,
         Supposition::CleanupBounds,
+        Supposition::CalledStart,
     ];
 
     const fn bit(self) -> u16 {
@@ -129,6 +137,7 @@ impl Supposition {
             Supposition::KnownAddresses => "known-addresses",
             Supposition::IndexedOwners => "indexed-owners",
             Supposition::CleanupBounds => "cleanup-bounds",
+            Supposition::CalledStart => "called-start",
         }
     }
 }

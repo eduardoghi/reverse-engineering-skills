@@ -92,6 +92,9 @@ pub enum OpenCause {
     SiteUnverified,
     /// Nothing in the image enters the function.
     NoCaller,
+    /// Only a call or a jump says that the function starts there, so nothing
+    /// shows that what comes before does not run into it.
+    CalledOnly,
     /// The image exports an address in the middle of a caller, or publishes a
     /// method there.
     InsideNamed,
@@ -119,6 +122,7 @@ impl OpenCause {
             Self::NeighbourUnsettled => "neighbour-unsettled",
             Self::SiteUnverified => "site-unverified",
             Self::NoCaller => "no-caller",
+            Self::CalledOnly => "called-only",
             Self::InsideNamed => "inside-named",
             Self::InsideLoader => "inside-loader",
             Self::InsidePointed => "inside-pointed",
@@ -515,6 +519,12 @@ impl Analysis<'_, '_> {
         }
         if session.callers.len() == first {
             return open(OpenCause::NoCaller);
+        }
+        let starts = search_work(self.code_index()?.starts().len());
+        self.budget().work(starts)?;
+        let start = self.code_index()?.start(function);
+        if start.is_some_and(|start| start.needs_its_caller()) {
+            return open(OpenCause::CalledOnly);
         }
         Ok(
             match self.entered_inside(session, function, first, loops)? {

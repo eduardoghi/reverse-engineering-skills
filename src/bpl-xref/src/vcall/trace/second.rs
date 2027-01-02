@@ -5,7 +5,7 @@
 //! What this spends, no first answer needed. A quota that ends here leaves
 //! those as they are ([`Outcome::Unread`]).
 
-use super::{Asked, Open, Trace, Traced, Tracer, Turn};
+use super::{Asked, CALLED, Open, Trace, Traced, Tracer, Turn};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::{CLOSED, Param};
 use crate::cfg::search_work;
@@ -230,6 +230,7 @@ impl Second {
                     call,
                     function: function.start,
                     gap: function.gap,
+                    again: facts.is_some_and(|facts| CALLED.is_subset(facts.assumed)),
                 });
             }
         }

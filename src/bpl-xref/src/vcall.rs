@@ -49,11 +49,16 @@
 //! are read when every site has its answer and its text is paid for
 //! ([`second`]). A quota that ends there leaves the first answer as it is, and
 //! the answer names the quota.
+//!
+//! The second examination of an address comes last, under `called-start`, for
+//! the sites without an owner ([`gained`]). What it answers goes through all of
+//! the above. A quota that ends there leaves such a site incomplete, since an
+//! owner may be hidden.
 
 use std::io::{self, Write};
 
 use crate::analysis::{Analysis, AnalysisError};
-use crate::cfg::CfgLimits;
+use crate::cfg::{CfgLimits, search_work};
 use crate::classes::{ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::{Hypothesis, HypothesisSet};
 use crate::images::ImageSet;
@@ -75,6 +80,7 @@ mod write;
 
 use flows::Open;
 use lists::{List, Lists};
+use trace::gained::{self, Gained};
 use trace::second::{self, Outcome, Second};
 use trace::{Facts, Form, Trace, Typing};
 
@@ -563,6 +569,7 @@ impl<'t> Answer<'t> {
 }
 
 /// Where an answer is written from.
+#[derive(Clone, Copy)]
 struct Place<'t, 's, 'a> {
     traced: &'t Trace,
     lists: &'t Lists<'s, 'a>,
@@ -579,11 +586,21 @@ struct Solved<'s, 'a> {
     lists: Lists<'s, 'a>,
     /// Those that what was read later narrowed, with their lists.
     second: Option<(Second, Lists<'s, 'a>)>,
+    gained: Option<Owned<'s, 'a>>,
 }
+
+/// The answers of the sites that only the second examination gives an owner, or
+/// that a quota kept from it, after their positions in the first trace.
+type Owned<'s, 'a> = (Vec<usize>, Box<Solved<'s, 'a>>);
 
 impl<'s, 'a> Solved<'s, 'a> {
     /// The best answer for the site at `at` of the first trace.
     fn place(&self, at: usize) -> Place<'_, 's, 'a> {
+        if let Some((sites, gained)) = &self.gained
+            && let Ok(here) = sites.binary_search(&at)
+        {
+            return gained.place(here);
+        }
         let first = Place {
             traced: &self.traced,
             lists: &self.lists,
@@ -622,11 +639,20 @@ impl<'s, 'a> Solved<'s, 'a> {
         Place { unread, ..first }
     }
 
+    /// How many functions were asked, one asked twice counted twice.
+    fn functions(&self) -> u64 {
+        let second = self.second.as_ref();
+        let second = second.map_or(0, |(second, _)| second.trace.functions);
+        let gained = self.gained.as_ref().map_or(0, |(_, one)| one.functions());
+        self.traced.functions + second + gained
+    }
+
     /// The bytes paid for.
     #[cfg(test)]
     fn paid(&self) -> u64 {
         let second = self.second.as_ref();
-        self.lists.paid + second.map_or(0, |(_, lists)| lists.paid)
+        let gained = self.gained.as_ref().map_or(0, |(_, gained)| gained.paid());
+        self.lists.paid + second.map_or(0, |(_, lists)| lists.paid) + gained
     }
 }
 
@@ -651,6 +677,138 @@ pub fn run_vcall<W: Write>(
         write::write(out, solved, places, options.json)?;
         Ok(report)
     })
+}
+
+/// What every question of a run reads the types with.
+struct World<'w, 's, 'a> {
+    classes: &'w ClassWorld<'s, 'a>,
+    /// `None` when a quota ended before them.
+    methods: Option<&'w MethodWorld<'a>>,
+    options: &'w VcallOptions,
+}
+
+impl<'w, 's, 'a> World<'w, 's, 'a> {
+    /// A reader of its own for some of the answers, since the lists of the others
+    /// still use theirs.
+    fn reader(&self, budget: &mut Budget) -> Result<ObjectReader<'w, 's, 'a>, Error> {
+        let Some(methods) = self.methods else {
+            return Err(Error::Malformed("types without the methods"));
+        };
+        ObjectReader::new(self.classes, methods, budget)
+    }
+
+    /// Asks again the calls of `traced`, whose sites were asked as
+    /// `ascending` has them, and reads the lists of the better answers. `stop`
+    /// is the quota that ended before this, and takes the one that ends here.
+    fn ask_again<'l>(
+        &self,
+        analysis: &mut Analysis<'a, '_>,
+        slot: &'l mut Option<ObjectReader<'w, 's, 'a>>,
+        traced: &Trace,
+        ascending: &[usize],
+        stop: &mut Option<Exhaustion>,
+    ) -> Result<(Second, Lists<'l, 'a>), AnalysisError>
+    where
+        'w: 'l,
+    {
+        let objects = match *stop {
+            None => {
+                let objects = self.reader(analysis.budget());
+                unless_spent(stop, objects)?
+            }
+            Some(_) => None,
+        };
+        let mut second = match (objects, *stop) {
+            (Some(objects), None) => {
+                let accepted = self.options.accepted;
+                let past = second::may_read(Open::Place, self.options)
+                    .then_some((accepted.values, accepted.program));
+                let wanted = second::may_read(Open::Variable, self.options);
+                let objects = slot.insert(objects.with_variables(wanted).with_places(past));
+                second::ask(analysis, self.classes, objects, traced, self.options)?
+            }
+            (_, cause) => Second::stopped(cause.unwrap_or(Exhaustion::BatchFlows)),
+        };
+        let budget = analysis.budget();
+        let better = match second.better(ascending, budget) {
+            Ok(better) => better,
+            Err(error) => {
+                // None of them has a text to be written.
+                second = Second::stopped(quota(error)?);
+                Vec::new()
+            }
+        };
+        let symbols = slot.as_ref().map(|objects| objects.entries().symbols());
+        let accepted = self.options.accepted;
+        let lists = lists::read(
+            self.classes,
+            symbols,
+            &second.trace,
+            &better,
+            accepted,
+            budget,
+        )?;
+        *stop = stop.or(second.stop).or(lists.stop());
+        Ok((second, lists))
+    }
+
+    /// The [`Owned`] answers of `traced`. The rest is as in
+    /// [`World::ask_again`].
+    fn gain<'l>(
+        &self,
+        analysis: &mut Analysis<'a, '_>,
+        [slot, again]: [&'l mut Option<ObjectReader<'w, 's, 'a>>; 2],
+        traced: &Trace,
+        ascending: &[usize],
+        stop: &mut Option<Exhaustion>,
+    ) -> Result<Option<Owned<'l, 'a>>, AnalysisError>
+    where
+        'w: 'l,
+    {
+        let found = gained::ask(
+            analysis,
+            self.classes,
+            |budget| Ok(slot.insert(self.reader(budget)?)),
+            traced,
+            self.options,
+            *stop,
+        )?;
+        let Some(Gained { sites, trace }) = found else {
+            return Ok(None);
+        };
+        *stop = stop.or(trace.stop);
+        // Each site as many times as it was asked, by its position in `sites`.
+        let mut asked: Vec<usize> = Vec::new();
+        let budget = analysis.budget();
+        let paid = budget
+            .work(ascending.len() as u64 * search_work(sites.len()))
+            .and_then(|()| budget.allocate(&mut asked, ascending.len()));
+        let ready = unless_spent(stop, paid)?.is_some();
+        let symbols = slot.as_ref().map(|objects| objects.entries().symbols());
+        let lists = if ready {
+            asked.extend(
+                ascending
+                    .iter()
+                    .filter_map(|at| sites.binary_search(at).ok()),
+            );
+            let accepted = self.options.accepted;
+            lists::read(self.classes, symbols, &trace, &asked, accepted, budget)?
+        } else {
+            Lists::unread(self.classes, symbols, *stop)
+        };
+        *stop = stop.or(lists.stop());
+        let mut solved = Solved {
+            traced: trace,
+            lists,
+            second: None,
+            gained: None,
+        };
+        if second::is_wanted(&solved.traced) {
+            let traced = &solved.traced;
+            solved.second = Some(self.ask_again(analysis, again, traced, &asked, stop)?);
+        }
+        Ok(Some((sites, Box::new(solved))))
+    }
 }
 
 /// Traces the calls and reads the tables, and gives `then` the answers, with
@@ -718,60 +876,42 @@ fn solve<T>(
         options.accepted,
         analysis.budget(),
     )?;
-    let mut again = None;
-    let second = match methods.as_ref() {
-        Some(methods) if second::is_wanted(&traced) => {
-            let stop = traced.stop.or(lists.stop());
-            // Those of the first answers are still in use by their lists.
-            let objects = match stop {
-                Some(cause) => Err(cause),
-                None => match ObjectReader::new(&classes, methods, analysis.budget()) {
-                    Ok(objects) => {
-                        let accepted = options.accepted;
-                        let past = second::may_read(Open::Place, options)
-                            .then_some((accepted.values, accepted.program));
-                        let wanted = second::may_read(Open::Variable, options);
-                        let objects = objects.with_variables(wanted).with_places(past);
-                        Ok(again.insert(objects))
-                    }
-                    Err(error) => Err(quota(error)?),
-                },
-            };
-            Some(match objects {
-                Ok(objects) => second::ask(&mut analysis, &classes, objects, &traced, options)?,
-                Err(cause) => Second::stopped(cause),
-            })
-        }
-        _ => None,
+    let world = World {
+        classes: &classes,
+        methods: methods.as_ref(),
+        options,
     };
-    let second = match second {
-        Some(mut second) => {
-            let budget = analysis.budget();
-            let better = match second.better(&asked.ascending, budget) {
-                Ok(better) => better,
-                Err(error) => {
-                    // None of them has a text to be written.
-                    second = Second::stopped(quota(error)?);
-                    Vec::new()
-                }
-            };
-            let symbols = again.as_ref().map(|objects| objects.entries().symbols());
-            let accepted = options.accepted;
-            let lists = lists::read(&classes, symbols, &second.trace, &better, accepted, budget)?;
-            Some((second, lists))
-        }
-        None => None,
+    let mut readers: [Option<ObjectReader<'_, '_, '_>>; 3] = [const { None }; 3];
+    let [again, owned, owned_again] = &mut readers;
+    let mut solved = Solved {
+        traced,
+        lists,
+        second: None,
+        gained: None,
     };
+    let mut stop = solved.traced.stop.or(solved.lists.stop());
+    if second::is_wanted(&solved.traced) {
+        let sites = &asked.ascending;
+        let traced = &solved.traced;
+        let found = world.ask_again(&mut analysis, again, traced, sites, &mut stop)?;
+        solved.second = Some(found);
+    }
+    // What the second examination of an address adds comes after everything
+    // that needs only the first one, which it takes nothing from.
+    if gained::is_accepted(options) {
+        solved.gained = world.gain(
+            &mut analysis,
+            [owned, owned_again],
+            &solved.traced,
+            &asked.ascending,
+            &mut stop,
+        )?;
+    }
     drop(analysis);
     let mut report = VcallReport {
         distinct: asked.distinct.len() as u64,
-        functions: traced.functions + second.as_ref().map_or(0, |one| one.0.trace.functions),
+        functions: solved.functions(),
         ..VcallReport::default()
-    };
-    let solved = Solved {
-        traced,
-        lists,
-        second,
     };
     for (at, &(site, _)) in solved.traced.sites.iter().enumerate() {
         let place = solved.place(at);

@@ -666,6 +666,14 @@ impl<'a, 'p> Analysis<'a, 'p> {
         )
     }
 
+    /// Whether the first examination of `va`, which no start holds, left out
+    /// one that only a call or a jump gives.
+    pub(crate) fn leaves_a_called_start(&mut self, va: Va) -> Result<bool, Error> {
+        self.prepare_locator()?;
+        self.funds.budget().work(LEFT_OUT_WORK)?;
+        Ok(self.locator()?.leaves_a_called_start(va))
+    }
+
     /// Where `va` lies in the image, without building any flow.
     pub fn place(&mut self, va: Va) -> Result<Place, Error> {
         self.prepare_locator()?;
@@ -2537,6 +2545,20 @@ mod tests {
                 assert_eq!(report.unchecked, 0);
             }
         }
+    }
+
+    #[test]
+    fn asking_whether_a_called_start_was_left_out_is_paid() {
+        let (data, jump) = called_switch(false, false);
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        // The first question prepares the locator.
+        analysis.leaves_a_called_start(jump).unwrap();
+        let before = analysis.budget().used().work;
+        analysis.leaves_a_called_start(jump).unwrap();
+        let paid = analysis.budget().used().work - before;
+        assert_eq!(paid, crate::locate::LEFT_OUT_WORK);
     }
 
     #[test]

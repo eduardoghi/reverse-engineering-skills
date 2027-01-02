@@ -595,6 +595,29 @@ fn cut_everywhere(data: &[u8], state: CallerState, callers: usize) {
     assert!(refused > 100, "{refused}");
 }
 
+/// Only a call says that the function starts, after constants. They are no end of
+/// another function, so the list has the caller and does not close.
+#[test]
+fn the_list_of_a_start_that_only_a_call_gives_never_closes() {
+    const START: u32 = 0x1310;
+    let list = |before: &[u8]| {
+        let mut pe = image();
+        pe.code(START - 4, before);
+        // push ebp; mov ebp, esp; pop ebp; ret
+        pe.code(START, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+        enters(&mut pe, 0x1400, &branch(&[0xe8], 0x1405, START));
+        asked(&pe.build(), START)
+    };
+    let edges = vec![(0x1400, 0x1405, EdgeKind::Call)];
+    let open = CallerState::Open(OpenCause::CalledOnly);
+    assert_eq!(list(&[0x11, 0x22, 0x33, 0x44]), (open, edges.clone()));
+    // ret; nop; nop; nop
+    assert_eq!(
+        list(&[0xc3, 0x90, 0x90, 0x90]),
+        (CallerState::Closed, edges)
+    );
+}
+
 /// The answers do not depend on the order of the questions.
 #[test]
 fn an_answer_does_not_depend_on_those_before_it() {
@@ -1147,9 +1170,9 @@ fn the_costs_of_the_callers() {
         found.push(costs(&data, Some(limits), &[None, f, f]));
     }
     let expected: [&[[u64; 3]]; 5] = [
-        &[[24719, 48, 0], [2298, 45035, 651], [2, 0, 0], [9, 64, 0]],
+        &[[24719, 48, 0], [2302, 45035, 651], [2, 0, 0], [9, 64, 0]],
         &[[32978, 48, 0]],
-        &[[24752, 144, 0], [2416, 49047, 740]],
+        &[[24752, 144, 0], [2421, 49047, 740]],
         &[[24672, 48, 0], [128, 32043, 49], [2, 0, 0]],
         &[[24672, 48, 0], [124, 31979, 45], [65, 0, 25]],
     ];
