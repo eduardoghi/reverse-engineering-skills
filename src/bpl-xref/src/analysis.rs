@@ -1133,7 +1133,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
 /// The indexes that build a flow of the session.
 pub(crate) struct Flows<'s, 'a> {
     pub image: &'a PeView<'a>,
-    index: &'s CodeIndex<'a>,
+    pub(crate) index: &'s CodeIndex<'a>,
     imports: &'s ImportTable<'a>,
 }
 

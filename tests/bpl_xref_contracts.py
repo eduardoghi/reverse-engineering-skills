@@ -231,8 +231,11 @@ def corpus(root):
         evidence=(f"0x{t['color']:08x} TColorish (0..2)", "0 clRed\n    1 clGreen\n    2 clBlue", "subrange of TColorish"))
     add("enum class-qualified and short name", "enum", audit, "TOwner.TKind", "tkind")
     add("enum absent", "enum", tables, "missing", mode="diagnostic", status=1, evidence=("no enumerated type",))
+    # The exports of the fixture have plain names, which don't say whether they
+    # name a function or data, so the candidate checks each reading.
     add("case two shapes and partial failure", "case", tables, f"{t['jmp_plain']:x}", f"{t['jmp_two']:x}", "0",
-        evidence=(f"    0, 2 -> 0x{t['one']:08x}", f"    0, 3 -> 0x{t['second']:08x}", "byte table"))
+        evidence=(f"    0, 2 -> 0x{t['one']:08x}", f"    0, 3 -> 0x{t['second']:08x}", "byte table"),
+        candidate=tuple(f"    selector after {step} {FROM_THE_BYTES}" for step in ("dec eax", "and eax, 0x7f")))
     add("fingerprint export and hex", "fingerprint", tables, "PlainCase", f"{t['two_level']:x}")
     add("fingerprint depth", "fingerprint", "--depth=1", audit, f"{a['calls_three']:x}")
     add("fingerprint relocated", "fingerprint", moved, f"{m['calls_three']:x}", "--depth", "1")
@@ -242,6 +245,15 @@ def corpus(root):
     add("vcall interface dispatch", "vcall", audit, f"{a['site_slot0']:x}", "--json", mode="json",
         evidence=(str(a["get_base"]), str(a["get_sub"]), str(a["stub_reg"])), candidate=("candidate",))
     return cases
+
+
+# The qualifier of a candidate case for a start that the image does not state,
+# such as an export whose name has no signature and so does not say whether it
+# names a function or data. The reference takes every export as a start.
+FROM_THE_BYTES = "(read from the bytes, since the function start or flow is unverified)"
+CASE_CAVEATS = (
+    ("unverified start", re.compile(rf"^(    selector after .+) {re.escape(FROM_THE_BYTES)}$", re.M), r"\1"),
+)
 
 
 # What the candidate str says that the reference with Capstone does not
@@ -285,6 +297,27 @@ def str_caveats(case, result):
         raise AssertionError(f"{count} attribution summaries\n{result[2]}")
     if count:
         applied.append("attribution summary")
+    return (status, stdout, stderr), applied
+
+
+def case_caveats(case, result):
+    """The candidate case result in the reference form, and the caveats applied.
+
+    Every line that a caveat rewrites must be one of `case.candidate`, and
+    every line of `case.candidate` must be in the output, as for str.
+    """
+    status, stdout, stderr = result
+    lines = stdout.splitlines()
+    found = [line for line in lines if any(p.fullmatch(line) for _, p, _ in CASE_CAVEATS)]
+    unexpected = [line for line in found if line not in case.candidate]
+    missing = [line for line in case.candidate if line not in lines]
+    if unexpected or missing:
+        raise AssertionError(f"caveat lines, unexpected {unexpected!r}, missing {missing!r}\n{stdout}")
+    applied = []
+    for name, pattern, replacement in CASE_CAVEATS:
+        stdout, count = pattern.subn(replacement, stdout)
+        if count:
+            applied.append(name)
     return (status, stdout, stderr), applied
 
 
@@ -664,6 +697,8 @@ def check(candidate=None, select=(), report=None, pending=None):
                         result, caveats = str_caveats(case, result)
                     elif case.args[0] == "calls":
                         result, caveats = calls_caveats(case, result)
+                    elif case.args[0] == "case" and case.mode == "text":
+                        result, caveats = case_caveats(case, result)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:

@@ -75,6 +75,11 @@ pub const MAX_BATCH_FLOWS: usize = 1024;
 
 /// Placing one address and searching its candidates (a few binary searches).
 const PLAN_WORK: u64 = 16;
+/// The most that [`Locator::call_target_name`] charges, the placing of the
+/// target and the 6 bytes of an import thunk.
+pub(crate) const CALL_TARGET_NAME_WORK: u64 = PLAN_WORK + THUNK_BYTES as u64;
+/// Length of `FF 25 imm32`.
+const THUNK_BYTES: u32 = 6;
 /// Placing one address (a few binary searches over sections, exports, starts,
 /// VMTs and import slots), prepaid twice per address of a batch, once to plan
 /// it and once to answer it from its place alone.
@@ -683,7 +688,7 @@ impl<'a> Locator<'a> {
         let Some(rva) = self.image.va_to_rva(va) else {
             return Ok(None);
         };
-        let Ok(bytes) = self.image.read(rva, 6, budget) else {
+        let Ok(bytes) = self.image.read(rva, THUNK_BYTES, budget) else {
             return Ok(None);
         };
         if bytes[..2] != [0xff, 0x25] {

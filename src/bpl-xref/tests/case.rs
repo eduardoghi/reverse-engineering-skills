@@ -10,8 +10,10 @@ use bpl_xref::case::{
 use bpl_xref::cfg::{CfgLimits, CfgResource, UnresolvedReason};
 use bpl_xref::claim::{Gap, OwnerClaim, Weakness};
 use bpl_xref::locate::Exhaustion;
-use bpl_xref::{Budget, PeView, Va};
+use bpl_xref::{Budget, Limits, PeView, Va};
 
+#[path = "support/class_images.rs"]
+mod class_images;
 #[path = "support/locate_images.rs"]
 mod locate_images;
 use locate_images::*;
@@ -51,7 +53,7 @@ fn returns(pe: &mut Pe, targets: &[u32]) {
 /// entries. Returns the image and the RVA of the jump.
 fn exported(steps: &[u8]) -> (Pe, u32) {
     let mut pe = Pe::new();
-    pe.export("Dispatch", 0x1100);
+    pe.export("@Unit@Dispatch$qqrv", 0x1100);
     // push ebp; mov ebp, esp; movzx eax, byte [ebp+8]
     pe.code(0x1100, &[0x55, 0x8b, 0xec, 0x0f, 0xb6, 0x45, 0x08]);
     pe.code(0x1107, steps);
@@ -223,7 +225,7 @@ fn a_narrow_compare_names_the_narrow_register() {
 fn a_mask_bound_has_no_default() {
     // mov eax, ecx; nop; and eax, 3; jmp [eax*4+T]
     let mut pe = Pe::new();
-    pe.export("Mask", 0x1100);
+    pe.export("@Unit@Mask$qqrv", 0x1100);
     pe.code(
         0x1100,
         &[0x55, 0x8b, 0xec, 0x8b, 0xc1, 0x90, 0x83, 0xe0, 0x03],
@@ -540,6 +542,8 @@ fn outcomes_under(data: &[u8], sites: &[Va], set: impl Fn(&mut CfgLimits)) -> Ve
         .count() as u64;
     assert_eq!(missing, report.not_analyzed, "{report:?}");
     assert_eq!(missing > 0, report.stopped_at.is_some(), "{report:?}");
+    // The session quotas neither stop the check of a reading nor count it.
+    assert_eq!((report.unchecked, report.unchecked_cause), (0, None));
     report.outcomes
 }
 
@@ -1177,7 +1181,7 @@ fn generated_maps_match_what_their_code_was_written_to_do() {
         let step = random.next(3);
         let immediate = 1 + random.next(0x7e);
         let mut pe = Pe::new();
-        pe.export("Generated", 0x1100);
+        pe.export("@Unit@Generated$qqrv", 0x1100);
         // push ebp; mov ebp, esp; movzx eax, byte [ebp+8]
         pe.code(0x1100, &[0x55, 0x8b, 0xec, 0x0f, 0xb6, 0x45, 0x08]);
         let (steps, listed, offset): (Vec<u8>, Option<String>, Option<i64>) = match step {
@@ -1248,4 +1252,585 @@ fn generated_maps_match_what_their_code_was_written_to_do() {
         expected += &format!("    above {} -> 0x00401170 (default)\n", bound - 1);
         assert_eq!(printed(&pe.build(), &[site], None), expected);
     }
+}
+
+/// The function of [`exported`] at `start` with `add eax, -0x22`, without
+/// the export, so that only its prologue states it. Returns the image and
+/// the RVA of the jump.
+fn prologue_only(start: u32) -> (Pe, u32) {
+    let mut pe = Pe::new();
+    let site = prologue_function(&mut pe, start);
+    (pe, site)
+}
+
+/// The function of [`prologue_only`] at `start`, and the RVA of its jump.
+fn prologue_function(pe: &mut Pe, start: u32) -> u32 {
+    // push ebp; mov ebp, esp; movzx eax, byte [ebp+8]; add eax, -0x22; cmp eax, 2
+    pe.code(
+        start,
+        &[
+            0x55, 0x8b, 0xec, 0x0f, 0xb6, 0x45, 0x08, 0x83, 0xc0, 0xde, 0x83, 0xf8, 0x02,
+        ],
+    );
+    short(pe, start + 13, 0x77, start + 0x70);
+    let site = start + 15;
+    table_jump(pe, site, 0x85, start + 0x40);
+    table(
+        pe,
+        start + 0x40,
+        &[start + 0x50, start + 0x60, start + 0x50],
+    );
+    returns(pe, &[start + 0x50, start + 0x60, start + 0x70]);
+    site
+}
+
+#[test]
+fn a_start_found_in_the_bytes_lists_the_arithmetic_as_read_from_them() {
+    // At the start of the section the decodings begin there.
+    for start in [0x1100, 0x1000] {
+        let (pe, site) = prologue_only(start);
+        let text = printed(&pe.build(), &[site], None);
+        assert!(
+            text.contains(
+                "\n    selector after add eax, -0x22 (read from the bytes, since the function \
+                 start or flow is unverified)\n    labels derived as slot + 34, slot in \
+                 parentheses\n"
+            ),
+            "{text}"
+        );
+    }
+}
+
+/// `mov dword [eax+0xec8b5590], 0xc18b9090` at 0x10fd, whose operands hold
+/// the prologue `push ebp; mov ebp, esp; nop; nop; mov eax, ecx` at 0x1100,
+/// then `steps; cmp eax, 2; ja; jmp [eax*4+T]`. The default ends with
+/// `tail`. Returns the image and the RVA of the jump.
+fn inside_operands(steps: &[u8], tail: &[u8]) -> (Pe, u32) {
+    let mut pe = Pe::new();
+    pe.code(
+        0x10fd,
+        &[0xc7, 0x80, 0x90, 0x55, 0x8b, 0xec, 0x90, 0x90, 0x8b, 0xc1],
+    );
+    pe.code(0x1107, steps);
+    let cmp = 0x1107 + steps.len() as u32;
+    pe.code(cmp, &[0x83, 0xf8, 0x02]);
+    short(&mut pe, cmp + 3, 0x77, 0x1170);
+    let site = cmp + 5;
+    table_jump(&mut pe, site, 0x85, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160, 0x1150]);
+    returns(&mut pe, &[0x1150, 0x1160]);
+    pe.code(0x1170, tail);
+    (pe, site)
+}
+
+const UNKNOWN_LINE: &str = "\n    the arithmetic on the selector before the cmp is unknown, since \
+                            the function start or flow is unverified and the byte windows don't \
+                            agree (the flow reads ";
+
+#[test]
+fn a_start_inside_an_operand_gives_no_arithmetic_and_no_labels() {
+    // add eax, -0x22, and no step at all, which is no evidence that there is
+    // none. An exact flow, and a flow left open by `jmp edx`.
+    let readings = [
+        (
+            &[0x83, 0xc0, 0xde][..],
+            &["add eax, -0x22"][..],
+            "add eax, -0x22)\n",
+        ),
+        (&[], &[], "none)\n"),
+    ];
+    for (steps, read, shown) in readings {
+        for tail in [&[0xc3][..], &[0xff, 0xe2]] {
+            let (pe, site) = inside_operands(steps, tail);
+            let data = pe.build();
+            let text = printed(&data, &[site], None);
+            assert!(text.contains(&format!("{UNKNOWN_LINE}{shown}")), "{text}");
+            assert!(!text.contains("selector after"), "{text}");
+            assert!(!text.contains("labels"), "{text}");
+            let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(site)])[..] else {
+                panic!("no map");
+            };
+            let expected = Arithmetic::Unconfirmed {
+                cause: UnknownArithmetic::RunsDisagree,
+                read: read.iter().map(|&step| step.to_owned()).collect(),
+            };
+            assert_eq!((&map.arithmetic, map.label_offset), (&expected, None));
+        }
+    }
+}
+
+#[test]
+fn an_export_before_the_operands_reads_the_real_arithmetic() {
+    let (mut pe, site) = inside_operands(&[0x83, 0xc0, 0xde], &[0xc3]);
+    pe.export("@Unit@Dispatch$qqrv", 0x10fd);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.contains("\n    selector after add eax, -0x22\n"),
+        "{text}"
+    );
+    assert!(!text.contains("labels"), "{text}");
+}
+
+#[test]
+fn checking_the_bytes_before_a_reading_is_charged() {
+    // The same function at the start of the section, where the decodings
+    // begin there, and away from it, where they begin 0x20 bytes before.
+    let work = |start: u32| {
+        let (pe, site) = prologue_only(start);
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        case_maps(&mut analysis, &[va(site)]).unwrap();
+        drop(analysis);
+        budget.used().work
+    };
+    let (near, far) = (work(0x1000), work(0x1100));
+    assert!(far >= near + 0x20, "{near} {far}");
+}
+
+#[test]
+fn a_session_quota_never_leaves_a_reading_unchecked() {
+    // The first and third readings need the check of the bytes, and the second
+    // function is exported.
+    let (mut pe, first) = prologue_only(0x1100);
+    pe.export("@Unit@Dispatch$qqrv", 0x1200);
+    let second = prologue_function(&mut pe, 0x1200);
+    let third = prologue_function(&mut pe, 0x1300);
+    let data = pe.build();
+    let sites = [va(first), va(second), va(third)];
+    let full = outcomes(&data, &sites);
+    let knobs: [Knob; 2] = [
+        |limits, value| limits.redecode_work = value,
+        |limits, value| limits.session_work = value,
+    ];
+    for set in knobs {
+        let (mut stopped, mut whole) = (0, 0);
+        for value in (0..5_000u64).chain((5_000..100_000).step_by(1_009)) {
+            let outcomes = outcomes_under(&data, &sites, |limits| set(limits, value));
+            for (outcome, expected) in outcomes.iter().zip(&full) {
+                if outcome == expected {
+                    whole += 1;
+                } else {
+                    stopped += 1;
+                    assert!(
+                        matches!(outcome, CaseOutcome::NotAnalyzed(_)),
+                        "{value}: {outcome:?}"
+                    );
+                }
+            }
+        }
+        assert!(stopped > 0 && whole > 0, "{stopped} {whole}");
+    }
+}
+
+#[test]
+fn checking_the_readings_leaves_the_work_that_printing_charges() {
+    let (mut pe, first) = prologue_only(0x1100);
+    let second = prologue_function(&mut pe, 0x1200);
+    let data = pe.build();
+    let sites = [first, second].map(|rva| (format!("{:x}", va(rva).0), va(rva)));
+    // The text under a parent with `work` units, when both maps are printed.
+    let print = |work: u64| {
+        let mut budget = Budget::new(Limits {
+            work,
+            ..Budget::default().limits()
+        });
+        let view = PeView::parse(&data, &mut budget).ok()?;
+        // Quotas of their own, so that only the parent is short.
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, CfgLimits::default());
+        let mut out = Vec::new();
+        let report = run_case(&mut out, &mut analysis, &sites).ok()?;
+        let text = String::from_utf8(out).unwrap();
+        // The report counts the maps that the budget left unchecked.
+        let left = text.matches("ended before it was checked").count() as u64;
+        let cause = (left > 0).then_some(Exhaustion::Cfg(CfgResource::ParentWork));
+        assert_eq!((report.unchecked, report.unchecked_cause), (left, cause));
+        (report.not_analyzed == 0).then_some(text)
+    };
+    // The smallest parent that prints both maps.
+    let (mut low, mut high) = (0, Budget::default().limits().work);
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if print(middle).is_some() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let unchecked = "since the budget ParentWork ended before it was checked (the flow reads add \
+                     eax, -0x22)";
+    assert_eq!(print(high).unwrap().matches(unchecked).count(), 2);
+    // Every larger parent prints them too, as the check of the readings gets
+    // the work that it needs, one reading and then the other.
+    let mut checked = Vec::new();
+    for work in (high..high + 8_000).step_by(16) {
+        let text = print(work).unwrap_or_else(|| panic!("{work} prints no map"));
+        checked.push(2 - text.matches(unchecked).count());
+    }
+    assert!(checked.is_sorted(), "{checked:?}");
+    assert_eq!(checked.last(), Some(&2));
+}
+
+#[test]
+fn a_larger_budget_never_loses_the_answer_of_repeated_sites() {
+    // The same map asked 40 times, so that the work left aside for printing
+    // is that of every one of them.
+    let (pe, site) = prologue_only(0x1100);
+    let data = pe.build();
+    let sites = vec![(format!("{:x}", va(site).0), va(site)); 40];
+    let answers = |work: u64| {
+        let mut budget = Budget::new(Limits {
+            work,
+            ..Budget::default().limits()
+        });
+        let view = PeView::parse(&data, &mut budget).ok()?;
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, CfgLimits::default());
+        let mut out = Vec::new();
+        let report = run_case(&mut out, &mut analysis, &sites).ok()?;
+        drop(analysis);
+        (report.not_analyzed == 0).then(|| budget.used().work)
+    };
+    let used = answers(Budget::default().limits().work).unwrap();
+    let mut answered = None;
+    for work in used.saturating_sub(8_000)..=used + 6_000 {
+        match answers(work) {
+            Some(_) => {
+                answered.get_or_insert(work);
+            }
+            None => assert_eq!(answered, None, "no answer at {work}"),
+        }
+    }
+    assert!(answered.is_some_and(|first| first < used));
+}
+
+#[test]
+fn one_decoding_that_runs_over_the_reading_is_enough_to_leave_it_unknown() {
+    let (mut pe, site) = inside_operands(&[0x83, 0xc0, 0xde], &[0xc3]);
+    // `mov al, 0xb0` again and again keeps the decodings from even and from
+    // odd addresses apart. One kind takes the `mov eax, imm32` at 0x10fa and
+    // reaches the load at 0x1105, and the other takes its bytes as `nop` and
+    // runs over the load with the instruction at 0x10fd.
+    pe.code(0x10d0, &[0xb0; 0x2a]);
+    pe.code(0x10fa, &[0xb8, 0x90, 0x90]);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(text.contains(UNKNOWN_LINE), "{text}");
+    assert!(!text.contains("selector after"), "{text}");
+}
+
+/// `cmp eax, 2; ja; jmp [eax*4+T]` at `cmp`, with a table of three entries and
+/// its targets right after. Returns the RVA of the jump.
+fn bounded(pe: &mut Pe, cmp: u32) -> u32 {
+    let entries = (cmp + 0x20) & !3;
+    let [first, second, default] = [0x10, 0x20, 0x30].map(|offset| entries + offset);
+    pe.code(cmp, &[0x83, 0xf8, 0x02]);
+    short(pe, cmp + 3, 0x77, default);
+    table_jump(pe, cmp + 5, 0x85, entries);
+    table(pe, entries, &[first, second, first]);
+    returns(pe, &[first, second, default]);
+    cmp + 5
+}
+
+#[test]
+fn the_check_starts_where_the_reading_begins() {
+    // `nop` up to a prologue at 0x1140, `mov al, 0xb0` thirty times, and a `mov
+    // eax, imm32` at 0x117f whose operand holds `mov eax, ecx; mov edx`. The
+    // decodings before the function and before its block reach the prologue,
+    // and half of those before the reading run over it.
+    let mut pe = Pe::new();
+    pe.code(0x1100, &[0x90; 0x40]);
+    pe.code(0x1140, &[0x55, 0x8b, 0xec]);
+    pe.code(0x1143, &[0xb0; 60]);
+    pe.code(0x117f, &[0xb8, 0x8b, 0xc1, 0xba, 0x11, 0x83, 0xc0, 0xde]);
+    let site = bounded(&mut pe, 0x1187);
+    let text = printed(&pe.build(), &[site], None);
+    let line = format!("{UNKNOWN_LINE}add eax, -0x22)\n");
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("selector after"), "{text}");
+}
+
+#[test]
+fn the_farthest_offset_of_the_check_counts() {
+    // The only decoding that runs over the reading at 0x1100 begins 0x2e bytes
+    // before it, with an instruction of 15 bytes, the `addr16 mov word
+    // [si+disp16], imm32` behind six `ds` prefixes. Without the `addr16` the
+    // decodings from the next bytes are too long, or take the SIB form of the
+    // `mov` and end where `mov al, 0xb0` again and again reaches the reading.
+    let mut pe = Pe::new();
+    pe.export("Run", 0x10e4);
+    pe.code(
+        0x10d2,
+        &[0x67, 0x3e, 0x3e, 0x3e, 0x3e, 0x3e, 0x3e, 0xc7, 0x84],
+    );
+    pe.code(0x10db, &[0xff; 6]);
+    pe.code(0x10e1, &[0xb0; 0x1f]);
+    // mov eax, ecx; add eax, -0x22
+    pe.code(0x1100, &[0x8b, 0xc1, 0x83, 0xc0, 0xde]);
+    let site = bounded(&mut pe, 0x1105);
+    let data = pe.build();
+    let text = printed(&data, &[site], None);
+    let line = format!("{UNKNOWN_LINE}add eax, -0x22)\n");
+    assert!(text.contains(&line), "{text}");
+    // Without the `addr16` no decoding runs over the reading.
+    pe.code(0x10d2, &[0x3e]);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.contains("\n    selector after add eax, -0x22 (read from the bytes"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_function_export_reads_without_the_qualifier() {
+    let (mut pe, site) = prologue_only(0x1100);
+    pe.export("@Unit@Run$qqrv", 0x1100);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.contains("\n    selector after add eax, -0x22\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_export_that_does_not_name_a_function_is_checked() {
+    // The export points into the operands of an instruction, as at data.
+    let (mut pe, site) = inside_operands(&[0x83, 0xc0, 0xde], &[0xc3]);
+    pe.export("Run", 0x1100);
+    let text = printed(&pe.build(), &[site], None);
+    let line = format!("{UNKNOWN_LINE}add eax, -0x22)\n");
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("labels"), "{text}");
+    // The export of a real function is checked too, and the bytes agree.
+    let (mut pe, site) = prologue_only(0x1100);
+    pe.export("Run", 0x1100);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.contains("\n    selector after add eax, -0x22 (read from the bytes"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_partial_flow_of_an_export_is_checked() {
+    // `jmp edx` leaves the flow open.
+    let (mut pe, site) = inside_operands(&[0x83, 0xc0, 0xde], &[0xff, 0xe2]);
+    pe.export("@Unit@Run$qqrv", 0x1100);
+    let data = pe.build();
+    let text = printed(&data, &[site], None);
+    let line = format!("{UNKNOWN_LINE}add eax, -0x22)\n");
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("labels"), "{text}");
+    let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(site)])[..] else {
+        panic!("{text}");
+    };
+    assert!(
+        matches!(map.evidence, CaseEvidence::PartialFlow { start, .. } if start == va(0x1100)),
+        "{:?}",
+        map.evidence
+    );
+}
+
+/// The exit of a comparison that a mask replaces, `mov eax, ecx; nop; and
+/// eax, 3; jmp [eax*4+T]` at 0x1100, after the prologue. Returns the image and
+/// the RVA of the jump.
+fn masked() -> (Pe, u32) {
+    let mut pe = Pe::new();
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x8b, 0xc1, 0x90, 0x83, 0xe0, 0x03],
+    );
+    table_jump(&mut pe, 0x1109, 0x85, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160, 0x1150, 0x1170]);
+    returns(&mut pe, &[0x1150, 0x1160, 0x1170]);
+    (pe, 0x1109)
+}
+
+#[test]
+fn a_mask_from_a_start_the_image_does_not_state_takes_the_qualifier() {
+    const PLAIN: &str = "\n    selector bounded by and eax, 3, without a default\n";
+    const QUALIFIED: &str = "\n    selector bounded by and eax, 3, without a default (read from the \
+                             bytes, since the function start or flow is unverified)\n";
+    for (name, line) in [
+        (None, QUALIFIED),
+        (Some("Run"), QUALIFIED),
+        (Some("@Unit@Run$qqrv"), PLAIN),
+    ] {
+        let (mut pe, site) = masked();
+        if let Some(name) = name {
+            pe.export(name, 0x1100);
+        }
+        let text = printed(&pe.build(), &[site], None);
+        assert!(text.contains(line), "{name:?}: {text}");
+    }
+}
+
+#[test]
+fn data_after_a_call_that_does_not_return_is_read_as_code() {
+    // Takes the address of L, calls Take, which is `pop edx; jmp eax`, over 40
+    // bytes of data that end in 0xb8, and at L runs `mov eax, ecx; mov edx,
+    // 0xdec08311; cmp eax, 2; ja; jmp [eax*4+T]`. The code jumps to L, so it
+    // runs no arithmetic, and the flow reads `add eax, -0x22` out of the
+    // operand of `mov edx`. An address of L in the code leaves the flow
+    // partial, and the reading takes the qualifier. One in a table leaves it
+    // exact, which is the limit that the README states.
+    const LABEL: u32 = 0x1133;
+    for in_a_table in [false, true] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Run$qqrv", 0x1100);
+        if in_a_table {
+            // mov eax, [0x1300]
+            pe.code(0x1100, &[0xa1]).pointer(0x1101, 0x1300);
+            pe.pointer(0x1300, LABEL);
+        } else {
+            // mov eax, L
+            pe.code(0x1100, &[0xb8]).pointer(0x1101, LABEL);
+        }
+        // call 0x1400
+        pe.code(0x1105, &[0xe8, 0xf6, 0x02, 0x00, 0x00]);
+        pe.code(
+            0x110a,
+            &[0x40, 0x41, 0x42, 0x43, 0x90, 0x90, 0x90, 0x90].repeat(5),
+        );
+        pe.code(LABEL - 1, &[0xb8]);
+        pe.code(LABEL, &[0x8b, 0xc1, 0xba, 0x11, 0x83, 0xc0, 0xde]);
+        let site = bounded(&mut pe, LABEL + 7);
+        pe.code(0x1400, &[0x5a, 0xff, 0xe0]);
+        let text = printed(&pe.build(), &[site], None);
+        let arithmetic = if in_a_table {
+            "\n    selector after add eax, -0x22\n"
+        } else {
+            "\n    selector after add eax, -0x22 (read from the bytes, since the function start \
+             or flow is unverified)\n"
+        };
+        assert!(text.contains(arithmetic), "{in_a_table}: {text}");
+    }
+}
+
+#[test]
+fn a_published_method_reads_without_the_qualifier() {
+    let mut app = class_images::Package::new("app.bpl");
+    let code = app.here();
+    // push ebp; mov ebp, esp; movzx eax, byte [ebp+8]; add eax, -0x22;
+    // cmp eax, 2; ja; jmp [eax*4+T]
+    app.put(&[
+        0x55, 0x8b, 0xec, 0x0f, 0xb6, 0x45, 0x08, 0x83, 0xc0, 0xde, 0x83, 0xf8, 0x02, 0x77, 0x07,
+    ]);
+    let site = app.put(&[0xff, 0x24, 0x85]);
+    app.pointer(code + 24);
+    app.put(&[0x5d, 0xc3]);
+    for target in [36, 38, 36] {
+        app.pointer(code + target);
+    }
+    app.put(&[0x5d, 0xc3, 0x5d, 0xc3]);
+    app.align();
+    let methods = app.here();
+    app.put(&1u16.to_le_bytes());
+    app.put(&10u16.to_le_bytes());
+    app.pointer(code);
+    app.put(&[3]);
+    app.put(b"Run");
+    app.align();
+    app.class(class_images::Class {
+        name: b"TRun",
+        modern: true,
+        method_table: methods,
+        ..class_images::Class::default()
+    });
+    let text = printed(&app.build(), &[site - class_images::BASE], None);
+    assert!(
+        text.contains("\n    selector after add eax, -0x22\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_start_that_only_a_call_gives_is_checked() {
+    let mut pe = Pe::new();
+    pe.export("Caller", 0x1100);
+    // call 0x1200; ret
+    pe.code(0x1100, &[0xe8, 0xfb, 0x00, 0x00, 0x00, 0xc3]);
+    // movzx eax, byte [esp+4]; add eax, -0x22; cmp eax, 2; ja; jmp [eax*4+T]
+    pe.code(
+        0x1200,
+        &[
+            0x0f, 0xb6, 0x44, 0x24, 0x04, 0x83, 0xc0, 0xde, 0x83, 0xf8, 0x02,
+        ],
+    );
+    short(&mut pe, 0x120b, 0x77, 0x1270);
+    table_jump(&mut pe, 0x120d, 0x85, 0x1240);
+    table(&mut pe, 0x1240, &[0x1250, 0x1260, 0x1250]);
+    for target in [0x1250, 0x1260, 0x1270] {
+        pe.code(target, &[0xc3]);
+    }
+    let data = pe.build();
+    let text = printed(&data, &[0x120d], None);
+    assert!(
+        text.contains("\n    selector after add eax, -0x22 (read"),
+        "{text}"
+    );
+    let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(0x120d)])[..] else {
+        panic!("{text}");
+    };
+    assert!(
+        matches!(
+            map.evidence,
+            CaseEvidence::Flow { start }
+                | CaseEvidence::NotExclusive { start, .. }
+                | CaseEvidence::PartialFlow { start, .. }
+                if start == va(0x1200)
+        ),
+        "{:?}",
+        map.evidence
+    );
+}
+
+#[test]
+fn the_qualifier_and_the_line_of_what_the_flow_leaves_out_stay_apart() {
+    const QUALIFIED: &str = "    selector after add eax, -0x22 (read from the bytes, since the \
+                             function start or flow is unverified)\n";
+    const PLAIN: &str = "    selector after add eax, -0x22\n";
+    const UNFOLLOWED: &str = "    evidence: the flow of 0x00401100 does not follow the code after \
+                              an interrupt or a trap, which may reach the jump with other values\n";
+    // Without either line, with one of them, with the other and with both.
+    for (stated, traps) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut pe, site) = if stated {
+            exported(&[0x83, 0xc0, 0xde])
+        } else {
+            prologue_only(0x1100)
+        };
+        if traps {
+            // The default of the comparison is `int3`.
+            pe.code(0x1170, &[0xcc]);
+        }
+        let text = printed(&pe.build(), &[site], None);
+        let arithmetic = if stated { PLAIN } else { QUALIFIED };
+        let expected = if traps {
+            format!("{UNFOLLOWED}{arithmetic}")
+        } else {
+            arithmetic.to_owned()
+        };
+        assert!(text.contains(&expected), "{stated} {traps}: {text}");
+        assert_eq!(text.matches("    evidence:").count(), usize::from(traps));
+        assert_eq!(text.matches("is unverified").count(), usize::from(!stated));
+    }
+}
+
+#[test]
+fn bytes_that_no_code_runs_through_count_for_nothing() {
+    // The decodings start 0x20 to 0x2e bytes before the load at 0x1103. Those
+    // before two bytes that decode as nothing stop there, and the others
+    // reach the load.
+    let (mut pe, site) = prologue_only(0x1100);
+    pe.code(0x10da, &[0xff, 0xff]);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.contains("\n    selector after add eax, -0x22 (read"),
+        "{text}"
+    );
+    // With no decoding that reaches the load, nothing settles where it starts.
+    let (mut pe, site) = prologue_only(0x1100);
+    pe.code(0x10c0, &[0xff; 0x30]);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(text.contains(UNKNOWN_LINE), "{text}");
+    assert!(!text.contains("labels"), "{text}");
 }
