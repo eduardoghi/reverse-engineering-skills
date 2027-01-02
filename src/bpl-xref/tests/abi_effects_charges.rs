@@ -113,22 +113,29 @@ fn smallest(reached: impl Fn(u64) -> bool) -> u64 {
     low
 }
 
+/// The search of a target among `exports`.
+fn search(exports: u32) -> u64 {
+    u64::from(exports.ilog2()) + 2
+}
+
 const PLAIN: &str = "@Unit@Run$qqrv";
 const SETTLED: &str = "@Unit@TFoo@Bar$qqrp17System@TMetaClassiid";
 
-/// The walk of the names at the target pays one unit per name.
+/// The walk of the names at the target pays one unit per name, after their
+/// search.
 #[test]
 fn each_name_walked_at_a_call_target_is_charged() {
     let (effect, work) = prepared(PLAIN, 0, 0);
     for data in [1, 40] {
         let (more, spent) = prepared(PLAIN, 0, data);
         assert_eq!(more, effect);
-        assert_eq!(spent - work, u64::from(data), "{data} names");
+        let searched = search(1 + data) - search(1);
+        assert_eq!(spent - work, u64::from(data) + searched, "{data} names");
     }
 }
 
 /// A name whose reading of Self the body settles is walked again, and the
-/// names at the target pay for both walks.
+/// names at the target pay for both walks and their searches.
 #[test]
 fn the_walk_that_settles_self_is_charged_too() {
     let (effect, work) = prepared(SETTLED, 8, 0);
@@ -139,7 +146,12 @@ fn the_walk_that_settles_self_is_charged_too() {
     for data in [1, 40] {
         let (more, spent) = prepared(SETTLED, 8, data);
         assert_eq!(more, effect);
-        assert_eq!(spent - work, 2 * u64::from(data), "{data} names");
+        let searched = search(1 + data) - search(1);
+        assert_eq!(
+            spent - work,
+            2 * (u64::from(data) + searched),
+            "{data} names"
+        );
     }
 }
 
@@ -148,13 +160,14 @@ fn the_walk_that_settles_self_is_charged_too() {
 /// Self pays every name again before the effect is kept.
 #[test]
 fn a_refused_name_charge_stops_the_preparation() {
+    let more = 40 + search(41) - search(1);
     for (name, removed) in [(PLAIN, 0), (SETTLED, 8)] {
         let asks =
             |data| smallest(|limit| prepare_under(name, removed, data, limit).stats.flows == 1);
-        assert_eq!(asks(40) - asks(0), 40, "{name}");
+        assert_eq!(asks(40) - asks(0), more, "{name}");
     }
     let keeps = |data| smallest(|limit| prepare_under(SETTLED, 8, data, limit).effect.is_some());
-    assert_eq!(keeps(40) - keeps(0), 80);
+    assert_eq!(keeps(40) - keeps(0), 2 * more);
 }
 
 /// The work of the parent for the effect of a call to the imported constructor `name`, with the

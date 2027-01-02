@@ -30,8 +30,8 @@
 //!   cannot give its entry value back (`body::BodyFacts::unrestored`) is destroyed. Otherwise a
 //!   table row that measured it kept gives `Preservation::Measured`, unless the body and the
 //!   row disagree on the stack or the returns of the body disagree, which shows the flow in the
-//!   image is not the measured one. The row comes first, as the table does among the sources
-//!   of the plan. Then a register the body proves kept with no hypothesis
+//!   image is not the measured one. The row comes first, as the table does for the stack.
+//!   Then a register the body proves kept with no hypothesis
 //!   (`body::BodyFacts::kept`) gives `Preservation::BodyProven`, and one it proves kept under
 //!   the convention for its calls (`kept_under_abi`) gives `Preservation::BodyProvenUnderAbi`.
 //!   The rest is `Assumed`. [`EffectStats`] counts the registers a row measured kept that the
@@ -40,6 +40,13 @@
 //!   (`body::BodyFacts::caller_frame`) works in the frame of its caller. Any other routine is
 //!   taken not to, under the convention.
 //! - result. Always EAX. No source states that a routine has no result.
+//!
+//! A local target that returns with an exception frame that it links (`linked_frame`) has
+//! `links_frame`, and the value queries refuse a function that calls it. A body that calls such
+//! a routine proves nothing, so the flow of each local callee of a body read is asked of the
+//! flow cache too, unless it is known already or a reading of its instructions shows that it
+//! returns with no frame linked (`linked_frame`). What a flow that a quota cut says of a link
+//! is not kept, and a cut flow that may return linked refuses the body with that quota.
 //!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
 //! is done by [`EffectCache::prepare`] under a budget, once per target, before the dataflow
@@ -55,11 +62,11 @@
 //! same quota to every later call, and the targets after it are still prepared. Effects already
 //! prepared stay as they are. An exhausted quota is never read as a fact or as an absence.
 //!
-//! Handlers. [`EffectCache::prepare_handlers`] prepares the routine that the stub of each
-//! try/finally frame jumps to as a call target, and the dataflow gives the finally body the
-//! frame pointer that the frame saved (H-EBP-HANDLER) only when the row of `HandleFinally`
-//! applies at that routine. Except and `on` frames have no row, so their handlers keep EBP
-//! unknown.
+//! Handlers. The dataflow gives the handlers of an exception frame, of any kind, the frame
+//! pointer that the frame saved (`EbpHandler`) when the routine of its stub has evidence. A
+//! routine that an export or an import names has it by the name. One that the flow knows by its
+//! first bytes has it only when [`EffectCache::prepare_handlers`] finds the measured bytes up
+//! to where it gives control to the handler (`handlers`).
 //!
 //! Image. A `CallRef` does not name its image, and an entry is found by the RVA of its target.
 //! So the cache keeps to the image of its first preparation and gives its effects to the
@@ -69,18 +76,30 @@
 
 use std::collections::BTreeMap;
 
-use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
+use super::body::{
+    BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, left_before_jumps, read_calling,
+    read_work,
+};
+use super::constructor::ConstructorFrame;
+use super::handlers::gives_frame_pointer;
+use super::linked_frame::{
+    Walk, cut_before_jumps, cut_by_quota, is_code, may_link, returns_linked, section_of,
+};
+use super::managed::managed;
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::signature::constructed_class;
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
-    CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, Flow, FlowCache, FlowOptions,
-    FrameKind, UnresolvedReason, WorkKind,
+    CallKind, CallRef, CfgBudget, CfgError, CfgResource, CfgStop, ExceptionFrame,
+    FRAME_STUB_BY_NAME, FRAME_STUB_BY_SIGNATURE, Flow, FlowCache, FlowOptions, FrameKind,
+    UnresolvedReason, WorkKind, search_work,
 };
 use crate::code_index::CodeIndex;
+use crate::dataflow::frame::cleanup::Managed;
 use crate::dataflow::{
     self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
-    EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution, StackDelta,
+    DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, GivesBack, Hypothesis, HypothesisSet, Left,
+    MayLeave, MayWrite, Preservation, Solution, StackDelta, Writes, given_at_returns,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
@@ -136,6 +155,20 @@ pub struct Fields {
     pub flow: Sourced<CallFlow>,
     /// Whether the callee works in the frame of its caller (`body::BodyFacts::caller_frame`).
     pub caller_frame: Sourced<bool>,
+    /// Whether what the body proves rests on [`Hypothesis::PrivateFrame`] (`body::BodyFacts::private`).
+    pub private: bool,
+    /// What the body leaves for certain in what it receives (`body::BodyFacts::left`).
+    pub left: Left,
+    /// The body writes nothing in memory but below the frame of its caller
+    /// (`body::BodyFacts::writes_nothing`).
+    pub writes_nothing: bool,
+    /// The body does not show where it leaves ESP and no call of it explains that, and no source
+    /// tells the count.
+    pub moves_stack: bool,
+    /// What the body shows that it gives back in EAX (`body::BodyFacts::gives_eax`).
+    pub gives_eax: GivesBack,
+    /// What the body uses of what it receives in EAX, ECX and EDX (`body::BodyFacts::uses`).
+    pub uses: GprMask,
 }
 
 /// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
@@ -153,6 +186,12 @@ impl Fields {
         stack: Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown),
         flow: Sourced::new(CallFlow::MayNotReturn, EffectEvidence::Unknown),
         caller_frame: Sourced::new(false, EffectEvidence::AbiAssumed),
+        private: false,
+        left: Left::NOTHING,
+        writes_nothing: false,
+        moves_stack: false,
+        gives_eax: GivesBack::Unknown,
+        uses: GprMask(0),
     };
 
     /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
@@ -166,11 +205,15 @@ impl Fields {
                 None => clobbers.insert(SAVED[at]),
             }
         }
+        let proof = match self.private {
+            true => HypothesisSet::of(Hypothesis::PrivateFrame),
+            false => HypothesisSet::EMPTY,
+        };
         let stack_hypotheses = match (self.stack.value, self.stack.source) {
             (StackDelta::Unknown, _) => HypothesisSet::EMPTY,
             (_, EffectEvidence::RtlTable { .. }) => HypothesisSet::of(Hypothesis::RtlMeasured),
-            (_, EffectEvidence::BodyProven) => HypothesisSet::EMPTY,
-            (_, EffectEvidence::BodyUnderAbi) => HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
+            (_, EffectEvidence::BodyProven) => proof,
+            (_, EffectEvidence::BodyUnderAbi) => proof.with(Hypothesis::AbiBodyUnderAbi),
             (_, _) => HypothesisSet::of(Hypothesis::AbiAssumed),
         };
         CallSummary {
@@ -181,6 +224,13 @@ impl Fields {
             flow: self.flow.value,
             stack_hypotheses,
             caller_frame: self.caller_frame.value,
+            proof,
+            left: self.left,
+            may: MayLeave::NOTHING,
+            writes_nothing: self.writes_nothing,
+            moves_stack: self.moves_stack,
+            gives_eax: self.gives_eax,
+            uses: self.uses,
         }
     }
 
@@ -214,6 +264,16 @@ impl Fields {
             stack: same(self.stack, other.stack, StackDelta::Unknown),
             flow: same(self.flow, other.flow, CallFlow::MayNotReturn),
             caller_frame: same(self.caller_frame, other.caller_frame, true),
+            private: self.private || other.private,
+            left: if self.left == other.left {
+                self.left
+            } else {
+                Left::NOTHING
+            },
+            writes_nothing: self.writes_nothing && other.writes_nothing,
+            moves_stack: self.moves_stack || other.moves_stack,
+            gives_eax: self.gives_eax.join(other.gives_eax),
+            uses: GprMask(self.uses.0 & other.uses.0),
         }
     }
 
@@ -232,6 +292,11 @@ impl Fields {
             && (other.stack.value == StackDelta::Unknown || self.stack == other.stack)
             && (other.flow.value == CallFlow::MayNotReturn || self.flow == other.flow)
             && (other.caller_frame.value || self.caller_frame == other.caller_frame)
+            && (other.left.is_empty() || self.left == other.left)
+            && (self.writes_nothing || !other.writes_nothing)
+            && (other.moves_stack || !self.moves_stack)
+            && (other.gives_eax == GivesBack::Unknown || self.gives_eax == other.gives_eax)
+            && subset(other.uses, self.uses)
     }
 }
 
@@ -266,7 +331,9 @@ pub enum NameInfo {
     Bound,
 }
 
-/// What the body of a local callee gave.
+/// What the body of a local callee gave. Almost every one that is kept has facts, so a box for them
+/// would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BodyInfo {
     /// The target is not code of the image.
@@ -330,10 +397,23 @@ pub struct CallEffect {
     /// Role of EAX on entry, with the reading the body settles for a member whose first
     /// parameter is a metaclass. `None` without a name.
     pub self_kind: Option<Sourced<SelfKind>>,
+    /// What the callee does to managed values, by its name alone.
+    pub(crate) managed: Option<Managed>,
     /// The cumulative quota that stopped the preparation before this target, when it did. A
     /// quota that refused the body of this target alone is in `body`
     /// (`BodyRefusal::Exhausted`).
     pub refused: Option<Exhaustion>,
+    /// What the body leaves before it jumps to other code or returns, when only the jump or a write
+    /// by `fs` is why it was not read, or what the other code leaves when the body is only the jump.
+    /// A body that was read has it in its facts.
+    pub left: Left,
+    /// What the routine may write in what it received, by its own instructions, of the lists of the
+    /// cache.
+    pub(crate) may: MayLeave,
+    /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap or
+    /// a way to another code segment, past which it may link one, or returns to another place than
+    /// the one after the call. So the dataflow states nothing of a function that calls it.
+    pub links_frame: bool,
 }
 
 impl CallEffect {
@@ -347,7 +427,11 @@ impl CallEffect {
             table: TableInfo::NoRow,
             conflicts: Conflicts(0),
             self_kind: None,
+            managed: None,
             refused: None,
+            left: Left::NOTHING,
+            may: MayLeave::NOTHING,
+            links_frame: false,
         }
     }
 
@@ -369,7 +453,10 @@ impl CallEffect {
         if self.refusal().is_some() {
             ConservativeEffects::SUMMARY
         } else {
-            self.fields.summary()
+            CallSummary {
+                may: self.may,
+                ..self.fields.summary()
+            }
         }
     }
 }
@@ -387,6 +474,12 @@ pub fn target_of(call: &CallRef) -> Target {
     }
 }
 
+/// Whether a direct call to `target` runs what the image does not have as code. It may do all that
+/// a routine does.
+fn leaves_the_code(target: Target) -> bool {
+    matches!(target, Target::Unresolved(reason) if reason != UnresolvedReason::Indirect)
+}
+
 /// The bytes that a body removes, with the source that where its returns find the stack gives
 /// the count.
 fn count_of_body(facts: &BodyFacts) -> Option<(u16, EffectEvidence)> {
@@ -394,7 +487,10 @@ fn count_of_body(facts: &BodyFacts) -> Option<(u16, EffectEvidence)> {
         ReturnStack::Proven => EffectEvidence::BodyProven,
         ReturnStack::UnderAbi => EffectEvidence::BodyUnderAbi,
         ReturnStack::Assumed => EffectEvidence::AbiAssumed,
-        ReturnStack::Unknown | ReturnStack::Conflict => return None,
+        ReturnStack::Unknown
+        | ReturnStack::Moved
+        | ReturnStack::Conflict
+        | ReturnStack::Elsewhere => return None,
     };
     facts.pops.map(|pops| (pops, source))
 }
@@ -424,13 +520,14 @@ pub fn combine(
         conflicts |= Conflicts::BODY_RETURNS;
     }
     let stack = body.map(|facts| facts.stack);
-    if stack == Some(ReturnStack::Conflict) {
+    if matches!(stack, Some(ReturnStack::Conflict | ReturnStack::Elsewhere)) {
         conflicts |= Conflicts::BODY_STACK;
     }
     let body_pops = body.and_then(count_of_body);
     // a name tells the arguments, and nothing of a block that the body moves ESP over
     let moved = body.is_some_and(|facts| {
-        facts.stack == ReturnStack::Unknown && facts.stack_writes == StackWrites::Other
+        matches!(facts.stack, ReturnStack::Unknown | ReturnStack::Moved)
+            && facts.stack_writes == StackWrites::Other
     });
     let unknown = Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown);
     fields.stack = match (body_pops, table_pops, name_pops) {
@@ -452,6 +549,10 @@ pub fn combine(
         ),
         (None, None, _) => unknown,
     };
+    fields.gives_eax = body.map_or(GivesBack::Unknown, |facts| facts.gives_eax);
+    fields.uses = body.map_or(GprMask(0), |facts| facts.uses);
+    fields.moves_stack =
+        stack == Some(ReturnStack::Moved) && fields.stack.value == StackDelta::Unknown;
     // a count the name does not admit, a range or an exact one, is a conflict with the name
     if let Some(name) = name {
         let admits =
@@ -474,6 +575,9 @@ pub fn combine(
     if body.is_some_and(|facts| facts.caller_frame) {
         fields.caller_frame = Sourced::new(true, EffectEvidence::BodyProven);
     }
+    fields.left = body.map_or(Left::NOTHING, |facts| facts.left);
+    fields.writes_nothing =
+        body.is_some_and(|facts| facts.writes_nothing && facts.stack == ReturnStack::Proven);
     let body_unrestored = body.map_or(0, |facts| saved_bits(facts.unrestored));
     if body_unrestored != 0 {
         conflicts |= Conflicts::BODY_REGISTERS;
@@ -485,6 +589,7 @@ pub fn combine(
         Some(row) if conflicts & (Conflicts::TABLE_BODY | Conflicts::BODY_RETURNS) == 0 => row.kept,
         _ => 0,
     };
+    fields.private = body.is_some_and(|facts| facts.private);
     let body_kept = body.map_or(0, |facts| saved_bits(facts.kept));
     let body_under_abi = body.map_or(0, |facts| saved_bits(facts.kept_under_abi));
     let mut clobber_source = EffectEvidence::AbiAssumed;
@@ -527,10 +632,42 @@ pub struct EffectCache {
     /// to it, so another image is refused.
     image: Option<ImageId>,
     /// Facts of the bodies of local targets that an analysis of their own flow read, by RVA.
-    bodies: BTreeMap<u32, BodyFacts>,
-    /// The local routine that the stub of a try/finally frame jumps to, by the RVA of the stub,
-    /// `None` for a stub that jumps elsewhere ([`EffectCache::prepare_handlers`]).
-    stubs: BTreeMap<u32, Option<u32>>,
+    bodies: BTreeMap<u32, (BodyFacts, MayLeave)>,
+    /// What the routines read may write.
+    writes: Writes,
+    /// The kind of the frames whose handlers receive their EBP from the routine of a stub, by
+    /// the RVA of the stub, `None` when its bytes are not the measured ones
+    /// ([`EffectCache::prepare_handlers`]).
+    stubs: BTreeMap<u32, Option<FrameKind>>,
+    /// What is known of the routine at an RVA about the frames that it returns with, for the
+    /// targets and the callees of the bodies read.
+    links: BTreeMap<u32, Link>,
+    /// The bytes that every return of the routine at an RVA removes, by the reading of its
+    /// instructions, for the callees of the bodies read.
+    removed: BTreeMap<u32, Option<u16>>,
+    /// What the code at an RVA leaves to the callers of the routines that only jump there.
+    jumps: BTreeMap<Jump, Result<Leaves, BodyRefusal>>,
+    /// The code at an RVA read as the one of the routines that are only a jump there ([`elsewhere`]).
+    reads: BTreeMap<u32, Read>,
+    /// Whether that code returns with a frame that it links.
+    links_elsewhere: BTreeMap<u32, bool>,
+    /// The last place in a section, the second of the key, where that code goes on past what a flow
+    /// from its start holds.
+    returns: BTreeMap<(u32, u32), Option<u32>>,
+    /// The buffers of the search for such a frame.
+    walk: Walk,
+    /// The local callees of the body being read.
+    callees: Vec<u32>,
+}
+
+/// What the answers of a function owe to the routines that it calls, when they cannot be given.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Owed {
+    /// One returns with an exception frame that it links, or may do it, since no flow shows all of
+    /// it ([`CallEffect::links_frame`], [`leaves_the_code`]).
+    LinkedFrame,
+    /// A quota refused what one of them does.
+    Quota(Exhaustion),
 }
 
 /// Counters of [`EffectCache::prepare`].
@@ -548,7 +685,8 @@ pub struct EffectStats {
     pub rows_checked: u64,
     /// Readings of the evidence of the version, at most one.
     pub versions: u64,
-    /// Bytes reserved in the parent budget for the entries and the kept bodies.
+    /// Bytes reserved in the parent budget for the entries, the kept bodies and the buffers of
+    /// the search for linked frames.
     pub bytes: u64,
     /// Bodies kept from the analysis of their own flow ([`EffectCache::keep_body`]).
     pub bodies_kept: u64,
@@ -556,7 +694,8 @@ pub struct EffectStats {
     pub bodies_reused: u64,
     /// Semantic re-decode work of the bodies read here.
     pub body_redecode: u64,
-    /// Session work of asking the flows of local targets, built or found in the cache.
+    /// Session work of asking the flows of local targets, and of the callees of the bodies
+    /// read, built or found in the cache.
     pub flow_work: u64,
     /// Local targets whose body a quota of one flow or of the live memory refused, each kept
     /// with its quota.
@@ -575,6 +714,138 @@ pub struct EffectStats {
     /// Of those, the targets whose body a quota refused.
     pub measured_body_exhausted: u64,
 }
+
+/// [`read_calling`] of `flow`. When the flow is not exact, `left` says what it leaves before its
+/// jumps to other code, unless a limit cut a part of it, which refuses the body. What it may write is
+/// added to `list`.
+fn read_what_it_leaves<'a>(
+    budget: &mut CfgBudget<'_>,
+    image: &'a PeView<'a>,
+    flow: &Flow,
+    removed: &dyn Fn(&CallRef) -> Option<u16>,
+    links_frame: bool,
+    left: &mut Left,
+    list: &mut Writes,
+) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
+    let body = read_calling(budget, image, flow, removed, list)?;
+    // the part that is not read may do anything to the caller
+    if let Err(BodyRefusal::NotExact(_)) = body {
+        if let Some(cut) = cut_before_jumps(budget, flow)? {
+            return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut))));
+        }
+        // nothing is asked of a function that calls one that returns with a frame linked
+        if !links_frame {
+            match left_before_jumps(budget, image, flow, removed, list)? {
+                Ok(found) => *left = found,
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// Whether `flow` makes a direct call that [`leaves_the_code`].
+fn calls_what_is_no_code(flow: &Flow) -> bool {
+    let mut calls = flow.calls.iter();
+    calls.any(|call| leaves_the_code(target_of(call)))
+}
+
+/// What a routine leaves in what it received, for certain and on some path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Leaves {
+    left: Left,
+    may: MayLeave,
+}
+
+/// A routine to read.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    rva: u32,
+    /// The routine that only jumps to the code at `rva`, which is then its own.
+    from: Option<u32>,
+    /// Whether it is the cast of `as`.
+    is_cast: bool,
+}
+
+/// Start of the name of the cast of `as`, whose signature changed from one compiler to another.
+pub(crate) const AS_CLASS: &[u8] = b"@System@@AsClass$";
+
+/// What the constructor or the cast of `as` that `flow` is gives back. The cast has to choose between
+/// two ways and to have a call or a jump to other code, since the error is raised there.
+fn given_back(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    flow: &Flow,
+    is_cast: bool,
+) -> Result<Result<GivesBack, Exhaustion>, CfgError> {
+    let frame = match is_cast {
+        true => {
+            let mut edges = flow.unresolved.iter();
+            let raises = !flow.calls.is_empty() || edges.any(|edge| edge.is_jump_out());
+            if !raises || flow.blocks.len() < 3 {
+                return Ok(Ok(GivesBack::Unshown));
+            }
+            None
+        }
+        false => match super::constructor_frame(budget, image, index, imports, flow)? {
+            None => return Ok(Ok(GivesBack::Unshown)),
+            frame => frame,
+        },
+    };
+    given_at_returns(budget, image, flow, frame)
+}
+
+/// A routine that is only a jump.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Jump {
+    to: u32,
+    /// Whether it may return with an exception frame linked.
+    links_frame: bool,
+    /// Whether its own flow is exact.
+    exact: bool,
+    /// Whether the code at `to` is the one of the routine ([`elsewhere`]).
+    is_elsewhere: bool,
+}
+
+/// What the flow of a routine says.
+#[derive(Clone, Copy, Debug)]
+struct Read {
+    body: BodyInfo,
+    left: Left,
+    may: MayLeave,
+    links_frame: bool,
+    /// Whether no quota cut the flow, so that `links_frame` is known.
+    is_whole: bool,
+    /// What the returns have in EAX, when it was asked of a flow whose facts do not tell it.
+    result: Option<GivesBack>,
+}
+
+/// Where `flow` goes, when it is only a direct jump to other code.
+fn only_jump(flow: &Flow) -> Option<u32> {
+    match (&flow.blocks[..], &flow.unresolved[..]) {
+        ([block], [edge]) if block.instruction_count == 1 && edge.is_jump_out() => edge.target(),
+        _ => None,
+    }
+}
+
+/// Where the code of a routine is whose own `flow` is only a direct jump to code that is in no reach
+/// of it and starts no function. That code has a reach of its own, so its flow says all that the
+/// routine does.
+fn elsewhere(image: &PeView<'_>, flow: &Result<&Flow, CfgError>) -> Option<u32> {
+    let flow = flow.as_ref().ok()?;
+    let ([block], [edge]) = (&flow.blocks[..], &flow.unresolved[..]) else {
+        return None;
+    };
+    let is_out = edge.reason == UnresolvedReason::OutsideSpan && block.instruction_count == 1;
+    let to = edge.target().filter(|_| is_out)?;
+    is_code(image, to).then_some(to)
+}
+
+/// The refusal of a routine that is code elsewhere and goes on where it started, since no flow
+/// holds both parts.
+const IN_TWO_PARTS: Exhaustion = Exhaustion::Cfg(CfgResource::Span);
 
 impl EffectCache {
     pub fn new() -> Self {
@@ -617,13 +888,14 @@ impl EffectCache {
 
     /// The facts of the body at `rva` kept from the analysis of its own flow.
     pub fn kept_body(&self, rva: u32) -> Option<&BodyFacts> {
-        self.bodies.get(&rva)
+        self.bodies.get(&rva).map(|(facts, _)| facts)
     }
 
-    /// Work of one search among the effects, while `more` of them may still
-    /// be added.
+    /// Work of one search among the effects or the stubs, while `more` of
+    /// them may still be added.
     pub(crate) fn search_work(&self, more: usize) -> u64 {
-        crate::values::search_work(self.entries.len().saturating_add(more))
+        let most = self.entries.len().max(self.stubs.len());
+        crate::values::search_work(most.saturating_add(more))
     }
 
     /// Whether `call` has a target that needs preparation and was not prepared.
@@ -638,6 +910,31 @@ impl EffectCache {
         } else {
             Err(CfgError::ImageMismatch)
         }
+    }
+
+    /// How many calls [`EffectCache::managed_calls`] gives, with the work of both charged. Each
+    /// call of `flow` takes a search among the effects.
+    pub(crate) fn count_managed(
+        &self,
+        flow: &Flow,
+        cfg: &mut CfgBudget<'_>,
+    ) -> Result<usize, CfgStop> {
+        let work = flow.calls.len() as u64 * 2 * (1 + self.search_work(0));
+        cfg.charge_work(work, WorkKind::Query)?;
+        Ok(self.managed_calls(flow).count())
+    }
+
+    /// What each call of `flow` does to managed values, by the address of the call, for those that
+    /// do something.
+    pub(crate) fn managed_calls<'f>(
+        &'f self,
+        flow: &'f Flow,
+    ) -> impl Iterator<Item = (u32, Managed)> + 'f {
+        let calls = flow.calls.iter();
+        calls.filter_map(|call| {
+            let effect = self.entries.get(&key(target_of(call))?)?;
+            Some((call.site_rva, effect.managed?))
+        })
     }
 
     fn lookup(&self, call: &CallRef) -> CallEffect {
@@ -694,49 +991,73 @@ impl EffectCache {
     }
 
     /// [`EffectCache::analyse`] through [`dataflow::analyse_with`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analyse_with<'p, O: dataflow::Observe, R>(
         &self,
         budget: &mut CfgBudget<'p>,
         image: &PeView<'_>,
         flow: &Flow,
+        frame: Option<ConstructorFrame>,
         options: DataflowOptions,
         observer: &mut O,
-        then: impl FnOnce(&mut CfgBudget<'p>, &dataflow::Program, &Solution, &mut O) -> R,
+        then: impl FnOnce(&mut CfgBudget<'p>, &mut dataflow::Program, &Solution, &mut O) -> R,
     ) -> Result<(DataflowResult, Option<R>), CfgError> {
         self.check(flow)?;
-        dataflow::analyse_with(budget, image, flow, &Bound(self), options, observer, then)
+        let effects = Bound(self);
+        dataflow::analyse_with(
+            budget, image, flow, frame, &effects, options, observer, then,
+        )
     }
 
-    /// The quota that a call of `calls` owes its effect to, in the order of the calls. That is
-    /// the quota that stopped the preparation before its target, or the quota of the flow of a
-    /// local target that refused its body. With more budget either could give another effect,
-    /// so a value that crosses such a call is not a fact. A target that needs preparation and
-    /// has none is an error, since the caller prepares the calls first.
-    pub(crate) fn refusal_of(&self, calls: &[CallRef]) -> Result<Option<Exhaustion>, CfgError> {
-        for call in calls {
-            let Some(key) = key(target_of(call)) else {
+    /// What the answers of the function that makes `calls` owe to them. A routine that returns
+    /// with a frame that it links comes first, since no budget changes that, apart from the call
+    /// at `explained`, the one of `ClassCreate` in a constructor. Then the quota that a call
+    /// owes its effect to, in the order of the calls. That is the quota that stopped the
+    /// preparation before its target, or the quota of the flow of a local target that refused
+    /// its body. With more budget either could give another effect, so a value that crosses
+    /// such a call is not a fact. A target that needs preparation and has none is an error,
+    /// since the caller prepares the calls first.
+    pub(crate) fn owed(
+        &self,
+        calls: &[CallRef],
+        explained: Option<usize>,
+    ) -> Result<Option<Owed>, CfgError> {
+        let mut quota = None;
+        for (at, call) in calls.iter().enumerate() {
+            let target = target_of(call);
+            if leaves_the_code(target) {
+                return Ok(Some(Owed::LinkedFrame));
+            }
+            let Some(key) = key(target) else {
                 continue;
             };
             match self.entries.get(&key) {
                 None => match self.refused {
-                    Some(exhaustion) => return Ok(Some(exhaustion)),
+                    Some(exhaustion) => {
+                        quota.get_or_insert(exhaustion);
+                    }
                     None => return Err(CfgError::Internal("a call target was not prepared")),
                 },
+                Some(effect) if effect.links_frame && explained != Some(at) => {
+                    return Ok(Some(Owed::LinkedFrame));
+                }
                 Some(CallEffect {
                     body: BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion)),
                     ..
-                }) => return Ok(Some(*exhaustion)),
+                }) => {
+                    quota.get_or_insert(*exhaustion);
+                }
                 Some(_) => {}
             }
         }
-        Ok(None)
+        Ok(quota.map(Owed::Quota))
     }
 
     /// Keeps the facts of the body of `flow`, read by the analysis of the flow itself, so that a
     /// call to its start needs neither its flow nor another reading. The flow is the exact one
     /// with `FlowOptions::LOCATE` of a local target of the image of the cache, and `facts` are
     /// what [`super::body::read_body`] gives for it, the registers it keeps included
-    /// (`body::with_proof`). The query work of the reading and the bytes of the entry are
+    /// (`body::with_proof`), with what it may write in `list`. The query work of the reading and the bytes of the entry are
     /// charged here. Nothing is kept for a target already prepared or kept, or when a quota
     /// refuses the charges.
     pub(crate) fn keep_body(
@@ -744,6 +1065,7 @@ impl EffectCache {
         image: &PeView<'_>,
         flow: &Flow,
         facts: BodyFacts,
+        list: &Writes,
         budget: &mut CfgBudget<'_>,
     ) -> bool {
         if self.check(flow).is_err()
@@ -759,7 +1081,7 @@ impl EffectCache {
         if self.entries.contains_key(&(0, rva)) || self.bodies.contains_key(&rva) {
             return false;
         }
-        let entry = size_of::<(u32, BodyFacts)>() as u64 * 2;
+        let entry = size_of::<(u32, (BodyFacts, MayLeave))>() as u64 * 2;
         if budget
             .charge_work(read_work(flow), WorkKind::Query)
             .is_err()
@@ -768,8 +1090,15 @@ impl EffectCache {
             return false;
         }
         self.stats.bytes += entry;
+        let first = self.writes.end();
+        let work = budget.charge_work(list.end() as u64, WorkKind::Query);
+        let kept = work.is_ok() && self.writes.add(budget.parent_mut(), list.all()).is_ok();
+        self.stats.bytes += std::mem::take(&mut self.writes.charged);
+        if !kept {
+            return false;
+        }
         self.stats.bodies_kept += 1;
-        self.bodies.insert(rva, facts);
+        self.bodies.insert(rva, (facts, self.writes.since(first)));
         true
     }
 
@@ -818,120 +1147,92 @@ impl EffectCache {
         Ok(())
     }
 
-    /// The stubs of the try/finally frames of `flow`, by their RVA, which
-    /// [`EffectCache::prepare_handlers`] takes.
-    pub fn finally_stubs(flow: &Flow) -> impl Iterator<Item = u32> + '_ {
+    /// The stubs that [`EffectCache::prepare_handlers`] takes, by their RVA, each with the kind
+    /// of its frame. They are the ones whose routine `flow` knows by its first bytes.
+    pub fn handler_stubs(flow: &Flow) -> impl Iterator<Item = (u32, FrameKind)> + '_ {
         flow.exception_frames
             .iter()
-            .filter(|frame| frame.kind == FrameKind::Finally)
-            .map(|frame| frame.handler_rva)
+            .filter(|frame| frame.flags & FRAME_STUB_BY_SIGNATURE != 0)
+            .map(|frame| (frame.handler_rva, frame.kind))
     }
 
     /// Whether a stub of `stubs` needs [`EffectCache::prepare_handlers`].
-    pub(crate) fn needs_stubs(&self, stubs: &[u32]) -> bool {
-        stubs.iter().any(|stub| !self.stubs.contains_key(stub))
+    pub(crate) fn needs_stubs(&self, stubs: &[(u32, FrameKind)]) -> bool {
+        stubs.iter().any(|(stub, _)| !self.stubs.contains_key(stub))
     }
 
-    /// Prepares the RTL routine that each stub of `stubs` (`EffectCache::finally_stubs`) jumps
-    /// to with `jmp rel32`, as the target of a call, so the dataflow gives the finally body the
-    /// frame pointer that the frame saved (H-EBP-HANDLER) when the routine has the evidence of
-    /// the table, the name and the bytes of the `HandleFinally` row and the marks of Delphi 5
-    /// (`TableInfo::Applied`). A stub that jumps elsewhere, an import included, gives no
-    /// evidence. The five bytes of each stub (parent work) and the bytes of its entry (parent
-    /// memory) are charged here, and a quota that refuses them ends the preparation as a
-    /// cumulative quota does in [`EffectCache::prepare`], with the same image checks.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_handlers<'a>(
+    /// Checks the bytes of the RTL routine that each stub of `stubs`
+    /// ([`EffectCache::handler_stubs`]) jumps to with `jmp rel32`, up to where it gives control
+    /// to the handler, so the dataflow gives the handler the frame pointer that the frame saved
+    /// (`EbpHandler`). The bytes of each stub and of its routine (parent work) and the bytes of
+    /// its entry (parent memory) are charged here, and a quota that refuses them ends the
+    /// preparation as a cumulative quota does in [`EffectCache::prepare`].
+    pub fn prepare_handlers(
         &mut self,
-        image: &'a PeView<'a>,
-        index: &CodeIndex<'a>,
-        exports: &ExportTable<'a>,
-        imports: &ImportTable<'a>,
-        flows: &mut FlowCache,
+        image: &PeView<'_>,
         budget: &mut CfgBudget<'_>,
-        stubs: &[u32],
+        stubs: &[(u32, FrameKind)],
     ) -> Result<(), CfgError> {
         let id = image.id();
-        if id != index.image_id()
-            || id != exports.image_id()
-            || id != imports.image_id()
-            || *self.image.get_or_insert(id) != id
-        {
+        if *self.image.get_or_insert(id) != id {
             return Err(CfgError::ImageMismatch);
         }
-        for &stub in stubs {
+        for &(stub, kind) in stubs {
             if self.refused.is_some() {
                 return Ok(());
             }
             if self.stubs.contains_key(&stub) {
                 continue;
             }
-            let entry = size_of::<(u32, Option<u32>)>() as u64 * 2;
-            if let Err(error) = budget.parent_mut().reserve(entry) {
-                self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
-                return Ok(());
-            }
-            self.stats.bytes += entry;
-            let target = match image.read(Rva(stub), 5, budget.parent_mut()) {
-                Ok([0xe9, rel @ ..]) => {
-                    let rel = u32::from_le_bytes([rel[0], rel[1], rel[2], rel[3]]);
-                    Some(stub.wrapping_add(5).wrapping_add(rel))
+            let entry = size_of::<(u32, Option<FrameKind>)>() as u64 * 2;
+            let parent = budget.parent_mut();
+            let found =
+                parent
+                    .reserve(entry)
+                    .and_then(|()| match image.read(Rva(stub), 5, parent) {
+                        Ok([0xe9, a, b, c, d]) => {
+                            let rel = u32::from_le_bytes([*a, *b, *c, *d]);
+                            let routine = Rva(stub.wrapping_add(5).wrapping_add(rel));
+                            gives_frame_pointer(kind, image, routine, parent)
+                        }
+                        Ok(_) | Err(crate::Error::Malformed(_)) => Ok(false),
+                        Err(error) => Err(error),
+                    });
+            match found {
+                Ok(found) => {
+                    self.stats.bytes += entry;
+                    self.stubs.insert(stub, found.then_some(kind));
                 }
-                Ok(_) | Err(crate::Error::Malformed(_)) => None,
                 Err(error) => {
                     self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
                     return Ok(());
                 }
-            };
-            self.stubs.insert(stub, target);
-            if let Some(target) = target {
-                self.prepare_target(
-                    image,
-                    index,
-                    exports,
-                    imports,
-                    flows,
-                    budget,
-                    Target::Local(target),
-                )?;
             }
         }
         Ok(())
     }
 
-    /// The quota that the frame pointer of the finally bodies of `stubs` owes its evidence to,
-    /// the cumulative quota that stopped [`EffectCache::prepare_handlers`] before a stub or its
-    /// routine. With more budget the evidence could hold, so a value that rests on such a
-    /// handler is not a fact. A stub that needs preparation and has none is an error.
-    pub(crate) fn handler_refusal(&self, stubs: &[u32]) -> Result<Option<Exhaustion>, CfgError> {
-        for stub in stubs {
-            let prepared = match self.stubs.get(stub) {
-                None => false,
-                Some(None) => true,
-                Some(Some(target)) => self.entries.contains_key(&(0, *target)),
-            };
-            if !prepared {
-                return match self.refused {
-                    Some(exhaustion) => Ok(Some(exhaustion)),
-                    None => Err(CfgError::Internal("a finally stub was not prepared")),
-                };
-            }
+    /// The quota that the frame pointer of the handlers of `stubs` owes its evidence to, the
+    /// cumulative quota that stopped [`EffectCache::prepare_handlers`] before a stub. With more
+    /// budget the evidence could hold, so a value that rests on such a handler is not a fact. A
+    /// stub that needs preparation and has none is an error.
+    pub(crate) fn handler_refusal(
+        &self,
+        stubs: &[(u32, FrameKind)],
+    ) -> Result<Option<Exhaustion>, CfgError> {
+        if !self.needs_stubs(stubs) {
+            return Ok(None);
         }
-        Ok(None)
+        match self.refused {
+            Some(exhaustion) => Ok(Some(exhaustion)),
+            None => Err(CfgError::Internal("a handler stub was not prepared")),
+        }
     }
 
-    /// Whether the routine of the stub of `frame` has the evidence of H-EBP-HANDLER.
+    /// Whether the routine of the stub of `frame` has the evidence of `EbpHandler`.
     fn handler_evidence(&self, frame: &ExceptionFrame) -> bool {
-        frame.kind == FrameKind::Finally
-            && self
-                .stubs
-                .get(&frame.handler_rva)
-                .copied()
-                .flatten()
-                .and_then(|target| self.entries.get(&(0, target)))
-                .is_some_and(|effect| {
-                    matches!(effect.table, TableInfo::Applied(row) if row.name == HANDLE_FINALLY)
-                })
+        frame.flags & FRAME_STUB_BY_NAME != 0
+            || self.stubs.get(&frame.handler_rva) == Some(&Some(frame.kind))
     }
 
     /// Prepares `target` as [`EffectCache::prepare`] prepares the target of a call, when it
@@ -1024,6 +1325,7 @@ impl EffectCache {
             if let Some(row) = rtl_table::row(name) {
                 effect.table = TableInfo::Unverified(row);
             }
+            effect.managed = managed(name);
             let class =
                 |class: &[u8], budget: &mut Budget| imports.imports_name(module, class, budget);
             match self.name_info(name, class, budget) {
@@ -1042,9 +1344,17 @@ impl EffectCache {
         let va = Va(image.image_base().0 + u64::from(rva));
         // names at the target, the weakest completeness and the join of their stacks
         let functions = index.exports();
-        let first = functions.partition_point(|export| export.va < va);
+        if let Err(error) = budget.parent_mut().work(search_work(functions.len())) {
+            return Ok(Err(quota(error)));
+        }
+        let first = functions.partition_point(|export| {
+            crate::look();
+            export.va < va
+        });
         let mut info = NameInfo::None;
         let mut row = None;
+        let mut is_cast = false;
+        let mut named: Option<Option<Managed>> = None;
         for export in functions[first..]
             .iter()
             .take_while(|export| export.va == va)
@@ -1059,6 +1369,7 @@ impl EffectCache {
             if let Some(found) = rtl_table::row(export.name) {
                 row = Some(found);
             }
+            is_cast |= export.name.starts_with(AS_CLASS);
             let class =
                 |class: &[u8], budget: &mut Budget| Ok(exports.by_name(class, budget)?.is_some());
             let next = match self.name_info(export.name, class, budget) {
@@ -1066,8 +1377,13 @@ impl EffectCache {
                 Err(exhaustion) => return Ok(Err(exhaustion)),
             };
             info = join_names(info, next);
+            // A name that is not of such a routine says nothing against another one.
+            if let Some(does) = managed(export.name) {
+                named = Some(named.map_or(Some(does), |other| other.filter(|&one| one == does)));
+            }
         }
         effect.name = info;
+        effect.managed = named.flatten();
         if let Some(row) = row {
             let version = match self.version {
                 Some(version) => version,
@@ -1090,54 +1406,723 @@ impl EffectCache {
                 TableInfo::OtherVersion(row)
             };
         }
-        if let Some(&facts) = self.bodies.get(&rva) {
+        // what a routine that only jumps leaves is in the flow of where it goes
+        let kept = self.bodies.get(&rva).filter(|_| !is_cast);
+        if let Some(&(facts, may)) = kept.filter(|(facts, _)| !facts.only_jumps()) {
             self.stats.bodies_reused += 1;
+            effect.may = may;
             effect.body = BodyInfo::Facts(facts);
-            return Ok(self.finish(effect, Some(facts), index, va, budget));
+            return Ok(self.finish(effect, Some(facts), None, index, va, budget));
         }
         self.stats.flows += 1;
-        let work = budget.session_work();
-        let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
-        self.stats.flow_work += budget.session_work() - work;
-        let flow = match flow {
-            Ok(flow) => flow,
-            // a cumulative quota stops the preparation, any other refuses this body only
-            Err(CfgError::Exhausted(resource)) if Exhaustion::Cfg(resource).spent() => {
-                return Ok(Err(Exhaustion::Cfg(resource)));
-            }
-            Err(CfgError::Exhausted(resource)) => {
-                self.stats.bodies_refused += 1;
-                effect.body = BodyInfo::Refused(BodyRefusal::Exhausted(Exhaustion::Cfg(resource)));
-                return Ok(self.finish(effect, None, index, va, budget));
-            }
-            Err(CfgError::InvalidStart) => {
-                effect.body = BodyInfo::InvalidStart;
-                return Ok(self.finish(effect, None, index, va, budget));
-            }
-            Err(error) => return Err(error),
+        let asked = Asked {
+            rva,
+            from: None,
+            is_cast,
         };
-        self.stats.bodies += 1;
-        let redecode = budget.redecode_work();
-        let body = read_body(budget, image, flow);
-        self.stats.body_redecode += budget.redecode_work() - redecode;
-        effect.body = match body? {
-            Ok(facts) => BodyInfo::Facts(facts),
-            // a cumulative quota stops the preparation, any other refuses this body only
-            Err(BodyRefusal::Exhausted(exhaustion)) if exhaustion.spent() => {
-                return Ok(Err(exhaustion));
-            }
-            Err(refusal) => {
-                if matches!(refusal, BodyRefusal::Exhausted(_)) {
-                    self.stats.bodies_refused += 1;
-                }
-                BodyInfo::Refused(refusal)
-            }
+        let read = match self.read_routine(image, index, imports, flows, budget, asked)? {
+            Ok(read) => read,
+            Err(exhaustion) => return Ok(Err(exhaustion)),
         };
+        if matches!(read.body, BodyInfo::Refused(BodyRefusal::Exhausted(_))) {
+            self.stats.bodies_refused += 1;
+        }
+        effect.body = read.body;
+        effect.left = read.left;
+        effect.may = read.may;
+        effect.links_frame = read.links_frame;
         let facts = match effect.body {
             BodyInfo::Facts(facts) => Some(facts),
             _ => None,
         };
-        Ok(self.finish(effect, facts, index, va, budget))
+        Ok(self.finish(effect, facts, read.result, index, va, budget))
+    }
+
+    /// Reads the routine that is `asked`. `Err` is a cumulative quota, which stops the preparation.
+    /// Any other refuses the body.
+    #[allow(clippy::too_many_arguments)]
+    fn read_routine<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        asked: Asked,
+    ) -> Result<Result<Read, Exhaustion>, CfgError> {
+        let Asked { rva, from, is_cast } = asked;
+        let mut read = Read {
+            body: BodyInfo::InvalidStart,
+            left: Left::NOTHING,
+            may: MayLeave::NOTHING,
+            links_frame: false,
+            is_whole: false,
+            result: None,
+        };
+        let refused = |exhaustion: Exhaustion, read: Read| match exhaustion.spent() {
+            true => Err(exhaustion),
+            false => Ok(Read {
+                body: BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion)),
+                ..read
+            }),
+        };
+        let va = Va(image.image_base().0 + u64::from(rva));
+        let work = budget.session_work();
+        let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        self.stats.flow_work += budget.session_work() - work;
+        if from.is_none()
+            && let Some(to) = elsewhere(image, &flow)
+        {
+            return self.read_elsewhere(image, index, imports, flows, budget, asked, to);
+        }
+        let flow = match flow {
+            Ok(flow) => flow,
+            Err(CfgError::Exhausted(resource)) => {
+                return Ok(refused(Exhaustion::Cfg(resource), read));
+            }
+            Err(CfgError::InvalidStart) => return Ok(Ok(read)),
+            Err(error) => return Err(error),
+        };
+        if let Some(from) = from
+            && let Err(exhaustion) = self.keep_return(image, flow, from, rva, budget)
+        {
+            return Ok(refused(exhaustion, read));
+        }
+        match self.search_link(budget, image, flow) {
+            Ok(linked) => read.links_frame = linked,
+            Err(CfgError::Exhausted(resource)) => {
+                return Ok(refused(Exhaustion::Cfg(resource), read));
+            }
+            Err(error) => return Err(error),
+        }
+        // a flow that a quota cut does not show that the routine links nothing
+        read.is_whole = cut_by_quota(budget, flow)?.is_none();
+        if from.is_none()
+            && let Err(exhaustion) = self.keep_link_of(rva, read, budget)
+        {
+            return Ok(Err(exhaustion));
+        }
+        // the flow cache that gives the flows of the callees may evict this one
+        if let Err(exhaustion) = self.list_callees(flow, budget) {
+            return Ok(Err(exhaustion));
+        }
+        self.stats.bodies += 1;
+        let (links, left) = (read.links_frame, &mut read.left);
+        let (mut body, may) =
+            self.read_body_of(image, index, imports, budget, flow, links, left)?;
+        read.may = may;
+        if is_cast || matches!(body, Err(BodyRefusal::NotExact(DegradeCause::FrameOrphans))) {
+            let found = match given_back(budget, image, index, imports, flow, is_cast) {
+                Err(CfgError::Exhausted(resource)) => Err(Exhaustion::Cfg(resource)),
+                found => found?,
+            };
+            match found {
+                Ok(gives) => read.result = Some(gives),
+                Err(exhaustion) => return Ok(refused(exhaustion, read)),
+            }
+        }
+        if let Some(to) = only_jump(flow) {
+            let jump = Jump {
+                to,
+                links_frame: read.links_frame,
+                exact: body.is_ok(),
+                is_elsewhere: false,
+            };
+            match self.left_by_jump(image, index, imports, flows, budget, jump, rva)? {
+                Ok(leaves) => (read.left, read.may) = (leaves.left, leaves.may),
+                Err(refusal) => {
+                    (read.left, read.may) = (Left::NOTHING, MayLeave::NOTHING);
+                    body = Err(refusal);
+                }
+            }
+        } else if body.is_ok() || !read.left.is_empty() {
+            // a body that calls a routine that returns with a frame linked proves nothing, as a
+            // flow of its own that the dataflow refuses, and leaves nothing
+            let calls_out = calls_what_is_no_code(flow);
+            if let Err(refusal) =
+                self.refuse_a_linker(image, index, imports, flows, budget, calls_out)?
+            {
+                (read.left, read.may) = (Left::NOTHING, MayLeave::NOTHING);
+                body = Err(refusal);
+            }
+        }
+        read.body = match body {
+            Ok(facts) => BodyInfo::Facts(facts),
+            Err(BodyRefusal::Exhausted(exhaustion)) if exhaustion.spent() => {
+                return Ok(Err(exhaustion));
+            }
+            Err(refusal) => BodyInfo::Refused(refusal),
+        };
+        Ok(Ok(read))
+    }
+
+    /// Reads the routine at `rva` where it goes, `to`, which is read once however many routines
+    /// only jump there.
+    #[allow(clippy::too_many_arguments)]
+    fn read_elsewhere<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        asked: Asked,
+        to: u32,
+    ) -> Result<Result<Read, Exhaustion>, CfgError> {
+        let Asked { rva, is_cast, .. } = asked;
+        let search = crate::values::search_work(self.reads.len());
+        if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
+            return Ok(Err(Exhaustion::Cfg(stop.resource())));
+        }
+        let read = match self.reads.get(&to) {
+            Some(&read) => read,
+            None => {
+                let there = Asked {
+                    rva: to,
+                    from: Some(rva),
+                    is_cast,
+                };
+                let read = match self.read_routine(image, index, imports, flows, budget, there)? {
+                    Ok(read) => read,
+                    Err(exhaustion) => return Ok(Err(exhaustion)),
+                };
+                if let Err(exhaustion) = self.pay_entry::<(u32, Read)>(budget) {
+                    return Ok(Err(exhaustion));
+                }
+                self.reads.insert(to, read);
+                read
+            }
+        };
+        // a flow that a quota refused does not say where it goes on
+        if matches!(
+            read.body,
+            BodyInfo::InvalidStart | BodyInfo::Refused(BodyRefusal::Exhausted(_))
+        ) {
+            return Ok(Ok(read));
+        }
+        match self.goes_back(image, index, imports, flows, budget, rva, to)? {
+            Ok(false) => {}
+            Ok(true) => {
+                return Ok(Ok(Read {
+                    body: BodyInfo::Refused(BodyRefusal::Exhausted(IN_TWO_PARTS)),
+                    left: Left::NOTHING,
+                    may: MayLeave::NOTHING,
+                    links_frame: false,
+                    is_whole: false,
+                    result: None,
+                }));
+            }
+            Err(exhaustion) => return Ok(Err(exhaustion)),
+        }
+        Ok(self.keep_link_of(rva, read, budget).map(|()| read))
+    }
+
+    /// Whether the code at `to` of the routine at `from`, which only jumps there, goes on at `from`
+    /// or after it in the section of the routine. A flow of the routine would hold that part if the
+    /// jump were a short one.
+    #[allow(clippy::too_many_arguments)]
+    fn goes_back<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        from: u32,
+        to: u32,
+    ) -> Result<Result<bool, Exhaustion>, CfgError> {
+        let search = crate::values::search_work(self.returns.len());
+        if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
+            return Ok(Err(Exhaustion::Cfg(stop.resource())));
+        }
+        let key = (to, section_of(image, from));
+        if !self.returns.contains_key(&key) {
+            let va = Va(image.image_base().0 + u64::from(to));
+            let work = budget.session_work();
+            let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+            self.stats.flow_work += budget.session_work() - work;
+            let flow = match flow {
+                Ok(flow) => flow,
+                Err(CfgError::InvalidStart) => return Ok(Ok(false)),
+                Err(CfgError::Exhausted(resource)) => return Ok(Err(Exhaustion::Cfg(resource))),
+                Err(error) => return Err(error),
+            };
+            if let Err(exhaustion) = self.keep_return(image, flow, from, to, budget) {
+                return Ok(Err(exhaustion));
+            }
+        }
+        let last = self.returns.get(&key).copied().flatten();
+        Ok(Ok(last.is_some_and(|last| last >= from)))
+    }
+
+    /// Keeps the last code in the section of `from` where `flow`, the one of the code at `to`, goes
+    /// that starts no function and that no longer reach of it would hold.
+    fn keep_return(
+        &mut self,
+        image: &PeView<'_>,
+        flow: &Flow,
+        from: u32,
+        to: u32,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<(), Exhaustion> {
+        let section = section_of(image, from);
+        let looks = 2 * flow.unresolved.len() as u64 * search_work(image.sections().len());
+        budget
+            .charge_work(looks, WorkKind::Query)
+            .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+        let outs = flow.unresolved.iter();
+        let last = outs
+            .filter(|edge| edge.reason == UnresolvedReason::OutsideSpan && edge.limit.is_none())
+            .filter_map(|edge| edge.target())
+            .filter(|&target| section_of(image, target) == section && is_code(image, target))
+            .max();
+        self.pay_entry::<((u32, u32), Option<u32>)>(budget)?;
+        self.returns.insert((to, section), last);
+        Ok(())
+    }
+
+    /// Reserves the bytes of an entry of a map of the cache.
+    fn pay_entry<T>(&mut self, budget: &mut CfgBudget<'_>) -> Result<(), Exhaustion> {
+        let entry = size_of::<T>() as u64 * 2;
+        budget
+            .parent_mut()
+            .reserve(entry)
+            .map_err(|error| Exhaustion::Cfg(CfgStop::Budget(error).resource()))?;
+        self.stats.bytes += entry;
+        Ok(())
+    }
+
+    /// Refuses the body that calls the routines in `callees` when one returns with a frame linked,
+    /// or may do it, as when it calls what is no code of the image (`calls_out`).
+    fn refuse_a_linker<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        calls_out: bool,
+    ) -> Result<Result<(), BodyRefusal>, CfgError> {
+        let linked = match calls_out {
+            true => Ok(true),
+            false => self.calls_a_linker(image, index, imports, flows, budget)?,
+        };
+        Ok(match linked {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall)),
+            Err(exhaustion) => Err(BodyRefusal::Exhausted(exhaustion)),
+        })
+    }
+
+    /// What `jump`, of the routine at `from`, leaves by the code where it goes, which is read once
+    /// however many routines only jump there.
+    #[allow(clippy::too_many_arguments)]
+    fn left_by_jump<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        jump: Jump,
+        from: u32,
+    ) -> Result<Result<Leaves, BodyRefusal>, CfgError> {
+        let refused = |stop: CfgStop| BodyRefusal::Exhausted(Exhaustion::Cfg(stop.resource()));
+        let search = crate::values::search_work(self.jumps.len());
+        if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
+            return Ok(Err(refused(stop)));
+        }
+        if let Some(&left) = self.jumps.get(&jump) {
+            return Ok(left);
+        }
+        let left = self.read_where_it_jumps(image, index, imports, flows, budget, jump, from)?;
+        // a cumulative quota stops the preparation
+        if matches!(left, Err(BodyRefusal::Exhausted(exhaustion)) if exhaustion.spent()) {
+            return Ok(left);
+        }
+        if let Err(exhaustion) = self.pay_entry::<(Jump, Result<Leaves, BodyRefusal>)>(budget) {
+            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+        }
+        self.jumps.insert(jump, left);
+        Ok(left)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_where_it_jumps<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        jump: Jump,
+        from: u32,
+    ) -> Result<Result<Leaves, BodyRefusal>, CfgError> {
+        let start = Va(image.image_base().0 + u64::from(jump.to));
+        let flow = flows.get(image, index, imports, start, FlowOptions::LOCATE, budget);
+        if !jump.is_elsewhere
+            && let Some(to) = elsewhere(image, &flow)
+        {
+            let there = Jump {
+                to,
+                is_elsewhere: true,
+                ..jump
+            };
+            let left = self.left_by_jump(image, index, imports, flows, budget, there, jump.to)?;
+            if matches!(left, Err(BodyRefusal::Exhausted(_))) {
+                return Ok(left);
+            }
+            return Ok(
+                match self.goes_back(image, index, imports, flows, budget, jump.to, to)? {
+                    Ok(false) => left,
+                    Ok(true) => Err(BodyRefusal::Exhausted(IN_TWO_PARTS)),
+                    Err(exhaustion) => Err(BodyRefusal::Exhausted(exhaustion)),
+                },
+            );
+        }
+        let flow = match flow {
+            Ok(flow) => flow,
+            Err(CfgError::InvalidStart) => return Ok(Ok(Leaves::default())),
+            Err(CfgError::Exhausted(resource)) => {
+                return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(resource))));
+            }
+            Err(error) => return Err(error),
+        };
+        if jump.is_elsewhere
+            && let Err(exhaustion) = self.keep_return(image, flow, from, jump.to, budget)
+        {
+            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+        }
+        // the jump makes no calls, so the ones that count are those of the other code
+        let calls_out = calls_what_is_no_code(flow);
+        if let Err(exhaustion) = self.list_callees(flow, budget) {
+            return Ok(Err(BodyRefusal::Exhausted(exhaustion)));
+        }
+        let mut left = Left::NOTHING;
+        let links = jump.links_frame;
+        let (body, may) =
+            self.read_body_of(image, index, imports, budget, flow, links, &mut left)?;
+        match body {
+            Ok(facts) => left = facts.left,
+            Err(BodyRefusal::NotExact(_)) => {}
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+        let leaves = Leaves { left, may };
+        if !jump.exact && left.is_empty() {
+            return Ok(Ok(leaves));
+        }
+        let refused = self.refuse_a_linker(image, index, imports, flows, budget, calls_out)?;
+        Ok(refused.map(|()| leaves))
+    }
+
+    fn search_link<'a>(
+        &mut self,
+        budget: &mut CfgBudget<'_>,
+        image: &'a PeView<'a>,
+        flow: &Flow,
+    ) -> Result<bool, CfgError> {
+        let linked = returns_linked(budget, image, flow, &mut self.walk);
+        self.stats.bytes += std::mem::take(&mut self.walk.charged);
+        linked
+    }
+
+    /// Adds `told` to what is known of the routine at `rva`. An answer kept before stays.
+    fn keep_link(
+        &mut self,
+        rva: u32,
+        told: Link,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<(), Exhaustion> {
+        if let Some(known) = self.links.get_mut(&rva) {
+            known.read = known.read.or(told.read);
+            known.flow = known.flow.or(told.flow);
+            return Ok(());
+        }
+        self.pay_entry::<(u32, Link)>(budget)?;
+        self.links.insert(rva, told);
+        Ok(())
+    }
+
+    /// Keeps what `read` says of the frames of the routine at `rva`.
+    fn keep_link_of(
+        &mut self,
+        rva: u32,
+        read: Read,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<(), Exhaustion> {
+        if !read.is_whole {
+            return Ok(());
+        }
+        let told = Link {
+            read: None,
+            flow: Some(read.links_frame),
+        };
+        self.keep_link(rva, told, budget)
+    }
+
+    /// Lists in `callees` the local targets that `flow` calls.
+    fn list_callees(&mut self, flow: &Flow, budget: &mut CfgBudget<'_>) -> Result<(), Exhaustion> {
+        self.callees.clear();
+        budget
+            .charge_work(flow.calls.len() as u64, WorkKind::Query)
+            .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+        let parent = budget.parent_mut();
+        let held = parent.used().memory_bytes;
+        let grown = parent.allocate(&mut self.callees, flow.calls.len());
+        self.stats.bytes += parent.used().memory_bytes - held;
+        grown.map_err(|error| Exhaustion::Cfg(CfgStop::Budget(error).resource()))?;
+        self.callees
+            .extend(flow.calls.iter().filter_map(|call| match target_of(call) {
+                Target::Local(rva) => Some(rva),
+                _ => None,
+            }));
+        Ok(())
+    }
+
+    /// Reads the body of `flow` ([`read_what_it_leaves`]) with what the returns of its `callees`
+    /// remove, and what it may write.
+    #[allow(clippy::too_many_arguments)]
+    fn read_body_of<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        budget: &mut CfgBudget<'_>,
+        flow: &Flow,
+        links_frame: bool,
+        left: &mut Left,
+    ) -> Result<(Result<BodyFacts, BodyRefusal>, MayLeave), CfgError> {
+        let refused = |exhaustion| (Err(BodyRefusal::Exhausted(exhaustion)), MayLeave::NOTHING);
+        if let Err(exhaustion) = self.read_removed(image, index, imports, budget)? {
+            return Ok(refused(exhaustion));
+        }
+        // the dataflow asks once for each call
+        let search = crate::values::search_work(self.removed.len());
+        if let Err(stop) = budget.charge_work(search * flow.calls.len() as u64, WorkKind::Query) {
+            return Ok(refused(Exhaustion::Cfg(stop.resource())));
+        }
+        let removed = |call: &CallRef| match target_of(call) {
+            Target::Local(rva) => self.removed.get(&rva).copied().flatten(),
+            _ => None,
+        };
+        let redecode = budget.redecode_work();
+        let first = self.writes.end();
+        let list = &mut self.writes;
+        let body = read_what_it_leaves(budget, image, flow, &removed, links_frame, left, list)?;
+        let may = self.writes.since(first);
+        self.stats.bytes += std::mem::take(&mut self.writes.charged);
+        self.stats.body_redecode += budget.redecode_work() - redecode;
+        Ok((body, may))
+    }
+
+    /// Reads what the returns of each of `callees` remove, once for each routine. The same reading
+    /// tells whether it may link a frame.
+    fn read_removed<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<Result<(), Exhaustion>, CfgError> {
+        for at in 0..self.callees.len() {
+            let rva = self.callees[at];
+            let search = crate::values::search_work(self.removed.len());
+            if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
+                return Ok(Err(Exhaustion::Cfg(stop.resource())));
+            }
+            if self.removed.contains_key(&rva) {
+                continue;
+            }
+            let va = Va(image.image_base().0 + u64::from(rva));
+            let may = may_link(budget, image, index, imports, va, false, &mut self.walk);
+            self.stats.bytes += std::mem::take(&mut self.walk.charged);
+            let may = match may {
+                Ok(may) => may,
+                Err(CfgError::Exhausted(resource)) => return Ok(Err(Exhaustion::Cfg(resource))),
+                Err(error) => return Err(error),
+            };
+            // a reading that says that it may link one does not go to the end
+            let removed = self.walk.removed().filter(|_| !may);
+            if let Err(exhaustion) = self.pay_entry::<(u32, Option<u16>)>(budget) {
+                return Ok(Err(exhaustion));
+            }
+            self.removed.insert(rva, removed);
+            // the one of a routine that only jumps to its code is asked there
+            if self.walk.elsewhere.is_none() {
+                let told = Link {
+                    read: Some(may),
+                    flow: None,
+                };
+                if let Err(exhaustion) = self.keep_link(rva, told, budget) {
+                    return Ok(Err(exhaustion));
+                }
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Whether one of `callees` returns with a frame that it links, which both the reading of
+    /// its instructions and its flow have to say, so that the answer of a body does not depend
+    /// on which of the two was asked for before. The quota that refused one of them is the
+    /// answer when no callee is known to do it.
+    fn calls_a_linker<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<Result<bool, Exhaustion>, CfgError> {
+        for at in 0..self.callees.len() {
+            let rva = self.callees[at];
+            let search = crate::values::search_work(self.links.len().max(self.bodies.len()));
+            if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
+                return Ok(Err(Exhaustion::Cfg(stop.resource())));
+            }
+            let known = self.links.get(&rva).copied();
+            // a body is kept of an exact flow only
+            let is_told = known.is_some_and(|known| known.flow.is_some());
+            if !is_told && self.bodies.contains_key(&rva) {
+                continue;
+            }
+            let known = known.unwrap_or_default();
+            let linked = match (known.read, known.flow) {
+                (Some(false), _) | (_, Some(false)) => false,
+                (Some(true), Some(true)) => true,
+                _ => {
+                    let va = Va(image.image_base().0 + u64::from(rva));
+                    match self.link_of(image, index, imports, flows, budget, va, known) {
+                        Ok(Ok(linked)) => linked,
+                        Ok(Err(exhaustion)) => return Ok(Err(exhaustion)),
+                        Err(CfgError::InvalidStart) => {
+                            let none = Link {
+                                read: None,
+                                flow: Some(false),
+                            };
+                            if let Err(exhaustion) = self.keep_link(rva, none, budget) {
+                                return Ok(Err(exhaustion));
+                            }
+                            false
+                        }
+                        Err(CfgError::Exhausted(resource)) => {
+                            return Ok(Err(Exhaustion::Cfg(resource)));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            if linked {
+                return Ok(Ok(true));
+            }
+        }
+        Ok(Ok(false))
+    }
+
+    /// Whether the routine at `va` returns with a frame that it links, with what `known` lacks
+    /// asked for. Its flow is built only when its instructions say that it may link one. They
+    /// are read once, and what they say is kept before the flow is asked.
+    #[allow(clippy::too_many_arguments)]
+    fn link_of<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        va: Va,
+        known: Link,
+    ) -> Result<Result<bool, Exhaustion>, CfgError> {
+        let rva = (va.0 - image.image_base().0) as u32;
+        if known.read.is_none() {
+            let may = may_link(budget, image, index, imports, va, false, &mut self.walk);
+            self.stats.bytes += std::mem::take(&mut self.walk.charged);
+            let may = may?;
+            if let Some(to) = self.walk.elsewhere {
+                return self.link_elsewhere(image, index, imports, flows, budget, rva, to);
+            }
+            let read = Link {
+                read: Some(may),
+                flow: None,
+            };
+            if let Err(exhaustion) = self.keep_link(rva, read, budget) {
+                return Ok(Err(exhaustion));
+            }
+            if !may {
+                return Ok(Ok(false));
+            }
+        }
+        if let Some(linked) = known.flow {
+            return Ok(Ok(linked));
+        }
+        let work = budget.session_work();
+        let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        self.stats.flow_work += budget.session_work() - work;
+        let flow = flow?;
+        let linked = self.search_link(budget, image, flow)?;
+        if !linked && let Some(resource) = cut_by_quota(budget, flow)? {
+            return Ok(Err(Exhaustion::Cfg(resource)));
+        }
+        let told = Link {
+            read: None,
+            flow: Some(linked),
+        };
+        Ok(self.keep_link(rva, told, budget).map(|()| linked))
+    }
+
+    /// [`EffectCache::link_of`] for the routine at `rva` that only jumps to its code at `to`, which
+    /// is asked once however many routines only jump there.
+    #[allow(clippy::too_many_arguments)]
+    fn link_elsewhere<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        rva: u32,
+        to: u32,
+    ) -> Result<Result<bool, Exhaustion>, CfgError> {
+        let search = crate::values::search_work(self.links_elsewhere.len());
+        if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
+            return Ok(Err(Exhaustion::Cfg(stop.resource())));
+        }
+        let linked = match self.links_elsewhere.get(&to) {
+            Some(&linked) => linked,
+            None => {
+                let va = Va(image.image_base().0 + u64::from(to));
+                let may = may_link(budget, image, index, imports, va, true, &mut self.walk);
+                self.stats.bytes += std::mem::take(&mut self.walk.charged);
+                let mut linked = may?;
+                if linked {
+                    let work = budget.session_work();
+                    let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+                    self.stats.flow_work += budget.session_work() - work;
+                    let flow = flow?;
+                    if let Err(exhaustion) = self.keep_return(image, flow, rva, to, budget) {
+                        return Ok(Err(exhaustion));
+                    }
+                    linked = self.search_link(budget, image, flow)?;
+                    if !linked && let Some(resource) = cut_by_quota(budget, flow)? {
+                        return Ok(Err(Exhaustion::Cfg(resource)));
+                    }
+                }
+                if let Err(exhaustion) = self.pay_entry::<(u32, bool)>(budget) {
+                    return Ok(Err(exhaustion));
+                }
+                self.links_elsewhere.insert(to, linked);
+                linked
+            }
+        };
+        match self.goes_back(image, index, imports, flows, budget, rva, to)? {
+            Ok(false) => {}
+            Ok(true) => return Ok(Err(IN_TWO_PARTS)),
+            Err(exhaustion) => return Ok(Err(exhaustion)),
+        }
+        let told = Link {
+            read: Some(linked),
+            flow: Some(linked),
+        };
+        Ok(self.keep_link(rva, told, budget).map(|()| linked))
     }
 
     /// Combines the sources of a local target and settles its Self by the body.
@@ -1145,6 +2130,7 @@ impl EffectCache {
         &mut self,
         mut effect: CallEffect,
         facts: Option<BodyFacts>,
+        result: Option<GivesBack>,
         index: &CodeIndex<'_>,
         va: Va,
         budget: &mut CfgBudget<'_>,
@@ -1153,7 +2139,17 @@ impl EffectCache {
             TableInfo::Applied(row) => Some(row),
             _ => None,
         };
-        let (fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        let (mut fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        if fields.left.is_empty() {
+            fields.left = effect.left;
+        }
+        fields.gives_eax = match (result, fields.gives_eax) {
+            (Some(result), _) => result,
+            (None, GivesBack::Unknown) => GivesBack::Unshown,
+            (None, gives) => gives,
+        };
+        // it may go back to another place of the caller
+        effect.links_frame |= facts.is_some_and(|facts| facts.stack == ReturnStack::Elsewhere);
         if let (Some(row), Some(facts)) = (table, facts.as_ref()) {
             let proven = saved_bits(facts.kept) | saved_bits(facts.kept_under_abi);
             let unrestored = saved_bits(facts.unrestored);
@@ -1188,7 +2184,14 @@ impl EffectCache {
         ) = (count, effect.self_kind)
         {
             let exports = index.exports();
-            let first = exports.partition_point(|export| export.va < va);
+            budget
+                .parent_mut()
+                .work(search_work(exports.len()))
+                .map_err(|error| Exhaustion::Cfg(CfgStop::Budget(error).resource()))?;
+            let first = exports.partition_point(|export| {
+                crate::look();
+                export.va < va
+            });
             let mut settled: Option<SelfKind> = None;
             for export in exports[first..].iter().take_while(|export| export.va == va) {
                 budget
@@ -1264,13 +2267,22 @@ impl CallEffects for Bound<'_> {
             .map_or(ConservativeEffects::SUMMARY, CallEffect::summary)
     }
 
+    fn writes(&self) -> &[MayWrite] {
+        self.0.writes.all()
+    }
+
     fn handler_ebp(&self, _flow: &Flow, frame: &ExceptionFrame) -> bool {
         self.0.handler_evidence(frame)
     }
 }
 
-/// Name of the RTL routine whose row gives the evidence of H-EBP-HANDLER.
-const HANDLE_FINALLY: &[u8] = b"@System@@HandleFinally$qqrv";
+/// What is known of a routine about the frames that it returns with, by the reading of its
+/// instructions and by its flow (`linked_frame`). `None` for what was not asked for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Link {
+    read: Option<bool>,
+    flow: Option<bool>,
+}
 
 /// Key of a target that needs preparation.
 fn key(target: Target) -> Option<(u8, u32)> {
