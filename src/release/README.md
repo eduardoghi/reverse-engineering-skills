@@ -249,15 +249,27 @@ release can be installed again, with the line "Rollback-to: X.Y.Z" as in "Roll b
 ## When the program that starts the tools is at fault
 
 1. Publish a release with a higher version that fixes it.
-2. When that can't be done in time, revert, newest first, the merges that changed `src/entry`, with
-   `git revert -m 1`, and then the commit that added it. Publish what is left, which has no `.exe` and no `.cmd`. On
-   Windows each tool is then run as `python <bin>\<tool>`, a tool in Rust as `<bin>\native\windows-amd64\<tool>.exe`,
-   and `java-decompile` with the bash of Git by its whole path, as
+2. When that can't be done in time, take the program out. Revert these, in this order:
+
+   1. each merge that changed `src/entry` after `fe17e63a`, which brought the program in, from the newest to the oldest,
+      with `git revert -m 1 <merge>`. This lists them in that order:
+      `git log --first-parent --merges --format='%h %s' fe17e63a..main -- src/entry`
+   2. then the commit `88cfca3d2` alone, with `git revert 88cfca3d2`.
+
+   Don't revert `fe17e63a` itself. It also removed the `.cmd` files of `bin/`, and they would come back. Publish what is
+   left only if `git ls-files 'bin/*.cmd' 'bin/*.bat'` prints nothing.
+
+   Reverting a merge also undoes what else came with it. With the one that made the program start the tools in Rust,
+   `launch.sh` again runs the Python version of a `rust-or-python` tool whose executable is missing or damaged in a
+   release, on Linux and in Git Bash, and says so. The note of the release has to say it.
+
+   What is left has no `.exe` and no `.cmd`. On Windows each tool is then run as `python <bin>\<tool>`, a tool in Rust as
+   `<bin>\native\windows-amd64\<tool>.exe`, and `java-decompile` with the bash of Git by its whole path, as
    `& "C:\Program Files\Git\bin\bash.exe" <bin>\java-decompile`. Calling a tool by name from PowerShell 5.1 or 7
-   then runs nothing and may show no error, so the note of the release has to say it. Git Bash, Linux and macOS don't
-   change, and from Git Bash a tool in Python runs by name only with a `python3` on `PATH`, without which the status is
-   127. Copy this procedure first, because the revert takes it out of this file. This works only while those merges and
-   that commit are in `main` as commits of their own, so merge with a merge commit.
+   then runs nothing and may show no error, so the note of the release has to say it too. From Git Bash a tool in Python
+   runs by name only with a `python3` on `PATH`, without which the status is 127. Copy this procedure first, because the
+   revert takes it out of this file. This works only while those merges and that commit are in `main` as commits of
+   their own, so merge with a merge commit.
 3. The releases up to 0.3.0 don't have this program. Go back to one of them only when nothing else works, after reading
    the note of the release that added it, and say in the pull request and in the note of the release what that gives up.
 

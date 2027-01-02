@@ -308,7 +308,10 @@ what it left running goes on. While a tool runs, nothing it starts can leave its
 For a tool written in Rust the script of `bin/` is a shell launcher, and the program follows it without a shell. It
 starts the executable of `bin\native\windows-amd64`, or the Python version when `<TOOL>_BACKEND` is `python`, such as
 `UE_SAVE_BACKEND`. When the executable of a release is missing or damaged, the tool ends with status 127, on Windows
-and on Linux, and doesn't run the Python version unless that variable asks for it. Install the plugin again. A clone
+and on Linux, and doesn't run the Python version unless that variable asks for it. Install the plugin again. An
+executable counts as damaged when it doesn't start as a program of the system. One that does and is cut short, or on
+Windows one that holds only `MZ`, is handed to the system, and the Python version doesn't run either. When Windows
+can't start it, the status is 126. On Linux the status is the one of the system, such as 126 or 139. A clone
 without these programs can't run such a script with Python. Run `python src\<tool>\reference\<tool>` there, or the
 executable of `bin\native\windows-amd64` once it is built.
 

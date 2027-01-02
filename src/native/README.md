@@ -120,7 +120,8 @@ A release has `bin/native/release.json`. When the executable of one is missing o
 127, asks to install the plugin again and says that `<TOOL>_BACKEND=python` runs the other version. A file is damaged
 when its first bytes aren't the ones of an executable of the system. One that has them and that the system can't start,
 as on Alpine or with a glibc older than the one it was built for, is an error too, and `<TOOL>_BACKEND=python` picks the
-other side without a message.
+other side without a message. The same goes for a file cut short, and on Windows for one with only `MZ`. The status is
+then 126 on Windows, and on Linux it is the one of the system, such as 126 or 139.
 
 ## Tests
 
