@@ -13,3 +13,8 @@ object = { version = "=0.41.1", default-features = false, features = ["pe", "rea
 
 [profile.release]
 strip = "debuginfo"
+
+[profile.test]
+# Most of the time of the tests goes to the ones that run thousands of small programs, which are
+# several times slower without optimization. The checks of the dev profile stay on.
+opt-level = 1

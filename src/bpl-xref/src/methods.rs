@@ -23,6 +23,7 @@ use crate::cfg::search_work;
 use crate::classes::{ClassId, ClassWorld};
 use crate::images::ImageVa;
 use crate::rtti::{ClassIndex, section_work};
+use crate::sorting::sort_by_key;
 use crate::{Budget, Error, PeView, Result, Va};
 
 #[cfg(test)]
@@ -189,8 +190,9 @@ impl<'a> MethodWorld<'a> {
             }
         }
         budget.sort(methods.len())?;
-        methods
-            .sort_unstable_by_key(|method| (method.image, method.code, method.class, method.entry));
+        sort_by_key(&mut methods, budget, |method| {
+            (method.image, method.code, method.class, method.entry)
+        })?;
         Ok(Self { views, methods })
     }
 
