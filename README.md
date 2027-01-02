@@ -113,7 +113,9 @@ and game files. New skills get added as they're needed.
   official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
   a given offset. Each command also exits with 2 when its output lacks something, such as a file that had to
   be written as stored or an instruction that it couldn't read, after giving all the rest.
-  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key.
+  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key. A file
+  that is already in the output folder is replaced only when the new one is complete, keeping its
+  permissions and attributes, and a link or a special file there is refused.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,
@@ -611,6 +613,132 @@ and the resulting CS address. Label operands resolve through OT. Module calls, D
 references resolve through the AX tables. COM methods are identified by their interface and slot.
 Loop back edges that depend on the active runtime loop and jumps through variables have no direct
 static target in the listing.
+
+`extract` writes each file apart and gives it its name in the output folder only when it is complete, so a
+failure or an interruption leaves what was there as it was. This needs write permission in that folder, and
+room for the old and the new file at once. Other hard links to a replaced file keep the old content.
+
+A replaced file keeps its permissions, without setuid, setgid and sticky, and when one of the other things
+listed here can't be given to the new file, `extract` stops with status 2 and the old file stays. On Linux
+and macOS they are the owner, the group and the extended attributes, and on Linux the POSIX ACL too. The
+`security.*` attributes are the ones that the folder gives, and the `trusted.*` ones, which a program
+without privilege may not see, are then lost. What else the folder gives a new file, such as the compression
+of btrfs, stays. The creation time and the file flags, such as the ones of `chattr`, aren't kept.
+
+On Windows they are the owner, the primary group, the DACL with what it takes from the folder, the hidden,
+system, not content indexed and compressed attributes, the named streams and the creation time. The new
+content is written to a file that has the owner and the DACL of the old one from its creation and that nobody
+else can open until it is in place, so who can't read the old file can't read the new one. Windows only lets a
+file belong to who extracts or to a group that can own files, as an elevated administrator has, so a file of
+someone else is refused even when it can be written to, and so is one of `Administrators` without elevation. A
+file that Windows encrypts (EFS) is refused too, since the new content would be on the disk in clear. So is a
+file that isn't encrypted in a folder that is, since the new one would be born encrypted. Where a folder has
+an entry for `OWNER RIGHTS` that keeps users from changing the DACL of their own files, as can be set on a
+share, Windows doesn't let a new file have the DACL of the old one from its creation, so a file there is
+refused as well. The extended attributes of NTFS, the object identifier, the short name and attributes such as
+archive, temporary, offline and pinned aren't kept or can change, and none of this is told.
+
+A file that can have audit entries is refused as well, since reading them takes a privilege that `extract`
+doesn't ask for. On NTFS, on ReFS and on a share of Windows, a program without it still sees that a file has
+the list that they are in, the SACL. When that list looks empty, it has entries that aren't shown, or on ReFS
+it can be one without any, and when it shows an integrity label, a resource attribute or a central policy,
+there may be others beside them. Both are refused, and the message tells which it is. So these can't be written
+over, not even by who wrote them:
+
+- a file in a folder whose audit entries are inherited, as a company can set on a share
+- a file in `AppData\LocalLow` or another folder that gives an integrity label
+- a file made by a process of low integrity, as some sandboxes are, since Windows gives it a label
+
+A Samba server keeps the list and doesn't tell who can't read it that it is there. So where a file shows no
+list, `extract` first makes an empty file in the folder with an integrity label, once, and looks at whether its
+list shows. Where it doesn't, every replacement is refused, also of a file without audit entries, with a
+message that says that the folder doesn't tell. Files that aren't there yet are still written. FAT, exFAT and
+UDF have no such list, so files are replaced there, but UDF is only believed on a volume of this machine, since
+on a share it is the server that answers.
+
+A security descriptor has a single list for the label and the audit entries
+([MS-DTYP, 2.4.6](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/7d4dac05-9cef-4563-a058-f108abecce1d)).
+So a folder that shows the list of the label is taken to show the one of audit entries too. NTFS, ReFS and the
+shares of Windows do. A server that kept the two apart and only showed the first would be wrongly believed, and
+none is known.
+
+On Linux and macOS, a file is only replaced on a file system that is known to show all that a file has. Anywhere
+else its owner, DACL, audit entries or attributes could be lost without a sign of it, so the replacement is
+refused in the same way, and new files are written. Files are replaced on:
+
+- ext2, ext3, ext4, btrfs, xfs, f2fs, bcachefs and zfs, where the mount shows ACLs and attributes. With `noacl`,
+  `nouser_xattr` or `noxattr` the disk can have some that it hides. ZFS hides ACLs unless the dataset has
+  `acltype=posixacl`, which isn't the default
+- tmpfs, ramfs and overlay, which is the root of most containers
+- FAT and exFAT on Linux (`vfat`, `msdos` and `exfat`), which have neither there. The hidden and system marks of a
+  replaced file are lost, as `chattr` flags are elsewhere
+- NFS that shows both the ACL and the `user.*` attributes of the file, which takes version 4.2
+- APFS and HFS+ on macOS, unless the volume ignores ownership (`noowners`), as an external disk can, since it then
+  doesn't show the owner that the disk has for a file
+
+So they aren't on a share (`cifs`, `smbfs`), an NTFS volume, a drive of Windows in WSL, any mount of FUSE, such as
+`sshfs` or `fuse-overlayfs`, NFS before 4.2, nor in a folder of the host in a virtual machine or container when it
+comes by `9p`, `virtiofs`, `vboxsf` or `fakeowner`, as with Docker Desktop. Nor are they on FAT and exFAT on macOS,
+which keeps the attributes of a file there in another one, `._NAME`, and it wasn't tested whether a new file gets
+them. An ordinary bind mount of Linux has the file system of the folder that it shows.
+
+Linux tells the mount in `/proc`. Without it, every replacement is refused. In a `chroot` whose root isn't a mount
+point, only `/proc/1/mountinfo` can tell it, which takes a first process that is in the same mount namespace and
+that `/proc` shows. Otherwise the replacement is refused. An overlay shows what its folders show, so one over a
+folder on a share, or on a disk that hides ACLs, isn't noticed.
+
+Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
+could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and
+the audit entries of the old one are gone. A new file gets the audit entries of the folder.
+
+This is what the version in Python does. The one in Rust, in `src/hsp-unpack`, still writes in place and
+follows a link that is already in the output folder.
+
+`extract` also refuses with status 2 a link, a junction, a pipe, a socket, a device or a folder with the
+name of a file, the file being read, a file that changes while its replacement is written, and a file that
+is a mount point, such as one bound into a container. On Linux and macOS it refuses too, in a sticky folder
+that a group or everyone can write, a file that belongs neither to who extracts nor to the owner of the
+folder, as `fs.protected_regular` of Linux does for a write in place. In a user namespace, a file with an
+owner or group that isn't mapped can be refused, and two that aren't mapped look the same, so one can take
+the place of the other.
+
+The output folder is opened once, so a link put in its place later isn't followed. On Linux and macOS,
+`extract` exits with 2 when the folder was moved or replaced meanwhile, and the files are in the one that
+was there when it started. On Windows it holds the folder, so neither it nor the ones above it can be renamed,
+and it refuses a volume that gives no final path for the folder, as some RAM disks and network shares do. The
+new file is renamed over the old one, in one step on NTFS.
+
+Extract into a new folder that only you can write and that nothing else writes in meanwhile. Another program
+that writes there while `extract` runs can still get in the way:
+
+- What it writes to the old file, or puts at its name, between the last look and the replacement is lost,
+  with status 0, and so is what it writes later through a file that it already had open. A change before
+  that is seen by the size, the times and what else the system tells, except one that keeps size, mode and
+  owner within one tick of the clock of the file system.
+- On Linux and macOS, it can swap the temporary file before it gets its name, and its own is then published,
+  with status 0. On Windows it can't open the temporary file to write, rename or remove it.
+- On Windows, an owner, a SACL or content that changes right before the replacement is told with status 2,
+  with the new file in place, and so is an old file that can't be read again then. A DACL that changes then is
+  given to the new one. On FAT, exFAT, some network folders and other places where Windows doesn't replace
+  a file that is open, the window is larger. The old file is looked at for the last time right before it is
+  closed, and a change between that and the replacement is lost without a message.
+
+`inno-unpack extract` has a race of its own. It looks at where each folder of the output leads before it
+writes, and a program that puts a link in the place of one after that can have files written elsewhere. So
+extract with it into such a new folder too.
+
+An extraction that is killed, or a loss of power, can leave files in the folder, and so can a failure that
+names the file in its message:
+
+- `.hsp-unpack-PID-N.part` is a new file that may be cut. Remove it and extract again. On Windows it has
+  the owner and the ACL that the old file had when the writing began, so it can be open to someone who lost
+  access after that.
+- `.hsp-unpack-PID-N.audit`, only on Windows, is the empty file that asks about audit entries. Remove it.
+
+Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, OneDrive and
+folders of another machine weren't tested, and neither was an extraction killed at the very instant of a
+replacement. FAT, exFAT and ReFS were tested only on virtual disks of Windows, and a network folder only as a
+share that Windows opens on the same machine.
 
 `extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
 `start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
