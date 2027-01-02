@@ -11,11 +11,10 @@
 //! - A load from a stack position of the keys gives the value of the
 //!   position. A load through an address that may be in the frame without
 //!   being a known position gives `TopF`, or `Origin(site, Load, true)` when
-//!   the address is one `Origin` plus a displacement. A load from elsewhere,
-//!   `fs:` and `gs:` included, gives `Origin(site, Load, escaped)`. Both
-//!   origins have the hypotheses of the address and of the escape bit. A read
-//!   of a register outside the general registers (XMM, MMX, x87, segment,
-//!   control) gives `TopF`.
+//!   the address is one `Origin` plus a displacement. A load from elsewhere
+//!   gives `Origin(site, Load, escaped)`. Both origins have the hypotheses of
+//!   the address and of the escape bit. A read of a register outside the
+//!   general registers (XMM, MMX, x87, segment, control) gives `TopF`.
 //! - A write to a known position replaces it when it covers it, and makes it
 //!   unknown when it overlaps it. A write through an address that may be in
 //!   the frame without being known, or whose extent is not fixed (a repeated
@@ -23,9 +22,19 @@
 //!   makes every position unknown. A write through an address that is not in
 //!   the frame changes no local position while the escape is off, keeps the
 //!   incoming arguments under H-NOALIAS, and makes every position unknown
-//!   once the escape is on. `fs:` and `gs:` never
-//!   touch the stack. A possible frame address written anywhere but a known
-//!   local position turns the escape on.
+//!   once the escape is on. A possible frame address written anywhere but a
+//!   known local position turns the escape on.
+//! - The block of the thread, which `fs:` addresses, gives the limits of the
+//!   stack, the last exception record and its own address, so a load from it
+//!   gives `Origin(site, Load, true)`. Only the pointer to the thread
+//!   variables, at a proven offset, is as a load from elsewhere. A write at a
+//!   proven offset inside the block changes no position, and any other one is
+//!   a write through an unknown address.
+//! - An access through `gs:` is one through an unknown address, since its
+//!   segment is flat on a 64-bit Windows.
+//! - A write to a segment register makes every register and position unknown
+//!   and turns the escape on, since no address says any longer which memory it
+//!   reaches.
 //! - A push of a segment register into 32 bits gives `TopF`, since current
 //!   processors write only the low 16 and the rest is what the stack held.
 //! - When ESP rises from `Entry(ESP, a)` to `Entry(ESP, b)`, the positions in
@@ -49,9 +58,11 @@ use super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::state::{Keys, State, overwritten, search_work, spend};
 use crate::locate::Exhaustion;
+use crate::semantics::ops;
 pub(crate) use crate::semantics::ops::{
-    BinOp, Mem, NO_REG, NO_SUMMARY, Op, Src, UNKNOWN_BASE, UnOp, View, lower, memory_operands,
+    BinOp, Mem, NO_REG, NO_SUMMARY, Op, Segment, Src, UNKNOWN_BASE, UnOp, View, memory_operands,
 };
+use crate::x86::Instruction;
 
 /// What a transfer reads besides the state.
 pub(crate) struct Cx<'a> {
@@ -207,17 +218,44 @@ pub(crate) enum Place {
     AnyFrame,
     /// Not in the frame.
     Other,
-    /// `fs:` or `gs:`.
-    Segment,
+    /// In the block of the thread, at an offset from its start when it is known.
+    Thread(Option<u32>),
+}
+
+/// The bytes of the block of the thread that a write through `fs:` may change
+/// without reaching the stack.
+const THREAD_BLOCK: u32 = 0x1000;
+
+/// The offset in the block of the thread of the pointer to the thread variables.
+const THREAD_VARIABLES: u32 = 0x2c;
+
+/// The micro-operation of `instruction` for the values. A write to a segment
+/// register is one that does not list its changes. The flow, which follows no
+/// address, reads [`ops::lower`].
+pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) -> Op {
+    if instruction.access.write_segments.0 != 0 {
+        return Op::Generic {
+            reads: 0,
+            writes: 0,
+            partial: 0,
+            conditional: 0,
+            untracked: true,
+            incomplete: true,
+            load: None,
+            store: None,
+        };
+    }
+    ops::lower(instruction, summary)
 }
 
 /// Where `mem` points in `state`, with the hypotheses of its address.
 pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisSet) {
-    if mem.segment {
-        return (Place::Segment, HypothesisSet::EMPTY);
-    }
-    if mem.base == UNKNOWN_BASE {
-        return (Place::AnyFrame, HypothesisSet::EMPTY);
+    if mem.base == UNKNOWN_BASE || mem.segment == Segment::Gs {
+        let place = match mem.segment {
+            Segment::Fs => Place::Thread(None),
+            Segment::Flat | Segment::Gs => Place::AnyFrame,
+        };
+        return (place, HypothesisSet::EMPTY);
     }
     let operand = |reg: u8| match reg {
         NO_REG => Value::constant(0),
@@ -240,6 +278,10 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
         .union(index.hypotheses())
         .union(bit.hypotheses());
     let place = match sum {
+        Kind::Const(offset) if mem.segment == Segment::Fs && mem.bit == NO_REG => {
+            Place::Thread(Some(offset))
+        }
+        _ if mem.segment == Segment::Fs => Place::Thread(None),
         // The bit offset moves the access to an offset the analysis does not
         // know, as an index that may be a frame address does.
         kind if mem.bit != NO_REG && (domain::is_frame(kind) || bit.may_be_frame()) => {
@@ -255,7 +297,8 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
 /// Whether the address of `mem` is one `Origin` that may be a frame address, plus a
 /// displacement, without an index or a bit offset in a register.
 fn origin_base(state: &State, mem: Mem) -> bool {
-    mem.index == NO_REG
+    mem.segment == Segment::Flat
+        && mem.index == NO_REG
         && mem.bit == NO_REG
         && usize::from(mem.base) < GPRS
         && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. })
@@ -271,6 +314,14 @@ pub(crate) fn load(
 ) -> Result<Value, Exhaustion> {
     let sets = cx.arena.sets();
     let (place, hypotheses) = place(state, mem, sets);
+    let origin = |frame| {
+        let kind = Kind::Origin {
+            site,
+            kind: OriginKind::Load,
+            frame,
+        };
+        Value::new(kind, hypotheses.union(state.memory))
+    };
     Ok(match place {
         Place::Frame(offset) => {
             let part = match mem.size {
@@ -302,14 +353,7 @@ pub(crate) fn load(
         // whose load is this one at most, and above it only `TopF`, so naming
         // the load keeps the transfer monotone. A known position is below
         // `TopF` and not below an `Origin`, so no other base may do this.
-        Place::AnyFrame if origin_base(state, mem) => Value::new(
-            Kind::Origin {
-                site,
-                kind: OriginKind::Load,
-                frame: true,
-            },
-            hypotheses.union(state.memory),
-        ),
+        Place::AnyFrame if origin_base(state, mem) => origin(true),
         // Any position, or a value the memory holds while the escape is off.
         Place::AnyFrame => {
             (cx.pay)(below_work(cx.keys, cx.ranks, 0))?;
@@ -319,15 +363,20 @@ pub(crate) fn load(
         }
         // While the escape is off the value is not a frame address, if the
         // hypotheses of the memory hold.
-        Place::Other | Place::Segment => Value::new(
-            Kind::Origin {
-                site,
-                kind: OriginKind::Load,
-                frame: state.escaped,
-            },
-            hypotheses.union(state.memory),
-        ),
+        Place::Other => origin(state.escaped),
+        Place::Thread(offset) => {
+            let variables = hypotheses.is_empty()
+                && offset.is_some_and(|offset| within(offset, mem.size, THREAD_VARIABLES, 4));
+            origin(state.escaped || !variables)
+        }
     })
+}
+
+/// Whether the `size` bytes at `offset`, zero when they are not known, are in the `length` bytes
+/// from `start` on.
+fn within(offset: u32, size: u8, start: u32, length: u32) -> bool {
+    let last = offset.checked_add(u32::from(size));
+    size != 0 && offset >= start && last.is_some_and(|last| last <= start + length)
 }
 
 /// Writes `new` to `mem`. A strong write replaces a position it covers, a
@@ -351,7 +400,13 @@ fn store(
         state.memory = state.memory.union(new.hypotheses()).union(hypotheses);
     };
     match place {
-        Place::Segment => untracked(state),
+        Place::Thread(Some(offset)) if within(offset, mem.size, 0, THREAD_BLOCK) => {
+            // The write may reach any position when the offset is not the one it seems.
+            if !hypotheses.is_empty() {
+                state.assume_all(keys, hypotheses, hypotheses, &mut cx.pay)?;
+            }
+            untracked(state);
+        }
         Place::Frame(offset) if mem.size != 0 => {
             let size = i32::from(mem.size);
             // The write reaches the keys in `(offset - 4, offset + size)`.
@@ -400,7 +455,7 @@ fn store(
         // The incoming arguments list `NoAlias` as when a pointer outside
         // the frame cannot reach them, so the result only rises with the
         // state.
-        Place::Frame(_) | Place::AnyFrame => {
+        Place::Frame(_) | Place::AnyFrame | Place::Thread(_) => {
             smash(state, new, hypotheses, cx)?;
             untracked(state);
         }

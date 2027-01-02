@@ -13,7 +13,7 @@ use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::points::Located;
 use super::super::solve::{Meter, Program, Unmetered, VisitOrder, xorshift};
 use super::super::state::SPENT;
-use super::super::transfer::{self, BinOp, Mem, NO_REG, Op, Src, UnOp, View};
+use super::super::transfer::{self, BinOp, Mem, NO_REG, Op, Segment, Src, UnOp, View};
 use super::interpreter::build;
 use super::lattice::layouts;
 use super::transfers::{apply, callees, op_on, state_on};
@@ -219,7 +219,7 @@ fn register_op(random: &mut u64) -> Op {
             scale: 1,
             size: 4,
             bit: NO_REG,
-            segment: false,
+            segment: Segment::Flat,
             prefixed: false,
             disp: 8,
         }),
@@ -344,7 +344,7 @@ fn the_pass_moves_a_definition_only_where_the_transfer_moves_the_value() {
             scale: 1,
             size: 4,
             bit: NO_REG,
-            segment: false,
+            segment: Segment::Flat,
             prefixed: false,
             disp: 0,
         },

@@ -79,7 +79,7 @@ use super::hypotheses::HypothesisSet;
 use super::points::{Finder, Located, locate_work};
 use super::solve::{self, Meter, Program, VisitOrder};
 use super::state::spend;
-use super::transfer::{BinOp, Mem, NO_REG, Op, Src, View};
+use super::transfer::{BinOp, Mem, NO_REG, Op, Segment, Src, View};
 use super::{FlowMeter, Observe, Solution, Stop};
 use crate::cfg::{
     CallRef, CfgBudget, CfgError, FaultSite, Flow, RelocationIndex, WorkKind, search_work,
@@ -673,7 +673,7 @@ fn load_of(op: &Op) -> Option<(Gpr, i32)> {
                     scale: _,
                     size: 4,
                     bit: NO_REG,
-                    segment: false,
+                    segment: Segment::Flat,
                     prefixed: _,
                     disp,
                 }),

@@ -8,7 +8,7 @@ use super::super::hypotheses::HypothesisSet;
 use super::super::sample;
 use super::super::solve::xorshift;
 use super::super::state::{MAX_KEYS, SPENT, State};
-use super::super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Ranks, Src, View};
+use super::super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Ranks, Segment, Src, View};
 use super::lattice::{KEYS, layouts, summaries};
 use super::reference;
 use crate::locate::Exhaustion;
@@ -122,7 +122,7 @@ fn mem(base: u8, disp: i32, size: u8) -> Mem {
         scale: 1,
         size,
         bit: NO_REG,
-        segment: false,
+        segment: Segment::Flat,
         prefixed: false,
         disp: disp as u32,
     }
@@ -139,6 +139,20 @@ pub(super) fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usiz
     };
     let size = [4, 4, 4, 2, 1, 8, 10, 0][below(random, 8) as usize];
     let place = mem(base, target(random, keys).wrapping_sub(at), size);
+    // Sometimes in the block of the thread, mostly at a known offset, or through `gs:`.
+    let place = match below(random, 12) {
+        0 => Mem {
+            base: [NO_REG, NO_REG, EBX, EAX][below(random, 4) as usize],
+            segment: Segment::Fs,
+            disp: [0, 4, 0x2c, 0x2e, 0x2f, 0xffc, 0xfff, 0x1000][below(random, 8) as usize],
+            ..place
+        },
+        1 => Mem {
+            segment: Segment::Gs,
+            ..place
+        },
+        _ => place,
+    };
     let src = if below(random, 3) == 0 {
         Src::Imm(below(random, 9) as u32)
     } else {

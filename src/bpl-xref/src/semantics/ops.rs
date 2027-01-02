@@ -104,10 +104,17 @@ impl View {
     }
 }
 
+/// The segment of a memory operand. The others are flat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Segment {
+    Flat,
+    Fs,
+    Gs,
+}
+
 /// A memory operand. `size` is the number of bytes, zero when the extent is
 /// not fixed. `bit` is the register that moves the access away from the
 /// address, above or below it, by a signed bit offset ([`bit_offset`]).
-/// `segment` is an `fs:` or `gs:` access, which never addresses the stack.
 /// `prefixed` when a prefix names the segment, whichever it is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Mem {
@@ -116,7 +123,7 @@ pub(crate) struct Mem {
     pub scale: u8,
     pub size: u8,
     pub bit: u8,
-    pub segment: bool,
+    pub segment: Segment,
     pub prefixed: bool,
     pub disp: u32,
 }
@@ -128,7 +135,7 @@ impl Mem {
         scale: 1,
         size: 0,
         bit: NO_REG,
-        segment: false,
+        segment: Segment::Flat,
         prefixed: false,
         disp: 0,
     };
@@ -141,7 +148,7 @@ impl Mem {
             scale: 1,
             size,
             bit: NO_REG,
-            segment: false,
+            segment: Segment::Flat,
             prefixed: false,
             disp: disp as u32,
         }
@@ -358,9 +365,9 @@ fn view(register: Register) -> Option<View> {
     Some(View { reg, part })
 }
 
-/// The memory operand of a 32-bit address, `Mem::UNKNOWN` for an address the
-/// operation cannot follow (16-bit addressing, a register outside the
-/// general ones).
+/// The memory operand of a 32-bit address, `Mem::UNKNOWN` in its segment for
+/// an address the operation cannot follow (16-bit addressing, a register
+/// outside the general ones).
 #[allow(clippy::too_many_arguments)]
 fn mem_of(
     segment: Register,
@@ -372,6 +379,11 @@ fn mem_of(
     address_size: CodeSize,
     repeated: bool,
 ) -> Mem {
+    let segment = match segment {
+        Register::FS => Segment::Fs,
+        Register::GS => Segment::Gs,
+        _ => Segment::Flat,
+    };
     let part = |register: Register| match register {
         Register::None => Some(NO_REG),
         register if register.size() == 4 => gpr(register),
@@ -379,7 +391,10 @@ fn mem_of(
     };
     let (Some(base), Some(index), CodeSize::Code32) = (part(base), part(index), address_size)
     else {
-        return Mem::UNKNOWN;
+        return Mem {
+            segment,
+            ..Mem::UNKNOWN
+        };
     };
     Mem {
         base,
@@ -391,7 +406,7 @@ fn mem_of(
             size as u8
         },
         bit: NO_REG,
-        segment: matches!(segment, Register::FS | Register::GS),
+        segment,
         prefixed: false,
         disp,
     }

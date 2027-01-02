@@ -19,7 +19,7 @@ use crate::dataflow::domain::{Arena, EAX, EBP, EDX, ESP, Kind, Part};
 use crate::dataflow::hypotheses::HypothesisSet;
 use crate::dataflow::solve::{Meter, Program, STEP_WORK};
 use crate::dataflow::state::{State, spend};
-use crate::dataflow::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Src};
+use crate::dataflow::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Segment, Src};
 use crate::dataflow::{FaultSite, FlowMeter, Solution, Stop, Value};
 use crate::locate::Exhaustion;
 use crate::{Budget, Va};
@@ -574,7 +574,7 @@ fn address(mem: &Mem) -> Address {
         index: NO_REG,
         size: 4,
         bit: NO_REG,
-        segment: false,
+        segment: Segment::Flat,
         disp,
         ..
     } = *mem
