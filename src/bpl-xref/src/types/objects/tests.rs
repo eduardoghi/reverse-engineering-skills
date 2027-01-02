@@ -3,13 +3,15 @@
 use super::super::{Class, ConflictSide, Level, Missing};
 use super::*;
 use crate::Limits;
-use crate::cfg::{CfgResource, UnresolvedReason};
+use crate::cfg::{CfgResource, UnresolvedReason, search_work};
 use crate::class_images::{BASE, Class as ClassParts, Method, Package, Vmt};
 use crate::dataflow::{Arguments, Unfollowed};
 use crate::dataflow::{Definitions, DegradeCause, Hypothesis, HypothesisSet};
 use crate::images::ImageSet;
 use crate::locate::Exhaustion;
 use crate::program::Supposition;
+use crate::rtti::section_work;
+use crate::symbols::{Relocations, TableState};
 use crate::values::{NotAnalyzed, Refusal};
 use crate::{PeView, test_alloc};
 
@@ -135,7 +137,9 @@ fn with_reader<R>(files: &[Vec<u8>], check: impl FnOnce(Ready<'_, '_, '_>) -> R)
     let world = ClassWorld::build(&set, &mut budget).unwrap();
     let methods = MethodWorld::build(&world, &mut budget).unwrap();
     check(Ready {
-        objects: ObjectReader::new(&world, &methods, &mut budget).unwrap(),
+        objects: ObjectReader::new(&world, &methods, &mut budget)
+            .unwrap()
+            .with_variables(true),
         classes: &world,
     })
 }
@@ -207,6 +211,7 @@ impl Ready<'_, '_, '_> {
                     Alt::Instance { class, exact } => ("", class, exact),
                     Alt::Meta { class, exact } => ("class ", class, exact),
                     Alt::Interface(_) => return "interface".to_owned(),
+                    Alt::Variable(class) => ("variable ", class, false),
                 };
                 let name = match class {
                     Class::Known(class) => &self.classes.entry(class).name,
@@ -325,7 +330,8 @@ fn a_cell_gives_a_class_only_where_the_program_does_not_write() {
         assert_eq!(shown(made.one.cell), "class =TOne");
         assert_eq!(shown(given), "class =TThere +given-modules");
         assert_eq!(shown(far), "class =@Unit@TFar@ +declared-types");
-        for at in [variable, other, BASE + 0x80_0000] {
+        assert_eq!(shown(other), "ImportedVariable");
+        for at in [variable, BASE + 0x80_0000] {
             assert_eq!(shown(at), "Variable");
         }
         let number = Origin::Cell {
@@ -334,6 +340,135 @@ fn a_cell_gives_a_class_only_where_the_program_does_not_write() {
         };
         assert_eq!(reader.last(&[(1, number)]), "Address");
     });
+}
+
+/// A file with one call that hands the value of a variable to a method of
+/// `TOne`, and the slot of the variable.
+fn handing() -> (Vec<u8>, u32) {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    let slot = app.import("far.bpl", "@Unit@Main");
+    let method = app.method();
+    app.export("@Unit@TOne@", made.one.vmt);
+    app.export("@Unit@TOne@Show$qqrv", method);
+    app.align();
+    // mov eax, [slot]; mov eax, [eax]; call TOne.Show; ret
+    app.put(&[0xA1]);
+    app.pointer(slot);
+    app.put(&[0x8B, 0x00, 0xE8]);
+    let after = app.here() + 4;
+    app.dword(method.wrapping_sub(after));
+    app.put(&[0xC3]);
+    (app.build(), slot)
+}
+
+#[test]
+fn a_variable_holds_an_object_and_its_address_is_none() {
+    let (file, slot) = handing();
+    with_reader(&[file], |mut reader| {
+        assert_eq!(reader.last(&[(1, cell(slot))]), "Variable");
+        // Nothing is said of it by who did not ask for the calls.
+        let mut budget = Budget::default();
+        let methods = MethodWorld::build(reader.classes, &mut budget).unwrap();
+        let plain = ObjectReader::new(reader.classes, &methods, &mut budget).unwrap();
+        let mut plain = Ready {
+            objects: plain,
+            classes: reader.classes,
+        };
+        let object = [(1, cell(slot)), (2, load(from(&[1]), 0))];
+        assert_eq!(plain.last(&object[..1]), "ImportedVariable");
+        assert_eq!(plain.last(&object), "ImportedVariable");
+        let mut read = |disp| reader.last(&[(1, cell(slot)), (2, load(from(&[1]), disp))]);
+        assert_eq!(read(0), "TOne | nil without variable-type +declared-types");
+        assert_eq!(read(4), "Variable");
+    });
+}
+
+/// The calls that use a variable are found by the relocations. When those are
+/// not all read, one that denies the class may be missing. No command gets here
+/// with such a file, since there the address of the slot is only a number.
+#[test]
+fn a_damaged_relocation_table_gives_a_variable_no_class() {
+    let (mut file, slot) = handing();
+    let object = [(1, cell(slot)), (2, load(from(&[1]), 0))];
+    let last = |file: &[u8]| with_reader(&[file.to_vec()], |mut reader| reader.last(&object));
+    let whole = last(&file);
+    assert_eq!(whole, "TOne | nil without variable-type +declared-types");
+    // The size of the base relocation directory, with half a block header more.
+    let read = |file: &[u8], at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    let size = read(&file, 0x3c) as usize + 24 + 96 + 5 * 8 + 4;
+    let more = read(&file, size) + 4;
+    file[size..size + 4].copy_from_slice(&more.to_le_bytes());
+    let mut budget = Budget::default();
+    let view = PeView::parse(&file, &mut budget).unwrap();
+    let mut seen = 0;
+    let status = Relocations::scan_highlow(&view, &mut budget, |_, _| {
+        seen += 1;
+        Ok(())
+    });
+    assert_eq!(status.unwrap().state(), TableState::Partial);
+    assert!(seen > 0);
+    assert_eq!(last(&file), "ImportedVariable");
+}
+
+/// Every address of the image is paid for as it is read, and the search of its
+/// slot only when it is among the slots.
+#[test]
+fn a_variable_pays_for_the_addresses_that_are_read() {
+    const COUNT: u64 = 500;
+    let read = |target: Option<usize>| {
+        let mut app = Package::new("app.bpl");
+        let made = classes(&mut app);
+        let first = app.import("far.bpl", "@Unit@Main");
+        let last = app.import("far.bpl", "@Unit@Other");
+        // The second one is in a name between the two slots.
+        let targets = [made.one.vmt, last - 4];
+        for _ in 0..COUNT {
+            match target {
+                Some(at) => app.pointer(targets[at]),
+                None => app.dword(0),
+            };
+        }
+        let file = app.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&file, &mut budget).unwrap();
+        let section = section_work(&view);
+        let before = budget.used().work;
+        Relocations::scan_highlow(&view, &mut budget, |_, _| Ok(())).unwrap();
+        let scan = budget.used().work - before;
+        let work = with_reader(std::slice::from_ref(&file), |reader| {
+            let mut budget = Budget::default();
+            let trace = list(FUNCTION, &[from(&[1])], &[(1, cell(first))]);
+            let mut objects = reader.objects;
+            objects.read(0, &trace, &mut budget).unwrap();
+            budget.used().work
+        });
+        (work - scan, section)
+    };
+    let [(none, section), (outside, _), (among, _)] = [None, Some(0), Some(1)].map(read);
+    assert_eq!(outside, none + COUNT * section);
+    let search = 2 * section + 2 * search_work(2);
+    assert_eq!(among, outside + COUNT * search);
+}
+
+#[test]
+fn a_variable_costs_nothing_when_the_calls_are_not_read() {
+    let mut app = Package::new("app.bpl");
+    let slot = app.import("far.bpl", "@Unit@Main");
+    let work = [false, true].map(|wanted| {
+        with_reader(&[app.clone().build()], |reader| {
+            let cell = ImageVa {
+                image: 0,
+                va: Va(slot.into()),
+            };
+            let objects = reader.objects.with_variables(wanted);
+            let mut budget = Budget::default();
+            assert_eq!(objects.variables.get(cell, &mut budget).unwrap(), None);
+            budget.used().work
+        })
+    });
+    assert_eq!(work[0], 0);
+    assert!(work[1] > 0);
 }
 
 #[test]

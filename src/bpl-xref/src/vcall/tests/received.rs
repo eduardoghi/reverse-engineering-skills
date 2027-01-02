@@ -426,6 +426,140 @@ fn a_list_that_may_lack_a_caller_gives_candidates() {
     assert_eq!(refused.rows, made.rows());
 }
 
+/// What `calls` writes of the function at `start`.
+fn calls(file: &[u8], start: u32) -> String {
+    let mut budget = Budget::default();
+    let image = PeView::parse(file, &mut budget).unwrap();
+    let mut out = Vec::new();
+    let args = [format!("{start:x}")];
+    crate::calls::run_calls(&mut out, &image, &args, Default::default(), &mut budget).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// An answer that may lack a caller says what follows from it, and counts only
+/// the branches that a flow confirms.
+#[test]
+fn a_list_that_may_lack_a_caller_says_that_the_target_may_be_missing() {
+    let may = ", and if another caller passes another class the target may not be in the list";
+    for confirmed in [1, 2] {
+        for open in [false, true] {
+            let mut made = Passing::new();
+            let (start, site) = made.unnamed(&BODY);
+            // The branch is the last instruction before the `ret`.
+            made.passes(made.app.leaf, start);
+            let first = made.app.package.here() - 6;
+            if confirmed == 2 {
+                made.passes(made.app.leaf, start);
+            }
+            if open {
+                made.unnamed(&[Call(start), RET]);
+            }
+            let missing = &["every-caller"][..usize::from(open)];
+            assert_eq!(made.answer(site).missing, missing);
+            let file = made.app.package.build();
+            // The branches that `calls` lists, with the unconfirmed ones apart.
+            let listed = calls(&file, start);
+            assert_eq!(listed.matches("    call 0x").count(), confirmed);
+            assert_eq!(listed.matches("    call? 0x").count(), usize::from(open));
+            let at = format!("at 0x{first:08x}");
+            assert!(
+                listed.contains(&format!("    call 0x{first:08x}\n")),
+                "{listed}"
+            );
+            let line = match (confirmed, open) {
+                (1, false) => format!(", by the only branch to it that was found, {at}"),
+                (_, false) => format!(", by the 2 branches to it that were found, the first {at}"),
+                (1, true) => format!(", by the only confirmed branch to it, {at}{may}"),
+                (_, true) => format!(", by the 2 confirmed branches to it, the first {at}{may}"),
+            };
+            let text = written(&file, &[site], false);
+            assert!(text.contains(&format!("{line}\n")), "{line} in {text}");
+            assert_eq!(text.contains("may not be in the list"), open, "{text}");
+            let json = written(&file, &[site], true);
+            assert!(json.contains(&format!("{line}\"")), "{line} in {json}");
+        }
+    }
+}
+
+/// Only the register whose callers may lack one says so. The other line has
+/// the same branch, and what every caller passes there is known.
+#[test]
+fn each_register_says_whether_a_caller_may_be_missing() {
+    let mut made = Passing::new();
+    // test ecx, ecx; je over mov eax, edx
+    let either = Bytes(&[0x85, 0xc9, 0x74, 2, 0x8b, 0xc2]);
+    let (start, site) = made.unnamed(&[either, TABLE, BY_EDX, RET]);
+    let [load, of, cast, ..] = cast_to(made.app.leaf.cell, made.cast);
+    // push ebx; mov ebx, edx, and mov edx, ebx after the cast
+    let keep = Bytes(&[0x53, 0x8b, 0xda]);
+    let hand = Bytes(&[0x8b, 0xd3]);
+    let (middle, _) = made.unnamed(&[keep, load, of, cast, hand, Call(start), LEAVE]);
+    // mov edx, eax
+    let object = Bytes(&[0x8b, 0xd0]);
+    let pieces = [load, of, cast, object, Call(middle), RET];
+    made.app.function(&pieces);
+    let ask = |made: &Passing| {
+        let text = written(&made.app.package.build(), &[site], false);
+        let count = |words| text.matches(words).count();
+        [
+            count("by the only branch to it that was found"),
+            count("by the only confirmed branch to it"),
+            count("may not be in the list"),
+        ]
+    };
+    assert_eq!(ask(&made), [2, 0, 0]);
+    made.unnamed(&[Call(middle), RET]);
+    assert_eq!(made.answer(site).missing, ["every-caller"]);
+    assert_eq!(ask(&made), [1, 1, 1]);
+}
+
+/// The places that the answer does not name may be the callers.
+#[test]
+fn a_missing_caller_is_told_when_the_callers_are_not_named() {
+    let mut made = Passing::new();
+    let create = made.app.package.method();
+    made.app.package.export("@App@TOther@$bctr$qqrv", create);
+    for (times, skipped) in [(3, false), (4, false), (4, true)] {
+        // The constructor keeps the object. Each call is xor edx, edx; call create
+        let calls = (0..times).flat_map(|_| [Bytes(&[0x33, 0xd2]), Call(create)]);
+        // test ecx, ecx; je over the constructors, which leaves what was received
+        let either = skipped.then_some(Bytes(&[0x85, 0xc9, 0x74, 28]));
+        let pieces: Vec<_> = either.into_iter().chain(calls).chain(BODY).collect();
+        let (start, site) = made.unnamed(&pieces);
+        made.passes(made.app.leaf, start);
+        made.unnamed(&[Call(start), RET]);
+        let missing = made.answer(site).missing;
+        assert_eq!(missing, ["every-caller"], "{times} {skipped}");
+        let text = written(&made.app.package.build(), &[site], false);
+        let place = match (times, skipped) {
+            (3, _) | (_, true) => ", by the only confirmed branch to it, at 0x",
+            _ => "      the type comes from other places too, and if another caller",
+        };
+        assert!(text.contains(place), "{text}");
+        let more = text.contains("the type comes from other places too");
+        assert_eq!(more, times == 4, "{text}");
+        assert_eq!(text.matches("may not be in the list").count(), 1, "{text}");
+    }
+}
+
+/// The caller that may be missing can be one of a function that only hands on
+/// what it received.
+#[test]
+fn a_caller_that_hands_on_what_it_received_may_lack_one_too() {
+    let mut made = Passing::new();
+    let (start, site) = made.unnamed(&BODY);
+    let (middle, _) = made.unnamed(&[Call(start), RET]);
+    made.passes(made.app.leaf, middle);
+    made.unnamed(&[Call(middle), RET]);
+    assert_eq!(made.answer(site).missing, ["every-caller"]);
+    let text = written(&made.app.package.build(), &[site], false);
+    let line = format!(
+        ", by the only confirmed branch to it, at 0x{middle:08x}, and if another caller passes \
+         another class the target may not be in the list\n"
+    );
+    assert!(text.contains(&line), "{line} in {text}");
+}
+
 /// EDX and ECX are parameters too. `loop` takes one from ECX as it jumps.
 #[test]
 fn each_register_of_a_parameter_is_asked() {
@@ -466,7 +600,7 @@ fn each_register_of_a_parameter_is_asked() {
 
 /// Whether the answer `cut` by a quota in the callers is the `first` one, with
 /// what says so. It is the `whole` one otherwise.
-fn is_first(
+pub(super) fn is_first(
     cut: &(String, Option<Exhaustion>),
     whole: &(String, Option<Exhaustion>),
     first: &(String, Option<Exhaustion>),
@@ -480,7 +614,7 @@ fn is_first(
     let said = if json {
         vec![(format!("\"quota\": \"{quota}\""), "\"quota\": null")]
     } else {
-        let line = "    the callers of the function were not read\n";
+        let line = "    what could narrow the class was not all read\n";
         vec![(line.to_owned(), ""), (format!("; quota {quota}"), "")]
     };
     let mut text = cut.0.clone();
@@ -841,19 +975,23 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [43_396, 108_080]);
+    assert_eq!(spent, [43_396, 109_242]);
 }
 
 /// The words that count the branches are paid for by the most that they take.
 #[test]
 fn the_text_of_the_branches_is_never_longer_than_what_it_costs() {
-    for branches in [1, u32::MAX] {
-        let mut budget = Budget::default();
-        let text = trace::by_callers(branches, Va(u64::MAX), &mut budget).unwrap();
-        assert!(text.len() as u64 <= budget.used().work, "{text}");
-        let limits = budget.limits();
-        let work = budget.used().work - 1;
-        let mut less = Budget::new(crate::Limits { work, ..limits });
-        assert!(trace::by_callers(branches, Va(u64::MAX), &mut less).is_err());
+    use trace::Others;
+    let first = Va(u64::MAX);
+    for others in [Others::No, Others::Callers, Others::WithVariable] {
+        for branches in [1, u32::MAX] {
+            let mut budget = Budget::default();
+            let text = trace::by_callers(branches, first, others, &mut budget).unwrap();
+            assert!(text.len() as u64 <= budget.used().work, "{text}");
+            let limits = budget.limits();
+            let work = budget.used().work - 1;
+            let mut less = Budget::new(crate::Limits { work, ..limits });
+            assert!(trace::by_callers(branches, first, others, &mut less).is_err());
+        }
     }
 }

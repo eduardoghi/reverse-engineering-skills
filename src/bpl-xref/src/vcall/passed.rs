@@ -22,7 +22,7 @@ use crate::dataflow::Gpr;
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
 use crate::types::{
-    Basis, Handed, Missing, ObjectReader, Passed, Type, TypeAnswer, TypeEvidence, Unknown,
+    Basis, Handed, Missing, ObjectReader, Passed, Through, Type, TypeAnswer, TypeEvidence, Unknown,
 };
 use crate::values::{DefinitionQuery, Point, Refusal, TraceReader, Traced};
 use crate::{Budget, Result, Va};
@@ -38,7 +38,7 @@ const SEEN_ENTRY: u64 = 2 * size_of::<((Va, Param), u32)>() as u64;
 const UNDECLARED: TypeAnswer = TypeAnswer::unknown(Unknown::NoSignature);
 
 /// What one function receives in one register.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Pair {
     function: Va,
     param: Param,
@@ -48,6 +48,8 @@ struct Pair {
     stopped: Option<Exhaustion>,
     branches: u32,
     first: Option<Va>,
+    /// The variables that part of what was read comes from.
+    through: Option<Through>,
     /// Whether its callers were asked for.
     asked: bool,
 }
@@ -95,6 +97,7 @@ impl Search {
             stopped: None,
             branches: 0,
             first: None,
+            through: None,
             asked: false,
         };
         budget.push(&mut self.pairs, pair)?;
@@ -148,17 +151,17 @@ impl Search {
 
     /// Counts what the caller of `edge` has in the register.
     fn read(&mut self, edge: &Edge, passes: &Passes, budget: &mut Budget) -> Result<()> {
-        let found = match passes {
-            Passes::Type(found) => *found,
-            Passes::Handed(Handed { found, entries }) => {
+        let (found, through) = match passes {
+            Passes::Type(found, through) => (*found, *through),
+            Passes::Handed(Handed { found, entries }, through) => {
                 for param in entries.iter().filter_map(|&reg| Param::of(reg)) {
                     let upper = self.pair(edge.query.function, param, budget)?;
                     let lower = edge.pair;
                     budget.push(&mut self.hands, Hand { upper, lower })?;
                 }
-                *found
+                (*found, *through)
             }
-            Passes::Unknown => UNDECLARED,
+            Passes::Unknown => (UNDECLARED, None),
             Passes::Stopped(cause) => {
                 let stopped = &mut self.pairs[edge.pair as usize].stopped;
                 stopped.get_or_insert(*cause);
@@ -167,6 +170,7 @@ impl Search {
         };
         let pair = &mut self.pairs[edge.pair as usize];
         pair.found = pair.found.join(found);
+        pair.through = Through::join(pair.through, through);
         Ok(())
     }
 
@@ -180,11 +184,16 @@ impl Search {
             budget.work(4 * self.hands.len() as u64 + 1)?;
             for at in (0..self.hands.len()).rev() {
                 let Hand { upper, lower } = self.hands[at];
-                let Pair { found, stopped, .. } = self.pairs[upper as usize];
+                let from = self.pairs[upper as usize];
                 let pair = &mut self.pairs[lower as usize];
-                let joined = (pair.found.join(found), pair.stopped.or(stopped));
-                changed |= joined != (pair.found, pair.stopped);
-                (pair.found, pair.stopped) = joined;
+                let joined = Pair {
+                    found: pair.found.join(from.found),
+                    stopped: pair.stopped.or(from.stopped),
+                    through: Through::join(pair.through, from.through),
+                    ..*pair
+                };
+                changed |= joined != *pair;
+                *pair = joined;
             }
             if !changed {
                 return Ok(());
@@ -268,6 +277,7 @@ pub(super) fn read(
             answer,
             branches: pair.branches,
             first: pair.first,
+            through: pair.through,
         };
         let budget = analysis.budget();
         objects.keep_passed(code(pair.function), pair.param.reg(), passed, budget)?;
@@ -277,8 +287,9 @@ pub(super) fn read(
 
 /// What a caller has in a register right before its branch.
 enum Passes {
-    Type(TypeAnswer),
-    Handed(Handed),
+    /// With the variables that it comes from.
+    Type(TypeAnswer, Option<Through>),
+    Handed(Handed, Option<Through>),
     Unknown,
     Stopped(Exhaustion),
 }
@@ -312,19 +323,25 @@ impl TraceReader for PassReader<'_, '_, '_, '_> {
         let objects = self.objects.read(0, trace, budget)?;
         for (at, (&query, asked)) in traced.queries.iter().zip(trace.asked()).enumerate() {
             let answer = objects.get(at);
+            let from = query.function;
             let passes = match (answer.evidence(), asked) {
-                (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, _) => {
-                    Passes::Type(*answer)
-                }
                 (TypeEvidence::Incomplete(cause), _) => Passes::Stopped(cause),
-                (_, Ok(asked)) => match objects.handed(trace, asked, budget)? {
-                    Some(handed) => Passes::Handed(handed),
-                    None => Passes::Unknown,
-                },
                 // No branch gets here. It is an instruction of the exact flow that has the caller,
                 // and every block of a flow is on a path from its start, so the point has
                 // definitions. A list with a refusal would say as little as no list at all.
                 (_, Err(_)) => Passes::Unknown,
+                (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, Ok(asked)) => {
+                    let through = objects.through(trace, from, asked, answer, budget)?;
+                    Passes::Type(*answer, through)
+                }
+                (_, Ok(asked)) => match objects.handed(trace, asked, budget)? {
+                    Some(handed) => {
+                        let found = &handed.found;
+                        let through = objects.through(trace, from, asked, found, budget)?;
+                        Passes::Handed(handed, through)
+                    }
+                    None => Passes::Unknown,
+                },
             };
             budget.push(&mut self.found, (query, passes))?;
         }
@@ -421,10 +438,19 @@ pub(super) enum Needs {
     /// What the callers pass in these registers, in none of them when that is
     /// not all.
     Callers(Params),
-    /// Nothing, since the callers were read for another value.
+    /// Nothing, since the callers were read for another value or the calls
+    /// that use a variable say it.
     Nothing,
+    /// The calls that use the variable of this cell are not of one class, so
+    /// nothing gives it one.
+    Divided(ImageVa),
     /// A quota left it unread.
     Stopped(Exhaustion),
+}
+
+impl Needs {
+    /// Of a value that nothing can give a type.
+    pub const NONE: Self = Needs::Callers(Params([false; Param::ALL.len()]));
 }
 
 /// Reads what values need.
@@ -446,9 +472,7 @@ impl TraceReader for NeedReader<'_, '_, '_, '_> {
             Err(refusal) => {
                 let found = match refusal {
                     Refusal::Incomplete(cause) => Needs::Stopped(cause),
-                    Refusal::Degraded(_) | Refusal::NotAnalyzed(_) => {
-                        Needs::Callers(Params::default())
-                    }
+                    Refusal::Degraded(_) | Refusal::NotAnalyzed(_) => Needs::NONE,
                 };
                 let each = traced.queries.iter().map(|_| found);
                 self.found.extend(each);
@@ -463,11 +487,14 @@ impl TraceReader for NeedReader<'_, '_, '_, '_> {
                     params.0[param as usize] = true;
                 }
             }
-            self.found.push(match objects.get(at).evidence() {
-                TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. } => Needs::Nothing,
-                TypeEvidence::Incomplete(cause) => Needs::Stopped(cause),
-                _ => Needs::Callers(params),
-            });
+            let divided = objects.divided(trace, at, budget)?;
+            self.found
+                .push(match (objects.get(at).evidence(), divided) {
+                    (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, _) => Needs::Nothing,
+                    (TypeEvidence::Incomplete(cause), _) => Needs::Stopped(cause),
+                    (_, Some(cell)) => Needs::Divided(cell),
+                    (_, None) => Needs::Callers(params),
+                });
         }
         Ok(())
     }

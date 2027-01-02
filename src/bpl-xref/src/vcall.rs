@@ -44,10 +44,11 @@
 //! to answer is `incomplete`, and which ones they are does not depend on the
 //! order or the repetition either.
 //!
-//! The callers of a function ([`passed`]) can only narrow the answer of a call
-//! in it, so they are read when every site has its answer and its text is paid
-//! for ([`second`]). A quota that ends there leaves the first answer as it is,
-//! and the answer names the quota.
+//! The callers of a function ([`passed`]) and the calls that use a variable
+//! ([`crate::types::Variable`]) can only narrow the answer of a call, so they
+//! are read when every site has its answer and its text is paid for
+//! ([`second`]). A quota that ends there leaves the first answer as it is, and
+//! the answer names the quota.
 
 use std::io::{self, Write};
 
@@ -71,6 +72,7 @@ mod tests;
 mod trace;
 mod write;
 
+use flows::Open;
 use lists::{List, Lists};
 use trace::second::{self, Outcome, Second};
 use trace::{Facts, Form, Trace, Typing};
@@ -259,7 +261,7 @@ enum Missing {
 }
 
 impl Missing {
-    const ALL: [Missing; 13] = [
+    const ALL: [Missing; 14] = [
         Missing::ObjectType,
         Missing::ClassValue,
         Missing::BaseDefinition,
@@ -273,6 +275,7 @@ impl Missing {
         Missing::Type(types::Missing::NotHelper),
         Missing::Type(types::Missing::ParameterHome),
         Missing::Type(types::Missing::EveryCaller),
+        Missing::Type(types::Missing::VariableType),
     ];
 
     fn bit(self) -> u16 {
@@ -313,6 +316,10 @@ impl Lacks {
         }
     }
 
+    fn has(self, one: Missing) -> bool {
+        self.others & one.bit() != 0
+    }
+
     fn with_type(self, missing: MissingSet) -> Self {
         missing.iter().map(Missing::Type).fold(self, Self::with)
     }
@@ -341,7 +348,7 @@ pub struct VcallReport {
     pub functions: u64,
     /// The sites without an answer.
     pub incomplete: Cut,
-    /// Those with one that the callers of the function could have narrowed.
+    /// Those with one that what was left unread could have narrowed.
     pub unread: Cut,
 }
 
@@ -563,7 +570,9 @@ struct Place<'t, 's, 'a> {
     traced: &'t Trace,
     lists: &'t Lists<'s, 'a>,
     at: usize,
-    /// The quota that left the callers of the function unread.
+    /// What the second trace says besides, one step more.
+    told: Option<&'t str>,
+    /// The quota that left what may narrow the answer unread.
     unread: Option<Exhaustion>,
 }
 
@@ -571,7 +580,7 @@ struct Place<'t, 's, 'a> {
 struct Solved<'s, 'a> {
     traced: Trace,
     lists: Lists<'s, 'a>,
-    /// Those that the callers of the function narrowed, with their lists.
+    /// Those that what was read later narrowed, with their lists.
     second: Option<(Second, Lists<'s, 'a>)>,
 }
 
@@ -582,23 +591,29 @@ impl<'s, 'a> Solved<'s, 'a> {
             traced: &self.traced,
             lists: &self.lists,
             at,
+            told: None,
             unread: None,
         };
         let (Some((second, lists)), Some(facts)) = (&self.second, self.traced.sites[at].1.facts)
         else {
             return first;
         };
-        if !facts.undeclared || first.stopped().is_some() {
+        if facts.open.is_none() || first.stopped().is_some() {
             return first;
         }
         let unread = match second.outcome(at) {
             (_, Outcome::Waiting | Outcome::Same) => None,
+            (_, Outcome::Told(step)) => {
+                let told = Some(second.trace.text(step));
+                return Place { told, ..first };
+            }
             (_, Outcome::Unread(cause)) => Some(cause),
             (here, Outcome::Better) => {
                 let better = Place {
                     traced: &second.trace,
                     lists,
                     at: here,
+                    told: None,
                     unread: None,
                 };
                 match better.stopped() {
@@ -708,13 +723,16 @@ fn solve<T>(
     )?;
     let mut again = None;
     let second = match methods.as_ref() {
-        Some(methods) if second::is_wanted(&traced, options) => {
+        Some(methods) if second::is_wanted(&traced) => {
             let stop = traced.stop.or(lists.stop());
             // Those of the first answers are still in use by their lists.
             let objects = match stop {
                 Some(cause) => Err(cause),
                 None => match ObjectReader::new(&classes, methods, analysis.budget()) {
-                    Ok(objects) => Ok(again.insert(objects)),
+                    Ok(objects) => {
+                        let wanted = second::may_read(Open::Variable, options);
+                        Ok(again.insert(objects.with_variables(wanted)))
+                    }
                     Err(error) => Err(quota(error)?),
                 },
             };

@@ -27,7 +27,9 @@ pub use answer::{
     Basis, ConflictSide, Level, Missing, MissingSet, Proof, TypeAnswer, TypeEvidence, Unknown,
 };
 pub use entry::{Declaration, Entry, EntryReader, FirstParameter};
-pub use objects::{Handed, ObjectReader, Objects, Passed, Source, Sources};
+pub use objects::{
+    Handed, ObjectReader, Objects, Passed, Source, Sources, Through, Uses, Variable,
+};
 pub use symbols::{ClassSymbol, SymbolId, Symbols};
 
 /// Most alternatives of a type.
@@ -56,6 +58,9 @@ pub enum Alt {
     },
     /// A pointer to an interface, `None` for one that is not known.
     Interface(Option<InterfaceKey>),
+    /// The address of a variable with an object of the class or of one below
+    /// it. Only what is read from there is an object.
+    Variable(Class),
 }
 
 impl Alt {

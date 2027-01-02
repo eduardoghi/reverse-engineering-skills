@@ -12,8 +12,9 @@
 
 use std::ops::Range;
 
-use super::flows::{FlowReader, Flows, Left, Register as Held, Rests, Typed};
+use super::flows::{FlowReader, Flows, Left, Open, Register as Held, Rests, Typed};
 use super::lists::Tables;
+use super::write::last_name;
 use super::{Assumptions, Lacks, Missing, VcallOptions, analysis_quota, unless_spent};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::Param;
@@ -25,8 +26,10 @@ use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet
 use crate::events::safe_budgeted;
 use crate::images::ImageVa;
 use crate::locate::{Coverage, Exhaustion};
+use crate::symbols::ImportTarget;
 use crate::types::{
-    Alt, Class, Declaration, ObjectReader, Passed, Source, Sources, Type, may_reach_through_nil,
+    Alt, Class, Declaration, ObjectReader, Passed, Source, Sources, Through, Type, Uses, Variable,
+    may_reach_through_nil,
 };
 use crate::values::{DefEvidence, DefinitionQuery, NotAnalyzed, Point};
 use crate::x86::{
@@ -134,9 +137,8 @@ pub(super) struct Facts {
     pub steps: (u32, u32),
     /// The quota that ended the work for the call.
     pub stopped: Option<Exhaustion>,
-    /// Whether only the callers of the function may say the class of the
-    /// object.
-    pub undeclared: bool,
+    /// What may still say the class of the object, when the options let it.
+    pub open: Option<Open>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -713,15 +715,15 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             ..Facts::unknown(one.call.offset)
         };
         let reg = one.call.base;
-        let (found, rests, typed, left, undeclared) = match base {
+        let (found, rests, typed, left, open) = match base {
             Held::Stopped(cause) => return Ok(facts.stop(cause)),
             Held::Defined {
                 definitions,
                 rests,
                 typed,
                 left,
-                undeclared,
-            } => (definitions, rests, typed, flows.left(left), undeclared),
+                open,
+            } => (definitions, rests, typed, flows.left(left), open),
             Held::Unproven(evidence) => {
                 facts.lacks = facts.lacks.with(Missing::ExactFlow);
                 if let Some(step) = unproven(one.function, evidence) {
@@ -834,7 +836,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             [first, others @ ..] if others.iter().all(|way| way.form == first.form) => first.form,
             _ => Form::Mixed,
         };
-        facts.undeclared = undeclared && matches!(facts.form, Form::Object | Form::ClassReference);
+        let of_object = matches!(facts.form, Form::Object | Form::ClassReference);
+        facts.open = open.filter(|&open| of_object && second::may_read(open, self.options));
         match typed.filter(|typed| self.accept_type(&mut facts, typed, &ways)) {
             Some(Typed { missing: None, .. }) => facts.typing = Typing::Proven,
             Some(Typed {
@@ -958,9 +961,11 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         facts: &mut Facts,
     ) -> Result<Result<(), Exhaustion>, AnalysisError> {
         let typed = way.typed.filter(|_| facts.typing != Typing::Unknown);
+        let sources = typed.map(|(_, sources)| sources);
         let origins = Origins {
-            sources: typed.map(|(_, sources)| sources),
+            sources,
             said,
+            others: sources.map_or(Others::No, |sources| said.others(sources)),
         };
         let mut texts = Vec::with_capacity(4);
         let mut origin = Assumptions::NONE;
@@ -999,16 +1004,35 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 object.read.sites()
             }
         };
-        for &(site, _) in origins.sources.map_or(&[][..], |sources| &sources.found) {
+        for &(site, source) in origins.sources.map_or(&[][..], |sources| &sources.found) {
             let (DefSite::Entry(reg) | DefSite::HandlerEntry(_, reg) | DefSite::Operation(_, reg)) =
                 site;
             if !told.contains(&site) {
                 let text = self.definition(analysis, reg, site)?;
                 texts.push(text + &self.source(analysis, &origins, site)?);
             }
+            let budget = analysis.budget();
+            match (source, said.passed(site).and_then(|passed| passed.through)) {
+                (Source::Variable(cell), _) => {
+                    texts.extend(self.uses(cell, false, origins.others, budget)?);
+                }
+                (Source::Received, Some(Through { cell, others })) => {
+                    texts.extend(self.uses(cell, true, origins.others, budget)?);
+                    if others {
+                        texts.push("other variables of other modules give it a class too".into());
+                    }
+                }
+                _ => {}
+            }
         }
         if origins.sources.is_some_and(|sources| sources.more) {
-            texts.push("the type comes from other places too".to_owned());
+            let mut text = "the type comes from other places too".to_owned();
+            // One of them may be the callers.
+            let every = Missing::Type(crate::types::Missing::EveryCaller);
+            if origins.others == Others::No && facts.lacks.has(every) {
+                text.push_str(ANOTHER_CALLER);
+            }
+            texts.push(text);
         }
         let steps = self.steps(&texts, analysis.budget())?;
         let mut one = Alternative {
@@ -1093,12 +1117,15 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                     declared(record, one.name, one.others, analysis.budget())
                 });
                 let mut text = text.transpose()?.unwrap_or_default();
-                let of = |param: Param| *site == DefSite::Entry(param.reg());
-                let passed = said.passed.iter().find(|((_, param), _)| of(*param));
-                if let Some((_, passed)) = passed
+                if let Some(passed) = said.passed(*site)
                     && let Some(first) = passed.first
                 {
-                    text.push_str(&by_callers(passed.branches, first, analysis.budget())?);
+                    let others = match passed.is_open() {
+                        true => origins.others,
+                        false => Others::No,
+                    };
+                    let budget = analysis.budget();
+                    text.push_str(&by_callers(passed.branches, first, others, budget)?);
                 }
                 text
             }
@@ -1106,7 +1133,90 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             Some((_, Source::Field)) => ", a published field".to_owned(),
             Some((_, Source::Constructor)) => ", a constructor".to_owned(),
             Some((_, Source::Cast)) => ", the cast of as".to_owned(),
+            Some(&(_, Source::Variable(cell))) => {
+                let text = self.variable(cell, analysis.budget())?;
+                format!(", the address of {text}, whose type no file gives")
+            }
         })
+    }
+
+    /// The variable whose address is in `cell`.
+    fn variable(&self, cell: ImageVa, budget: &mut Budget) -> Result<String, Error> {
+        let tables = &self.classes.set().images()[cell.image];
+        budget.work(tables.cell_work())?;
+        let slot = tables.view().va_to_rva(cell.va);
+        let import = slot.and_then(|slot| tables.imports().by_slot(slot));
+        let Some((module, import)) = import else {
+            return Ok("a variable".to_owned());
+        };
+        variable(import.target, module, budget)
+    }
+
+    /// The calls that say of what class the variable of `cell` is, with its
+    /// name when `names`, and what `others` leaves open.
+    fn uses(
+        &self,
+        cell: ImageVa,
+        names: bool,
+        others: Others,
+        budget: &mut Budget,
+    ) -> Result<Option<String>, Error> {
+        let Some(objects) = &self.objects else {
+            return Ok(None);
+        };
+        let owner = |uses: &Uses, budget: &mut Budget| {
+            let name = match uses.class {
+                Class::Known(class) => safe_budgeted(&self.classes.entry(class).name, budget)?,
+                Class::External(class) => {
+                    let symbol = objects.entries().symbols().get(class).symbol;
+                    budget.work(symbol.len() as u64)?;
+                    if uses.is_class {
+                        safe_budgeted(last_name(symbol), budget)?
+                    } else {
+                        safe_budgeted(symbol, budget)?
+                    }
+                }
+            };
+            Ok::<_, Error>(match uses.is_class {
+                true => format!("methods of {name}"),
+                false => format!("routines whose names start with {name}"),
+            })
+        };
+        // The words between the names take fewer than 256 bytes.
+        budget.work(256)?;
+        let text = match objects.found_variable(cell, budget)? {
+            Variable::Unknown => return Ok(None),
+            Variable::Of(uses) => {
+                let (calls, give, them) = match uses.calls {
+                    1 => (1, "call in this file gives", ", at"),
+                    calls => (calls, "calls in this file give", ", the first at"),
+                };
+                let value = match names {
+                    true => format!("the value of {}", self.variable(cell, budget)?),
+                    false => "its value".to_owned(),
+                };
+                let caller = match others {
+                    Others::No => "",
+                    Others::Callers | Others::WithVariable => ", or another caller passes one,",
+                };
+                format!(
+                    "{calls} {give} {value} to {}{them} 0x{:08x}, and if the variable is of \
+                     another class{caller} the target may not be in the list",
+                    owner(&uses, budget)?,
+                    uses.first.0
+                )
+            }
+            Variable::Several(one, other) => format!(
+                "the calls in this file give the value of {} to {} at 0x{:08x} and to {} at \
+                 0x{:08x}, which leaves it without a type",
+                self.variable(cell, budget)?,
+                owner(&one, budget)?,
+                one.first.0,
+                owner(&other, budget)?,
+                other.first.0
+            ),
+        };
+        Ok(Some(text))
     }
 
     /// The classes whose VMTs the instructions of `definitions` load, in the
@@ -1255,20 +1365,52 @@ pub(super) fn declared(
     Ok(text)
 }
 
-/// How many branches say what a function receives, and the first of them.
-pub(super) fn by_callers(branches: u32, first: Va, budget: &mut Budget) -> Result<String, Error> {
-    // The text takes 96 bytes at most.
-    budget.work(96)?;
-    Ok(match branches {
-        1 => format!(
-            ", by the only branch to it that was found, at 0x{:08x}",
-            first.0
-        ),
-        count => format!(
-            ", by the {count} branches to it that were found, the first at 0x{:08x}",
-            first.0
-        ),
-    })
+/// What follows from a list of callers that may lack one.
+const ANOTHER_CALLER: &str =
+    ", and if another caller passes another class the target may not be in the list";
+
+/// How many branches say what a function receives, and the first of them, with
+/// what the callers not found, `others`, leave open.
+pub(super) fn by_callers(
+    branches: u32,
+    first: Va,
+    others: Others,
+    budget: &mut Budget,
+) -> Result<String, Error> {
+    // The text takes 96 bytes at most, and what follows it 80.
+    budget.work(if others == Others::Callers { 176 } else { 96 })?;
+    let first = first.0;
+    let mut text = match (branches, others) {
+        (1, Others::No) => format!(", by the only branch to it that was found, at 0x{first:08x}"),
+        (count, Others::No) => {
+            format!(", by the {count} branches to it that were found, the first at 0x{first:08x}")
+        }
+        // `calls` may show others, marked `?`.
+        (1, _) => format!(", by the only confirmed branch to it, at 0x{first:08x}"),
+        (count, _) => {
+            format!(", by the {count} confirmed branches to it, the first at 0x{first:08x}")
+        }
+    };
+    if others == Others::Callers {
+        text.push_str(ANOTHER_CALLER);
+    }
+    Ok(text)
+}
+
+/// The variable that `module` has as `target`.
+pub(super) fn variable(
+    target: ImportTarget<'_>,
+    module: &[u8],
+    budget: &mut Budget,
+) -> Result<String, Error> {
+    // The words between the names, and an ordinal, take fewer than 64 bytes.
+    budget.work(64)?;
+    let name = match target {
+        ImportTarget::Name { name, .. } => safe_budgeted(name, budget)?,
+        ImportTarget::Ordinal(ordinal) => format!("#{ordinal}"),
+    };
+    let module = safe_budgeted(module, budget)?;
+    Ok(format!("the variable {name} of {module}"))
 }
 
 /// The name of the function that `call` goes to.
@@ -1331,6 +1473,18 @@ struct Origins<'f> {
     /// `None` without a type.
     sources: Option<&'f Sources>,
     said: &'f Said<'f>,
+    others: Others,
+}
+
+/// Whether callers that were not found may pass another class, and which line
+/// says that the target may then be missing from the list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Others {
+    No,
+    /// That of the callers found.
+    Callers,
+    /// That of a variable, which says the same of its own class.
+    WithVariable,
 }
 
 /// What says the class of what a function receives.
@@ -1339,6 +1493,32 @@ struct Said<'f> {
     declaration: Option<&'f Declaration<'f>>,
     /// What its callers pass when it declares nothing.
     passed: &'f [((Va, Param), Passed)],
+}
+
+impl<'f> Said<'f> {
+    /// What the callers pass in the register of `site`, an entry.
+    fn passed(&self, site: DefSite) -> Option<&'f Passed> {
+        let of = |param: Param| site == DefSite::Entry(param.reg());
+        let found = self.passed.iter().find(|((_, param), _)| of(*param));
+        found.map(|(_, passed)| passed)
+    }
+
+    /// What the callers not found leave open in a type that `sources` give.
+    fn others(&self, sources: &Sources) -> Others {
+        let mut open = false;
+        let mut variable = false;
+        for &(site, source) in &sources.found {
+            let passed = self.passed(site).filter(|_| source == Source::Received);
+            open |= passed.is_some_and(Passed::is_open);
+            variable |= matches!(source, Source::Variable(_))
+                || passed.is_some_and(|passed| passed.through.is_some());
+        }
+        match (open, variable) {
+            (false, _) => Others::No,
+            (true, false) => Others::Callers,
+            (true, true) => Others::WithVariable,
+        }
+    }
 }
 
 /// The tables of what `alt` is a reference of, `None` when it is of no class.
@@ -1350,7 +1530,7 @@ fn tables(alt: &Alt) -> Option<Tables> {
             (Class::External(class), true) => Tables::Import(class),
             (Class::External(class), false) => Tables::BelowImport(class),
         }),
-        Alt::Instance { .. } | Alt::Interface(_) => None,
+        Alt::Instance { .. } | Alt::Interface(_) | Alt::Variable(_) => None,
     }
 }
 
@@ -1367,7 +1547,7 @@ impl Facts {
             lacks: Lacks::default(),
             steps: (0, 0),
             stopped: None,
-            undeclared: false,
+            open: None,
         }
     }
 

@@ -31,12 +31,15 @@ mod kept;
 mod sources;
 #[cfg(test)]
 mod tests;
+mod variables;
 
 use answers::{Answers, Id};
 pub(super) use calls::Role;
 pub use kept::Passed;
 use kept::Routines;
 pub use sources::{Handed, Source, Sources};
+use variables::Variables;
+pub use variables::{Through, Uses, Variable};
 
 /// Work of joining two answers, with the search of the result among those
 /// that are kept.
@@ -48,6 +51,7 @@ pub struct ObjectReader<'w, 's, 'a> {
     entries: EntryReader<'w, 's, 'a>,
     fields: Fields,
     routines: Routines,
+    variables: Variables<'a>,
     answers: Answers,
     nodes: Vec<Node>,
     /// The definitions that read each one, as pairs in order.
@@ -72,6 +76,9 @@ struct Node {
 
 /// The answers to the questions of one list, until the next one is read.
 pub struct Objects<'r> {
+    image: usize,
+    variables: &'r Variables<'r>,
+    routines: &'r Routines,
     answers: &'r Answers,
     asked: &'r [Id],
     nodes: &'r [Node],
@@ -165,6 +172,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             entries: EntryReader::new(classes, methods, budget)?,
             fields: Fields::new(classes, budget)?,
             routines: Routines::default(),
+            variables: Variables::default(),
             answers: Answers::default(),
             nodes: Vec::new(),
             users: Vec::new(),
@@ -174,8 +182,22 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         })
     }
 
+    /// Whether it also reads the calls that use the variables of other modules,
+    /// which give their class only as a candidate ([`Variable`]).
+    pub fn with_variables(mut self, wanted: bool) -> Self {
+        self.variables.wanted = wanted;
+        self
+    }
+
     pub fn entries(&self) -> &EntryReader<'w, 's, 'a> {
         &self.entries
+    }
+
+    /// What the calls say of the variable of a [`Source::Variable`], among
+    /// those that were read.
+    pub fn found_variable(&self, cell: ImageVa, budget: &mut Budget) -> Result<Variable> {
+        let found = self.variables.get(cell, budget)?;
+        Ok(found.unwrap_or(Variable::Unknown))
     }
 
     /// What the routine at `code` declares of what it receives, for a
@@ -216,6 +238,9 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             self.asked.push(id);
         }
         Ok(Objects {
+            image,
+            variables: &self.variables,
+            routines: &self.routines,
             answers: &self.answers,
             asked: &self.asked,
             nodes: &self.nodes,
@@ -382,6 +407,14 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                 None => TypeAnswer::unknown(Unknown::NoValue),
             });
         }
+        // Its address is no object.
+        let address = |alt: &Alt| matches!(alt, Alt::Variable(_));
+        if found
+            .hint()
+            .is_some_and(|(found, _)| found.alts().iter().any(address))
+        {
+            return Ok(TypeAnswer::unknown(Unknown::Variable));
+        }
         Ok(found.under(Basis {
             reach: asked.reach,
             program: asked.program,
@@ -447,6 +480,14 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     Ok((class, program)) => {
                         step.proven(Type::of(Alt::Meta { class, exact: true }), program);
                     }
+                    Err(Unknown::ImportedVariable) => match self.variable(cell, budget)? {
+                        Variable::Of(uses) => {
+                            let held = Type::of(Alt::Variable(uses.class));
+                            let held = TypeAnswer::proven(held, Basis::on(uses.program()));
+                            step.add(held.lacking(super::Missing::VariableType));
+                        }
+                        _ => step.stop(Unknown::ImportedVariable),
+                    },
                     Err(why) => step.stop(why),
                 }
             }
@@ -560,6 +601,12 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     let entries = &mut self.entries;
                     read.add(self.fields.at(entries, (class, exact), disp, budget)?);
                 }
+                (Alt::Variable(class), Ok(0)) => {
+                    let exact = false;
+                    read.proven(Type::of(Alt::Instance { class, exact }), ProgramSet::EMPTY);
+                    read.proven(Type::NIL, ProgramSet::EMPTY);
+                }
+                (Alt::Variable(_), _) => read.stop(Unknown::Variable),
                 _ => read.stop(Unknown::NoField),
             }
         }

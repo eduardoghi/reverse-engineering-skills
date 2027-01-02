@@ -2,8 +2,8 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use super::super::TypeAnswer;
-use super::Role;
+use super::super::{Missing, TypeAnswer};
+use super::{Role, Through};
 use crate::dataflow::Gpr;
 use crate::images::ImageVa;
 use crate::{Budget, Result, Va};
@@ -130,6 +130,16 @@ pub struct Passed {
     pub branches: u32,
     /// The one with the lowest address, `None` without any.
     pub first: Option<Va>,
+    /// The variables of other modules that part of its type comes from.
+    pub through: Option<Through>,
+}
+
+impl Passed {
+    /// Whether a caller that was not found may pass something else.
+    pub fn is_open(&self) -> bool {
+        let missing = self.answer.missing();
+        missing.is_some_and(|missing| missing.contains(Missing::EveryCaller))
+    }
 }
 
 impl Routines {

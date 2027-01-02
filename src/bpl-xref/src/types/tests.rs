@@ -458,7 +458,8 @@ fn what_an_answer_rests_on_reaches_every_part_of_it() {
         .lacking(Missing::InstanceMethod)
         .lacking(Missing::NotHelper)
         .lacking(Missing::ParameterHome)
-        .lacking(Missing::EveryCaller);
+        .lacking(Missing::EveryCaller)
+        .lacking(Missing::VariableType);
     let all = Missing::ALL
         .map(MissingSet::of)
         .into_iter()
@@ -471,7 +472,8 @@ fn what_an_answer_rests_on_reaches_every_part_of_it() {
             "instance-method",
             "not-a-helper",
             "parameter-home",
-            "every-caller"
+            "every-caller",
+            "variable-type"
         ]
     );
 }

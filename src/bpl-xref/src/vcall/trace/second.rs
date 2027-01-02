@@ -1,17 +1,21 @@
-//! The calls whose class only the callers of their function can say, asked
-//! again when every call already has its answer.
+//! The calls whose class only the callers of their function or the calls that
+//! use a variable can say ([`Open`]), asked again when every call already has
+//! its answer.
 //!
 //! What this spends, no first answer needed. A quota that ends here leaves
 //! those as they are ([`Outcome::Unread`]).
 
-use super::{Asked, Trace, Traced, Tracer, Turn};
+use super::{Asked, Open, Trace, Traced, Tracer, Turn};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::{CLOSED, Param};
 use crate::cfg::search_work;
 use crate::classes::ClassWorld;
+use crate::images::ImageVa;
 use crate::locate::Exhaustion;
+use crate::program::{ProgramSet, Supposition};
 use crate::types::ObjectReader;
 use crate::vcall::passed::{self, Needs, Said};
+use crate::vcall::write::step_bytes;
 use crate::vcall::{VcallOptions, analysis_quota};
 use crate::{Budget, Error, Va};
 
@@ -20,9 +24,11 @@ use crate::{Budget, Error, Va};
 pub(in crate::vcall) enum Outcome {
     /// Not asked yet, or cut by the quota that ended the rest.
     Waiting,
-    /// The callers say nothing of the class.
+    /// Nothing says the class.
     Same,
-    /// They do, and the second trace has the answer.
+    /// Nothing does, and this piece of the text of the second trace says why.
+    Told((u32, u32)),
+    /// Something does, and the second trace has the answer.
     Better,
     /// A quota that stops only this one ended before that.
     Unread(Exhaustion),
@@ -41,7 +47,7 @@ pub(in crate::vcall) struct Second {
 }
 
 impl Second {
-    /// The one of a run whose quota `cause` ended before the callers.
+    /// The one of a run whose quota `cause` ended before this.
     pub fn stopped(cause: Exhaustion) -> Self {
         Self {
             stop: Some(cause),
@@ -49,8 +55,8 @@ impl Second {
         }
     }
 
-    /// What came of the site at `at` of the first trace, one that only the
-    /// callers may say the class of, and its position here.
+    /// What came of the site at `at` of the first trace, one that is [`Open`],
+    /// and its position here.
     pub fn outcome(&self, at: usize) -> (usize, Outcome) {
         let found = self.sites.binary_search_by_key(&at, |&(first, _)| first);
         let (here, outcome) = match found {
@@ -65,21 +71,27 @@ impl Second {
     }
 
     /// The positions here of the sites with a better answer, one for each of
-    /// `sites`, positions in the first trace in ascending order.
+    /// `sites`, positions in the first trace in ascending order. Pays for the
+    /// steps of [`Outcome::Told`], each one as many times as it is there.
     pub fn better(&self, sites: &[usize], budget: &mut Budget) -> Result<Vec<usize>, Error> {
         let mut better = Vec::new();
         budget.work(sites.len() as u64 * search_work(self.sites.len()))?;
         for &at in sites {
-            if let (here, Outcome::Better) = self.outcome(at) {
-                budget.push(&mut better, here)?;
+            match self.outcome(at) {
+                (here, Outcome::Better) => budget.push(&mut better, here)?,
+                (_, Outcome::Told(step)) => {
+                    let bytes = step_bytes(self.trace.text(step), budget)?;
+                    budget.work(bytes)?;
+                }
+                _ => {}
             }
         }
         Ok(better)
     }
 }
 
-/// Asks the callers for the calls of `first` that need them, in the order in
-/// which those were asked.
+/// Asks again the calls of `first` that are [`Open`], in the order in which
+/// those were asked. `objects` reads the variables.
 pub(in crate::vcall) fn ask<'w, 's, 'a>(
     analysis: &mut Analysis<'a, '_>,
     classes: &'w ClassWorld<'s, 'a>,
@@ -94,10 +106,37 @@ pub(in crate::vcall) fn ask<'w, 's, 'a>(
     Ok(second)
 }
 
-/// Whether a call of `trace` needs its callers and `options` let them say it.
-pub(in crate::vcall) fn is_wanted(trace: &Trace, options: &VcallOptions) -> bool {
+/// Whether a call of `trace` is [`Open`].
+pub(in crate::vcall) fn is_wanted(trace: &Trace) -> bool {
     let mut facts = trace.sites.iter().filter_map(|(_, one)| one.facts.as_ref());
-    CLOSED.is_subset(options.accepted.program) && facts.any(|facts| facts.undeclared)
+    facts.any(|facts| facts.open.is_some())
+}
+
+/// Whether `options` accept what every class that `open` gives rests on. What
+/// they refuse is not read, so a quota never shows in an answer because of it.
+pub(in crate::vcall) fn may_read(open: Open, options: &VcallOptions) -> bool {
+    let needed = match open {
+        Open::Callers => CLOSED,
+        Open::Variable => ProgramSet::of(Supposition::Declared),
+    };
+    needed.is_subset(options.accepted.program)
+}
+
+/// What stands for the callers of `function` when nothing can come of them,
+/// `None` when they have to be read.
+fn without_callers(
+    analysis: &mut Analysis<'_, '_>,
+    function: Va,
+    options: &VcallOptions,
+) -> Result<Option<Needs>, AnalysisError> {
+    if !may_read(Open::Callers, options) {
+        return Ok(Some(Needs::NONE));
+    }
+    Ok(match analysis.may_know_callers(function)? {
+        Ok(true) => None,
+        Ok(false) => Some(Needs::NONE),
+        Err(cause) => Some(Needs::Stopped(cause)),
+    })
 }
 
 impl Second {
@@ -111,15 +150,15 @@ impl Second {
     ) -> Result<(), AnalysisError> {
         let budget = analysis.budget();
         budget.work(first.sites.len() as u64)?;
-        let undeclared = |at: usize| {
+        let is_open = |at: usize| {
             let facts = first.sites[at].1.facts.as_ref();
-            facts.is_some_and(|facts| facts.undeclared)
+            facts.is_some_and(|facts| facts.open.is_some())
         };
         let unanswered = Traced {
             text: (0, 0),
             facts: None,
         };
-        for at in (0..first.sites.len()).filter(|&at| undeclared(at)) {
+        for at in (0..first.sites.len()).filter(|&at| is_open(at)) {
             budget.push(&mut self.sites, (at, Outcome::Waiting))?;
             budget.push(&mut self.trace.sites, (first.sites[at].0, unanswered))?;
         }
@@ -145,8 +184,8 @@ impl Second {
         done
     }
 
-    /// Asks the callers for the sites of `lot`. A site that this does not get to
-    /// is left waiting.
+    /// Asks again for the sites of `lot`. A site that this does not get to is left
+    /// waiting.
     fn lot<'a>(
         &mut self,
         tracer: &mut Tracer<'_, '_, '_, 'a>,
@@ -161,19 +200,23 @@ impl Second {
             let Some(function) = facts.and_then(|facts| facts.function) else {
                 continue;
             };
-            match analysis.may_know_callers(function.start)? {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.sites[at].1 = Outcome::Same;
-                    continue;
-                }
-                Err(cause) if cause.spent() => {
-                    self.stop = Some(cause);
-                    return Ok(());
-                }
-                Err(cause) => {
-                    self.sites[at].1 = Outcome::Unread(cause);
-                    continue;
+            // One that only the callers can say needs no list when they cannot
+            // be known.
+            if facts.is_some_and(|facts| facts.open == Some(Open::Callers)) {
+                match without_callers(analysis, function.start, tracer.options)? {
+                    None => {}
+                    Some(Needs::Stopped(cause)) if cause.spent() => {
+                        self.stop = Some(cause);
+                        return Ok(());
+                    }
+                    Some(Needs::Stopped(cause)) => {
+                        self.sites[at].1 = Outcome::Unread(cause);
+                        continue;
+                    }
+                    Some(_) => {
+                        self.sites[at].1 = Outcome::Same;
+                        continue;
+                    }
                 }
             }
             let site = tracer.trace.sites[at].0;
@@ -196,7 +239,19 @@ impl Second {
         let queries = asked
             .iter()
             .map(|one| (one.function, one.site, one.call.base));
-        let needs = passed::needs(analysis, objects, queries)?;
+        let mut needs = passed::needs(analysis, objects, queries)?;
+        for (one, needs) in asked.iter().zip(&mut needs) {
+            // Another one was looked at above.
+            let facts = first.sites[self.sites[one.at].0].1.facts;
+            let through = facts.is_some_and(|facts| facts.open == Some(Open::Variable));
+            if let Needs::Callers(params) = needs
+                && through
+                && params.iter().next().is_some()
+                && let Some(other) = without_callers(analysis, one.function, tracer.options)?
+            {
+                *needs = other;
+            }
+        }
         let mut wanted: Vec<(Va, Param)> = Vec::new();
         for (one, needs) in asked.iter().zip(&needs) {
             let Needs::Callers(params) = needs else {
@@ -213,12 +268,17 @@ impl Second {
         }
         let mut better: Vec<Asked> = Vec::new();
         analysis.budget().allocate(&mut better, asked.len())?;
+        let mut divided: Vec<(usize, ImageVa)> = Vec::new();
         for (one, needs) in asked.iter().zip(&needs) {
             let said = match *needs {
                 Needs::Callers(params) => {
                     passed::say(objects, one.function, params, analysis.budget())?
                 }
                 Needs::Nothing => Said::Type,
+                Needs::Divided(cell) => {
+                    analysis.budget().push(&mut divided, (one.at, cell))?;
+                    continue;
+                }
                 Needs::Stopped(cause) => Said::Stopped(cause),
             };
             match said {
@@ -230,6 +290,13 @@ impl Second {
                 }
                 Said::Stopped(cause) => self.sites[one.at].1 = Outcome::Unread(cause),
             }
+        }
+        for (at, cell) in divided {
+            let budget = analysis.budget();
+            self.sites[at].1 = match tracer.uses(cell, true, super::Others::No, budget)? {
+                Some(text) => Outcome::Told(tracer.trace.push_text(&text, budget)?),
+                None => Outcome::Same,
+            };
         }
         let stop = tracer.answer(analysis, &mut better)?;
         for one in &better {
