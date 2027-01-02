@@ -3,7 +3,8 @@
 
   python3 src/release/container.py --out DIR [--windows-only] [TOOL ...]
 
-Writes DIR/<os>-<arch>/ and DIR/licenses/. Without TOOL it builds the tools whose launcher is in bin/. It needs
+Writes DIR/<os>-<arch>/ and DIR/licenses/. Without TOOL it builds the tools whose launcher is in bin/ and the
+program of src/entry, which starts the tools on Windows. It needs
 Linux and Docker, and no Rust. --windows-only does without the container, and needs a C compiler for the build
 scripts of the crates. The Windows executables have the same bytes, because nothing of the image is in them.
 
@@ -71,6 +72,13 @@ def switched(source):
         return path.is_file() and b"/native/launch.sh" in path.read_bytes()
 
     return {name: tool for name, tool in crates.tools(source).items() if launched(source / "bin" / name)}
+
+
+def released(source):
+    """The tools in Rust that a release of a source tree holds, which are the ones that the plugin runs and the program
+    that starts its tools on Windows."""
+    starters = {name: tool for name, tool in crates.tools(source).items() if tool.settings.get("starts")}
+    return switched(source) | starters
 
 
 def targets(tool):
@@ -206,7 +214,7 @@ def main():
         for number in (signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):  # Windows has no SIGHUP
             if signal.getsignal(number) != signal.SIG_IGN:  # As nohup leaves it
                 signal.signal(number, lambda received, _: sys.exit(128 + received))
-        build(crates.chosen(args.tool) if args.tool else list(switched(ROOT).values()), args.out, args.windows_only)
+        build(crates.chosen(args.tool) if args.tool else list(released(ROOT).values()), args.out, args.windows_only)
 
 
 if __name__ == "__main__":

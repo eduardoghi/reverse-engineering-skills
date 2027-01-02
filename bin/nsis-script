@@ -12,17 +12,21 @@ variable isn't followed, and a line after the counts says how many there are, si
 reach more than what is listed. --strings prints the string table too.
 
 Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not compressed.
-ANSI installers, 64-bit ones, bzip2 and the Unicode fork of NSIS 2 are refused, and the
-opcodes differ before NSIS 3. A build of NSIS with NSIS_CONFIG_LOG, the logging distribution,
-adds LogText as opcode 63 and moves every later opcode one up. A text in the code of its
-installers tells them from the others. An opcode without a name prints with its number in the
-standard distribution.
+ANSI installers, 64-bit ones, bzip2 and the Unicode fork of NSIS 2 are refused. So is
+one whose code or texts aren't all before its data and in the first 16 MiB of the file,
+which is all that is looked at, or whose program has the texts of NSIS and isn't laid
+out as the NSIS compiler writes it, or has what tells how the installer reads itself
+outside its code, headers and resources. The opcodes differ before NSIS 3. A build of
+NSIS with NSIS_CONFIG_LOG, the logging distribution, adds LogText as opcode 63 and moves
+every later opcode one up. A text in the code of its installers tells them from the
+others. An opcode without a name prints with its number in the standard distribution.
 
 An installer has the code of one method of compression, for one solid stream or for a stream
 for each file, and the same data could read as something else with another. This reads the
 header with the method and the layout that the code of the installer has, which it tells from
 a few texts and numbers of each build. It doesn't compare that code with an official one, so
-an installer whose code was changed can still run something else.
+an installer whose code was changed, also by putting in or taking out one of those, can still
+run something else.
 
 Each instruction prints its parameters in the order of the script, with "" for an empty one
 followed by others. A language string, $(name) in the script, prints its text, as a whole
@@ -94,8 +98,16 @@ PAGE_KINDS, SECTION_FIELDS, EXEC_FLAGS = 7, (0, 1, 2, 5), 14
 SECTION_CODE, SECTION_NAME = 12, 24
 PE32_PLUS = 0x20B
 # The sections with the code and the texts of the installer in every build, and how much of the file is looked at for them. The
-# ones of the official builds are in its first MiB.
-CODE_SECTIONS, MAX_STUB = (b".text\0\0\0", b".rdata\0\0", b".data\0\0\0"), 1 << 24
+# ones of the official builds are in its first MiB, and an installer whose code or texts go on past that much is refused.
+CODE_SECTIONS, MAX_STUB = (b".text", b".rdata", b".data"), 1 << 24
+# The sections of the programs that the NSIS compiler writes, in order, by the official stubs and the ones that Debian and
+# MSYS2 build. Each may also end with .reloc.
+LAYOUTS = {b".text .rdata .data .ndata .rsrc", b".text .rdata .data .idata .ndata .rsrc",
+           b".text .data .rdata .bss .idata .ndata .rsrc"}
+# The loader of Windows reads a section in units of 512 bytes and maps it in whole pages.
+SECTOR, PAGE, EXECUTABLE = 512, 0x1000, 0x20000000
+# The longest of those, with .reloc. A table can say it has up to 65,535, so no more than this are looked at.
+MOST_SECTIONS = 1 + max(len(layout.split()) for layout in LAYOUTS)
 # Texts in the code of the installer. Every build has the first one, in ASCII when it is an ANSI build, only the ones for a solid
 # stream have the second, and only the ones with NSIS_CONFIG_LOG the third, which LogSet writes.
 UNICODE_MARK, ANSI_MARK = "verifying installer: %d%%".encode("utf-16-le"), b"verifying installer: %d%%"
@@ -116,7 +128,7 @@ INPUT_PIECE, OUTPUT_PIECE = 16384, 32768
 # What a last block of deflate without compression that gives KNOWN has after its first byte.
 KNOWN = b"EndBlock"
 LAST_BLOCK = struct.pack("<2H", len(KNOWN), len(KNOWN) ^ 0xFFFF) + KNOWN
-MULTIPLY = re.compile(rb"(?=\x69[\xc0-\xff](..\0\0))", re.DOTALL)
+MULTIPLY = re.compile(rb"\x69(?=[\xc0-\xff](..\0\0))", re.DOTALL)
 # NSIS_MAX_STRLEN of the official build with the shortest strings, in characters.
 SHORTEST_LIMIT = 1024
 LANGTABLE_TOP = 10
@@ -213,6 +225,9 @@ TARGETS = {2: (0,), 5: (0,), 12: (1, 2), 14: (0, 1), 22: (3, 5), 26: (2, 3), 28:
 # The Unicode fork of NSIS 2 keeps a variable, a folder and a language string of a text after U+E001, U+E002 and U+E003, with a
 # value whose bytes have the top bit, so only its code has these numbers. Its opcodes differ from 44 on.
 FORK_MARKS = tuple(struct.pack("<I", char) for char in (0xE001, 0xE002, 0xE003))
+# What tells something about a build, besides the numbers that MULTIPLY finds. Only the code of an installer counts.
+TELLING = (UNICODE_MARK, ANSI_MARK, SOLID_MARK, LOG_MARK, IMAGE_MARK, NSISBI_MARK, *FORK_MARKS,
+           *(mark for marks in METHOD_MARKS.values() for mark in marks))
 FORK_CODE = re.compile(rb"[\x01\x03]\xe0[\x80-\xff]{2}")
 FORK = "this is an installer of the Unicode fork of NSIS 2, whose instructions have other numbers"
 # How many variables a text can name.
@@ -392,35 +407,102 @@ def header_block(source, at, end, size, method, solid):
 
 
 def program_parts(stub):
-    """What Windows loads of the sections that hold the code and the texts in every build. Anything else, such as the resources, the
-    end of a section that isn't loaded or what follows the program, can change while the code stays the same."""
-    places = {}
-    with contextlib.suppress(struct.error):
-        pe = struct.unpack_from("<I", stub, 0x3C)[0]
-        signature, count, optional, magic = struct.unpack_from("<4s2xH12xH2xH", stub, pe)
-        if signature == b"PE\0\0":
-            if magic == PE32_PLUS:
-                # The table of blocks has offsets of 8 bytes there.
-                raise NsisError("the code of this installer is of a 64-bit build, only 32-bit ones can be read")
-            for index in range(count):
-                name, loaded, size, offset = struct.unpack_from("<8sI4xII16x", stub, pe + 24 + optional + 40 * index)
-                places.setdefault(name, slice(offset, offset + min(loaded, size)))
-    return [stub[places.get(name, slice(0))] for name in CODE_SECTIONS]
+    """What the program that comes before the data has of the code, by the PE format.
+
+    Returns the sections that hold the code in every build, whether .text has something and, when the program is laid out
+    as the NSIS compiler writes it, the ranges of the file where what tells about a build may be, which are these sections,
+    the headers and the resources. Otherwise None."""
+    def number(at, size=4):
+        return int.from_bytes(stub[at:at + size], "little") if at + size <= len(stub) else 0
+
+    def outside():
+        return NsisError(f"the code of this installer isn't all before its data and in the first {MAX_STUB} bytes of the "
+                         "file, which is all that this looks at")
+
+    pe = number(0x3C)
+    # The headers of a program take 26 bytes up to the number that tells a 32-bit one.
+    if stub[:2] == b"MZ" and pe + 26 > len(stub):
+        raise outside()
+    if stub[pe:pe + 4] != b"PE\0\0":
+        return [], False, None
+    if number(pe + 24, 2) == PE32_PLUS:
+        # The table of blocks has offsets of 8 bytes there.
+        raise NsisError("the code of this installer is of a 64-bit build, only 32-bit ones can be read")
+    table = pe + 24 + number(pe + 20, 2)
+    count = number(pe + 6, 2)
+    if table + 40 * count > len(stub):
+        raise outside()
+    # The alignments in memory and in the file.
+    written = count <= MOST_SECTIONS and (number(pe + 56), number(pe + 60)) == (PAGE, SECTOR)
+    names, code, ranges, variables, due, end = [], {}, [], [], PAGE, 0
+    for index in range(min(count, MOST_SECTIONS)):
+        name, virtual, address, raw, offset, flags = struct.unpack_from("<8s4I12xI", stub, table + 40 * index)
+        name = name.rstrip(b"\0")
+        names.append(name)
+        pages = (virtual + PAGE - 1) // PAGE * PAGE
+        # One after the other in memory, each with its data in whole sectors after the headers, and only the first one runs.
+        # The data of the three with the code is also one after the other in the file.
+        if (not virtual or address != due or raw % SECTOR or raw > pages or raw and (not offset or offset % SECTOR)
+                or bool(flags & EXECUTABLE) != (index == 0) or index in (1, 2) and raw and offset != end):
+            written = False
+        due, end = address + pages, offset + raw if raw else end
+        # Whoever builds the installer chooses what is in the headers and the resources, such as the version, so what is
+        # there is neither counted nor held against it.
+        if not index:
+            ranges.append((0, offset))
+        if name == b".rsrc":
+            ranges.append((offset, offset + raw))
+        if name in (b".ndata", b".bss") and raw:
+            variables.append((offset, offset + raw))
+        if name in CODE_SECTIONS and name not in code:
+            # The whole pages are mapped, so what the file has after the size in memory is there too.
+            size = min(raw, pages)
+            if size and offset + size > len(stub):
+                raise outside()
+            code[name] = stub[offset:offset + size]
+            ranges.append((offset, offset + size))
+    written = written and b" ".join(names).removesuffix(b" .reloc") in LAYOUTS
+    # The variables have only zeros in the file, which are looked for when the rest of the layout is the one.
+    if written:
+        if any(stop > len(stub) for _, stop in variables):
+            raise outside()
+        written = not any(any(stub[start:stop]) for start, stop in variables)
+    return list(code.values()), bool(code.get(b".text")), ranges if written else None
+
+
+def all_within(stub, mark, ranges):
+    """Whether each place where the stub has a mark is all in one of the ranges."""
+    at = stub.find(mark)
+    while at >= 0:
+        if not any(start <= at and at + len(mark) <= end for start, end in ranges):
+            return False
+        at = stub.find(mark, at + 1)
+    return True
 
 
 def read_build(stub):
     """What the code of the installer says about it. Packed code says nothing."""
-    parts = program_parts(stub)
+    code, text, ranges = program_parts(stub)
+    if ranges is None:
+        # Every build has this text. With it, another layout may run something else than what is read here.
+        if UNICODE_MARK in stub or ANSI_MARK in stub:
+            raise NsisError("the program before the data isn't laid out as the NSIS compiler writes it, so what Windows "
+                            "loads of it can't be told")
+    elif not (all(all_within(stub, mark, ranges) for mark in TELLING)
+              and all(any(start <= number.start() and number.start() + 6 <= end for start, end in ranges)
+                      for number in MULTIPLY.finditer(stub))):
+        raise NsisError("the program before the data has outside its code what tells how the installer reads itself, so "
+                        "that can't be told")
 
     def found(mark):
-        return any(mark in part for part in parts)
+        return any(mark in part for part in code)
 
     methods = [method for method, marks in METHOD_MARKS.items() if all(map(found, marks))]
     # The installer reaches a section with imul r32, r32, size, and no other number that the official builds multiply by is
     # larger.
-    sizes = [int.from_bytes(number[1], "little") for part in parts for number in MULTIPLY.finditer(part)]
+    sizes = [int.from_bytes(number[1], "little") for part in code for number in MULTIPLY.finditer(part)]
     # NSISBI is told by .text alone, and deflate by the other two sections, so without .text it can be either.
-    known = bool(parts[0]) and len(methods) == 1 and found(UNICODE_MARK) and not found(NSISBI_MARK)
+    known = text and len(methods) == 1 and found(UNICODE_MARK) and not found(NSISBI_MARK)
     return Build(method=methods[0] if known else None, solid=found(SOLID_MARK), ansi=found(ANSI_MARK),
                  fork=all(map(found, FORK_MARKS)), logs=found(LOG_MARK), section_size=max(sizes, default=0),
                  loads_image=found(IMAGE_MARK))

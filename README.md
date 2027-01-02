@@ -101,6 +101,9 @@ and game files. New skills get added as they're needed.
   the output, such as files that Setup downloads or a program added after the end of the installer.
 - `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
+  It takes the code of the installer to be the one of an official build, and a changed one, also one with a text or a
+  number put in or taken out, can be read wrong. Comparing the two is a separate step, which the `installer-triage`
+  skill describes.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
   archives through HSP 3.6 without running them. It lists archive entries (`list`), shows DLL imports,
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
@@ -178,12 +181,15 @@ export PATH="/path/to/reverse-engineering-skills/bin:$PATH"
 codex
 ```
 
-On Windows, the helpers use the `.cmd` wrappers in the same directory. In PowerShell:
+On Windows, a release has a program beside each helper, such as `go-inspect.exe`, which runs it. In PowerShell:
 
 ```powershell
 $env:Path = "C:\path\to\reverse-engineering-skills\bin;$env:Path"
 codex
 ```
+
+A clone doesn't have these programs until you [build them](#windows). Until then, run each helper with Python, as in
+`python C:\path\to\reverse-engineering-skills\bin\go-inspect --help`.
 
 In a new Codex session, type `$` to select a skill such as `reverse-engineering-skills:java-decompile`.
 
@@ -294,19 +300,53 @@ bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
 
 #### Windows
 
-Windows runs a script by its extension and ignores the `#!` line, so each tool in `bin/` has a `.cmd` next to it
-that runs it. The tools run by name once `bin\` is on `PATH`, which the plugin already does. Those in Python
-need `python` on `PATH` for Python 3, and `java-decompile` needs Git Bash. Paths with spaces work when a wrapper
-runs by name or from a program. Through `cmd /c`, put the whole command in a second pair of quotes, as in
-`cmd /s /c ""C:\some dir\bin\go-inspect.cmd" info "C:\a b\app.exe""`, because `cmd /c` drops the first and the
-last quote of the line otherwise.
+Windows runs a file by its extension and ignores the `#!` line, so a release has a program beside each tool in
+`bin/`, such as `ue-save.exe`. It runs the script of its name with the interpreter that the first line asks for and
+gives it the arguments as they were written. The tools run by name once `bin\` is on `PATH`, which the plugin already
+does. When the program is ended from outside, the tool and what it started end with it. When the tool ends by itself,
+what it left running goes on. While a tool runs, nothing it starts can leave its job object, so a script of
+`pe-emu run` that asks Windows to start a process outside of the job gets an error.
 
-A wrapper takes `python` and `bash` from `PATH` only. cmd would look first in the current directory, which can
-hold files under analysis. Two cases are left. A `PATH` with `.` or another relative directory still leads there.
-And when cmd looks for the wrapper itself, because you typed `bpl-xref` or another program ran it through a shell,
-a `bpl-xref` in the current directory with any extension of `PATHEXT`, such as `.exe` or `.bat`, runs in place of
-ours. PowerShell doesn't look there, and cmd stops looking there when your own environment has
-`NoDefaultCurrentDirectoryInExePath`.
+The program takes `python.exe` and `bash.exe` from the first absolute directory of `PATH` that has one, never from the
+current directory, which can hold files under analysis. The `python.bat` of pyenv-win stands for the `python.exe` of
+the version in `PYENV_VERSION` or of the global one, and the `.python-version` of a folder isn't read. Any other
+`python.bat` or `python.cmd` is passed over. The tools in Python need Python 3.
+
+`java-decompile` needs the `bash.exe` of Git for Windows on `PATH`, which is usually `C:\Program Files\Git\bin\bash.exe`,
+or the one of MSYS2 or Cygwin. The program takes a `bash.exe` only with the runtime of one of these beside it, so the
+ones of WSL are passed over. The `bash.exe` shim of Scoop stands for the one that its `bash.shim` names.
+
+The runtime of that bash reads a command line by rules of its own, so the program puts each argument in quotes and adds
+`noglob` to `MSYS` or `CYGWIN`, which leaves wildcards and `@file` as they are. An argument that starts with `@` and has
+a double quote is refused, and under Cygwin so is any argument with a double quote. What bash does afterwards still
+applies. Git for Windows, for one, rewrites an argument that looks like a path of its own, such as `/x`, when bash
+starts a Windows program like Java.
+
+When cmd looks for a tool itself, because you typed `bpl-xref` or another program ran it through a shell, a `bpl-xref`
+in the current directory with any extension of `PATHEXT` runs in place of ours. PowerShell doesn't look there, and cmd
+stops looking there when your own environment has `NoDefaultCurrentDirectoryInExePath`. Through `cmd /c` with a path
+in quotes, put the whole command in a second pair of quotes, as in
+`cmd /s /c ""C:\some dir\bin\go-inspect.exe" info "C:\a b\app.exe""`.
+
+A clone doesn't have these programs. Calling a tool there by name from PowerShell 5.1 or 7 runs nothing, and
+PowerShell may not show any error. Run it with its interpreter, such as
+`python C:\path\to\reverse-engineering-skills\bin\go-inspect info app.exe`. For `java-decompile` give the whole path of
+the bash of Git, because a `bash` by name can be the one of WSL, as in
+`& "C:\Program Files\Git\bin\bash.exe" C:\path\to\reverse-engineering-skills\bin\java-decompile app.jar`. That bash
+expands wildcards and `@file` in the arguments. To run the tools by name, build the programs with `rustup` and
+MinGW-w64, and again after `src/entry` changes or a tool is added:
+
+```powershell
+rustup toolchain install 1.99.0 --profile minimal --target x86_64-pc-windows-gnu
+python src\native\build.py entry --launchers
+```
+
+The programs aren't signed, so Smart App Control or a policy of a company can block them, and they weren't tested with
+Smart App Control on. Leave these protections as they are. `python` followed by the path of a tool still runs it, and
+`java-decompile` runs with the bash of Git, as above.
+
+The programs were tested on Windows 11 with Windows PowerShell 5.1, PowerShell 7, cmd and Git for Windows, and not with a
+real pyenv-win, MSYS2, Cygwin or the `bash.exe` of WSL in System32.
 
 On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
 used because symbolic links need administrator rights or Developer Mode:
@@ -369,7 +409,7 @@ The steps for the maintainer are in
 
 `wine-debugging` and `native-memory-tracing` only work on a Linux host, since they rely on Wine, `perf`,
 `strace`, `LD_PRELOAD` and `/proc`. That is why the Claude Code junction setup on Windows leaves them
-out, and why `bin/pe-stacks` and `bin/gem-log.c` have no `.cmd`. Their `SKILL.md` declares this in the
+out, and why `bin/pe-stacks` and `bin/gem-log.c` have no program for Windows. Their `SKILL.md` declares this in the
 frontmatter:
 
 ```yaml
