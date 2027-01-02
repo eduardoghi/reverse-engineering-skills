@@ -1,0 +1,179 @@
+//! Where the objects that a function uses come from.
+//!
+//! A [`Trace`] is a list for one function, closed over what its answers need. It has the
+//! definitions of each register asked and, for each definition, the instruction that made it
+//! with the definitions of the registers that this instruction read. Following a value from a
+//! field to the object that has it, and from there on, reads the list and not the code.
+//!
+//! It speaks only of the executions that start at its function. An address that another
+//! function also reaches has one trace for each of them.
+
+use super::NotAnalyzed;
+use super::definition::{DefEvidence, DefinitionQuery};
+use crate::abi::Target;
+use crate::cfg::search_work;
+use crate::dataflow::{DefSite, DegradeCause, HypothesisSet, Origin, Reaching};
+use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
+use crate::{Budget, Error, Result, Va};
+
+/// A register asked at a point, with the hypotheses of reaching it. Who gets to the point has
+/// been through the definitions that it uses, so the reads behind them add none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AskedValue {
+    pub read: Reaching,
+    pub reach: HypothesisSet,
+    /// What the definitions suppose about the program, as in [`DefEvidence::Proven`]. The reads
+    /// behind them are of the same flow.
+    pub program: ProgramSet,
+}
+
+/// Why a function has no list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// The flow or its final states do not allow facts.
+    Degraded(DegradeCause),
+    /// A quota stopped the work before the list was closed.
+    Incomplete(Exhaustion),
+    NotAnalyzed(NotAnalyzed),
+}
+
+/// The list of one function.
+#[derive(Clone, Debug)]
+pub struct Trace {
+    function: Va,
+    asked: Vec<std::result::Result<AskedValue, NotAnalyzed>>,
+    /// In order and without repetition.
+    origins: Vec<(DefSite, Origin)>,
+}
+
+/// What there is of one function, lent to a [`TraceReader`].
+#[derive(Clone, Copy, Debug)]
+pub struct Traced<'t> {
+    pub function: Va,
+    /// The questions about it, in order and without repetition.
+    pub queries: &'t [DefinitionQuery],
+    /// The list, whose questions are those of `queries`.
+    pub list: std::result::Result<&'t Trace, Refusal>,
+}
+
+/// Receives the lists, one function at a time.
+pub trait TraceReader {
+    /// Whether a list follows what the call to `target` receives. Each call that a list needs
+    /// asks once.
+    fn wants(&mut self, target: Target, budget: &mut Budget) -> Result<bool>;
+
+    /// Reads what there is of a function. An error ends the lists.
+    fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()>;
+}
+
+impl Trace {
+    /// An empty list, whose memory the next ones use.
+    pub(crate) fn empty() -> Self {
+        Self {
+            function: Va(0),
+            asked: Vec::new(),
+            origins: Vec::new(),
+        }
+    }
+
+    /// Takes the place of the list before with `origins`, one for each definition in it.
+    pub(super) fn refill(
+        &mut self,
+        function: Va,
+        asked: impl ExactSizeIterator<Item = std::result::Result<AskedValue, NotAnalyzed>>,
+        origins: &mut Vec<(DefSite, Origin)>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        budget.sort(origins.len())?;
+        budget.work(asked.len() as u64)?;
+        self.function = function;
+        self.asked.clear();
+        super::grow(budget, &mut self.asked, asked.len())?;
+        self.asked.extend(asked);
+        std::mem::swap(&mut self.origins, origins);
+        self.origins.sort_unstable_by_key(|&(site, _)| site);
+        Ok(())
+    }
+
+    /// The list of `origins`, in any order, which have to give once each definition that one of
+    /// them reads or that was asked.
+    #[cfg(test)]
+    pub(crate) fn new(
+        function: Va,
+        asked: Vec<AskedValue>,
+        mut origins: Vec<(DefSite, Origin)>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let mut trace = Self::empty();
+        trace.refill(function, asked.into_iter().map(Ok), &mut origins, budget)?;
+        trace.check(budget)?;
+        Ok(trace)
+    }
+
+    /// Whether every definition that is read is in the list, once.
+    #[cfg(test)]
+    pub(crate) fn check(&self, budget: &mut Budget) -> Result<()> {
+        let origins = self.origins.iter().map(|(site, _)| site);
+        if !origins.is_sorted_by(|one, two| one < two) {
+            return Err(Error::Malformed("a definition with two origins"));
+        }
+        let mut reads: Vec<Reaching> = self
+            .asked
+            .iter()
+            .flatten()
+            .map(|asked| asked.read)
+            .collect();
+        for (_, origin) in &self.origins {
+            match origin {
+                Origin::Load { base, .. } | Origin::Held { entry: base, .. } => reads.push(*base),
+                Origin::Call {
+                    arguments: Some(arguments),
+                    ..
+                } => reads.extend([arguments.eax, arguments.edx]),
+                _ => {}
+            }
+        }
+        for site in reads.iter().flat_map(|read| read.from.sites()) {
+            self.position(*site, budget)?;
+        }
+        Ok(())
+    }
+
+    pub fn function(&self) -> Va {
+        self.function
+    }
+
+    /// The registers asked, in the order of the questions.
+    pub fn asked(&self) -> &[std::result::Result<AskedValue, NotAnalyzed>] {
+        &self.asked
+    }
+
+    /// Every definition that an answer can need, in order.
+    pub fn origins(&self) -> &[(DefSite, Origin)] {
+        &self.origins
+    }
+
+    /// The place of `site` in [`Trace::origins`].
+    pub(crate) fn position(&self, site: DefSite, budget: &mut Budget) -> Result<usize> {
+        budget.work(search_work(self.origins.len()) + 1)?;
+        self.origins
+            .binary_search_by(|(origin, _)| {
+                crate::look();
+                origin.cmp(&site)
+            })
+            .map_err(|_| Error::Malformed("a definition without an origin"))
+    }
+}
+
+impl DefEvidence {
+    /// Why there is no list, `None` for a proof.
+    pub(super) fn refusal(self) -> Option<Refusal> {
+        match self {
+            DefEvidence::Proven { .. } => None,
+            DefEvidence::Degraded(cause) => Some(Refusal::Degraded(cause)),
+            DefEvidence::Incomplete(cause) => Some(Refusal::Incomplete(cause)),
+            DefEvidence::NotAnalyzed(cause) => Some(Refusal::NotAnalyzed(cause)),
+        }
+    }
+}

@@ -29,6 +29,9 @@ mod exception_images;
 #[path = "values/definitions.rs"]
 mod definitions;
 
+#[path = "values/traces.rs"]
+mod traces;
+
 const CALLER: u32 = 0x1100;
 const LEAF: u32 = 0x1200;
 const WEAK: u32 = 0x1300;

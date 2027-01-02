@@ -62,8 +62,9 @@ arguments, and captured process observations. Keep reports from local corpora ou
   - `levels of evidence`. The reference lists every method as a target. The candidate lists it as
     a `target` only with a proof that the call goes there, and as a `candidate` otherwise.
   - The candidate has keys that the reference has not, the evidence with what it assumes and what
-    it lacks, the function with whether it is the only one, why the list may lack methods, and
-    two more columns for each table. All of them must be there.
+    it lacks, the function with whether it is the only one, why the list may lack methods, the
+    module of the class of each alternative, and two more columns for each table. All of them
+    must be there, and an alternative without a class has no module.
   - A table whose end no known structure gives says so beside its kind.
   - The steps that explain a call have other words, and must only exist in both. `origin` of an
     alternative, the text of a Python tuple, has no counterpart.

@@ -11,17 +11,18 @@
 //! the register that each load of the answers reads through ([`Load`]), such as the object that
 //! a call through a table read the table from.
 
+use super::trace::{AskedValue, Refusal, Trace};
 use super::{
     Buffers, Location, NotAnalyzed, OPTIONS, Point, ValueQuery, ValueSession, answer_function,
     follows, grow,
 };
 use crate::Va;
 use crate::analysis::FlowTables;
-use crate::cfg::{CfgBudget, CfgError, CfgStop, FlowCache, FlowOptions};
+use crate::cfg::{CfgBudget, CfgError, CfgStop, FlowCache, FlowOptions, RelocationIndex};
 use crate::dataflow::points::Located;
 use crate::dataflow::{
-    Asked, DataflowResult, Defined, DefinitionBuffers, Definitions, DegradeCause, EAX, GPRS, Gpr,
-    Hypothesis, HypothesisSet, Solution, Unobserved, most_loads,
+    Asked, Closing, DataflowResult, Defined, DefinitionBuffers, Definitions, DegradeCause, EAX,
+    GPRS, Gpr, Hypothesis, HypothesisSet, Reaching, Solution, Unobserved, Wants, most_loads,
 };
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -177,7 +178,9 @@ pub(crate) fn answer_definitions(
     let (values, points) = buffers;
     points.follow = loads.is_some();
     let evidence = match solved(session, tables, cache, cfg, first.function, values)? {
-        Ok(()) => match define(session, tables, cache, cfg, queries, points, &mut loads)? {
+        Ok(()) => match define(
+            session, tables, cache, cfg, queries, points, &mut loads, None,
+        )? {
             Ok(()) => {
                 form(queries, points, out)?;
                 return Ok(None);
@@ -194,6 +197,98 @@ pub(crate) fn answer_definitions(
         DefEvidence::Incomplete(exhaustion) if exhaustion.spent() => Some(exhaustion),
         _ => None,
     })
+}
+
+/// The buffers of the lists, kept from one function to the next.
+pub(crate) struct TraceBuffers {
+    points: (Buffers, DefinitionBuffers),
+    closing: Closing,
+    answers: Vec<DefinitionAnswer>,
+    pub(crate) trace: Trace,
+}
+
+impl TraceBuffers {
+    pub(crate) fn new() -> Self {
+        Self {
+            points: Default::default(),
+            closing: Closing::default(),
+            answers: Vec::new(),
+            trace: Trace::empty(),
+        }
+    }
+}
+
+/// Puts in the trace of `buffers` the list of `queries`, sorted, distinct and all of one
+/// function, or gives why there is none.
+pub(crate) fn trace_function(
+    session: &mut ValueSession,
+    tables: &FlowTables<'_, '_>,
+    cache: &mut FlowCache,
+    cfg: &mut CfgBudget<'_>,
+    queries: &[DefinitionQuery],
+    wants: &mut Wants<'_>,
+    buffers: &mut TraceBuffers,
+) -> Result<Result<(), Refusal>, CfgError> {
+    let Some(first) = queries.first() else {
+        return Err(CfgError::Internal("a list without a question"));
+    };
+    session.definitions.functions += 1;
+    let (values, points) = &mut buffers.points;
+    points.follow = false;
+    if let Err(evidence) = solved(session, tables, cache, cfg, first.function, values)? {
+        return refused(evidence);
+    }
+    let relocations = match cfg.take_relocations(tables.image) {
+        Ok(relocations) => relocations,
+        Err(stop) => return Ok(Err(Refusal::Incomplete(Exhaustion::Cfg(stop.resource())))),
+    };
+    let closing = Some((&mut buffers.closing, &relocations, wants));
+    let run = define(
+        session, tables, cache, cfg, queries, points, &mut None, closing,
+    );
+    cfg.return_relocations(relocations);
+    if let Err(evidence) = run? {
+        session.definitions.refused += 1;
+        return refused(evidence);
+    }
+    let answers = &mut buffers.answers;
+    answers.clear();
+    let budget = cfg.parent_mut();
+    let mut run = grow(budget, answers, queries.len());
+    if run.is_ok() {
+        form(queries, points, answers)?;
+        let asked = answers.iter().map(|answer| match answer.evidence {
+            DefEvidence::Proven {
+                values,
+                reach,
+                program,
+            } => Ok(AskedValue {
+                read: Reaching {
+                    from: answer.definitions.unwrap_or(Definitions::Unknown),
+                    values,
+                },
+                reach,
+                program,
+            }),
+            DefEvidence::NotAnalyzed(cause) => Err(cause),
+            // A function with a proof refuses its points only by where they are.
+            DefEvidence::Degraded(_) | DefEvidence::Incomplete(_) => Err(NotAnalyzed::Unreached),
+        });
+        let origins = &mut buffers.closing.origins;
+        run = buffers.trace.refill(first.function, asked, origins, budget);
+    }
+    Ok(
+        run.map_err(|error| {
+            Refusal::Incomplete(Exhaustion::Cfg(CfgStop::Budget(error).resource()))
+        }),
+    )
+}
+
+fn refused(evidence: DefEvidence) -> Result<Result<(), Refusal>, CfgError> {
+    match evidence.refusal() {
+        Some(refusal) => Ok(Err(refusal)),
+        None => Err(CfgError::Internal("a proof that is a refusal")),
+    }
 }
 
 /// Has the effects of the calls of `function` prepared and its dataflow proven exact, the
@@ -246,6 +341,7 @@ fn solved(
 }
 
 /// Runs the pass for `queries` into `points`, over a function already solved.
+#[allow(clippy::too_many_arguments)]
 fn define(
     session: &mut ValueSession,
     tables: &FlowTables<'_, '_>,
@@ -254,6 +350,7 @@ fn define(
     queries: &[DefinitionQuery],
     points: &mut DefinitionBuffers,
     loads: &mut Option<&mut Vec<Load>>,
+    closing: Option<(&mut Closing, &RelocationIndex, &mut Wants<'_>)>,
 ) -> Result<Result<(), DefEvidence>, CfgError> {
     let refused = |exhaustion| Ok(Err(DefEvidence::Incomplete(exhaustion)));
     if let Err(error) = place(cfg, queries, points) {
@@ -292,7 +389,8 @@ fn define(
             &again
         }
     };
-    let run = solution.definitions_at(cfg, image, flow, points, &mut session.definitions)?;
+    let run =
+        solution.definitions_at(cfg, image, flow, points, closing, &mut session.definitions)?;
     if let Err(exhaustion) = run {
         return refused(exhaustion);
     }

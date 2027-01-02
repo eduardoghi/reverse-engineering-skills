@@ -15,8 +15,8 @@ use iced_x86::Register;
 
 use super::helpers::{Helper, Helpers};
 use super::{
-    Alt, Basis, Class, ClassSymbol, Missing, MissingSet, Symbols, Type, TypeAnswer, TypeEvidence,
-    Unknown,
+    Alt, Basis, Class, ClassSymbol, Missing, MissingSet, SymbolId, Symbols, Type, TypeAnswer,
+    TypeEvidence, Unknown,
 };
 use crate::abi::{self, CallConv, EffectEvidence, Marker, SelfKind, Sourced, Stop};
 use crate::cfg::search_work;
@@ -29,7 +29,9 @@ use crate::methods::{
 use crate::program::{ProgramSet, Supposition};
 use crate::rtti::{VmtLayout, section_work};
 use crate::symbols::{ExportTarget, ImportTarget};
-use crate::{Budget, Result, Va};
+use crate::{Budget, Result, Rva, Va};
+
+mod routine;
 
 /// How the names of the class methods that receive nothing start, the ones
 /// that run with the unit of the class and the operators.
@@ -177,11 +179,35 @@ impl Record<'_> {
     }
 }
 
+/// Where what a routine receives is declared.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Declaration<'a> {
+    /// The class of its `Self` and the name that the RTTI gives the method.
+    pub record: Option<(ClassId, &'a [u8])>,
+    /// One of the names that its image exports it by, when they count. With a
+    /// record too, the routine is what either of the two says.
+    pub name: Option<&'a [u8]>,
+    /// How many more names it has, which all have to agree.
+    pub others: usize,
+}
+
 /// The class that has a record.
 #[derive(Clone, Copy)]
 struct Owner {
     class: ClassId,
     helper: Helper,
+}
+
+/// What the records of a routine say.
+struct Recorded<'a> {
+    /// `None` when those that count are not all of one method.
+    record: Option<Record<'a>>,
+    entry: Entry,
+    /// What it takes for the record to count.
+    program: ProgramSet,
+    /// Whether that is settled. When not, the routine is what the record says
+    /// or what the names do.
+    settled: bool,
 }
 
 type ClassOfSelf = std::result::Result<(ClassId, Helper), Unknown>;
@@ -230,6 +256,8 @@ pub struct EntryReader<'w, 's, 'a> {
     /// The first ones are those that some image imports as a class.
     symbols: Symbols<'a>,
     helpers: Helpers,
+    /// For each image, the classes that it imports and their slots, by name.
+    imported: Vec<Vec<(&'a [u8], Rva)>>,
     /// The names of the routine asked, kept for its memory.
     read: Vec<Exported<'a>>,
 }
@@ -244,6 +272,8 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
         let mut names = Vec::new();
         budget.allocate(&mut names, images.len())?;
         let mut symbols = Vec::new();
+        let mut imported = Vec::new();
+        budget.allocate(&mut imported, images.len())?;
         for tables in images {
             let exports = tables.exports().names();
             let mut order = Vec::new();
@@ -252,18 +282,26 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
             order.extend(0..exports.len() as u32);
             order.sort_unstable_by_key(|&at| (exports[at as usize].ordinal, at));
             names.push(order);
+            let mut own = Vec::new();
+            let mut bytes = 0;
             for (module, import) in tables.imports().entries() {
                 budget.work(2)?;
                 if let ImportTarget::Name { name, .. } = import.target
-                    && let [b'@', .., b'@'] = name
+                    && routine::is_class_symbol(name)
                 {
                     let symbol = ClassSymbol {
                         module,
                         symbol: name,
                     };
                     budget.push(&mut symbols, symbol)?;
+                    budget.push(&mut own, (name, import.slot))?;
+                    bytes += name.len() as u64;
                 }
             }
+            budget.sort(own.len())?;
+            budget.work(2 * search_work(own.len()) * bytes)?;
+            own.sort_unstable();
+            imported.push(own);
         }
         let symbols = Symbols::build(symbols, budget)?;
         Ok(Self {
@@ -272,6 +310,7 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
             methods,
             names,
             symbols,
+            imported,
             read: Vec::new(),
         })
     }
@@ -307,6 +346,41 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
         body: Option<Sourced<SelfKind>>,
         budget: &mut Budget,
     ) -> Result<Entry> {
+        let (names, recorded) = self.recorded(code, budget)?;
+        let entry = match recorded {
+            Some(found) if found.settled => found.entry,
+            Some(found) => {
+                let named = self.named(code.image, &names, body, budget)?;
+                found.entry.join(named)
+            }
+            None => self.named(code.image, &names, body, budget)?,
+        };
+        self.read = names;
+        Ok(entry)
+    }
+
+    /// What the answers about the routine at `code` were read from.
+    pub fn declaration(&mut self, code: ImageVa, budget: &mut Budget) -> Result<Declaration<'a>> {
+        let (names, recorded) = self.recorded(code, budget)?;
+        let settled = recorded.as_ref().is_some_and(|recorded| recorded.settled);
+        let record = recorded.and_then(|recorded| recorded.record);
+        let said = if settled { &[][..] } else { &names[..] };
+        let declaration = Declaration {
+            record: record.and_then(|record| Some((record.class?, record.entry.name))),
+            name: said.first().map(|name| name.name),
+            others: said.len().saturating_sub(1),
+        };
+        self.read = names;
+        Ok(declaration)
+    }
+
+    /// The names of the routine at `code`, to be put back in `read`, and what
+    /// its records say, as in [`EntryReader::by_records`].
+    fn recorded(
+        &mut self,
+        code: ImageVa,
+        budget: &mut Budget,
+    ) -> Result<(Vec<Exported<'a>>, Option<Recorded<'a>>)> {
         let mut names = std::mem::take(&mut self.read);
         names.clear();
         self.visit_names(code, budget, |reader, name, budget| {
@@ -317,13 +391,8 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
             };
             budget.push(&mut names, name)
         })?;
-        let entry = match self.recorded(code, &mut names, budget)? {
-            Some((entry, true)) => entry,
-            Some((entry, false)) => entry.join(self.named(code.image, &names, body, budget)?),
-            None => self.named(code.image, &names, body, budget)?,
-        };
-        self.read = names;
-        Ok(entry)
+        let recorded = self.by_records(code, &mut names, budget)?;
+        Ok((names, recorded))
     }
 
     /// What the names of a routine of the image at `image` say.
@@ -353,14 +422,13 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
     /// What the records of the routine at `code` say, `None` when that is left
     /// to its `names`. The record of a generic method can have the address of
     /// another routine, so one that is of none of the names does not count.
-    /// With the answer goes whether it is settled that the record counts. When
-    /// not, the routine is what the record says or what the names do.
-    fn recorded(
+    /// The record is there when all that count are of one method.
+    fn by_records(
         &self,
         code: ImageVa,
         names: &mut [Exported<'a>],
         budget: &mut Budget,
-    ) -> Result<Option<(Entry, bool)>> {
+    ) -> Result<Option<Recorded<'a>>> {
         let methods = self.methods.at(code, budget)?;
         if methods.is_empty() {
             return Ok(None);
@@ -424,16 +492,27 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
         };
         let agree = (!names.is_empty()).then_some(agreed);
         let entry = record.says(own, class, agree);
+        let differing = |entry| Recorded {
+            record: None,
+            entry,
+            program: ProgramSet::EMPTY,
+            settled: true,
+        };
         Ok(match other_kind {
-            _ if !differ => Some((entry.under(supposed), settled)),
+            _ if !differ => Some(Recorded {
+                record: Some(record),
+                entry: entry.under(supposed),
+                program: supposed,
+                settled,
+            }),
             // Two methods that every name can be of, such as the overloads of
             // one, have in common what the names say.
             _ if agree == Some(true) => None,
             Some(other) if names.is_empty() => {
                 let eax = TypeAnswer::conflict(entry.eax.side(), other.eax.side());
-                Some((Entry { eax, first: None }, true))
+                Some(differing(Entry { eax, first: None }))
             }
-            _ => Some((Entry::unknown(Unknown::NotOneMethod, None), true)),
+            _ => Some(differing(Entry::unknown(Unknown::NotOneMethod, None))),
         })
     }
 
@@ -616,12 +695,16 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
         let is_class = self.symbols.is_first(class);
         let layout = self.classes.set().images()[from].classes().settled_layout();
         let known = is_class && signature.says_kind(layout);
-        let helper = if Helpers::is_base(symbol.symbol) {
-            Helper::Yes(ProgramSet::EMPTY)
-        } else {
-            self.helpers.import(class, from as u32, budget)?
-        };
+        let helper = self.imported_helper(from, class, budget)?;
         Ok(signature.entry(Class::External(class), known, helper))
+    }
+
+    /// What a class that the image at `from` imports may be.
+    fn imported_helper(&self, from: usize, class: SymbolId, budget: &mut Budget) -> Result<Helper> {
+        if Helpers::is_base(self.symbols.get(class).symbol) {
+            return Ok(Helper::Yes(ProgramSet::EMPTY));
+        }
+        self.helpers.import(class, from as u32, budget)
     }
 
     /// What `name` says of `Self`, or the answer when it leaves no class to
@@ -658,14 +741,17 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
         let Some(class) = class_symbol(name) else {
             return unknown(Unknown::NoSignature, None);
         };
-        if WITHOUT_SELF
-            .iter()
-            .any(|start| name[class.len()..].starts_with(start))
-        {
+        if is_without_self(&name[class.len()..]) {
             return unknown(Unknown::NoSelf, None);
         }
         Ok(Ok(Named { class, kinds }))
     }
+}
+
+/// Whether `member`, a name after that of its class, is of a class method that
+/// receives nothing for `Self`.
+fn is_without_self(member: &[u8]) -> bool {
+    WITHOUT_SELF.iter().any(|start| member.starts_with(start))
 }
 
 enum Typed {

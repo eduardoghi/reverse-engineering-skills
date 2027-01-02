@@ -1014,7 +1014,8 @@ fn target_label(target: MethodTarget) -> &'static str {
     }
 }
 
-fn safe_budgeted(name: &[u8], budget: &mut Budget) -> Result<String> {
+/// `name` as every output shows it, paid for before it is written.
+pub(crate) fn safe_budgeted(name: &[u8], budget: &mut Budget) -> Result<String> {
     budget.work(name.len() as u64)?;
     let capacity = safe_len(name);
     budget.work(capacity as u64)?;

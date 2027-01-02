@@ -68,6 +68,8 @@
 //! is linear and has no fixed point, so it is charged to the session alone. A flow whose
 //! definitions are within the ceiling never loses them for the loads.
 
+mod close;
+
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -79,10 +81,16 @@ use super::solve::{self, Meter, Program, VisitOrder};
 use super::state::spend;
 use super::transfer::{BinOp, Mem, NO_REG, Op, Src, View};
 use super::{FlowMeter, Observe, Solution, Stop};
-use crate::cfg::{CallRef, CfgBudget, CfgError, FaultSite, Flow, WorkKind, search_work, sort_work};
+use crate::cfg::{
+    CallRef, CfgBudget, CfgError, FaultSite, Flow, RelocationIndex, WorkKind, search_work,
+    sort_work,
+};
 use crate::locate::Exhaustion;
 use crate::x86::Instruction;
 use crate::{PeView, Va};
+
+pub use close::{Arguments, Origin, Reaching, Unfollowed};
+pub(crate) use close::{Closing, Wants};
 
 /// Most definitions that an answer lists. With more of them the register is unknown. Every
 /// register of every block keeps as many, and each one may bring another visit of the block.
@@ -139,6 +147,21 @@ pub enum Definitions {
 }
 
 impl Definitions {
+    /// The definitions `sites`, distinct and sorted, or unknown past the limit.
+    #[cfg(test)]
+    pub(crate) fn of(sites: &[DefSite]) -> Self {
+        match sites {
+            &[site] => Definitions::One(site),
+            _ if sites.is_empty() || sites.len() > DEFINITIONS => Definitions::Unknown,
+            _ => {
+                let mut all = [sites[0]; DEFINITIONS];
+                all[..sites.len()].copy_from_slice(sites);
+                let len = sites.len() as u8;
+                Definitions::Few(DefSites { sites: all, len })
+            }
+        }
+    }
+
     /// The definition that reaches the point through every path.
     pub fn single(&self) -> Option<DefSite> {
         match *self {
@@ -528,6 +551,10 @@ pub struct DefinitionStats {
     /// the work of following the loads.
     pub work: u64,
     pub load_work: u64,
+    /// Definitions in the lists, and the work of closing them, with that of saying which calls
+    /// they follow.
+    pub origins: u64,
+    pub close_work: u64,
     /// Most temporary bytes that a pass reserved.
     pub bytes: u64,
 }
@@ -887,6 +914,7 @@ impl Solution {
         image: &PeView<'_>,
         flow: &Flow,
         points: &mut DefinitionBuffers,
+        closing: Option<(&mut Closing, &RelocationIndex, &mut Wants<'_>)>,
         stats: &mut DefinitionStats,
     ) -> Result<Result<(), Exhaustion>, CfgError> {
         if flow.key != self.key || flow.blocks.len() != self.states.len() {
@@ -952,6 +980,32 @@ impl Solution {
                     stats.load_work += apart.spent;
                     stats.loads += points.loads.len() as u64;
                     run.map_err(Stop::Exhausted)?;
+                }
+                if let Some((closing, relocations, wants)) = closing {
+                    let mut apart = FlowMeter {
+                        budget: &mut *meter.budget,
+                        ceiling: u64::MAX,
+                        spent: 0,
+                        memory: u64::MAX,
+                    };
+                    let before = apart.budget.parent_mut().used().work;
+                    let end = |at: usize| {
+                        let block = &flow.blocks[at];
+                        block.start_rva + u32::from(block.len)
+                    };
+                    let read = close::Read {
+                        program: &program,
+                        calls: &flow.calls,
+                        relocations,
+                        base: image.image_base().0,
+                        solved: &solved,
+                        solution: self,
+                        ends: &end,
+                    };
+                    let run = close::close(&read, &points.found, closing, wants, &mut apart);
+                    stats.close_work += apart.budget.parent_mut().used().work - before;
+                    stats.origins += closing.origins.len() as u64;
+                    run?;
                 }
                 Ok(solved.visits)
             });

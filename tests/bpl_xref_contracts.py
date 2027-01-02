@@ -458,6 +458,10 @@ def vcall_forms(case, original, result):
                                  for row in answer["targets"] + answer["candidates"]]
             for key in VCALL_KEYS:
                 del answer[key]
+            for one in answer["alternatives"]:
+                if "module" not in one or one["type"] is None and one["module"] is not None:
+                    raise AssertionError(f"wrong module in {one}")
+                del one["module"]
         for document in documents:
             for answer in document:
                 if "error" in answer:

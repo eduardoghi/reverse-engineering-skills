@@ -123,6 +123,9 @@ pub struct SlotAnswer<'r> {
     /// one of the other classes, as when a method of a class turns `Self` into
     /// a class below it.
     pub lacking: usize,
+    /// The class of the first of those tables. Of a class and the ones below
+    /// it, each comes before those below it.
+    pub first_lacking: Option<ClassId>,
 }
 
 impl<'r> SlotAnswer<'r> {
@@ -181,6 +184,7 @@ struct Facts {
     open: OpenSet,
     program: ProgramSet,
     lacking: usize,
+    first_lacking: Option<ClassId>,
 }
 
 impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
@@ -231,6 +235,7 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
             bound,
             program: facts.program,
             lacking: facts.lacking,
+            first_lacking: facts.first_lacking,
         })
     }
 
@@ -333,7 +338,7 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
         for &class in classes {
             budget.work(1)?;
             let slot = self.vmt_slot(class, offset, budget)?;
-            if let Some((code, ended)) = facts.keep(slot) {
+            if let Some((code, ended)) = facts.keep(class, slot) {
                 let target = SlotTarget {
                     code,
                     class,
@@ -395,7 +400,7 @@ impl<'w, 's, 'a> SlotReader<'w, 's, 'a> {
                 }
                 continue;
             };
-            let Some(((stub, bounded), methods)) = facts.keep(slot).zip(held.methods) else {
+            let Some(((stub, bounded), methods)) = facts.keep(class, slot).zip(held.methods) else {
                 continue;
             };
             facts.program = facts.program.union(program);
@@ -597,12 +602,13 @@ fn forget_shorter(
 }
 
 impl Facts {
-    /// The code of `slot` and whether its table has a known end. What the
-    /// slot does not say opens the list.
-    fn keep(&mut self, slot: Slot) -> Option<(Va, bool)> {
+    /// The code of `slot`, of a table of `class`, and whether the table has a
+    /// known end. What the slot does not say opens the list.
+    fn keep(&mut self, class: ClassId, slot: Slot) -> Option<(Va, bool)> {
         let (bounded, code) = match slot {
             Slot::Absent => {
                 self.lacking += 1;
+                self.first_lacking.get_or_insert(class);
                 return None;
             }
             Slot::Code { va, bounded } => (bounded, Some(va)),
