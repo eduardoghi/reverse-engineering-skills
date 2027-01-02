@@ -1824,6 +1824,8 @@ HIDING_OPTIONS = {"nouser_xattr", "noxattr"}
 # Not FAT and exFAT, where macOS keeps the attributes of a file in another one, ._NAME. Nobody has seen whether those of
 # a replaced file are kept.
 SHOWN_MOUNTS_OF_MAC = {"apfs", "hfs"}
+# MNT_IGNORE_OWNERSHIP of sys/mount.h, which noowners sets. macOS then doesn't show the owner that the disk has.
+MAC_IGNORES_OWNERSHIP = 0x00200000
 NO_ATTRIBUTES = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
 Mount = namedtuple("Mount", "kind options")
 
@@ -1866,7 +1868,9 @@ def mac_mount(folder):
     # The name that an Intel Mac has for the function that fills the struct statfs of today.
     if getattr(library, "fstatfs$INODE64", library.fstatfs)(folder, found):
         return None
-    return Mount(found.raw[72:88].split(b"\0")[0].decode("ascii", "replace"), "")  # f_fstypename
+    kind = found.raw[72:88].split(b"\0")[0].decode("ascii", "replace")  # f_fstypename
+    flags = int.from_bytes(found.raw[64:68], sys.byteorder)  # f_flags
+    return Mount(kind, "noowners" if flags & MAC_IGNORES_OWNERSHIP else "")
 
 
 def listed_attributes(file):
@@ -1894,7 +1898,7 @@ def shows_attribute(file, name):
 def is_told(mount, file, is_mac=False):
     """Whether a mount is known to show what a file on it has that a new one has to keep."""
     if is_mac:
-        return mount.kind in SHOWN_MOUNTS_OF_MAC
+        return mount.kind in SHOWN_MOUNTS_OF_MAC and mount.options != "noowners"
     if mount.kind in SHOWN_MOUNTS:
         return True
     if mount.kind in DISK_MOUNTS:
@@ -3048,10 +3052,10 @@ these can't be kept, the old file stays. Other hard links to the old file keep i
 On Linux and macOS a file is only replaced on a file system that is known to show all that it has,
 and new files are written on any. Those are ext2 to ext4, btrfs, xfs, f2fs, bcachefs and zfs, unless
 mounted without ACLs or attributes, tmpfs, ramfs, overlay, FAT and exFAT on Linux, NFS that shows the
-ACL and the user.* attributes, which takes 4.2, and APFS and HFS+ on macOS. Every other one refuses,
-such as a share, an NTFS volume, any mount of FUSE, FAT and exFAT on macOS, and a folder of the host in
-a container or virtual machine, and so does a folder whose mount Linux doesn't tell, as without /proc.
-A macOS volume that ignores ownership doesn't show the owner that the disk has, which is then lost.
+ACL and the user.* attributes, which takes 4.2, and APFS and HFS+ on macOS, unless mounted with
+noowners. Every other one refuses, such as a share, an NTFS volume, any mount of FUSE, FAT and exFAT on
+macOS, and a folder of the host in a container or virtual machine, and so does a folder whose mount
+Linux doesn't tell, as without /proc.
 
 On Windows a replaced file keeps its owner, group, DACL, hidden, system, not content indexed and
 compressed attributes, named streams and creation time, or isn't replaced. The new content is

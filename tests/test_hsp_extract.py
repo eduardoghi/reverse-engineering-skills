@@ -252,6 +252,25 @@ class Rules(unittest.TestCase):
                     mock.patch.object(hsp.os, "getxattr", create=True, side_effect=lambda file, name: self.answer(answers[name])):
                 hsp.is_told(hsp.Mount(kind, "rw"), 0)
 
+    def test_file_is_not_replaced_on_a_mac_mount_that_ignores_ownership(self):
+        def system(result, flags, kind):
+            def fstatfs(folder, found):
+                # struct statfs of sys/mount.h has f_flags at byte 64 and f_fstypename at byte 72.
+                found[64:68], found[72:88] = flags.to_bytes(4, sys.byteorder), kind.ljust(16, b"\0")
+                return result
+
+            return mock.patch("ctypes.CDLL", return_value=SimpleNamespace(fstatfs=fstatfs))
+
+        ignores = 0x00200000  # MNT_IGNORE_OWNERSHIP
+        for kind in (b"apfs", b"hfs"):
+            for flags, options in ((0, ""), (0xffffffff ^ ignores, ""), (ignores, "noowners"), (0x00a01000, "noowners")):
+                with self.subTest(kind=kind, flags=hex(flags)), system(0, flags, kind):
+                    mount = hsp.mac_mount(0)
+                    self.assertEqual(mount, (kind.decode(), options))
+                    self.assertIs(hsp.is_told(mount, 0, is_mac=True), not options)
+        with system(-1, 0, b"apfs"):
+            self.assertIsNone(hsp.mac_mount(0))
+
     def answer(self, found):
         if isinstance(found, OSError):
             raise found
