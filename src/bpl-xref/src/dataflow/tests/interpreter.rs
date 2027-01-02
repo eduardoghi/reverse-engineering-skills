@@ -30,6 +30,12 @@
 //! must list one of them.
 
 mod definitions;
+mod exposure;
+mod frame;
+mod locals;
+mod notes;
+
+pub(super) use frame::notes_of;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -38,10 +44,11 @@ use iced_x86::{Mnemonic, Register};
 
 use super::super::audit_program;
 use super::super::domain::{
-    Arena, EAX, EBP, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
+    Arena, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
 };
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
+use super::super::left::{LEFT_PLACES, Left, Put, Received, Write};
 use super::super::points::{self, Position, Read};
 use super::super::solve::{
     self, Block, Fixpoint, Program, Succ, Unmetered, VisitOrder, state_height, xorshift,
@@ -122,18 +129,18 @@ fn checked(update: impl FnOnce(&mut Checked)) {
     });
 }
 
-pub(super) struct Random(pub(super) u64);
+pub(in crate::dataflow) struct Random(pub(in crate::dataflow) u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
         xorshift(&mut self.0)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(in crate::dataflow) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
-    fn coin(&mut self, one_in: u64) -> bool {
+    pub(super) fn coin(&mut self, one_in: u64) -> bool {
         self.below(one_in) == 0
     }
 
@@ -288,8 +295,22 @@ fn instruction(random: &mut Random) -> Vec<u8> {
             random.imm32().to_le_bytes().to_vec(),
         ]
         .concat(),
-        45 => vec![0x64, 0x89, 0x05 | (s << 3), 0, 0, 0, 0],
-        46 => vec![0x64, 0x8b, 0x05 | (d << 3), 0, 0, 0, 0],
+        // The block of the thread, at a fixed offset or from a register, and `gs:`.
+        45 | 46 => {
+            let store = random.coin(2);
+            let (opcode, reg) = if store { (0x89, s) } else { (0x8b, d) };
+            let offset = [0u8, 0, 4, 8, 0x18, 0x2c, 0x2c, 0x30][random.below(8) as usize];
+            match random.below(4) {
+                0 => [vec![0x65, opcode], memory(reg, random.reg(), disp)].concat(),
+                1 => [vec![0x64, opcode], memory(reg, random.reg(), offset as i8)].concat(),
+                // Past the block, where the stack of the machine is.
+                2 if random.coin(8) => {
+                    let to = (0x5a3c_0000 + 4 * random.below(1024) as u32).wrapping_sub(THREAD);
+                    [&[0x64, opcode, 0x05 | (reg << 3)], &to.to_le_bytes()[..]].concat()
+                }
+                _ => vec![0x64, opcode, 0x05 | (reg << 3), offset, 0, 0, 0],
+            }
+        }
         // The frame and its locals, the forms most code has.
         47 => match random.below(4) {
             0 => vec![0x89, 0x45 | (s << 3), (disp - 8) as u8],
@@ -352,10 +373,10 @@ fn summary(random: &mut Random) -> CallSummary {
         }),
         result: GprMask(if random.coin(2) { 1 } else { 0 }),
         preserved,
-        stack: if random.coin(3) {
-            StackDelta::Unknown
-        } else {
-            StackDelta::CalleePops(4 * random.below(4) as u16)
+        stack: match random.below(12) {
+            0..=2 => StackDelta::Unknown,
+            3 => StackDelta::LinksFrame,
+            _ => StackDelta::CalleePops(4 * random.below(4) as u16),
         },
         flow: [
             CallFlow::Returns,
@@ -368,6 +389,19 @@ fn summary(random: &mut Random) -> CallSummary {
             HypothesisSet::of(Hypothesis::RtlMeasured)
         },
         caller_frame: random.coin(4),
+        proof: match preserved[0].1 {
+            Preservation::BodyProven => HypothesisSet::of(Hypothesis::PrivateFrame),
+            _ => HypothesisSet::EMPTY,
+        },
+        left: Left::NOTHING,
+        writes_nothing: false,
+        moves_stack: false,
+        // Apart, so that the other draws do not depend on it.
+        gives_eax: match Random(random.0 ^ 0x5be0_cd19_137e_2179).coin(6) {
+            true => crate::dataflow::GivesBack::Received,
+            false => crate::dataflow::GivesBack::Unknown,
+        },
+        uses: GprMask(0),
     }
 }
 
@@ -399,10 +433,14 @@ pub(super) fn build(
             let instruction = decode_bytes(bytes, Va(address)).expect("valid instruction");
             assert_eq!(usize::from(instruction.len), bytes.len(), "{bytes:02x?}");
             address += bytes.len() as u64;
-            program.ops.push(transfer::lower(&instruction, || {
+            let op = transfer::lower(&instruction, || {
                 calls += 1;
                 calls - 1
-            }));
+            });
+            program
+                .first_dwords
+                .note(program.ops.len() as u32, &op, &program.summaries);
+            program.ops.push(op);
             program
                 .sites
                 .push((address - bytes.len() as u64 - 0x40_0000) as u32);
@@ -413,7 +451,6 @@ pub(super) fn build(
             program.succs.push(Succ {
                 target,
                 exceptional,
-                ebp_at: None,
             });
         }
         program.blocks.push(Block {
@@ -422,6 +459,8 @@ pub(super) fn build(
             first_succ,
             succs: program.succs.len() as u32 - first_succ,
             return_pop: None,
+            jumps_out: false,
+            saves_ebp: None,
         });
         code.push(instructions);
     }
@@ -498,6 +537,22 @@ struct Byte {
     own: bool,
 }
 
+/// The address of the block of the thread.
+const THREAD: u32 = 0x7ffd_e000;
+
+/// A read or a write of memory by an instruction of the function, and not by a callee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Access {
+    write: bool,
+    address: u32,
+    size: u32,
+    value: u32,
+    /// Whether the value is a frame address.
+    frame: bool,
+    /// Whether a write was at a frame address.
+    in_frame: bool,
+}
+
 /// A concrete machine. `frame[r]` tells whether register `r` holds a value
 /// derived from the stack pointer of the function. Each byte of memory has
 /// the same mark for its value, and another for whether the address it was
@@ -520,6 +575,14 @@ struct Machine {
     /// Every value that a load or a call of each site gave on the path, which
     /// an `Origin` of the site names one of.
     produced: HashSet<(u32, OriginKind, u32)>,
+    /// The direction flag, set when the string instructions go down.
+    down: bool,
+    /// The byte that every read gives, so that no value depends on where it was read.
+    uniform: Option<u8>,
+    /// What the instruction that runs read and wrote.
+    accesses: Vec<Access>,
+    /// The stack and the block of the thread have only the frame addresses that are written there.
+    clean: bool,
 }
 
 /// Field of a register as iced names it, `(index, mask, shift)`.
@@ -579,6 +642,10 @@ impl Machine {
             in_callee: false,
             site: 0,
             produced: HashSet::new(),
+            down: false,
+            uniform: None,
+            accesses: Vec::new(),
+            clean: false,
         }
     }
 
@@ -610,6 +677,9 @@ impl Machine {
     }
 
     fn byte(&mut self, address: u32, random: &mut Random) -> (u8, bool) {
+        if let Some(byte) = self.uniform {
+            return (byte, false);
+        }
         if let Some(byte) = self.memory.get(&address) {
             return (byte.value, byte.frame);
         }
@@ -618,7 +688,7 @@ impl Machine {
         let stack = self.below(address) && self.entry_esp().wrapping_sub(address) <= STACK;
         let byte = Byte {
             value: random.next() as u8,
-            frame: stack && random.coin(3),
+            frame: stack && !self.clean && random.coin(3),
             in_frame: stack,
             own: false,
         };
@@ -642,12 +712,35 @@ impl Machine {
             value |= u32::from(byte) << (8 * at);
             frame |= mark;
         }
+        self.note(false, address, size, value, frame, false);
         (value, frame)
+    }
+
+    fn note(
+        &mut self,
+        write: bool,
+        address: u32,
+        size: u32,
+        value: u32,
+        frame: bool,
+        in_frame: bool,
+    ) {
+        if !self.in_callee {
+            self.accesses.push(Access {
+                write,
+                address,
+                size,
+                value,
+                frame,
+                in_frame,
+            });
+        }
     }
 
     /// Writes `value`, whose frame mark is `frame`, at `address`, which is a
     /// frame address when `in_frame`.
     fn write(&mut self, address: u32, size: u32, value: u32, frame: bool, in_frame: bool) {
+        self.note(true, address, size, value, frame, in_frame);
         for at in 0..size {
             self.memory.insert(
                 address.wrapping_add(at),
@@ -674,16 +767,22 @@ impl Machine {
 
     fn address(&self, instruction: &Instruction) -> u32 {
         let memory = Self::mem_operand(instruction);
-        if memory.segment == Register::FS {
-            return 0x7ffd_e000u32.wrapping_add(memory.displacement);
-        }
+        let start = if memory.segment == Register::FS {
+            THREAD
+        } else {
+            0
+        };
         let part = |register: Register| match register {
             Register::None => 0,
             register => self.get(register).0,
         };
-        part(memory.base)
+        let address = part(memory.base)
             .wrapping_add(part(memory.index).wrapping_mul(u32::from(memory.scale)))
-            .wrapping_add(memory.displacement)
+            .wrapping_add(memory.displacement);
+        match memory.address_size {
+            crate::x86::CodeSize::Code16 => start.wrapping_add(address & 0xffff),
+            _ => start.wrapping_add(address),
+        }
     }
 
     fn address_frame(&self, instruction: &Instruction) -> bool {
@@ -709,7 +808,14 @@ impl Machine {
             OperandKind::Memory(_) => {
                 let address = self.address(instruction);
                 let size = Self::size(instruction);
-                self.load(address, size, random)
+                let (value, frame) = self.load(address, size, random);
+                // The block of the thread has addresses of the stack.
+                let thread = Self::mem_operand(instruction).segment == Register::FS;
+                let variables = address.wrapping_sub(THREAD + 0x2c) < 4;
+                (
+                    value,
+                    frame || (thread && !variables && !self.clean && random.coin(2)),
+                )
             }
             kind => panic!("operand {kind:?}"),
         }
@@ -776,6 +882,7 @@ impl Machine {
         random: &mut Random,
     ) -> bool {
         use Mnemonic as M;
+        self.accesses.clear();
         let size_mask = |register: Register| match register.size() {
             1 => 0xffu32,
             2 => 0xffff,
@@ -797,7 +904,7 @@ impl Machine {
                 };
                 self.set(Self::dst(instruction), value, frame);
             }
-            M::Add | M::Sub | M::And | M::Or | M::Xor | M::Adc => {
+            M::Add | M::Sub | M::And | M::Or | M::Xor | M::Adc | M::Sbb => {
                 let same = operands[0].kind == operands[1].kind;
                 let (a, fa) = self.operand(instruction, 0, random);
                 let (b, fb) = self.operand(instruction, 1, random);
@@ -807,6 +914,10 @@ impl Machine {
                     M::Add => (a.wrapping_add(b), fa || fb),
                     M::Adc => (
                         a.wrapping_add(b).wrapping_add(random.below(2) as u32),
+                        fa || fb,
+                    ),
+                    M::Sbb => (
+                        a.wrapping_sub(b).wrapping_sub(random.below(2) as u32),
                         fa || fb,
                     ),
                     M::Sub => (a.wrapping_sub(b), fa != fb),
@@ -940,44 +1051,104 @@ impl Machine {
                 let (eax, frame) = self.get(Register::EAX);
                 self.set(Register::EDX, ((eax as i32) >> 31) as u32, frame);
             }
+            M::Imul if operands.len() == 1 => {
+                let (a, fa) = self.get(Register::EAX);
+                let (b, fb) = self.operand(instruction, 0, random);
+                let product = i64::from(a as i32) * i64::from(b as i32);
+                self.set(Register::EAX, product as u32, fa || fb);
+                self.set(Register::EDX, (product >> 32) as u32, fa || fb);
+            }
+            M::Imul if operands.len() == 3 => {
+                let (a, fa) = self.operand(instruction, 1, random);
+                let (b, _) = self.operand(instruction, 2, random);
+                self.set(Self::dst(instruction), a.wrapping_mul(b), fa);
+            }
             M::Imul => {
                 let dst = Self::dst(instruction);
                 let (a, fa) = self.get(dst);
                 let (b, fb) = self.operand(instruction, 1, random);
                 self.set(dst, a.wrapping_mul(b), fa || fb);
             }
+            M::Mul if instruction.access.write_gpr.contains(Register::EDX) => {
+                let (a, fa) = self.get(Register::EAX);
+                let (b, fb) = self.operand(instruction, 0, random);
+                let product = u64::from(a) * u64::from(b);
+                self.set(Register::EAX, product as u32, fa || fb);
+                self.set(Register::EDX, (product >> 32) as u32, fa || fb);
+            }
+            M::Mulx => {
+                let (a, fa) = self.get(Register::EDX);
+                let (b, fb) = self.operand(instruction, 2, random);
+                let product = u64::from(a) * u64::from(b);
+                for (at, half) in [(1, product as u32), (0, (product >> 32) as u32)] {
+                    self.put(instruction, at, half, fa || fb);
+                }
+            }
+            M::Shld => {
+                let (a, fa) = self.operand(instruction, 0, random);
+                let (b, fb) = self.operand(instruction, 1, random);
+                let (count, fc) = self.operand(instruction, 2, random);
+                let count = count & 31;
+                if count != 0 {
+                    let value = a << count | b >> (32 - count);
+                    self.put(instruction, 0, value, fa || fb || fc);
+                }
+            }
+            M::Bswap => {
+                let dst = Self::dst(instruction);
+                let (value, frame) = self.get(dst);
+                self.set(dst, value.swap_bytes(), frame);
+            }
+            M::Cwde => {
+                let (value, frame) = self.get(Register::AX);
+                self.set(Register::EAX, value as u16 as i16 as u32, frame);
+            }
+            M::Xlatb => {
+                let (al, fa) = self.get(Register::AL);
+                let (ebx, _) = self.get(Register::EBX);
+                let (value, frame) = self.load(ebx.wrapping_add(al), 1, random);
+                self.set(Register::AL, value, frame || fa);
+            }
+            M::Cmpxchg8b => {
+                let address = self.address(instruction);
+                let in_frame = self.address_frame(instruction);
+                let old = [0, 4].map(|at| self.load(address.wrapping_add(at), 4, random));
+                let new = if random.coin(2) {
+                    [Register::EBX, Register::ECX].map(|register| self.get(register))
+                } else {
+                    old
+                };
+                for (at, (value, frame)) in new.into_iter().enumerate() {
+                    let address = address.wrapping_add(4 * at as u32);
+                    self.write(address, 4, value, frame, in_frame);
+                }
+                if new == old {
+                    self.set(Register::EAX, old[0].0, old[0].1);
+                    self.set(Register::EDX, old[1].0, old[1].1);
+                }
+            }
             M::Mul => {
                 let (al, fa) = self.get(Register::AL);
                 let (b, fb) = self.operand(instruction, 0, random);
                 self.set(Register::AX, al.wrapping_mul(b) & 0xffff, fa || fb);
             }
-            M::Stosd => {
-                let (count, fc) = self.get(Register::ECX);
-                let (edi, fd) = self.get(Register::EDI);
-                let (eax, fa) = self.get(Register::EAX);
-                for at in 0..count.min(64) {
-                    self.write(edi.wrapping_add(4 * at), 4, eax, fa, fd);
-                }
-                self.set(
-                    Register::EDI,
-                    edi.wrapping_add(count.wrapping_mul(4)),
-                    fd || fc,
-                );
-                self.set(Register::ECX, 0, false);
-            }
-            M::Movsd => {
-                let (count, fc) = self.get(Register::ECX);
-                let (esi, fs) = self.get(Register::ESI);
-                let (edi, fd) = self.get(Register::EDI);
-                for at in 0..count.min(64) {
-                    let (value, frame) = self.read(esi.wrapping_add(4 * at), 4, random);
-                    self.write(edi.wrapping_add(4 * at), 4, value, frame, fd);
-                }
-                let bytes = count.wrapping_mul(4);
-                self.set(Register::ESI, esi.wrapping_add(bytes), fs || fc);
-                self.set(Register::EDI, edi.wrapping_add(bytes), fd || fc);
-                self.set(Register::ECX, 0, false);
-            }
+            M::Movsb
+            | M::Movsw
+            | M::Movsd
+            | M::Stosb
+            | M::Stosw
+            | M::Stosd
+            | M::Lodsb
+            | M::Lodsw
+            | M::Lodsd
+            | M::Scasb
+            | M::Scasw
+            | M::Scasd
+            | M::Cmpsb
+            | M::Cmpsw
+            | M::Cmpsd => self.string(instruction, random),
+            M::Std => self.down = true,
+            M::Cld => self.down = false,
             M::Pushad => {
                 let esp = self.get(Register::ESP);
                 for register in [Register::EAX, Register::ECX, Register::EDX, Register::EBX] {
@@ -1016,6 +1187,31 @@ impl Machine {
                 }
                 _ => self.xmm = self.operand(instruction, 1, random),
             },
+            M::Xadd => {
+                let (old, fo) = self.operand(instruction, 0, random);
+                let (add, fa) = self.operand(instruction, 1, random);
+                let sum = old.wrapping_add(add);
+                // The address of the memory is that from before the register changes. In two
+                // registers that are the same one, the sum stays.
+                if let OperandKind::Memory(_) = operands[0].kind {
+                    self.put(instruction, 0, sum, fo || fa);
+                    self.put(instruction, 1, old, fo);
+                } else {
+                    self.put(instruction, 1, old, fo);
+                    self.put(instruction, 0, sum, fo || fa);
+                }
+            }
+            M::Cmpxchg => {
+                let (old, fo) = self.operand(instruction, 0, random);
+                let (new, fn_) = self.operand(instruction, 1, random);
+                // The processor writes the memory in both cases.
+                if random.coin(2) {
+                    self.put(instruction, 0, new, fn_);
+                } else {
+                    self.put(instruction, 0, old, fo);
+                    self.set(Register::EAX, old, fo);
+                }
+            }
             M::Call => {
                 let summary = summaries[*call];
                 *call += 1;
@@ -1024,6 +1220,76 @@ impl Machine {
             mnemonic => panic!("the interpreter has no rule for {mnemonic:?}"),
         }
         true
+    }
+
+    /// A string instruction, with a repeat prefix or without one, at addresses of 32 or 16 bits.
+    fn string(&mut self, instruction: &Instruction, random: &mut Random) {
+        use Mnemonic as M;
+        use Register as R;
+        let size = instruction.memory_size.size() as u32;
+        let short = instruction.operands().iter().any(|operand| {
+            matches!(operand.kind, OperandKind::Memory(memory)
+                if memory.address_size == crate::x86::CodeSize::Code16)
+        });
+        let [source, target, counter, value] = match (short, size) {
+            (true, 1) => [R::SI, R::DI, R::CX, R::AL],
+            (true, 2) => [R::SI, R::DI, R::CX, R::AX],
+            (true, _) => [R::SI, R::DI, R::CX, R::EAX],
+            (false, 1) => [R::ESI, R::EDI, R::ECX, R::AL],
+            (false, 2) => [R::ESI, R::EDI, R::ECX, R::AX],
+            (false, _) => [R::ESI, R::EDI, R::ECX, R::EAX],
+        };
+        let repeated = instruction.prefixes.0 & !crate::x86::Prefixes::SEGMENT != 0;
+        let (count, fc) = if repeated {
+            self.get(counter)
+        } else {
+            (1, false)
+        };
+        let step = if self.down { size.wrapping_neg() } else { size };
+        let (esi, fs) = self.get(source);
+        let (edi, fd) = self.get(target);
+        let (from, to) = match instruction.mnemonic {
+            M::Movsb | M::Movsw | M::Movsd | M::Cmpsb | M::Cmpsw | M::Cmpsd => (true, true),
+            M::Lodsb | M::Lodsw | M::Lodsd => (true, false),
+            _ => (false, true),
+        };
+        for at in 0..count.min(64) {
+            let (here, there) = (
+                esi.wrapping_add(step.wrapping_mul(at)),
+                edi.wrapping_add(step.wrapping_mul(at)),
+            );
+            match instruction.mnemonic {
+                M::Movsb | M::Movsw | M::Movsd => {
+                    let (value, frame) = self.read(here, size, random);
+                    self.write(there, size, value, frame, fd);
+                }
+                M::Stosb | M::Stosw | M::Stosd => {
+                    let (value, frame) = self.get(value);
+                    self.write(there, size, value, frame, fd);
+                }
+                M::Lodsb | M::Lodsw | M::Lodsd => {
+                    let (loaded, frame) = self.load(here, size, random);
+                    self.set(value, loaded, frame);
+                }
+                M::Cmpsb | M::Cmpsw | M::Cmpsd => {
+                    self.read(here, size, random);
+                    self.read(there, size, random);
+                }
+                _ => {
+                    self.read(there, size, random);
+                }
+            }
+        }
+        let bytes = count.wrapping_mul(step);
+        if from {
+            self.set(source, esi.wrapping_add(bytes), fs || fc);
+        }
+        if to {
+            self.set(target, edi.wrapping_add(bytes), fd || fc);
+        }
+        if repeated {
+            self.set(counter, 0, false);
+        }
     }
 
     /// An adversarial callee within `summary` and the convention, which also
@@ -1043,10 +1309,11 @@ impl Machine {
         } else {
             0
         };
+        let left = self.left(summary, random);
         let pops = match summary.stack {
             StackDelta::CalleePops(bytes) => u32::from(bytes) + extra,
-            StackDelta::Unknown if self.below(esp) => self.entry_esp().wrapping_sub(esp),
-            StackDelta::Unknown => 4 * random.below(u64::from(ARGS / 4) + 1) as u32,
+            _ if self.below(esp) => self.entry_esp().wrapping_sub(esp),
+            _ => 4 * random.below(u64::from(ARGS / 4) + 1) as u32,
         }
         .min(ARGS + STACK);
         // What the callee receives.
@@ -1055,13 +1322,14 @@ impl Machine {
             || [EAX, ECX, EDX]
                 .iter()
                 .any(|&reg| self.frame[usize::from(reg)]);
+        self.in_callee = true;
         for at in 0..pops {
             given |= self.read(esp.wrapping_add(at), 1, random).1;
         }
         // A callee that removes no bytes, or an unknown amount, has no
         // bound by the convention on what it reads above ESP. Under it, it
         // reads what the function wrote there and the incoming arguments.
-        if summary.stack == StackDelta::Unknown || pops == 0 {
+        if !matches!(summary.stack, StackDelta::CalleePops(_)) || pops == 0 {
             let start = esp.wrapping_add(pops);
             let end = self.entry_esp().wrapping_add(ARGS);
             let span = end.wrapping_sub(start);
@@ -1071,7 +1339,6 @@ impl Machine {
                 });
             }
         }
-        self.in_callee = true;
         let leak = |random: &mut Random| (given || abi) && random.coin(2);
         // The return address, the frame of the callee below it and its
         // arguments.
@@ -1098,6 +1365,19 @@ impl Machine {
         let value = random.imm32();
         let mark = leak(random);
         self.write(own, 4, value, mark, false);
+        // An exception frame where ESP was, with the EBP of the caller, whose
+        // address the callee keeps whatever it received.
+        if summary.stack == StackDelta::LinksFrame {
+            let ebp = usize::from(EBP);
+            for at in 0..4 {
+                let (value, mark) = match at {
+                    2 => (self.regs[ebp], self.frame[ebp]),
+                    _ => (random.imm32(), false),
+                };
+                self.write(esp.wrapping_add(4 * at), 4, value, mark, stack);
+            }
+            self.write(own, 4, esp, stack, false);
+        }
         // A callee that works in the frame of its caller writes by EBP, or
         // where an address kept before leads it.
         if summary.caller_frame {
@@ -1129,6 +1409,12 @@ impl Machine {
                 .wrapping_add(4 * random.below(u64::from(ARGS / 4)) as u32);
             let value = random.imm32();
             self.write(at, 4, value, false, true);
+        }
+        for (at, size, value, [frame, own]) in left {
+            for from in (0..size).step_by(4) {
+                let (at, size) = (at.wrapping_add(from), (size - from).min(4));
+                self.write(at, size, value, frame, own);
+            }
         }
         self.in_callee = false;
         if summary.flow != CallFlow::Returns {
@@ -1171,12 +1457,68 @@ impl Machine {
             StackDelta::CalleePops(bytes) => {
                 self.regs[usize::from(ESP)] = esp.wrapping_add(u32::from(bytes) + extra);
             }
-            StackDelta::Unknown => {
+            StackDelta::Unknown | StackDelta::LinksFrame => {
                 self.regs[usize::from(ESP)] = esp.wrapping_add(4 * random.below(5) as u32);
                 self.frame[usize::from(ESP)] = random.coin(2);
             }
         }
         true
+    }
+
+    /// Where the callee leaves the values of `summary`, with their bytes, and whether each value and
+    /// each place is by an address of the frame.
+    fn left(
+        &mut self,
+        summary: &CallSummary,
+        random: &mut Random,
+    ) -> Vec<(u32, u32, u32, [bool; 2])> {
+        let esp = usize::from(ESP);
+        let entry = self.regs[esp].wrapping_sub(4);
+        let mut received = |from: Received, random: &mut Random| {
+            self.in_callee = true;
+            let (value, frame) = match from {
+                Received::Register(ESP) => (entry, self.frame[esp]),
+                Received::Register(reg) => {
+                    let reg = usize::from(reg);
+                    (self.regs[reg], self.frame[reg])
+                }
+                Received::Argument(at) => self.read(entry.wrapping_add(at as u32), 4, random),
+                Received::Record => (0, false),
+            };
+            self.in_callee = false;
+            (value, frame)
+        };
+        let (base, own) = received(summary.left.base(), random);
+        let mut leave = |write: &Write, random: &mut Random| {
+            let at = base.wrapping_add(write.disp as u32);
+            let (value, frame) = match write.value {
+                _ if write.or_other && random.coin(2) => (random.imm32(), false),
+                Some(Put::Number(number)) => (number, false),
+                Some(Put::Received(from, more)) => {
+                    let (value, frame) = received(from, random);
+                    (value.wrapping_add(more as u32), frame)
+                }
+                None => (random.imm32(), false),
+            };
+            (at, u32::from(write.size), value, [frame, own])
+        };
+        let parts = summary.left.parts(&mut |_| Ok(())).expect("no quota");
+        // One of the paths leaves each value.
+        let mut out = Vec::new();
+        for writes in parts.places() {
+            let write = writes[random.below(writes.len() as u64) as usize];
+            out.push(leave(&write, random));
+        }
+        if summary.left.cut().is_some() && !out.is_empty() {
+            let disp = 4 * random.below(12) as i32 - 24;
+            let any = Write {
+                disp,
+                size: 4,
+                ..Write::default()
+            };
+            out.insert(0, leave(&any, random));
+        }
+        out
     }
 
     /// Whether every register and position belongs to its abstract value,
@@ -1516,12 +1858,19 @@ fn check_fixpoint(
                 machine.check(&state, keys, sets, broken, random)?;
                 checked += 1;
                 machine.site = site;
-                if !machine.step(instruction, &program.summaries, &mut call, broken, random) {
+                let mut summaries = program.summaries.clone();
+                if let transfer::Op::Call { summary } = *op
+                    && let Some(summary) = summaries.get_mut(summary as usize)
+                {
+                    *summary = summary.supposed_in(&state, keys);
+                }
+                if !machine.step(instruction, &summaries, &mut call, broken, random) {
                     alive = false;
                     break;
                 }
                 let mut cx = Cx {
                     summaries: &program.summaries,
+                    changes: &program.changes,
                     keys,
                     arena: Arena::Reading(sets),
                     pay: &mut |_| Ok(()),
@@ -1610,6 +1959,12 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
+        left: Left::NOTHING,
+        writes_nothing: false,
+        moves_stack: false,
+        gives_eax: crate::dataflow::GivesBack::Unknown,
+        uses: GprMask(0),
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
     let mut sets = Sets::default();
@@ -1639,6 +1994,78 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         HypothesisSet::of(Hypothesis::RtlMeasured)
     );
     assert!(state.reg(7).hypotheses().is_empty());
+}
+
+/// What the callee leaves in the frame is in the positions that it falls in, on top of anything
+/// else that it writes. An address that is not exact is out of the convention.
+#[test]
+fn what_a_callee_leaves_belongs_to_the_fixed_point() {
+    let mut random = Random(0x1f83_d9ab_fb41_bd6b);
+    let mut exact = 0;
+    for program in 0..3_000 {
+        let (mut blocks, succs, mut summaries) = random_blocks(&mut random);
+        blocks[0].splice(0..0, [vec![0x55], vec![0x89, 0xe5]]);
+        for summary in &mut summaries {
+            summary.left = left(&mut random);
+        }
+        let sample = build(&blocks, &succs, summaries);
+        let broken = HypothesisSet::of(Hypothesis::AbiAssumed);
+        if let Err(error) = check_paths(&sample, 12, broken, &mut random) {
+            panic!("program {program}: {error}\n{:?}", sample.code);
+        }
+        exact += LEFT_PLACES.take();
+    }
+    assert!(exact > 1_000, "{exact}");
+}
+
+/// Numbers at places told by one register or argument.
+fn left(random: &mut Random) -> Left {
+    let base = match random.below(3) {
+        0 => Received::Register(random.below(8) as u8),
+        1 => Received::Register(ESP),
+        _ => Received::Argument(4 + 4 * random.below(2) as i32),
+    };
+    let first = if base == Received::Register(ESP) {
+        4
+    } else {
+        -16
+    };
+    let first = first + if random.coin(4) { 2 } else { 0 };
+    let mut writes: Vec<Write> = Vec::new();
+    for _ in 0..random.below(5) {
+        let disp = first + 4 * random.below(6) as i32;
+        let (size, value) = match random.below(8) {
+            0 => (4, None),
+            1 => (1, None),
+            2 => (8, None),
+            3 | 4 => {
+                let from = match random.coin(2) {
+                    true => Received::Register(random.below(8) as u8),
+                    false => Received::Argument(4 + 4 * random.below(2) as i32),
+                };
+                let more = 4 * random.below(3) as i32 - 4;
+                (4, Some(Put::Received(from, more)))
+            }
+            _ => (4, Some(Put::Number(random.imm32()))),
+        };
+        if writes.iter().all(|other| other.disp != disp) {
+            let received = matches!(value, Some(Put::Received(..)));
+            let or_other = received && disp & 8 != 0;
+            let mut push = |value| {
+                writes.push(Write {
+                    disp,
+                    size,
+                    value,
+                    or_other,
+                });
+            };
+            push(value);
+            if or_other && disp & 4 != 0 {
+                push(Some(Put::Received(Received::Register(EBX), 0)));
+            }
+        }
+    }
+    Left::of(base, &writes, random.coin(6))
 }
 
 /// In programs that open a frame, the public answers of the positions of the

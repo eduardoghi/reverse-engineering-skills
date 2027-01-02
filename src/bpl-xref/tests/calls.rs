@@ -7,7 +7,9 @@ use bpl_xref::analysis::{Analysis, BranchSite, Enumeration};
 use bpl_xref::cfg::{CfgLimits, CfgResource};
 use bpl_xref::claim::SiteClaim;
 use bpl_xref::locate::Exhaustion;
-use bpl_xref::sites::{BranchForm, DirectSite, SCAN_BLOCK, SCAN_UNITS_PER_BYTE, scan_direct_sites};
+use bpl_xref::sites::{
+    BranchForm, DirectSite, ORDER_WORK, SCAN_BLOCK, SCAN_UNITS_PER_BYTE, scan_direct_sites,
+};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CallsReport, Limits, PeView, StoppedScan, Va, calls_command,
     parse_hex_address, parse_hex_int,
@@ -332,6 +334,98 @@ fn the_edges_of_the_scan_keep_their_sites() {
     );
 }
 
+/// The scan reads a section in blocks of `SCAN_BLOCK` bytes, and a call that
+/// starts in one block and ends in the next is a site like any other.
+#[test]
+fn a_call_across_two_blocks_of_the_scan_is_listed() {
+    // Where the second block of the executable section starts.
+    let limit = TEXT_RVA + SCAN_BLOCK as u32;
+    let start = limit - 0x20;
+    // Each place from which the five bytes of the call cross the limit.
+    for before in 1..=4 {
+        let site = limit - before;
+        let mut pe = callee();
+        pe.code(start, &[0x55, 0x8b, 0xec]);
+        pe.code(start + 3, &vec![0x90; (site - start - 3) as usize]);
+        pe.code(
+            site,
+            &rel32(&[0xe8], va(site).0 as u32, va(CALLEE).0 as u32),
+        );
+        pe.code(site + 5, &[0x5d, 0xc3]);
+        assert_eq!(
+            output(&pe.build(), &[hex(va(CALLEE))]),
+            format!(
+                "{NO_RELOCATIONS}0x{:08x}\n    call 0x{:08x}\n        function 0x{:08x}\n",
+                va(CALLEE).0,
+                va(site).0,
+                va(start).0,
+            ),
+            "{before} bytes before the limit"
+        );
+    }
+}
+
+/// A conditional branch of 32 bits, at each place around the limit between two
+/// blocks of the scan, is a site.
+#[test]
+fn a_conditional_branch_across_two_blocks_of_the_scan_is_a_site() {
+    let limit = TEXT_RVA + SCAN_BLOCK as u32;
+    // From the branch that ends at the limit to the one that starts at it.
+    for before in 0..=6 {
+        let site = limit - before;
+        let mut pe = callee();
+        pe.code(
+            site,
+            &rel32(&[0x0f, 0x84], va(site).0 as u32, va(CALLEE).0 as u32),
+        );
+        let mut budget = Budget::default();
+        let data = pe.build();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let scan = scan_direct_sites(&view, &[va(CALLEE)], &mut budget).unwrap();
+        assert_eq!(
+            scan.sites,
+            [DirectSite {
+                site: va(site),
+                target: va(CALLEE),
+                form: BranchForm::Jcc32 { condition: 4 },
+            }],
+            "{before} bytes before the limit"
+        );
+    }
+}
+
+/// The same for the two branches of 8 bits, whose displacement may be the
+/// first byte of the next block.
+#[test]
+fn a_short_branch_across_two_blocks_of_the_scan_is_a_site() {
+    let limit = TEXT_RVA + SCAN_BLOCK as u32;
+    let target = va(limit + 0x40);
+    for (opcode, form) in [
+        (0xeb, BranchForm::Jmp8),
+        (0x74, BranchForm::Jcc8 { condition: 4 }),
+    ] {
+        // From the branch that ends at the limit to the one that starts at it.
+        for before in 0..=2 {
+            let site = limit - before;
+            let mut pe = Pe::new();
+            pe.code(site, &[opcode, (target.0 - va(site + 2).0) as u8]);
+            let mut budget = Budget::default();
+            let data = pe.build();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let scan = scan_direct_sites(&view, &[target], &mut budget).unwrap();
+            assert_eq!(
+                scan.sites,
+                [DirectSite {
+                    site: va(site),
+                    target,
+                    form,
+                }],
+                "{opcode:#x} {before} bytes before the limit"
+            );
+        }
+    }
+}
+
 /// Each executable section is scanned, and its code has flows of its own.
 #[test]
 fn every_executable_section_is_scanned() {
@@ -548,7 +642,9 @@ fn an_unknown_name_is_an_error_and_a_hex_name_is_an_address() {
         CallsOptions::default(),
         Limits::default(),
     );
-    assert!(matches!(report, Err(CallsError::Unknown(ref text)) if text == "'Missing'"));
+    assert!(
+        matches!(report, Err(CallsError::Unknown { ref argument, .. }) if argument == "'Missing'")
+    );
     // `face` is read as 0xface, not as the export.
     let (out, _) = run(
         &data,
@@ -1095,6 +1191,71 @@ fn an_interrupted_scan_tells_how_far_it_got() {
     assert!(scan.sites.is_empty());
 }
 
+/// Each site pays for its place in the order when it is found, so a scan that a
+/// quota ends anywhere tells the ones that it found in order.
+#[test]
+fn a_scan_pays_for_the_order_of_its_sites_as_it_finds_them() {
+    let mut pe = Pe::new();
+    pe.text = noise(3, TEXT_RAW);
+    // The pass of the calls comes before the one of the conditional jumps.
+    let pair = [
+        (TEXT_RVA + 0x100, &[0x0f, 0x84][..]),
+        (TEXT_RVA + 0x110, &[0xe8]),
+    ];
+    for (site, opcode) in pair {
+        let target = va(TEXT_RVA + 0x200).0 as u32;
+        pe.code(site, &rel32(opcode, va(site).0 as u32, target));
+    }
+    let data = pe.build();
+    let targets = |rva: u32| -> Vec<Va> { (0..512).map(|at| va(rva + at)).collect() };
+    let scan = |targets: &[Va], work| {
+        let mut budget = Budget::default();
+        PeView::parse(&data, &mut budget).unwrap();
+        let mut budget = Budget::new(Limits {
+            work: budget.used().work.saturating_add(work),
+            ..Limits::default()
+        });
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let before = budget.used();
+        let scan = scan_direct_sites(&view, targets, &mut budget).unwrap();
+        let used = budget.used();
+        let memory = used.memory_bytes - before.memory_bytes;
+        (scan, used.work - before.work, memory)
+    };
+    let inside = targets(TEXT_RVA + 0x200);
+    let (full, paid, memory) = scan(&inside, 1 << 40);
+    let (none, other, without) = scan(&targets(0x7000_0000), 1 << 40);
+    assert!(full.sites.len() > 64 && none.sites.is_empty());
+    let found = |rva| {
+        full.sites
+            .iter()
+            .position(|one| one.site == va(rva))
+            .unwrap()
+    };
+    assert!(found(pair[0].0) < found(pair[1].0));
+    assert_eq!(paid - other, ORDER_WORK * full.sites.len() as u64);
+    // The list doubles from 4 on, and half of a block waits in a merge.
+    let mut grown = 4;
+    let mut items = SCAN_BLOCK / 2 + grown;
+    while grown < full.sites.len() {
+        grown *= 2;
+        items += grown;
+    }
+    assert_eq!(
+        (without, memory),
+        (0, (items * size_of::<DirectSite>()) as u64)
+    );
+    let mut cut = 0;
+    for work in (0..paid).step_by(97) {
+        let (scan, _, _) = scan(&inside, work);
+        assert!(scan.stopped.is_some());
+        assert!(scan.sites.is_sorted_by_key(|site| site.site));
+        assert!(scan.sites.iter().all(|site| full.sites.contains(site)));
+        cut += usize::from(!scan.sites.is_empty() && scan.sites.len() < full.sites.len());
+    }
+    assert!(cut > 8, "{cut}");
+}
+
 #[test]
 fn a_stopped_scan_is_reported_as_an_incomplete_enumeration() {
     let (data, _) = image();
@@ -1148,4 +1309,198 @@ fn calls_reads_only_claims() {
             assert!(!source.contains(raw), "{name} uses {raw}");
         }
     }
+}
+
+/// A reference through an operand inside a function that only its caller tells
+/// about gets its owner from the second examination too.
+#[test]
+fn a_reference_in_a_function_found_by_its_caller_names_it() {
+    const NEXT: u32 = 0x11a0;
+    let mut pe = Pe::new();
+    pe.code(START, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    pe.code(CALLEE, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    // Constants that end as no function does, then `push offset CALLEE`.
+    pe.code(NEXT - 4, b"\x03ABC");
+    pe.code(NEXT, &[0x55, 0x8b, 0xec, 0x68]);
+    pe.code(NEXT + 4, &(va(CALLEE).0 as u32).to_le_bytes());
+    pe.code(NEXT + 8, &[0x58, 0x5d, 0xc3]);
+    pe.code(
+        0x1200,
+        &rel32(&[0xe8], va(0x1200).0 as u32, va(NEXT).0 as u32),
+    );
+    pe.code(0x1205, &[0xc3]);
+    let args = [hex(va(CALLEE))];
+    let (out, report) = run(
+        &pe.build(),
+        &args,
+        CallsOptions::default(),
+        Limits::default(),
+    );
+    report.unwrap();
+    assert!(
+        out.contains(&format!("function 0x{:08x}\n", va(NEXT).0))
+            && out.contains("only a call or a jump says"),
+        "{out}"
+    );
+}
+
+/// A call inside a function that only its caller tells about gets its owner
+/// from the second examination, as an operand does.
+#[test]
+fn a_call_in_a_function_found_by_its_caller_names_it() {
+    const NEXT: u32 = 0x11a0;
+    let mut pe = callee();
+    // Constants that end as no function does, then a function that calls
+    // `CALLEE`, and its caller.
+    pe.code(NEXT - 4, b"\x03ABC");
+    caller(&mut pe, NEXT, &[0x5d, 0xc3]);
+    pe.code(
+        0x1200,
+        &rel32(&[0xe8], va(0x1200).0 as u32, va(NEXT).0 as u32),
+    );
+    pe.code(0x1205, &[0xc3]);
+    assert_eq!(
+        output(&pe.build(), &[hex(va(CALLEE))]),
+        format!(
+            "{NO_RELOCATIONS}0x{:08x}\n    call 0x{:08x}\n        function 0x{:08x}\n        only a \
+             call or a jump says a function starts there\n",
+            va(CALLEE).0,
+            va(NEXT + 3).0,
+            va(NEXT).0,
+        )
+    );
+}
+
+/// How many answers name the owner that only the second examination gives, with
+/// `work` for the whole command.
+fn named_by_the_caller(data: &[u8], work: u64) -> usize {
+    let mut budget = Budget::new(Limits {
+        work,
+        ..Limits::default()
+    });
+    let Ok(view) = PeView::parse(data, &mut budget) else {
+        return 0;
+    };
+    let mut out = Vec::new();
+    // A quota too small for the answer also ends the command, after its text.
+    let _ = calls_command(
+        &mut out,
+        &view,
+        &[hex(va(CALLEE))],
+        CallsOptions::default(),
+        &mut budget,
+    );
+    String::from_utf8(out)
+        .unwrap()
+        .matches("only a call or a jump says")
+        .count()
+}
+
+/// Each owner that the second examination gives is paid before it is kept, so
+/// the smallest quota that names one of two is less than the one that names
+/// both.
+fn each_of_two_owners_is_paid_by_itself(data: &[u8]) {
+    // The smallest quota with `owners` of them.
+    let smallest = |owners: usize| {
+        let (mut low, mut high) = (0, Limits::default().work);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if named_by_the_caller(data, middle) >= owners {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        assert!(named_by_the_caller(data, low) >= owners);
+        low
+    };
+    let (one, both) = (smallest(1), smallest(2));
+    assert!(one < both, "{one} {both}");
+}
+
+/// `CALLEE`, then `body` as a function after constants that end as no function
+/// does, and the caller that says where it starts.
+fn found_by_its_caller(body: &[u8]) -> Vec<u8> {
+    const NEXT: u32 = 0x11a0;
+    let mut pe = callee();
+    pe.code(NEXT - 4, b"\x03ABC");
+    pe.code(NEXT, body);
+    pe.code(
+        0x1200,
+        &rel32(&[0xe8], va(0x1200).0 as u32, va(NEXT).0 as u32),
+    );
+    pe.code(0x1205, &[0xc3]);
+    pe.build()
+}
+
+#[test]
+fn each_call_named_by_the_second_examination_is_paid_by_itself() {
+    // push ebp; mov ebp, esp; call CALLEE; call CALLEE; pop ebp; ret
+    let mut body = vec![0x55, 0x8b, 0xec];
+    body.extend(rel32(&[0xe8], va(0x11a3).0 as u32, va(CALLEE).0 as u32));
+    body.extend(rel32(&[0xe8], va(0x11a8).0 as u32, va(CALLEE).0 as u32));
+    body.extend([0x5d, 0xc3]);
+    each_of_two_owners_is_paid_by_itself(&found_by_its_caller(&body));
+}
+
+#[test]
+fn each_operand_named_by_the_second_examination_is_paid_by_itself() {
+    // push ebp; mov ebp, esp; push CALLEE; push CALLEE; pop eax; pop eax; pop ebp; ret
+    let mut body = vec![0x55, 0x8b, 0xec];
+    for _ in 0..2 {
+        body.push(0x68);
+        body.extend((va(CALLEE).0 as u32).to_le_bytes());
+    }
+    body.extend([0x58, 0x58, 0x5d, 0xc3]);
+    each_of_two_owners_is_paid_by_itself(&found_by_its_caller(&body));
+}
+
+/// A jump from another executable section names a start at a prologue that
+/// follows constants.
+#[test]
+fn a_jump_from_another_section_names_a_start_after_constants() {
+    const NEXT: u32 = 0x1200;
+    let mut pe = callee();
+    pe.code(NEXT - 4, b"\x03ABC");
+    caller(&mut pe, NEXT, &[0x5d, 0xc3]);
+    pe.data[0x10..0x15].copy_from_slice(&rel32(
+        &[0xe9],
+        va(DATA_RVA + 0x10).0 as u32,
+        va(NEXT).0 as u32,
+    ));
+    let mut data = pe.build();
+    // The second section header, executable like the first.
+    put32(&mut data, OPTIONAL + 96 + 16 * 8 + 40 + 36, 0x6000_0020);
+    let out = output(&data, &[hex(va(CALLEE))]);
+    assert!(
+        out.contains(&format!(
+            "    call 0x{:08x}\n        function 0x{:08x}\n        only a call or a jump says",
+            va(NEXT + 3).0,
+            va(NEXT).0
+        )),
+        "{out}"
+    );
+}
+
+/// The function two bytes after a frame with a short finally stub is the only
+/// owner of the call that starts it.
+#[test]
+fn a_call_that_follows_a_short_finally_stub_has_one_owner() {
+    let mut pe = callee();
+    let next = pe.finally_frame(0x1200, 0x1700);
+    pe.export("Run", 0x1200);
+    pe.export("Next", next);
+    pe.code(
+        next,
+        &rel32(&[0xe8], va(next).0 as u32, va(CALLEE).0 as u32),
+    );
+    pe.code(next + 5, &[0xc3]);
+    let out = output(&pe.build(), &[hex(va(CALLEE))]);
+    let call = va(next).0;
+    assert!(
+        out.contains(&format!(
+            "    call 0x{call:08x}\n        function 0x{call:08x}\n"
+        )),
+        "{out}"
+    );
 }

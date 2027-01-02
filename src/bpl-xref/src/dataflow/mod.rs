@@ -19,7 +19,11 @@
 //! with exception frames and jump tables, it has no frame transition of a
 //! frame it does not hold (`frame_orphans`), since a handler without a
 //! modeled edge is a path the dataflow cannot see, and no trap, and when the
-//! final states have no stack conflict.
+//! final states have no stack conflict. The one exception is the frame of a
+//! class constructor, whose unlink is the only orphan of its flow and whose
+//! link is a call that the caller of the analysis found
+//! ([`ConstructorFrame`]). The solution then says what it supposes
+//! ([`Solution::program`]).
 //!
 //! - A flow weakened or refused by a quota (`claim::budget_cause`, or a
 //!   shared quota that stopped it) gives [`DataflowResult::Incomplete`] with
@@ -51,19 +55,24 @@
 //! The work of the analysis (transfer steps, join comparisons, ordering and
 //! checks) of both phases is charged before it is done, to the session work
 //! of the CFG budget and to one ceiling of the flow, `72 * instructions +
-//! 4096` units ([`work_ceiling`], 64 per instruction until the 4B-2 charged the
-//! walks over the stack positions). The entry states, the final stack
+//! 4096` units ([`work_ceiling`]). The entry states, the final stack
 //! pointers, the positions and the sets must fit `96 * instructions + 4096`
-//! bytes ([`memory_ceiling`]), and every temporary
-//! byte is reserved before it is allocated. Either ceiling gives
-//! `Incomplete(Cfg(CfgResource::Dataflow))`. No global limit changes.
+//! bytes ([`memory_ceiling`]), and every temporary byte is reserved before it
+//! is allocated. Either ceiling gives `Incomplete(Cfg(CfgResource::Dataflow))`.
 
 mod census;
 mod defs;
 mod domain;
 mod effects;
+pub(crate) mod frame;
 mod hypotheses;
+mod left;
+#[expect(dead_code, reason = "only the tests read what a call may leave")]
+pub(crate) mod may;
 pub(crate) mod points;
+mod records;
+mod replaced;
+mod shown;
 mod solve;
 mod state;
 mod transfer;
@@ -72,38 +81,52 @@ mod transfer;
 mod tests;
 
 pub use census::Census;
-pub(crate) use defs::{Asked, Defined, DefinitionBuffers, most_loads};
+
 pub use defs::{
-    DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite, DefSites,
-    DefinitionStats, Definitions, definition_ceiling,
+    Arguments, DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite,
+    DefSites, DefinitionStats, Definitions, Origin, Reached, ReachedValue, Reaching, Reader,
+    TableSource, Unfollowed, Written, WrittenValue, definition_ceiling,
 };
+pub(crate) use defs::{
+    Asked, Closing, Defined, DefinitionBuffers, FirstDwords, Listing, Past, Positions, Wants,
+    most_loads,
+};
+#[cfg(test)]
+pub(crate) use defs::{LOST_AS_LOADS, REACHED_WORK};
 pub use domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, SET_ATOMS, SetId,
     Sets, VALUE_HEIGHT, Value,
 };
 pub use effects::{
-    CallEffects, CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta,
+    CallEffects, CallFlow, CallSummary, ConservativeEffects, GivesBack, Preservation, StackDelta,
 };
 pub use hypotheses::{Hypothesis, HypothesisSet};
+pub use left::{Left, MOST_LEFT, Put, Received, Write};
 pub use solve::{Counts, PhaseCounts, STATE_HEIGHT, StackCheck, VisitOrder, state_height};
 pub use state::{MAX_KEYS, State, StateView};
 
+use crate::abi::ConstructorFrame;
 use crate::cfg::{
     BLOCK_FINALLY_RETURN, CfgBudget, CfgError, CfgResource, CfgSessionHandle, EDGE_EXC_HANDLER,
-    FaultSite, Flow, FlowKey, FrameKind, RedecodeKind, Visit, WorkKind, search_work,
+    FaultSite, Flow, FlowKey, FlowStatus, PartialReason, RedecodeKind, Visit, WorkKind,
+    search_work,
 };
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
+use crate::program::{ProgramSet, Supposition};
 use crate::x86::Instruction;
 use crate::{PeView, Rva, Va};
 use domain::Arena;
 #[cfg(test)]
 pub(crate) use domain::with_test_sets;
+use replaced::{KEPT, Replaced};
+pub(crate) use shown::Known;
 pub(crate) use solve::Program;
 #[cfg(test)]
 pub(crate) use solve::STEP_WORK;
 #[cfg(test)]
 pub(crate) use solve::xorshift;
+pub(crate) use solve::{Pointed, Through};
 /// Work that the replays for the points charged for the positions so far in this thread.
 #[cfg(test)]
 pub(crate) fn replayed() -> u64 {
@@ -112,10 +135,9 @@ pub(crate) fn replayed() -> u64 {
 use solve::{Block, Meter, Succ};
 use transfer::{Cx, NO_SUMMARY, Op, Src, View};
 
-/// Work units of the flow ceiling per instruction, and once per flow. The 4B-1 set 64 per
-/// instruction for steps of constant cost. The 4B-2 made the steps on the stack positions
-/// pay each search, copy, shift and rebuild of the list, proportional to the positions, and
-/// recalibrated it to 72, the least of the measured values under which at most 0.1% of the
+/// Work units of the flow ceiling per instruction, and once per flow. The steps on the stack
+/// positions pay each search, copy, shift and rebuild of the list, proportional to the
+/// positions. With 72, the least of the measured values that does it, at most 0.1% of the
 /// flows that would be exact pass the ceilings. It bounds one flow only, and every unit is
 /// still charged to the session before it runs.
 pub const WORK_PER_INSTRUCTION: u64 = 72;
@@ -151,11 +173,26 @@ pub enum DegradeCause {
     /// The flow links or unlinks an exception frame it does not hold, so a
     /// handler may run on a path without a modeled edge.
     FrameOrphans,
+    /// A routine that the function calls returns with an exception frame that
+    /// it links, or no flow shows that it does not, so the handler of that
+    /// frame may come back into the function.
+    FrameLinkedByCall,
     /// The flow holds a trap, whose successor is not modeled.
     Traps,
+    /// The flow holds a jump or a return to another code segment, whose code
+    /// may come back to it.
+    FarBranch,
     /// A return or a join of the final states has two different known stack
     /// pointers.
     StackConflict,
+    /// A return finds a known address that is not the one that the function
+    /// received, so it does not go on after the call, or a routine that the
+    /// function calls receives an address below its stack pointer and may
+    /// change where it returns.
+    ReturnsElsewhere,
+    /// The function writes another handler over the one of an exception record that it linked, so a
+    /// handler runs without an edge. The address of the write rests on these hypotheses.
+    HandlerReplaced(HypothesisSet),
 }
 
 /// What the flow alone allows the dataflow to state.
@@ -187,8 +224,54 @@ pub fn flow_evidence(flow: &Flow) -> FlowEvidence {
         FlowEvidence::Degraded(DegradeCause::FrameOrphans)
     } else if flow.metrics.traps > 0 {
         FlowEvidence::Degraded(DegradeCause::Traps)
+    } else if flow.leaves_the_segment() {
+        FlowEvidence::Degraded(DegradeCause::FarBranch)
     } else {
         FlowEvidence::Exact
+    }
+}
+
+/// [`flow_evidence`], where the jumps to code out of the flow and the writes by `fs` of no frame of it
+/// are no doubt. It says nothing of that code nor of a handler, so it is only for what the flow does
+/// before the jumps and its returns.
+pub(crate) fn evidence_before_jumps(flow: &Flow) -> FlowEvidence {
+    let evidence = flow_evidence(flow);
+    let FlowEvidence::Degraded(DegradeCause::Flow(_) | DegradeCause::FrameOrphans) = evidence
+    else {
+        return evidence;
+    };
+    // The status keeps the first cause only, and each reference has its own.
+    let followed = matches!(
+        flow.status,
+        FlowStatus::Complete
+            | FlowStatus::Partial(
+                PartialReason::UnresolvedTarget | PartialReason::Resource(CfgResource::Span)
+            )
+    );
+    let is_call = |site: &u32| {
+        flow.calls
+            .binary_search_by_key(site, |call| call.site_rva)
+            .is_ok()
+    };
+    let mut others = flow.unresolved.iter().filter(|edge| !edge.is_jump_out());
+    let metrics = &flow.metrics;
+    if followed && metrics.traps == 0 && others.all(|edge| is_call(&edge.site_rva)) {
+        FlowEvidence::Exact
+    } else {
+        evidence
+    }
+}
+
+/// [`flow_evidence`], where the orphan of the constructor of `frame` is no
+/// doubt.
+pub(crate) fn evidence_with(flow: &Flow, frame: Option<ConstructorFrame>) -> FlowEvidence {
+    match flow_evidence(flow) {
+        FlowEvidence::Degraded(DegradeCause::FrameOrphans)
+            if frame.is_some_and(|frame| frame.call_in(flow).is_some()) =>
+        {
+            FlowEvidence::Exact
+        }
+        evidence => evidence,
     }
 }
 
@@ -210,8 +293,10 @@ pub struct DataflowMetrics {
     /// Phase 1, the positions and the sets.
     pub phases: PhaseCounts,
     pub stack: StackCheck,
-    /// Dataflow work charged, which is also the work done.
+    /// Dataflow work charged, which is also the work done, without `record_work`.
     pub work: u64,
+    /// Work of the search of what the code shows, which has a ceiling of its own.
+    pub record_work: u64,
     /// Re-decode work of the micro-operations.
     pub decode_work: u64,
     /// Bytes of the entry states and final stack pointers, and the most that
@@ -231,8 +316,23 @@ pub struct DataflowMetrics {
 pub struct Solution {
     key: FlowKey,
     exact: bool,
+    /// Whether the call that links the frame of a class constructor gives it its
+    /// object, as [`Origin::Created`] says.
+    makes_self: bool,
+    program: ProgramSet,
     states: Vec<State>,
     summaries: Vec<CallSummary>,
+    /// Whether some callee leaves values in what it received ([`Left`]).
+    leaves: bool,
+    /// [`solve::Fixpoint::given`].
+    given: Vec<Pointed>,
+    changes: solve::Changes,
+    /// What the function writes from the addresses that it receives.
+    through: Through,
+    /// The registers with an address of the frame that the values do not have, by the operation.
+    shown: Vec<Known>,
+    /// [`Solved::unframed`].
+    unframed: bool,
     keys: Vec<i32>,
     sets: Sets,
     hypotheses: HypothesisSet,
@@ -246,6 +346,7 @@ impl std::fmt::Debug for Solution {
         f.debug_struct("Solution")
             .field("key", &self.key)
             .field("exact", &self.exact)
+            .field("program", &self.program)
             .field("hypotheses", &self.hypotheses)
             .field("metrics", &self.metrics)
             .finish_non_exhaustive()
@@ -257,6 +358,9 @@ impl Drop for Solution {
     fn drop(&mut self) {
         drop(std::mem::take(&mut self.states));
         drop(std::mem::take(&mut self.summaries));
+        drop(std::mem::take(&mut self.given));
+        drop(std::mem::take(&mut self.changes));
+        drop(std::mem::take(&mut self.shown));
         drop(std::mem::take(&mut self.keys));
         drop(std::mem::take(&mut self.sets));
         if let Some(session) = self.session.take() {
@@ -296,6 +400,13 @@ impl Solution {
         self.exact
     }
 
+    /// What everything that the solution says supposes about the program,
+    /// [`Supposition::ConstructorFrame`] for a constructor analysed with its
+    /// frame.
+    pub fn program(&self) -> ProgramSet {
+        self.program
+    }
+
     /// Union of the hypotheses of the values at every point of the solution,
     /// before and after each instruction of each reached block. The reach
     /// hypothesis `Returns` is not among them.
@@ -317,10 +428,20 @@ impl Solution {
         &self.sets
     }
 
+    pub(crate) fn summaries(&self) -> &[CallSummary] {
+        &self.summaries
+    }
+
     /// The summary of the call at `index` of `Flow::calls`, the effect that
     /// the analysis applied there.
     pub(crate) fn summary(&self, index: usize) -> Option<&CallSummary> {
         self.summaries.get(index)
+    }
+
+    /// The arguments whose address the callee of the call at `site` of `flow` receives.
+    pub(crate) fn given_at(&self, flow: &Flow, site: u32) -> Pointed {
+        let call = flow.calls.binary_search_by_key(&site, |call| call.site_rva);
+        call.map_or(Pointed::default(), |at| self.given[at])
     }
 
     /// The entry states, in the order of `Flow::blocks`, for the tests. A
@@ -401,6 +522,7 @@ impl Solution {
                     let mut cx = Cx {
                         summaries: &self.summaries,
                         keys: &self.keys,
+                        changes: &self.changes,
                         arena: Arena::Reading(&self.sets),
                         pay: &mut pay,
                         ranks: None,
@@ -557,7 +679,17 @@ fn program_bytes(flow: &Flow, instructions: u64) -> u64 {
         .saturating_mul((size_of::<Op>() + size_of::<u32>()) as u64)
         .saturating_add(blocks.saturating_mul(size_of::<Block>() as u64))
         .saturating_add(edges.saturating_mul(size_of::<Succ>() as u64))
-        .saturating_add(calls.saturating_mul(size_of::<CallSummary>() as u64))
+        .saturating_add(
+            calls.saturating_mul((size_of::<CallSummary>() + size_of::<solve::Pointed>()) as u64),
+        )
+}
+
+/// What the building of the program of `flow` is charged besides the decoding.
+fn setup_work(flow: &Flow) -> u64 {
+    let jumps = flow.unresolved.iter().filter(|edge| edge.is_jump_out());
+    let searches = (flow.edges.len() + jumps.count()) as u64;
+    SETUP_WORK * (flow.blocks.len() + flow.calls.len()) as u64
+        + searches.saturating_mul(search_work(flow.blocks.len()))
 }
 
 /// Decodes the blocks of `flow` into a program, charging the decoding as a
@@ -570,12 +702,7 @@ fn program(
     instructions: u64,
     observer: &mut dyn Observe,
 ) -> Result<Program, Stop> {
-    let blocks = flow.blocks.len() as u64;
-    let edges = flow.edges.len() as u64;
-    meter.charge(
-        SETUP_WORK * (blocks + flow.calls.len() as u64)
-            + edges.saturating_mul(search_work(flow.blocks.len())),
-    )?;
+    meter.charge(setup_work(flow))?;
     let mut program = Program {
         blocks: Vec::with_capacity(flow.blocks.len()),
         ops: Vec::with_capacity(instructions as usize),
@@ -583,6 +710,8 @@ fn program(
         succs: Vec::with_capacity(flow.edges.len()),
         entry: 0,
         summaries: Vec::with_capacity(flow.calls.len()),
+        first_dwords: FirstDwords::default(),
+        changes: solve::Changes::new(),
     };
     program
         .summaries
@@ -592,15 +721,20 @@ fn program(
     for (at, block) in flow.blocks.iter().enumerate() {
         let first_op = index(program.ops.len())?;
         let ops = &mut program.ops;
-        let sites = &mut program.sites;
+        let first_dwords = &mut program.first_dwords;
+        let (sites, summaries) = (&mut program.sites, &program.summaries);
+        first_dwords.enter();
         let walk =
             meter
                 .budget
                 .visit_block(image, flow, block, RedecodeKind::Semantic, |instruction| {
                     observer.instruction(at, instruction);
-                    ops.push(transfer::lower(instruction, || {
+                    let op = transfer::lower(instruction, || {
                         summary_index(flow, base, instruction.address)
-                    }));
+                    });
+                    first_dwords.note(ops.len() as u32, &op, summaries);
+                    first_dwords.note_test(ops.len() as u32, &op, instruction);
+                    ops.push(op);
                     sites.push(site_of(base, instruction.address));
                     Visit::Continue
                 });
@@ -613,20 +747,18 @@ fn program(
         }
         let first_succ = index(program.succs.len())?;
         let first = block.edge_first as usize;
+        let mut saves_ebp = None;
         for edge in &flow.edges[first..first + usize::from(block.edge_count)] {
             let target = starts
                 .binary_search(&edge.target_rva)
                 .map_err(|_| Stop::Error(CfgError::Internal("edge to no block start")))?;
             let exceptional = edge.kind == EDGE_EXC_HANDLER;
-            let ebp_at = if exceptional {
-                handler_ebp(flow, effects, &program, first_op, edge.target_rva)
-            } else {
-                None
-            };
+            if exceptional && saves_ebp.is_none() {
+                saves_ebp = Some(handler_ebp(flow, effects, &program, first_op));
+            }
             program.succs.push(Succ {
                 target: index(target)?,
                 exceptional,
-                ebp_at,
             });
         }
         let op_count = index(program.ops.len())? - first_op;
@@ -642,7 +774,18 @@ fn program(
             first_succ,
             succs: index(program.succs.len())? - first_succ,
             return_pop,
+            jumps_out: false,
+            saves_ebp: saves_ebp.flatten(),
         });
+    }
+    for edge in flow.unresolved.iter().filter(|edge| edge.is_jump_out()) {
+        let after = starts.partition_point(|&start| start <= edge.site_rva);
+        if let Some(block) = after
+            .checked_sub(1)
+            .and_then(|at| program.blocks.get_mut(at))
+        {
+            block.jumps_out = true;
+        }
     }
     let entry = image
         .va_to_rva(flow.key.start)
@@ -654,20 +797,24 @@ fn program(
     Ok(program)
 }
 
-/// The operation of the block from `first_op` that pushes the frame pointer
-/// of the try/finally frame whose body is `target`, when `effects` has the
-/// evidence of H-EBP-HANDLER for the routine of its stub.
+/// The operation of the block from `first_op`, the last one lowered, that
+/// pushes the frame pointer of the exception frame that the block opens, when
+/// `effects` has the evidence of `EbpHandler` for the routine of its stub.
+/// The block ends as it links the frame, so its handler edges are all of that
+/// frame, and a handler of more than one frame joins what each of them saved.
 fn handler_ebp(
     flow: &Flow,
     effects: &dyn CallEffects,
     program: &Program,
     first_op: u32,
-    target: u32,
 ) -> Option<u32> {
-    let frame = flow
-        .exception_frames
-        .iter()
-        .find(|frame| frame.kind == FrameKind::Finally && frame.body_rva == target)?;
+    let sites = &program.sites[first_op as usize..];
+    let (&start, &link) = (sites.first()?, sites.last()?);
+    let frames = &flow.exception_frames;
+    let after = frames.partition_point(|frame| frame.open_rva <= link);
+    let frame = frames[..after]
+        .last()
+        .filter(|frame| frame.open_rva >= start)?;
     if !effects.handler_ebp(flow, frame) {
         return None;
     }
@@ -702,6 +849,7 @@ pub fn analyse(
         budget,
         image,
         flow,
+        None,
         effects,
         options,
         &mut Unobserved,
@@ -724,6 +872,7 @@ pub fn analyse_census(
         budget,
         image,
         flow,
+        None,
         effects,
         options,
         &mut Unobserved,
@@ -732,8 +881,6 @@ pub fn analyse_census(
     .map(|(result, census)| (result, census.flatten()))
 }
 
-/// Sees each instruction that the analysis decodes for its program, with the
-/// index of its block in `Flow::blocks`, in the order of the blocks.
 /// What the dataflow of a body shows about ESP, EBX, ESI, EDI and EBP at
 /// its normal returns, every call of the body under [`ConservativeEffects`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -744,10 +891,34 @@ pub struct KeptAtReturns {
     /// reached normal return holds the entry value of the register, `None`
     /// when one may hold another.
     pub kept: [Option<HypothesisSet>; 4],
+    /// The ones that every reached return has with a value that nothing brings
+    /// from the entry, by the rules of `replaced`, bit `n` for the register `n`
+    /// of `kept`.
+    pub replaced: u8,
+    /// What every reached return leaves for certain, when it was asked.
+    pub left: Left,
     /// The hypotheses under which every reached normal return finds its
     /// return address where the call left it, `None` when ESP may be
     /// elsewhere.
     pub stack: Option<HypothesisSet>,
+    /// A return finds a known address that is not the one of the caller, and
+    /// the other fields say nothing.
+    pub elsewhere: bool,
+    /// What every reached return has in EAX, when it is what the function received there, under any
+    /// hypothesis, or one number.
+    pub gives_eax: GivesBack,
+    /// Some instruction takes ESP from an EBP that is not shown to be an address of the stack of the
+    /// call, when it was asked.
+    pub switches: bool,
+}
+
+/// What to find of a body besides the registers that it keeps.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Asks {
+    /// [`KeptAtReturns::left`].
+    pub leaves: bool,
+    /// [`KeptAtReturns::switches`].
+    pub switches: bool,
 }
 
 /// [`KeptAtReturns`] of `flow`, `None` when a return or a join of its paths
@@ -760,11 +931,14 @@ pub(crate) fn kept_at_returns(
     budget: &mut CfgBudget<'_>,
     image: &PeView<'_>,
     flow: &Flow,
+    asks: Asks,
 ) -> Result<Result<Option<KeptAtReturns>, Exhaustion>, CfgError> {
-    let (result, replay) = analyse_with(
+    let (result, replay) = analyse_under(
+        evidence_before_jumps,
         budget,
         image,
         flow,
+        None,
         &ConservativeEffects,
         DataflowOptions {
             diagnostics: false,
@@ -779,6 +953,7 @@ pub(crate) fn kept_at_returns(
                 &solution.keys,
                 &solution.sets,
                 &solution.summaries,
+                asks,
             )
         },
     )?;
@@ -789,11 +964,14 @@ pub(crate) fn kept_at_returns(
         }
         (
             DataflowResult::Degraded {
-                cause: DegradeCause::StackConflict,
+                cause:
+                    cause @ (DegradeCause::StackConflict
+                    | DegradeCause::ReturnsElsewhere
+                    | DegradeCause::HandlerReplaced(_)),
                 ..
             },
             _,
-        ) => Ok(None),
+        ) => Ok(nothing_kept(cause)),
         (DataflowResult::Degraded { .. }, _) => {
             return Err(CfgError::Internal("a proof of a flow that is not exact"));
         }
@@ -804,37 +982,29 @@ pub(crate) fn kept_at_returns(
 /// [`kept_at_returns`] of the exact `flow` on `program`, which an exact
 /// analysis of it with other call effects decoded, so its blocks are not
 /// decoded again. `solution` is that analysis. When each of its calls has
-/// the conservative effect its fixed point is the one of [`kept_at_returns`]
-/// and only the returns are replayed. Otherwise the work is charged as
+/// the conservative effect and no handler has or had the frame pointer of
+/// `EbpHandler`, it is the one of [`kept_at_returns`] and only the returns
+/// are replayed. Otherwise the program gets the conservative effects and is
+/// solved as there ([`solve_whole`]), and the work is charged as
 /// [`kept_at_returns`] charges it, the setup of the program included, so
-/// both meet the ceilings of the flow alike, and the temporary bytes of the
-/// solver are reserved before it runs. `None`, with no work, when a handler
-/// edge of the program depends on the effects it was built with (the frame
-/// pointer of H-EBP-HANDLER), so only [`kept_at_returns`] gives the proof.
+/// both meet the ceilings of the flow alike. The temporary bytes of the
+/// solver are reserved before it runs. The program is of no use after it.
 pub(crate) fn kept_in_program(
     budget: &mut CfgBudget<'_>,
     flow: &Flow,
-    program: &Program,
+    program: &mut Program,
     solution: &Solution,
-) -> Option<Result<Option<KeptAtReturns>, Exhaustion>> {
-    if program.succs.iter().any(|succ| succ.ebp_at.is_some()) {
-        return None;
-    }
-    Some(solved_kept(budget, flow, program, solution))
-}
-
-fn solved_kept(
-    budget: &mut CfgBudget<'_>,
-    flow: &Flow,
-    program: &Program,
-    solution: &Solution,
+    asks: Asks,
 ) -> Result<Option<KeptAtReturns>, Exhaustion> {
     let calls = solution.summaries.len();
-    if solution
-        .summaries
-        .iter()
-        .zip(&flow.calls)
-        .all(|(summary, call)| *summary == ConservativeEffects::SUMMARY.at(call))
+    let handlers =
+        solution.unframed || program.blocks.iter().any(|block| block.saves_ebp.is_some());
+    if !handlers
+        && solution
+            .summaries
+            .iter()
+            .zip(&flow.calls)
+            .all(|(summary, call)| *summary == ConservativeEffects::SUMMARY.at(call))
     {
         return returns_kept(
             budget,
@@ -843,6 +1013,7 @@ fn solved_kept(
             &solution.keys,
             &solution.sets,
             &solution.summaries,
+            asks,
         )
         .map(Some);
     }
@@ -859,53 +1030,58 @@ fn solved_kept(
         return Err(Exhaustion::Cfg(CfgResource::Dataflow));
     }
     let temp = memory_ceiling(instructions)
-        .saturating_add((calls * size_of::<CallSummary>()) as u64)
+        .saturating_add((calls * (size_of::<CallSummary>() + size_of::<solve::Pointed>())) as u64)
         .saturating_add(solve::solver_bytes(blocks));
     meter
         .budget
         .reserve_temp(temp)
         .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
-    let mut summaries = Vec::with_capacity(calls);
-    summaries.extend(
-        flow.calls
-            .iter()
-            .map(|call| ConservativeEffects::SUMMARY.at(call)),
-    );
     let mut sets = Sets::default();
     let run = (|| {
-        meter.charge(
-            SETUP_WORK * (blocks + flow.calls.len() as u64)
-                + (flow.edges.len() as u64).saturating_mul(search_work(flow.blocks.len())),
-        )?;
-        let fixpoint = solve::solve_with(
-            program,
-            &summaries,
-            VisitOrder::ReversePostorder,
-            &mut meter,
-            &mut sets,
-        )?;
-        let stack = solve::check_stack(program, &fixpoint, &mut meter)?;
-        if stack.conflict() {
-            return Ok(None);
+        meter.charge(setup_work(flow))?;
+        program.summaries = Vec::with_capacity(calls);
+        let effects = flow.calls.iter();
+        let effects = effects.map(|call| ConservativeEffects::SUMMARY.at(call));
+        program.summaries.extend(effects);
+        program.changes = solve::Changes::new();
+        for block in &mut program.blocks {
+            block.saves_ebp = None;
+        }
+        let order = VisitOrder::ReversePostorder;
+        let solved = solve_whole(&mut meter, flow, program, None, order, &mut sets)?;
+        if let Some(cause) = solved.stack.conflict() {
+            return Ok(nothing_kept(cause));
         }
         returns_kept(
             meter.budget,
             program,
-            &fixpoint.entry,
-            &fixpoint.keys,
+            &solved.fixpoint.entry,
+            &solved.fixpoint.keys,
             &sets,
-            &summaries,
+            &program.summaries,
+            asks,
         )
         .map(Some)
     })();
-    drop((summaries, sets));
+    program.summaries = Vec::new();
+    program.changes = solve::Changes::new();
+    drop(sets);
     meter.budget.release_temp(temp, FaultSite::DataflowTemp);
     run
 }
 
+/// [`kept_at_returns`] of a flow that `cause` refuses once it is solved.
+fn nothing_kept(cause: DegradeCause) -> Option<KeptAtReturns> {
+    (cause == DegradeCause::ReturnsElsewhere).then(|| KeptAtReturns {
+        elsewhere: true,
+        ..KeptAtReturns::default()
+    })
+}
+
 /// The registers that every reached normal return of `program` gives back,
-/// from the entry states of its fixed point. The replay of each block that
-/// returns is charged as dataflow work before it runs.
+/// and the ones that they replace, from the entry states of its fixed point.
+/// The replay of each block that returns is charged as dataflow work before it
+/// runs.
 fn returns_kept(
     budget: &mut CfgBudget<'_>,
     program: &Program,
@@ -913,12 +1089,19 @@ fn returns_kept(
     keys: &[i32],
     sets: &Sets,
     summaries: &[CallSummary],
+    asks: Asks,
 ) -> Result<KeptAtReturns, Exhaustion> {
     let mut out = KeptAtReturns {
         reached: 0,
         kept: [Some(HypothesisSet::EMPTY); 4],
+        replaced: 0,
+        left: Left::NOTHING,
         stack: Some(HypothesisSet::EMPTY),
+        elsewhere: false,
+        gives_eax: GivesBack::Unknown,
+        switches: false,
     };
+    let mut replaced = Replaced::default();
     for (at, block) in program.blocks.iter().enumerate() {
         let entry = &states[at];
         let Some(pop) = block.return_pop.filter(|_| entry.reached()) else {
@@ -931,14 +1114,39 @@ fn returns_kept(
         let mut cx = Cx {
             summaries,
             keys,
+            changes: &program.changes,
             arena: Arena::Reading(sets),
             pay: &mut pay,
             ranks: None,
         };
         let mut state = transfer::start(entry, &mut cx)?;
+        let mut put = None;
         for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
+            if left::touches(op) {
+                put = put_by(&state, op, put, sets);
+            }
             transfer::apply(&mut state, op, *site, &mut cx)?;
         }
+        let gives = |value: Value| match value.kind() {
+            Kind::Entry { reg: EAX, delta: 0 } => GivesBack::Received,
+            Kind::Const(at) => match put {
+                Some((place, table)) if place == at => GivesBack::Object(table),
+                _ => GivesBack::Number(at),
+            },
+            _ => GivesBack::Unknown,
+        };
+        let eax = state.reg(EAX);
+        let gives = match eax.kind() {
+            Kind::Set(set) => {
+                let atoms = sets.atoms(set).iter().map(|&atom| gives(atom));
+                atoms.reduce(GivesBack::join).unwrap_or_default()
+            }
+            _ => gives(eax),
+        };
+        out.gives_eax = match out.reached {
+            0 => gives,
+            _ => out.gives_eax.join(gives),
+        };
         out.reached += 1;
         // the return itself removes its address and `pop` bytes
         let esp = state.reg(ESP);
@@ -950,8 +1158,9 @@ fn returns_kept(
             .stack
             .filter(|_| esp.kind() == left)
             .map(|hypotheses| hypotheses.union(esp.hypotheses()));
-        for (kept, reg) in out.kept.iter_mut().zip([EBX, ESI, EDI, EBP]) {
+        for (which, (kept, reg)) in out.kept.iter_mut().zip(KEPT).enumerate() {
             let value = state.reg(reg);
+            replaced.see(budget, which, value, sets)?;
             *kept = match (*kept, value.kind()) {
                 (
                     Some(hypotheses),
@@ -964,9 +1173,105 @@ fn returns_kept(
             };
         }
     }
+    out.replaced = replaced.finish(budget, program, states, keys, sets, summaries)?;
+    let mut jumps = program.blocks.iter().zip(states);
+    if asks.switches {
+        out.switches = switches_stack(budget, program, states, keys, sets, summaries)?;
+    }
+    if asks.leaves
+        && (out.reached != 0 || jumps.any(|(block, state)| block.jumps_out && state.reached()))
+    {
+        out.left = left::left(budget, program, states, keys, sets, summaries)?;
+    }
     Ok(out)
 }
 
+/// The last number that a block put in a dword at a fixed address, with the address first, after
+/// `op`, which may write in memory. `before` is the one before it.
+fn put_by(state: &State, op: &Op, before: Option<(u32, u32)>, sets: &Sets) -> Option<(u32, u32)> {
+    let fixed = |value: Value| match value.kind() {
+        Kind::Const(number) if value.hypotheses().is_empty() => Some(number),
+        _ => None,
+    };
+    if let Op::Store { mem, src } = *op
+        && mem.size == 4
+        && let Some((Kind::Const(at), HypothesisSet::EMPTY)) = transfer::address(state, mem, sets)
+    {
+        let number = match src {
+            Src::Imm(number) => Some(number),
+            Src::Reg(view) if view.part == Part::Full => fixed(state.reg(view.reg)),
+            _ => None,
+        };
+        return number.map(|number| (at, number));
+    }
+    let is_own = |mem| transfer::is_own(state, mem, sets);
+    before.filter(|_| transfer::stored(op).is_some_and(is_own))
+}
+
+/// Whether `op` gives `to` the value of `from`, or a constant distance of it, for ESP and EBP.
+fn takes_from(op: &Op, to: Gpr, from: Gpr) -> bool {
+    match *op {
+        Op::Leave => (to, from) == (ESP, EBP),
+        Op::Move {
+            dst,
+            src: Src::Reg(src),
+        } => (dst.reg, src.reg) == (to, from),
+        Op::Lea {
+            dst, base, index, ..
+        } => (dst, base, index) == (to, from, transfer::NO_REG),
+        _ => false,
+    }
+}
+
+/// Whether some instruction of `program` takes ESP from an EBP that is not shown to be an address of
+/// the stack of the call, as one that the body takes from the stack after a loop that moves ESP.
+/// The replay of each block is charged as the ones of [`returns_kept`].
+fn switches_stack(
+    budget: &mut CfgBudget<'_>,
+    program: &Program,
+    states: &[State],
+    keys: &[i32],
+    sets: &Sets,
+    summaries: &[CallSummary],
+) -> Result<bool, Exhaustion> {
+    for (block, entry) in program.blocks.iter().zip(states) {
+        if !entry.reached() {
+            continue;
+        }
+        budget
+            .charge_work(u64::from(block.ops) * solve::STEP_WORK, WorkKind::Dataflow)
+            .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+        let mut pay = |units| solve::charge_budget(budget, units);
+        let mut cx = Cx {
+            summaries,
+            keys,
+            changes: &program.changes,
+            arena: Arena::Reading(sets),
+            pay: &mut pay,
+            ranks: None,
+        };
+        let mut state = transfer::start(entry, &mut cx)?;
+        // EBP has what this block took from ESP, so it is of the same stack wherever that is
+        let mut own = false;
+        for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
+            transfer::apply(&mut state, op, *site, &mut cx)?;
+            let known = match state.reg(ESP).kind() {
+                Kind::Entry { reg: ESP, .. } => true,
+                Kind::TopF => own,
+                _ => false,
+            };
+            if takes_from(op, ESP, EBP) && !known {
+                return Ok(true);
+            }
+            let kept = !matches!(op, Op::Call { .. }) && op.written() >> EBP & 1 == 0;
+            own = takes_from(op, EBP, ESP) || own && kept;
+        }
+    }
+    Ok(false)
+}
+
+/// Sees each instruction that the analysis decodes for its program, with the
+/// index of its block in `Flow::blocks`, in the order of the blocks.
 pub(crate) trait Observe {
     fn instruction(&mut self, block: usize, instruction: &Instruction);
 }
@@ -980,16 +1285,39 @@ impl Observe for Unobserved {
 /// [`analyse`], which also shows `observer` every instruction it decodes,
 /// and calls `then` with the program, the solution of an exact result and
 /// the observer, before the temporary memory of the program is released.
+/// Nothing reads the program after it, so it may change it.
 /// What `then` does it charges itself. The decoding and the work of the
-/// analysis are the same as without them.
+/// analysis are the same as without them. A constructor is analysed with the
+/// `frame` found in its flow, and its solution supposes what `frame` does.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyse_with<'p, O: Observe, R>(
     budget: &mut CfgBudget<'p>,
     image: &PeView<'_>,
     flow: &Flow,
+    frame: Option<ConstructorFrame>,
     effects: &dyn CallEffects,
     options: DataflowOptions,
     observer: &mut O,
-    then: impl FnOnce(&mut CfgBudget<'p>, &Program, &Solution, &mut O) -> R,
+    then: impl FnOnce(&mut CfgBudget<'p>, &mut Program, &Solution, &mut O) -> R,
+) -> Result<(DataflowResult, Option<R>), CfgError> {
+    let judge = |flow: &Flow| evidence_with(flow, frame);
+    analyse_under(
+        judge, budget, image, flow, frame, effects, options, observer, then,
+    )
+}
+
+/// [`analyse_with`], with what `judge` says of the flow.
+#[allow(clippy::too_many_arguments)]
+fn analyse_under<'p, O: Observe, R>(
+    judge: impl FnOnce(&Flow) -> FlowEvidence,
+    budget: &mut CfgBudget<'p>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    frame: Option<ConstructorFrame>,
+    effects: &dyn CallEffects,
+    options: DataflowOptions,
+    observer: &mut O,
+    then: impl FnOnce(&mut CfgBudget<'p>, &mut Program, &Solution, &mut O) -> R,
 ) -> Result<(DataflowResult, Option<R>), CfgError> {
     if flow.key.image_id != image.id() {
         return Err(CfgError::ImageMismatch);
@@ -1010,7 +1338,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     if let Err(exhaustion) = meter.charge(SETUP_WORK * (flow.unresolved.len() as u64 + 1)) {
         return Ok((DataflowResult::Incomplete(exhaustion), None));
     }
-    let degraded = match flow_evidence(flow) {
+    let degraded = match judge(flow) {
         FlowEvidence::Incomplete(exhaustion) => {
             return Ok((DataflowResult::Incomplete(exhaustion), None));
         }
@@ -1046,13 +1374,24 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     let redecode_before = meter.budget.redecode_work();
     let mut sets = Sets::default();
     let run = (|| -> Result<_, Stop> {
-        let program = program(&mut meter, image, flow, effects, instructions, observer)?;
-        let fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
-        let stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
-        Ok((program, fixpoint, stack))
+        let mut program = program(&mut meter, image, flow, effects, instructions, observer)?;
+        if let Some(call) = frame.and_then(|frame| frame.call_in(flow)) {
+            // The frame stays in the stack, whatever `effects` says of the call.
+            let summary = &mut program.summaries[call];
+            summary.stack = StackDelta::LinksFrame;
+            summary.stack_hypotheses = HypothesisSet::EMPTY;
+        }
+        let created = frame.and_then(|frame| frame.call_in(flow));
+        let created = created.and_then(|call| {
+            let site = flow.calls[call].site_rva;
+            program.sites.binary_search(&site).ok().map(|at| at as u32)
+        });
+        let order = options.order;
+        let solved = solve_whole(&mut meter, flow, &mut program, created, order, &mut sets)?;
+        Ok((program, solved))
     })();
     let decode_work = meter.budget.redecode_work() - redecode_before;
-    let (mut program, fixpoint, stack) = match run {
+    let (mut program, solved) = match run {
         Ok(run) => run,
         Err(stop) => {
             meter.budget.release_temp(temp, FaultSite::DataflowTemp);
@@ -1062,21 +1401,30 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
             };
         }
     };
+    let Solved {
+        fixpoint,
+        stack,
+        shown,
+        record_work,
+        unframed,
+    } = solved;
     let summaries = std::mem::take(&mut program.summaries);
-    let cause = match (degraded, stack.conflict()) {
-        (Some(cause), _) => Some(cause),
-        (None, true) => Some(DegradeCause::StackConflict),
-        (None, false) => None,
-    };
+    let cause = degraded.or(stack.conflict());
     let solve::Fixpoint {
         entry: states,
         exit_esp,
+        notes,
+        given,
         counts,
         phases,
         hypotheses,
         keys,
     } = fixpoint;
-    drop(exit_esp);
+    let through = notes
+        .iter()
+        .fold(Through::default(), |all, noted| all.union(noted.through));
+    drop((exit_esp, notes));
+    let changes = program.changes.clone();
     if let (Some(cause), false) = (cause, options.diagnostics) {
         drop((states, summaries, program, keys, sets));
         meter.budget.release_temp(temp, FaultSite::DataflowTemp);
@@ -1092,6 +1440,9 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     // are their capacities, reserved first when they pass the reservation.
     let retained = (states.capacity() * size_of::<State>()
         + summaries.capacity() * size_of::<CallSummary>()
+        + given.capacity() * size_of::<Pointed>()
+        + changes.capacity() * size_of::<(u32, u32)>()
+        + shown.capacity() * size_of::<Known>()
         + keys.capacity() * size_of::<i32>()) as u64
         + states.iter().map(State::heap_bytes).sum::<u64>()
         + sets.bytes();
@@ -1120,11 +1471,22 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
         .iter()
         .filter(|state| state.reached() && state.needs_return())
         .count() as u64;
+    let leaves = summaries.iter().any(|one| !one.left.is_empty());
     let solution = Solution {
         key: flow.key,
         exact: cause.is_none(),
+        makes_self: frame.is_some_and(|frame| frame.keeps_self),
+        program: frame.map_or(ProgramSet::EMPTY, |_| {
+            ProgramSet::of(Supposition::ConstructorFrame)
+        }),
         states,
         summaries,
+        leaves,
+        given,
+        changes,
+        through,
+        shown,
+        unframed,
         keys,
         sets,
         hypotheses,
@@ -1136,6 +1498,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
             phases,
             stack,
             work: meter.spent,
+            record_work,
             decode_work,
             state_bytes: state_bytes + phases.peak_bytes,
             temp_bytes: temp,
@@ -1147,7 +1510,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     };
     // The program stays in its temporary bytes until `then` returns.
     let after = match cause {
-        None => Some(then(meter.budget, &program, &solution, observer)),
+        None => Some(then(meter.budget, &mut program, &solution, observer)),
         Some(_) => None,
     };
     drop(program);
@@ -1164,6 +1527,81 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
         },
         after,
     ))
+}
+
+/// What [`solve_whole`] finds of a program.
+struct Solved {
+    fixpoint: solve::Fixpoint,
+    stack: StackCheck,
+    /// The registers with an address of the frame that the values do not have.
+    shown: Vec<Known>,
+    /// The work of the search of the records.
+    record_work: u64,
+    /// Some handler lost the frame pointer that the first fixed point gave it.
+    unframed: bool,
+}
+
+/// The fixed point of `program`, which is the one of `flow`, with what its code says of the stack.
+/// The program is solved again when it changes the EBP that a record has or one of its own arguments
+/// through a call to itself. `created` is the call that links the record of a constructor.
+///
+/// Each analysis goes through here, so the same calls give the same answer and meet the same
+/// ceilings whatever the function was asked for before.
+fn solve_whole(
+    meter: &mut FlowMeter<'_, '_>,
+    flow: &Flow,
+    program: &mut Program,
+    created: Option<u32>,
+    order: VisitOrder,
+    sets: &mut Sets,
+) -> Result<Solved, Exhaustion> {
+    let fixpoint = solve::solve(program, order, meter, sets)?;
+    let stack = solve::check_stack(program, &fixpoint, meter)?;
+    let mut solved = Solved {
+        fixpoint,
+        stack,
+        shown: Vec::new(),
+        record_work: 0,
+        unframed: false,
+    };
+    if stack.conflict().is_some() {
+        return Ok(solved);
+    }
+    let mut apart = FlowMeter {
+        budget: &mut *meter.budget,
+        ceiling: records::record_ceiling(program.ops.len() as u64),
+        spent: 0,
+        memory: meter.memory,
+    };
+    let found = records::search(program, created, &solved.fixpoint, sets, &mut apart)?;
+    solved.record_work = apart.spent;
+    solved.shown = found.registers;
+    solved.stack.handler_replaced = found.handler;
+    solved.stack.returns_elsewhere += u32::from(found.below);
+    let code = shown::Code {
+        program,
+        fixpoint: &solved.fixpoint,
+        sets,
+    };
+    let start = Some(flow.blocks[program.entry as usize].start_rva);
+    let own = flow.calls.iter().enumerate();
+    let own = own.filter(|(_, call)| call.target() == start);
+    let changes = solve::changes(code, own.map(|(at, _)| at), meter)?;
+    let again = !found.frames.is_empty() || !changes.is_empty();
+    if solved.stack.conflict().is_none() && again {
+        for &block in &found.frames {
+            let saved = program.blocks[block as usize].saves_ebp.take();
+            solved.unframed |= saved.is_some();
+        }
+        // The program has one copy and the solution another one.
+        let bytes = 2 * changes.capacity() * size_of::<(u32, u32)>();
+        meter.memory = meter.memory.saturating_sub(bytes as u64);
+        program.changes = changes;
+        *sets = Sets::default();
+        solved.fixpoint = solve::solve(program, order, meter, sets)?;
+        solved.stack = solve::check_stack(program, &solved.fixpoint, meter)?;
+    }
+    Ok(solved)
 }
 
 /// Properties of the fixed point of one flow, checked on the real flow.
@@ -1251,7 +1689,8 @@ pub(crate) fn audit_program(
     seed: u64,
     meter: &mut dyn Meter,
 ) -> Result<Audit, Exhaustion> {
-    // One arena for every order, so equal sets have equal indexes.
+    // Each solution has its own arena, so that each one has the memory of a
+    // solution. The numbers of equal sets change with the order.
     let mut sets = Sets::default();
     let reference = solve::solve(program, VisitOrder::ReversePostorder, meter, &mut sets)?;
     let mut audit = Audit {
@@ -1263,10 +1702,13 @@ pub(crate) fn audit_program(
         VisitOrder::Shuffled(seed),
         VisitOrder::Shuffled(seed.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15),
     ] {
-        let other = solve::solve(program, order, meter, &mut sets)?;
+        let mut others = Sets::default();
+        let other = solve::solve(program, order, meter, &mut others)?;
         audit.orders += 1;
-        audit.order_divergences +=
-            u32::from(other.entry != reference.entry || other.keys != reference.keys);
+        let mut entries = other.entry.iter().zip(&reference.entry);
+        let same =
+            other.keys == reference.keys && entries.all(|(one, two)| one.same(&others, two, &sets));
+        audit.order_divergences += u32::from(!same);
     }
     let keys = &reference.keys;
     let heads = solve::loop_heads(program);
@@ -1280,27 +1722,29 @@ pub(crate) fn audit_program(
             solve::STEP_WORK * u64::from(block.ops)
                 + solve::JOIN_WORK * audit_join_work(keys.len()) * u64::from(block.succs),
         )?;
-        let mut ebps = Vec::new();
         let mut seen = HypothesisSet::EMPTY;
-        let exit = {
+        let (exit, saved) = {
             let mut pay = |units| meter.charge(units);
             let mut cx = Cx {
                 summaries: &program.summaries,
                 keys,
+                changes: &program.changes,
                 arena: Arena::Building(&mut sets),
                 pay: &mut pay,
                 ranks: None,
             };
-            program.exit_seen(block, entry, &mut cx, &mut seen, &mut ebps)?
+            program.exit_seen(
+                block,
+                entry,
+                &mut cx,
+                &mut seen,
+                &mut solve::Noted::default(),
+                &mut [],
+            )?
         };
         for succ in program.succs(block) {
             let incoming = if succ.exceptional {
-                let ebp = succ.ebp_at.and_then(|op| {
-                    ebps.iter()
-                        .find(|(at, _)| *at == op)
-                        .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
-                });
-                State::havoc(exit.needs_return(), ebp, keys)
+                State::havoc(exit.needs_return(), saved, keys)
             } else {
                 exit.clone()
             };
@@ -1333,6 +1777,7 @@ pub(crate) fn audit_program(
                 let mut cx = Cx {
                     summaries: &program.summaries,
                     keys,
+                    changes: &program.changes,
                     arena: Arena::Building(&mut sets),
                     pay: &mut pay,
                     ranks: None,

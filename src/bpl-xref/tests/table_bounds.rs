@@ -9,13 +9,17 @@
 //! and `calls` then drops true sites there.
 
 use bpl_xref::analysis::Analysis;
-use bpl_xref::case::{CaseEvidence, CaseMap, CaseOutcome, case_maps, run_case};
+use bpl_xref::case::{
+    CaseEvidence, CaseMap, CaseOptions, CaseOutcome, case_maps, case_maps_with, run_case,
+};
 use bpl_xref::cfg::{
-    CfgBudget, CfgLimits, FlowCache, FlowOptions, MAX_BOUND_CHAIN, Unfollowed, UnresolvedReason,
+    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, MAX_BOUND_CHAIN, Unfollowed,
+    UnresolvedReason,
 };
 use bpl_xref::claim::Weakness;
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::fingerprint::{Cause, Fingerprint, Fingerprinter};
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::{
     Budget, CallsOptions, ClassIndex, ExportTable, ImportTable, PeView, Va, calls_command,
 };
@@ -24,7 +28,18 @@ use bpl_xref::{
 mod held_addresses;
 #[path = "support/locate_images.rs"]
 mod locate_images;
+#[path = "support/ways_text.rs"]
+mod ways_text;
 use locate_images::*;
+use ways_text::without_ways;
+
+/// With the second pass or without it.
+fn passes(again: bool) -> CaseOptions {
+    CaseOptions {
+        again,
+        ..CaseOptions::default()
+    }
+}
 
 const START: u32 = 0x1180;
 const END: u32 = 0x11d0;
@@ -103,15 +118,22 @@ fn program(entries: u32, write: impl FnOnce(&mut Code<'_>) -> u32) -> (Pe, u32) 
     (pe, site)
 }
 
-fn outcome(data: &[u8], site: u32) -> CaseOutcome {
+/// What `case` says about a jump. `again` asks a flow for the bound of a
+/// region when its chain gives none.
+fn asked(data: &[u8], site: u32, again: bool) -> CaseOutcome {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    let mut report = case_maps(&mut analysis, &[va(site)]).unwrap();
-    report.outcomes.remove(0)
+    let report = case_maps_with(&mut analysis, &[va(site)], passes(again)).unwrap();
+    report.outcomes().next().unwrap().clone()
 }
 
-/// Selector values of the map, `None` when `case` gives none.
+/// What the chain before the jump alone gives.
+fn outcome(data: &[u8], site: u32) -> CaseOutcome {
+    asked(data, site, false)
+}
+
+/// Selector values of the map of [`outcome`], `None` when there is none.
 fn values(data: &[u8], site: u32) -> Option<u32> {
     match outcome(data, site) {
         CaseOutcome::Map(map) => Some(map.bound),
@@ -119,7 +141,8 @@ fn values(data: &[u8], site: u32) -> Option<u32> {
             assert_eq!(reason, UnresolvedReason::JumpTableAmbiguousBound);
             None
         }
-        CaseOutcome::NotRecovered { .. } => None,
+        CaseOutcome::NotRecovered { .. }
+        | CaseOutcome::NotAnalyzed(Exhaustion::Cfg(CfgResource::BoundSearch)) => None,
         other => panic!("{other:?}"),
     }
 }
@@ -293,6 +316,50 @@ fn a_branch_above_a_mask_leaves_its_table_unknown() {
     // jmp L; ret; L. The mask is reached by a jump only.
     let reached = |code: &mut Code<'_>| code.short(0xeb, START + 3).raw("c3").raw(MASK).dispatch();
     assert_eq!(in_a_flow_and_in_bytes(8, reached), (None, None));
+}
+
+/// First value and number of values of the map that every path into the jump
+/// bounds, for a jump whose chain gives none.
+fn by_paths(entries: u32, write: impl FnOnce(&mut Code<'_>) -> u32) -> Option<(u32, usize)> {
+    let (mut pe, site) = program(entries, write);
+    pe.export("Dispatch", START);
+    let data = pe.build();
+    assert_eq!(values(&data, site), None);
+    match asked(&data, site, true) {
+        CaseOutcome::Map(map) => Some((map.slots[0].value, map.slots.len())),
+        CaseOutcome::Refused { .. } => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn every_path_into_a_mask_gives_what_its_chain_refuses() {
+    // What runs before `and eax, 7; jmp [eax*4 + TABLE]`.
+    let masked = [
+        ("mov eax, 3", "b803000000", Some((3, 1))),
+        ("mov eax, 0x2424448b", "b88b442424", Some((3, 1))),
+        ("xor eax, eax", "8b03 33c0", Some((0, 1))),
+        // How many values there are says nothing of the table.
+        ("shr eax, 0x1d", "c1e81d", None),
+        ("movzx eax, cl; shr eax, 5", "0fb6c1 c1e805", None),
+        ("mov eax, [ebx]", "8b03", None),
+        ("and eax, 5", "83e005", None),
+        ("shl eax, 1", "d1e0", None),
+        ("xchg eax, ecx", "91", None),
+    ];
+    for (text, before, expected) in masked {
+        assert_eq!(
+            by_paths(8, |code| code.raw(before).raw(MASK).dispatch()),
+            expected,
+            "{text}"
+        );
+    }
+    // cmp eax, 5; ja END
+    let tested = |code: &mut Code<'_>| code.raw("83f805").short(JA, END).raw(MASK).dispatch();
+    assert_eq!(by_paths(6, tested), Some((0, 6)));
+    // jmp L; ret; L
+    let reached = |code: &mut Code<'_>| code.short(0xeb, START + 3).raw("c3").raw(MASK).dispatch();
+    assert_eq!(by_paths(8, reached), None);
 }
 
 #[test]
@@ -1258,7 +1325,7 @@ fn a_map_says_what_its_flow_does_not_follow() {
         let mut analysis = Analysis::new(&view, &mut budget);
         let mut out = Vec::new();
         run_case(&mut out, &mut analysis, &[("site".to_owned(), va(site))]).unwrap();
-        let printed = String::from_utf8(out).unwrap();
+        let printed = without_ways(&String::from_utf8(out).unwrap());
         let lines: Vec<&str> = printed
             .lines()
             .filter(|line| line.contains("evidence"))
@@ -1329,7 +1396,14 @@ fn a_map_of_a_weak_flow_keeps_only_the_line_of_its_weakness() {
         edge: Some(UnresolvedReason::InsideInstruction),
     };
     let start = va(START);
-    assert_eq!(map.evidence, CaseEvidence::PartialFlow { start, weakness });
+    assert_eq!(
+        map.evidence,
+        CaseEvidence::PartialFlow {
+            start,
+            weakness,
+            limit: None
+        }
+    );
     assert_eq!(map.unfollowed, None);
 }
 
@@ -1349,14 +1423,15 @@ fn looking_for_what_a_flow_does_not_follow_pays_a_search_of_the_calls_for_each_r
         work(&analysis) - 2 * claims
     };
     // The bits of the number of calls and one more, for each call. The map
-    // itself reads every reference of its flow once.
+    // itself reads every reference of its flow once, and the search of the
+    // other ways into its jump once more.
     for (calls, search) in [(1, 2), (4, 4), (16, 6)] {
         let ret = [0xc3];
         let searches = paid(calls, &ret) - paid(0, &ret);
-        assert_eq!(searches, calls as u64 * (search + 1), "{calls}");
-        // A weak flow is not asked.
+        assert_eq!(searches, calls as u64 * (search + 2), "{calls}");
+        // A weak flow is not asked. Its limit is looked for in the references.
         let inside = far(0xea, START + 1);
         let read = paid(calls, &inside) - paid(0, &inside);
-        assert_eq!(read, calls as u64, "{calls}");
+        assert_eq!(read, calls as u64 * 2, "{calls}");
     }
 }

@@ -166,6 +166,7 @@ fn after_an_instruction_is_the_transfer_of_before_it() {
             let mut after = before.state().clone();
             let mut cx = transfer::Cx {
                 summaries: &solution.summaries,
+                changes: &solution.changes,
                 keys: solution.keys(),
                 arena: Arena::Reading(solution.sets()),
                 pay: &mut |_| Ok(()),
