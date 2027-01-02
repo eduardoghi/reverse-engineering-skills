@@ -95,6 +95,8 @@ and game files. New skills get added as they're needed.
   It is written in Rust, as a crate in `src/ue-save`, and a version in Python runs where there is no executable,
   as described under Setup, and for every call with `--oodle`.
 - `bin/inno-unpack` reads Inno Setup 5.5.7 Unicode installers and formats from 6.0 to 7.1 without running them.
+  It is written in Rust, as a crate in `src/inno-unpack`, and a version in Python runs where there is no
+  executable, as described under Setup.
   Prints the format and how the data is stored (`info`), the files with size and hash (`list`), what the
   installer does besides copying files (`actions`), the names and strings in the compiled `[Code]`
   script (`code`) and its disassembly with every external function it can reach (`disasm`), writes the
@@ -262,6 +264,7 @@ where the tool says so, from the first release that runs each one in Rust. An ol
 in Python. In a clone, build one with `rustup` and `python3 src/native/build.py NAME`, and again when its source
 changes, because an old one is refused. Where there is no executable, which is macOS, Linux on ARM and any copy of
 this repository where nothing was built, the version in Python runs in its place, `src/NAME/reference/NAME`. The
+<<<<<<< HEAD
 first call says so on stderr, and `NAME --version` always tells which one runs. Windows 11 on ARM runs the
 executable for x86-64. The one of a release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on
 an older system, and the status there isn't 0. With the name of the tool in capitals, `_` for `-` and
@@ -274,6 +277,13 @@ an older system, and the status there isn't 0. With the name of the tool in capi
 =======
 `_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in Python runs, there or on any other system.
 >>>>>>> origin/switch-nsis-script
+=======
+first call says so on stderr, and `NAME --version` tells which one runs, but for `inno-unpack`, whose version in
+Python has no such option. Windows 11 on ARM runs the executable for x86-64. The one of a release for Linux needs
+glibc 2.28 or newer, so it doesn't start on Alpine or on an older system, and the status there isn't 0. With the
+name of the tool in capitals, `_` for `-` and `_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in
+Python runs, there or on any other system.
+>>>>>>> origin/switch-inno-unpack
 
 ### Claude Code
 
@@ -498,11 +508,12 @@ Requirements for `kismet-trace`:
 
 Requirements for `inno-unpack`:
 
-- Python 3, standard library only
-- Optional, `pycryptodome` to decrypt large installers, since plain Python manages about half a megabyte
-  per second
-- Optional, `xxhash` to verify the files of a modified build, which are otherwise written but reported
-  as not verified
+- Nothing where its executable runs, and Python 3, standard library only, elsewhere (see Setup).
+  `inno-unpack --version` prints `(Rust)` for the executable, and the version in Python has no such option
+- Optional, for the version in Python, `pycryptodome` to decrypt large installers, since plain Python manages
+  about half a megabyte per second
+- Optional, for the version in Python, `xxhash` to verify the files of a modified build, which are otherwise
+  written but reported as not verified
 
 Requirements for `nsis-script`:
 

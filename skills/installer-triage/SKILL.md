@@ -19,12 +19,19 @@ it also rules out reading the target with an interpreter started from inside its
 
 ## Setup
 
+<<<<<<< HEAD
 - `bin/nsis-script`, a compiled program on Linux and Windows on x86-64, and Python 3 standard library only
   elsewhere
 - `bin/inno-unpack`, Python 3 standard library only
+=======
+- `bin/nsis-script`, Python 3 standard library only
+- `bin/inno-unpack`, a compiled program on Linux and Windows on x86-64, and Python 3 standard library only
+  elsewhere
+>>>>>>> origin/switch-inno-unpack
 - `bin/hsp-unpack`, Python 3 standard library only
 - `pefile` for the checks on binaries
-- `xxhash` to verify files from a modified build, `pycryptodome` for decrypting anything large
+- `xxhash` to verify files from a modified build, `pycryptodome` for decrypting anything large, both only for
+  the version in Python of `inno-unpack`
 - `capstone` when a finding needs reading machine code, and `delphi-bpl` or `binary-diff` to go deeper
 
 ## Method
@@ -40,6 +47,12 @@ it also rules out reading the target with an interpreter started from inside its
    the end of the file means the payload is an overlay, and its first bytes usually name the format.
    7-Zip lists NSIS and plain SFX archives. An overlay that starts with `DPMX` is an HSP program, not a
    hidden payload, see below.
+
+   `inno-unpack` is a compiled program, and where there is no executable a version in Python runs.
+   `inno-unpack --version` prints `(Rust)` when it is the compiled program, and the version in Python has no such
+   option and exits with 2. Only the first call says on stderr that Python runs, and that can have been in
+   another session. If it doesn't start, as on Alpine or on a Linux with a glibc older than
+   2.28, set `INNO_UNPACK_BACKEND=python`.
 
    `inno-unpack` reads the installer that resource 11111 points to, as the loader does, and refuses a
    layout that Windows could read differently. Treat that refusal, and an `offset table` line in `info`,

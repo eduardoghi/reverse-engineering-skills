@@ -617,6 +617,16 @@ fn an_output_that_is_only_open_for_reading_is_not_a_success() {
     assert_eq!(fs::read(out.join("a")).unwrap(), b"data");
 }
 
+/// The version in Python has no `--version`, so this is what tells which of the two runs.
+#[test]
+fn version_names_the_rust_version() {
+    let mut tool = Command::new(env!("CARGO_BIN_EXE_inno-unpack"));
+    let output = tool.arg("--version").output().unwrap();
+    let expected = concat!("inno-unpack ", env!("CARGO_PKG_VERSION"), " (Rust)\n");
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert_eq!((output.status.code(), output.stderr), (Some(0), Vec::new()));
+}
+
 /// Who closes stdout doesn't want the output, so that isn't an error.
 #[cfg(unix)]
 #[test]
