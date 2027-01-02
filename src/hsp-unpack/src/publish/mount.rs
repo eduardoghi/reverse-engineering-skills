@@ -24,6 +24,11 @@ const HIDING: [&str; 2] = ["nouser_xattr", "noxattr"];
 /// seen whether those of a replaced file are kept.
 const SHOWN_ON_MAC: [&str; 2] = ["apfs", "hfs"];
 
+/// `MNT_IGNORE_OWNERSHIP` of `sys/mount.h`, which `noowners` sets. macOS then doesn't show the owner
+/// that the disk has.
+#[cfg(any(target_vendor = "apple", test))]
+const IGNORES_OWNERSHIP: u32 = 0x0020_0000;
+
 /// What tells whether a mount shows it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Told {
@@ -89,11 +94,26 @@ impl Mount {
 
     #[cfg(target_vendor = "apple")]
     pub fn of(folder: BorrowedFd<'_>) -> Option<Self> {
-        let found = rustix::fs::fstatfs(folder).ok()?;
-        let name = found.f_fstypename.iter().take_while(|byte| **byte != 0);
+        let found = rustix::fs::fstatfs(folder);
+        Self::of_mac(found.map(|found| {
+            let name = found.f_fstypename.map(core::ffi::c_char::cast_unsigned);
+            (found.f_flags, name)
+        }))
+    }
+
+    /// The one that macOS tells by `f_flags` and `f_fstypename` of `fstatfs`.
+    #[cfg(any(target_vendor = "apple", test))]
+    fn of_mac(answer: Result<(u32, [u8; 16]), Errno>) -> Option<Self> {
+        let (flags, name) = answer.ok()?;
+        let name = name.into_iter().take_while(|byte| *byte != 0);
+        let options = if flags & IGNORES_OWNERSHIP == 0 {
+            ""
+        } else {
+            "noowners"
+        };
         Some(Self {
-            kind: name.map(|byte| char::from(byte.cast_unsigned())).collect(),
-            options: String::new(),
+            kind: name.map(char::from).collect(),
+            options: options.to_owned(),
         })
     }
 
@@ -119,7 +139,9 @@ impl Mount {
                 .any(|option| HIDING.contains(&option))
         };
         let always = if is_mac { &SHOWN_ON_MAC[..] } else { &SHOWN };
-        if always.contains(&kind) {
+        if is_mac && self.options == "noowners" {
+            Told::Never
+        } else if always.contains(&kind) {
             Told::Always
         } else if !is_mac && DISKS.contains(&kind) && !hides() {
             Told::WithAcl
@@ -299,6 +321,26 @@ mod tests {
         ] {
             assert_eq!(mount(kind, "").told(true), Told::Never, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_file_is_not_replaced_on_a_mac_mount_that_ignores_ownership() {
+        let ignores = 0x0020_0000; // MNT_IGNORE_OWNERSHIP
+        for kind in ["apfs", "hfs"] {
+            let mut name = [0; 16];
+            name[..kind.len()].copy_from_slice(kind.as_bytes());
+            for (flags, options, told) in [
+                (0, "", Told::Always),
+                (!ignores, "", Told::Always),
+                (ignores, "noowners", Told::Never),
+                (0x00a0_1000, "noowners", Told::Never),
+            ] {
+                let found = Mount::of_mac(Ok((flags, name))).unwrap();
+                assert_eq!(found, mount(kind, options), "{kind} {flags:#x}");
+                assert_eq!(found.told(true), told, "{kind} {flags:#x}");
+            }
+        }
+        assert_eq!(Mount::of_mac(Err(Errno::IO)), None);
     }
 
     #[test]

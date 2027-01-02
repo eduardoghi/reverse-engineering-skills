@@ -657,8 +657,8 @@ refused in the same way, and new files are written. Files are replaced on:
 - FAT and exFAT on Linux (`vfat`, `msdos` and `exfat`), which have neither there. The hidden and system marks of a
   replaced file are lost, as `chattr` flags are elsewhere
 - NFS that shows both the ACL and the `user.*` attributes of the file, which takes version 4.2
-- APFS and HFS+ on macOS. A volume that ignores ownership (`noowners`), as an external disk can, doesn't show the
-  owner that the disk has for a file, and a replacement loses it without a message
+- APFS and HFS+ on macOS, unless the volume ignores ownership (`noowners`), as an external disk can, since it then
+  doesn't show the owner that the disk has for a file
 
 So they aren't on a share (`cifs`, `smbfs`), an NTFS volume, a drive of Windows in WSL, any mount of FUSE, such as
 `sshfs` or `fuse-overlayfs`, NFS before 4.2, nor in a folder of the host in a virtual machine or container when it
