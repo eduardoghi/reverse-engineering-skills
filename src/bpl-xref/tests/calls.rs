@@ -1389,3 +1389,26 @@ fn a_jump_from_another_section_names_a_start_after_constants() {
         "{out}"
     );
 }
+
+/// The function two bytes after a frame with a short finally stub is the only
+/// owner of the call that starts it.
+#[test]
+fn a_call_that_follows_a_short_finally_stub_has_one_owner() {
+    let mut pe = callee();
+    let next = pe.finally_frame(0x1200, 0x1700);
+    pe.export("Run", 0x1200);
+    pe.export("Next", next);
+    pe.code(
+        next,
+        &rel32(&[0xe8], va(next).0 as u32, va(CALLEE).0 as u32),
+    );
+    pe.code(next + 5, &[0xc3]);
+    let out = output(&pe.build(), &[hex(va(CALLEE))]);
+    let call = va(next).0;
+    assert!(
+        out.contains(&format!(
+            "    call 0x{call:08x}\n        function 0x{call:08x}\n"
+        )),
+        "{out}"
+    );
+}

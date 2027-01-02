@@ -1826,3 +1826,23 @@ fn a_weak_flow_of_a_start_of_metadata_lets_a_called_start_own_the_address() {
     let claim = claim_at(&pe.build(), 0x1209);
     assert!(reached_from(&claim, 0x1204), "{claim:?}");
 }
+
+/// A finally stub that leads back with a short jump has 7 bytes, so the first
+/// byte of the function two bytes after its frame is only of that function.
+/// Both starts are exports, so a stub of 10 would give the byte two owners.
+#[test]
+fn a_short_finally_stub_ends_with_its_second_jump() {
+    let mut pe = Pe::new();
+    let next = pe.finally_frame(0x1200, 0x1700);
+    assert_eq!(next, 0x1200 + 0x26 + 9);
+    pe.export("@Unit@Run$qqrv", 0x1200);
+    pe.export("@Unit@Next$qqrv", next);
+    // call 0x1180; ret
+    branch(&mut pe, 0xe8, next, 0x1180);
+    pe.code(next + 5, &[0xc3]).code(0x1180, &[0xc3]);
+    let claim = claim_at(&pe.build(), next);
+    assert!(
+        matches!(claim.owner, OwnerClaim::Exclusive { start, .. } if start == va(next)),
+        "{claim:?}"
+    );
+}

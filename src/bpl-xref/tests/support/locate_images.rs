@@ -70,6 +70,32 @@ impl Pe {
         self
     }
 
+    /// A function at `rva` with a try/finally whose stub, 0x26 bytes in, jumps
+    /// to `HandleFinally`, exported at `handle_finally`, and back to the
+    /// finally body with a short jump. Returns the address after its `ret`,
+    /// 9 bytes past the start of the stub.
+    pub fn finally_frame(&mut self, rva: u32, handle_finally: u32) -> u32 {
+        let va = |rva: u32| (BASE as u32 + rva).to_le_bytes();
+        let stub = rva + 0x26;
+        // push ebp; mov ebp, esp; xor eax, eax; push ebp; push stub;
+        // push fs:[eax]; mov fs:[eax], esp; nop * 4; xor eax, eax; pop edx;
+        // pop ecx; pop ecx; mov fs:[eax], edx; push continuation
+        let mut body = vec![0x55, 0x8b, 0xec, 0x31, 0xc0, 0x55, 0x68];
+        body.extend_from_slice(&va(stub));
+        body.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
+        body.extend_from_slice(&[0x90, 0x90, 0x90, 0x90]);
+        body.extend_from_slice(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0x68]);
+        body.extend_from_slice(&va(stub + 7));
+        // The finally body, `mov al, 0xb8; nop`, and its ret.
+        body.extend_from_slice(&[0xb0, 0xb8, 0x90, 0xc3, 0xe9]);
+        body.extend_from_slice(&handle_finally.wrapping_sub(stub + 5).to_le_bytes());
+        // jmp to the finally body; pop ebp; ret
+        body.extend_from_slice(&[0xeb, 0xf5, 0x5d, 0xc3]);
+        self.export("@System@@HandleFinally$qqrv", handle_finally);
+        self.code(rva, &body);
+        rva + body.len() as u32
+    }
+
     pub fn build(&self) -> Vec<u8> {
         let relocated = !self.relocations.is_empty();
         let mut data =

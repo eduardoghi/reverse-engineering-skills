@@ -63,9 +63,9 @@ use std::mem::size_of;
 
 use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, CfgStop, DataKind,
-    ExceptionFrame, FRAME_CONT_UNREACHED, FaultSite, Flow, FlowCache, FlowKey, FlowOptions,
-    FlowStatus, InstructionAt, OverlapResolution, PartialReason, RedecodeKind, UnresolvedReason,
-    WorkKind, search_work, sort_work,
+    ExceptionFrame, FRAME_CONT_UNREACHED, FRAME_SHORT_BACK, FaultSite, Flow, FlowCache, FlowKey,
+    FlowOptions, FlowStatus, InstructionAt, OverlapResolution, PartialReason, RedecodeKind,
+    UnresolvedReason, WorkKind, search_work, sort_work,
 };
 use crate::claim::{
     self, AddressClaim, BranchSite, Candidate, ClaimQuery, Encoded, Evidence, OperandClaim,
@@ -2040,11 +2040,13 @@ fn operand_at(instruction: &crate::x86::Instruction, offset: u8) -> Option<Encod
 
 /// End of the stub of a frame, `jmp` to the RTL handler and, for a finally
 /// frame, the `jmp` back to its body. The body of an except or safecall frame
-/// and the `on` table follow the stub. A finally stub holds two jumps of at
-/// most five bytes each.
+/// and the `on` table follow the stub. A finally stub ends with its second
+/// jump, near or short.
 fn stub_end(frame: &ExceptionFrame) -> u32 {
     if frame.body_rva > frame.handler_rva {
         frame.body_rva
+    } else if frame.flags & FRAME_SHORT_BACK != 0 {
+        frame.handler_rva.saturating_add(7)
     } else {
         frame.handler_rva.saturating_add(10)
     }
