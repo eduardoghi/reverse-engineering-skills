@@ -2044,19 +2044,25 @@ mod tests {
         // also at known moments while it is written.
         let is_done = AtomicBool::new(false);
         let mut tried = Vec::new();
-        let (done, watched) = std::thread::scope(|scope| {
+        let is_audit = |kind: Option<&std::ffi::OsStr>| kind.is_some_and(|kind| kind == "audit");
+        let (done, (watched, is_empty)) = std::thread::scope(|scope| {
             let watch = scope.spawn(|| {
                 let mut seen = std::collections::BTreeMap::new();
+                let mut is_empty = true;
                 while !is_done.load(Ordering::Relaxed) {
                     for name in fs::read_dir(&scratch.out).into_iter().flatten().flatten() {
                         let path = name.path();
                         if path != open && !path.extension().is_some_and(|kind| kind == "lock") {
                             let kind = path.extension().map(|kind| kind.to_owned());
+                            if is_audit(kind.as_deref()) {
+                                is_empty &=
+                                    fs::metadata(&path).map_or(true, |found| found.len() == 0);
+                            }
                             *seen.entry((kind, try_to_read(&reader, &path))).or_insert(0) += 1;
                         }
                     }
                 }
-                seen
+                (seen, is_empty)
             });
             let done = scratch.publish_with("restricted", |mut file| {
                 for _ in 0..200 {
@@ -2072,11 +2078,20 @@ mod tests {
         done.unwrap();
         assert_eq!(tried, [Err(Some(5)); 200], "while it was written");
         // 2 is ERROR_FILE_NOT_FOUND, of a name that is gone when it is opened. 32, of a file that is
-        // open, would say that only that kept the account out.
-        let is_expected = |code: &Result<(), _>| [Err(Some(5)), Err(Some(2))].contains(code);
+        // open, would say that only that kept the account out. That is so for the file that asks about
+        // audit entries, which has the access of the folder and never any content.
+        let is_expected = |kind: Option<&std::ffi::OsStr>, code: &Result<(), _>| {
+            [Err(Some(5)), Err(Some(2))].contains(code) || is_audit(kind) && *code == Err(Some(32))
+        };
         assert!(
-            watched.keys().all(|(_, code)| is_expected(code)),
+            watched
+                .keys()
+                .all(|(kind, code)| is_expected(kind.as_deref(), code)),
             "{watched:?}"
+        );
+        assert!(
+            is_empty,
+            "the file that asks about audit entries has content"
         );
         assert_eq!(try_to_read(&reader, &restricted), Err(Some(5)));
         assert_eq!(fs::metadata(&restricted).unwrap().len(), 200 * 4096);
