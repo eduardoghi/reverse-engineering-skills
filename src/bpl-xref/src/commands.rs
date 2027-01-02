@@ -11,7 +11,7 @@ mod describe;
 mod string_table;
 
 pub use self::describe::ReferenceSummary;
-pub(crate) use self::describe::{Describer, write_detail};
+pub(crate) use self::describe::{Describer, quota, write_detail};
 use self::describe::{Plan, Reference};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::cfg::search_work;

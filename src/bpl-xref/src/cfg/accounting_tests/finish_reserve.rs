@@ -1484,7 +1484,7 @@ fn measure_finish_margins() {
 fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
     use super::locate_images::Pe;
     use crate::claim::{OwnerClaim, SiteClaim, SiteDoubt, Stop, Weakness};
-    use crate::locate::{Coverage, DecodedAt, Locator, Owner};
+    use crate::locate::{Coverage, DecodedAt, Locator, Owner, Strength};
     warm_up();
     const START: u32 = 0x1100;
     let mut pe = Pe::new();
@@ -1541,6 +1541,7 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
         owner_claim,
         OwnerClaim::Probable {
             start: seen.via.flow.start,
+            strength: Strength::of(seen.via.evidence),
             weakness: open,
             examined: 1,
             stop: Stop::Span,
@@ -1564,6 +1565,7 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
         owner_claim,
         OwnerClaim::Probable {
             start: seen.via.flow.start,
+            strength: Strength::of(seen.via.evidence),
             weakness: Weakness::Greedy,
             examined: 1,
             stop: Stop::Span,

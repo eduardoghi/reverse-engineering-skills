@@ -22,20 +22,21 @@
 //! and a site that a quota left unattributed is printed as such, never
 //! dropped.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use crate::analysis::{
     Analysis, AnalysisError, Attribution, BranchSite, Enumeration, OperandSite, WorkSummary,
+    unowned_claims,
 };
 use crate::cfg::{CfgError, CfgLimits, CfgResource};
-use crate::claim::{AddressClaim, OperandClaim, SiteAxis, SiteLevel};
-use crate::commands::{Describer, budgeted_format, write_detail, write_line};
+use crate::claim::{AddressClaim, OperandClaim, OwnerClaim, Reclaimable, SiteAxis, SiteLevel};
+use crate::commands::{Describer, budgeted_format, quota, write_detail, write_line};
 use crate::locate::Exhaustion;
 use crate::sites::{DirectSite, parent_exhaustion, scan_direct_sites};
 use crate::strings::{export_names_by_rva, repr_with_budget};
 use crate::symbols::{ExportTarget, TableIssue, TableState};
 use crate::xref::ReferenceSource;
-use crate::{Budget, Error, FileTables, PeView, Va};
+use crate::{Budget, Counters, Error, FileTables, PeView, Va};
 
 /// Options of [`run_calls`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -308,19 +309,18 @@ pub fn run_calls<W: Write>(
             .iter()
             .map(|&(site, target)| OperandSite { site, target }),
     );
-    let branch_claims = match analysis.branch_claims(&branches) {
+    let mut branch_claims = match analysis.first_branch_claims(&branches) {
         Ok(claims) => claims,
         Err(error) => analysis.refused(&branches, refusal(error)?)?,
     };
-    let operand_claims = match analysis.operand_claims(&operands) {
+    let mut operand_claims = match analysis.first_operand_claims(&operands) {
         Ok(claims) => claims,
         Err(error) => analysis.refused(&operands, refusal(error)?)?,
     };
-    let attribution = join(&branch_claims.attribution, &operand_claims.attribution);
-    drop((branches, operands));
-
     // Each target with its sites in ascending order, a branch before a
-    // pointer at the same address, as the stable sort of the reference.
+    // pointer at the same address, as the stable sort of the reference. The
+    // second examination omits no site and reads none that the first one
+    // omits, so the sites listed are those of the first one.
     let budget = analysis.budget();
     let mut references: Vec<Reference> = Vec::new();
     budget.allocate(&mut references, scan.sites.len() + pointers.len())?;
@@ -348,6 +348,118 @@ pub fn run_calls<W: Write>(
         (reference.target, reference.site, reference.branch.is_none())
     });
 
+    let mut printer = Printer {
+        image,
+        describer: &mut describer,
+        sites: &scan.sites,
+        targets: &targets,
+        references: &references,
+        stopped: stopped.map(|(_, _, cause)| cause),
+        no_relocations,
+        as_cut: false,
+    };
+
+    // The second examination takes from the same quota as what the first
+    // answers still have to print, so their whole text is counted and paid
+    // before it starts, with every address without an owner written as not
+    // analyzed, which it prints when a quota keeps it from being examined.
+    // Without room for that, there is no examination and the text is that of
+    // the first answers, whose unowned addresses claim nothing. The summary
+    // and the notes still say of the ones with a start left out that they are
+    // not analyzed. The end that a note gets for that is not charged, since
+    // it is short and written at most once per note.
+    let mut paid: Option<Counters> = None;
+    let mut halted: Option<Exhaustion> = None;
+    if unowned_claims(&branch_claims) + unowned_claims(&operand_claims) > 0 {
+        let mut trial = analysis.budget().trial();
+        printer.as_cut = true;
+        let written = printer.write(
+            &mut io::sink(),
+            &mut trial,
+            &branch_claims.claims,
+            &operand_claims.claims,
+        );
+        printer.as_cut = false;
+        match written {
+            Ok(()) => {
+                analysis.budget().charge_trial(&trial)?;
+                let mut used = trial.used();
+                analysis
+                    .reclaim(
+                        &branches,
+                        &mut branch_claims,
+                        |claim| claim,
+                        None,
+                        |budget, positions, claim| {
+                            pay(budget, &mut used, positions, |budget, at| {
+                                printer.branch(&mut io::sink(), budget, at, &claim)
+                            })
+                        },
+                    )
+                    .and_then(|_| {
+                        analysis.reclaim(
+                            &operands,
+                            &mut operand_claims,
+                            |claim| claim,
+                            None,
+                            |budget, positions, claim| {
+                                pay(budget, &mut used, positions, |budget, at| {
+                                    printer.pointer(&mut io::sink(), budget, pointers[at].0, &claim)
+                                })
+                            },
+                        )
+                    })
+                    .map_err(flow_error)?;
+                paid = Some(used);
+            }
+            Err(CallsError::Error(error)) => {
+                halted = Some(parent_exhaustion(&error).ok_or(error)?);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    match paid {
+        Some(used) => printer.write(
+            out,
+            &mut Budget::of(used),
+            &branch_claims.claims,
+            &operand_claims.claims,
+        )?,
+        None => {
+            let budget = analysis.budget();
+            let marked =
+                printer.lines(out, budget, &branch_claims.claims, &operand_claims.claims)?;
+            let (notes, failed) = pay_notes(budget, marked);
+            // The second examination that the quota left no room for comes
+            // before the notes, which say what it counts.
+            if let Some(cause) = halted {
+                analysis
+                    .reclaim(
+                        &branches,
+                        &mut branch_claims,
+                        |claim| claim,
+                        Some(cause),
+                        |_, _, _| Ok(()),
+                    )
+                    .and_then(|_| {
+                        analysis.reclaim(
+                            &operands,
+                            &mut operand_claims,
+                            |claim| claim,
+                            Some(cause),
+                            |_, _, _| Ok(()),
+                        )
+                    })
+                    .map_err(flow_error)?;
+            }
+            printer.notes(out, notes, &branch_claims.claims, &operand_claims.claims)?;
+            failed?;
+        }
+    }
+    let attribution = join(&branch_claims.attribution, &operand_claims.attribution);
+    drop((branches, operands));
+
     let enumeration = match stopped {
         Some((_, reached, cause)) => Enumeration::Interrupted {
             sites: (scan.sites.len() + pointers.len()) as u64,
@@ -358,62 +470,6 @@ pub fn run_calls<W: Write>(
             sites: (scan.sites.len() + pointers.len()) as u64,
         },
     };
-    let mut printer = Printer {
-        image,
-        describer: &mut describer,
-        sites: &scan.sites,
-        branch_claims: &branch_claims.claims,
-        operand_claims: &operand_claims.claims,
-        marked: false,
-        marked_pointer: false,
-    };
-    if no_relocations {
-        write_line(
-            out,
-            budget,
-            "no relocation table: pointers are matching values in code, some may be unrelated numbers",
-        )?;
-    }
-    for target in &targets {
-        let target = match target {
-            Target::Address(va) => *va,
-            Target::Beyond(text) => {
-                write_line(out, budget, text)?;
-                write_line(out, budget, NO_REFERENCES)?;
-                continue;
-            }
-        };
-        let line = budgeted_format(budget, 16, || format!("0x{:08x}", target.0))?;
-        write_line(out, budget, &line)?;
-        let first = references.partition_point(|reference| reference.target < target);
-        let mine = references[first..]
-            .iter()
-            .take_while(|reference| reference.target == target);
-        let mut any = false;
-        for reference in mine {
-            any = true;
-            printer.reference(out, budget, reference)?;
-        }
-        match stopped {
-            Some((_, _, cause)) => write_line(out, budget, stopped_line(any, cause))?,
-            None if !any => write_line(out, budget, NO_REFERENCES)?,
-            None => {}
-        }
-    }
-    if printer.marked {
-        write_line(
-            out,
-            budget,
-            "a call or jump marked ? was found in the bytes only, since no complete flow of its function confirms an instruction there, so it may be part of another instruction",
-        )?;
-    }
-    if printer.marked_pointer {
-        write_line(
-            out,
-            budget,
-            "a ptr marked ? lies in code where no complete flow confirms an instruction whose operand holds the address, so it may be data or part of another instruction",
-        )?;
-    }
     Ok(CallsReport {
         summary: WorkSummary {
             enumeration,
@@ -425,6 +481,13 @@ pub fn run_calls<W: Write>(
         exports: export_state,
         export_issues,
     })
+}
+
+fn flow_error(error: AnalysisError) -> CallsError {
+    match error {
+        AnalysisError::Index(error) => CallsError::Error(error),
+        AnalysisError::Flow(error) => CallsError::Flow(error),
+    }
 }
 
 /// The quota of a claim query that the parent refused before or between
@@ -474,49 +537,179 @@ struct Printer<'p, 'i> {
     image: &'p PeView<'i>,
     describer: &'p mut Describer,
     sites: &'p [DirectSite],
-    branch_claims: &'p [AddressClaim],
-    operand_claims: &'p [AddressClaim<OperandClaim>],
-    /// Whether a branch site is marked.
-    marked: bool,
-    /// Whether a pointer is marked.
-    marked_pointer: bool,
+    targets: &'p [Target],
+    references: &'p [Reference],
+    /// The quota that stopped the enumeration.
+    stopped: Option<Exhaustion>,
+    no_relocations: bool,
+    /// Writes every claim without an owner as one that a quota cut, which
+    /// costs no less than any line that the second examination leaves it with.
+    as_cut: bool,
 }
 
 impl Printer<'_, '_> {
-    fn reference<W: Write>(
+    /// Writes the whole answer from the claims of the two scans.
+    fn write<W: Write>(
         &mut self,
         out: &mut W,
         budget: &mut Budget,
-        reference: &Reference,
+        branch_claims: &[AddressClaim],
+        operand_claims: &[AddressClaim<OperandClaim>],
     ) -> Result<(), CallsError> {
-        let (kind, mark, owner) = match reference.branch {
-            Some(at) => {
-                let claim = &self.branch_claims[reference.claim];
-                let form = self.sites[at].form;
-                let marked = !matches!(claim.site.level(), SiteLevel::Confirmed { .. });
-                self.marked |= marked;
-                (form.mnemonic(), if marked { "?" } else { "" }, claim.owner)
+        let marked = self.lines(out, budget, branch_claims, operand_claims)?;
+        let (notes, failed) = pay_notes(budget, marked);
+        self.notes(out, notes, branch_claims, operand_claims)?;
+        failed
+    }
+
+    /// Writes the answer up to its notes, and says whether a branch and a
+    /// pointer are marked.
+    fn lines<W: Write>(
+        &mut self,
+        out: &mut W,
+        budget: &mut Budget,
+        branch_claims: &[AddressClaim],
+        operand_claims: &[AddressClaim<OperandClaim>],
+    ) -> Result<[bool; 2], CallsError> {
+        if self.no_relocations {
+            write_line(
+                out,
+                budget,
+                "no relocation table: pointers are matching values in code, some may be unrelated numbers",
+            )?;
+        }
+        let (mut marked, mut marked_pointer) = (false, false);
+        for target in self.targets {
+            let target = match target {
+                Target::Address(va) => *va,
+                Target::Beyond(text) => {
+                    write_line(out, budget, text)?;
+                    write_line(out, budget, NO_REFERENCES)?;
+                    continue;
+                }
+            };
+            let line = budgeted_format(budget, 16, || format!("0x{:08x}", target.0))?;
+            write_line(out, budget, &line)?;
+            let references = self.references;
+            let first = references.partition_point(|reference| reference.target < target);
+            let mine = references[first..]
+                .iter()
+                .take_while(|reference| reference.target == target);
+            let mut any = false;
+            for reference in mine {
+                any = true;
+                match reference.branch {
+                    Some(_) => {
+                        let claim = &branch_claims[reference.claim];
+                        marked |= self.branch(out, budget, reference.claim, claim)?;
+                    }
+                    None => {
+                        let claim = &operand_claims[reference.claim];
+                        marked_pointer |= self.pointer(out, budget, reference.site, claim)?;
+                    }
+                }
             }
-            None => {
-                let claim = &self.operand_claims[reference.claim];
-                // A pointer outside code is data that the relocation or the
-                // matching value shows, with no instruction to confirm.
-                let marked = !matches!(
-                    claim.site.level(),
-                    SiteLevel::Confirmed { .. } | SiteLevel::NotCode
-                );
-                self.marked_pointer |= marked;
-                ("ptr", if marked { "?" } else { "" }, claim.owner)
+            match self.stopped {
+                Some(cause) => write_line(out, budget, stopped_line(any, cause))?,
+                None if !any => write_line(out, budget, NO_REFERENCES)?,
+                None => {}
             }
+        }
+        Ok([marked, marked_pointer])
+    }
+
+    /// Writes the notes of the marked branches and pointers that `paid` says,
+    /// each with the quota that kept one of its marked sites from being
+    /// checked.
+    fn notes<W: Write>(
+        &self,
+        out: &mut W,
+        paid: [bool; 2],
+        branch_claims: &[AddressClaim],
+        operand_claims: &[AddressClaim<OperandClaim>],
+    ) -> Result<(), CallsError> {
+        // A listed claim whose site a quota cut is marked.
+        let unread = |branch: bool| {
+            self.references
+                .iter()
+                .filter(|reference| reference.branch.is_some() == branch)
+                .find_map(|reference| match branch {
+                    true => branch_claims[reference.claim].site.unread(),
+                    false => operand_claims[reference.claim].site.unread(),
+                })
         };
-        let line = budgeted_format(budget, 32, || {
-            format!("    {kind}{mark} 0x{:08x}", reference.site.0)
-        })?;
+        if paid[0] {
+            write_note(out, MARKED, unread(true))?;
+        }
+        if paid[1] {
+            write_note(out, MARKED_POINTER, unread(false))?;
+        }
+        Ok(())
+    }
+
+    /// Writes the branch at `at` of the scan, and says whether it is marked.
+    fn branch<W: Write>(
+        &mut self,
+        out: &mut W,
+        budget: &mut Budget,
+        at: usize,
+        claim: &AddressClaim,
+    ) -> Result<bool, CallsError> {
+        let site = &self.sites[at];
+        let marked = !matches!(claim.site.level(), SiteLevel::Confirmed { .. });
+        let mark = if marked { "?" } else { "" };
+        self.site(
+            out,
+            budget,
+            site.form.mnemonic(),
+            mark,
+            site.site,
+            claim.owner,
+        )?;
+        Ok(marked)
+    }
+
+    /// Writes the pointer at `site`, and says whether it is marked.
+    fn pointer<W: Write>(
+        &mut self,
+        out: &mut W,
+        budget: &mut Budget,
+        site: Va,
+        claim: &AddressClaim<OperandClaim>,
+    ) -> Result<bool, CallsError> {
+        // A pointer outside code is data that the relocation or the matching
+        // value shows, with no instruction to confirm.
+        let marked = !matches!(
+            claim.site.level(),
+            SiteLevel::Confirmed { .. } | SiteLevel::NotCode
+        );
+        let mark = if marked { "?" } else { "" };
+        self.site(out, budget, "ptr", mark, site, claim.owner)?;
+        Ok(marked)
+    }
+
+    fn site<W: Write>(
+        &mut self,
+        out: &mut W,
+        budget: &mut Budget,
+        kind: &str,
+        mark: &str,
+        site: Va,
+        owner: OwnerClaim,
+    ) -> Result<(), CallsError> {
+        let owner = match owner {
+            // The longest name of a quota.
+            OwnerClaim::NotRecovered { .. } if self.as_cut => {
+                owner.cut(Exhaustion::Cfg(CfgResource::Redecode))
+            }
+            _ => owner,
+        };
+        let line = budgeted_format(budget, 32, || format!("    {kind}{mark} 0x{:08x}", site.0))?;
         write_line(out, budget, &line)?;
         // Built with both indexes, so no export name is read again.
-        let lines =
-            self.describer
-                .describe(self.image, &[], reference.site, Some(owner), budget)?;
+        let lines = self
+            .describer
+            .describe(self.image, &[], site, Some(owner), budget)?;
         for line in lines {
             write_detail(out, budget, &line)?;
         }
@@ -524,9 +717,132 @@ impl Printer<'_, '_> {
     }
 }
 
+/// The note on the branches marked `?`.
+const MARKED: &str = "a call or jump marked ? was found in the bytes only, since no complete flow of its function confirms an instruction there, so it may be part of another instruction";
+
+/// The note on the pointers marked `?`.
+const MARKED_POINTER: &str = "a ptr marked ? lies in code where no complete flow confirms an instruction whose operand holds the address, so it may be data or part of another instruction";
+
+/// Charges the notes of the marked branches and pointers, as [`write_line`]
+/// charges a line. Gives the notes that the budget paid, and the failure of
+/// the one that it could not.
+fn pay_notes(budget: &mut Budget, marked: [bool; 2]) -> ([bool; 2], Result<(), CallsError>) {
+    let mut paid = [false; 2];
+    for (at, note) in [MARKED, MARKED_POINTER].into_iter().enumerate() {
+        if !marked[at] {
+            continue;
+        }
+        if let Err(error) = budget.work(note.len() as u64) {
+            return (paid, Err(error.into()));
+        }
+        paid[at] = true;
+    }
+    (paid, Ok(()))
+}
+
+/// Writes a note that [`pay_notes`] charged, which says when a quota kept one
+/// of the marked sites from being checked.
+fn write_note<W: Write>(
+    out: &mut W,
+    note: &str,
+    unread: Option<Exhaustion>,
+) -> Result<(), CallsError> {
+    let put = |out: &mut W, part: &str| out.write_all(part.as_bytes()).map_err(Error::from);
+    put(out, note)?;
+    if let Some(cause) = unread {
+        put(out, ", and for some of them the ")?;
+        put(out, quota(cause))?;
+        put(out, " kept that from being checked")?;
+    }
+    put(out, "\n")?;
+    Ok(())
+}
+
+/// Pays what `write` charges for the claim of an address at its `positions`,
+/// and adds it to `used`. The quota when there is no room for it, and then
+/// what was written until it ended is charged too.
+fn pay<K>(
+    budget: &mut Budget,
+    used: &mut Counters,
+    positions: &[(K, u32)],
+    mut write: impl FnMut(&mut Budget, usize) -> Result<bool, CallsError>,
+) -> Result<(), Exhaustion> {
+    let mut trial = budget.trial();
+    let cause = |error: &Error| {
+        parent_exhaustion(error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
+    };
+    let written = positions
+        .iter()
+        .try_for_each(|&(_, at)| match write(&mut trial, at as usize) {
+            Ok(_) => Ok(()),
+            Err(CallsError::Error(error)) => Err(cause(&error)),
+            Err(_) => Err(cause(&Error::Limit("work"))),
+        });
+    budget.charge_trial(&trial).map_err(|error| cause(&error))?;
+    written?;
+    used.add(trial.used());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Many claims that do not fit, as those of many addresses without an
+    /// owner, write no more than is charged.
+    #[test]
+    fn the_lines_of_a_claim_that_does_not_fit_are_charged() {
+        const LINE: u64 = 100;
+        let mut budget = Budget::new(crate::Limits {
+            work: 100 * LINE,
+            ..Budget::default().limits()
+        });
+        let positions: Vec<((), u32)> = (0..64).map(|at| ((), at)).collect();
+        let mut used = Counters::default();
+        let (mut written, mut refused) = (0, 0);
+        for _ in 0..1000 {
+            let paid = pay(&mut budget, &mut used, &positions, |budget, _| {
+                budget.work(LINE)?;
+                written += LINE;
+                Ok(true)
+            });
+            refused += u64::from(paid.is_err());
+        }
+        assert_eq!(refused, 999);
+        assert_eq!(used.work, 64 * LINE);
+        assert!(written <= budget.used().work, "{written}");
+    }
+
+    /// A note costs what it costs without the end that says that a quota kept
+    /// a site from being checked, and it says so in full however little room
+    /// is left.
+    #[test]
+    fn the_end_of_a_note_about_a_cut_is_not_charged() {
+        let first = MARKED.len() as u64;
+        let both = first + MARKED_POINTER.len() as u64;
+        let cause = Some(Exhaustion::Cfg(CfgResource::ParentWork));
+        let end = ", and for some of them the work budget kept that from being checked\n";
+        for (work, expected) in [
+            (both, [true, true]),
+            (both - 1, [true, false]),
+            (first - 1, [false, false]),
+        ] {
+            let mut budget = Budget::new(crate::Limits {
+                work,
+                ..crate::Limits::default()
+            });
+            let (paid, failed) = pay_notes(&mut budget, [true, true]);
+            assert_eq!((paid, failed.is_ok()), (expected, expected == [true; 2]));
+            let mut out = Vec::new();
+            let mut charged = 0;
+            for (note, _) in [MARKED, MARKED_POINTER].iter().zip(paid).filter(|x| x.1) {
+                write_note(&mut out, note, cause).unwrap();
+                charged += note.len() as u64;
+                assert!(out.ends_with(end.as_bytes()));
+            }
+            assert_eq!(budget.used().work, charged);
+        }
+    }
 
     /// The memory budget can stop the generated images only before any site
     /// is listed, so the line after listed sites is checked here for both
@@ -546,5 +862,26 @@ mod tests {
             assert_eq!(line.starts_with("    more references may exist"), listed);
         }
         assert!(!stopped_line(true, Exhaustion::BatchFlows).contains("budget"));
+    }
+
+    #[test]
+    fn a_new_line_is_charged_to_the_quota_that_it_is_paid_from() {
+        let mut budget = Budget::new(crate::Limits {
+            work: 100,
+            ..crate::Limits::default()
+        });
+        let mut used = Counters::default();
+        let positions = [((), 1), ((), 2)];
+        let mut line = |budget: &mut Budget, at: usize| -> Result<bool, CallsError> {
+            budget.work(20 + at as u64)?;
+            Ok(true)
+        };
+        assert!(pay(&mut budget, &mut used, &positions, &mut line).is_ok());
+        assert_eq!((budget.used().work, used.work), (43, 43));
+        assert!(pay(&mut budget, &mut used, &positions, &mut line).is_ok());
+        assert_eq!((budget.used().work, used.work), (86, 86));
+        // Without room for the whole of it, nothing is charged.
+        assert!(pay(&mut budget, &mut used, &positions, &mut line).is_err());
+        assert_eq!((budget.used().work, used.work), (86, 86));
     }
 }

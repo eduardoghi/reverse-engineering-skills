@@ -622,3 +622,26 @@ fn each_reference_prints_the_evidence_of_its_claim() {
         assert_lines_follow_the_claims(&data);
     }
 }
+
+#[test]
+fn an_owner_that_only_a_call_gives_says_so_below_its_line() {
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    pe.export("Caller", 0x1100);
+    // call 0x1120; ret
+    pe.code(0x1100, &[0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3]);
+    // Constants that end as no function does.
+    pe.code(0x1115, b"\x0aABCDEFGHIJ");
+    pe.code(0x1120, &reader(va(LITERAL)));
+    let run = run(&pe.build(), &["Hello"], None);
+    assert_eq!(
+        run.stdout,
+        format!(
+            "'Hello' (cp1252, AnsiString literal) at 0x{:08x}\n    ref 0x{:08x}\n        function 0x{:08x}\n        only a call or a jump says a function starts there\n        prev export 0x{:08x} Caller\n",
+            va(LITERAL),
+            va(0x1124),
+            va(0x1120),
+            va(0x1100)
+        )
+    );
+}

@@ -7,7 +7,7 @@ use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, F
 use bpl_xref::claim::{
     AddressClaim, Gap, Link, OwnerClaim, SiteClaim, SiteDoubt, SiteProof, StubCheck,
 };
-use bpl_xref::locate::{Coverage, Exhaustion};
+use bpl_xref::locate::{Coverage, Exhaustion, Strength};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 #[path = "support/exception_images.rs"]
@@ -407,6 +407,7 @@ fn a_stub_start_of_a_weak_frame_keeps_an_exact_inside_reading() {
         OwnerClaim::Conflict {
             first: va(0x1100),
             second: va(FRAME),
+            strength: Strength::Weak,
             reached: 1,
         }
     );

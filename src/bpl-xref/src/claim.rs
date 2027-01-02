@@ -305,8 +305,8 @@ pub enum Gap {
     /// the address too.
     UnsettledCompetitor { competitor: Va, cause: Unsettled },
     /// The window left out another start of the section within the span,
-    /// whose flow could reach the address. `farthest` is the farthest
-    /// examined candidate, where the window ends.
+    /// whose flow could reach the address. `farthest` is where the window
+    /// ends, every start from it up to the address being examined.
     Window { farthest: Va },
     /// The flow of a competing candidate is settled and does not hold the
     /// address, but it is not exhaustive (a trap, a frame transition of a
@@ -361,11 +361,17 @@ pub enum OwnerClaim {
     /// Two examined candidates of the winning strength hold the address.
     /// `reached` counts how many of the two hold it with exact evidence,
     /// `first` being one of them when it is not zero.
-    Conflict { first: Va, second: Va, reached: u8 },
+    Conflict {
+        first: Va,
+        second: Va,
+        strength: Strength,
+        reached: u8,
+    },
     /// Only weak flows hold the address. `start` is the strongest, nearest
     /// one, `examined` the candidates and `stop` why the search ended.
     Probable {
         start: Va,
+        strength: Strength,
         weakness: Weakness,
         examined: u8,
         stop: Stop,
@@ -655,6 +661,14 @@ pub trait SiteAxis: Copy {
     /// A site outside file-backed code.
     fn outside(place: Place) -> Self;
     fn level(&self) -> SiteLevel;
+    /// Whether the claim denies or disputes that an instruction starts at
+    /// the site. A second examination never answers with such a claim.
+    fn denies(&self) -> bool;
+    /// Whether all that the claim says is that no examined candidate holds
+    /// the site, which a quota that cuts a second examination takes back.
+    fn uncovered(&self) -> bool;
+    /// The quota that kept the site from being analyzed.
+    fn unread(&self) -> Option<Exhaustion>;
 }
 
 impl SiteAxis for SiteClaim {
@@ -680,6 +694,37 @@ impl SiteAxis for SiteClaim {
             Self::NotCode(_) => SiteLevel::NotCode,
         }
     }
+
+    fn denies(&self) -> bool {
+        match self {
+            Self::InsideInstruction { .. } | Self::InsideData { .. } => true,
+            Self::Unverified(doubt) => match doubt {
+                SiteDoubt::ProbablyInside { .. } | SiteDoubt::Conflict { .. } => true,
+                SiteDoubt::WeakOnly { start, .. } => !start,
+                SiteDoubt::Stub { check, .. } => match check {
+                    StubCheck::NotStubStart => true,
+                    StubCheck::WeakFlow(_)
+                    | StubCheck::NotDirectBranch
+                    | StubCheck::Undecoded(_)
+                    | StubCheck::TargetMismatch { .. }
+                    | StubCheck::TargetUnchecked { .. } => false,
+                },
+                SiteDoubt::NoCoverage { .. } => false,
+            },
+            Self::Confirmed { .. } | Self::NotAnalyzed { .. } | Self::NotCode(_) => false,
+        }
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::Unverified(SiteDoubt::NoCoverage { .. }))
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        match *self {
+            Self::NotAnalyzed { cause, .. } => Some(cause),
+            _ => None,
+        }
+    }
 }
 
 impl SiteAxis for OperandClaim {
@@ -700,6 +745,25 @@ impl SiteAxis for OperandClaim {
             Self::Unverified(_) => SiteLevel::Unverified,
             Self::NotAnalyzed { .. } => SiteLevel::NotAnalyzed,
             Self::NotCode(_) => SiteLevel::NotCode,
+        }
+    }
+
+    /// A reference stays marked whatever the flows say of its operand, so a
+    /// second examination denies nothing and only names the owner. Turning
+    /// down a reading that does not encode the target would drop the right
+    /// owner of the entries of a table in a real function.
+    fn denies(&self) -> bool {
+        false
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::Unverified(OperandDoubt::NoCoverage { .. }))
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        match *self {
+            Self::NotAnalyzed { cause, .. } => Some(cause),
+            _ => None,
         }
     }
 }
@@ -723,6 +787,21 @@ pub struct AddressClaim<S = SiteClaim> {
 }
 
 impl<S: SiteAxis> AddressClaim<S> {
+    /// Whether this claim, of a second examination, may take the place of one
+    /// that gave no owner. It may when it gives one, no quota touched it and it denies
+    /// nothing that was asked.
+    pub(crate) fn adds_an_owner(&self) -> bool {
+        matches!(
+            self.owner,
+            OwnerClaim::Exclusive { .. }
+                | OwnerClaim::Reached { .. }
+                | OwnerClaim::Conflict { .. }
+                | OwnerClaim::Probable { .. }
+        ) && self.refusal.is_none()
+            && self.weakened.is_none()
+            && !self.site.denies()
+    }
+
     /// An address that a quota stopped before any work.
     pub fn not_analyzed(cause: Exhaustion) -> Self {
         Self {
@@ -743,6 +822,58 @@ impl<S: SiteAxis> AddressClaim<S> {
             refusal: None,
             weakened: None,
         }
+    }
+}
+
+/// A claim, or its owner axis alone, as the second examination changes one
+/// that has no owner.
+pub(crate) trait Reclaimable: Copy {
+    fn owner(&self) -> OwnerClaim;
+
+    /// The claim once a quota kept the second examination of its address
+    /// from being made whole, which no longer says that nothing covers it,
+    /// on either axis.
+    fn cut(self, cause: Exhaustion) -> Self;
+
+    /// Whether the claim gives no owner and says of its site only that
+    /// nothing covers it, so that a cut moves its site to not analyzed. An
+    /// owner alone counts as such, since it keeps no site.
+    fn uncovered(&self) -> bool;
+}
+
+impl Reclaimable for OwnerClaim {
+    fn owner(&self) -> OwnerClaim {
+        *self
+    }
+
+    fn cut(self, cause: Exhaustion) -> Self {
+        Self::NotAnalyzed {
+            cause,
+            covered_by: None,
+        }
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::NotRecovered { .. })
+    }
+}
+
+impl<S: SiteAxis> Reclaimable for AddressClaim<S> {
+    fn owner(&self) -> OwnerClaim {
+        self.owner
+    }
+
+    fn cut(mut self, cause: Exhaustion) -> Self {
+        if self.uncovered() {
+            self.site = S::refused(cause);
+        }
+        self.owner = self.owner.cut(cause);
+        self.refusal = Some(cause);
+        self
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self.owner, OwnerClaim::NotRecovered { .. }) && self.site.uncovered()
     }
 }
 
@@ -870,6 +1001,8 @@ pub(crate) struct Evidence<'c> {
     pub refused: Option<Exhaustion>,
     /// The window left another start of the section out within the span.
     pub cut: bool,
+    /// Where the window ends, when not at the farthest candidate.
+    pub limit: Option<Va>,
     /// The image has a relocation directory, so every entry of a recognized
     /// address table carries a relocation.
     pub relocated: bool,
@@ -1035,12 +1168,14 @@ impl Evidence<'_> {
     }
 
     /// The first obstacle to the exclusion of every competitor of `winner`
-    /// with evidence at least `floor`.
+    /// with evidence at least `floor`, or that needs its caller. The latter
+    /// are only examined the second time, and compete whatever their
+    /// evidence.
     fn gap(&self, winner: Va, floor: Strength) -> Option<Gap> {
-        let competitors = self
-            .candidates
-            .iter()
-            .filter(|candidate| candidate.start.va != winner && strength(candidate) >= floor);
+        let competitors = self.candidates.iter().filter(|candidate| {
+            candidate.start.va != winner
+                && (strength(candidate) >= floor || candidate.start.needs_its_caller())
+        });
         let mut open = None;
         for candidate in competitors {
             if let Says::Exhausted(resource) = candidate.says {
@@ -1058,9 +1193,9 @@ impl Evidence<'_> {
 
     fn window(&self, winner: Va) -> Option<Gap> {
         let farthest = self
-            .candidates
-            .last()
-            .map_or(winner, |candidate| candidate.start.va);
+            .limit
+            .or_else(|| self.candidates.last().map(|candidate| candidate.start.va))
+            .unwrap_or(winner);
         self.cut.then_some(Gap::Window { farthest })
     }
 
@@ -1092,6 +1227,7 @@ impl Evidence<'_> {
                 return OwnerClaim::Conflict {
                     first: start,
                     second: other.start.va,
+                    strength: top,
                     reached: 1 + u8::from(self.link(other).is_some()),
                 };
             }
@@ -1134,11 +1270,13 @@ impl Evidence<'_> {
                 return OwnerClaim::Conflict {
                     first: first.start.va,
                     second: second.start.va,
+                    strength: strength(first),
                     reached: 0,
                 };
             }
             return OwnerClaim::Probable {
                 start: first.start.va,
+                strength: strength(first),
                 weakness: weakness(first).expect("only weak flows hold the address"),
                 examined: self.examined(),
                 stop: self.stop(),

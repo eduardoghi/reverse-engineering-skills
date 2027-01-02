@@ -529,6 +529,65 @@ fn a_site_without_a_call_has_an_error_and_the_others_their_answers() {
     }
 }
 
+/// The function follows constants that end as none does, so only a call to its
+/// prologue says that it starts there, and `vcall` asks only for the first
+/// examination of a site.
+#[test]
+fn a_function_found_only_by_its_caller_covers_no_site() {
+    let mut app = App::new();
+    let leaf = app.leaf.vmt;
+    let package = &mut app.package;
+    package.align();
+    package.put(b"\x0bABCDEFGHIJK");
+    // push ebp; mov ebp, esp; mov edx, TLeaf; call [edx+4]; pop ebp; ret
+    let start = package.put(&[0x55, 0x8b, 0xec, 0xba]);
+    package.pointer(leaf);
+    let site = package.put(&[0xff, 0x52, 4]);
+    package.put(&[0x5d, 0xc3]);
+    app.function(&[Call(start), RET]);
+    let file = app.package.build();
+
+    let answer = ask(&[&file], &[site], &VcallOptions::default())
+        .answers
+        .remove(0);
+    assert!(
+        matches!(&answer, Err(text) if text.starts_with("no recovered code covers")),
+        "{answer:?}"
+    );
+}
+
+/// A jump planted elsewhere names constants that read as a prologue and the
+/// opcode of `mov eax, imm32`, whose flow holds the call inside that
+/// instruction. The site answers as without the jump.
+#[test]
+fn a_false_start_that_engulfs_a_call_denies_no_instruction() {
+    let answer = |planted: bool| {
+        let mut app = App::new();
+        let package = &mut app.package;
+        package.align();
+        package.put(b"\x0bABCDEFGHIJK");
+        // push ebp; mov ebp, esp; mov eax, imm32
+        let false_start = package.put(&[0x55, 0x8b, 0xec, 0xb8]);
+        // call [edx+4]; ret
+        let site = package.put(&[0xff, 0x52, 4]);
+        package.put(&[0xc3, 0x5d, 0xc3]);
+        package.align();
+        // A `jmp` when planted, and else a `test` of the same length.
+        let after = package.put(&[if planted { 0xe9 } else { 0xa9 }]) + 5;
+        package.put(&false_start.wrapping_sub(after).to_le_bytes());
+        let file = app.package.build();
+        ask(&[&file], &[site], &VcallOptions::default())
+            .answers
+            .remove(0)
+    };
+    let plain = answer(false);
+    assert!(
+        matches!(&plain, Err(text) if text.starts_with("no recovered code covers")),
+        "{plain:?}"
+    );
+    assert_eq!(answer(true), plain);
+}
+
 /// What an answer supposes is listed, and refusing it takes the answer away
 /// and names it as missing.
 #[test]

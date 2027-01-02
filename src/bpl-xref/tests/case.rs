@@ -5,7 +5,8 @@
 
 use bpl_xref::analysis::Analysis;
 use bpl_xref::case::{
-    Arithmetic, CaseEvidence, CaseOutcome, UnknownArithmetic, case_maps, parse_site, run_case,
+    Arithmetic, CaseEvidence, CaseOutcome, CaseReport, UnknownArithmetic, case_maps, parse_site,
+    run_case,
 };
 use bpl_xref::cfg::{CfgLimits, CfgResource, UnresolvedReason};
 use bpl_xref::claim::{Gap, OwnerClaim, Weakness};
@@ -334,8 +335,8 @@ fn bytes_no_flow_covers_give_an_unanchored_map_without_labels() {
     assert_eq!(
         printed(&data, &[site], None),
         "0x0040120b case on eax (0..2), jump table 0x00401240\n\
-         \x20   evidence: unanchored, read from the bytes before the jump, since no recovered \
-         code covers it\n\
+         \x20   evidence: unanchored, read from the bytes before the jump, since no owner was \
+         found for it\n\
          \x20   selector after add eax, -0x22 (read from the bytes, since the function start or \
          flow is unverified)\n\
          \x20   0, 2 -> 0x00401250\n\
@@ -362,7 +363,7 @@ fn bytes_that_change_the_selector_after_the_bound_give_no_map() {
     let data = pe.build();
     let text = printed(&data, &[0x120b], None);
     assert!(
-        text.starts_with("40120b: no recovered code covers this address"),
+        text.starts_with("40120b: no owner was found for this address"),
         "{text}"
     );
     // Without any bound evidence, the line of the Python reference.
@@ -398,12 +399,12 @@ fn an_unanchored_byte_table_is_read_like_a_flow_table_and_a_mask_is_not() {
     assert_eq!(
         text,
         "0x0040120f case on eax (0..3), jump table 0x00401240, byte table 0x00401230\n\
-         \x20   evidence: unanchored, read from the bytes before the jump, since no recovered \
-         code covers it\n\
+         \x20   evidence: unanchored, read from the bytes before the jump, since no owner was \
+         found for it\n\
          \x20   0, 3 -> 0x00401260\n\
          \x20   1, 2 -> 0x00401250\n\
          \x20   above 3 -> 0x00401270 (default)\n\
-         401305: no recovered code covers this address\n"
+         401305: no owner was found for this address\n"
     );
 }
 
@@ -414,7 +415,7 @@ fn an_unrelocated_unanchored_table_gives_no_map() {
     pe.relocations.push(0x1300);
     let text = printed(&pe.build(), &[site], None);
     assert!(
-        text.starts_with("401208: no recovered code covers this address"),
+        text.starts_with("401208: no owner was found for this address"),
         "{text}"
     );
 }
@@ -440,7 +441,7 @@ fn an_unanchored_entry_that_no_index_names_needs_its_relocation() {
         let expected = if relocated {
             "0x0040120f case on eax (0..1)"
         } else {
-            "40120f: no recovered code covers this address"
+            "40120f: no owner was found for this address"
         };
         assert!(text.starts_with(expected), "{text}");
     }
@@ -1838,4 +1839,326 @@ fn bytes_that_no_code_runs_through_count_for_nothing() {
     let text = printed(&pe.build(), &[site], None);
     assert!(text.contains(UNKNOWN_LINE), "{text}");
     assert!(!text.contains("labels"), "{text}");
+}
+
+/// A switch in a function that only its caller tells about, after the
+/// constants of another.
+fn called_switch() -> (Pe, u32) {
+    // add eax, -0x22
+    let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
+    pe.exports.clear();
+    // Constants that end as no function does, and a call to 0x1100.
+    pe.code(0x10f5, b"\x0aABCDEFGHIJ");
+    pe.code(0x1180, &[0xe8, 0x7b, 0xff, 0xff, 0xff, 0xc3]);
+    (pe, site)
+}
+
+/// The output of one site and its report, under a parent with `work` units or
+/// a session with `session` units, `None` when the command fails.
+fn answered(data: &[u8], site: u32, work: u64, session: u64) -> Option<(String, CaseReport)> {
+    let mut budget = Budget::new(Limits {
+        work,
+        ..Budget::default().limits()
+    });
+    let view = PeView::parse(data, &mut budget).ok()?;
+    // Quotas of their own, so that each one is short alone.
+    let limits = CfgLimits {
+        session_work: session,
+        ..CfgLimits::default()
+    };
+    let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+    let mut out = Vec::new();
+    let sites = [(format!("{:x}", va(site).0), va(site))];
+    let report = run_case(&mut out, &mut analysis, &sites).ok()?;
+    Some((String::from_utf8(out).ok()?, report))
+}
+
+/// The second examination comes after the first answer and takes its place
+/// only when it fits. With less than it needs, the map that no flow anchors
+/// stays, and counts as not checked against the flow that may hold the site.
+#[test]
+fn a_session_too_small_for_the_second_examination_keeps_the_first_answer() {
+    let (pe, site) = called_switch();
+    let data = pe.build();
+    let all = Budget::default().limits().work;
+    let full = answered(&data, site, all, CfgLimits::default().session_work)
+        .unwrap()
+        .0;
+    let (mut first, mut answered_once) = (0, false);
+    for step in 0..2000 {
+        let (text, report) = answered(&data, site, all, step * 16).unwrap();
+        if text.contains("evidence: unanchored") {
+            first += 1;
+            answered_once = true;
+            assert_eq!(
+                (report.unchecked, report.unchecked_cause),
+                (1, Some(Exhaustion::Cfg(CfgResource::SessionWork))),
+                "{step}"
+            );
+        } else if text == full {
+            answered_once = true;
+            assert_eq!(report.unchecked, 0, "{step}");
+        } else {
+            assert!(text.contains("not analyzed"), "{step}: {text}");
+            assert_eq!(report.not_analyzed, 1, "{step}");
+            assert!(!answered_once, "{step}: {text}");
+        }
+        if text == full {
+            break;
+        }
+    }
+    assert!(first > 0 && answered_once);
+    assert!(full.contains("only a call or a jump says"), "{full}");
+}
+
+/// A new map whose reading the parent cannot check leaves the first answer:
+/// no cut of the parent gives the map of the flow without its arithmetic, and
+/// the report says when the first answer is short.
+#[test]
+fn a_parent_too_small_to_check_the_new_map_keeps_the_first_answer() {
+    let (pe, site) = called_switch();
+    let data = pe.build();
+    let session = CfgLimits::default().session_work;
+    let run = |work: u64| answered(&data, site, work, session);
+    // The smallest parent that answers.
+    let (mut low, mut high) = (0, Budget::default().limits().work);
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if run(middle).is_some() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let full = run(Budget::default().limits().work).unwrap().0;
+    assert!(full.contains("only a call or a jump says"), "{full}");
+    let mut complete = false;
+    for work in (high..high + 20_000).step_by(8) {
+        let Some((text, report)) = run(work) else {
+            continue;
+        };
+        if text == full {
+            complete = true;
+        } else {
+            assert!(
+                text.contains("evidence: unanchored") || text.contains("not analyzed"),
+                "{work}: {text}"
+            );
+            assert_eq!(report.unchecked + report.not_analyzed, 1, "{work}: {text}");
+        }
+        assert!(
+            !text.contains("ended before it was checked"),
+            "{work}: {text}"
+        );
+    }
+    assert!(complete);
+}
+
+/// A quota that ends at the reading of the bytes leaves the site without an
+/// answer, and the second examination may still have room for the flow of its
+/// function where that of a larger one was. Only a map answers the site then,
+/// since the bytes may give one that a flow without a map does not replace.
+#[test]
+fn only_a_map_takes_the_place_of_an_answer_that_a_quota_stopped() {
+    type Change = fn(&mut Pe);
+    // What makes the flow refuse the table, and whether it gives a map.
+    let images: [(Change, bool); 3] = [
+        (|_| (), true),
+        // The default case runs the jump again, with any selector.
+        (|pe| short(pe, 0x1170, 0xeb, 0x110f), false),
+        // A case jumps through a table inside the first one, and without the
+        // first nothing reaches the second, so no round settles them.
+        (
+            |pe| {
+                pe.code(0x1150, &[0x83, 0xf8, 0x01]);
+                short(pe, 0x1153, 0x77, 0x1170);
+                table_jump(pe, 0x1155, 0x85, 0x1144);
+            },
+            false,
+        ),
+    ];
+    for (change, bounded) in images {
+        let (mut pe, site) = called_dispatch();
+        change(&mut pe);
+        // push ebp; mov ebp, esp; many times je to the next one; pop ebp; ret
+        let mut large = vec![0x55, 0x8b, 0xec];
+        large.extend_from_slice(&[0x74, 0x00].repeat(115));
+        large.extend_from_slice(&[0x5d, 0xc3]);
+        pe.export("Large", 0x1000).code(0x1000, &large);
+        let data = pe.build();
+        let run = |memory_bytes: u64| {
+            let mut budget = Budget::new(Limits {
+                memory_bytes,
+                ..Limits::default()
+            });
+            let view = PeView::parse(&data, &mut budget).ok()?;
+            let limits = CfgLimits::default();
+            let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+            let sites = [("site".to_owned(), va(site))];
+            let mut out = Vec::new();
+            let report = run_case(&mut out, &mut analysis, &sites).ok()?;
+            drop(analysis);
+            Some((String::from_utf8(out).ok()?, report, budget.used()))
+        };
+        let (full, _, used) = run(Limits::default().memory_bytes).unwrap();
+        assert_eq!(full.contains("evidence: unanchored"), !bounded, "{full}");
+        // The runs that a quota stopped, by whether the site has a map.
+        let mut stopped = [0, 0];
+        for step in 0..256 {
+            let memory = used.memory_bytes * step / 256;
+            let Some((text, report, _)) = run(memory) else {
+                continue;
+            };
+            let map = text.contains(" case on ");
+            assert!(map || text.contains("not analyzed"), "{memory}: {text}");
+            assert_eq!(report.not_analyzed, u64::from(!map), "{memory}: {text}");
+            if report.stopped_at.is_some() {
+                stopped[usize::from(map)] += 1;
+            }
+        }
+        // The second examination answers some of them when the flow has a map.
+        assert_eq!(stopped.map(|count| count > 0), [true, bounded], "{full}");
+    }
+}
+
+#[test]
+fn a_map_from_a_start_that_only_a_call_gives_says_so() {
+    // add eax, -0x22
+    let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
+    pe.exports.clear();
+    // Constants that end as no function does, and a call to 0x1100.
+    pe.code(0x10f5, b"\x0aABCDEFGHIJ");
+    pe.code(0x1180, &[0xe8, 0x7b, 0xff, 0xff, 0xff, 0xc3]);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.starts_with(
+            "0x0040110f case on eax (0..2), jump table 0x00401140\n\
+             \x20   evidence: only a call or a jump says that a function starts at 0x00401100\n\
+             \x20   selector after add eax, -0x22 (read from the bytes, since the function \
+             start or flow is unverified)\n"
+        ),
+        "{text}"
+    );
+}
+
+/// The line that says a start needs its caller, for the start at `rva`.
+fn only_called(rva: u32) -> String {
+    format!(
+        "    evidence: only a call or a jump says that a function starts at 0x{:08x}\n",
+        va(rva).0
+    )
+}
+
+/// A switch in a function that only its caller tells about, at `0x1100`, with
+/// its jump at `0x110f`.
+fn called_dispatch() -> (Pe, u32) {
+    let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
+    pe.exports.clear();
+    // Constants that end as no function does, and a call to 0x1100.
+    pe.code(0x10f5, b"\x0aABCDEFGHIJ");
+    pe.code(0x1180, &[0xe8, 0x7b, 0xff, 0xff, 0xff, 0xc3]);
+    (pe, site)
+}
+
+#[test]
+fn a_map_from_a_partial_flow_of_a_called_start_says_both() {
+    let (mut pe, site) = called_dispatch();
+    // `jmp eax` in place of the default return.
+    pe.code(0x1170, &[0xff, 0xe0]);
+    let text = printed(&pe.build(), &[site], None);
+    let mut lines = text.split_inclusive('\n').skip(1);
+    let partial = lines.next().unwrap();
+    assert!(
+        partial.starts_with("    evidence: flow is partial (")
+            && partial.ends_with("from the flow of 0x00401100\n"),
+        "{text}"
+    );
+    assert_eq!(lines.next(), Some(&*only_called(0x1100)), "{text}");
+}
+
+/// A start that does not hold the site and may still reach it keeps the owner
+/// from being exclusive. Only the starts that need their caller are said to.
+#[test]
+fn a_map_from_a_called_start_that_is_not_exclusive_says_so_of_each_called_start() {
+    for called in [false, true] {
+        let (mut pe, site) = called_dispatch();
+        // push ebp; mov ebp, esp; jmp eax
+        pe.code(0x10c0, &[0x55, 0x8b, 0xec, 0xff, 0xe0]);
+        if called {
+            pe.code(0x10bc, b"\x03ABC");
+            let rel = 0x10c0u32.wrapping_sub(0x118b);
+            pe.code(0x1186, &[0xe8])
+                .code(0x1187, &rel.to_le_bytes())
+                .code(0x118b, &[0xc3]);
+            pe.code(0x1185, &[0x90]);
+        } else {
+            pe.export("Other", 0x10c0);
+        }
+        let text = printed(&pe.build(), &[site], None);
+        let mut expected = format!(
+            "    evidence: reached from 0x00401100, not proven exclusive (the flow of \
+             0x004010c0 is not settled)\n{}",
+            only_called(0x1100)
+        );
+        if called {
+            expected.push_str(&only_called(0x10c0));
+        }
+        expected.push_str("    selector after ");
+        let rest = text.split_once('\n').unwrap().1;
+        assert!(rest.starts_with(&expected), "{called}: {text}");
+    }
+}
+
+/// The refusal of a partial flow names the flow, and says of its start what a
+/// map says.
+#[test]
+fn a_refusal_from_a_partial_flow_of_a_called_start_says_so() {
+    let mut pe = Pe::new();
+    pe.export("F", 0x1000);
+    // call 0x1040; ret
+    pe.code(0x1000, &[0xe8, 0x3b, 0x00, 0x00, 0x00, 0xc3]);
+    pe.code(0x103c, &[0x11, 0x22, 0x33, 0x44]);
+    // push ebp; mov ebp, esp; mov edx, [eax]; call [edx+0x10]; jmp
+    pe.code(0x1040, &[0x55, 0x8b, 0xec, 0x8b, 0x10, 0xff, 0x52, 0x10]);
+    table_jump(&mut pe, 0x1048, 0x85, 0x1060);
+    let targets = [0x1080, 0x1084, 0x1088, 0x108c];
+    table(&mut pe, 0x1060, &targets);
+    returns(&mut pe, &targets);
+    let text = printed(&pe.build(), &[0x1048], None);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    assert!(
+        lines.len() == 3
+            && lines[1].starts_with("    evidence: flow is partial (")
+            && lines[1].ends_with("from the flow of 0x00401040\n")
+            && lines[2] == only_called(0x1040),
+        "{text}"
+    );
+}
+
+/// A jump planted elsewhere names constants that read as a prologue and the
+/// opcodes of `mov dword [disp32], imm32`, whose flow holds the switch inside
+/// that instruction. The site answers as without the jump.
+#[test]
+fn a_false_start_that_engulfs_a_switch_denies_no_instruction() {
+    let image = |planted: bool| {
+        let mut pe = Pe::new();
+        pe.export("Dispatch", 0x1000);
+        // push ebp; mov ebp, esp; mov eax, [ebp+8]; jmp eax
+        pe.code(0x1000, &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0xff, 0xe0]);
+        pe.code(0x101c, &[0x11, 0x22, 0x33, 0x44]);
+        // push ebp; mov ebp, esp; mov dword [disp32], imm32
+        pe.code(0x1020, &[0x55, 0x8b, 0xec, 0xc7, 0x05, 0x00]);
+        table_jump(&mut pe, 0x1026, 0x85, 0x1060);
+        pe.code(0x102d, &[0x5d, 0xc3]);
+        table(&mut pe, 0x1060, &[0x1080, 0x1084]);
+        returns(&mut pe, &[0x1080, 0x1084]);
+        if planted {
+            let rel = 0x1020u32.wrapping_sub(0x1049);
+            pe.code(0x1044, &[0xe9]).code(0x1045, &rel.to_le_bytes());
+        }
+        pe.build()
+    };
+    let plain = printed(&image(false), &[0x1026], None);
+    assert!(plain.starts_with("401026: no cmp and ja"), "{plain}");
+    assert_eq!(printed(&image(true), &[0x1026], None), plain);
 }

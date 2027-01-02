@@ -143,6 +143,12 @@ The owner line says no more than the owner claim:
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
 | `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
 
+When only a call or a jump says that a function starts where the line names one
+(`Strength::Caller`, see [Code index](#code-index)), the next line is `only a
+call or a jump says a function starts there`, or `only calls or jumps say that
+functions start there` below `owners disagree`. It stands where the prologue
+line would, which these claims do not print.
+
 `str` places each raw match by binary search. A match inside a string table is
 left to the resourcestring lines, and one that starts past the first byte of a
 literal or PChar holding the needle is part of that text. The string tables are
@@ -386,6 +392,19 @@ the Python implementation, reading the previous bytes through `PeView` and only
 within the same mapped region. A file-backed executable section start is a
 structural boundary with `SECTION_START` evidence, not a confirmed function.
 The heuristic remains a heuristic.
+
+A direct call or a prologue target enters only with that boundary, with one
+exception. The target of a direct call (`e8`) or of a direct jump (`e9`, `eb`)
+that is aligned to four bytes and whose first three bytes are the prologue
+enters without it, with `boundary` false and the `PROLOGUE` and
+`BRANCH_WITHOUT_BOUNDARY` bits (`FunctionStart::needs_its_caller`), and
+`DIRECT_CALL` for a call. Delphi puts the constants of a function after its
+`ret`, and a `ShortString`, a GUID or a real number does not end as a function
+does, so the function that follows is known only by its callers, or by the
+interface stub that jumps to it. A target without that prologue, after such
+constants, adds no start. A start that an export or a class gave keeps the
+evidence it has, and such a branch does not outweigh what names an address data
+(`Place::KnownData`).
 
 The index records export and relocation table states, published-method table
 states, import states, virtual classes without a known end, truncated or
@@ -1950,6 +1969,34 @@ candidate flows would pass the ceiling is answered `Budget(BatchFlows)` before
 any flow is built, and a later address that needs fewer new flows, or none,
 still goes ahead.
 
+A stray `e8`, `e9` or `eb` can name the middle of a function, so a start that
+needs its caller is left out of those four. An address that none of their flows
+holds, or is a stub in, is examined again with the four nearest starts that the
+first examination left out, of any kind, when there are any. Both observations
+then answer together, up to eight candidates, and only when one of the second
+flows holds the address and no quota stopped or weakened them. The second
+examination only adds an owner. The joined answer counts only when it gives
+one, does not deny what was asked of a site (proven or probably inside another
+instruction or table, flows that disagree on it, weak flows none of which starts
+an instruction there, or inside a frame stub but not at its start) and passes
+over no start that needs its caller and holds the address, which then has to be
+the owner it names. A reference keeps its mark whatever its operand reads, so
+only the last two apply to it. Otherwise the
+first answer stands. A start that needs its caller therefore never disputes an
+address that another candidate of the first examination holds, not even one of
+a function that runs into it, and it is never a competitor of that owner. It
+can still speak alone for bytes that no other start holds, data among them when
+a branch in the raw bytes happens to name a prologue there. The second
+examination builds at most four more flows for an address. A session, which
+makes it after every batch, observes the first candidates again only for the
+addresses that a left-out start holds.
+
+The second examination comes after the first one of every address of the batch,
+so it takes no quota from them. Its flows count under `MAX_BATCH_FLOWS` after
+all the first ones, and an address beyond it keeps its first answer. This is the
+batch query. The commands ask through the [analysis session](#analysis-session),
+which says when a quota cut the second examination of an address.
+
 The answers belong to the caller. Before any other work, their memory is
 charged to the parent `Budget`, with the work of placing every address twice
 (once to plan it and once to answer it from its place alone). When the parent
@@ -1963,7 +2010,9 @@ distinct address, so repeated addresses are planned once. Both sorts are
 charged before they run. When a reservation or a sort charge does not fit,
 every code address is answered `Budget` and every other address `NotCode`, as
 a single query with the same quota would answer, and the working memory is
-released after every working buffer is dropped.
+released after every working buffer is dropped. The addresses examined again
+reserve their planning a second time, and without room for it every address
+keeps its first answer.
 
 A flow answers for its instructions only as far as its status allows. A flow
 that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
@@ -1999,9 +2048,11 @@ observations (a start in one flow and an interior, another instruction or
 table data in another, reliable or not), `Insufficient` when only unreliable
 flows cover the address, `Budget` and `NotCode`. When no candidate covers the
 address, the answer is `Absent` only if the candidates are every index start
-of the section within the span, every candidate is reliable and exhaustive and
-none of them leaves the address in code it knows of but does not explore (the gap after a call that does not return, an unreached finally
-continuation or the stub of a recognized frame, which only the RTL enters).
+of the section within the span that needs no caller, every candidate is
+reliable and exhaustive and none of them leaves the address in code it knows of
+but does not explore (the gap after a call that does not return, an unreached
+finally continuation or the stub of a recognized frame, which only the RTL
+enters).
 Otherwise it is `NotRecovered`. `Absent` is an answer about the examined flows.
 It does not prove that the address is data, that a function whose start is not
 one of the candidates does not hold it, or that the address is dead, and
@@ -2086,12 +2137,17 @@ file-backed code.
 
 Exclusivity is relative. The competitors are the starts of the `CodeIndex`
 before the address in its section within `FlowOptions::LOCATE.max_span`
-(256 KiB), the farthest a flow reaches. A function whose start is not in the
+(256 KiB), the farthest a flow reaches. A start that needs its caller competes
+only in the second examination. A function whose start is not in the
 index is never excluded. The Locator examines the nearest `MAX_CANDIDATES`
-starts, so whenever the window left a start of the section out within the
-span, exclusivity stays unknown, whatever the strength of that start, since
-its flow could jump over the examined ones. Only starts with evidence at
-least as strong as the owner compete (`Strength`), and a competitor is
+starts, and as many more in a second examination, so whenever the window left a
+start of the section out within the span, exclusivity stays unknown, whatever
+the strength of that start, since its flow could jump over the examined ones.
+Only starts with evidence at
+least as strong as the owner compete (`Strength`, whose weakest is `Caller`,
+a start that only a call or a jump gives), and those that need their caller,
+whatever their strength, since one that does not hold the address may still
+fail to exclude it. A competitor is
 excluded only when its flow does not hold the address and is settled,
 reliable and exhaustive (`Flow::exhaustive`, the same requirement as
 `DecodedAt::Absent`), or when its start decodes nothing. A trap, a frame
@@ -2198,6 +2254,33 @@ quota stopped, after its last examined address or before its first one, so
 the stderr summary of a command never reads an interrupted enumeration as
 complete. It writes the owner line and, for a command that confirms or drops
 scan candidates, the site line.
+
+The second examination of the addresses that no candidate holds
+([Location queries](#location-queries)) is made after every batch of the first
+one, in batches of their own in ascending order, and it replaces only claims
+without an owner, when it only adds one. A quota that keeps it from being made
+whole for an address with starts left out is not silent. The owner claim of the
+address becomes not analyzed, with the quota, and no longer says that nothing
+covers it. That holds on both axes. A site that said only that no candidate
+holds it becomes not analyzed too, so the two counts agree, and a site with any
+other doubt keeps it. The same holds after a quota stopped the batches of the first
+examination, after which there is no second one, and for a claim whose new text
+cannot be paid. Searching the index for the starts left out of each address
+without an owner, and listing those addresses, are charged to the parent first,
+and a refusal gives its quota to every address without an owner.
+
+`calls` and `case` first pay what writing their first answers charges, text and
+names included, so that the second examination takes nothing from them. `calls`
+pays it with the `owner not determined` line that a cut adds under each address
+without an owner. When only the text of the first answers fits, there is no
+second examination, that text is written without the line and the addresses
+with starts left out count as not analyzed in the summary on stderr. The lines
+of such an address claim nothing (`nearest prologue 0x..., not checked to reach
+it`). The note on the lines marked `?` in `calls`, and the one on stderr in
+`str`, ends with `and for some of them the work budget kept that from being
+checked`, or the budget that ended, when a quota left one of those sites
+unchecked. `str` pays its lines and a bound on every owner line before it asks any
+claim, and `vcall` makes no second examination.
 
 `str` is the first command on the session (see "Reference index, str and
 flags"). The commands that need flows start on it, as `calls` and `case` do.
@@ -2334,6 +2417,28 @@ answers depend on the set of addresses and the budget, not on their order.
   or `evidence: unanchored` when no flow reaches the jump any more. A selector
   changed after its bound (`FillChar` and `Move` in the RTL) is refused, where
   the Python reference prints a map that the jump does not follow.
+- Every answer that cites the flow of a start that only a call or a jump gives,
+  a map, a refusal for partial flow or a competitor that keeps an owner from
+  being exclusive, carries the line
+  `evidence: only a call or a jump says that a function starts at 0x...`.
+  The sites that no function owns are answered again after all of them are read,
+  paid and checked. A new answer takes the place of the first one only when its
+  text is paid and its reading is checked (below), and a map read without a flow
+  or `not analyzed (work budget)` stays unless the flow of the owner found gives
+  a map. A map that stays then says that the flow of that start gives no map
+  there, with why when it refused the table, or that the flows of two starts
+  both hold it, instead of
+  `since no owner was found for it`. When a quota keeps a site with a start left
+  out from any of this, a map stays and is counted as not checked,
+  `no owner was found for this address` and a bound that the bytes do not show
+  become `not analyzed (work budget)`, and what the bytes alone say
+  (`no jump at`, `not a jump through a table`) stays. The kept map then says
+  `since the budget ParentWork ended before the flow of a function could answer`,
+  with the quota that ended. When not even the text of the first answers fits,
+  the part that still prints says the same of every address without an owner. An
+  address that such a start and another one reach, or that such a start holds
+  inside an instruction, stays without an owner, and the answer does not say
+  which starts hold it.
 - Two owners of the same strength print `owners disagree (0x... or 0x...)`,
   since the claim does not resolve a conflict and the bytes before the jump
   cannot see the entry of either flow.
@@ -2373,12 +2478,13 @@ answers depend on the set of addresses and the budget, not on their order.
 - The check of a reading runs after every map of the query is read. It reads
   bytes and builds no flow, so it is charged to the process budget alone and no
   session quota stops it or counts it. It costs at most 46 decodes for each map
-  and leaves aside the work that printing the maps charges. When the process
-  budget cannot pay it, the map is printed with its arithmetic unknown, `since
-  the budget ParentWork ended before it was checked` (or `ParentMemory`), and
-  without labels, and a mask whose start it cannot look up takes the qualifier.
-  A line on stderr counts these maps, `N of M sites not checked`, apart from the
-  one for the addresses that are not analyzed, and the exit status is 2.
+  and runs after the text of the maps is paid, so it takes nothing from their
+  printing. When the process budget cannot pay it, the map is printed with its
+  arithmetic unknown, `since the budget ParentWork ended before it was checked`
+  (or `ParentMemory`), and without labels, and a mask whose start it cannot
+  look up takes the qualifier. A line on stderr counts these maps and those that
+  a quota kept from the second examination, `N of M sites not checked`, apart
+  from the one for the addresses that are not analyzed, and the exit status is 2.
 - A target that the flow keeps outside its span is marked `(outside the flow
   span)`. A mask bound prints the mask and no default.
 
@@ -2388,16 +2494,19 @@ a quota has its own line. The budget never turns one answer into another. When
 a quota stopped the work for an address, refused one of its candidates or
 weakened the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
 budget)`, so a smaller budget only turns answers into that line, the
-arithmetic of a map into unknown or its mask into a qualified one. A quota
-leaves every later address `not analyzed (work budget)`. The exit status is
-then 2, and one line on stderr counts those addresses. It is also 2, with a
-line of its own, when a quota left the reading of a map unchecked and when a
-table is refused in a flow that a limit cut short, since a longer flow could
-accept it. A malformed address is a usage error with exit 2, where the Python
-reference ends with a traceback. A hexadecimal address is always read as an
-address. A far `jmp` (which Capstone names `ljmp`) prints the `no jump at`
-line of the Python reference unless an exact flow starts an instruction there,
-since nothing else shows that its bytes are code.
+arithmetic of a map into unknown or its mask into a qualified one. It can also
+leave the map read from the bytes where the second examination gives the map of
+a flow, which the line of the maps not checked counts. A quota leaves every
+later address `not analyzed (work budget)`. The exit status is then 2, and one
+line on stderr counts those addresses. It is also 2, with a line of its own,
+when a quota left the reading of a map unchecked and when a limit cut short the
+flow of a site before its table, since a longer flow could accept a table that
+this one refused, also when a map read from the bytes answers the site. A
+malformed address is a usage error with exit 2, where the Python reference ends
+with a traceback. A hexadecimal address is always read as an address. A far
+`jmp` (which Capstone names `ljmp`) prints the `no jump at` line of the Python
+reference unless an exact flow starts an instruction there, since nothing else
+shows that its bytes are code.
 
 ### vcall
 
@@ -2518,6 +2627,8 @@ interface of the files, so such a call has candidates and no target.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
   only narrow it.
+- `vcall` asks only for the first examination of each site (see Location queries), so a site
+  that only a second examination would give an owner answers as without one.
 - The first quota that stands for the rest of the session ends the questions. The sites left
   are `incomplete`, never with a shorter list, which the exit status shows. One quota serves all
   the sites of a run, so ask for those left again in more runs with fewer sites in each. In a

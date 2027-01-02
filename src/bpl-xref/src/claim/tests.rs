@@ -103,6 +103,7 @@ fn evidence(va: u64, candidates: &[Candidate], cut: bool) -> Evidence<'_> {
         cut,
         relocated: true,
         candidates,
+        limit: None,
     }
 }
 
@@ -299,6 +300,7 @@ fn greedy_partial_open_and_unreliable_flows_never_reach_confirm_or_drop() {
             both.owner,
             OwnerClaim::Probable {
                 start: Va(0x40_1000),
+                strength: Strength::of(weak.start.evidence),
                 weakness,
                 examined: 1,
                 stop: Stop::Span,
@@ -346,6 +348,7 @@ fn competitors_of_the_winning_strength_that_hold_the_address_conflict() {
         OwnerClaim::Conflict {
             first: Va(0x40_1008),
             second: Va(0x40_1000),
+            strength: Strength::Weak,
             reached: 2,
         }
     );
@@ -357,6 +360,7 @@ fn competitors_of_the_winning_strength_that_hold_the_address_conflict() {
         OwnerClaim::Conflict {
             first: Va(0x40_1008),
             second: Va(0x40_1000),
+            strength: Strength::Weak,
             reached: 1,
         }
     );
@@ -787,6 +791,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
             cut: false,
             relocated: true,
             candidates: &[],
+            limit: None,
         },
         None,
     );
@@ -801,6 +806,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
             cut: false,
             relocated: true,
             candidates: &[],
+            limit: None,
         },
         None,
     );
@@ -1325,4 +1331,86 @@ fn a_flow_that_a_budget_weakened_marks_the_claim_and_a_structural_limit_does_not
         budget_cause(FlowStatus::Complete, OverlapResolution::Exact),
         None
     );
+}
+
+/// Which states of a site a second examination may not answer over a first
+/// one. A reference keeps its mark, so none of its states is one.
+#[test]
+fn only_a_claim_that_denies_the_site_turns_a_second_examination_down() {
+    let by = Va(0x40_1000);
+    let status = Weakness::Partial {
+        status: FlowStatus::Complete,
+    };
+    let weak = |start| {
+        SiteClaim::Unverified(SiteDoubt::WeakOnly {
+            by,
+            weakness: status,
+            start,
+        })
+    };
+    let stub = |check| {
+        SiteClaim::Unverified(SiteDoubt::Stub {
+            handler: by,
+            by,
+            check,
+        })
+    };
+    let inside = Coverage::Inside { start: by, len: 5 };
+    let denying = [
+        SiteClaim::InsideInstruction {
+            start: by,
+            len: 5,
+            by,
+        },
+        SiteClaim::InsideData {
+            start: by,
+            len: 8,
+            kind: DataKind::AddressTable,
+            by,
+        },
+        SiteClaim::Unverified(SiteDoubt::ProbablyInside {
+            by,
+            within: inside,
+            gap: Gap::StrongerCovers { other: by },
+        }),
+        SiteClaim::Unverified(SiteDoubt::Conflict {
+            first: by,
+            second: by,
+        }),
+        weak(false),
+        stub(StubCheck::NotStubStart),
+    ];
+    for claim in denying {
+        assert!(claim.denies(), "{claim:?}");
+    }
+    let keeping = [
+        weak(true),
+        stub(StubCheck::WeakFlow(status)),
+        stub(StubCheck::NotDirectBranch),
+        stub(StubCheck::TargetMismatch { target: by }),
+        SiteClaim::Unverified(SiteDoubt::NoCoverage {
+            examined: 4,
+            stop: Stop::Window,
+        }),
+    ];
+    for claim in keeping {
+        assert!(!claim.denies(), "{claim:?}");
+    }
+
+    let weak = |encodes| {
+        OperandClaim::Unverified(OperandDoubt::WeakOnly {
+            by,
+            weakness: status,
+            at: inside,
+            encodes,
+        })
+    };
+    let other = OperandClaim::Unverified(OperandDoubt::NotEncoded { by, at: inside });
+    let disagrees = OperandClaim::Unverified(OperandDoubt::Conflict {
+        first: by,
+        second: by,
+    });
+    for claim in [other, disagrees, weak(false), weak(true)] {
+        assert!(!claim.denies(), "{claim:?}");
+    }
 }
