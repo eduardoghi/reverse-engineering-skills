@@ -1,0 +1,142 @@
+name: lab
+
+# Runs only on this temporary branch, which isn't meant to be merged. It rehearses a release that isn't published: the
+# runner builds it, and local Git repositories stand for the two official addresses.
+on:
+  push:
+    branches: [lab-release-050]
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  DISABLE_TELEMETRY: "1"
+  SOURCE: 81c8387a4ca65ffaa3c6c1b0bd9f1c4efb922eed
+  VERSION: 0.5.0
+  # The tree that the same commit and version gave on another machine.
+  TREE: 82da7bacd785462ec4c08659342752c11a9d86d6
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+          cache: false
+      - name: Build the release without publishing it
+        env:
+          GIT_COMMITTER_NAME: rehearsal
+          GIT_COMMITTER_EMAIL: rehearsal@example.invalid
+        run: |
+          git clone -q . ../source
+          git -C ../source checkout -q --detach "$SOURCE"
+          git clone -q --bare https://github.com/eduardoghi/reverse-engineering-skills-dist.git ../dist.git
+          python ../source/src/release/release.py --version "$VERSION" --dist ../dist.git
+          test "$(git -C ../dist.git rev-parse 'candidate^{tree}')" = "$TREE"
+          git -C ../dist.git bundle create "$PWD/release.bundle" main candidate
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: release.bundle
+          key: lab-release-${{ github.run_id }}
+          enableCrossOsArchive: true
+
+  clis:
+    name: clis ${{ matrix.os }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: npm install --global @anthropic-ai/claude-code@2.1.358 @openai/codex@0.179.0
+      - run: |
+          python -m pip install --only-binary=:all: -r requirements-test.txt
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: release.bundle
+          key: lab-release-${{ github.run_id }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: Install, update and go back with both programs
+        shell: bash
+        run: |
+          git clone -q --bare release.bundle ../dist.git
+          python trial/validate.py clis --dev . --dist ../dist.git --source "$SOURCE" --work ../s
+
+  check:
+    name: check ${{ matrix.os }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+          cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: release.bundle
+          key: lab-release-${{ github.run_id }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - run: |
+          python -m pip install --only-binary=:all: -r requirements-test.txt
+      - name: Select the pinned bpl-xref Rust toolchain
+        working-directory: src/bpl-xref
+        shell: python
+        run: |
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          channel = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+          subprocess.run(["rustup", "toolchain", "install", channel, "--profile", "minimal",
+                          "--component", "rustfmt", "--component", "clippy"], check=True)
+      - working-directory: src/bpl-xref
+        run: cargo fetch --locked
+      - name: Run the Release check on the activation and on the way back
+        shell: bash
+        run: |
+          git clone -q --bare release.bundle ../dist.git
+          parts="pin rollback suite"
+          if [ "$RUNNER_OS" = Linux ]; then parts="pin rollback tree suite"; fi
+          status=0
+          for part in $parts; do
+            python trial/validate.py check "$part" --dev . --dist ../dist.git --source "$SOURCE" --work "../s-$part" || status=1
+          done
+          exit $status
