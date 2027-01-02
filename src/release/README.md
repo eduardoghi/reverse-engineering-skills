@@ -271,8 +271,8 @@ release can be installed again, with the line "Rollback-to: X.Y.Z" as in "Roll b
    runs by name only with a `python3` on `PATH`, without which the status is 127. Copy this procedure first, because the
    revert takes it out of this file. This works only while those merges and that commit are in `main` as commits of
    their own, so merge with a merge commit.
-3. The releases up to 0.3.0 don't have this program. Go back to one of them only when nothing else works, after reading
-   the note of the release that added it, and say in the pull request and in the note of the release what that gives up.
+3. Never go back to 0.3.0 or an earlier release. They don't have this program, and their `.cmd` files have the flaw that
+   0.4.0 fixed.
 
 ## Compatibility
 
