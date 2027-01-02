@@ -3793,10 +3793,17 @@ may be below the last known ESP, where no local is. That is the highest ESP
 that an operation loses, be it a callee that removes an unknown number of
 bytes, an `and` or a `sub` of a register. Where paths with other ESPs meet,
 such as after a loop of pushes, ESP is lost too but that ESP does not count,
-since the locals may be below it. The pass runs only for a function that reads
-`fs:[18h]`, and for one with a record where some write, some callee or what the
-code does with ESP may take an address of the frame to a place that the
-dataflow does not know.
+since the locals may be below it. A callee without a known body that removes
+two arguments or more opens room for a record that is not below that ESP, which
+was taken with the arguments still there, so a write of one place over the
+handler of that record does not count. Nor does it when the caller removes them
+after the call. Two more writes over a handler are not seen. One is by a
+register that a `popaw` changed, which keeps the address that it had. The other
+is by a register that gets an address of the frame before a `jmp`, and another
+one on only one of the paths after it. The pass runs only for a function that
+reads `fs:[18h]`, and for one with a record where some write, some callee or
+what the code does with ESP may take an address of the frame to a place that
+the dataflow does not know.
 
 `dataflow/shown.rs` follows the addresses of the frame that come back to the
 function, from the first record of `fs:[0]`, from a variable at a known address

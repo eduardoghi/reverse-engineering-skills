@@ -254,9 +254,9 @@ pub(super) fn search(
         first.dedup_by_key(|&mut (site, _)| site);
     }
     let loads = first.capacity() * size_of::<(u32, i32)>();
-    // The last ESP that is known. A record without a place is below it, unless a callee removes what it
-    // did not receive. ESP is lost too where paths with other ones meet, but there the locals may be
-    // below it, as after a loop of pushes.
+    // The last ESP that is known. A record without a place is taken to be below it, which one opened
+    // after the removal of two arguments or more is not. ESP is lost too where paths with other ones
+    // meet, but there the locals may be below it, as after a loop of pushes.
     let lost = match is_placed {
         true => None,
         false => {
