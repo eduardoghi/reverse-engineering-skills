@@ -107,6 +107,8 @@ and game files. New skills get added as they're needed.
   the output, such as files that Setup downloads or a program added after the end of the installer.
 - `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
+  It is written in Rust, as a crate in `src/nsis-script`, and a version in Python runs where there is no executable,
+  as described under Setup.
   It takes the code of the installer to be the one of an official build, and a changed one, also one with a text or a
   number put in or taken out, can be read wrong. Comparing the two is a separate step, which the `installer-triage`
   skill describes.
@@ -264,10 +266,14 @@ first call says so on stderr, and `NAME --version` always tells which one runs. 
 executable for x86-64. The one of a release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on
 an older system, and the status there isn't 0. With the name of the tool in capitals, `_` for `-` and
 <<<<<<< HEAD
+<<<<<<< HEAD
 `_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in Python runs, there or on any other system.
 =======
 `_BACKEND=python`, as in `UE_SAVE_BACKEND=python`, the version in Python runs, there or on any other system.
 >>>>>>> origin/switch-ue-save
+=======
+`_BACKEND=python`, as in `UE_LOCRES_BACKEND=python`, the version in Python runs, there or on any other system.
+>>>>>>> origin/switch-nsis-script
 
 ### Claude Code
 
@@ -500,7 +506,7 @@ Requirements for `inno-unpack`:
 
 Requirements for `nsis-script`:
 
-- Python 3, standard library only
+- Nothing where its executable runs, and Python 3, standard library only, elsewhere (see Setup)
 
 Requirements for `hsp-unpack`:
 
