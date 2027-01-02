@@ -52,10 +52,12 @@ fn relocations(rvas: &[u32]) -> Vec<u8> {
 
 fn image(content: &[u8], reloc_rvas: &[u32], directories: &[(usize, u32, u32)]) -> Vec<u8> {
     let reloc = relocations(reloc_rvas);
+    // After the content, when that one passes the usual address.
+    let reloc_rva = RELOC_RVA.max((TEXT_RVA + content.len() as u32).next_multiple_of(0x1000));
     let mut sections: Vec<(&[u8], u32, &[u8], u32)> =
         vec![(b".text", TEXT_RVA, content, 0x60000020)];
     if !reloc.is_empty() {
-        sections.push((b".reloc", RELOC_RVA, &reloc, 0x42000040));
+        sections.push((b".reloc", reloc_rva, &reloc, 0x42000040));
     }
     let mut raw_offsets = Vec::new();
     let mut raw_size = HEADERS;
@@ -88,7 +90,7 @@ fn image(content: &[u8], reloc_rvas: &[u32], directories: &[(usize, u32, u32)]) 
         put_u32(&mut data, OPTIONAL + 96 + index * 8 + 4, size);
     }
     if !reloc.is_empty() {
-        put_u32(&mut data, OPTIONAL + 96 + 5 * 8, RELOC_RVA);
+        put_u32(&mut data, OPTIONAL + 96 + 5 * 8, reloc_rva);
         put_u32(&mut data, OPTIONAL + 96 + 5 * 8 + 4, reloc.len() as u32);
     }
     for (index, (name, rva, body, characteristics)) in sections.iter().enumerate() {
@@ -831,6 +833,37 @@ fn vmt_command_lists_names_and_details() {
     );
 }
 
+/// Two units can have a class of the same name, and `vmt` answers about each.
+#[test]
+fn vmt_command_answers_about_every_class_of_a_name() {
+    let mut text = Section::default();
+    let run = text.va();
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let stop = text.va();
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let base = vmt(&mut text, "TBase", 19, 0, 0, 0, 0, &[]);
+    let methods = method_table(&mut text, &[("Run", run)]);
+    let first = vmt(&mut text, "TSame", 19, 0, methods, 0, 0, &[]);
+    let methods = method_table(&mut text, &[("Stop", stop)]);
+    let second = vmt(&mut text, "TSame", 19, base.cell, methods, 0, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let mut out = Vec::new();
+    let options = VmtOptions {
+        classes: vec!["TSame".to_owned()],
+        names: false,
+    };
+    vmt_command(&mut out, &view, &imports, &options, &mut budget).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!(
+            "0x{:08x} TSame\n  TSame\n    0x{run:08x} Run\n0x{:08x} TSame < TBase\n  TSame\n    0x{stop:08x} Stop\n",
+            first.vmt, second.vmt
+        )
+    );
+}
+
 /// A file with a copy of its types at its end has each one twice. The look for
 /// the ones of the copy grows with the file, and not with the pairs of types.
 #[test]
@@ -864,6 +897,48 @@ fn the_types_of_a_copy_after_the_image_cost_as_much_as_their_bytes() {
     // and once more for the one that is equal to it.
     let read = |count: usize| work(count, 1) - work(count, 0);
     assert_eq!(read(2_000) - read(1_000), 1_000 * 2 * (32 + 1));
+}
+
+/// An enumeration has at most 4096 values.
+#[test]
+fn an_enum_is_read_up_to_4096_values() {
+    for (count, read) in [(4095u32, true), (4096, true), (4097, false)] {
+        let mut text = Section::default();
+        let at = text.va();
+        // The kind, the name, a word for each value and the range.
+        text.put(&[3]);
+        text.short_string("TBig");
+        text.put(&[3]);
+        text.u32(0);
+        text.u32(count - 1);
+        let base_cell = text.va();
+        text.u32(0);
+        for value in 0..count {
+            text.short_string(&format!("v{value}"));
+        }
+        text.align(4);
+        let cell = text.ptr(at);
+        text.patch_u32(
+            (base_cell - BASE - u64::from(TEXT_RVA)) as usize,
+            cell as u32,
+        );
+        let data = image(&text.body, &text.relocs, &[]);
+        let (view, mut budget) = parse(&data);
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let mut out = Vec::new();
+        let report = enum_command(&mut out, &view, &imports, &["TBig".to_owned()], &mut budget);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(report.is_ok(), read, "{count}");
+        if read {
+            assert!(
+                out.starts_with(&format!("0x{at:08x} TBig (0..{})\n", count - 1)),
+                "{count}"
+            );
+            assert_eq!(out.lines().count(), count as usize + 1, "{count}");
+        } else {
+            assert_eq!(out, "", "{count}");
+        }
+    }
 }
 
 #[test]

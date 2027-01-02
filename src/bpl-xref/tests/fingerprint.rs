@@ -402,6 +402,65 @@ fn the_body_of_an_unnamed_callee_counts_only_with_depth() {
     }
 }
 
+/// A call to a thunk that jumps through an import takes the name of the import.
+#[test]
+fn a_call_to_an_import_thunk_names_the_import() {
+    let (thunk, slot) = (0x1200, 0x4700);
+    let mut pe = Pe::new();
+    pe.import = Some(("GetTickCount".to_owned(), slot));
+    pe.code(thunk, &[0xff, 0x25]);
+    pe.pointer(thunk + 2, slot);
+    pe.export("Caller", FIRST);
+    Function::new(FIRST).call(thunk).end().put(&mut pe);
+    let [(_, lines)] = lines_of(&pe.build(), 0, &[FIRST]).try_into().unwrap();
+    assert_eq!(
+        lines,
+        [
+            "push ebp",
+            "mov ebp, esp",
+            "call GetTickCount",
+            "pop ebp",
+            "ret ",
+        ]
+    );
+}
+
+/// The address where the code of a section ends is no code, so a call to it
+/// has no callee for the depth.
+#[test]
+fn a_call_past_the_code_has_no_callee() {
+    let size = 0x200;
+    let end = TEXT_RVA + size;
+    // The last byte of the code, the first one past it and the next.
+    for (target, callee) in [(end - 1, true), (end, false), (end + 1, false)] {
+        let mut pe = Pe::new();
+        pe.text_virtual = size;
+        pe.export("Caller", FIRST);
+        Function::new(FIRST).call(target).end().put(&mut pe);
+        pe.code(end - 1, &[0xc3]);
+        let file = pe.build();
+        let [flat, deep] = [0, 1].map(|depth| digest(digest_of(&file, depth, FIRST)));
+        assert_eq!(flat != deep, callee, "{target:#x}");
+    }
+}
+
+/// A call into the body of the function itself has no callee for the depth,
+/// also to bytes that its flow does not reach.
+#[test]
+fn a_call_into_its_own_function_has_no_callee() {
+    let mut pe = Pe::new();
+    pe.export("Caller", FIRST);
+    // jmp over `ff ff`, which decodes as no instruction, and a call to it.
+    Function::new(FIRST)
+        .raw(&[0xeb, 0x02, 0xff, 0xff])
+        .call(FIRST + 5)
+        .end()
+        .put(&mut pe);
+    let file = pe.build();
+    let [flat, deep] = [0, 1].map(|depth| digest(digest_of(&file, depth, FIRST)));
+    assert_eq!(deep, flat);
+}
+
 #[test]
 fn an_address_that_starts_no_function_gets_the_python_reason() {
     let (file, start) = sample(0, |_, _, _| {});

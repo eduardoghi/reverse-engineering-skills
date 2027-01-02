@@ -1444,6 +1444,30 @@ mod tests {
         assert!(reader.read_value(0).is_err());
     }
 
+    /// Objects, and lists, are read down to 64 levels under the first one.
+    #[test]
+    fn nesting_is_read_up_to_64_levels() {
+        for (deepest, read) in [(63, true), (64, true), (65, false)] {
+            // An object of class `A` with `deepest` more inside one another.
+            let mut objects = DFM_SIGNATURE.to_vec();
+            for _ in 0..=deepest {
+                objects.extend_from_slice(&[1, b'A', 0, 0]);
+            }
+            objects.extend(std::iter::repeat_n(0u8, deepest + 1));
+            let mut budget = Budget::default();
+            let mut reader = DfmReader::new(&objects, &mut budget);
+            assert_eq!(reader.read_object(0).is_ok(), read, "object {deepest}");
+
+            // A list with `deepest` more inside one another.
+            let mut lists = DFM_SIGNATURE.to_vec();
+            lists.extend(std::iter::repeat_n(1u8, deepest + 1));
+            lists.extend(std::iter::repeat_n(0u8, deepest + 1));
+            let mut budget = Budget::default();
+            let mut reader = DfmReader::new(&lists, &mut budget);
+            assert_eq!(reader.read_value(0).is_ok(), read, "list {deepest}");
+        }
+    }
+
     #[test]
     fn rejects_unknown_types_truncation_and_excess_depth() {
         let unknown = value(&[99]);

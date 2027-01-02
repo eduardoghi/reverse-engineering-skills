@@ -3449,4 +3449,56 @@ mod tests {
             }
         }
     }
+
+    /// The two copies that are written are charged as far as they go, and the
+    /// ones beyond them at the price of the second, at once when they all fit
+    /// and not at all when they do not, by the quota that they would exhaust
+    /// first.
+    #[test]
+    fn copies_are_charged_as_written_and_beyond_as_they_fit() {
+        let data = Pe::new().build();
+        // What `copies` of 16 units and `bytes` are refused by, and what they
+        // charge, with `left` bytes of memory when it is given. The first copy
+        // costs `first` times as much as each of the others.
+        let run = |copies: usize, bytes: u64, first: u64, left: Option<u64>| {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            if let Some(left) = left {
+                let budget = analysis.budget();
+                budget.reserve(budget.remaining_memory() - left).unwrap();
+            }
+            let before = analysis.budget().used();
+            let mut times = first;
+            let paid = pay_copies(&mut analysis, copies, |_, budget| {
+                let times = std::mem::replace(&mut times, 1);
+                budget
+                    .work(16 * times)
+                    .and_then(|()| budget.reserve(bytes * times))
+                    .map_err(|error| parent_exhaustion(&error).unwrap())
+            });
+            let after = analysis.budget().used();
+            (
+                paid.err(),
+                after.work - before.work,
+                after.memory_bytes - before.memory_bytes,
+            )
+        };
+        assert_eq!(run(10, 32, 1, None), (None, 160, 320));
+        assert_eq!(run(10, 32, 3, None), (None, 192, 384));
+        // The memory ends long before the work, and only the two copies that
+        // were written are charged.
+        let memory = Exhaustion::Cfg(CfgResource::ParentMemory);
+        assert_eq!(run(10, 32, 1, Some(80)), (Some(memory), 32, 64));
+        // The second copy ends at its memory, and what was written until then
+        // is charged.
+        assert_eq!(run(10, 32, 1, Some(48)), (Some(memory), 32, 32));
+        // The product of the other copies by the price of one is 2^64, which
+        // no list of sites is long enough to ask for.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let work = Exhaustion::Cfg(CfgResource::ParentWork);
+            assert_eq!(run((1 << 60) + 2, 0, 1, None), (Some(work), 32, 0));
+        }
+    }
 }
