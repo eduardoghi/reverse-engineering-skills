@@ -8,9 +8,10 @@ The release is the plugin of the commit checked out here, built and read from a 
 the executables of every target. It becomes one commit on the candidate branch of DIST, a bare clone of the
 distribution repository, with the main branch of DIST as its parent. It replaces a candidate that was there, and
 nothing is pushed. The commit also has a marketplace file, so that the plugin can be installed from the
-distribution repository. go-inspect is built with Go, and the tools in Rust that
-the plugin runs, if any, with container.py and Docker. --native takes what both wrote to DIR in place of
-building it.
+distribution repository. go-inspect is built with Go. The tools in Rust that
+the plugin runs and the program that starts its tools on Windows are built with container.py and Docker. --native
+takes what both wrote to DIR in place of building it. The program goes to bin/<name>.exe for each tool that it
+starts.
 
 The Git tree of that commit depends only on the source commit, the version and the executables, so
 whoever repeats the command gets the same tree hash. check.py relies on that, and on the options above.
@@ -33,9 +34,10 @@ MARKETPLACE = ".claude-plugin/marketplace.json"
 # Where a release waits until its pull request is merged, because whoever installs from the distribution repository
 # receives what its main branch has.
 BRANCH = "candidate"
-# What only serves to develop the plugin, and the marketplace file, which names the previous release.
+# What only serves to develop the plugin, and the marketplace file, which names the previous release. A .cmd or a
+# .bat of bin/ is left out too, because it is not how a tool of bin/ is started on Windows.
 LEFT_OUT = re.compile(r"tests/|src/[^/]+/tests/|src/release/|\.github/|\.gitignore$|\.gitattributes$|requirements-test\.txt$"
-                      r"|\.claude-plugin/marketplace\.json$")
+                      r"|\.claude-plugin/marketplace\.json$|(?i:bin/[^/]*\.(?:cmd|bat))$")
 VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 README = """\
 # {name}
@@ -61,11 +63,19 @@ def contents(source):
     """Every executable of a release by its path in bin/native, with the files of the plugin that have the licenses of
     the code linked into it."""
     found = {f"{target}/{container.file_name('go-inspect', target)}": GO_NOTICES for target in TARGETS}
-    for tool in container.switched(source).values():
+    for tool in container.released(source).values():
         for target in container.targets(tool):
             notices = [f"src/{tool.name}/THIRD-PARTY-NOTICES", *container.NOTICES[target]]
             found |= {f"{target}/{container.file_name(name, target)}": notices for name in tool.bins}
     return found
+
+
+def starters(source):
+    """The paths in bin/ of the copies of each executable that starts other tools, by its path in bin/native."""
+    return {f"{target}/{container.file_name(name, target)}":
+            [f"bin/{container.file_name(started, target)}" for started in tool.settings["starts"]]
+            for tool in container.released(source).values() if tool.settings.get("starts")
+            for target in container.targets(tool) for name in tool.bins}
 
 
 def build(source, native):
@@ -73,7 +83,7 @@ def build(source, native):
     targets = [option for target in TARGETS for option in ("--target", target.replace("-", "/"))]
     subprocess.run([sys.executable, str(source / "src" / "go-inspect" / "build.py"), *targets, "--out", str(native)],
                    check=True, stdout=sys.stderr)
-    if container.switched(source):
+    if container.released(source):
         script = source / "src" / "release" / "container.py"
         building = subprocess.Popen([sys.executable, str(script), "--out", str(native)], stdout=sys.stderr)
         try:
@@ -107,7 +117,7 @@ def source_files(source):
     return files
 
 
-def release_files(files, native, commit, version, notices):
+def release_files(files, native, commit, version, notices, starts):
     """Add the executables, the version, the origin and the checksums to the files of the plugin."""
     generated = {path.removeprefix("bin/native/") for paths in notices.values() for path in paths if path.startswith("bin/native/")}
     for name, data in built_files(native, notices.keys() | generated).items():
@@ -116,14 +126,23 @@ def release_files(files, native, commit, version, notices):
         for path in paths:
             if path not in files:
                 sys.exit(f"release: {path} has to be in the plugin with {name}")
+    # An executable that starts other tools goes beside each of them, and not to bin/native.
+    launchers = {}
+    for name, paths in starts.items():
+        data = files.pop("bin/native/" + name)[1]
+        for path in paths:
+            files[path] = ("100755", data)
+            launchers[path] = {"sha256": hashlib.sha256(data).hexdigest(), "notices": notices[name]}
     record = {name: {"sha256": hashlib.sha256(files["bin/native/" + name][1]).hexdigest(), "notices": paths}
-              for name, paths in sorted(notices.items())}
+              for name, paths in sorted(notices.items()) if name not in starts}
     manifest = json.loads(files[".claude-plugin/plugin.json"][1])
     # Codex prefers its own manifest, and without a version it installs every release in the same directory. That keeps
     # the PATH that its users set by hand, because it deletes the directory of the version that it replaces.
     codex = {key: value for key, value in manifest.items() if key != "version"}
     manifest["version"] = version
     release = {"version": version, "commit": commit, "executables": record}
+    if launchers:
+        release["launchers"] = dict(sorted(launchers.items()))
     if container.RUST_NOTICES in generated:
         release["image"] = container.IMAGE
     for path, value in ((".claude-plugin/plugin.json", manifest), (".codex-plugin/plugin.json", codex),
@@ -188,7 +207,7 @@ def main():
         files = source_files(source)
         if args.native is None:
             build(source, native)
-        files = release_files(files, args.native or native, commit, args.version, contents(source))
+        files = release_files(files, args.native or native, commit, args.version, contents(source), starters(source))
         files[MARKETPLACE] = ("100644", dist_marketplace((source / MARKETPLACE).read_bytes()))
     commit_files(args.dist, files, f"release: {args.version}\n\nSource commit {commit}\n", parent)
     print(f"version {args.version}\nsource  {commit}\ntree    {line('rev-parse', BRANCH + '^{tree}', cwd=args.dist)}\n"

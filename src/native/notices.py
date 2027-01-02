@@ -71,9 +71,11 @@ def sections(tool, packages):
         if not texts:
             build.fail(f"{title} ships no license file, so its text has to be in the notices table of {tool.name}")
         yield f"{title}\nOffered under {package['license'] or 'the terms below'}.", texts
-    version = re.search(r"Unicode (\d+\.\d+\.\d+)", (COMMON / "printable.rs").read_text(encoding="utf-8"))[1]
-    yield (f"Unicode Character Database {version}\nThe table of printable characters is derived from it.",
-           [("UNICODE-LICENSE", clean(COMMON / "UNICODE-LICENSE"))])
+    # The program that starts the tools holds none of the code that they share, with its table.
+    if not tool.settings.get("starts"):
+        version = re.search(r"Unicode (\d+\.\d+\.\d+)", (COMMON / "printable.rs").read_text(encoding="utf-8"))[1]
+        yield (f"Unicode Character Database {version}\nThe table of printable characters is derived from it.",
+               [("UNICODE-LICENSE", clean(COMMON / "UNICODE-LICENSE"))])
     for title, path in extra.items():
         yield title, [(path.name, clean(path))]
 
@@ -81,12 +83,14 @@ def sections(tool, packages):
 def render(tool, packages):
     systems = [system.capitalize() for system in ("linux", "windows") if system in tool.systems]
     noun, verb = ("executables", "include") if len(systems) > 1 else ("executable", "includes")
+    found = list(sections(tool, packages))
+    holds = f"{verb} what is below" if found else f"{verb} no crate"
     out = [f"Third-party notices of {tool.name}\n\n"
-           f"The {' and '.join(systems)} {noun} of {tool.name} {verb} what is below. src/native/notices.py\n"
+           f"The {' and '.join(systems)} {noun} of {tool.name} {holds}. src/native/notices.py\n"
            "writes this file. In a release, bin/native/release.json names it and the files with the notices\n"
            f"of the Rust standard library and of the C runtime linked into the {noun}.\n"]
     seen = {}
-    for title, texts in sections(tool, packages):
+    for title, texts in found:
         out.append(f"{RULE}{title}\n")
         for name, text in texts:
             # Crates of one author often ship the same text, and only the line breaks may differ.

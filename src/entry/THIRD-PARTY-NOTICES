@@ -1,0 +1,5 @@
+Third-party notices of entry
+
+The Windows executable of entry includes no crate. src/native/notices.py
+writes this file. In a release, bin/native/release.json names it and the files with the notices
+of the Rust standard library and of the C runtime linked into the executable.

@@ -80,23 +80,31 @@ fn code(solid: bool) -> Vec<u8> {
         .into_iter()
         .chain(texts.flat_map(|text| text.encode_utf16()));
     let marks: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
-    let size = (marks.len() as u32).to_le_bytes();
-    // The headers of a program with a single section.
-    let headers: [&[u8]; 11] = [
-        &[0; 0x3c],
-        &[64, 0, 0, 0],
-        b"PE\0\0\x4c\x01\x01\0",
-        &[0; 12],
-        &[2, 0, 0, 0, 0x0b, 1],
-        b".text\0\0\0",
-        &size,
-        &[0; 4],
-        &size,
-        &[130, 0, 0, 0],
-        &[0; 16],
-    ];
-    let mut code = [headers.concat(), marks].concat();
-    code.resize(512, 0);
+    // The headers of a program laid out as the NSIS compiler writes it, with the marks in its .text.
+    let mut code = vec![0; 0x600];
+    let mut put = |at: usize, value: &[u8]| code[at..at + value.len()].copy_from_slice(value);
+    put(0, b"MZ");
+    put(0x3c, &[64]);
+    put(64, b"PE\0\0\x4c\x01\x05\0");
+    // The size of the optional header, the characteristics and the number of a program of 32 bits.
+    put(84, &[0xe0, 0, 2, 0, 0x0b, 1]);
+    // The alignments in memory and in the file.
+    put(120, &0x1000u32.to_le_bytes());
+    put(124, &0x200u32.to_le_bytes());
+    let names: [&[u8]; 5] = [b".text", b".rdata", b".data", b".ndata", b".rsrc"];
+    for (index, name) in (0u32..).zip(names) {
+        let at = 312 + 40 * index as usize;
+        put(at, name);
+        // The size in memory, the address and the flags. Only the first section runs, and it alone has data.
+        put(at + 8, &1u32.to_le_bytes());
+        put(at + 12, &(0x1000 * (index + 1)).to_le_bytes());
+        put(at + 36, &0x4000_0040u32.to_le_bytes());
+    }
+    put(320, &(marks.len() as u32).to_le_bytes());
+    put(328, &0x200u32.to_le_bytes());
+    put(332, &0x400u32.to_le_bytes());
+    put(348, &0x6000_0020u32.to_le_bytes());
+    put(0x400, &marks);
     code
 }
 
@@ -243,6 +251,67 @@ fn a_file_over_the_limit_is_refused() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(code, Some(2));
     assert!(stderr.ends_with("large: larger than 4294967295 bytes, which an installer can't be\n"));
+}
+
+#[test]
+fn code_past_what_is_looked_at_is_refused() {
+    let header = header(&[EXEC, RETURN], 97);
+    let size = (header.len() as u32).to_le_bytes();
+    let data = [&size, &header[..]].concat();
+    let limit = 1 << 24;
+    // The header can be far past the code, which is then looked at whole.
+    let mut far = code(false);
+    far.resize(limit + 512, 0);
+    let (status, stdout, stderr) = run(&[write("far", &installer(&far, header.len(), &data))]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.starts_with("Exec\ta\n"));
+    // The section of the code ends a sector past the limit, and then at it. Its size and its offset are in its header.
+    let at = code(false)
+        .windows(8)
+        .position(|name| name == b".text\0\0\0")
+        .unwrap();
+    let length = u32::from_le_bytes(far[at + 16..at + 20].try_into().unwrap()) as usize;
+    let marks = far[0x400..0x400 + length].to_vec();
+    for (end, status) in [(limit, Some(0)), (limit + 0x200, Some(2))] {
+        let mut moved = far.clone();
+        let from = end - length;
+        moved[at + 20..at + 24].copy_from_slice(&(from as u32).to_le_bytes());
+        // The marks would be outside the code where they were.
+        moved[0x400..0x400 + length].fill(0);
+        moved[from..end].copy_from_slice(&marks);
+        let file = installer(&moved, header.len(), &data);
+        if status == Some(0) {
+            assert_eq!(run(&[write("at", &file)]).0, status);
+        } else {
+            assert_eq!(
+                refusal("past", &file),
+                "the code of this installer isn't all before its data and in the first 16777216 bytes of the file, \
+                 which is all that this looks at"
+            );
+        }
+    }
+}
+
+#[test]
+fn deflate_blocks_are_read_up_to_their_bound() {
+    // 16,384 blocks before the one that completes the header, and one more for each 64 bytes of it. A short header
+    // reaches the bound on the compressed data first.
+    let mut header = header(&[EXEC, RETURN], 97);
+    header.resize(1 << 15, 0);
+    let whole = [&(header.len() as u32).to_le_bytes(), &header[..]].concat();
+    let most = (1 << 14) + header.len() / 64;
+    for (empty, status) in [(most, Some(0)), (most + 1, Some(2))] {
+        let mut data = stored_block(&[]).repeat(empty);
+        data.extend(stored_block(&whole));
+        let end = data.len() - stored_block(&whole).len();
+        data[end] = 1;
+        let file = installer(&code(true), header.len(), &data);
+        if status == Some(0) {
+            assert_eq!(run(&[write("blocks", &file)]).0, status);
+        } else {
+            assert_eq!(refusal("more-blocks", &file), UNREADABLE);
+        }
+    }
 }
 
 #[test]

@@ -4,6 +4,7 @@
 mod common;
 mod cursor;
 mod error;
+mod inflate;
 mod input;
 #[path = "../../native/common/interrupt.rs"]
 #[allow(dead_code)] // Only `defer` is used here.
