@@ -70,6 +70,11 @@ class OnTheMachine(unittest.TestCase):
             self.assertIn("pins Rust", self.build()[1])
 
 
+    def test_a_release_also_builds_the_program_that_starts_the_tools(self):
+        self.assertNotIn("entry", container.switched(container.ROOT))
+        self.assertIn("entry", container.released(container.ROOT))
+
+
 class InTheContainer(unittest.TestCase):
     def install(self, digest=None):
         with tempfile.TemporaryDirectory() as directory:

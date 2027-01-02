@@ -14,8 +14,8 @@ marketplace at it. `.github/workflows/release.yml` runs the tests and the check 
 
 ## Publish
 
-1. Run it from a clean checkout of `main`, on Linux, with Go on `PATH`, and with Docker once a tool in Rust has its
-   launcher in `bin/`. The build then takes 1.2 GB of the temporary directory, which `TMPDIR` can move:
+1. Run it from a clean checkout of `main`, on Linux, with Go on `PATH` and with Docker, which builds the tools in Rust
+   and the program of `src/entry`. The build takes 1.2 GB of the temporary directory, which `TMPDIR` can move:
 
    ```sh
    git clone --bare URL ../dist.git
@@ -66,7 +66,8 @@ without a version for it, so the directory is always `.../reverse-engineering-sk
 
 ## Checksums
 
-`bin/native/release.json` has the SHA-256 of each executable, and `SHA256SUMS` the one of every file.
+`bin/native/release.json` has the SHA-256 of each executable, with the copies of the program that starts the tools on
+Windows under `launchers`, and `SHA256SUMS` the one of every file.
 `release.py` prints the SHA-256 of `SHA256SUMS`, which stands for the whole release. `release.json` also names the
 image that the tools in Rust were built in.
 
@@ -124,6 +125,8 @@ Without any copy, a release can still be checked:
   sha256sum ../again/windows-amd64/*
   ```
 
+  `entry.exe` is what `release.json` lists under `launchers` with the name of each tool.
+
   Outside of a container `cargo` also reads a `.cargo/config.toml` in the directories above the checkout, which can
   change the bytes.
 
@@ -142,7 +145,7 @@ work, and the maintainer decides over the failure after these steps. For the nex
 | Executable | Files |
 | --- | --- |
 | `go-inspect` | `src/go-inspect/THIRD-PARTY-NOTICES`, with the license of Go and the notices of the standard library files that came from elsewhere |
-| every tool in Rust | `src/<tool>/THIRD-PARTY-NOTICES`, for its crates, and `bin/native/licenses/rust-library.html`, for the standard library, which is `COPYRIGHT-library.html` of the toolchain. `src/native/notices/rust-library-crates` has the crates of the standard library that this file leaves out |
+| every tool in Rust, and `src/entry` | `src/<tool>/THIRD-PARTY-NOTICES`, for its crates, and `bin/native/licenses/rust-library.html`, for the standard library, which is `COPYRIGHT-library.html` of the toolchain. `src/native/notices/rust-library-crates` has the crates of the standard library that this file leaves out |
 | on Linux | `src/native/notices/gcc-runtime` and `glibc-startup` |
 | on Windows | `src/native/notices/gcc-runtime` and `mingw-w64-runtime` |
 
@@ -214,7 +217,7 @@ merge over. Nothing is read from the release repository, so this works when it i
 
 | Installed by the address of | After the merge |
 | --- | --- |
-| this repository | the update commands above give the files of `main` here, without executables, as before the first release, and its later changes too. `go-inspect` asks to be built. While `.claude-plugin/plugin.json` has no version, Claude Code shows the commit in its place, and Codex keeps the directory `local`, so a `PATH` with it still works |
+| this repository | the update commands above give the files of `main` here, without executables, as before the first release, and its later changes too. `go-inspect` asks to be built, and on Windows each tool is run with its interpreter, such as `python <bin>\go-inspect`. While `.claude-plugin/plugin.json` has no version, Claude Code shows the commit in its place, and Codex keeps the directory `local`, so a `PATH` with it still works |
 | the release repository | nothing changes, because that address gives what `main` there has. Publish a release with a higher version, or ask them to change the address |
 
 To change the address:
@@ -242,6 +245,19 @@ git -C ../dist.git push origin candidate
 
 Don't replace `candidate` before that, because it can be the only branch that has the stopped release. A stopped
 release can be installed again, with the line "Rollback-to: X.Y.Z" as in "Roll back".
+
+## When the program that starts the tools is at fault
+
+1. Publish a release with a higher version that fixes it.
+2. When that can't be done in time, revert the commit that added `src/entry` and publish what is left, which has no
+   `.exe` and no `.cmd`. On Windows each tool is then run as `python <bin>\<tool>`, and `java-decompile` with the bash
+   of Git by its whole path, as `& "C:\Program Files\Git\bin\bash.exe" <bin>\java-decompile`. Calling a tool by name
+   from PowerShell 5.1 or 7 then runs nothing and may show no error, so the note of the release has to say it. Git Bash,
+   Linux and macOS don't change, and from Git Bash a tool in Python runs by name only with a `python3` on `PATH`, without
+   which the status is 127. Copy this procedure first, because the revert takes it out of this file. The commit can be reverted
+   alone only while it is in `main` as a commit of its own, so merge with a merge commit.
+3. The releases up to 0.3.0 don't have this program. Go back to one of them only when nothing else works, after reading
+   the note of the release that added it, and say in the pull request and in the note of the release what that gives up.
 
 ## Compatibility
 
