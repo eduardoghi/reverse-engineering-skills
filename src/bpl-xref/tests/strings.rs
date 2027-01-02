@@ -283,7 +283,7 @@ fn partial_resources_are_reported_on_stderr() {
         .output()
         .unwrap();
     std::fs::remove_file(path).unwrap();
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(2));
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stdout.contains("resourcestring"));

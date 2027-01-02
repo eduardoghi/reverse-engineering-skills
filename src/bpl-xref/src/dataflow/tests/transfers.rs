@@ -8,18 +8,20 @@ use super::super::hypotheses::HypothesisSet;
 use super::super::sample;
 use super::super::solve::xorshift;
 use super::super::state::{MAX_KEYS, SPENT, State};
-use super::super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Ranks, Src, View};
+use super::super::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Ranks, Segment, Src, View};
 use super::lattice::{KEYS, layouts, summaries};
 use super::reference;
 use crate::locate::Exhaustion;
 
 /// The summaries of the calls, those of the lattice, a callee that removes nothing, one that
-/// removes an unknown amount, and ones that remove some arguments.
+/// removes an unknown amount, one that links an exception frame, and ones that remove some
+/// arguments.
 pub(super) fn callees() -> Vec<CallSummary> {
     let mut callees = summaries();
     for (stack, flow) in [
         (StackDelta::CalleePops(0), CallFlow::Returns),
         (StackDelta::Unknown, CallFlow::MayNotReturn),
+        (StackDelta::LinksFrame, CallFlow::MayNotReturn),
         (StackDelta::CalleePops(4), CallFlow::Returns),
         (StackDelta::CalleePops(12), CallFlow::NoReturn),
         (StackDelta::CalleePops(64), CallFlow::Returns),
@@ -122,7 +124,7 @@ fn mem(base: u8, disp: i32, size: u8) -> Mem {
         scale: 1,
         size,
         bit: NO_REG,
-        segment: false,
+        segment: Segment::Flat,
         prefixed: false,
         disp: disp as u32,
     }
@@ -139,6 +141,20 @@ pub(super) fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usiz
     };
     let size = [4, 4, 4, 2, 1, 8, 10, 0][below(random, 8) as usize];
     let place = mem(base, target(random, keys).wrapping_sub(at), size);
+    // Sometimes in the block of the thread, mostly at a known offset, or through `gs:`.
+    let place = match below(random, 12) {
+        0 => Mem {
+            base: [NO_REG, NO_REG, EBX, EAX][below(random, 4) as usize],
+            segment: Segment::Fs,
+            disp: [0, 4, 0x2c, 0x2e, 0x2f, 0xffc, 0xfff, 0x1000][below(random, 8) as usize],
+            ..place
+        },
+        1 => Mem {
+            segment: Segment::Gs,
+            ..place
+        },
+        _ => place,
+    };
     let src = if below(random, 3) == 0 {
         Src::Imm(below(random, 9) as u32)
     } else {
@@ -173,7 +189,9 @@ pub(super) fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usiz
             partial: 0,
             conditional: 0,
             untracked: below(random, 3) == 0,
+            also: transfer::Also::Nothing,
             incomplete: below(random, 20) == 0,
+            adds: [0, 5, -4][below(random, 3) as usize],
             load: (below(random, 2) == 0).then(|| {
                 let base = marked.filter(|_| below(random, 2) == 0).unwrap_or(base);
                 moved(random, Mem { base, ..place })
@@ -235,6 +253,7 @@ pub(super) fn apply(
     domain::with_test_sets(|sets| {
         let mut cx = Cx {
             summaries: callees,
+            changes: &[],
             keys,
             arena: domain::Arena::Building(sets),
             pay,
@@ -249,6 +268,7 @@ fn apply_reference(state: &mut State, op: &Op, keys: &[i32], callees: &[CallSumm
     domain::with_test_sets(|sets| {
         let mut cx = Cx {
             summaries: callees,
+            changes: &[],
             keys,
             arena: domain::Arena::Building(sets),
             pay: &mut |_| Ok(()),
@@ -422,6 +442,7 @@ fn a_refused_payment_stops_the_transfer() {
         let result = domain::with_test_sets(|sets| {
             let mut cx = Cx {
                 summaries: &callees,
+                changes: &[],
                 keys: &keys,
                 arena: domain::Arena::Building(sets),
                 pay: &mut |units| {
@@ -490,6 +511,7 @@ fn the_copy_of_an_entry_state_is_paid_before_it_runs() {
             let copy = domain::with_test_sets(|sets| {
                 let mut cx = Cx {
                     summaries: &[],
+                    changes: &[],
                     keys: &keys,
                     arena: domain::Arena::Building(sets),
                     pay: &mut |units| {

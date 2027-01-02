@@ -10,7 +10,7 @@ use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, U
 use bpl_xref::claim::Weakness;
 use bpl_xref::dataflow::{
     DataflowOptions, DegradeCause, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Hypothesis,
-    HypothesisSet, Kind, OriginKind, Value as DataflowValue, VisitOrder,
+    HypothesisSet, Kind, MOST_LEFT, OriginKind, Value as DataflowValue, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::values::{
@@ -28,6 +28,9 @@ mod exception_images;
 
 #[path = "values/definitions.rs"]
 mod definitions;
+
+#[path = "values/traces.rs"]
+mod traces;
 
 const CALLER: u32 = 0x1100;
 const LEAF: u32 = 0x1200;
@@ -110,7 +113,7 @@ fn image_with(clobber: bool) -> Vec<u8> {
             0x31, 0xc9, 0x41, 0x83, 0xf9, 0x0a, 0x75, 0xfa, 0x89, 0xc8, 0xc3,
         ],
     );
-    // push eax; ret, which returns with another stack
+    // push eax; ret, which returns to what EAX had
     pe.code(UNBALANCED, &[0x50, 0xc3]);
     pe.build()
 }
@@ -514,10 +517,10 @@ fn points_outside_the_instructions_or_the_flow_are_not_analyzed() {
         "{weak:?}"
     );
     assert!(weak.assert().is_none() && weak.hint().is_none());
-    // a return with another stack conflicts
+    // a return to what a register had
     assert_eq!(
         find(reg(UNBALANCED, Point::After(va(UNBALANCED)), ESP)).evidence(),
-        Evidence::Degraded(DegradeCause::StackConflict)
+        Evidence::Degraded(DegradeCause::ReturnsElsewhere)
     );
     // the loop joins ECX, while ESP stays known
     let joined = find(reg(LOOP, Point::Before(va(LOOP + 8)), ECX));
@@ -1040,6 +1043,92 @@ fn a_body_read_by_the_analysis_of_its_function_is_not_read_again() {
         value(&at(&got, Point::After(va(0x1109)), EBX)),
         Value::Top(_)
     ));
+}
+
+/// The preparation goes three times over the stubs of the exception frames, each time with a
+/// search, and a function that calls nothing pays for them alone.
+#[test]
+fn the_preparation_pays_for_each_stub_of_a_function_without_calls() {
+    use exception_images::{Code, Mode, Terminal, finally, image, nop};
+    let start = 0x1200;
+    for (frames, search) in [(1u64, 2u64), (2, 3), (5, 4), (9, 5)] {
+        let mut code = Code::new(Mode::Signature);
+        let mut pc = code.at(start, &[0x55, 0x8b, 0xec]);
+        for _ in 0..frames {
+            pc = finally(&mut code, pc, Terminal::Ret, nop).cont;
+        }
+        code.at(pc, &[0x5d, 0xc3]);
+        let data = image(&code, None);
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let query = [reg(start, Point::Before(va(pc)), EBP)];
+        analysis.values(&query).unwrap();
+        let paid = analysis.value_stats().prepare_work;
+        assert_eq!(paid, 3 * search * frames, "{frames}");
+    }
+}
+
+/// Two functions that call nothing and have an exception frame each. The second one prepares
+/// its own stub, though the cache already has its image and no call asks for an effect.
+#[test]
+fn a_second_function_with_only_exception_frames_prepares_its_stub() {
+    use exception_images::{Code, Mode, Terminal, finally, image, nop};
+    let mut code = Code::new(Mode::Signature);
+    let bodies = [0x1200, 0x1300].map(|start| {
+        let open = code.at(start, &[0x55, 0x8b, 0xec]);
+        let layout = finally(&mut code, open, Terminal::Ret, nop);
+        code.at(layout.cont, &[0x5d, 0xc3]);
+        (start, layout.body)
+    });
+    let data = image(&code, None);
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    for (start, body) in bodies {
+        let query = [reg(start, Point::Before(va(body)), EBP)];
+        let got = analysis.values(&query).unwrap().answers;
+        assert!(matches!(value(&got[0]), Value::Top(_)), "{got:?}");
+    }
+}
+
+/// A body with a handler that receives its frame pointer. The analysis of the
+/// function knows it there, and the facts it keeps of the body are those of
+/// `read_body`, which supposes nothing of the RTL.
+#[test]
+fn the_kept_body_of_a_function_with_a_handler_does_not_rest_on_its_frame_pointer() {
+    use exception_images::{Code, Mode, Rtl, except, image, nop};
+    let start = 0x1200;
+    let mut code = Code::new(Mode::Name);
+    code.at(start, &[0x55, 0x8b, 0xec, 0x53, 0x33, 0xdb]);
+    let layout = except(&mut code, start + 6, Rtl::HandleAnyException, nop, nop);
+    // pop ebx; mov esp, ebp; pop ebp; ret
+    code.at(layout.cont, &[0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+    let data = image(&code, None);
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let query = [reg(start, Point::Before(va(layout.body)), EBP)];
+    let got = analysis.values(&query).unwrap().answers;
+    let Evidence::Proven { hypotheses, .. } = got[0].evidence() else {
+        panic!("{got:?}");
+    };
+    assert!(hypotheses.contains(Hypothesis::EbpHandler));
+    let kept = *analysis.effects().kept_body(start).unwrap();
+    let mut budget = Budget::new(generous());
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, limits);
+    let mut flows = FlowCache::new();
+    let options = FlowOptions::LOCATE;
+    let flow = flows
+        .get(&image, &index, &imports, va(start), options, &mut cfg)
+        .unwrap();
+    assert_eq!(kept, read_body(&mut cfg, &image, flow).unwrap().unwrap());
 }
 
 /// Two images with the same RVAs and leaves that remove different counts.
@@ -2145,11 +2234,11 @@ fn a_pop_after_a_callee_that_reserves_stack_does_not_take_the_word_pushed_before
     }
 }
 
-/// A local routine that writes by the EBP it receives changes the positions of its caller, on
-/// one path as on all, and so does one that reads the EBP that its own frame saved. Any other
-/// one with a frame of its own keeps them under the convention, and so does
-/// one that leaves the received EBP to a routine that it calls, which no reading of its body
-/// alone shows.
+/// A local routine that writes by the EBP it receives changes the positions of its caller, and the
+/// one that it leaves with a number on every path has that number. So does one that reads the EBP
+/// that its own frame saved. Any other one with a frame of its own keeps them under the convention,
+/// and so does one that leaves the received EBP to a routine that it calls, which no reading of its
+/// body alone shows.
 #[test]
 fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its_caller() {
     const DEEP: u32 = 0x1300;
@@ -2166,12 +2255,12 @@ fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its
         0x55, 0x8b, 0xec, 0x8b, 0x45, 0, 0xc7, 0x40, 0xfc, 2, 0, 0, 0, 0x5d, 0xc3,
     ];
     let passes = [call(LEAF, DEEP), vec![0xc3]].concat();
-    for (name, body, kept) in [
-        ("writes", writes, false),
-        ("writes on one path", &branch, false),
-        ("frame of its own", &own, true),
-        ("by the one that its frame saved", &saved, false),
-        ("passes it on", &passes, true),
+    for (name, body, expected) in [
+        ("writes", writes, Value::Const(2)),
+        ("writes on one path", &branch, Value::Top(TopCause::Any)),
+        ("frame of its own", &own, Value::Const(1)),
+        ("by the one that its frame saved", &saved, Value::Const(2)),
+        ("passes it on", &passes, Value::Const(1)),
     ] {
         let mut pe = Pe::new();
         pe.export("@Unit@Caller$qqrv", CALLER);
@@ -2196,14 +2285,103 @@ fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its
                 reg(CALLER, after, EBX),
             ],
         );
-        let expected = if kept {
-            Value::Const(1)
-        } else {
-            Value::Top(TopCause::Any)
-        };
         assert_eq!(value(&found[0]), expected, "{name}");
         // the body does not write EBX
         assert_eq!(value(&found[1]), Value::Const(1), "{name}");
+    }
+}
+
+/// A callee that writes over its argument and removes it leaves nothing there for its caller.
+#[test]
+fn an_argument_that_the_callee_removes_has_no_value_after_the_call() {
+    for (pops, kept) in [(0, true), (4, false)] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push ebp; mov ebp, esp; push 1
+        pe.code(CALLER, &[0x55, 0x8b, 0xec, 0x6a, 1]);
+        let site = CALLER + 5;
+        pe.code(site, &call(site, LEAF));
+        // mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
+        pe.code(site + 5, &[0x8b, 0x45, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3]);
+        // mov dword [esp+4], 5; ret pops
+        pe.code(LEAF, &[0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0xc2, pops, 0]);
+        let after = Point::Before(va(site + 8));
+        let eax = Location::Reg(EAX);
+        let found = full(&pe.build(), &[query(CALLER, after, eax)]);
+        assert_eq!(
+            value(&found[0]) == Value::Const(5),
+            kept,
+            "{pops} {found:?}"
+        );
+        assert_ne!(value(&found[0]), Value::Const(1), "{pops}");
+    }
+}
+
+/// A number that a callee leaves over part of a position is not the value of the position.
+#[test]
+fn a_number_over_part_of_a_position_leaves_it_without_a_value() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Caller$qqrv", CALLER);
+    // push ebp; mov ebp, esp; push 1; push 1
+    pe.code(CALLER, &[0x55, 0x8b, 0xec, 0x6a, 1, 0x6a, 1]);
+    let site = CALLER + 7;
+    pe.code(site, &call(site, LEAF));
+    // mov esp, ebp; pop ebp; ret
+    pe.code(site + 5, &[0x8b, 0xe5, 0x5d, 0xc3]);
+    // mov dword [esp+6], 5; ret
+    pe.code(LEAF, &[0xc7, 0x44, 0x24, 6, 5, 0, 0, 0, 0xc3]);
+    let after = Point::Before(va(site + 5));
+    for at in [-4, -8] {
+        let found = full(&pe.build(), &[query(CALLER, after, Location::Frame(at))]);
+        assert!(
+            !matches!(value(&found[0]), Value::Const(_)),
+            "{at} {found:?}"
+        );
+    }
+}
+
+/// A callee that leaves more values in the frame of its caller than its summary holds may have
+/// left one in any position, so one that is not known there is not known because of that ceiling.
+#[test]
+fn a_value_that_the_summary_of_a_callee_may_leave_out_is_incomplete() {
+    for (count, cut) in [(MOST_LEFT, false), (MOST_LEFT + 1, true)] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push ebp; mov ebp, esp; push ecx; mov dword [ebp-4], 1
+        pe.code(
+            CALLER,
+            &[0x55, 0x8b, 0xec, 0x51, 0xc7, 0x45, 0xfc, 1, 0, 0, 0],
+        );
+        let site = CALLER + 11;
+        pe.code(site, &call(site, LEAF));
+        // mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
+        pe.code(site + 5, &[0x8b, 0x45, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3]);
+        // mov dword [esp+at], 5 for every other position above the frame of the caller, and ret
+        let mut body = Vec::new();
+        for at in 0..count as u32 {
+            body.extend([0xc7, 0x84, 0x24]);
+            body.extend([0x10 + 8 * at, 5].map(u32::to_le_bytes).concat());
+        }
+        body.push(0xc3);
+        pe.code(LEAF, &body);
+        let after = Point::Before(va(site + 5));
+        let found = full(
+            &pe.build(),
+            &[
+                query(CALLER, after, Location::Frame(-4)),
+                reg(CALLER, after, ESP),
+            ],
+        );
+        if cut {
+            let cause = Exhaustion::Cfg(CfgResource::Dataflow);
+            assert_eq!(found[0].evidence(), Evidence::Incomplete(cause));
+        } else {
+            assert_eq!(value(&found[0]), Value::Const(1));
+        }
+        assert!(matches!(
+            value(&found[1]),
+            Value::FrameAddr { .. } | Value::Entry { .. }
+        ));
     }
 }
 
@@ -2242,6 +2420,8 @@ fn a_function_that_runs_its_finally_body_by_a_call_keeps_no_register_that_it_doe
         let after = code.short(handler + 5, 0xeb, body);
         code.push(push, after);
         code.set_handler(open, handler);
+        // jmp to itself, where the real routine goes on
+        code.at(code.rtl(Rtl::RaiseExcept) + 0x23, &[0xeb, 0xfe]);
         // the end of the frame raises, and only the call returns
         let end = code.call_rtl(after, Rtl::RaiseExcept);
         code.jmp(leave, end);
@@ -2332,5 +2512,83 @@ fn the_stack_after_an_imported_constructor_needs_the_vmt_of_its_class() {
             ),
         }
         assert_eq!(value(&list[2]), at(0), "{name}");
+    }
+}
+
+/// A callee that changes to another stack gives back no register that it writes, whether its own
+/// function was asked before or not.
+#[test]
+fn a_change_of_stack_is_seen_in_any_order_of_the_functions() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Caller$qqrv", CALLER);
+    pe.export("@Unit@Leaf$qqrv", LEAF);
+    // push ebx; mov ebx, 7
+    pe.code(CALLER, &[0x53, 0xbb, 7, 0, 0, 0]);
+    pe.code(CALLER + 6, &call(CALLER + 6, LEAF));
+    pe.code(CALLER + 11, &[0x5b, 0xc3]);
+    // push ebx; push dword [ecx]; pop ebp; mov esp, ebp; pop ebx; pop ebp; ret
+    let leaf = [0x53, 0xff, 0x31, 0x5d, 0x8b, 0xe5, 0x5b, 0x5d, 0xc3];
+    pe.code(LEAF, &leaf);
+    let data = pe.build();
+    let kept = reg(CALLER, Point::After(va(CALLER + 6)), EBX);
+    let inside = reg(LEAF, Point::Before(va(LEAF)), ESP);
+    let alone = full(&data, &[kept]);
+    assert_ne!(value(&alone[0]), Value::Const(7));
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    analysis.values(&[inside]).unwrap();
+    assert_eq!(analysis.values(&[kept]).unwrap().answers, alone);
+}
+
+/// What a callee leaves in the frame of its caller is the same whether its own function was asked
+/// before, asked in the same query or never asked.
+#[test]
+fn what_a_callee_leaves_is_the_same_in_any_order_of_the_functions() {
+    let store = [0xc7, 0x44, 0x24, 28, 5, 0, 0, 0]; // mov dword [esp+28], 5
+    let jump = |from: u32| -> Vec<u8> {
+        let to = WEAK.wrapping_sub(from + 5).to_le_bytes();
+        [&[0xe9][..], &to].concat()
+    };
+    let leaves = [&store[..], &[0xc3]].concat();
+    let writes = [&store[..], &jump(LEAF + store.len() as u32)].concat();
+    let cases: [(&str, &[u8], &[u8], Value); 3] = [
+        ("only the jump", &jump(LEAF), &leaves, Value::Const(5)),
+        ("a write and the jump", &writes, &[0xc3], Value::Const(5)),
+        ("a jump to nothing", &jump(LEAF), &[0xc3], Value::Const(7)),
+    ];
+    // after mov eax, [ebp-8]
+    let loaded = reg(CALLER, Point::After(va(CALLER + 18)), EAX);
+    let leaf = reg(LEAF, Point::Before(va(LEAF)), ESP);
+    for (name, callee, next, expected) in cases {
+        for named in [false, true] {
+            let mut pe = Pe::new();
+            pe.export("@Unit@Caller$qqrv", CALLER);
+            pe.export("@Unit@Leaf$qqrv", LEAF);
+            if named {
+                pe.export("@Unit@Weak$qqrv", WEAK);
+            }
+            // push ebp; mov ebp, esp; sub esp, 32; mov dword [ebp-8], 7
+            let open = [
+                0x55, 0x8b, 0xec, 0x83, 0xec, 32, 0xc7, 0x45, 0xf8, 7, 0, 0, 0,
+            ];
+            pe.code(CALLER, &open);
+            pe.code(CALLER + 13, &call(CALLER + 13, LEAF));
+            // mov eax, [ebp-8]; mov esp, ebp; pop ebp; ret
+            pe.code(CALLER + 18, &[0x8b, 0x45, 0xf8, 0x8b, 0xe5, 0x5d, 0xc3]);
+            pe.code(LEAF, callee);
+            pe.code(WEAK, next);
+            let data = pe.build();
+            let alone = full(&data, &[loaded]);
+            assert_eq!(value(&alone[0]), expected, "{name}, {named}");
+            assert_eq!(full(&data, &[leaf, loaded])[1..], alone, "{name}, {named}");
+            assert_eq!(full(&data, &[loaded, leaf])[..1], alone, "{name}, {named}");
+            let mut budget = Budget::new(generous());
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            analysis.values(&[leaf]).unwrap();
+            let after = analysis.values(&[loaded]).unwrap().answers;
+            assert_eq!(after, alone, "{name}, {named}");
+        }
     }
 }

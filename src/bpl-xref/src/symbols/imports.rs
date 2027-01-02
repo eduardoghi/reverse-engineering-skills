@@ -6,6 +6,7 @@ use object::pe;
 use super::{TableIssue, TableStatus, advance};
 use crate::cfg::search_work;
 use crate::image::{MAX_NAME, head};
+use crate::sorting::sort_by_key;
 use crate::{Budget, Error, ImageId, PeKind, PeView, Result, Rva};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,9 +110,8 @@ impl<'a> ImportTable<'a> {
         budget.allocate(&mut result.by_slot, result.imports.len())?;
         result.by_slot.extend(0..result.imports.len() as u32);
         budget.sort(result.by_slot.len())?;
-        result
-            .by_slot
-            .sort_unstable_by_key(|&i| result.imports[i as usize].slot);
+        let imports = &result.imports;
+        sort_by_key(&mut result.by_slot, budget, |&i| imports[i as usize].slot)?;
         let mut overlap = false;
         for pair in result.by_slot.windows(2) {
             let first = result.imports[pair[0] as usize].slot;

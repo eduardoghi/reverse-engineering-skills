@@ -311,6 +311,7 @@ fn every_call_is_monotone_in_each_input() {
         (StackDelta::CalleePops(4), CallFlow::MayNotReturn),
         (StackDelta::CalleePops(64), CallFlow::NoReturn),
         (StackDelta::Unknown, CallFlow::Returns),
+        (StackDelta::LinksFrame, CallFlow::MayNotReturn),
     ] {
         for result in [0, 1, 0b1001] {
             callees.push(CallSummary {
