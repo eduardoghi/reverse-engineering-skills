@@ -10,7 +10,7 @@ and are not among them.
 | `suite.py` | runs the Python tests of a tool against its executable |
 | `notices.py` | writes the `THIRD-PARTY-NOTICES` of a tool |
 | `changed.py` | picks the tools that a pull request can affect, for `.github/workflows/native-tools.yml` |
-| `launch.sh`, `launch.cmd` | what the launchers in `bin/` share |
+| `launch.sh`, `launch.cmd` | what the launchers of the tools in Rust share |
 | `common/` | the Rust code that every tool includes, and `interrupt.rs`, which only a tool that hears interruptions includes |
 | `gen_printable.py` | writes the table of printable characters in `common/` |
 
@@ -36,6 +36,22 @@ The bytes depend on the C compiler and the libraries of the machine. The ones of
 A record of the source and of the bytes is written beside the executable. In a clone the launchers compare it with
 what is there and refuse an executable that was built from another version or put there by hand. A copy without
 `.git` skips this, since its files come from one commit.
+
+## The program that starts the tools on Windows
+
+`src/entry` is one program for every tool. A release copies it to `bin/<tool>.exe` for each name in `starts` of its
+`Cargo.toml`, and `python src/native/build.py entry --launchers` does that in a clone. It reads the first line of
+`bin/<tool>` for the interpreter. Python gets the command line after the name of the program as it is. The bash of Git,
+MSYS2 and Cygwin read a command line by rules of their own, so for it the program splits the line as Windows does, puts
+each argument in quotes and turns off the globbing of the runtime, as `src/entry/src/line.rs` says. `bin/` has no `.cmd`
+or `.bat`.
+
+A job object ends the tool, and what it started, when the program is ended. No process can leave it, because the runtime
+of bash asks to leave a job that allows it, for every program that it starts. Once the tool ends by itself, the program
+takes the limit off, and what the tool left running goes on.
+
+It stands for no tool, so `suite.py` doesn't run for it. Its tests are `tests/test_entry.py`, which the workflow runs on
+Windows with the program that it built, and the release check runs with the published copies.
 
 ## Adding a tool
 
@@ -71,9 +87,12 @@ Run `python3 src/native/notices.py <tool>`. A text file that the crate includes 
 `include_str!`, needs `eol=lf` in `.gitattributes`, or an executable built on Windows would hold it with CRLF.
 
 While `bin/<tool>` is the Python tool, nothing uses the executable but the tests. To switch, the Python code moves to
-`src/<tool>/reference/<tool>` and `bin/` gets the two launchers of `tests/fixtures/native/example/bin`, with the name of
-the tool and `eol=lf` for the shell script. They run the executable, and `<TOOL>_BACKEND=python` or `rust` picks one
-side. `--version` of both says which one it is, `(Rust)` or `(Python)`.
+`src/<tool>/reference/<tool>` and `bin/` gets the shell launcher of `tests/fixtures/native/example/bin`, with the name of
+the tool and `eol=lf`. It runs the executable, and `<TOOL>_BACKEND=python` or `rust` picks one side. `--version` of both
+says which one it is, `(Rust)` or `(Python)`.
+
+No tool switches yet. On Windows `bin/<tool>.exe` runs `bin/<tool>` with Python or Bash and doesn't read the shell
+launcher, which it has to learn first. The `.cmd` of the example and `launch.cmd` stay until then.
 
 The same pull request also carries what only that tool changes:
 

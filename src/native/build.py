@@ -2,7 +2,7 @@
 """Build the tools written in Rust into bin/native/<os>-<arch>/, where the launchers look for them.
 
   python3 src/native/build.py [TOOL ...] [--target OS-ARCH] [--out DIR] [--offline] [--verify] [--max-glibc 2.28]
-                              [--self-contained]
+                              [--self-contained] [--launchers]
   python3 src/native/build.py --check TOOL
 
 A tool is a crate in src/ with a [package.metadata.native] table, and without TOOL every one is built. The
@@ -12,6 +12,9 @@ builds a copy of the source in another directory and compares the bytes.
 
 Beside each executable goes a record of its bytes and of the source that it was built from. --check compares it
 with what is there now, and the launchers call it in a clone.
+
+The program of src/entry starts the tools of bin/ on Windows. --launchers also copies it to bin/<name>.exe for each
+tool that its `starts` names, which a release does by itself.
 
 Windows executables are built for x86_64-pc-windows-gnu, which on Linux needs mingw-w64. --self-contained links them
 with the linker and the C runtime that Rust publishes, which gives the same bytes on every machine. It needs the
@@ -330,6 +333,17 @@ def build(tool, target, out, offline=False, verify=False, max_glibc=None, self_c
         print(f"{hashlib.sha256(data).hexdigest()}  {target}/{file_name(name, target)}", flush=True)
 
 
+def place_launchers(tool, target, out):
+    """Copy the program that starts other tools to bin/<name>.exe for each one, and return how many it placed."""
+    placed = 0
+    for name in tool.bins:
+        data = executable(name, target, out).read_bytes()
+        for started in tool.settings.get("starts", []):
+            (tool.root / "bin" / file_name(started, target)).write_bytes(data)
+            placed += 1
+    return placed
+
+
 def check(tool, path):
     """Why an executable isn't the one of the source, or None."""
     try:
@@ -356,7 +370,9 @@ def main():
     parser.add_argument("--max-glibc", type=glibc, metavar="2.N", help="refuse an executable that needs a newer one")
     parser.add_argument("--self-contained", action="store_true", help="link Windows executables with what Rust publishes")
     parser.add_argument("--check", action="store_true", help="only say whether the executable is the one of the source")
+    parser.add_argument("--launchers", action="store_true", help="copy the program that starts the tools to bin/")
     args = parser.parse_args()
+    placed = 0
     for tool in chosen(args.tool):
         if args.target.split("-")[0] not in tool.systems:
             if args.tool:
@@ -369,6 +385,10 @@ def main():
                     return 1
         else:
             build(tool, args.target, args.out.resolve(), args.offline, args.verify, args.max_glibc, args.self_contained)
+            if args.launchers:
+                placed += place_launchers(tool, args.target, args.out.resolve())
+    if args.launchers and not args.check and not placed:
+        fail(f"no program that starts other tools was built for {args.target}")
     return 0
 
 

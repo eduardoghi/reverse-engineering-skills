@@ -45,7 +45,8 @@ source, work = (Path(mounts["target=" + name].removeprefix("source=")) for name 
 step, *tools = sys.argv[sys.argv.index("--inside") + 1:]
 if step == "compile":
     for name in tools:
-        for target, suffix in (("linux-amd64", ""), ("windows-amd64", ".exe")):
+        # entry only runs on Windows.
+        for target, suffix in (("linux-amd64", ""), ("windows-amd64", ".exe"))[name == "entry":]:
             path = work / "out" / target / (name + suffix)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes((source / "src" / name / "main.rs").read_bytes())
@@ -61,6 +62,10 @@ TOOLS = {
     "src/ue-thing/reference/ue-thing": "python\n", "src/ue-thing/THIRD-PARTY-NOTICES": "a crate\n",
     "bin/ue-thing": ". $bin/../src/native/launch.sh\n", "bin/ue-thing.cmd": "launcher\n",
     "src/new-thing/Cargo.toml": CRATE.format("new-thing"), "bin/new-thing": "python\n",
+    # The program that starts the tools on Windows.
+    "src/entry/Cargo.toml": CRATE.format("entry") + 'systems = ["windows"]\nstarts = ["tool", "ue-thing"]\n',
+    "src/entry/main.rs": "entry\n", "src/entry/THIRD-PARTY-NOTICES": "no crate\n",
+    "src/entry/rust-toolchain.toml": (ROOT / "src/entry/rust-toolchain.toml").read_text("utf-8"),
     "src/native/notices/rust-library-crates": "crates\n", "src/native/notices/gcc-runtime": "GCC\n",
     "src/native/notices/glibc-startup": "glibc\n", "src/native/notices/mingw-w64-runtime": "mingw-w64\n",
     "src/native/suite.py": """\
@@ -76,6 +81,7 @@ PLUGIN = {
     MARKETPLACE: json.dumps({"name": "market", "plugins": [{"name": "plugin", "source": "./"}]}, indent=4) + "\n",
     ".gitattributes": "*.cmd text eol=crlf\n*.txt text\n", ".gitignore": "bin/native/\n", ".github/workflows/ci.yml": "x\n",
     "LICENSE": "MIT\n", "README.md": "plugin\n", "bin/tool": "#!/bin/sh\n", "bin/tool.cmd": "@tool\n", "skills/é a/SKILL.md": "a\n",
+    "skills/é a/run.cmd": "@tool\n",
     "src/go-inspect/build.py": BUILD, "src/go-inspect/main.txt": "one\n", "src/go-inspect/THIRD-PARTY-NOTICES": "Go\n",
     "src/other/tests/data": "x\n", "requirements-test.txt": "x\n", "tests/run_ci.py": SUITE,
 }

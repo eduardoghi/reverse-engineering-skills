@@ -83,7 +83,14 @@ jobs:
       - name: Check the third-party notices
         run: python src/native/notices.py ${{ matrix.tool }} --check
       - name: Run the Python tests against the executable
+        if: matrix.tool != 'entry'
         run: python src/native/suite.py ${{ matrix.tool }}
+      # It stands for no tool of bin/, so its tests run it directly and suite.py doesn't take part.
+      - name: Run the tests of the program that starts the tools
+        if: matrix.tool == 'entry'
+        run: python tests/test_entry.py -v
+        env:
+          ENTRY_EXE: bin/native/windows-amd64/entry.exe
       - name: Run the tests of the build and of the launchers
         if: matrix.tool == 'example-tool'
         run: python tests/native_example.py

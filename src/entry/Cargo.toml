@@ -1,0 +1,34 @@
+[package]
+name = "entry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[package.metadata.native]
+systems = ["windows"]
+tests = ["test_entry"]
+# The tools of bin/ that the program starts. A release, and `build.py entry --launchers` in a clone, copy it to
+# bin/<name>.exe for each.
+starts = ["bpl-xref", "go-inspect", "hsp-unpack", "inno-unpack", "java-decompile", "kismet-trace", "nsis-script",
+          "pe-emu", "ue-locres", "ue-save"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[workspace]
