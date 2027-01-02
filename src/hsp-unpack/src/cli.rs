@@ -53,6 +53,69 @@ written as stored with .scrambled, and the script that its start gives goes besi
 .unconfirmed. That one may not be what the program reads. In all these cases extract still writes
 every file, and then exits with 2. Names can't leave DIR, and a repeated one gets a number.
 
+A file that is already in DIR is replaced only when the new one is complete. Until then, and after
+a failure or an interruption, it stays as it was. That takes the right to write in DIR, even for a
+file that can be written over, and room for both. The other hard links of a replaced file keep the
+old content. Nothing is written through a link, a junction, a pipe, a socket, a device or a folder
+under the name of a file, while DIR itself can be a link. Also refused are a read-only file, a
+running program, the file being read, a file that changes while its replacement is written, a mount
+point, and on Linux and macOS a file in a sticky folder that a group or everyone can write, when it
+belongs neither to who extracts nor to the owner of the folder. A refusal or a failure ends
+extract with 2 and names the file, and the files written before it stay.
+
+On Linux and macOS, a replaced file keeps its owner, group, permissions and extended attributes,
+on Linux with the POSIX ACL, or isn't replaced. An ACL of macOS is lost. The setuid, setgid and
+sticky bits are left out. The security.* attributes are the ones that the folder gives, and the
+trusted.* ones, which may not be visible without privilege, are then lost. What else the folder
+gives a new file stays. In a user namespace, an owner or group that isn't mapped can't be given to
+a file, and two of them look the same. DIR is opened once, so swapping it or a folder above it
+sends no file elsewhere, and extract ends with 2 when DIR moved. A file is only replaced on a file
+system that is known to show all that it has, and new files are written on any. Those are ext2 to ext4,
+btrfs, xfs, f2fs, bcachefs and zfs, unless mounted without ACLs or attributes, tmpfs, ramfs, overlay,
+FAT and exFAT on Linux, NFS that shows the ACL and the user.* attributes, which takes 4.2, and APFS and
+HFS+ on macOS, unless mounted with noowners. Every other one refuses, such as a share, an NTFS volume,
+any mount of FUSE, FAT and exFAT on macOS, and a folder of the host in a container or virtual machine,
+and so does a folder whose mount Linux doesn't tell, as without /proc.
+
+On Windows, a replaced file keeps its owner, group, DACL, hidden, system and not indexed attributes,
+compression, streams and creation time, or isn't replaced. Its new content is written to a temporary
+file that has that owner and DACL from the start and that nobody else can open until it is in place,
+so nobody who is kept out of the old one can read it. Windows only lets a file belong to who extracts
+or to a group that can own files, as an elevated administrator has, so a file of someone else is
+refused even when it can be written to, and so is a file of Administrators without elevation. So is a
+file in a folder whose entry for OWNER RIGHTS keeps users from changing the DACL of their own files,
+as can be set on a share, since Windows doesn't let a new one have that DACL from the start. Where the
+DACL of the old file denies its change to the owner too, the empty new file first lets its owner, or
+every member of it when it is a group, change the DACL for an instant, and who opens it then can still
+do that later. A file that Windows encrypts (EFS) is refused too, and so is one that isn't encrypted
+in a folder that is, since the new one would be. The extended attributes of NTFS, the object
+identifier, the short name and attributes such as archive, temporary, offline and pinned aren't kept
+or can change. None of this is told. DIR and the folders above it can't be renamed while extract runs,
+and a folder for which Windows gives no final path, as on some RAM disks and network shares, is
+refused.
+
+A file with a SACL is refused, since its entries, such as audit entries, can't be read without a
+privilege. That is also one with an integrity label, as in AppData\\LocalLow and each that a process
+of low integrity made, and one with the audit entries that the folder gives. Every replacement is
+refused in a folder that doesn't tell whether a file has a SACL, as on a Samba server, which an empty
+file of extract finds out, while new files are still written there. FAT, exFAT and a UDF volume of this
+machine have none. Deleting such a file lets extract write it, but the new one only gets what the
+folder gives, which can open a restricted file to others, and the owner, DACL and streams of the old
+one are gone.
+
+An owner, a SACL or content of the old file that changes right before the replacement ends extract
+with 2, with the new file in place, and so does an old file that Windows doesn't tell about any more
+then. FAT, exFAT, some network folders and others don't replace a file that is open, so there the old
+file is looked at for the last time right before it is closed, and a change between that and the
+replacement is lost and not told.
+
+After SIGKILL or a loss of power, a .hsp-unpack-*.part file can be left where a file was being
+replaced, and for a new file too where the system has no file without a name. It can be deleted. On
+Windows it is as closed as the old file was when the writing began, so it can be open to someone who
+lost access after that. Another program that writes in DIR can still get in the way, so the safe
+place is a new folder that only you can write. Nothing is flushed to the disk, so a power failure
+can also lose what was just written.
+
 The archive doesn't say the encoding of its names, so with auto all of them are read in the one
 that they fit. If they fit both, a warning says so, and CP1252 is used only when each character
 outside ASCII in it is an accented letter or the oe ligature, with no more than two in a row.

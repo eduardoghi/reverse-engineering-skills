@@ -674,7 +674,7 @@ refused in the same way, and new files are written. Files are replaced on:
   replaced file are lost, as `chattr` flags are elsewhere
 - NFS that shows both the ACL and the `user.*` attributes of the file, which takes version 4.2
 - APFS and HFS+ on macOS, unless the volume ignores ownership (`noowners`), as an external disk can, since it then
-  doesn't show the owner that the disk has for a file
+  doesn't show the owner that the disk has for a file. The reading of that sign from the system has never run on a Mac
 
 So they aren't on a share (`cifs`, `smbfs`), an NTFS volume, a drive of Windows in WSL, any mount of FUSE, such as
 `sshfs` or `fuse-overlayfs`, NFS before 4.2, nor in a folder of the host in a virtual machine or container when it
@@ -690,9 +690,6 @@ folder on a share, or on a disk that hides ACLs, isn't noticed.
 Deleting such a file lets `extract` write it, but the new one only gets what the folder gives. A file that few
 could read can then be open to everyone who reads the folder, and the owner, the DACL, the named streams and
 the audit entries of the old one are gone. A new file gets the audit entries of the folder.
-
-This is what the version in Python does. The one in Rust, in `src/hsp-unpack`, still writes in place and
-follows a link that is already in the output folder.
 
 `extract` also refuses with status 2 a link, a junction, a pipe, a socket, a device or a folder with the
 name of a file, the file being read, a file that changes while its replacement is written, and a file that
