@@ -263,8 +263,9 @@ release can be installed again, with the line "Rollback-to: X.Y.Z" as in "Roll b
    `launch.sh` again runs the Python version of a `rust-or-python` tool whose executable is missing or damaged in a
    release, on Linux and in Git Bash, and says so. The note of the release has to say it.
 
-   What is left has no `.exe` and no `.cmd`. On Windows each tool is then run as `python <bin>\<tool>`, a tool in Rust as
-   `<bin>\native\windows-amd64\<tool>.exe`, and `java-decompile` with the bash of Git by its whole path, as
+   What is left has no `.exe` and no `.cmd` in `bin/` itself. On Windows each tool is then run as
+   `python <bin>\<tool>`, a tool in Rust as `<bin>\native\windows-amd64\<tool>.exe`, and `java-decompile` with the
+   bash of Git by its whole path, as
    `& "C:\Program Files\Git\bin\bash.exe" <bin>\java-decompile`. Calling a tool by name from PowerShell 5.1 or 7
    then runs nothing and may show no error, so the note of the release has to say it too. From Git Bash a tool in Python
    runs by name only with a `python3` on `PATH`, without which the status is 127. Copy this procedure first, because the
