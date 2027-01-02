@@ -87,8 +87,9 @@ While `bin/<tool>` is the Python tool, nothing uses the executable but the tests
 the tool and `eol=lf`. It runs the executable, and `<TOOL>_BACKEND=python` or `rust` picks one side. `--version` of both
 says which one it is, `(Rust)` or `(Python)`.
 
-No tool switches yet. On Windows `bin/<tool>.exe` runs `bin/<tool>` with Python or Bash and doesn't read the shell
-launcher, which it has to learn first. The `.cmd` of the example and `launch.cmd` stay until then.
+No tool that runs on Windows switches yet. There `bin/<tool>.exe` runs `bin/<tool>` with Python or Bash and doesn't
+read the shell launcher, which it has to learn first. The `.cmd` of the example and `launch.cmd` stay until then. A tool
+that the program doesn't start, such as `pe-stacks`, which is only for Linux, doesn't wait for this.
 
 The same pull request also carries what only that tool changes:
 
