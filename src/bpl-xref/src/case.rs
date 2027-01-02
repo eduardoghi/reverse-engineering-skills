@@ -72,6 +72,7 @@ use crate::cfg::{
 };
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
 use crate::code_index::sort_bound;
+use crate::dataflow::DegradeCause;
 use crate::locate::{Coverage, Exhaustion, Place, Symbol};
 use crate::strings::{budgeted_sort, safe_bytes};
 use crate::x86::{Instruction, Mnemonic, OperandKind, Register, format_instruction};
@@ -1213,6 +1214,22 @@ pub fn weakness_text(weakness: Weakness) -> String {
         Weakness::OpenPath { edge: Some(edge) } => format!("path left open at {edge:?}"),
         Weakness::OpenPath { edge: None } => "path left open".to_owned(),
         Weakness::Unreliable { status: flow } => format!("unreliable, {}", status(flow)),
+    }
+}
+
+/// Why the dataflow states nothing of a flow.
+pub fn degrade_text(cause: DegradeCause) -> String {
+    match cause {
+        DegradeCause::Flow(weakness) => weakness_text(weakness),
+        DegradeCause::Profile => "built without exception frames or jump tables".to_owned(),
+        DegradeCause::FrameOrphans => {
+            "it links or unlinks an exception frame that it does not hold, as a class constructor does"
+                .to_owned()
+        }
+        DegradeCause::Traps => "it has a trap, and what runs after it is not known".to_owned(),
+        DegradeCause::StackConflict => {
+            "two of its paths leave different stack pointers".to_owned()
+        }
     }
 }
 

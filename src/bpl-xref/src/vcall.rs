@@ -1,0 +1,573 @@
+//! The methods that a virtual or interface call can reach.
+//!
+//! The answer for `call [reg+offset]` has two parts. The flow of the function
+//! says how the register got its value ([`trace`]), and the tables of the
+//! images say what they have at the offset ([`lists`]). Nothing here knows the
+//! type of an object, so a table loaded from one may be of any class or
+//! interface.
+//!
+//! # Levels
+//!
+//! Every answer has one [`Level`], and what it supposes ([`Assumptions`])
+//! beside it. Only a `proven` or a `conditional` answer has targets. A
+//! `candidate` one lists what the call may reach, without a proof that it
+//! reaches any of it. A supposition is shown with the claim that needs it, the
+//! answer or the table that its object was read from.
+//!
+//! Three things of an answer are not suppositions. It speaks only of the
+//! executions that enter at the start of the function that it names, and of
+//! those that reach the call, which `reach` says when a call that may not
+//! return comes before. It takes the tables and the code as the files have
+//! them, so a program that writes over them is outside of it, even when the
+//! function of the call does it.
+//!
+//! The words for the function are those of `case`. When another function may
+//! have the call too, the answer says why beside the level, which stays, since
+//! it holds for the executions that enter at the function named. When two of
+//! them are known to have it, none is named and the answer is `unknown`.
+//!
+//! A caller may refuse suppositions ([`VcallOptions::accepted`]). What rests
+//! on a refused one is taken away and named as missing, so refusing only
+//! lowers an answer.
+//!
+//! # Order and quotas
+//!
+//! The sites are traced in lots, those of the functions with fewer bytes for
+//! each site asked first, by the distance between the starts around it. So a
+//! large function with few sites spends the quotas after the others have their
+//! answers. Each list is read once for all the sites that need it. An answer
+//! does not depend on the order or the repetition of the sites, nor on the
+//! size of the lots while no quota runs out. Once one does, every site still
+//! to answer is `incomplete`, and which ones they are does not depend on the
+//! order or the repetition either.
+
+use std::io::{self, Write};
+
+use crate::analysis::{Analysis, AnalysisError};
+use crate::cfg::CfgLimits;
+use crate::classes::{ClassWorld, OpenSet};
+use crate::dataflow::{Hypothesis, HypothesisSet};
+use crate::images::ImageSet;
+use crate::locate::Exhaustion;
+use crate::program::{ProgramSet, Supposition};
+use crate::sites::parent_exhaustion;
+use crate::{Budget, Error, PeView, Va};
+
+mod lists;
+#[cfg(test)]
+mod tests;
+mod trace;
+mod write;
+
+use lists::{List, Lists};
+use trace::{Facts, Form, Trace};
+
+/// Functions traced together. The owner of a site and the definitions of its
+/// registers read the same flow, which the cache still has inside a lot.
+pub const FUNCTION_LOT: usize = 8;
+
+pub struct VcallOptions {
+    /// What an answer may suppose.
+    pub accepted: Assumptions,
+    pub json: bool,
+    /// Functions traced together, at least one.
+    pub lot: usize,
+    pub session_limits: Option<CfgLimits>,
+}
+
+impl Default for VcallOptions {
+    fn default() -> Self {
+        Self {
+            accepted: Assumptions::ALL,
+            json: false,
+            lot: FUNCTION_LOT,
+            session_limits: None,
+        }
+    }
+}
+
+/// How far an answer may be trusted. No two of them share a word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Level {
+    /// The files alone say that the call goes to the targets.
+    Proven,
+    /// It does if what the answer assumes holds.
+    Conditional,
+    /// The call may go to any of the candidates, or to none.
+    Candidate,
+    /// The analysis has no table for the call, or the one of a known class,
+    /// which has no such slot.
+    Unknown,
+    /// A quota ended the work before the answer.
+    Incomplete,
+}
+
+impl Level {
+    pub const ALL: [Level; 5] = [
+        Level::Proven,
+        Level::Conditional,
+        Level::Candidate,
+        Level::Unknown,
+        Level::Incomplete,
+    ];
+
+    /// Whether the methods listed are where the call goes, and not only where
+    /// it may go.
+    pub fn has_targets(self) -> bool {
+        matches!(self, Level::Proven | Level::Conditional)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Proven => "proven",
+            Level::Conditional => "conditional",
+            Level::Candidate => "candidate",
+            Level::Unknown => "unknown",
+            Level::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// The hypotheses of the values and the suppositions about the program that a
+/// claim needs, under one name each.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Assumptions {
+    pub values: HypothesisSet,
+    pub program: ProgramSet,
+}
+
+impl Assumptions {
+    pub const NONE: Assumptions = Assumptions {
+        values: HypothesisSet::EMPTY,
+        program: ProgramSet::EMPTY,
+    };
+    pub const ALL: Assumptions = Assumptions {
+        values: HypothesisSet::ALL,
+        program: ProgramSet::of(Supposition::GivenModules),
+    };
+
+    fn program(program: ProgramSet) -> Self {
+        Self {
+            program,
+            ..Self::NONE
+        }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            values: self.values.union(other.values),
+            program: self.program.union(other.program),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self == Self::NONE
+    }
+
+    pub fn is_subset(self, other: Self) -> bool {
+        self.values.is_subset(other.values) && self.program.is_subset(other.program)
+    }
+
+    /// Those that `other` does not have.
+    pub fn without(self, other: Self) -> Self {
+        let values = self
+            .values
+            .iter()
+            .filter(|&one| !other.values.contains(one))
+            .fold(HypothesisSet::EMPTY, HypothesisSet::with);
+        let program = self
+            .program
+            .iter()
+            .filter(|&one| !other.program.contains(one))
+            .fold(ProgramSet::EMPTY, |set, one| set.union(ProgramSet::of(one)));
+        Self { values, program }
+    }
+
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        self.values
+            .iter()
+            .map(Hypothesis::as_str)
+            .chain(self.program.iter().map(Supposition::as_str))
+    }
+
+    /// The one with this name.
+    pub fn named(name: &str) -> Option<Self> {
+        let value = Hypothesis::ALL
+            .into_iter()
+            .find(|one| one.as_str() == name)
+            .map(|one| Self {
+                values: HypothesisSet::of(one),
+                ..Self::NONE
+            });
+        value.or_else(|| {
+            Supposition::ALL
+                .into_iter()
+                .find(|one| one.as_str() == name)
+                .map(|one| Self::program(ProgramSet::of(one)))
+        })
+    }
+}
+
+/// What an answer lacks to be a better one, besides the suppositions that the
+/// caller refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Missing {
+    /// The class or the interface of the object.
+    ObjectType,
+    /// The class whose reference the register holds.
+    ClassValue,
+    /// Which instructions give the register its value.
+    BaseDefinition,
+    /// What the memory that the call reads holds, which is no table of a class.
+    PointerValue,
+    /// An exact flow of the function that reaches the call.
+    ExactFlow,
+    /// Code in the slot. The table of the class ends before it, or the file
+    /// does not have what it holds.
+    Slot,
+    /// Where the table of the class ends, which may be before the slot.
+    TableEnd,
+    /// A relocation of the slot, whose address may not be the one of the method
+    /// where the image is loaded.
+    SlotRelocation,
+    /// The quota that ran out.
+    Budget,
+}
+
+impl Missing {
+    const ALL: [Missing; 9] = [
+        Missing::ObjectType,
+        Missing::ClassValue,
+        Missing::BaseDefinition,
+        Missing::PointerValue,
+        Missing::ExactFlow,
+        Missing::Slot,
+        Missing::TableEnd,
+        Missing::SlotRelocation,
+        Missing::Budget,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Missing::ObjectType => "object-type",
+            Missing::ClassValue => "class-value",
+            Missing::BaseDefinition => "base-definition",
+            Missing::PointerValue => "pointer-value",
+            Missing::ExactFlow => "exact-flow",
+            Missing::Slot => "slot",
+            Missing::TableEnd => "table-end",
+            Missing::SlotRelocation => "slot-relocation",
+            Missing::Budget => "budget",
+        }
+    }
+}
+
+/// Everything that an answer lacks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Lacks {
+    refused: Assumptions,
+    others: u16,
+}
+
+impl Lacks {
+    fn with(self, one: Missing) -> Self {
+        Self {
+            others: self.others | 1 << one as u16,
+            ..self
+        }
+    }
+
+    fn refusing(self, refused: Assumptions) -> Self {
+        Self {
+            refused: self.refused.union(refused),
+            ..self
+        }
+    }
+
+    fn names(self) -> impl Iterator<Item = &'static str> {
+        let others = Missing::ALL
+            .into_iter()
+            .filter(move |&one| self.others & 1 << one as u16 != 0)
+            .map(Missing::as_str);
+        self.refused.names().chain(others)
+    }
+}
+
+/// What a run answered.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VcallReport {
+    /// Distinct sites, and those that a quota left incomplete.
+    pub distinct: u64,
+    /// Functions whose flow was asked, one asked twice counted twice.
+    pub functions: u64,
+    pub incomplete: u64,
+    /// The one with the lowest address of those, not the first that stopped,
+    /// and its quota.
+    pub stopped_at: Option<(Va, Exhaustion)>,
+    /// How many of those each quota left.
+    pub stops: Vec<(Exhaustion, u64)>,
+}
+
+#[derive(Debug)]
+pub enum VcallError {
+    Analysis(AnalysisError),
+    Io(io::Error),
+}
+
+impl From<AnalysisError> for VcallError {
+    fn from(error: AnalysisError) -> Self {
+        Self::Analysis(error)
+    }
+}
+
+impl From<Error> for VcallError {
+    fn from(error: Error) -> Self {
+        Self::Analysis(AnalysisError::Index(error))
+    }
+}
+
+impl From<io::Error> for VcallError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl std::fmt::Display for VcallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Analysis(error) => error.fmt(f),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for VcallError {}
+
+/// The quota behind `error`, or the error when it is another one.
+fn quota(error: Error) -> Result<Exhaustion, Error> {
+    parent_exhaustion(&error).ok_or(error)
+}
+
+fn analysis_quota(error: AnalysisError) -> Result<Exhaustion, AnalysisError> {
+    match error {
+        AnalysisError::Index(error) => Ok(quota(error)?),
+        AnalysisError::Flow(_) => Err(error),
+    }
+}
+
+/// What `result` has, or `None` when a quota refused it, which `stop` then
+/// has unless one was there before.
+fn unless_spent<T>(
+    stop: &mut Option<Exhaustion>,
+    result: Result<T, Error>,
+) -> Result<Option<T>, Error> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(error) => {
+            stop.get_or_insert(quota(error)?);
+            Ok(None)
+        }
+    }
+}
+
+/// The sites asked, in the ways that the answers need them.
+struct Asked {
+    /// Each one once, in ascending order.
+    distinct: Vec<Va>,
+    /// The position there of each one, in the order that they were asked.
+    places: Vec<usize>,
+    /// The same positions in ascending order.
+    ascending: Vec<usize>,
+}
+
+impl Asked {
+    fn of(sites: &[Va], budget: &mut Budget) -> Result<Self, Error> {
+        // One sort, a pass to drop the repeated ones, a search for each site
+        // and another sort of their places.
+        budget.sort(sites.len())?;
+        budget.sort(sites.len())?;
+        budget.sort(sites.len())?;
+        let mut distinct: Vec<Va> = Vec::new();
+        budget.allocate(&mut distinct, sites.len())?;
+        distinct.extend_from_slice(sites);
+        distinct.sort_unstable();
+        distinct.dedup();
+        let mut places: Vec<usize> = Vec::new();
+        budget.allocate(&mut places, sites.len())?;
+        places.extend(
+            sites
+                .iter()
+                .filter_map(|site| distinct.binary_search(site).ok()),
+        );
+        let mut ascending: Vec<usize> = Vec::new();
+        budget.allocate(&mut ascending, sites.len())?;
+        ascending.extend_from_slice(&places);
+        ascending.sort_unstable();
+        Ok(Self {
+            distinct,
+            places,
+            ascending,
+        })
+    }
+}
+
+/// What is said of one call, from its flow and from the tables.
+struct Answer<'t> {
+    level: Level,
+    assumed: Assumptions,
+    lacks: Lacks,
+    lists: Vec<&'t List>,
+    stopped: Option<Exhaustion>,
+}
+
+impl<'t> Answer<'t> {
+    /// Why the lists may lack methods.
+    fn open(&self) -> OpenSet {
+        let causes = self.lists.iter().map(|list| list.open);
+        causes.fold(OpenSet::CLOSED, OpenSet::union)
+    }
+
+    fn lacking(&self) -> usize {
+        self.lists.iter().map(|list| list.lacking).sum()
+    }
+
+    fn of(traced: &'t Trace, lists: &'t Lists<'_, '_>, at: usize, facts: &'t Facts) -> Self {
+        let mut answer = Answer {
+            level: Level::Unknown,
+            assumed: facts.assumed,
+            lacks: facts.lacks,
+            lists: Vec::new(),
+            stopped: None,
+        };
+        match lists.of(traced, at, facts) {
+            Ok(found) => answer.lists.extend(found),
+            Err(stop) => {
+                answer.level = Level::Incomplete;
+                answer.lacks = answer.lacks.with(Missing::Budget);
+                answer.stopped = Some(stop);
+                return answer;
+            }
+        }
+        for list in &answer.lists {
+            answer.assumed = answer.assumed.union(Assumptions::program(list.program));
+            answer.lacks = answer.lacks.refusing(Assumptions::program(list.refused));
+        }
+        answer.level = match facts.form {
+            Form::Object | Form::ClassReference => Level::Candidate,
+            Form::ClassTable => {
+                let empty = |list: &&&List| lists.rows(list).is_empty();
+                let without = answer.lists.iter().filter(empty).count();
+                if without > 0 {
+                    answer.lacks = answer.lacks.with(Missing::Slot);
+                } else if !answer.lists.iter().all(|list| list.open.is_closed()) {
+                    answer.lacks = answer.lacks.with(Missing::TableEnd);
+                }
+                // Each known class has a list. One without rows has no slot to check.
+                let known = traced.alternatives(facts).iter().zip(&answer.lists);
+                if known
+                    .filter(|(one, _)| !one.slot_follows)
+                    .any(|(_, list)| !lists.rows(list).is_empty())
+                {
+                    answer.lacks = answer.lacks.with(Missing::SlotRelocation);
+                }
+                match answer.lacks == Lacks::default() {
+                    _ if without == answer.lists.len() => Level::Unknown,
+                    false => Level::Candidate,
+                    true if answer.assumed.is_empty() => Level::Proven,
+                    true => Level::Conditional,
+                }
+            }
+            Form::MethodPointer | Form::Pointer | Form::Mixed | Form::Unknown => Level::Unknown,
+        };
+        answer
+    }
+}
+
+/// Writes the answer for each of `sites`, calls of the first of `views`, in
+/// their order. The classes of every view count.
+pub fn run_vcall<W: Write>(
+    out: &mut W,
+    views: &[&PeView<'_>],
+    sites: &[Va],
+    options: &VcallOptions,
+    budget: &mut Budget,
+) -> Result<VcallReport, VcallError> {
+    solve(
+        views,
+        sites,
+        options,
+        budget,
+        |report, traced, lists, places| {
+            write::write(out, traced, lists, places, options.json)?;
+            Ok(report)
+        },
+    )
+}
+
+/// Traces the calls and reads the tables, and gives `then` what
+/// [`Answer::of`] needs, with the position of the answer of each site asked.
+fn solve<T>(
+    views: &[&PeView<'_>],
+    sites: &[Va],
+    options: &VcallOptions,
+    budget: &mut Budget,
+    then: impl FnOnce(VcallReport, &Trace, &Lists<'_, '_>, &[usize]) -> Result<T, VcallError>,
+) -> Result<T, VcallError> {
+    let Some(&image) = views.first() else {
+        return Err(Error::Malformed("no image").into());
+    };
+    // A quota that ends before any answer leaves every site incomplete. What
+    // it takes to say so has a budget of its own, of a size that the sites
+    // bound.
+    let mut stop = None;
+    let mut own = Budget::default();
+    let asked = match unless_spent(&mut stop, Asked::of(sites, budget))? {
+        Some(asked) => asked,
+        None => Asked::of(sites, &mut own)?,
+    };
+    let none = ImageSet::build(&[], &mut own)?;
+    let set = match stop {
+        None => unless_spent(&mut stop, ImageSet::build(views, budget))?,
+        Some(_) => None,
+    };
+    let classes = match &set {
+        Some(set) => unless_spent(&mut stop, ClassWorld::build(set, budget))?,
+        None => None,
+    };
+    let classes = match classes {
+        Some(classes) => classes,
+        None => ClassWorld::build(&none, &mut own)?,
+    };
+    let mut analysis = match options.session_limits {
+        Some(limits) => Analysis::with_session_limits(image, budget, limits),
+        None => Analysis::new(image, budget),
+    };
+    let traced = trace::trace(&mut analysis, &classes, &asked.distinct, options, stop)?;
+    let lists = lists::read(
+        &classes,
+        &traced,
+        &asked.ascending,
+        options.accepted,
+        analysis.budget(),
+    )?;
+    drop(analysis);
+    let mut report = VcallReport {
+        distinct: asked.distinct.len() as u64,
+        functions: traced.functions,
+        ..VcallReport::default()
+    };
+    for (at, (site, one)) in traced.sites.iter().enumerate() {
+        let Some(facts) = &one.facts else {
+            continue;
+        };
+        if let Some(cause) = Answer::of(&traced, &lists, at, facts).stopped {
+            report.incomplete += 1;
+            report.stopped_at.get_or_insert((*site, cause));
+            match report.stops.iter_mut().find(|(other, _)| *other == cause) {
+                Some((_, sites)) => *sites += 1,
+                None => report.stops.push((cause, 1)),
+            }
+        }
+    }
+    then(report, &traced, &lists, &asked.places)
+}

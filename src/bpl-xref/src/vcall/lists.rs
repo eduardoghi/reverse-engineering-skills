@@ -1,0 +1,532 @@
+//! What the tables of the images have at the offset of each call.
+//!
+//! A list depends only on what is known of the table and on the offset, so the
+//! calls that agree on both share one. The lists are read in the order of
+//! those two, whatever the order of the calls.
+
+use std::ops::Range;
+
+use super::trace::{Facts, Form, Trace};
+use super::{Assumptions, quota, write};
+use crate::cfg::search_work;
+use crate::classes::{ClassId, ClassWorld, OpenCause, OpenSet};
+use crate::dataflow::DEFINITIONS;
+use crate::images::{ImageTables, ImageVa, ModuleLink};
+use crate::interfaces::InterfaceWorld;
+use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
+use crate::rtti::section_work;
+use crate::slots::{Bound, Path, Receiver, SlotReader, SlotTarget};
+use crate::symbols::{ExportTarget, ImportTarget};
+use crate::{Budget, ClassEntry, Error, Rva, Va};
+
+/// The routine of the RTL that the slot of an abstract method leads to.
+const ABSTRACT_ERROR: &[u8] = b"@System@@AbstractError$qqrv";
+/// Rows that a call of known VMTs may have, one for each.
+const KNOWN_ROWS: usize = DEFINITIONS;
+
+/// The tables that a call may read.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Tables {
+    /// The VMT of any class or the method table of any interface.
+    Any,
+    /// The VMT of any class.
+    AnyVmt,
+    Vmt(ClassId),
+}
+
+impl Tables {
+    fn receivers(self) -> [Option<Receiver<'static>>; 2] {
+        match self {
+            Tables::Any => [Some(Receiver::AnyClass), Some(Receiver::AnyInterface)],
+            Tables::AnyVmt => [Some(Receiver::AnyClass), None],
+            Tables::Vmt(class) => [Some(Receiver::Exactly(class)), None],
+        }
+    }
+}
+
+/// A table and what its slot leads to.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Row<'s, 'a> {
+    pub target: SlotTarget,
+    /// Where the VMT of the class is.
+    pub vmt: ImageVa,
+    pub class: &'s [u8],
+    /// The name that the image of the code exports it by.
+    pub name: Option<&'a [u8]>,
+    /// The import that the code only jumps through.
+    pub import: Option<(&'a [u8], ImportTarget<'a>)>,
+}
+
+impl Row<'_, '_> {
+    /// Whether a name says that this is what the RTL puts in the slot of an
+    /// abstract method, which raises an error.
+    pub fn is_abstract(&self) -> bool {
+        self.name == Some(ABSTRACT_ERROR)
+            || matches!(self.import, Some((_, ImportTarget::Name { name, .. }))
+                if name == ABSTRACT_ERROR)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct List {
+    tables: Tables,
+    offset: i32,
+    rows: Range<usize>,
+    pub open: OpenSet,
+    /// What some of the rows suppose.
+    pub program: ProgramSet,
+    /// What the rows left out suppose, which the caller refused.
+    pub refused: ProgramSet,
+    /// Tables that end before the slot or start after it.
+    pub lacking: usize,
+}
+
+pub(super) struct Lists<'s, 'a> {
+    world: &'s ClassWorld<'s, 'a>,
+    lists: Vec<List>,
+    rows: Vec<Row<'s, 'a>>,
+    /// The quota that left the rest unread.
+    stop: Option<Exhaustion>,
+    /// The first site whose own text is not paid for. It starts at the first
+    /// of all and goes on only as each one is paid for, so a quota that ends
+    /// before that leaves every site unpaid.
+    unwritten: usize,
+    /// The name that each image gives itself, of the images that the quota
+    /// got to.
+    modules: Vec<Option<&'a [u8]>>,
+    /// Modules that the images import Delphi code from and that were not
+    /// given, by name.
+    pub missing: Vec<&'a [u8]>,
+    /// The bytes paid for.
+    #[cfg(test)]
+    pub paid: u64,
+}
+
+impl<'s, 'a> Lists<'s, 'a> {
+    pub fn class(&self, class: ClassId) -> &'s ClassEntry {
+        self.world.entry(class)
+    }
+
+    /// The rows of all the lists.
+    #[cfg(test)]
+    pub fn written(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The images whose names the quota got to.
+    #[cfg(test)]
+    pub fn named_modules(&self) -> usize {
+        self.modules.len()
+    }
+
+    pub fn rows(&self, list: &List) -> &[Row<'s, 'a>] {
+        &self.rows[list.rows.clone()]
+    }
+
+    /// The name that the image at `image` gives itself, if it gives one and the
+    /// quota got to it.
+    pub fn module(&self, image: usize) -> Option<&'a [u8]> {
+        module(&self.modules, image)
+    }
+
+    /// Whether the text of the site at `at` is not paid for, so that only a
+    /// line that says it may be written.
+    pub fn is_unpaid(&self, at: usize) -> bool {
+        at >= self.unwritten
+    }
+
+    /// The lists of the site at `at`, which `facts` describes, or the quota
+    /// that left it without them.
+    pub fn of<'t>(
+        &'t self,
+        traced: &'t Trace,
+        at: usize,
+        facts: &'t Facts,
+    ) -> Result<impl Iterator<Item = &'t List> + Clone, Exhaustion> {
+        if let Some(stop) = facts.stopped {
+            return Err(stop);
+        }
+        let find = move |(tables, offset)| {
+            let key = |list: &List| (list.tables, list.offset);
+            let at = self.lists.binary_search_by_key(&(tables, offset), key);
+            at.ok().and_then(|at| self.lists.get(at))
+        };
+        match self.stop {
+            Some(stop)
+                if self.is_unpaid(at) || keys(traced, facts).any(|key| find(key).is_none()) =>
+            {
+                Err(stop)
+            }
+            _ => Ok(keys(traced, facts).filter_map(find)),
+        }
+    }
+}
+
+fn module<'a>(modules: &[Option<&'a [u8]>], image: usize) -> Option<&'a [u8]> {
+    modules.get(image).copied().flatten()
+}
+
+/// The lists that `facts` needs. All the alternatives of a call that reads a
+/// table have one form, so one of them says which tables, but each known VMT
+/// has a list of its own.
+fn keys<'t>(
+    traced: &'t Trace,
+    facts: &'t Facts,
+) -> impl Iterator<Item = (Tables, i32)> + Clone + 't {
+    let any = match facts.form {
+        Form::Object => Some(Tables::Any),
+        Form::ClassReference => Some(Tables::AnyVmt),
+        _ => None,
+    };
+    let known = traced.alternatives(facts).iter();
+    any.into_iter()
+        .chain(known.filter_map(|one| one.class.map(Tables::Vmt)))
+        .map(|tables| (tables, facts.offset))
+}
+
+/// Reads the lists that the sites of `traced` need. `sites` has the position
+/// there of every site asked, repeated as they were and in ascending order.
+/// Once a quota runs out, what is left has it as its end.
+pub(super) fn read<'s, 'a>(
+    world: &'s ClassWorld<'s, 'a>,
+    traced: &Trace,
+    sites: &[usize],
+    accepted: Assumptions,
+    budget: &mut Budget,
+) -> Result<Lists<'s, 'a>, Error> {
+    let mut lists = Lists {
+        world,
+        lists: Vec::new(),
+        rows: Vec::new(),
+        stop: None,
+        unwritten: 0,
+        modules: Vec::new(),
+        missing: Vec::new(),
+        #[cfg(test)]
+        paid: 0,
+    };
+    if let Err(error) = lists.fill(world, traced, sites, accepted, budget) {
+        lists.stop = Some(quota(error)?);
+    }
+    Ok(lists)
+}
+
+impl<'s, 'a> Lists<'s, 'a> {
+    /// Pays for writing `bytes` as many times as `copies`.
+    fn pay(&mut self, bytes: u64, copies: usize, budget: &mut Budget) -> Result<(), Error> {
+        let bytes = bytes.saturating_mul(copies as u64);
+        budget.work(bytes)?;
+        #[cfg(test)]
+        {
+            self.paid += bytes;
+        }
+        Ok(())
+    }
+
+    /// Pays for all that is written of each site but its rows, by the byte and
+    /// as many times as the site was asked. All the copies have one answer, so
+    /// that no output has two for one site.
+    fn pay_for_texts(
+        &mut self,
+        traced: &Trace,
+        sites: &[usize],
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        let modules = write::module_bytes(self, budget)?;
+        for copies in sites.chunk_by(|one, next| one == next) {
+            let at = copies[0];
+            // Measured as it is written once paid for.
+            self.unwritten = at + 1;
+            let paid = write::site_bytes(traced, self, at, budget).and_then(|own| {
+                let facts = traced.sites[at].1.facts.as_ref();
+                let lists = facts.is_some_and(|facts| facts.form.reads_table());
+                let bytes = own + if lists { modules } else { 0 };
+                self.pay(bytes, copies.len(), budget)
+            });
+            if let Err(error) = paid {
+                self.unwritten = at;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn fill(
+        &mut self,
+        world: &'s ClassWorld<'s, 'a>,
+        traced: &Trace,
+        sites: &[usize],
+        accepted: Assumptions,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        self.name_modules(world, budget)?;
+        budget.reserve(write::sorting_memory(KNOWN_ROWS))?;
+        self.pay_for_texts(traced, sites, budget)?;
+        // Each site may look for as many lists as it has alternatives, twice.
+        // A list has one entry for each time that its rows are written.
+        let mut wanted: Vec<(Tables, i32)> = Vec::new();
+        for &at in sites {
+            let facts = traced.sites[at].1.facts.iter();
+            for key in facts.flat_map(|facts| keys(traced, facts)) {
+                budget.work(1)?;
+                budget.push(&mut wanted, key)?;
+            }
+        }
+        budget.sort(wanted.len())?;
+        let looks = 4 * wanted.len() as u64;
+        budget.work(looks * search_work(wanted.len()))?;
+        wanted.sort_unstable();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let distinct = wanted.chunk_by(|one, next| one == next).count();
+        budget.allocate(&mut self.lists, distinct)?;
+        let interfaces = match wanted[0].0 {
+            Tables::Any => InterfaceWorld::build(world, budget)?,
+            _ => InterfaceWorld::default(),
+        };
+        let mut reader = SlotReader::new(world, &interfaces, budget)?;
+        let mut names = Names::build(world, budget)?;
+        let mut widest = KNOWN_ROWS;
+        for wanted in wanted.chunk_by(|one, next| one == next) {
+            let (tables, offset) = wanted[0];
+            let start = self.rows.len();
+            let mut list = List {
+                tables,
+                offset,
+                rows: start..start,
+                open: OpenSet::CLOSED,
+                program: ProgramSet::EMPTY,
+                refused: ProgramSet::EMPTY,
+                lacking: 0,
+            };
+            if tables == Tables::AnyVmt {
+                // The register may hold the table of an interface all the same.
+                list.open = list.open.with(OpenCause::InterfaceTables);
+            }
+            for receiver in tables.receivers().into_iter().flatten() {
+                let answer = reader.targets(receiver, offset, budget)?;
+                match answer.bound {
+                    Bound::Closed => {}
+                    Bound::Open(causes) => list.open = list.open.union(causes),
+                    Bound::Refused(cause) => {
+                        self.rows.truncate(start);
+                        self.stop = Some(cause);
+                        return Ok(());
+                    }
+                }
+                list.lacking += answer.lacking;
+                for &target in answer.targets {
+                    let program = supposed(world, &target);
+                    if program.is_subset(accepted.program) {
+                        list.program = list.program.union(program);
+                    } else {
+                        list.refused = list.refused.union(program);
+                        continue;
+                    }
+                    let row = names.row(world, target, budget)?;
+                    budget.push(&mut self.rows, row)?;
+                }
+            }
+            self.put_in_order(start, budget)?;
+            list.rows.end = self.rows.len();
+            // The text sorts the rows of one site at a time.
+            let rows = &self.rows[start..];
+            if let Some(more) = rows.len().checked_sub(widest) {
+                budget.reserve(write::sorting_memory(more))?;
+                widest = rows.len();
+            }
+            // Paid before the list is ready, so that every row has its price
+            // whatever ends the reading of the next ones.
+            let bytes = write::list_bytes(self, rows, budget)?;
+            self.pay(bytes, wanted.len(), budget)?;
+            self.lists.push(list);
+        }
+        Ok(())
+    }
+
+    /// Orders the rows from `start` on as the Python reference does, by
+    /// address, module, class and table, and drops the repeated ones.
+    fn put_in_order(&mut self, start: usize, budget: &mut Budget) -> Result<(), Error> {
+        let modules = &self.modules;
+        let rows = &mut self.rows[start..];
+        // Only the rows with the same code get to compare the names of their
+        // modules, of at most 4,095 bytes, and of their classes, of at most
+        // 255.
+        budget.sort(rows.len())?;
+        budget.sort(rows.len())?;
+        rows.sort_unstable_by(|a, b| {
+            let key = |row: &Row<'s, 'a>| {
+                (
+                    row.target.code,
+                    module(modules, row.vmt.image),
+                    row.class,
+                    path_order(row.target.path),
+                    row.vmt,
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        let mut kept = start;
+        for at in start..self.rows.len() {
+            let row = self.rows[at];
+            let same = kept > start && {
+                let last = &self.rows[kept - 1];
+                last.target.code == row.target.code
+                    && last.vmt == row.vmt
+                    && path_order(last.target.path) == path_order(row.target.path)
+            };
+            if same {
+                self.rows[kept - 1].target.bounded &= row.target.bounded;
+            } else {
+                self.rows[kept] = row;
+                kept += 1;
+            }
+        }
+        self.rows.truncate(kept);
+        Ok(())
+    }
+
+    fn name_modules(
+        &mut self,
+        world: &'s ClassWorld<'s, 'a>,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        let images = world.set().images();
+        budget.allocate(&mut self.modules, images.len())?;
+        for tables in images {
+            self.modules.push(tables.exports().module);
+            let modules = tables.imports().modules().len();
+            let mut delphi: Vec<bool> = Vec::new();
+            budget.allocate(&mut delphi, modules)?;
+            delphi.resize(modules, false);
+            budget.work(tables.imports().slot_records() as u64 + modules as u64)?;
+            for (_, import) in tables.imports().entries() {
+                // The mangled names of Delphi and C++Builder start so.
+                if matches!(import.target, ImportTarget::Name { name, .. } if name.starts_with(b"@"))
+                {
+                    delphi[import.module_index()] = true;
+                }
+            }
+            for ((name, link), delphi) in tables.modules().zip(delphi) {
+                if delphi && link == ModuleLink::Missing {
+                    budget.push(&mut self.missing, name)?;
+                }
+            }
+        }
+        budget.sort(self.missing.len())?;
+        self.missing.sort_unstable_by(|a, b| {
+            let lower = |name: &&'a [u8]| name.iter().map(u8::to_ascii_lowercase);
+            lower(a).cmp(lower(b))
+        });
+        self.missing.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        Ok(())
+    }
+}
+
+/// Where a path comes among those that lead to one address from one class.
+/// The entry of the interface is not shown, so it does not tell rows apart.
+fn path_order(path: Path) -> (u8, Option<(ClassId, i32)>) {
+    match path {
+        Path::Vmt => (0, None),
+        Path::Interface { .. } => (1, None),
+        Path::Virtual { of, slot, .. } => (2, Some((of, slot))),
+        Path::Unadjusted { .. } => (3, None),
+        Path::Stub { .. } => (4, None),
+    }
+}
+
+/// What a row supposes. Only one of a class below the one with the interface
+/// needs the line between the two.
+fn supposed(world: &ClassWorld<'_, '_>, target: &SlotTarget) -> ProgramSet {
+    match target.path {
+        Path::Virtual { of, .. } => world
+            .descends(target.class, of)
+            .map_or(ProgramSet::EMPTY, |line| line.program),
+        _ => ProgramSet::EMPTY,
+    }
+}
+
+/// The names that the images give to code.
+struct Names {
+    /// For each image, the exported addresses in order, each with the
+    /// position of its first name.
+    exports: Vec<Vec<(Rva, u32)>>,
+}
+
+impl Names {
+    fn build(world: &ClassWorld<'_, '_>, budget: &mut Budget) -> Result<Self, Error> {
+        let images = world.set().images();
+        let mut exports = Vec::new();
+        budget.allocate(&mut exports, images.len())?;
+        for tables in images {
+            let table = tables.exports();
+            let names = table.names();
+            let mut held: Vec<(Rva, u32)> = Vec::new();
+            budget.allocate(&mut held, names.len())?;
+            budget.work(names.len() as u64 * (1 + search_work(table.slot_count())))?;
+            budget.sort(names.len())?;
+            for (at, name) in names.iter().enumerate() {
+                if let Some(ExportTarget::Address(rva)) = table.by_ordinal(name.ordinal) {
+                    held.push((rva, at as u32));
+                }
+            }
+            held.sort_unstable();
+            held.dedup_by_key(|&mut (rva, _)| rva);
+            exports.push(held);
+        }
+        Ok(Self { exports })
+    }
+
+    fn row<'s, 'a>(
+        &mut self,
+        world: &ClassWorld<'s, 'a>,
+        target: SlotTarget,
+        budget: &mut Budget,
+    ) -> Result<Row<'s, 'a>, Error> {
+        let vmt = world.vmt(target.class);
+        let tables = &world.set().images()[vmt.image];
+        let held = &self.exports[vmt.image];
+        budget.work(search_work(held.len()) + 1)?;
+        let name = tables.view().va_to_rva(target.code).and_then(|rva| {
+            let at = held.binary_search_by_key(&rva, |&(rva, _)| rva).ok()?;
+            Some(tables.exports().names()[held[at].1 as usize].name)
+        });
+        Ok(Row {
+            target,
+            vmt,
+            class: &world.entry(target.class).name,
+            name,
+            import: jump(tables, target.code, budget)?,
+        })
+    }
+}
+
+/// The import that fills the cell of `jmp [cell]`, when the code at `code` is
+/// one, as the stubs that a package has for the functions of the others.
+fn jump<'a>(
+    tables: &ImageTables<'a>,
+    code: Va,
+    budget: &mut Budget,
+) -> Result<Option<(&'a [u8], ImportTarget<'a>)>, Error> {
+    let imports = tables.imports();
+    budget.work(section_work(tables.view()) + 4 * search_work(imports.slot_records()) + 1)?;
+    let raw = match tables
+        .view()
+        .va_to_rva(code)
+        .map(|rva| tables.view().read(rva, 6, budget))
+    {
+        Some(Ok(raw)) => raw,
+        Some(Err(error @ Error::Limit(_))) => return Err(error),
+        _ => return Ok(None),
+    };
+    let &[0xff, 0x25, a, b, c, d] = raw else {
+        return Ok(None);
+    };
+    let cell = Va(u64::from(u32::from_le_bytes([a, b, c, d])));
+    let slot = tables.view().va_to_rva(cell);
+    Ok(slot
+        .and_then(|slot| imports.by_slot(slot))
+        .map(|(module, import)| (module, import.target)))
+}

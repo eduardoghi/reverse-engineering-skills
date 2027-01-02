@@ -471,8 +471,8 @@ open when:
 `ClassIndex` takes only names of printable ASCII, one VMT layout for the whole image, and only the
 relocated addresses or, without relocations, the aligned dwords. `ClassWorld` looks again without
 these conditions at every byte that the file has for the headers and the sections, in a scan of its
-own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
-open.
+own. Of the commands only `vcall` runs it. `Descendants::complete_under` gives the list only when it
+is not open.
 
 A closed list still supposes two things of the images, which hold for the whole tool and which the
 answers do not repeat. A class named `TObject` without a parent is the root, and not a class that
@@ -487,7 +487,7 @@ first one below the known class has it as its parent.
 ## Slots of a VMT
 
 `SlotReader` lists the code that a call through a VMT can reach, that of an object or of a class
-reference. No command uses it yet. The caller says what it knows of the receiver and the offset
+reference, for `vcall`. The caller says what it knows of the receiver and the offset
 that the call reads. The receiver is an exact class, a class or one below it, the class of an import
 that the images do not have or one below that, or any class. The methods of `TObject` are at
 negative offsets, between `vmtParent` and the VMT.
@@ -691,7 +691,7 @@ can be a helper, the register is a candidate that lacks `not-a-helper`.
 ## Borland names and Delphi signatures
 
 `abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out
-its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
+its parameters for the Delphi 32-bit conventions. The call effects use it. It follows the grammar
 of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
 packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
 `%...%` templates) and, in later ones, templates in the arguments of others. A method pointer is
@@ -721,7 +721,7 @@ measured package uses them.
 ## Call effects
 
 `abi::EffectCache` gives the dataflow the effect of each call (`dataflow::CallEffects`), with
-the source of every field (`abi::EffectEvidence`). No command uses it yet. The sources are the
+the source of every field (`abi::EffectEvidence`). `vcall` uses it. The sources are the
 body of a local callee, the RTL table (`abi::rtl_table`), the decorated name and the register
 convention. Without a source the effect is the one of `ConservativeEffects`, which destroys
 EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
@@ -2128,6 +2128,67 @@ names `ljmp`) prints the `no jump at` line of the Python reference unless an
 exact flow starts an instruction there, since nothing else shows that its
 bytes are code.
 
+### vcall
+
+`vcall FILE ADDR... [--with FILE] [--without NAME] [--json]` says what the register of each
+`call dword [reg + offset]` holds and lists the methods that the tables of the files have at
+that offset (`vcall` module). The type of an object is not traced. A table loaded from an
+object may be of any class or interface of the files, so such a call has candidates and no
+target.
+
+- Each answer has one level. `proven` and `conditional` name the targets, the second under
+  the assumptions listed beside it. `candidate` lists what the call may reach, `unknown` has
+  no table to look at, or one of a known class that ends before the slot, and `incomplete` ran
+  out of a quota before the answer.
+- The class is known only when every instruction that gives the register its value is a `mov`
+  of the address of a VMT that the image relocates, or of any in an image whose headers say
+  that it has no relocations and that has no table. A table of relocations with a repeated entry,
+  two that overlap or one that is not of a whole dword proves no address of its image. When the
+  slot that the call reads does not follow the image too, the class is known and the target is
+  not, so the answer is a `candidate` and `missing` has `slot-relocation`.
+- The table of relocations is read as the file has it. An entry that changes the code, or another
+  entry of the table itself, is not recognized. No linker writes one.
+- A register that the call also hands over in EAX is taken for a class reference. Its list has
+  only VMTs, and `open` says `interface-tables` because the value may be the table of an
+  interface.
+- When the flow of the function does not state what the registers hold, the answer is
+  `unknown` and a step says why. That is so inside a class constructor, where `@ClassCreate`
+  links an exception frame that the flow of the constructor does not have.
+- The tables and the code are read as the files have them, so a program that writes over its
+  own, even in the function of the call, is not followed.
+- `--without NAME` refuses an assumption by the name that the answers give it, and `all`
+  refuses every one. What rests on it goes away and `missing` names it, so refusing only
+  lowers an answer. The only assumption about the files is `given-modules`, that a module
+  given with `--with` is the one that will be loaded.
+- An answer is about the executions that enter at the start of the function that it names and
+  reach the call. A call before it that may not return is said there (`returns`). When
+  another function may have the call too, the text says `reached from 0x..., not proven
+  exclusive (...)`, as `case` does, and the level stays. When two functions are known to have
+  it, the answer names none and is `unknown`.
+- The function counts as the only one against the starts before the call that the claim
+  examines (Claims), so a later function that jumps back into it is not seen.
+- The text has one line for each address of each module, with the first three classes that
+  have it. The JSON has every class. Its rows keep the five elements of the Python reference
+  and add the VMT and an object of marks (`import`, `abstract`). Only a call with targets has
+  rows in `targets`, and the others have theirs in `candidates`.
+- The sites are traced by lots of 8 functions, and a list is read once for all the calls that
+  need it, so an answer does not depend on the order or the repetition of the sites. The
+  functions with fewer bytes for each site asked go first, by the distance between the starts
+  around it, so a large function with few sites does not leave the others without an answer.
+- The first quota that stands for the rest of the session ends the questions. The sites left
+  are `incomplete`, never with a shorter list, and the exit status is 2. One quota serves all
+  the sites of a run, so ask for those left again in more runs with fewer sites in each. In a
+  large file 100 sites may not fit in one run.
+- What is written costs one unit of work for each byte, as many times as the site is asked and
+  the same in both formats. The answers for every call of a large package do not fit in one
+  run, so most of them are `incomplete`, and the sites have to be divided among more runs.
+- The claims read the basic block of a call again for every 128 sites asked in it, so a block
+  with more than a thousand of them may spend the quota of that reading before any site has an
+  answer. In the packages measured, the longest run of code between two known starts has 1,164
+  of them, and all get an answer when they are asked alone.
+- A site that is not such a call gets an error of its own, also after a quota ended, and the
+  status stays 0.
+
 ### Fingerprints
 
 `bpl-xref fingerprint FILE ADDR...` prints `v2:DIGEST  0xADDRESS[ NAME]` for
@@ -2208,7 +2269,7 @@ that its flow keeps, so every function is decoded once, by the hashing pass.
 
 `dataflow::analyse` computes, for one flow already built, the value of each
 register at the entry of every block, and `Solution::state_before` the
-values before one instruction. No command uses it yet. A value is a constant,
+values before one instruction. `vcall` uses it. A value is a constant,
 the entry value of a register plus a delta (for ESP, a frame address), an
 incoming stack argument plus a delta, some value that one load or one call
 gave (`Origin`, which says whether it may be a frame address), a set of two
@@ -2458,7 +2519,7 @@ frame position 8 and the stack position -4 before it, and with
 
 `Analysis::definitions` answers which instruction left the value of a register at a point of a
 function (`values::DefinitionQuery`), also where the value itself is unknown, such as one loaded
-through an address that may be in the frame. No command uses it yet. The answer
+through an address that may be in the frame. `vcall` reads those of its registers. The answer
 (`dataflow::Definitions`) is one definition that reaches the point through every path, two to
 four of them, or `Unknown`. A definition (`DefSite`) is an instruction and the register that it
 wrote, the entry of the function or the entry of a handler, which are apart even where the

@@ -38,7 +38,8 @@
 use std::fmt;
 
 use crate::cfg::{
-    CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, Flow, FlowCache, FlowOptions,
+    CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, Flow, FlowCache,
+    FlowOptions, search_work,
 };
 use crate::claim::{
     self, AddressClaim, ClaimQuery, FlowDoubt, Link, OperandClaim, OwnerClaim, SiteAxis, SiteLevel,
@@ -520,6 +521,30 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.tables.as_ref().unwrap(),
         )?;
         locator.symbols_at(va, self.funds.budget(), visit)
+    }
+
+    /// Whether the address in the dword at `at` stays right when the image is
+    /// loaded somewhere else, because a relocation has that dword or because
+    /// the headers say that the image cannot be. Any other one is only a
+    /// number, as is every one of an image whose table changes a dword twice
+    /// or in part. A quota may refuse the index of the relocations, which is that
+    /// of the flow session.
+    pub(crate) fn follows_image(&mut self, at: Va) -> Result<Result<bool, Exhaustion>, Error> {
+        let Some(rva) = self.image.va_to_rva(at) else {
+            return Ok(Ok(false));
+        };
+        self.ensure_session();
+        let Funds::Session { cfg, .. } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let relocations = match cfg.take_relocations(self.image) {
+            Ok(relocations) => relocations,
+            Err(stop) => return Ok(Err(Exhaustion::Cfg(stop.resource()))),
+        };
+        let paid = cfg.parent_mut().work(search_work(relocations.len()));
+        let follows = relocations.follows_image(rva.0);
+        cfg.return_relocations(relocations);
+        paid.map(|()| Ok(follows))
     }
 
     /// Name of a call or jump target, charged to the parent.

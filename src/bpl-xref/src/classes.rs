@@ -91,10 +91,13 @@ pub enum OpenCause {
     MethodTableMissing,
     /// The table with the interfaces of a class cannot be read.
     UnreadInterfaces,
+    /// The list has only VMTs, and what is asked about may be the table of an
+    /// interface.
+    InterfaceTables,
 }
 
 impl OpenCause {
-    pub const ALL: [OpenCause; 10] = [
+    pub const ALL: [OpenCause; 11] = [
         OpenCause::Exported,
         OpenCause::InvalidLine,
         OpenCause::UnseenClasses,
@@ -105,6 +108,7 @@ impl OpenCause {
         OpenCause::UnknownInterface,
         OpenCause::MethodTableMissing,
         OpenCause::UnreadInterfaces,
+        OpenCause::InterfaceTables,
     ];
 
     const fn bit(self) -> u16 {
@@ -123,6 +127,7 @@ impl OpenCause {
             OpenCause::UnknownInterface => "unknown-interface",
             OpenCause::MethodTableMissing => "method-table-missing",
             OpenCause::UnreadInterfaces => "unread-interfaces",
+            OpenCause::InterfaceTables => "interface-tables",
         }
     }
 }

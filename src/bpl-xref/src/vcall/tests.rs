@@ -1,0 +1,2136 @@
+//! The answers for the calls of small images, by the fields of an answer and
+//! not by how the text or the JSON shows them.
+
+use super::*;
+use crate::cfg::search_work;
+use crate::class_images::{Class, Interface, Package, Vmt, put32};
+use crate::dataflow::DEFINITIONS;
+use crate::symbols::Relocations;
+
+/// An answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Seen {
+    level: &'static str,
+    form: &'static str,
+    assumed: Vec<&'static str>,
+    missing: Vec<&'static str>,
+    reach: bool,
+    function: Option<Va>,
+    offset: i32,
+    /// The code and the VMT of each row, with the image.
+    rows: Vec<(usize, u64, u64)>,
+}
+
+type Answered = Result<Seen, String>;
+
+struct Run {
+    answers: Vec<Answered>,
+    report: VcallReport,
+}
+
+fn ask(files: &[&[u8]], sites: &[u32], options: &VcallOptions) -> Run {
+    let mut budget = Budget::default();
+    let images: Vec<_> = files
+        .iter()
+        .map(|file| PeView::parse(file, &mut budget).unwrap())
+        .collect();
+    let views: Vec<_> = images.iter().collect();
+    let sites: Vec<_> = sites.iter().map(|&site| Va(u64::from(site))).collect();
+    solve(
+        &views,
+        &sites,
+        options,
+        &mut budget,
+        |report, traced, lists, places| {
+            let see = |&at: &usize| {
+                let one = &traced.sites[at].1;
+                let Some(facts) = &one.facts else {
+                    return Err(traced.text(one.text).to_owned());
+                };
+                let answer = Answer::of(traced, lists, at, facts);
+                let rows = answer.lists.iter().flat_map(|list| lists.rows(list));
+                Ok(Seen {
+                    level: answer.level.as_str(),
+                    form: facts.form.as_str(),
+                    assumed: answer.assumed.names().collect(),
+                    missing: answer.lacks.names().collect(),
+                    reach: !facts.reach.is_empty(),
+                    function: facts.function.map(|function| function.start),
+                    offset: facts.offset,
+                    rows: rows
+                        .map(|row| (row.vmt.image, row.target.code.0, row.vmt.va.0))
+                        .collect(),
+                })
+            };
+            Ok(Run {
+                answers: places.iter().map(see).collect(),
+                report,
+            })
+        },
+    )
+    .unwrap()
+}
+
+fn one(files: &[&[u8]], site: u32, options: &VcallOptions) -> Seen {
+    ask(files, &[site], options).answers.remove(0).unwrap()
+}
+
+/// Everything but `names`.
+fn refusing(names: &[&str]) -> VcallOptions {
+    let refused = names.iter().fold(Assumptions::NONE, |set, name| {
+        set.union(Assumptions::named(name).unwrap())
+    });
+    VcallOptions {
+        accepted: Assumptions::ALL.without(refused),
+        ..VcallOptions::default()
+    }
+}
+
+/// `TBase` with two methods and `TLeaf` below it, which has its own second
+/// one, and functions after them.
+struct App {
+    package: Package,
+    methods: [u32; 3],
+    base: Vmt,
+    leaf: Vmt,
+}
+
+/// A piece of a function.
+#[derive(Clone, Copy)]
+enum Code<'c> {
+    Bytes(&'c [u8]),
+    /// The opcode of an instruction and the address after it.
+    Address(u8, u32),
+    /// A call to an address.
+    Call(u32),
+    /// The call that is asked.
+    Site(&'c [u8]),
+}
+use Code::{Address, Bytes, Call, Site};
+
+/// `call [ebx+4]` and `call [edx+4]`.
+const BY_EBX: Code<'static> = Site(&[0xff, 0x53, 4]);
+const BY_EDX: Code<'static> = Site(&[0xff, 0x52, 4]);
+/// `mov edx, [eax]`.
+const TABLE: Code<'static> = Bytes(&[0x8b, 0x10]);
+const RET: Code<'static> = Bytes(&[0xc3]);
+/// `call [ecx]`, of which nothing is known.
+const UNKNOWN_CALL: Code<'static> = Bytes(&[0xff, 0x11]);
+
+impl App {
+    fn new() -> Self {
+        let mut package = Package::new("app.bpl");
+        let methods = [(); 3].map(|()| package.method());
+        let base = package.class(Class {
+            name: b"TObject",
+            methods: &methods[..2],
+            ..Class::default()
+        });
+        let leaf = package.class(Class {
+            name: b"TLeaf",
+            parent: base.cell,
+            methods: &[methods[0], methods[2]],
+            ..Class::default()
+        });
+        package.class(Class {
+            name: b"TObject",
+            ..Class::default()
+        });
+        Self {
+            package,
+            methods,
+            base,
+            leaf,
+        }
+    }
+
+    /// Adds an exported function and returns its start and the last site.
+    fn function(&mut self, pieces: &[Code<'_>]) -> (u32, u32) {
+        let package = &mut self.package;
+        package.align();
+        let start = package.here();
+        let mut site = start;
+        for &piece in pieces {
+            match piece {
+                Bytes(bytes) => {
+                    package.put(bytes);
+                }
+                Address(opcode, va) => {
+                    package.put(&[opcode]);
+                    package.pointer(va);
+                }
+                Call(target) => {
+                    package.put(&[0xe8]);
+                    let after = package.here() + 4;
+                    package.dword(target.wrapping_sub(after));
+                }
+                Site(bytes) => site = package.put(bytes),
+            }
+        }
+        package.export(&format!("@App@F{start:x}$qqrv"), start);
+        (start, site)
+    }
+
+    fn row(&self, method: usize, class: Vmt) -> (usize, u64, u64) {
+        (0, self.methods[method].into(), class.vmt.into())
+    }
+}
+
+/// The table of a call that reads the second slot of any class.
+fn both(app: &App) -> Vec<(usize, u64, u64)> {
+    vec![app.row(1, app.base), app.row(2, app.leaf)]
+}
+
+#[test]
+fn the_form_of_a_call_says_what_its_answer_is() {
+    let mut app = App::new();
+    let (base, leaf) = (app.base.vmt, app.leaf.vmt);
+    let any = both(&app);
+    let of_base = vec![app.row(1, app.base)];
+    let of_leaf = vec![app.row(2, app.leaf)];
+    let none = Vec::new();
+    let cases: Vec<(&str, Vec<Code<'_>>, _, _, Vec<&str>, Vec<_>)> = vec![
+        (
+            "the VMT of a class",
+            vec![Address(0xba, leaf), BY_EDX, RET],
+            "class-table",
+            "proven",
+            vec![],
+            of_leaf.clone(),
+        ),
+        (
+            "one VMT or the other",
+            // test eax, eax; mov edx, base; je over the next one
+            vec![
+                Bytes(&[0x85, 0xc0]),
+                Address(0xba, base),
+                Bytes(&[0x74, 5]),
+                Address(0xba, leaf),
+                BY_EDX,
+                RET,
+            ],
+            "class-table",
+            "proven",
+            vec![],
+            [of_base.clone(), of_leaf.clone()].concat(),
+        ),
+        (
+            "two VMTs, one of them by two paths",
+            // test eax, eax; mov edx, leaf; je over the others; mov edx, base;
+            // je over the next one
+            vec![
+                Bytes(&[0x85, 0xc0]),
+                Address(0xba, leaf),
+                Bytes(&[0x74, 12]),
+                Address(0xba, base),
+                Bytes(&[0x74, 5]),
+                Address(0xba, leaf),
+                BY_EDX,
+                RET,
+            ],
+            "class-table",
+            "proven",
+            vec![],
+            [of_base, of_leaf.clone()].concat(),
+        ),
+        (
+            "one VMT by two paths",
+            // test eax, eax; mov edx, leaf; je over the next one
+            vec![
+                Bytes(&[0x85, 0xc0]),
+                Address(0xba, leaf),
+                Bytes(&[0x74, 5]),
+                Address(0xba, leaf),
+                BY_EDX,
+                RET,
+            ],
+            "class-table",
+            "proven",
+            vec![],
+            of_leaf.clone(),
+        ),
+        (
+            "a VMT from another register",
+            // mov ecx, leaf; mov edx, ecx
+            vec![Address(0xb9, leaf), Bytes(&[0x8b, 0xd1]), BY_EDX, RET],
+            "class-table",
+            "proven",
+            vec![],
+            of_leaf.clone(),
+        ),
+        (
+            "a VMT in eax",
+            vec![Address(0xb8, leaf), Site(&[0xff, 0x50, 4]), RET],
+            "class-table",
+            "proven",
+            vec![],
+            of_leaf.clone(),
+        ),
+        (
+            "a VMT or an argument",
+            // test eax, eax; je over the next one
+            vec![
+                Bytes(&[0x85, 0xc0, 0x74, 5]),
+                Address(0xba, leaf),
+                BY_EDX,
+                RET,
+            ],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "an address that is no VMT",
+            vec![Address(0xba, leaf + 4), BY_EDX, RET],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "a VMT without the slot",
+            vec![Address(0xba, leaf), Site(&[0xff, 0x52, 0x40]), RET],
+            "class-table",
+            "unknown",
+            vec!["slot"],
+            none.clone(),
+        ),
+        (
+            "the table of an object",
+            vec![TABLE, BY_EDX, RET],
+            "object",
+            "candidate",
+            vec!["object-type"],
+            any.clone(),
+        ),
+        (
+            "the table of an object, moved by xchg",
+            // mov ecx, [eax]; xchg ecx, edx
+            vec![Bytes(&[0x8b, 0x08, 0x87, 0xca]), BY_EDX, RET],
+            "object",
+            "candidate",
+            vec!["object-type"],
+            any.clone(),
+        ),
+        (
+            "the table of an object, by the stack",
+            // push [eax]; pop edx
+            vec![Bytes(&[0xff, 0x30, 0x5a]), BY_EDX, RET],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "the tables of two objects",
+            // mov edx, [eax]; test eax, eax; je over mov edx, [ecx]
+            vec![
+                TABLE,
+                Bytes(&[0x85, 0xc0, 0x74, 2, 0x8b, 0x11]),
+                BY_EDX,
+                RET,
+            ],
+            "object",
+            "candidate",
+            vec!["object-type"],
+            any.clone(),
+        ),
+        (
+            "an object or what edx had",
+            // test eax, eax; je over mov edx, [eax]
+            vec![Bytes(&[0x85, 0xc0, 0x74, 2]), TABLE, BY_EDX, RET],
+            "mixed",
+            "unknown",
+            vec!["base-definition"],
+            none.clone(),
+        ),
+        (
+            "a class reference",
+            vec![Site(&[0xff, 0x50, 4]), RET],
+            "class-reference",
+            "candidate",
+            vec!["class-value"],
+            any.clone(),
+        ),
+        (
+            "a class reference in another register",
+            // mov edx, eax
+            vec![Bytes(&[0x8b, 0xd0]), BY_EDX, RET],
+            "class-reference",
+            "candidate",
+            vec!["class-value"],
+            any.clone(),
+        ),
+        (
+            "an event",
+            // mov edx, eax; mov eax, [edx+8]
+            vec![Bytes(&[0x8b, 0xd0, 0x8b, 0x42, 8]), BY_EDX, RET],
+            "method-pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "the dword of another object",
+            // mov edx, eax; mov eax, [ecx+8]
+            vec![Bytes(&[0x8b, 0xd0, 0x8b, 0x41, 8]), BY_EDX, RET],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "a dword after the next one",
+            // mov edx, eax; mov eax, [edx+12]
+            vec![Bytes(&[0x8b, 0xd0, 0x8b, 0x42, 12]), BY_EDX, RET],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "the dword of one of two pointers",
+            // mov edx, eax; test ecx, ecx; je over mov edx, ecx; mov eax, [edx+8]
+            vec![
+                Bytes(&[0x8b, 0xd0, 0x85, 0xc9, 0x74, 2, 0x8b, 0xd1]),
+                Bytes(&[0x8b, 0x42, 8]),
+                BY_EDX,
+                RET,
+            ],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "a VMT kept at the top of the stack",
+            // push leaf; mov edx, [esp]; pop ecx
+            vec![
+                Address(0x68, leaf),
+                Bytes(&[0x8b, 0x14, 0x24, 0x59]),
+                BY_EDX,
+                RET,
+            ],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "a VMT kept below the top of the stack",
+            // push leaf; push eax; mov edx, [esp+4]; pop ecx; pop ecx
+            vec![
+                Address(0x68, leaf),
+                Bytes(&[0x50, 0x8b, 0x54, 0x24, 4, 0x59, 0x59]),
+                BY_EDX,
+                RET,
+            ],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "a field of an object",
+            // mov edx, [eax+4]
+            vec![Bytes(&[0x8b, 0x50, 4]), BY_EDX, RET],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none.clone(),
+        ),
+        (
+            "one of two class references",
+            // test ecx, ecx; je over mov eax, ecx
+            vec![
+                Bytes(&[0x85, 0xc9, 0x74, 2, 0x8b, 0xc1]),
+                Site(&[0xff, 0x50, 4]),
+                RET,
+            ],
+            "class-reference",
+            "candidate",
+            vec!["class-value"],
+            any.clone(),
+        ),
+        (
+            "a pointer that comes in ecx",
+            vec![Site(&[0xff, 0x51, 4]), RET],
+            "pointer",
+            "unknown",
+            vec!["pointer-value"],
+            none,
+        ),
+    ];
+    let sites: Vec<_> = cases
+        .iter()
+        .map(|(_, code, ..)| app.function(code))
+        .collect();
+    let file = app.package.build();
+    for ((what, _, form, level, missing, rows), (start, site)) in cases.into_iter().zip(sites) {
+        let seen = one(&[&file], site, &VcallOptions::default());
+        let offset = if missing == ["slot"] { 0x40 } else { 4 };
+        assert_eq!(
+            seen,
+            Seen {
+                level,
+                form,
+                assumed: vec![],
+                missing,
+                reach: false,
+                function: Some(Va(start.into())),
+                offset,
+                rows,
+            },
+            "{what}"
+        );
+    }
+}
+
+/// A site that is no call through a register stops only its own answer.
+#[test]
+fn a_site_without_a_call_has_an_error_and_the_others_their_answers() {
+    let mut app = App::new();
+    let (start, site) = app.function(&[Address(0xba, app.leaf.vmt), BY_EDX, RET]);
+    // The byte after an opcode of two bytes reads as a call too.
+    let (_, long) = app.function(&[Site(&[0x81, 0xc1, 0xff, 0x52, 4, 0]), RET]);
+    let file = app.package.build();
+    let sites = [start, long + 2, site, 0x10, app.leaf.vmt];
+    let answers = ask(&[&file], &sites, &VcallOptions::default()).answers;
+    let errors = [
+        "not an indirect call through a register: mov edx, ",
+        "no instruction starts here, it lies inside the instruction at ",
+        "",
+        "not in the code of the file",
+        "not in the code of the file",
+    ];
+    for (answer, error) in answers.iter().zip(errors) {
+        match answer {
+            Ok(seen) => assert_eq!((seen.level, error), ("proven", "")),
+            Err(text) => assert!(!error.is_empty() && text.starts_with(error), "{text}"),
+        }
+    }
+}
+
+/// What an answer supposes is listed, and refusing it takes the answer away
+/// and names it as missing.
+#[test]
+fn a_refused_assumption_lowers_the_answer_that_rests_on_it() {
+    let mut app = App::new();
+    let leaf = app.leaf.vmt;
+    // push ebp; mov ebp, esp; call [ecx]; mov esp, ebp; pop ebp
+    let body = [0x55, 0x8b, 0xec, 0xff, 0x11, 0x8b, 0xe5, 0x5d];
+    let (saves, _) = app.function(&[Bytes(&body), RET]);
+    let (push, pop) = (Bytes(&[0x53]), Bytes(&[0x5b]));
+    let guarded = |call| [push, Address(0xbb, leaf), call, BY_EBX, pop, RET];
+    let (_, by_convention) = app.function(&guarded(UNKNOWN_CALL));
+    let (_, by_body) = app.function(&guarded(Call(saves)));
+    let file = app.package.build();
+    let level = |site, options: &VcallOptions| one(&[&file], site, options);
+    for (site, name) in [
+        (by_convention, "abi-assumed"),
+        (by_body, "abi-body-under-abi"),
+    ] {
+        let all = level(site, &VcallOptions::default());
+        assert!(all.reach);
+        assert_eq!(all.assumed, [name]);
+        assert_eq!(all.missing, [""; 0]);
+        assert_eq!(all.form, "class-table");
+        let refused = level(site, &refusing(&[name]));
+        assert_eq!((refused.level, refused.form), ("unknown", "unknown"));
+        assert_eq!(refused.missing, [name]);
+        assert!(refused.assumed.is_empty() && refused.rows.is_empty());
+        let reach = level(site, &refusing(&["returns"]));
+        assert_eq!((reach.level, reach.missing), ("unknown", vec!["returns"]));
+        let others: Vec<_> = Assumptions::ALL
+            .names()
+            .filter(|&other| other != name && other != "returns")
+            .collect();
+        assert_eq!(level(site, &refusing(&others)), all);
+    }
+    // mov ebx, [eax], a load that the call may not have kept.
+    let load = Bytes(&[0x8b, 0x18]);
+    let mut app = App::new();
+    let (_, object) = app.function(&[push, load, UNKNOWN_CALL, BY_EBX, pop, RET]);
+    let (_, plain) = app.function(&[Address(0xba, app.leaf.vmt), BY_EDX, RET]);
+    let file = app.package.build();
+    let level = |site, options: &VcallOptions| one(&[&file], site, options);
+    let all = level(object, &VcallOptions::default());
+    assert_eq!((all.level, all.form), ("candidate", "object"));
+    assert_eq!(all.assumed, ["abi-assumed"]);
+    let refused = level(object, &refusing(&["abi-assumed"]));
+    assert_eq!((refused.level, refused.form), ("unknown", "unknown"));
+    assert_eq!(refused.missing, ["abi-assumed"]);
+
+    let names: Vec<_> = Assumptions::ALL.names().collect();
+    let all = level(plain, &VcallOptions::default());
+    assert_eq!(all.level, "proven");
+    assert_eq!(level(plain, &refusing(&names)), all);
+}
+
+/// Six functions, two of them with two calls.
+fn many() -> (Vec<u8>, Vec<u32>) {
+    let mut app = App::new();
+    let leaf = app.leaf.vmt;
+    let mut sites = Vec::new();
+    for at in 0..3 {
+        sites.push(app.function(&[TABLE, BY_EDX, RET]).1);
+        let (_, last) = app.function(&[
+            Bytes(&[0x53]),
+            Address(0xbb, leaf),
+            Bytes(&[0xff, 0x53, 0]),
+            BY_EBX,
+            Bytes(&[0x5b]),
+            RET,
+        ]);
+        sites.extend([last - 3, last]);
+        if at == 1 {
+            sites.push(last + 1);
+        }
+    }
+    (app.package.build(), sites)
+}
+
+#[test]
+fn an_answer_depends_on_no_other_site_and_on_no_lot() {
+    let (file, sites) = many();
+    let alone: Vec<_> = sites
+        .iter()
+        .map(|&site| ask(&[&file], &[site], &VcallOptions::default()).answers)
+        .collect();
+    let alone = alone.concat();
+    let backwards: Vec<_> = (0..sites.len()).rev().collect();
+    let repeated: Vec<_> = (0..sites.len()).flat_map(|at| [at, 0, at]).collect();
+    for lot in [1, 2, 8, 64] {
+        let options = VcallOptions {
+            lot,
+            ..VcallOptions::default()
+        };
+        for order in [&backwards, &repeated] {
+            let asked: Vec<_> = order.iter().map(|&at| sites[at]).collect();
+            let run = ask(&[&file], &asked, &options);
+            let expected: Vec<_> = order.iter().map(|&at| alone[at].clone()).collect();
+            assert_eq!(run.answers, expected);
+            assert_eq!(run.report.distinct, sites.len() as u64);
+            assert_eq!(run.report.functions, 6, "each function is asked once");
+        }
+    }
+}
+
+/// Whatever the quota, an answer is the whole one or says that it is not.
+#[test]
+fn a_quota_leaves_sites_incomplete_and_never_with_less() {
+    let (file, sites) = many();
+    let whole = ask(&[&file], &sites, &VcallOptions::default()).answers;
+    let mut counts = std::collections::BTreeSet::new();
+    for step in 0..400 {
+        let options = VcallOptions {
+            session_limits: Some(CfgLimits {
+                session_work: step * 50,
+                ..CfgLimits::default()
+            }),
+            ..VcallOptions::default()
+        };
+        let run = ask(&[&file], &sites, &options);
+        let mut left = 0;
+        for (answer, whole) in run.answers.iter().zip(&whole) {
+            match answer {
+                Ok(seen) if seen.level == "incomplete" => {
+                    left += 1;
+                    assert_eq!(seen.missing, ["budget"]);
+                    assert!(seen.rows.is_empty() && seen.assumed.is_empty());
+                }
+                _ => assert_eq!(answer, whole),
+            }
+        }
+        assert_eq!(run.report.incomplete, left);
+        assert_eq!(run.report.stopped_at.is_some(), left > 0);
+        counts.insert(left);
+    }
+    assert!(counts.contains(&0) && counts.len() > 3, "{counts:?}");
+}
+
+/// The text or the JSON of the answers for `sites`.
+fn written(file: &[u8], sites: &[u32], json: bool) -> String {
+    let mut budget = Budget::default();
+    let image = PeView::parse(file, &mut budget).unwrap();
+    let sites: Vec<_> = sites.iter().map(|&site| Va(u64::from(site))).collect();
+    let options = VcallOptions {
+        json,
+        ..VcallOptions::default()
+    };
+    let mut out = Vec::new();
+    run_vcall(&mut out, &[&image], &sites, &options, &mut budget).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// A function with a call through the VMT of a class, and before it and
+/// `between` others, one that sets another table and jumps to that call.
+struct Entered {
+    file: Vec<u8>,
+    other: u32,
+    start: u32,
+    site: u32,
+}
+
+fn entered(between: usize) -> Entered {
+    // The first layout only gives the address of the call.
+    let layout = |to: u32| {
+        let mut app = App::new();
+        app.package.align();
+        let after = app.package.here() + 10;
+        let [a, b, c, d] = to.wrapping_sub(after).to_le_bytes();
+        let jump = Bytes(&[0xe9, a, b, c, d]);
+        let (other, _) = app.function(&[Address(0xba, app.base.vmt), jump]);
+        for _ in 0..between {
+            app.function(&[RET]);
+        }
+        let (start, site) = app.function(&[Address(0xba, app.leaf.vmt), BY_EDX, RET]);
+        Entered {
+            file: app.package.build(),
+            other,
+            start,
+            site,
+        }
+    };
+    layout(layout(0).site)
+}
+
+/// The table of a function that jumps to the call of another one is not that
+/// of the other one, so neither answers when both are known to have it.
+#[test]
+fn a_call_that_two_functions_reach_has_no_owner() {
+    let Entered {
+        file,
+        other,
+        start,
+        site,
+    } = entered(0);
+    let seen = one(&[&file], site, &VcallOptions::default());
+    assert_eq!((seen.level, seen.form), ("unknown", "unknown"));
+    assert_eq!(
+        (seen.missing, seen.function),
+        (vec!["base-definition"], None)
+    );
+    assert!(seen.rows.is_empty());
+    let text = written(&file, &[site], false);
+    let owners = [start, other].map(|start| format!("0x{start:08x}"));
+    let either = [
+        format!("owners disagree ({} or {})", owners[0], owners[1]),
+        format!("owners disagree ({} or {})", owners[1], owners[0]),
+    ];
+    assert!(either.iter().any(|line| text.contains(line)), "{text}");
+    assert!(written(&file, &[site], true).contains("\"function\": null"));
+}
+
+/// The same with the other function out of the search. The level holds for the
+/// executions that enter at the function named, and the answer says that and
+/// why there may be others, in the text and in the JSON.
+#[test]
+fn a_function_not_proven_the_only_one_is_said_beside_the_level() {
+    let Entered {
+        file, start, site, ..
+    } = entered(crate::locate::MAX_CANDIDATES);
+    let seen = one(&[&file], site, &VcallOptions::default());
+    assert_eq!((seen.level, seen.missing), ("proven", vec![]));
+    let text = written(&file, &[site], false);
+    let level = format!("    evidence: proven for executions that enter at 0x{start:08x}\n");
+    assert!(text.contains(&level), "{text}");
+    let reached = format!(
+        "    reached from 0x{start:08x}, not proven exclusive (the search left out starts before "
+    );
+    assert!(text.contains(&reached), "{text}");
+    let json = written(&file, &[site], true);
+    let object = format!(
+        "\"function\": {{\"start\": \"0x{start:08x}\", \"exclusive\": false, \"reason\": \"the search left out starts before "
+    );
+    assert!(json.contains(&object), "{json}");
+
+    let mut app = App::new();
+    let (start, site) = app.function(&[Address(0xba, app.leaf.vmt), BY_EDX, RET]);
+    let file = app.package.build();
+    let text = written(&file, &[site], false);
+    let owner = format!(
+        "    evidence: proven for executions that enter at 0x{start:08x}\n    function 0x{start:08x}\n"
+    );
+    assert!(text.contains(&owner), "{text}");
+    let json = written(&file, &[site], true);
+    let object = format!(
+        "\"function\": {{\"start\": \"0x{start:08x}\", \"exclusive\": true, \"reason\": null}}"
+    );
+    assert!(json.contains(&object), "{json}");
+}
+
+/// The text has a line for each address with the first classes of the JSON.
+#[test]
+fn the_text_joins_the_classes_of_an_address() {
+    let mut app = App::new();
+    let method = app.methods[1];
+    let mut classes = Vec::new();
+    for name in ["TA", "TB", "TC", "TD"] {
+        let class = app.package.class(Class {
+            name: name.as_bytes(),
+            parent: app.base.cell,
+            methods: &[app.methods[0], method],
+            ..Class::default()
+        });
+        classes.push(format!("{name} at 0x{:08x} (VMT)", class.vmt));
+    }
+    let (_, site) = app.function(&[TABLE, BY_EDX, RET]);
+    let file = app.package.build();
+    let text = written(&file, &[site, site], false);
+    let lines = [
+        "    candidates at offset 0x4: 2 addresses, 6 classes, and the call may reach".to_owned(),
+        format!(
+            "      0x{method:08x} app.bpl, 5 classes: {} and 2 more\n",
+            classes[..3].join(", ")
+        ),
+        format!(
+            "      0x{:08x} app.bpl, 1 class: TLeaf at 0x{:08x} (VMT)\n",
+            app.methods[2], app.leaf.vmt
+        ),
+    ];
+    for line in &lines {
+        assert_eq!(text.matches(line).count(), 2, "{line} in {text}");
+    }
+    assert_eq!(text.matches("--json").count(), 1);
+    let json = written(&file, &[site], true);
+    let order: Vec<_> = ["\"TA\"", "\"TB\"", "\"TC\"", "\"TD\"", "\"TObject\""]
+        .map(|name| json.find(name).unwrap())
+        .to_vec();
+    assert!(order.is_sorted());
+
+    let (file, sites) = many();
+    assert!(!written(&file, &sites, false).contains("--json"));
+}
+
+/// A function with fewer bytes for each site has its answers before the others,
+/// whatever their addresses and sizes.
+#[test]
+fn the_function_with_more_sites_for_its_size_is_asked_first() {
+    let mut app = App::new();
+    let (_, one) = app.function(&[TABLE, BY_EDX, Bytes(&[0x90; 8]), RET]);
+    let (_, last) = app.function(&[
+        TABLE,
+        BY_EDX,
+        BY_EDX,
+        BY_EDX,
+        BY_EDX,
+        RET,
+        Bytes(&[0xcc; 16]),
+    ]);
+    app.function(&[RET]);
+    let file = app.package.build();
+    let sites = [one, last - 9, last - 6, last - 3, last];
+    let mut alone = false;
+    for step in 0..2000 {
+        let options = VcallOptions {
+            lot: 1,
+            session_limits: Some(CfgLimits {
+                session_work: step * 10,
+                ..CfgLimits::default()
+            }),
+            ..VcallOptions::default()
+        };
+        let run = ask(&[&file], &sites, &options);
+        let left = |at: usize| run.answers[at].as_ref().unwrap().level == "incomplete";
+        let others = (1..sites.len()).any(left);
+        assert!(left(0) || !others, "{step}");
+        alone |= left(0) && !others;
+        if run.report.incomplete == 0 {
+            break;
+        }
+    }
+    assert!(alone);
+}
+
+/// The function after the last known start waits, since nothing tells its
+/// size. Once a quota that only grows refuses work, the ones after are not
+/// asked, even one that what is left of the quota would pay for.
+#[test]
+fn a_spent_quota_ends_the_questions_after_the_small_functions() {
+    let mut app = App::new();
+    let small = [TABLE, BY_EDX, RET];
+    // test ecx, ecx; je to the next one
+    let branches = [0x85, 0xc9, 0x74, 0].repeat(100);
+    let large = [TABLE, Bytes(&branches), BY_EDX, RET];
+    let sites = [&large[..], &small, &small, &small].map(|code| app.function(code).1);
+    let file = app.package.build();
+    let run = |sites: &[u32], session_work| {
+        let options = VcallOptions {
+            lot: 1,
+            session_limits: Some(CfgLimits {
+                session_work,
+                ..CfgLimits::default()
+            }),
+            ..VcallOptions::default()
+        };
+        ask(&[&file], sites, &options)
+    };
+    let ask_all = |sites: &[u32], work| run(sites, work).report.incomplete == 0;
+    // The places in `sites` by turn.
+    let turns = [1, 2, 0, 3];
+    let mut fits = false;
+    for step in 0..2000 {
+        let run = run(&sites, step * 200);
+        let left = |at: usize| run.answers[at].as_ref().unwrap().level == "incomplete";
+        let answered = turns.iter().take_while(|&&at| !left(at)).count();
+        assert!(turns[answered..].iter().all(|&at| left(at)), "{step}");
+        assert!(run.report.functions <= answered as u64 + 1);
+        // Without the large one, the last one has its answer.
+        fits |= answered == 2 && ask_all(&sites[1..], step * 200);
+        let Some((stopped, cause)) = run.report.stopped_at else {
+            break;
+        };
+        assert!(cause.spent());
+        let lowest = turns[answered..].iter().map(|&at| sites[at]).min();
+        assert_eq!(Some(stopped), lowest.map(|site| Va(site.into())));
+    }
+    assert!(fits);
+}
+
+/// A class with an interface whose second stub calls its first virtual method,
+/// in a package of its own, and one below it with a call in the application.
+struct Across {
+    library: Package,
+    app: App,
+    site: u32,
+}
+
+fn across(module: &str) -> Across {
+    let mut library = Package::new(module);
+    let method = library.method();
+    // add eax, -8; jmp method
+    let jump = library.jump(&[0x83, 0xc0, 0xf8], method);
+    // The same with the first virtual method of the object.
+    let stub = library.put(&[
+        0x83, 0xc0, 0xf8, 0x50, 0x8b, 0, 0x8b, 0, 0x87, 4, 0x24, 0xc3,
+    ]);
+    let methods = library.table(&[jump, stub]);
+    let interfaces = library.interfaces(&[Interface {
+        methods,
+        ioffset: 8,
+        ..Interface::default()
+    }]);
+    let base = library.class(Class {
+        name: b"TObject",
+        interfaces,
+        methods: &[method],
+        ..Class::default()
+    });
+    library.class(Class {
+        name: b"TObject",
+        ..Class::default()
+    });
+    library.export("@Lib@TBase@", base.vmt);
+    let mut app = App::new();
+    let parent = app.package.import("lib.bpl", "@Lib@TBase@");
+    app.package.class(Class {
+        name: b"TBelow",
+        parent,
+        methods: &app.methods[2..],
+        ..Class::default()
+    });
+    let (_, site) = app.function(&[TABLE, BY_EDX, RET]);
+    Across { library, app, site }
+}
+
+/// The method of a class below another one of another module is a candidate
+/// only if the module given is the one that will be loaded.
+#[test]
+fn a_candidate_of_another_module_supposes_that_the_module_is_the_one_given() {
+    let Across { library, app, site } = across("lib.bpl");
+    let (library, file) = (library.build(), app.package.build());
+    let below = |seen: &Seen| {
+        let code = u64::from(app.methods[2]);
+        let known = u64::from(app.leaf.vmt);
+        let rows = seen.rows.iter();
+        rows.filter(|row| row.0 == 0 && row.1 == code && row.2 != known)
+            .count()
+    };
+    let all = one(&[&file, &library], site, &VcallOptions::default());
+    assert_eq!((all.level, below(&all)), ("candidate", 1));
+    assert_eq!(all.assumed, ["given-modules"]);
+    let refused = one(&[&file, &library], site, &refusing(&["given-modules"]));
+    assert_eq!((refused.level, below(&refused)), ("candidate", 0));
+    assert_eq!(refused.rows.len() + 1, all.rows.len());
+    assert!(refused.assumed.is_empty());
+    assert_eq!(refused.missing, ["given-modules", "object-type"]);
+    let alone = one(&[&file], site, &VcallOptions::default());
+    assert_eq!((below(&alone), alone.assumed.len()), (0, 0));
+
+    // The same of a library that says that it is another module.
+    let Across { library, app, site } = across("other.bpl");
+    let (library, file) = (library.build(), app.package.build());
+    let other = one(&[&file, &library], site, &VcallOptions::default());
+    assert_eq!(below(&other), 0);
+    assert!(other.assumed.is_empty());
+}
+
+/// A file given twice counts once, and two modules with one name tie no class
+/// to the other files.
+#[test]
+fn a_file_given_twice_changes_nothing() {
+    let Across { library, app, site } = across("lib.bpl");
+    let file = app.package.build();
+    let mut twin = library.clone();
+    twin.method();
+    let (library, twin) = (library.build(), twin.build());
+    let options = VcallOptions::default();
+    let all = one(&[&file, &library], site, &options);
+    let copy = file.clone();
+    for files in [
+        &[&file[..], &file, &library][..],
+        &[&file, &library, &library],
+        &[&file, &copy, &library, &copy],
+    ] {
+        assert_eq!(one(files, site, &options), all);
+    }
+    let two = one(&[&file, &library, &twin], site, &options);
+    assert!(two.assumed.is_empty());
+    let images: std::collections::BTreeSet<_> = two.rows.iter().map(|row| row.0).collect();
+    assert_eq!(images.len(), 3);
+}
+
+/// Most bytes that a site takes when its text is not paid for. The longest is
+/// the JSON, which has the key of every field beside the call, its function
+/// and the quota.
+const TOLD: u64 = 600;
+
+/// What the text and the JSON of `places` take, that of the sites that were
+/// paid for and that of the others, whose lines only say the call, its
+/// function and the quota.
+fn written_and_told(traced: &Trace, lists: &Lists<'_, '_>, places: &[usize]) -> (u64, u64) {
+    let (mut most, mut told) = (0, 0);
+    for json in [false, true] {
+        let mut written = 0;
+        for &at in places {
+            let mut out = Vec::new();
+            write::write(&mut out, traced, lists, &[at], json).unwrap();
+            if lists.is_unpaid(at) {
+                told = told.max(out.len() as u64);
+            } else {
+                written += out.len() as u64;
+            }
+        }
+        most = most.max(written);
+    }
+    (most, told)
+}
+
+/// The work and the memory of the budget that every part shares may end in any
+/// of them. The answers are then whole or incomplete, or the run fails before
+/// the first, and nothing is written that was not paid for.
+#[test]
+fn the_work_of_the_budget_may_end_in_any_part() {
+    let Across { library, app, site } = across("lib.bpl");
+    let mut app = app;
+    let leaf = app.leaf.vmt;
+    let (_, exact) = app.function(&[Address(0xba, leaf), BY_EDX, RET]);
+    let (library, file) = (library.build(), app.package.build());
+    let sites: Vec<_> = [site, exact].map(|site| Va(site.into())).to_vec();
+    let run = |work: u64, memory_bytes: u64| {
+        let mut free = Budget::default();
+        let images = [&file, &library].map(|file| PeView::parse(file, &mut free).unwrap());
+        let views: Vec<_> = images.iter().collect();
+        let mut budget = Budget::new(crate::Limits {
+            work,
+            memory_bytes,
+            ..free.limits()
+        });
+        let options = VcallOptions::default();
+        let answers = solve(
+            &views,
+            &sites,
+            &options,
+            &mut budget,
+            |report, traced, lists, places| {
+                let (written, told) = written_and_told(traced, lists, places);
+                assert!(written <= lists.paid, "{written} for {}", lists.paid);
+                assert!(told <= TOLD, "{told}");
+                let answers: Vec<_> = places
+                    .iter()
+                    .map(|&at| {
+                        let facts = traced.sites[at].1.facts.as_ref().unwrap();
+                        let answer = Answer::of(traced, lists, at, facts);
+                        let rows = answer.lists.iter().map(|list| lists.rows(list).len());
+                        (answer.level, rows.sum::<usize>())
+                    })
+                    .collect();
+                Ok((answers, report.incomplete, lists.named_modules()))
+            },
+        );
+        (answers.unwrap(), budget.used())
+    };
+    let free = 1 << 40;
+    let ((whole, ..), needed) = run(free, free);
+    // The last units are for writing the last answer.
+    assert_eq!(run(needed.work - 1, free).0.1, 1);
+    // Some of all the quotas, and between two that name another number of
+    // images, each one, so that some end among the names.
+    let limits = |needed: u64, named: &dyn Fn(u64) -> usize| {
+        let step = needed as usize / 1500 + 1;
+        let mut limits: Vec<_> = (0..=needed).step_by(step).chain([needed]).collect();
+        let names: Vec<_> = limits.iter().map(|&limit| named(limit)).collect();
+        for at in 1..names.len() {
+            if names[at - 1] != names[at] {
+                limits.extend(limits[at - 1] + 1..limits[at]);
+            }
+        }
+        limits
+    };
+    let works = limits(needed.work, &|work| run(work, free).0.2);
+    let memories = limits(needed.memory_bytes, &|memory| run(free, memory).0.2);
+    let works = works.into_iter().map(|work| (work, free));
+    let memories = memories.into_iter().map(|memory| (free, memory));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut named = [0; 2];
+    for (work, memory) in works.chain(memories) {
+        let (answers, incomplete, names) = run(work, memory).0;
+        let left = answers
+            .iter()
+            .filter(|&&answer| answer == (Level::Incomplete, 0));
+        assert_eq!(left.count() as u64, incomplete);
+        for (answer, whole) in answers.iter().zip(&whole) {
+            assert!(answer.0 == Level::Incomplete || answer == whole);
+        }
+        seen.insert(incomplete);
+        named[usize::from(work == free)] += u32::from(names == 1);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    assert!(named.iter().all(|&some| some > 0), "{named:?}");
+}
+
+/// The text and the JSON of one answer say the same of what it assumes, of
+/// what it lacks and of the calls before it.
+#[test]
+fn the_text_and_the_json_show_every_assumption() {
+    let mut app = App::new();
+    let (_, site) = app.function(&[
+        Bytes(&[0x53]),
+        Address(0xbb, app.leaf.vmt),
+        UNKNOWN_CALL,
+        BY_EBX,
+        Bytes(&[0x5b]),
+        RET,
+    ]);
+    let file = app.package.build();
+    let text = written(&file, &[site], false);
+    assert!(text.contains(" and pass calls that may not return (returns); assumes abi-assumed\n"));
+    let json = written(&file, &[site], true);
+    for line in [
+        "\"evidence\": \"conditional\"",
+        "\"targets\": [\n",
+        "\"candidates\": []",
+        "\"assumptions\": [\"abi-assumed\"]",
+        "\"missing\": []",
+        "\"reach\": [\"returns\"]",
+    ] {
+        assert!(json.contains(line), "{line} in {json}");
+    }
+    let mut app = App::new();
+    let (_, site) = app.function(&[TABLE, BY_EDX, RET]);
+    let file = app.package.build();
+    assert!(written(&file, &[site], false).contains("; missing object-type\n"));
+    assert!(written(&file, &[site], true).contains("\"missing\": [\"object-type\"]"));
+}
+
+/// Two images may have code at one address, and one class two tables that lead
+/// to one method.
+#[test]
+fn the_text_counts_the_addresses_of_each_module_and_each_class_once() {
+    let Across {
+        library, mut app, ..
+    } = across("lib.bpl");
+    app.package.import("kernel32.dll", "Sleep");
+    app.package.import("rtl.bpl", "@System@@Halt$qqrv");
+    let (_, any) = app.function(&[TABLE, Site(&[0xff, 0x12]), RET]);
+    let (library, file) = (library.build(), app.package.build());
+    let mut budget = Budget::default();
+    let images = [&file, &library].map(|file| PeView::parse(file, &mut budget).unwrap());
+    let views: Vec<_> = images.iter().collect();
+    let sites = [Va(any.into())];
+    let mut out = Vec::new();
+    run_vcall(
+        &mut out,
+        &views,
+        &sites,
+        &VcallOptions::default(),
+        &mut budget,
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let method = app.methods[0];
+    for line in [
+        format!("      0x{method:08x} app.bpl, 2 classes: "),
+        format!("      0x{method:08x} lib.bpl, 1 class: TObject at "),
+        "; more may exist (other-modules; not given rtl.bpl)".to_owned(),
+    ] {
+        assert!(text.contains(&line), "{line} in {text}");
+    }
+}
+
+/// Nothing of the file ends the table of this class, so its slot may be past
+/// the end.
+#[test]
+fn a_table_without_an_end_has_no_proven_target() {
+    let mut app = App::new();
+    let method = app.methods[0];
+    let class = app.package.class(Class {
+        name: b"TEndless",
+        endless: true,
+        methods: &[method, method],
+        ..Class::default()
+    });
+    app.package.dword(0);
+    let (_, site) = app.function(&[Address(0xba, class.vmt), BY_EDX, RET]);
+    let file = app.package.build();
+    let seen = one(&[&file], site, &VcallOptions::default());
+    assert_eq!((seen.level, seen.rows.len()), ("candidate", 1));
+    assert_eq!(seen.missing, ["table-end"]);
+    for json in [false, true] {
+        assert!(
+            written(&file, &[site], json).contains(", end of the table unknown"),
+            "json {json}"
+        );
+    }
+}
+
+/// The code of a function may lie around that of another one.
+#[test]
+fn a_function_in_two_pieces_is_asked_once() {
+    let mut app = App::new();
+    // jmp to `last`, over the function of 6 bytes at the next aligned address
+    let (outer, first) = app.function(&[TABLE, BY_EDX, Bytes(&[0xeb, 9])]);
+    let (inner, middle) = app.function(&[TABLE, BY_EDX, RET]);
+    app.package.align();
+    let last = app.package.put(&[0xff, 0x50, 4, 0xc3]);
+    assert_eq!(last, first + 5 + 9);
+    let file = app.package.build();
+    let run = ask(&[&file], &[first, middle, last], &VcallOptions::default());
+    let functions = run
+        .answers
+        .iter()
+        .map(|seen| seen.as_ref().unwrap().function);
+    let functions: Vec<_> = functions.collect();
+    assert_eq!(
+        functions,
+        [outer, inner, outer].map(|start| Some(Va(start.into())))
+    );
+    assert_eq!(run.report.functions, 2);
+}
+
+/// Three classes, of which two have one method in the slot, give two addresses
+/// in order, whatever the order of the classes, and one without the slot is
+/// counted.
+#[test]
+fn the_text_orders_the_addresses_of_every_class() {
+    let mut app = App::new();
+    let [_, second, third] = app.methods;
+    let vmts = [third, second, third].map(|method| {
+        let class = Class {
+            name: b"TOne",
+            methods: &[method, method],
+            ..Class::default()
+        };
+        app.package.class(class).vmt
+    });
+    // test eax, eax; mov edx, vmt; je to the next one
+    let step = |vmt| [Address(0xba, vmt), Bytes(&[0x85, 0xc0, 0x74, 5])];
+    let [a, b, c] = vmts;
+    let (_, site) = app.function(
+        &[step(a), step(b)]
+            .concat()
+            .into_iter()
+            .chain([Address(0xba, c), BY_EDX, RET])
+            .collect::<Vec<_>>(),
+    );
+    let (_, any) = app.function(&[TABLE, BY_EDX, RET]);
+    let file = app.package.build();
+    let text = written(&file, &[site], false);
+    assert!(text.contains(": 2 addresses, 3 classes\n"), "{text}");
+    let at = |method: u32| {
+        text.find(&format!("      0x{method:08x} app.bpl, "))
+            .unwrap()
+    };
+    assert!(at(second) < at(third), "{text}");
+    assert!(written(&file, &[any], false).contains("; 1 table has no such slot\n"));
+}
+
+/// Calls that read the same tables at the same offset share one list.
+#[test]
+fn a_list_is_read_once_for_every_site() {
+    let mut app = App::new();
+    for _ in 0..200 {
+        app.package.class(Class {
+            name: b"TMany",
+            parent: app.base.cell,
+            methods: &app.methods[..2],
+            ..Class::default()
+        });
+    }
+    let sites = [(); 3].map(|()| app.function(&[TABLE, BY_EDX, RET]).1);
+    let file = app.package.build();
+    let rows = |sites: &[u32]| {
+        let mut budget = Budget::default();
+        let image = PeView::parse(&file, &mut budget).unwrap();
+        let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
+        let options = VcallOptions::default();
+        solve(
+            &[&image],
+            &sites,
+            &options,
+            &mut budget,
+            |_, _, lists, _| Ok(lists.written()),
+        )
+        .unwrap()
+    };
+    assert!(rows(&sites[..1]) > 200);
+    assert_eq!(rows(&sites), rows(&sites[..1]));
+}
+
+/// Two interfaces of a class may lead to one method, by a table that ends and
+/// by one that may not. The row of both says the latter.
+#[test]
+fn a_method_of_two_interfaces_keeps_the_doubt_of_one() {
+    let mut app = App::new();
+    let method = app.methods[0];
+    // add eax, -8; jmp method
+    let jump = app.package.jump(&[0x83, 0xc0, 0xf8], method);
+    // What comes after this table is of another class.
+    let open = app.package.table(&[jump, jump]);
+    app.package.class(Class {
+        name: b"TOther",
+        ..Class::default()
+    });
+    let ended = app.package.table(&[jump, jump]);
+    let interfaces = [ended, open].map(|methods| Interface {
+        methods,
+        ioffset: 8,
+        ..Interface::default()
+    });
+    let interfaces = app.package.interfaces(&interfaces);
+    app.package.class(Class {
+        name: b"TTwice",
+        interfaces,
+        ..Class::default()
+    });
+    let (_, site) = app.function(&[TABLE, BY_EDX, RET]);
+    let text = written(&app.package.build(), &[site], false);
+    assert!(
+        text.contains(" (interface, end of the table unknown)"),
+        "{text}"
+    );
+}
+
+/// What the run for `sites` writes, and the work and the memory of the run.
+fn spent(files: &[&[u8]], sites: &[u32], json: bool, limits: crate::Limits) -> (Vec<u8>, u64, u64) {
+    let mut free = Budget::default();
+    let images = files.iter().map(|file| PeView::parse(file, &mut free));
+    let images: Vec<_> = images.map(Result::unwrap).collect();
+    let views: Vec<_> = images.iter().collect();
+    let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
+    let options = VcallOptions {
+        json,
+        ..VcallOptions::default()
+    };
+    let mut budget = Budget::new(limits);
+    let mut out = Vec::new();
+    // A run that fails has written nothing.
+    let done = run_vcall(&mut out, &views, &sites, &options, &mut budget);
+    assert!(done.is_ok() || out.is_empty());
+    let used = budget.used();
+    (out, used.work, used.memory_bytes)
+}
+
+/// A package with long names and a call of each kind that has a text of its
+/// own, and one that it imports from and that is not given.
+fn wordy() -> (Vec<u8>, Vec<u32>) {
+    let mut app = App::new();
+    let long = "x".repeat(4000);
+    app.package
+        .import(&format!("{}.bpl", &long[..200]), "@Unit@Name$qqrv");
+    app.package
+        .export(&format!("@App@{long}\u{7f}$qqrv"), app.methods[1]);
+    for at in 0..40 {
+        let name = [b'A' + at % 26; 240];
+        app.package.class(Class {
+            name: &name[..if at % 2 == 0 { 240 } else { 3 }],
+            parent: app.base.cell,
+            methods: &app.methods[..2],
+            ..Class::default()
+        });
+    }
+    let (base, leaf) = (app.base.vmt, app.leaf.vmt);
+    let guarded = [
+        Bytes(&[0x53]),
+        Address(0xbb, leaf),
+        UNKNOWN_CALL,
+        BY_EBX,
+        Bytes(&[0x5b, 0xc3]),
+    ];
+    let either = [
+        Bytes(&[0x85, 0xc0]),
+        Address(0xba, base),
+        Bytes(&[0x74, 5]),
+        Address(0xba, leaf),
+        BY_EDX,
+        RET,
+    ];
+    let codes: [&[Code<'_>]; 6] = [
+        &[TABLE, BY_EDX, RET],
+        &[Site(&[0xff, 0x50, 4]), RET],
+        &[Site(&[0xff, 0x52, 4]), RET],
+        &guarded,
+        &either,
+        &[TABLE, Site(&[0xc3])],
+    ];
+    let sites = codes.map(|code| app.function(code).1);
+    (app.package.build(), sites.to_vec())
+}
+
+/// Every byte is paid for, at a price that is the same in both formats.
+#[test]
+fn a_copy_of_an_answer_costs_its_bytes_in_either_format() {
+    let (file, sites) = wordy();
+    let limits = Budget::default().limits();
+    for site in sites {
+        let extra = [false, true].map(|json| {
+            let run = |copies| spent(&[&file], &vec![site; copies], json, limits);
+            let (few, many) = (run(100), run(300));
+            (many.1 - few.1, (many.0.len() - few.0.len()) as u64)
+        });
+        let [(short, text), (long, object)] = extra;
+        assert_eq!(short, long);
+        let bytes = text.max(object);
+        // 512 bytes for what the lists decide, the name of the module not
+        // given and what sorting the copies takes.
+        assert!(
+            (bytes..bytes + 200 * 900).contains(&short),
+            "{short} for {bytes}"
+        );
+    }
+}
+
+/// No quota lets a row out that was not paid for. What says that a site has no
+/// answer is short, whatever its answer would be.
+#[test]
+fn every_row_is_paid_for_whatever_quota_ends_the_run() {
+    let (file, sites) = wordy();
+    let library = across("lib.bpl").library.build();
+    let sites = sites.repeat(10);
+    let free = Budget::default().limits();
+    for json in [false, true] {
+        let run = |limits| spent(&[&file, &library], &sites, json, limits);
+        let (_, work, memory) = run(free);
+        let works = (0..work).step_by(work as usize / 100);
+        let memories = (0..memory).step_by(memory as usize / 100);
+        let works = works.map(|work| crate::Limits { work, ..free });
+        let memories = memories.map(|memory_bytes| crate::Limits {
+            memory_bytes,
+            ..free
+        });
+        let mut some = 0;
+        for limits in works.chain(memories) {
+            let (out, used, _) = run(limits);
+            let left = TOLD * sites.len() as u64;
+            assert!(out.len() as u64 <= used + left, "{} for {used}", out.len());
+            some += u32::from(out.len() as u64 > left);
+        }
+        assert!(some > 10);
+    }
+}
+
+/// The rows go out one at a time, so the memory of an answer is that of its
+/// lists.
+#[test]
+fn an_answer_is_never_whole_in_memory() {
+    struct Largest(usize, usize);
+    impl std::io::Write for Largest {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.max(bytes.len());
+            self.1 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (file, sites) = wordy();
+    for json in [false, true] {
+        let mut budget = Budget::default();
+        let image = PeView::parse(&file, &mut budget).unwrap();
+        let options = VcallOptions {
+            json,
+            ..VcallOptions::default()
+        };
+        let mut out = Largest(0, 0);
+        run_vcall(
+            &mut out,
+            &[&image],
+            &[Va(sites[0].into())],
+            &options,
+            &mut budget,
+        )
+        .unwrap();
+        // One name of the file, with its escapes.
+        assert!(
+            out.0 < 5000 && (!json || out.1 > 100_000),
+            "{} of {}",
+            out.0,
+            out.1
+        );
+    }
+}
+
+/// Every quota that left sites without an answer has its count.
+#[test]
+fn the_report_counts_the_sites_of_each_quota() {
+    let (file, sites) = many();
+    let mut seen = 0;
+    for step in 0..400 {
+        let options = VcallOptions {
+            session_limits: Some(CfgLimits {
+                session_work: step * 50,
+                ..CfgLimits::default()
+            }),
+            ..VcallOptions::default()
+        };
+        let report = ask(&[&file], &sites, &options).report;
+        let counts: u64 = report.stops.iter().map(|&(_, sites)| sites).sum();
+        assert_eq!(counts, report.incomplete);
+        let first = report.stopped_at.map(|(_, cause)| cause);
+        assert_eq!(report.stops.first().map(|&(cause, _)| cause), first);
+        seen = seen.max(counts);
+    }
+    assert!(seen > 1);
+}
+
+/// A number is the address of a VMT only when it follows the image to where
+/// it is loaded.
+#[test]
+fn a_number_without_a_relocation_is_no_vmt() {
+    for (fixed, damaged, relocated, level) in [
+        (false, false, [true, true], "proven"),
+        (false, false, [true, false], "unknown"),
+        (false, false, [false, true], "unknown"),
+        (true, false, [false, false], "proven"),
+        (false, true, [true, true], "unknown"),
+    ] {
+        let mut app = App::new();
+        let leaf = app.leaf.vmt;
+        let load = |relocated| match relocated {
+            true => vec![Address(0xba, leaf)],
+            false => vec![Address(0xba, 0)],
+        };
+        // test eax, eax; mov edx, leaf; je over the next one
+        let code = [
+            vec![Bytes(&[0x85, 0xc0])],
+            load(relocated[0]),
+            vec![Bytes(&[0x74, 5])],
+            load(relocated[1]),
+            vec![BY_EDX, RET],
+        ];
+        let (start, site) = app.function(&code.concat());
+        for (at, relocated) in [start + 3, start + 10].into_iter().zip(relocated) {
+            if !relocated {
+                app.package.patch(at, leaf);
+                app.package.leave_unrelocated(at);
+            }
+        }
+        app.package.fixed = fixed;
+        app.package.damaged_relocations = damaged;
+        let file = app.package.build();
+        let seen = one(&[&file], site, &VcallOptions::default());
+        assert_eq!(seen.level, level, "{fixed} {damaged} {relocated:?}");
+        assert_eq!(seen.rows.len(), usize::from(level == "proven"));
+    }
+}
+
+/// The loader does not leave the address in a dword that it changes twice or
+/// in part, nor in one of an image without a table that may still move. One
+/// such entry anywhere takes the proof from every address of the image.
+#[test]
+fn an_unsound_relocation_table_proves_no_vmt() {
+    type Change = fn(&mut Package, u32);
+    let changes: [(Change, &str); 9] = [
+        (|_, _| {}, "proven"),
+        (|app, at| app.relocate(at), "unknown"),
+        (|app, at| app.relocate(at + 1), "unknown"),
+        (|app, at| app.relocate(at + 3), "unknown"),
+        (|app, at| app.relocate(at + 4), "proven"),
+        // IMAGE_REL_BASED_HIGH
+        (|app, at| app.relocate_as(at, 1), "unknown"),
+        (|app, at| app.relocate_as(at + 8, 1), "unknown"),
+        // IMAGE_REL_BASED_ABSOLUTE, which is only padding
+        (|app, at| app.relocate_as(at, 0), "proven"),
+        (|app, _| (app.fixed, app.unmarked) = (true, true), "unknown"),
+    ];
+    for (number, (change, level)) in changes.into_iter().enumerate() {
+        let mut app = App::new();
+        let load = Address(0xba, app.leaf.vmt);
+        let (start, site) = app.function(&[load, BY_EDX, RET, Bytes(&[0; 16])]);
+        change(&mut app.package, start + 1);
+        let file = app.package.build();
+        let seen = one(&[&file], site, &VcallOptions::default());
+        assert_eq!(seen.level, level, "{number}");
+        assert_eq!(seen.rows.len(), usize::from(level == "proven"), "{number}");
+    }
+}
+
+/// The call reads its target from the slot of the class, so the class is known
+/// and the target is not when the image may move without the slot. Another slot
+/// changes nothing, and neither does a slot past the end of the table.
+#[test]
+fn a_slot_without_a_relocation_has_no_proven_target() {
+    let relocation = vec!["slot-relocation"];
+    for (left, offset, fixed, level, missing) in [
+        (None, 4, false, "proven", vec![]),
+        (Some(4), 4, false, "candidate", relocation.clone()),
+        (Some(4), 0, false, "proven", vec![]),
+        (Some(0), 4, false, "proven", vec![]),
+        (Some(0), 0, false, "candidate", relocation),
+        (None, 0x40, false, "unknown", vec!["slot"]),
+        (Some(4), 0x40, false, "unknown", vec!["slot"]),
+        (Some(4), 4, true, "proven", vec![]),
+    ] {
+        let mut app = App::new();
+        let vmt = app.leaf.vmt;
+        let call = [0xff, 0x52, offset];
+        let (_, site) = app.function(&[Address(0xba, vmt), Site(&call), RET]);
+        if let Some(slot) = left {
+            app.package.leave_unrelocated(vmt + slot);
+        }
+        app.package.fixed = fixed;
+        let file = app.package.build();
+        let seen = one(&[&file], site, &VcallOptions::default());
+        let what = format!("{left:?} {offset} {fixed}");
+        assert_eq!((seen.level, seen.missing), (level, missing), "{what}");
+        assert_eq!(seen.rows.len(), usize::from(offset != 0x40), "{what}");
+    }
+}
+
+/// Of two known classes, only the slot of one that has a method there counts.
+#[test]
+fn a_slot_past_the_end_of_one_table_needs_no_relocation() {
+    for (left, missing) in [
+        (false, vec!["slot"]),
+        (true, vec!["slot", "slot-relocation"]),
+    ] {
+        let mut app = App::new();
+        let method = app.methods[0];
+        let methods = [method; 12];
+        let long = app.package.class(Class {
+            name: b"TLong",
+            methods: &methods,
+            ..Class::default()
+        });
+        // test eax, eax; mov edx, long; je over the next one
+        let code = [
+            Bytes(&[0x85, 0xc0]),
+            Address(0xba, long.vmt),
+            Bytes(&[0x74, 5]),
+            Address(0xba, app.leaf.vmt),
+            Site(&[0xff, 0x52, 0x28]),
+            RET,
+        ];
+        let (_, site) = app.function(&code);
+        if left {
+            app.package.leave_unrelocated(long.vmt + 0x28);
+        }
+        let file = app.package.build();
+        let seen = one(&[&file], site, &VcallOptions::default());
+        assert_eq!((seen.level, seen.missing), ("candidate", missing));
+        assert_eq!(seen.rows.len(), 1);
+    }
+}
+
+/// With more definitions than the flow lists, an answer without a table says
+/// so, whatever the definitions are.
+#[test]
+fn a_register_with_too_many_definitions_is_said() {
+    let step = format!("edx has more than {DEFINITIONS} definitions at the call");
+    for loads_table in [false, true] {
+        for definitions in [DEFINITIONS, DEFINITIONS + 1] {
+            let mut app = App::new();
+            let vmt = [Address(0xba, app.leaf.vmt)];
+            let load = if loads_table { &[TABLE][..] } else { &vmt };
+            let length = if loads_table { 2 } else { 5 };
+            let mut code = load.to_vec();
+            // test eax, eax; je over the next one
+            let skip = [0x85, 0xc0, 0x74, length];
+            for _ in 1..definitions {
+                code.push(Bytes(&skip));
+                code.extend_from_slice(load);
+            }
+            code.extend([BY_EDX, RET]);
+            let (_, site) = app.function(&code);
+            let file = app.package.build();
+            let seen = one(&[&file], site, &VcallOptions::default());
+            let text = written(&file, &[site], false);
+            let json = written(&file, &[site], true);
+            let many = definitions > DEFINITIONS;
+            assert_eq!(seen.level == "unknown", many, "{text}");
+            assert_eq!(text.contains(&format!("    {step}\n")), many, "{text}");
+            assert_eq!(json.contains(&format!("\"steps\": [\"{step}\"]")), many);
+            if many {
+                assert_eq!(seen.missing, ["base-definition"]);
+            }
+        }
+    }
+}
+
+/// Without a flow that states what the registers hold, the answer says why.
+#[test]
+fn a_call_in_an_unexplained_flow_says_what_the_flow_lacks() {
+    for (before, why) in [
+        // pop dword fs:[0], as after @ClassCreate in a constructor
+        (
+            &[0x64, 0x8f, 5, 0, 0, 0, 0][..],
+            "(it links or unlinks an exception frame that it does not hold, as a class constructor does)",
+        ),
+        // test ecx, ecx; je over ud2
+        (
+            &[0x85, 0xc9, 0x74, 2, 0x0f, 0x0b],
+            "(it has a trap, and what runs after it is not known)",
+        ),
+        // test ecx, ecx; je over push eax; ret
+        (
+            &[0x85, 0xc9, 0x74, 2, 0x50, 0xc3],
+            "(two of its paths leave different stack pointers)",
+        ),
+    ] {
+        let mut app = App::new();
+        let (start, site) = app.function(&[Bytes(before), TABLE, BY_EDX, RET]);
+        let file = app.package.build();
+        let seen = one(&[&file], site, &VcallOptions::default());
+        assert_eq!((seen.level, seen.missing), ("unknown", vec!["exact-flow"]));
+        let step = format!("the flow of 0x{start:08x} does not say what the register holds {why}");
+        let text = written(&file, &[site], false);
+        assert!(text.contains(&format!("    {step}\n")), "{step} in {text}");
+        let json = written(&file, &[site], true);
+        assert!(
+            json.contains(&format!("\"steps\": [\"{step}\"]")),
+            "{step} in {json}"
+        );
+    }
+}
+
+/// The register of such a call may hold the table of an interface too, which
+/// the list does not have.
+#[test]
+fn the_list_of_a_class_reference_says_that_it_has_no_interface() {
+    let mut app = App::new();
+    let (_, reference) = app.function(&[Site(&[0xff, 0x50, 4]), RET]);
+    let (_, object) = app.function(&[TABLE, BY_EDX, RET]);
+    let file = app.package.build();
+    for (site, text, json) in [
+        (
+            reference,
+            "; more may exist (other-modules, interface-tables)",
+            "\"open\": [\"other-modules\", \"interface-tables\"]",
+        ),
+        (
+            object,
+            "; more may exist (other-modules)",
+            "\"open\": [\"other-modules\"]",
+        ),
+    ] {
+        let seen = written(&file, &[site], false);
+        assert!(seen.contains(text), "{text} in {seen}");
+        let seen = written(&file, &[site], true);
+        assert!(seen.contains(json), "{json} in {seen}");
+    }
+}
+
+/// The JSON says what each origin of a mixed register supposes.
+#[test]
+fn every_origin_of_a_mixed_register_has_its_assumptions() {
+    let mut app = App::new();
+    // push ebx; mov ebx, eax; the call; test ecx, ecx; je over mov edx, [ebx]
+    let (_, site) = app.function(&[
+        Bytes(&[0x53, 0x8b, 0xd8]),
+        UNKNOWN_CALL,
+        Bytes(&[0x85, 0xc9, 0x74, 2, 0x8b, 0x13]),
+        BY_EDX,
+        Bytes(&[0x5b]),
+        RET,
+    ]);
+    let file = app.package.build();
+    assert_eq!(one(&[&file], site, &VcallOptions::default()).form, "mixed");
+    let json = written(&file, &[site], true);
+    let origin = "{\"kind\": null, \"type\": null, \"exact\": false, \"assumptions\": ";
+    assert_eq!(json.matches(origin).count(), 2, "{json}");
+    assert_eq!(
+        json.matches(&format!("{origin}[\"abi-assumed\"]")).count(),
+        1,
+        "{json}"
+    );
+}
+
+/// A register may have what an instruction left in another one.
+#[test]
+fn a_step_names_the_register_that_its_instruction_wrote() {
+    let mut app = App::new();
+    // push ecx; mov eax, esp; mov edx, [eax]
+    let (start, site) = app.function(&[
+        Bytes(&[0x51, 0x8b, 0xc4]),
+        TABLE,
+        BY_EDX,
+        Bytes(&[0x59]),
+        RET,
+    ]);
+    let file = app.package.build();
+    let text = written(&file, &[site], false);
+    let step = format!("      eax is the esp that push ecx at 0x{start:08x} left\n");
+    assert!(text.contains(&step), "{step} in {text}");
+}
+
+/// An address that is no call keeps its error when the quota ends before it,
+/// and is not one of the sites that the quota left.
+#[test]
+fn a_quota_does_not_change_the_error_of_a_site() {
+    let mut app = App::new();
+    let (start, site) = app.function(&[TABLE, BY_EDX, RET]);
+    // The quota ends at the call, in a lot before that of this address.
+    app.function(&[RET]);
+    let vmt = app.package.class(Class {
+        name: b"TLast",
+        methods: &app.methods[..2],
+        ..Class::default()
+    });
+    let file = app.package.build();
+    let sites = [start, site, 0x10, vmt.vmt, app.leaf.vmt];
+    let whole = ask(&[&file], &sites, &VcallOptions::default()).answers;
+    let options = VcallOptions {
+        session_limits: Some(CfgLimits {
+            session_work: 0,
+            ..CfgLimits::default()
+        }),
+        ..VcallOptions::default()
+    };
+    // In the lot that the quota ends, and in the ones after it.
+    for lot in [1, FUNCTION_LOT] {
+        let run = ask(&[&file], &sites, &VcallOptions { lot, ..options });
+        assert_eq!(run.report.incomplete, 1);
+        for (at, (answer, whole)) in run.answers.iter().zip(&whole).enumerate() {
+            match answer {
+                Ok(seen) => assert_eq!((at, seen.level), (1, "incomplete")),
+                Err(_) => assert_eq!(answer, whole),
+            }
+        }
+    }
+    // A run whose budget ends before the first table is read says so too.
+    let mut budget = Budget::default();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    let sites = sites[..3].iter().map(|&site| Va(site.into()));
+    let sites: Vec<_> = sites.collect();
+    for limits in [
+        crate::Limits {
+            work: 0,
+            ..budget.limits()
+        },
+        crate::Limits {
+            memory_bytes: 0,
+            ..budget.limits()
+        },
+    ] {
+        let mut out = Vec::new();
+        let options = VcallOptions::default();
+        let report = run_vcall(
+            &mut out,
+            &[&image],
+            &sites,
+            &options,
+            &mut Budget::new(limits),
+        );
+        assert_eq!(report.unwrap().incomplete, 1);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().filter(|line| line.starts_with("0x")).collect();
+        assert!(lines[0].contains(": not an indirect call through a register: "));
+        assert!(lines[1].ends_with(" call dword ptr [edx + 4]"), "{text}");
+        assert_eq!(lines[2], "0x00000010: not in the code of the file");
+    }
+    // The section of the code starts after the end of the file, so no address has a byte.
+    let mut unbacked = file.clone();
+    let header = unbacked.windows(5).position(|name| name == b".text");
+    put32(&mut unbacked, header.unwrap() + 20, 0xff00_0400);
+    let image = PeView::parse(&unbacked, &mut budget).unwrap();
+    for work in [0, budget.limits().work] {
+        let mut out = Vec::new();
+        let limits = crate::Limits {
+            work,
+            ..budget.limits()
+        };
+        let budget = &mut Budget::new(limits);
+        let options = VcallOptions::default();
+        run_vcall(&mut out, &[&image], &sites, &options, budget).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().filter(|line| line.starts_with("0x")).collect();
+        let expected =
+            [start, site, 0x10].map(|va| format!("{va:#010x}: not in the code of the file"));
+        assert_eq!(lines, expected, "{work}");
+    }
+}
+
+/// The bytes that a run for `sites` writes, those paid for and the sites left.
+fn priced(file: &[u8], sites: &[u32], json: bool, work: u64) -> (u64, u64, u64) {
+    let mut free = Budget::default();
+    let image = PeView::parse(file, &mut free).unwrap();
+    let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
+    let mut budget = Budget::new(crate::Limits {
+        work,
+        ..free.limits()
+    });
+    let options = VcallOptions::default();
+    solve(
+        &[&image],
+        &sites,
+        &options,
+        &mut budget,
+        |report, traced, lists, places| {
+            let mut out = Vec::new();
+            write::write(&mut out, traced, lists, places, json)?;
+            Ok((out.len() as u64, lists.paid, report.incomplete))
+        },
+    )
+    .unwrap()
+}
+
+/// The price of an answer is what it takes in the longer format, with what its
+/// lists decide and the names of the modules not given.
+#[test]
+fn an_answer_is_paid_for_by_the_byte() {
+    let (long, mut cases) = wordy();
+    let mut app = App::new();
+    // The rows of the text are the longer ones at these addresses.
+    for _ in 0..400 {
+        let method = app.package.method();
+        app.package.class(Class {
+            name: b"T",
+            parent: app.base.cell,
+            methods: &[method, method],
+            ..Class::default()
+        });
+    }
+    app.package
+        .import(&format!("{}.bpl", "y".repeat(900)), "@Unit@Name$qqrv");
+    let (_, reference) = app.function(&[Site(&[0xff, 0x50, 4]), RET]);
+    let short = app.package.build();
+    let mut longer = [false; 2];
+    let cases = cases.drain(..).map(|site| (&long, site));
+    for (file, site) in cases.chain([(&short, reference)]) {
+        const COPIES: u64 = 20;
+        let work = Budget::default().limits().work;
+        let sites = [site; COPIES as usize];
+        let (text, paid, _) = priced(file, &sites, false, work);
+        let (json, same, _) = priced(file, &sites, true, work);
+        assert_eq!(paid, same);
+        let most = text.max(json);
+        longer[usize::from(json > text)] = true;
+        // The brackets of the JSON and the last line of the text are not of
+        // any answer.
+        // A closed list does not name the module, of 200 bytes, that it pays for.
+        assert!(
+            (most..most + COPIES * 800).contains(&(paid + 64)),
+            "{paid} for {text} and {json}"
+        );
+        // Knowing the price takes as much again, once.
+        let (out, work, _) = spent(&[file], &[site], true, Budget::default().limits());
+        assert!(work >= 2 * out.len() as u64, "{work} for {}", out.len());
+    }
+    assert_eq!(longer, [true; 2]);
+}
+
+/// Once the quota ends, an answer has nothing that was not paid for.
+#[test]
+fn an_unpaid_answer_does_not_show_its_steps() {
+    let mut app = App::new();
+    let method = app.methods[1];
+    app.package
+        .export(&format!("@App@{}$qqrv", "x".repeat(4000)), method);
+    // call method; mov edx, eax; xor eax, eax
+    let code = [Call(method), Bytes(&[0x8b, 0xd0, 0x33, 0xc0]), BY_EDX, RET];
+    let sites = [(); 10].map(|()| app.function(&code).1);
+    let file = app.package.build();
+    for json in [false, true] {
+        let most = Budget::default().limits().work;
+        let needed = most - {
+            let (mut low, mut high) = (0, most);
+            while high - low > 1 {
+                let work = (low + high) / 2;
+                match priced(&file, &sites, json, work).2 {
+                    0 => high = work,
+                    _ => low = work,
+                }
+            }
+            most - high
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for less in 0..60 {
+            let work = needed.saturating_sub(1 + less * 1000);
+            let (out, paid, left) = priced(&file, &sites, json, work);
+            assert!(
+                out <= paid + left * 512 + 64,
+                "{out} for {paid}, {left} left"
+            );
+            seen.insert(left);
+        }
+        assert!(seen.len() > 5, "{seen:?}");
+    }
+}
+
+/// A function may spend a quota of its own before the one of the session ends
+/// the rest.
+#[test]
+fn two_quotas_of_one_run_are_counted_apart() {
+    let mut app = App::new();
+    // test ecx, ecx; je to the next one
+    let branches = [0x85, 0xc9, 0x74, 0].repeat(300);
+    let large = app.function(&[TABLE, Bytes(&branches), BY_EDX, RET]).1;
+    // The bytes after them make the others wait for the large one.
+    let after = [0xcc; 4000];
+    let small = [(); 20].map(|()| app.function(&[TABLE, BY_EDX, RET, Bytes(&after)]).1);
+    let file = app.package.build();
+    let sites = [&[large][..], &small].concat();
+    let mut apart = false;
+    for step in 0..400 {
+        let options = VcallOptions {
+            lot: 1,
+            session_limits: Some(CfgLimits {
+                flow_work: 2000,
+                session_work: step * 100,
+                ..CfgLimits::default()
+            }),
+            ..VcallOptions::default()
+        };
+        let report = ask(&[&file], &sites, &options).report;
+        let counts: u64 = report.stops.iter().map(|&(_, sites)| sites).sum();
+        assert_eq!(counts, report.incomplete);
+        if let [(one, 1), (other, more)] = report.stops[..] {
+            assert!(one != other && more > 1);
+            apart = true;
+        }
+    }
+    assert!(apart);
+}
+
+/// The quota may end while the sites are put in lots.
+#[test]
+fn a_quota_that_ends_before_the_lots_is_no_error() {
+    let mut app = App::new();
+    let (_, site) = app.function(&[TABLE, BY_EDX, RET]);
+    let file = app.package.build();
+    // Addresses outside the image are sorted and put in lots too.
+    let sites: Vec<_> = (0..3000).chain([site]).collect();
+    let mut ends = [0; 2];
+    for step in 0..300 {
+        ends[priced(&file, &sites, false, step * 1000).2 as usize] += 1;
+    }
+    assert!(ends[1] > 100, "{ends:?}");
+}
+
+/// The first classes of an address are those of its first rows.
+#[test]
+fn the_text_names_the_first_classes_in_their_order() {
+    let mut app = App::new();
+    let method = app.package.method();
+    let classes = [b"TE", b"TD", b"TC", b"TB"].map(|name| {
+        app.package.class(Class {
+            name,
+            parent: app.base.cell,
+            methods: &[method, method],
+            ..Class::default()
+        })
+    });
+    let (_, site) = app.function(&[Site(&[0xff, 0x50, 4]), RET]);
+    let file = app.package.build();
+    let shown = [("TB", 3), ("TC", 2), ("TD", 1)]
+        .map(|(name, at)| format!("{name} at 0x{:08x} (VMT)", classes[at].vmt));
+    let line = format!(
+        "      0x{method:08x} app.bpl, 4 classes: {} and 1 more\n",
+        shown.join(", ")
+    );
+    let text = written(&file, &[site], false);
+    assert!(text.contains(&line), "{line} in {text}");
+}
+
+/// Putting the rows of a list in the order of the text takes memory too.
+#[test]
+fn the_order_of_the_rows_has_its_memory() {
+    const CLASSES: usize = 1024;
+    let mut app = App::new();
+    for _ in 2..CLASSES {
+        app.package.class(Class {
+            name: b"T",
+            parent: app.base.cell,
+            methods: &app.methods[..2],
+            ..Class::default()
+        });
+    }
+    let (_, listed) = app.function(&[Site(&[0xff, 0x50, 4]), RET]);
+    let (_, empty) = app.function(&[Site(&[0xff, 0x50, 0x40]), RET]);
+    let file = app.package.build();
+    let memory = |site| spent(&[&file], &[site], false, Budget::default().limits()).2;
+    // A list that grows by doubling is paid for at each size, from 4 on.
+    let grown = 2 * CLASSES - 4;
+    let kept = grown * (size_of::<lists::Row<'_, '_>>() + size_of::<crate::slots::SlotTarget>());
+    let sorting = write::sorting_memory(CLASSES);
+    let more = memory(listed) - memory(empty);
+    assert!(
+        more.abs_diff(kept as u64 + sorting) < 1024,
+        "{more} for {kept} and {sorting}"
+    );
+}
+
+/// The rows of the tables that the code loads are put in order too.
+#[test]
+fn the_order_of_the_known_rows_has_its_memory() {
+    let file = App::new().package.build();
+    let mut budget = Budget::default();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    let views = [&image];
+    let set = ImageSet::build(&views, &mut budget).unwrap();
+    let classes = ClassWorld::build(&set, &mut budget).unwrap();
+    let before = budget.used().memory_bytes;
+    lists::read(
+        &classes,
+        &Trace::default(),
+        &[],
+        Assumptions::ALL,
+        &mut budget,
+    )
+    .unwrap();
+    // The name of the only module and the rows, one for each definition.
+    let name = size_of::<Option<&[u8]>>() as u64;
+    let sorting = write::sorting_memory(DEFINITIONS);
+    assert_eq!(budget.used().memory_bytes - before, name + sorting);
+}
+
+/// The table is read once, and each address after that pays for its search.
+#[test]
+fn the_search_of_a_relocation_is_paid_for() {
+    let mut app = App::new();
+    let load = Address(0xba, app.leaf.vmt);
+    let (start, _) = app.function(&[load, RET]);
+    let file = app.package.build();
+    let mut budget = Budget::default();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    let mut entries = 0;
+    let count = |_: &mut Budget, _| {
+        entries += 1;
+        Ok(())
+    };
+    Relocations::scan_highlow(&image, &mut budget, count).unwrap();
+    let mut analysis = Analysis::new(&image, &mut budget);
+    let at = Va(u64::from(start) + 1);
+    let mut spent = [(); 2].map(|()| {
+        let before = analysis.budget().used().work;
+        assert_eq!(analysis.follows_image(at).unwrap(), Ok(true));
+        analysis.budget().used().work - before
+    });
+    let search = search_work(entries);
+    assert_eq!(spent[1], search);
+    spent[0] -= search;
+    assert!(spent[0] >= entries as u64, "{spent:?} for {entries}");
+}

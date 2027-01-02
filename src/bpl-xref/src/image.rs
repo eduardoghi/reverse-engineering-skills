@@ -153,6 +153,7 @@ pub struct PeView<'a> {
     id: ImageId,
     kind: PeKind,
     machine: u16,
+    relocations_stripped: bool,
     base: Va,
     image_size: u32,
     declared_image_size: u32,
@@ -294,6 +295,9 @@ impl<'a> PeView<'a> {
             id,
             kind,
             machine: header.machine.get(LE).0,
+            relocations_stripped: header.characteristics.get(LE).0
+                & pe::IMAGE_FILE_RELOCS_STRIPPED.0
+                != 0,
             base,
             image_size,
             declared_image_size,
@@ -316,6 +320,12 @@ impl<'a> PeView<'a> {
 
     pub fn machine(&self) -> u16 {
         self.machine
+    }
+
+    /// Whether the headers say that the image has no relocations, so that the
+    /// loader keeps it at its base.
+    pub(crate) fn relocations_stripped(&self) -> bool {
+        self.relocations_stripped
     }
 
     pub fn image_base(&self) -> Va {
