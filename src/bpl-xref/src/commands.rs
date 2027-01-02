@@ -1,11 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::mem::size_of;
 use std::ops::Range;
 
 use memchr::{memchr_iter, memmem};
 
 mod describe;
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/locate_images.rs"]
+mod locate_images;
 #[cfg(test)]
 #[path = "../tests/support/string_table.rs"]
 mod string_table;
@@ -17,14 +20,16 @@ use crate::analysis::{Analysis, AnalysisError};
 use crate::cfg::search_work;
 use crate::dfm::{DfmForm, json_form, list_line, read_forms, safe_text, text_lines};
 use crate::events::EventResolver;
+use crate::hash_bytes::charge_growth;
 use crate::rtti::{
-    ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, PublishedMethod, enumerated_types,
-    identifier, imported_class, method_target,
+    ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, enumerated_types, identifier,
+    imported_class, method_target,
 };
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{
     CatalogLiteral, LiteralTexts, Runs, StringCatalog, all_literals, budgeted_sort, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
-    safe_bytes,
+    safe_budgeted,
 };
 use crate::symbols::{
     ExportTable, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
@@ -268,9 +273,16 @@ struct RawMatch {
 
 struct ResourcePlan<'a> {
     needle: &'a str,
-    needle_repr: &'a str,
+    needle_repr: String,
     matches: Vec<&'a crate::strings::ResourceText>,
     wanted: Vec<Va>,
+}
+
+/// What one needle matched.
+struct Matches<'a> {
+    raw: Vec<RawMatch>,
+    holders: Vec<&'a CatalogLiteral>,
+    resources: ResourcePlan<'a>,
 }
 
 pub fn run_str<W: Write>(
@@ -330,7 +342,10 @@ fn plan_str(
     needles: &[String],
     budget: &mut Budget,
 ) -> Result<bool> {
-    let mut any_match = false;
+    // The references of every needle are searched together, so an image
+    // without relocations is read once.
+    let mut targets = Vec::new();
+    let mut found = Vec::new();
     let tables = Coverage::build(catalog.string_ranges.iter().copied(), budget)?;
     for needle in needles {
         let needle_repr = repr_with_budget(needle, budget)?;
@@ -375,8 +390,6 @@ fn plan_str(
             }
         }
         let (resource_matches, wanted) = resource_plan(catalog, needle, budget)?;
-        any_match |= !raw_matches.is_empty() || !holders.is_empty() || !resource_matches.is_empty();
-        let mut targets = Vec::new();
         for raw in &raw_matches {
             budget.push(&mut targets, raw.va)?;
             if raw.kind == Some("ShortString")
@@ -391,12 +404,31 @@ fn plan_str(
         for &record in &wanted {
             budget.push(&mut targets, record)?;
         }
-        budget.sort(targets.len())?;
-        targets.sort_unstable();
-        targets.dedup();
-        index.prepare_targets(image, &targets, budget)?;
+        let resources = ResourcePlan {
+            needle,
+            needle_repr,
+            matches: resource_matches,
+            wanted,
+        };
+        let matches = Matches {
+            raw: raw_matches,
+            holders,
+            resources,
+        };
+        budget.push(&mut found, matches)?;
+    }
+    index.prepare_targets(image, &targets, budget)?;
 
-        for raw in raw_matches {
+    let mut any_match = false;
+    for matches in found {
+        let Matches {
+            raw,
+            holders,
+            resources,
+        } = matches;
+        any_match |= !raw.is_empty() || !holders.is_empty() || !resources.matches.is_empty();
+        let needle_repr = &resources.needle_repr;
+        for raw in raw {
             let label = match raw.kind {
                 Some(kind) => budgeted_format(budget, 40, || format!(", {kind}"))?,
                 None => String::new(),
@@ -457,12 +489,6 @@ fn plan_str(
                 plan.references(budget, references(image, refs.iter().copied()))?;
             }
         }
-        let resources = ResourcePlan {
-            needle,
-            needle_repr: &needle_repr,
-            matches: resource_matches,
-            wanted,
-        };
         plan_resstrings(plan, image, catalog, index, resources, budget)?;
     }
     Ok(any_match)
@@ -904,7 +930,7 @@ fn plan_resstrings(
                 None => None,
             };
             if let Some(name) = name {
-                let rendered = budgeted_safe_bytes(name, budget)?;
+                let rendered = safe_budgeted(name, budget)?;
                 let capacity = rendered.len().saturating_add(32);
                 let line = budgeted_format(budget, capacity, || {
                     format!("    record 0x{:08x} {rendered}", record_va.0)
@@ -915,10 +941,8 @@ fn plan_resstrings(
                     budgeted_format(budget, 32, || format!("    record 0x{:08x}", record_va.0))?;
                 out.line(budget, line)?;
             }
-            budget.work(search_work(groups.len()))?;
-            let group = groups.binary_search_by_key(&record_va, |&(target, _)| target);
-            if let Ok(index) = group {
-                out.references(budget, groups[index].1.iter().copied())?;
+            if let Some(group) = group_of(&groups, record_va, budget)? {
+                out.references(budget, group.iter().copied())?;
             } else if name.is_some() {
                 out.line(
                     budget,
@@ -954,7 +978,7 @@ fn group_refs(refs: Vec<(bool, Va, Va)>, budget: &mut Budget) -> Result<RefGroup
         budget.push(&mut pairs, (target, code, site))?;
     }
     budget.sort(pairs.len())?;
-    pairs.sort_unstable_by_key(|&(target, _, site)| (target, site));
+    sort_by_key(&mut pairs, budget, |&(target, _, site)| (target, site))?;
     budget.work(pairs.len() as u64)?;
     pairs.dedup();
     let mut groups: RefGroups = Vec::new();
@@ -966,6 +990,24 @@ fn group_refs(refs: Vec<(bool, Va, Va)>, budget: &mut Budget) -> Result<RefGroup
         budget.push(&mut groups[index].1, Reference { code, site, target })?;
     }
     Ok(groups)
+}
+
+/// The references of `target`. Pays the search and one more look at the group
+/// that it finds.
+fn group_of<'g>(
+    groups: &'g RefGroups,
+    target: Va,
+    budget: &mut Budget,
+) -> Result<Option<&'g [Reference]>> {
+    budget.work(search_work(groups.len()).saturating_add(1))?;
+    let found = groups.binary_search_by(|(key, _)| {
+        crate::look();
+        key.cmp(&target)
+    });
+    Ok(found.ok().map(|at| {
+        crate::look();
+        groups[at].1.as_slice()
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -1157,14 +1199,6 @@ fn budgeted_latin1_string(bytes: &[u8], budget: &mut Budget) -> Result<String> {
     Ok(text)
 }
 
-fn budgeted_safe_bytes(name: &[u8], budget: &mut Budget) -> Result<String> {
-    budget.work(name.len() as u64)?;
-    let capacity = crate::strings::safe_len(name);
-    budget.work(capacity as u64)?;
-    budget.reserve(capacity as u64)?;
-    Ok(safe_bytes(name))
-}
-
 fn resource_plan<'a>(
     catalog: &'a StringCatalog<'_>,
     needle: &str,
@@ -1185,7 +1219,7 @@ fn resource_plan<'a>(
         }
     }
     budget.sort(wanted.len())?;
-    wanted.sort_unstable();
+    sort_by_key(&mut wanted, budget, |&item| item)?;
     budget.work(wanted.len() as u64)?;
     wanted.dedup();
     Ok((matches, wanted))
@@ -1254,14 +1288,9 @@ fn emit_flag<W: Write>(
     let copies = unique.len().saturating_add(name.len());
     budget.reserve(copies as u64)?;
     budget.work(copies as u64)?;
-    charge_table_growth(budget, used.len(), used.capacity(), size_of::<String>())?;
+    charge_growth::<String>(budget, used.len(), used.capacity())?;
     used.try_reserve(1).map_err(|_| Error::Allocation)?;
-    charge_table_growth(
-        budget,
-        next_suffix.len(),
-        next_suffix.capacity(),
-        size_of::<(String, usize)>(),
-    )?;
+    charge_growth::<(String, usize)>(budget, next_suffix.len(), next_suffix.capacity())?;
     next_suffix.try_reserve(1).map_err(|_| Error::Allocation)?;
     next_suffix.insert(name.to_owned(), suffix);
     used.insert(unique.clone());
@@ -1270,36 +1299,6 @@ fn emit_flag<W: Write>(
         format!("f+ {unique} {size} @ 0x{:08x}", va.0)
     })?;
     write_line(out, budget, &line)
-}
-
-/// The most bytes that a standard hash table of `capacity` entries of `entry`
-/// bytes requests. It has at most `capacity + capacity / 7 + 1` buckets, each
-/// with its entry and a control byte, and 32 bytes cover the control bytes
-/// past the last bucket and the padding before them.
-fn table_bytes(capacity: usize, entry: usize) -> u64 {
-    let buckets = (capacity as u64).saturating_add(capacity as u64 / 7 + 1);
-    buckets.saturating_mul(entry as u64 + 1).saturating_add(32)
-}
-
-/// The most entries that the table of a full map of `capacity` entries holds
-/// after it grows for one more.
-fn grown_capacity(capacity: usize) -> usize {
-    capacity.saturating_mul(2).saturating_add(1).max(3)
-}
-
-/// Charges the table that room for one more entry can make a map allocate,
-/// before it does. The charge of the old table stays, and both tables live
-/// while the entries are copied. For maps that only grow.
-fn charge_table_growth(
-    budget: &mut Budget,
-    len: usize,
-    capacity: usize,
-    entry: usize,
-) -> Result<()> {
-    if len == capacity {
-        budget.reserve(table_bytes(grown_capacity(capacity), entry))?;
-    }
-    Ok(())
 }
 
 fn flag_name(prefix: &str, text: &str, limit: usize, budget: &mut Budget) -> Result<String> {
@@ -1325,11 +1324,11 @@ fn range_literals(
     budget: &mut Budget,
 ) -> CommandResult<LiteralTexts> {
     let mut targets = Vec::new();
-    let status = Relocations::scan_highlow(image, budget, |budget, rva| {
-        let va = Va(image.image_base().0 + u64::from(rva.0));
+    let status = Relocations::scan_highlow(image, budget, |budget, patched| {
+        let va = patched.va();
         if lo <= va.0
             && va.0 < hi
-            && let Some(value) = read_u32_va(image, va, budget)?
+            && let Some(value) = patched.value(budget)?
         {
             budget.push(&mut targets, Va(u64::from(value)))?;
         }
@@ -1339,7 +1338,7 @@ fn range_literals(
         targets = range_targets_absent(image, lo, hi, budget)?;
     }
     budget.sort(targets.len())?;
-    targets.sort_unstable();
+    sort_by_key(&mut targets, budget, |&item| item)?;
     budget.work(targets.len() as u64)?;
     targets.dedup();
     let mut literals = Vec::new();
@@ -1405,17 +1404,6 @@ fn range_targets_absent(
         va = va.saturating_add(tail.len() as u64);
     }
     Ok(targets)
-}
-
-fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
-    let Some(rva) = image.va_to_rva(va) else {
-        return Ok(None);
-    };
-    match image.read(rva, 4, budget) {
-        Ok(raw) => Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))),
-        Err(Error::Malformed(_)) => Ok(None),
-        Err(err) => Err(err),
-    }
 }
 
 fn vmt_report(index: &ClassIndex, wanted: &[String], budget: &mut Budget) -> Result<VmtReport> {
@@ -1490,8 +1478,8 @@ pub fn run_vmt<W: Write>(
                 .merge(&field_table.class_status, budget)?;
             let methods = method_table.methods.len();
             let fields = field_table.fields.len();
-            let name = budgeted_safe_bytes(&class.name, budget)?;
-            let base = budgeted_safe_bytes(&base, budget)?;
+            let name = safe_budgeted(&class.name, budget)?;
+            let base = safe_budgeted(&base, budget)?;
             let capacity = name.len().saturating_add(base.len()).saturating_add(64);
             let line = budgeted_format(budget, capacity, || {
                 format!(
@@ -1543,7 +1531,7 @@ pub fn run_vmt<W: Write>(
                 rendered.extend_from_slice(b" in ");
                 rendered.extend_from_slice(module);
             }
-            let chain_text = budgeted_safe_bytes(&rendered, budget)?;
+            let chain_text = safe_budgeted(&rendered, budget)?;
             let line = budgeted_format(budget, chain_text.len() + 16, || {
                 format!("0x{:08x} {chain_text}", class.vmt.0)
             })?;
@@ -1564,9 +1552,8 @@ pub fn run_vmt<W: Write>(
                 if methods.is_empty() && fields.is_empty() {
                     continue;
                 }
-                budget.reserve(methods.len().saturating_mul(size_of::<PublishedMethod>()) as u64)?;
                 budget.sort(methods.len())?;
-                methods.sort_by_key(|method| method.code);
+                sort_moving_by_key(&mut methods, budget, |method| method.code)?;
                 budgeted_sort(
                     &mut fields,
                     budget,
@@ -1583,20 +1570,20 @@ pub fn run_vmt<W: Write>(
                         ))
                     },
                 )?;
-                let class_name = budgeted_safe_bytes(&entry.name, budget)?;
+                let class_name = safe_budgeted(&entry.name, budget)?;
                 let line =
                     budgeted_format(budget, class_name.len() + 4, || format!("  {class_name}"))?;
                 write_line(out, budget, &line)?;
                 for method in methods {
-                    let name = budgeted_safe_bytes(&method.name, budget)?;
+                    let name = safe_budgeted(&method.name, budget)?;
                     let line = budgeted_format(budget, name.len() + 16, || {
                         format!("    0x{:08x} {name}", method.code.0)
                     })?;
                     write_line(out, budget, &line)?;
                 }
                 for field in fields {
-                    let name = budgeted_safe_bytes(&field.name, budget)?;
-                    let class = budgeted_safe_bytes(&field.class, budget)?;
+                    let name = safe_budgeted(&field.name, budget)?;
+                    let class = safe_budgeted(&field.class, budget)?;
                     let capacity = name.len().saturating_add(class.len()).saturating_add(24);
                     let line = budgeted_format(budget, capacity, || {
                         format!("    +0x{:x} {name}: {class}", field.offset)
@@ -1687,7 +1674,7 @@ fn write_vmt_names<W: Write>(
     budget.work(lines.len() as u64)?;
     lines.dedup();
     for (va, name) in lines {
-        let name = budgeted_safe_bytes(&name, budget)?;
+        let name = safe_budgeted(&name, budget)?;
         let line = budgeted_format(budget, name.len() + 16, || format!("0x{:08x} {name}", va.0))?;
         write_line(out, budget, &line)?;
     }
@@ -1724,7 +1711,7 @@ pub fn run_enum<W: Write>(
     for result in found {
         for item in result {
             any = true;
-            let name = budgeted_safe_bytes(&item.name, budget)?;
+            let name = safe_budgeted(&item.name, budget)?;
             let line = budgeted_format(budget, name.len() + 32, || {
                 format!("0x{:08x} {name} ({}..{})", item.va.0, item.low, item.high)
             })?;
@@ -1732,7 +1719,7 @@ pub fn run_enum<W: Write>(
             match item.values {
                 EnumValues::Names(values) => {
                     for (index, value) in values.iter().enumerate() {
-                        let value_name = budgeted_safe_bytes(value, budget)?;
+                        let value_name = safe_budgeted(value, budget)?;
                         let number = item.low.saturating_add(index as i64);
                         let line = budgeted_format(budget, value_name.len() + 24, || {
                             format!("    {number} {value_name}")
@@ -1793,8 +1780,12 @@ fn budgeted_safe_text(text: &str, budget: &mut Budget) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
+    use super::locate_images::{Pe, TEXT_RVA};
     use super::*;
     use crate::Limits;
+    use crate::hash_bytes::table_bytes;
 
     fn coverage(spans: &[(u64, u64)], budget: &mut Budget) -> Result<Coverage> {
         Coverage::build(spans.iter().copied(), budget)
@@ -2032,7 +2023,7 @@ mod tests {
         assert_eq!(groups.len(), usize::from(referenced));
         let resources = ResourcePlan {
             needle: "Q",
-            needle_repr: "'Q'",
+            needle_repr: "'Q'".to_owned(),
             matches: vec![&text],
             wanted,
         };
@@ -2048,6 +2039,55 @@ mod tests {
         )
         .unwrap();
         budget.used().work - apart.used().work
+    }
+
+    /// Without relocations the code is read once for every needle, and what is
+    /// said of each is the same as when it is asked alone.
+    #[test]
+    fn the_needles_of_a_query_share_the_scan_of_the_code() {
+        const POINTERS: u32 = TEXT_RVA + 0x1000;
+        let needles: Vec<String> = (0..100).map(|at| format!("needle{at:02}")).collect();
+        let mut pe = Pe::new();
+        for (at, needle) in (0..).zip(&needles) {
+            let text = TEXT_RVA + 16 * at;
+            pe.code(text, &[8]);
+            pe.code(text + 1, format!("{needle}\0").as_bytes());
+            let pointer = (locate_images::BASE as u32 + text + 1).to_le_bytes();
+            pe.code(POINTERS + 8 * at, &pointer);
+        }
+        let data = pe.build();
+        let run = |needles: &[String]| {
+            let mut parsing = Budget::default();
+            let image = PeView::parse(&data, &mut parsing).unwrap();
+            let mut budget = Budget::default();
+            let mut analysis = Analysis::new(&image, &mut budget);
+            analysis.literals_and_references().unwrap();
+            let mut out = Vec::new();
+            let before = analysis.budget().used().work;
+            crate::LOOKED.set(0);
+            run_str(&mut out, &mut analysis, needles).unwrap();
+            let paid = analysis.budget().used().work - before;
+            assert!(crate::LOOKED.get() <= paid);
+            (String::from_utf8(out).unwrap(), crate::LOOKED.get())
+        };
+        let alone: Vec<_> = needles
+            .iter()
+            .map(|needle| run(slice::from_ref(needle)))
+            .collect();
+        for count in [1, 10, 100] {
+            let (text, looked) = run(&needles[..count]);
+            let apart: String = alone[..count]
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect();
+            assert_eq!(text, apart);
+            // Two targets for each needle, its text and the length before it.
+            let scan = locate_images::TEXT_RAW as u64 * search_work(2 * count);
+            assert!(
+                looked > 0 && looked <= scan + 100 * count as u64,
+                "{count} {looked}"
+            );
+        }
     }
 
     #[test]
@@ -2078,6 +2118,23 @@ mod tests {
     }
 
     #[test]
+    fn the_group_of_a_record_pays_the_search_and_the_entry_that_it_finds() {
+        for count in [0u64, 1, 2, 3, 100, 1_000] {
+            let groups: RefGroups = (0..count).map(|at| (Va(2 * at), Vec::new())).collect();
+            for target in 0..=2 * count {
+                let mut budget = Budget::default();
+                crate::LOOKED.set(0);
+                let found = group_of(&groups, Va(target), &mut budget).unwrap();
+                assert_eq!(found.is_some(), target % 2 == 0 && target < 2 * count);
+                assert!(
+                    crate::LOOKED.get() <= budget.used().work,
+                    "{target} of {count}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn each_resourcestring_pays_the_search_of_its_records() {
         let data = string_table::table_image(b"\x01\0Q\0");
         let mut budget = Budget::default();
@@ -2099,79 +2156,6 @@ mod tests {
     }
 
     #[test]
-    fn a_table_of_each_capacity_fits_its_bound() {
-        /// The bytes that a set requests for `capacity` entries, and the
-        /// capacity that it gets.
-        fn requested<T: std::hash::Hash + Eq>(capacity: usize) -> (usize, u64) {
-            let mut set = HashSet::<T>::new();
-            crate::test_alloc::start();
-            set.try_reserve(capacity).unwrap();
-            let report = crate::test_alloc::stop();
-            (set.capacity(), report.peak_real as u64)
-        }
-        for capacity in (3..=14).map(|bits| 7usize << (bits - 3)).chain([3]) {
-            for (got, bytes, entry) in [
-                {
-                    let (got, bytes) = requested::<String>(capacity);
-                    (got, bytes, size_of::<String>())
-                },
-                {
-                    let (got, bytes) = requested::<(String, usize)>(capacity);
-                    (got, bytes, size_of::<(String, usize)>())
-                },
-            ] {
-                assert_eq!(got, capacity);
-                assert!(
-                    bytes <= table_bytes(capacity, entry),
-                    "{capacity} entries of {entry} bytes ask {bytes}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_charge_for_a_table_covers_it_at_every_size() {
-        // The keys exist before the measure, so the heap it sees is that of
-        // the two tables alone.
-        let keys: Vec<(String, String)> = (0..14_337)
-            .map(|n: u32| (n.to_string(), n.to_string()))
-            .collect();
-        let mut budget = Budget::default();
-        let mut used = HashSet::new();
-        let mut next_suffix = HashMap::new();
-        crate::test_alloc::start();
-        for (name, unique) in keys {
-            let before = budget.used().memory_bytes;
-            charge_table_growth(
-                &mut budget,
-                used.len(),
-                used.capacity(),
-                size_of::<String>(),
-            )
-            .unwrap();
-            charge_table_growth(
-                &mut budget,
-                next_suffix.len(),
-                next_suffix.capacity(),
-                size_of::<(String, usize)>(),
-            )
-            .unwrap();
-            crate::test_alloc::charge((budget.used().memory_bytes - before) as i64);
-            let most = (
-                grown_capacity(used.capacity()),
-                grown_capacity(next_suffix.capacity()),
-            );
-            used.try_reserve(1).unwrap();
-            next_suffix.try_reserve(1).unwrap();
-            assert!(used.capacity() <= most.0 && next_suffix.capacity() <= most.1);
-            used.insert(unique);
-            next_suffix.insert(name, 1usize);
-        }
-        let report = crate::test_alloc::stop();
-        assert!(report.events > 0 && report.worst_excess <= 0, "{report:?}");
-    }
-
-    #[test]
     fn the_table_of_a_flag_name_is_refused_before_it_grows() {
         let limited = |memory_bytes| {
             Budget::new(Limits {
@@ -2179,11 +2163,11 @@ mod tests {
                 ..Limits::default()
             })
         };
-        let bytes = table_bytes(3, size_of::<String>());
-        assert!(charge_table_growth(&mut limited(bytes), 0, 0, size_of::<String>()).is_ok());
-        assert!(charge_table_growth(&mut limited(bytes - 1), 0, 0, size_of::<String>()).is_err());
+        let bytes = table_bytes::<String>(3);
+        assert!(charge_growth::<String>(&mut limited(bytes), 0, 0).is_ok());
+        assert!(charge_growth::<String>(&mut limited(bytes - 1), 0, 0).is_err());
         // A table with room grows nothing.
-        assert!(charge_table_growth(&mut limited(0), 2, 3, size_of::<String>()).is_ok());
+        assert!(charge_growth::<String>(&mut limited(0), 2, 3).is_ok());
     }
 
     #[test]
@@ -2233,8 +2217,8 @@ mod tests {
                     next_suffix: &mut HashMap<String, usize>| {
             emit_flag(out, budget, used, next_suffix, &name, 1, Va(0x401000))
         };
-        let names = table_bytes(3, size_of::<String>());
-        let suffixes = table_bytes(3, size_of::<(String, usize)>());
+        let names = table_bytes::<String>(3);
+        let suffixes = table_bytes::<(String, usize)>(3);
         // The name being built and the copy that each table keeps.
         let before_tables = (LEN + 32) + 2 * LEN;
 

@@ -28,6 +28,7 @@ use crate::methods::{
 };
 use crate::program::{ProgramSet, Supposition};
 use crate::rtti::{VmtLayout, section_work};
+use crate::sorting::sort_by_key;
 use crate::symbols::{ExportTarget, ImportTarget};
 use crate::{Budget, Result, Rva, Va};
 
@@ -280,7 +281,7 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
             budget.allocate(&mut order, exports.len())?;
             budget.sort(exports.len())?;
             order.extend(0..exports.len() as u32);
-            order.sort_unstable_by_key(|&at| (exports[at as usize].ordinal, at));
+            sort_by_key(&mut order, budget, |&at| (exports[at as usize].ordinal, at))?;
             names.push(order);
             let mut own = Vec::new();
             let mut bytes = 0;
@@ -300,7 +301,7 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
             }
             budget.sort(own.len())?;
             budget.work(2 * search_work(own.len()) * bytes)?;
-            own.sort_unstable();
+            sort_by_key(&mut own, budget, |&item| item)?;
             imported.push(own);
         }
         let symbols = Symbols::build(symbols, budget)?;

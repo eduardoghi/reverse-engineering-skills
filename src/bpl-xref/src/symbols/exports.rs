@@ -7,6 +7,7 @@ use object::pe;
 use super::{TableIssue, TableStatus, advance};
 use crate::cfg::search_work;
 use crate::image::{MAX_NAME, head, table};
+use crate::sorting::sort_by_key;
 use crate::{Budget, Error, ImageId, PeView, Result, Rva};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +45,12 @@ pub enum ExportKind {
     Data,
     /// A named address that cannot be classified from the export name alone.
     Unknown,
+}
+
+/// The work of [`classify_export_name`], which reads a name at most twice, and
+/// of the step to the name.
+pub(crate) fn classify_work(name: &[u8]) -> u64 {
+    (name.len() as u64).saturating_mul(2).saturating_add(1)
 }
 
 /// Classifies an export name without assuming that every executable target is
@@ -240,9 +247,9 @@ impl<'a> ExportTable<'a> {
                 .push((result.name_hash.hash_one(name), index as u32));
         }
         budget.sort(result.by_name.len())?;
-        result.by_name.sort_unstable();
+        sort_by_key(&mut result.by_name, budget, |&item| item)?;
         budget.sort(result.by_rva.len())?;
-        result.by_rva.sort_unstable();
+        sort_by_key(&mut result.by_rva, budget, |&item| item)?;
         result
             .status
             .finish(has_forwarder || !result.by_rva.is_empty());

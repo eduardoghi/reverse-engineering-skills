@@ -110,8 +110,9 @@ among the slots without an address. Relocation targets are read through
 `Relocations::scan_highlow`, which avoids materializing one record per relocation in
 large packages. That pass checks each target against the headers or the section that
 held the previous one, and searches the section table, paying first, only for a target
-outside them. A consumer that reads the dword at a target searches the section table
-again, without paying. Unicode printability comes from a generated table for Python
+outside them. `Patched` gives each consumer the dword at the target from the region that
+the pass found, and only bytes that start in another region take, and pay for, one more
+search. Unicode printability comes from a generated table for Python
 3.14.10 `unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid
 resource and relocation recovery is kept in the analysis result and reported on stderr,
 while stdout stays identical for valid files.
@@ -121,7 +122,8 @@ while stdout stays identical for valid files.
 `str` and `flags` share a compact inverse reference index. With a relocation table,
 one pass over the HIGHLOW slots stores `(target, site)` pairs sorted by target, so each
 query is a binary search instead of another full scan. Without a relocation table the
-fallback scans code once for the requested targets and caches the result. Complete,
+fallback scans code once for the requested targets and caches the result, and `str`
+requests the targets of all its needles together. Complete,
 partial, invalid and absent relocation states remain distinct. A partial table only
 indexes validated slots, and an invalid table does not fall back to code scanning.
 
@@ -163,7 +165,9 @@ The export names that `str` and `calls` read are paid too. The list of the
 exports around a site pays each name before classifying it, whether or not it is
 listed. A resourcestring line of `str` pays each search before making it, of its
 id among the texts and the records and, for each record, of its export name and
-of its references.
+of its references. The records of an id come in the order in which the scan of the
+relocations, or of the aligned pairs without them, finds them. The Python
+reference takes the relocations from a set.
 
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
@@ -206,8 +210,10 @@ which takes a dash before a digit as a value. `sites::scan_direct_sites`
 finds the same sites as the Python scan, every `E8`/`E9`, `0F 8x` and `7x`/`EB` whose
 target is queried, in the file bytes of each executable section. It shares the loop
 over direct calls with the code index, charges three units per byte for each block of
-4 KiB before reading it and one search per candidate, and keeps the last address of the
-last block scanned in full when a quota stops it. A `jcc rel32` that ends at the last
+4 KiB before reading it, one search per candidate and 13 units per site found, which
+pay for its place in the order of its block, and keeps the last address of the
+last block scanned in full when a quota stops it. The sites found by then are in
+order. A `jcc rel32` that ends at the last
 byte of its section counts, which the Python scan misses by one byte. Pointers come from
 the reference index, as in `str`.
 
@@ -1059,7 +1065,9 @@ site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` ma
   allocates by `(t + 1) * (c + c / 7 + 1) + 32` bytes. The maps of the DFM event
   index and the map of the properties of the DFM JSON charge it before the table
   is made or grows, so the old table and the new one are both covered while both
-  live, and charge apart the text and the lists that the entries own. The sets of
+  live, and charge apart the text and the lists that the entries own. So do the
+  tables of `flags`, of `fingerprint`, of the ancestors of a class and of the starts of the
+  code index. The sets of
   the dataflow count their table by it, as Local dataflow describes. Counting
   allocator tests compare the bound with the real allocations at every size up
   to 14,337 for the entries charged, or for others of the same size. The maps
@@ -1067,6 +1075,11 @@ site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` ma
   tested at the sizes around each growth. The layout is not one that the
   standard library promises, so those tests are what a new toolchain has to
   pass.
+- `Budget::sort` charges `n` items `n * (log2(n) + 1)` units, with the logarithm
+  rounded down, before their sort runs. The merge of `src/sorting.rs` never
+  compares more than that, whatever the order of the items. A list of more than
+  33 items out of order also takes up to the memory of half of it, and a list
+  whose items own memory takes four bytes for each. Both are charged first.
 
 Sources for the mapping policy are Microsoft's format, the Corkami samples and
 the Wine implementation, with repository fixtures and real Delphi binaries as
@@ -1709,7 +1722,8 @@ index load and every address entry must carry a HIGHLOW relocation, and a
 damaged directory rejects every table (`JumpTableUnrelocated`). The relocation
 index is built once per session and image as session memory. Its scan spends only
 the work that the session and the parent have above the reserve of `finish`, and
-the quota that refuses it is the one of the two with less left. Every entry must
+the quota that refuses it is the one of the two with less left. Relocations out
+of order also pay for the comparisons and the moves that sort them. Every entry must
 point into executable code, and no target inside the span may start inside a
 kept instruction, at a failed decode or inside table data
 (`JumpTableTargetInvalid`).
@@ -2007,7 +2021,9 @@ that point a batch never fails for a quota. Its working memory is reserved as
 temporary CFG memory in two parts, the order and slot of every requested
 address (8 bytes each) and, once the batch is sorted, the planning of every
 distinct address, so repeated addresses are planned once. Both sorts are
-charged before they run. When a reservation or a sort charge does not fit,
+charged before they run, and one of more than 33 items out of order holds up to
+the memory of half of them more while it runs. When a reservation or a sort
+charge does not fit,
 every code address is answered `Budget` and every other address `NotCode`, as
 a single query with the same quota would answer, and the working memory is
 released after every working buffer is dropped. The addresses examined again
@@ -2235,7 +2251,8 @@ of two claims, 4 bytes of order and the query itself (8 bytes for an address,
 16 for a branch or operand site). On 64-bit targets that is 236 bytes for
 `claims`, 244 for `branch_claims`, 212 for `operand_claims` and 108 for
 `owner_claims`, and the buffer is fixed at 128 answers (14 KiB, or 12 KiB for
-`operand_claims`). The
+`operand_claims`). Queries out of order take up to 2 bytes more each, for their
+sort. The
 queries are deduplicated and sorted, then
 asked in batches of `CLAIM_BATCH` (128) in ascending order. The first batch
 with a query whose claim has a refusal, or that the parent refused as a
@@ -2633,8 +2650,10 @@ interface of the files, so such a call has candidates and no target.
   are `incomplete`, never with a shorter list, which the exit status shows. One quota serves all
   the sites of a run, so ask for those left again in more runs with fewer sites in each. In a
   large file 100 sites may not fit in one run.
-- What is written costs one unit of work for each byte, as many times as the site is asked and
-  the same in both formats. The answers for every call of a large package do not fit in one
+- What is written costs one unit of work for each byte and, in the text, one more for each
+  comparison that puts its rows in order. The price is that of the costlier format, so it is the
+  same in both, and it is paid as many times as the site is asked. The answers for
+  every call of a large package do not fit in one
   run, so most of them are `incomplete`, and the sites have to be divided among more runs.
 - The claims read the basic block of a call again for every 128 sites asked in it, so a block
   with more than a thousand of them may spend the quota of that reading before any site has an
@@ -2715,14 +2734,16 @@ within that depth, so the results are kept by `(f, d, chain ∩ R(f, d))`, with
 the positions of those ancestors, and the answer does not depend on the order
 of the queries. The evaluation uses an explicit stack. Its work grows with the
 distinct functions and keys reached, not with the paths, and the parent pays
-for the summaries, the reach sets and the memo, about 100 bytes per entry plus
-8 to 24 per address it keeps, and for each open frame, its stack entry and
+for the tables of the summaries, the reach sets and the memo by the bound of a
+hash table (see [Reading policy](#reading-policy)), for the addresses that their
+entries keep, and for each open frame, its stack entry and
 the tokens of its callees. The search of the name of each queried address, the
 read of its prologue and the check that it is data are charged by the number of
 names, of sections and of starts before they run. The scan of the chain for a
 recursion and the search of the ancestors in a reach set are charged by the
 length of the chain before they run. The summary of a function reads the calls
-that its flow keeps, so every function is decoded once, by the hashing pass.
+that its flow keeps, so every function is decoded once, by the hashing pass. The name
+at the end of a line is paid for before any of the line is written.
 
 ### Local dataflow
 
@@ -2877,16 +2898,16 @@ recalibrated it), and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
 `CfgResource::Dataflow`. Besides their current buffers the sets count the table
 that the last growth of their index left behind, which also covers the buffer
-that the last growth of their list left. The sets are compared with the ceiling
-only when the entry state of a successor changes. Sets made after the last such
-change are never compared, so a flow can end `exact` while holding more than its
-ceiling. Each operation pays its weight, and each search, walk,
+that the last growth of their list left. The states and the sets are compared with
+the ceiling after each visit of a block, also one that changes no successor, and
+after each change of an entry state. Each operation pays its weight, and each search, walk,
 copy or shift of the positions pays before it runs a bound on its work that the transfer computes in
 constant time, one unit per key or listed position, as does the copy of the entry state of a
 block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
 span, turn the search of a key into one read. The flow builds them at once for a span of at
 most 1024 offsets and, up to 4096, once the searches made without them cost what building
-them costs, and their bytes count toward the memory ceiling.
+them costs, and their bytes count toward the memory ceiling. So does the list of the
+offsets that the first phase finds, with the memory of its sort.
 `examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
 measures the steps, the work and the memory per instruction of every flow,
 counts per exact flow the points with an unknown ESP, the accesses through a

@@ -61,6 +61,7 @@ use crate::locate::Exhaustion;
 use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposition};
 use crate::sites::parent_exhaustion;
+use crate::sorting::sort_by_key;
 use crate::types::{self, MissingSet, ObjectReader};
 use crate::{Budget, Error, FileTables, PeView, Va};
 
@@ -459,7 +460,7 @@ impl Asked {
         let mut distinct: Vec<Va> = Vec::new();
         budget.allocate(&mut distinct, sites.len())?;
         distinct.extend_from_slice(sites);
-        distinct.sort_unstable();
+        sort_by_key(&mut distinct, budget, |&item| item)?;
         distinct.dedup();
         let mut places: Vec<usize> = Vec::new();
         budget.allocate(&mut places, sites.len())?;
@@ -471,7 +472,7 @@ impl Asked {
         let mut ascending: Vec<usize> = Vec::new();
         budget.allocate(&mut ascending, sites.len())?;
         ascending.extend_from_slice(&places);
-        ascending.sort_unstable();
+        sort_by_key(&mut ascending, budget, |&item| item)?;
         Ok(Self {
             distinct,
             places,
@@ -511,6 +512,8 @@ impl<'t> Answer<'t> {
         match lists.of(traced, at, facts) {
             Ok(found) => {
                 answer.lists.extend(found);
+                // One for each table of a call, at most 17, which is what
+                // `write::site_bytes` pays for.
                 answer.lists.sort_unstable_by_key(|list| list.tables);
             }
             Err(stop) => {
@@ -639,7 +642,7 @@ impl Place<'_, '_, '_> {
     /// The quota that left it without an answer.
     fn stopped(&self) -> Option<Exhaustion> {
         let facts = self.traced.sites[self.at].1.facts.as_ref()?;
-        Answer::of(self.traced, self.lists, self.at, facts).stopped
+        self.lists.of(self.traced, self.at, facts).err()
     }
 }
 

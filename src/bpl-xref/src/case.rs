@@ -102,13 +102,14 @@ use crate::cfg::{
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
 use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
-use crate::locate::{Coverage, Exhaustion, Place, Symbol};
+use crate::locate::{Coverage, Exhaustion, Place};
 use crate::sites::parent_exhaustion;
-use crate::strings::{budgeted_sort, safe_bytes};
+use crate::sorting::{sort_by_key, sort_held, sort_moving_by_key, sort_room};
+use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound, safe_bytes};
 use crate::x86::{
     DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register, format_instruction,
 };
-use crate::{Budget, Counters, Error, ImportTarget, PeView, Rva, Va};
+use crate::{Budget, Counters, Error, PeView, Rva, Va};
 
 /// Bytes before the jump where the unanchored runs start, as the Python
 /// reference reads them.
@@ -349,10 +350,14 @@ pub enum CaseOutcome {
     NotCode(Place),
 }
 
-/// Answers for the sites of one query, in their order.
+/// Answers for the sites of one query. A site asked more than once has one
+/// answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CaseReport {
-    pub outcomes: Vec<CaseOutcome>,
+    /// Those of the distinct sites, by address.
+    answers: Vec<Option<CaseOutcome>>,
+    /// The place in `answers` of each site asked.
+    places: Vec<usize>,
     /// Distinct sites, and those that a quota stopped.
     pub distinct: u64,
     pub not_analyzed: u64,
@@ -370,6 +375,17 @@ pub struct CaseReport {
     /// keeps counting when a map read from the bytes answers it.
     pub cut_short: u64,
     pub cut_short_at: Option<(Va, Exhaustion)>,
+}
+
+impl CaseReport {
+    /// The answer of each site asked, in their order.
+    pub fn outcomes(&self) -> impl ExactSizeIterator<Item = &CaseOutcome> {
+        self.places.iter().map(|&place| {
+            self.answers[place]
+                .as_ref()
+                .expect("every distinct site is answered")
+        })
+    }
 }
 
 /// The sites of a command, their claims, and the positions of the distinct
@@ -425,7 +441,12 @@ fn answer_sites(
                 },
             });
         }
-        pending.sort_by_key(|&(start, _, position)| (start, position));
+        let sorted = sort_moving_by_key(pending, cfg.parent_mut(), |&(start, _, position)| {
+            (start, position)
+        });
+        if let (Err(error), [(_, _, first), ..]) = (sorted, &pending[..]) {
+            halt(&mut stop, sites[order[*first]], parent_resource(&error));
+        }
         for group in pending.chunk_by_mut(|first, second| first.0 == second.0) {
             let start = group[0].0;
             let flow = match stop {
@@ -557,13 +578,14 @@ fn answer_again<'a, 'b>(
     let mut counts: Vec<usize> = Vec::new();
     let paid = budget
         .sort(changed.len())
+        .and_then(|()| budget.reserve(sort_room::<u32>(changed.len())))
         .and_then(|()| budget.sort(changed.len()))
         .and_then(|()| budget.sort(sites.len()))
         .and_then(|()| budget.work(order.len() as u64))
         .and_then(|()| budget.allocate(&mut pending, changed.len()))
         .and_then(|()| budget.allocate(&mut again, order.len()))
         .and_then(|()| budget.allocate(&mut counts, order.len()));
-    changed.sort_unstable();
+    sort_held(&mut changed);
     let positions = || {
         (0..order.len()).filter(|&position| {
             u32::try_from(order[position]).is_ok_and(|at| changed.binary_search(&at).is_ok())
@@ -754,8 +776,22 @@ pub(crate) fn answers<'a, 'b>(
     budget.allocate(&mut order, sites.len())?;
     budget.sort(sites.len())?;
     order.extend(0..sites.len());
-    order.sort_by_key(|&at| sites[at]);
-    order.dedup_by_key(|at| sites[*at]);
+    sort_by_key(&mut order, budget, |&at| sites[at])?;
+    // One pass drops the repeated ones and gives each site its place.
+    let mut places: Vec<usize> = Vec::new();
+    budget.allocate(&mut places, sites.len())?;
+    places.resize(sites.len(), 0);
+    budget.work(sites.len() as u64)?;
+    let mut kept = 0;
+    for next in 0..order.len() {
+        let at = order[next];
+        if kept == 0 || sites[order[kept - 1]] != sites[at] {
+            order[kept] = at;
+            kept += 1;
+        }
+        places[at] = kept - 1;
+    }
+    order.truncate(kept);
     let mut distinct: Vec<Option<CaseOutcome>> = Vec::new();
     budget.allocate(&mut distinct, order.len())?;
     distinct.resize(order.len(), None);
@@ -781,12 +817,9 @@ pub(crate) fn answers<'a, 'b>(
         &mut distinct,
         &mut stopped_at,
     )?;
-    let mut outcomes = Vec::new();
-    analysis.budget().allocate(&mut outcomes, sites.len())?;
-    let position = |site: Va| order.partition_point(|&at| sites[at] < site);
     let mut trial = analysis.budget().trial();
-    let written = sites.iter().enumerate().try_for_each(|(at, &site)| {
-        distinct[position(site)]
+    let written = places.iter().enumerate().try_for_each(|(at, &place)| {
+        distinct[place]
             .as_ref()
             .map_or(Ok(()), |outcome| text(analysis, at, outcome, &mut trial))
     });
@@ -865,15 +898,9 @@ pub(crate) fn answers<'a, 'b>(
             cut_short_at.get_or_insert((sites[at], cause));
         }
     }
-    for &site in sites {
-        outcomes.push(
-            distinct[position(site)]
-                .clone()
-                .expect("every distinct site is answered"),
-        );
-    }
     let report = CaseReport {
-        outcomes,
+        answers: distinct,
+        places,
         distinct: order.len() as u64,
         not_analyzed,
         stopped_at,
@@ -1995,7 +2022,7 @@ pub fn run_case<W: Write>(
     // charged.
     let mut budget = paid.map_or_else(|| analysis.budget().trial(), Budget::of);
     let mut written = Ok(());
-    for ((argument, _), outcome) in sites.iter().zip(&report.outcomes) {
+    for ((argument, _), outcome) in sites.iter().zip(report.outcomes()) {
         written =
             written.and_then(|()| write_outcome(out, analysis, &mut budget, argument, outcome));
     }
@@ -2221,6 +2248,37 @@ fn unknown_text(cause: UnknownArithmetic) -> String {
     }
 }
 
+/// The positions of `slots`, each with that of the first slot of the same
+/// target, in ascending order. So the values of a target are together, and the
+/// targets are in the order of their first value. Charges [`grouping_work`]
+/// whatever the order of the slots, as a map is written once to count what its
+/// text costs and once more with no more than that.
+fn by_target(slots: &[Slot], budget: &mut Budget) -> Result<Vec<(u64, u32)>, Error> {
+    budget.work(grouping_work(slots.len())?)?;
+    let mut order = Vec::new();
+    budget.allocate(&mut order, slots.len())?;
+    order.extend((0u32..).zip(slots).map(|(at, slot)| (slot.target.0, at)));
+    counted_sort(&mut order);
+    let mut group = None;
+    for (key, at) in &mut order {
+        let first = match group {
+            Some((target, first)) if target == *key => first,
+            _ => u64::from(*at),
+        };
+        group = Some((*key, first));
+        *key = first;
+    }
+    counted_sort(&mut order);
+    Ok(order)
+}
+
+/// The work of [`by_target`] on `slots` slots, with the most comparisons that its
+/// two sorts make.
+fn grouping_work(slots: usize) -> Result<u64, Error> {
+    let sort = counted_sort_bound(slots)?;
+    Ok((2 * slots as u64).saturating_add(sort.saturating_mul(2)))
+}
+
 fn write_map<W: Write>(
     out: &mut W,
     analysis: &mut Analysis<'_, '_>,
@@ -2359,37 +2417,26 @@ fn write_map<W: Write>(
             i64::from(offset).unsigned_abs()
         )?;
     }
-    // Values grouped by target, in the order of their first value.
-    let mut groups: Vec<(Va, bool, Vec<u32>)> = Vec::new();
-    for slot in &map.slots {
-        match groups
-            .iter_mut()
-            .find(|(target, _, _)| *target == slot.target)
-        {
-            Some((_, _, values)) => values.push(slot.value),
-            None => groups.push((slot.target, slot.outside_span, vec![slot.value])),
+    let order = by_target(&map.slots, budget)?;
+    for group in order.chunk_by(|one, next| one.0 == next.0) {
+        let first = &map.slots[group[0].1 as usize];
+        let name = target_name(analysis, budget, first.target)?;
+        for (at, &(_, slot)) in group.iter().enumerate() {
+            let value = map.slots[slot as usize].value;
+            write!(out, "{}", if at == 0 { "    " } else { ", " })?;
+            match map.label_offset {
+                Some(offset) => write!(out, "{} ({value})", (value as i32).wrapping_sub(offset))?,
+                None => write!(out, "{value}")?,
+            }
         }
-    }
-    budget.work(map.slots.len() as u64)?;
-    for (target, outside_span, values) in &groups {
-        let values: Vec<String> = values
-            .iter()
-            .map(|&value| match map.label_offset {
-                Some(offset) => {
-                    let label = (value as i32).wrapping_sub(offset);
-                    format!("{label} ({value})")
-                }
-                None => value.to_string(),
-            })
-            .collect();
-        write!(out, "    {} -> 0x{:08x}", values.join(", "), target.0)?;
-        if let Some(name) = target_name(analysis, budget, *target)? {
+        write!(out, " -> 0x{:08x}", first.target.0)?;
+        if let Some(name) = name {
             write!(out, " {name}")?;
         }
-        if *outside_span {
+        if first.outside_span {
             write!(out, " (outside the flow span)")?;
         }
-        if Some(*target) == map.default {
+        if Some(first.target) == map.default {
             write!(out, " (default)")?;
         }
         writeln!(out)?;
@@ -2407,14 +2454,7 @@ fn target_name(
     budget: &mut Budget,
     target: Va,
 ) -> Result<Option<String>, Error> {
-    Ok(match analysis.call_target_name_on(target, budget)? {
-        Some(Symbol::Export(export)) => Some(safe_bytes(export.name)),
-        Some(Symbol::ImportThunk { target, .. }) => Some(match target {
-            ImportTarget::Name { name, .. } => safe_bytes(name),
-            ImportTarget::Ordinal(ordinal) => format!("ord{ordinal}"),
-        }),
-        _ => None,
-    })
+    analysis.call_target_text_on(target, budget, |ordinal| Some(format!("ord{ordinal}")))
 }
 
 /// A site address as the Python reference reads it with `int(text, 16)`,
@@ -2453,7 +2493,7 @@ mod locate_images;
 mod tests {
     use super::locate_images::{BASE, Pe};
     use super::*;
-    use crate::Budget;
+    use crate::Limits;
     use crate::cfg::CfgLimits;
 
     #[test]
@@ -2517,6 +2557,29 @@ mod tests {
         (pe.build(), site)
     }
 
+    /// What a site costs each time that it is asked again, besides the order of
+    /// the sites, to the unit, so that nothing of it is read or kept without its
+    /// charge.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_repeated_site_pays_for_its_place() {
+        let (data, site) = switch("Dispatch", false, false);
+        let used = |copies: usize| {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let at = Va(BASE + u64::from(site));
+            let report = case_maps(&mut analysis, &vec![at; copies]).unwrap();
+            assert_eq!((report.outcomes().len(), report.answers.len()), (copies, 1));
+            let mut sorted = Budget::default();
+            sorted.sort(copies).unwrap();
+            let used = analysis.budget().used();
+            (used.work - sorted.used().work, used.memory_bytes)
+        };
+        let [few, many] = [1_000, 3_000].map(used);
+        assert_eq!([many.0 - few.0, many.1 - few.1], [31 * 2_000, 132 * 2_000]);
+    }
+
     /// The check of the map of [`switch`], with `work` units of parent work
     /// left, given the work of the lookup of a start, and `memory` bytes of
     /// parent memory left. Returns the map, what the check returns, the work
@@ -2543,7 +2606,7 @@ mod tests {
         let mut analysis = Analysis::new(&view, &mut budget);
         let at = Va(BASE + u64::from(site));
         let report = case_maps(&mut analysis, &[at]).unwrap();
-        let mut distinct = vec![Some(report.outcomes[0].clone()); times];
+        let mut distinct = vec![report.answers[0].clone(); times];
         let pending: Vec<_> = (0..times)
             .map(|position| (Va(BASE + 0x1100), Hold::Exact, position))
             .collect();
@@ -3055,5 +3118,54 @@ mod tests {
             assert_eq!(outcome, Some(fact));
         }
         assert_eq!(unchecked, Some((2, cause)));
+    }
+
+    /// Grouping the slots of a map pays for at least the comparisons that it
+    /// makes, the same whatever their order, and gives the groups that a search
+    /// of each slot among the earlier ones gives.
+    #[test]
+    fn grouping_the_slots_pays_for_what_it_compares() {
+        let mut state = 7u32;
+        for count in [0usize, 1, 2, 31, 32, 33, 1_024, 4_096] {
+            for kinds in [1, 2, 40, u32::MAX] {
+                let slots: Vec<Slot> = (0..count as u32)
+                    .map(|value| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        Slot {
+                            value,
+                            entry: value,
+                            target: Va(u64::from((state >> 8) % kinds)),
+                            outside_span: false,
+                        }
+                    })
+                    .collect();
+                let most = grouping_work(count).unwrap();
+                let mut budget = Budget::new(Limits {
+                    work: most,
+                    ..Limits::default()
+                });
+                crate::LOOKED.set(0);
+                let order = by_target(&slots, &mut budget).unwrap();
+                let compared = crate::LOOKED.get();
+                let paid = budget.used().work;
+                assert!(compared <= paid, "{count} {compared} {paid}");
+                assert_eq!(paid, most, "{count}");
+                let mut groups: Vec<(Va, Vec<u32>)> = Vec::new();
+                for slot in &slots {
+                    match groups.iter_mut().find(|(target, _)| *target == slot.target) {
+                        Some((_, values)) => values.push(slot.value),
+                        None => groups.push((slot.target, vec![slot.value])),
+                    }
+                }
+                let found: Vec<(Va, Vec<u32>)> = order
+                    .chunk_by(|one, next| one.0 == next.0)
+                    .map(|group| {
+                        let values = group.iter().map(|&(_, slot)| slot).collect();
+                        (slots[group[0].1 as usize].target, values)
+                    })
+                    .collect();
+                assert_eq!(found, groups);
+            }
+        }
     }
 }

@@ -60,7 +60,8 @@ use super::state::{Keys, State, overwritten, search_work, spend};
 use crate::locate::Exhaustion;
 use crate::semantics::ops;
 pub(crate) use crate::semantics::ops::{
-    BinOp, Mem, NO_REG, NO_SUMMARY, Op, Segment, Src, UNKNOWN_BASE, UnOp, View, memory_operands,
+    BinOp, MEMORY_OPERANDS, Mem, NO_REG, NO_SUMMARY, Op, Segment, Src, UNKNOWN_BASE, UnOp, View,
+    memory_operands,
 };
 use crate::x86::Instruction;
 

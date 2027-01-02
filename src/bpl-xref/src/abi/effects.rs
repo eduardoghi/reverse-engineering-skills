@@ -86,6 +86,7 @@ use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signat
 use crate::cfg::{
     CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, FRAME_STUB_BY_NAME,
     FRAME_STUB_BY_SIGNATURE, Flow, FlowCache, FlowOptions, FrameKind, UnresolvedReason, WorkKind,
+    search_work,
 };
 use crate::code_index::CodeIndex;
 use crate::dataflow::{
@@ -1069,7 +1070,13 @@ impl EffectCache {
         let va = Va(image.image_base().0 + u64::from(rva));
         // names at the target, the weakest completeness and the join of their stacks
         let functions = index.exports();
-        let first = functions.partition_point(|export| export.va < va);
+        if let Err(error) = budget.parent_mut().work(search_work(functions.len())) {
+            return Ok(Err(quota(error)));
+        }
+        let first = functions.partition_point(|export| {
+            crate::look();
+            export.va < va
+        });
         let mut info = NameInfo::None;
         let mut row = None;
         for export in functions[first..]
@@ -1408,7 +1415,14 @@ impl EffectCache {
         ) = (count, effect.self_kind)
         {
             let exports = index.exports();
-            let first = exports.partition_point(|export| export.va < va);
+            budget
+                .parent_mut()
+                .work(search_work(exports.len()))
+                .map_err(|error| Exhaustion::Cfg(CfgStop::Budget(error).resource()))?;
+            let first = exports.partition_point(|export| {
+                crate::look();
+                export.va < va
+            });
             let mut settled: Option<SelfKind> = None;
             for export in exports[first..].iter().take_while(|export| export.va == va) {
                 budget

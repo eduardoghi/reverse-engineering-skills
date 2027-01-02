@@ -11,6 +11,8 @@ use memchr::memchr_iter;
 use object::pe;
 
 use crate::cfg::search_work;
+use crate::hash_bytes::charge_growth;
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::strings::{budgeted_sort, decode_cp1252, for_each_section_bytes, in_code};
 use crate::symbols::{
     ImportSlot, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
@@ -214,7 +216,8 @@ impl ClassIndex {
                     Vec::new(),
                 ),
                 Ok(Some(_)) => {
-                    let status = Relocations::scan_highlow(image, budget, |budget, rva| {
+                    let status = Relocations::scan_highlow(image, budget, |budget, patched| {
+                        let rva = patched.rva;
                         let from = |(first, bytes): (Rva, &'a [u8])| {
                             let at = rva.0.checked_sub(first.0)?;
                             bytes.get(at as usize..).filter(|rest| !rest.is_empty())
@@ -1458,7 +1461,7 @@ fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Ve
 
 fn sort_candidates(candidates: &mut Vec<(Va, Vec<u8>)>, budget: &mut Budget) -> Result<()> {
     budget.sort(candidates.len())?;
-    candidates.sort_unstable_by_key(|left| left.0);
+    sort_moving_by_key(candidates, budget, |left| left.0)?;
     budget.work(candidates.len() as u64)?;
     let mut last: Option<Va> = None;
     candidates.retain(|(vmt, _)| {
@@ -1683,7 +1686,7 @@ fn build_marks(
         }
     }
     budget.sort(marks.len())?;
-    marks.sort_unstable();
+    sort_by_key(&mut marks, budget, |&item| item)?;
     marks.dedup();
     Ok(marks)
 }
@@ -1723,26 +1726,11 @@ fn class_name_in(
     })
 }
 
-/// Upper bound of the heap of a hash table with room for `capacity` entries
-/// of `size` bytes. The table has a power of two of buckets and at least
-/// seven eighths of them can be used. Each bucket has an entry and one control
-/// byte, besides one more group of control bytes and the alignment.
-fn table_bytes(capacity: usize, size: usize) -> u64 {
-    let buckets = (capacity as u64)
-        .saturating_add(capacity as u64 / 7)
-        .saturating_add(1);
-    buckets.saturating_mul(size as u64 + 1).saturating_add(32)
-}
-
 /// Makes room for one more address. A full table is replaced by one with
 /// twice the buckets, whose memory is charged whole before it exists, since
 /// both are there while the entries move.
 fn reserve_one(seen: &mut HashSet<u64>, budget: &mut Budget) -> Result<()> {
-    if seen.len() < seen.capacity() {
-        return Ok(());
-    }
-    let next = (2 * seen.capacity() + 1).max(3);
-    budget.reserve(table_bytes(next, size_of::<u64>()))?;
+    charge_growth::<u64>(budget, seen.len(), seen.capacity())?;
     seen.try_reserve(1).map_err(|_| Error::Allocation)
 }
 
@@ -1961,6 +1949,7 @@ fn lower_from_the_end(text: &str) -> impl Iterator<Item = char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash_bytes::table_bytes;
 
     /// The budget counts these records by their size, so another size would
     /// move the point where a command that runs out of memory stops.
@@ -1978,7 +1967,7 @@ mod tests {
         let mut seen = HashSet::new();
         let mut paid = 0;
         for address in 0..14_337u64 {
-            let before = table_bytes(seen.capacity(), size_of::<u64>());
+            let before = table_bytes::<u64>(seen.capacity());
             crate::test_alloc::start();
             reserve_one(&mut seen, &mut budget).unwrap();
             assert!(seen.insert(address));
@@ -1986,7 +1975,7 @@ mod tests {
             let charged = budget.used().memory_bytes - paid;
             paid += charged;
             assert!(peak <= charged, "{address}: {peak} bytes for {charged}");
-            assert!(table_bytes(seen.capacity(), size_of::<u64>()) <= before.max(charged));
+            assert!(table_bytes::<u64>(seen.capacity()) <= before.max(charged));
             // The bound is not loose, so that a deep line still fits.
             assert!(charged <= 2 * peak, "{address}: {charged} for {peak}");
         }

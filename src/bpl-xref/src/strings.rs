@@ -2,7 +2,9 @@ use std::cmp::{Ordering, Reverse};
 
 use memchr::memmem;
 
+use crate::code_index::sort_bound;
 use crate::resources::Resources;
+use crate::sorting::{sort_by_key, sort_moving_by_key};
 use crate::symbols::{ExportTable, ExportTarget, Relocations, TableIssue, TableState, TableStatus};
 use crate::unicode_printable::is_printable;
 use crate::{Budget, Error, PeView, Result, Rva, Va};
@@ -424,6 +426,15 @@ pub(crate) fn in_code(image: &PeView<'_>, va: Va) -> bool {
     image.is_code_extent(va)
 }
 
+/// `name` as every output shows it, paid for before it is written.
+pub(crate) fn safe_budgeted(name: &[u8], budget: &mut Budget) -> Result<String> {
+    budget.work(name.len() as u64)?;
+    let capacity = safe_len(name);
+    budget.work(capacity as u64)?;
+    budget.reserve(capacity as u64)?;
+    Ok(safe_bytes(name))
+}
+
 pub(crate) fn safe_bytes(name: &[u8]) -> String {
     let mut text = String::new();
     push_safe(&mut text, name);
@@ -456,21 +467,22 @@ fn relocation_samples(
             .is_ok()
     };
     let text_lookup = u64::from((texts.len().max(1) as u64).ilog2() + 1);
-    let state = Relocations::scan_highlow(image, budget, |budget, rva| {
-        let va = Va(image.image_base().0 + u64::from(rva.0));
-        let Some(value) = read_u32_va(image, va, budget)? else {
+    let state = Relocations::scan_highlow(image, budget, |budget, patched| {
+        let (rva, va) = (patched.rva, patched.va());
+        let Some(value) = patched.value(budget)? else {
             return Ok(());
         };
         budget.push(&mut samples.targets, Va(u64::from(value)))?;
-        if let Some(off) = va.0.checked_sub(2)
-            && let Some(bytes) = read_va(image, Va(off), 9, budget)?
+        if let Some(before) = rva.0.checked_sub(2)
+            && let Some(bytes) = patched.read(Rva(before), 9, budget)?
             && bytes[0..2] == [0x55, 0x68]
             && bytes[6..9] == [0x64, 0xff, 0x30]
         {
             budget.push(&mut samples.handlers, Va(u64::from(value)))?;
         }
         if !texts.is_empty()
-            && let Some(ident) = read_u32_va(image, Va(va.0 + 4), budget)?
+            && let Some(after) = rva.0.checked_add(4)
+            && let Some(ident) = patched.dword(Rva(after), budget)?
             && value != 0
         {
             budget.work(text_lookup)?;
@@ -520,10 +532,10 @@ fn relocation_samples(
         })?;
     }
     budget.sort(samples.targets.len())?;
-    samples.targets.sort_unstable();
+    sort_by_key(&mut samples.targets, budget, |&item| item)?;
     samples.targets.dedup();
     budget.sort(samples.handlers.len())?;
-    samples.handlers.sort_unstable();
+    sort_by_key(&mut samples.handlers, budget, |&item| item)?;
     samples.handlers.dedup();
     Ok(samples)
 }
@@ -552,30 +564,6 @@ pub(crate) fn for_each_section_bytes<'a>(
         callback(budget, va, &tail[..len])?;
     }
     Ok(())
-}
-
-fn read_va<'a>(
-    image: &PeView<'a>,
-    va: Va,
-    len: usize,
-    budget: &mut Budget,
-) -> Result<Option<&'a [u8]>> {
-    let Some(rva) = image.va_to_rva(va) else {
-        return Ok(None);
-    };
-    let len = u32::try_from(len).map_err(|_| Error::Limit("read length"))?;
-    match image.read(rva, len, budget) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(Error::Malformed(_)) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
-    let Some(raw) = read_va(image, va, 4, budget)? else {
-        return Ok(None);
-    };
-    Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
 }
 
 /// The literals at `targets`, and how many more are too long.
@@ -990,10 +978,12 @@ fn resource_strings(
     }
     budget.sort(texts.len())?;
     // For a repeated language the last table in the file wins.
-    texts.sort_unstable_by_key(|text| (text.id, text.language, Reverse(text.sequence)));
+    sort_moving_by_key(&mut texts, budget, |text| {
+        (text.id, text.language, Reverse(text.sequence))
+    })?;
     texts.dedup_by(|a, b| a.id == b.id && a.language == b.language);
     budget.sort(texts.len())?;
-    texts.sort_unstable_by_key(|text| (text.id, text.language));
+    sort_moving_by_key(&mut texts, budget, |text| (text.id, text.language))?;
     Ok((texts, ranges))
 }
 
@@ -1011,7 +1001,7 @@ fn records_from_candidates(
         }
     }
     budget.sort(records.len())?;
-    records.sort_unstable_by_key(|&(id, _)| id);
+    sort_by_key(&mut records, budget, |&(id, _)| id)?;
     Ok(records)
 }
 
@@ -1021,7 +1011,7 @@ fn common_module(candidates: &[(i64, u32, Va)], budget: &mut Budget) -> Result<O
         budget.push(&mut modules, (module, index))?;
     }
     budget.sort(modules.len())?;
-    modules.sort_unstable();
+    sort_by_key(&mut modules, budget, |&item| item)?;
     let mut best: Option<(u32, usize, usize)> = None;
     let mut index = 0;
     while index < modules.len() {
@@ -1056,7 +1046,7 @@ pub(crate) fn export_names_by_rva<'a>(
         }
     }
     budget.sort(names.len())?;
-    names.sort_unstable_by_key(|&(rva, index, _)| (rva, index));
+    sort_by_key(&mut names, budget, |&(rva, index, _)| (rva, index))?;
     Ok(names)
 }
 
@@ -1363,6 +1353,21 @@ pub(crate) fn counted_sort<T: Ord>(items: &mut [T]) -> u64 {
     compared
 }
 
+/// The most comparisons that [`counted_sort`] makes on `entries` items.
+pub(crate) fn counted_sort_bound(entries: usize) -> Result<u64> {
+    let pass = entries.saturating_sub(1) as u64;
+    Ok(pass.saturating_add(sort_bound(entries)?))
+}
+
+/// Sorts `items` and charges the comparisons that it made, once `budget` covers the most that it
+/// may make.
+pub(crate) fn sort_counted<T: Ord>(items: &mut [T], budget: &mut Budget) -> Result<()> {
+    if budget.remaining_work() < counted_sort_bound(items.len())? {
+        return Err(Error::Limit("work"));
+    }
+    budget.work(counted_sort(items))
+}
+
 /// Moves the item at `root` to its place in the heap below it, with at most two comparisons for
 /// each level.
 fn sift_through<T>(items: &mut [T], root: usize, less: &mut impl FnMut(&T, &T) -> bool) {
@@ -1465,6 +1470,20 @@ mod tests {
             });
             assert_eq!((items, compared), (heap, 2 * (levels - 1)));
         }
+    }
+
+    /// The records of one identifier stay in the order of their addresses. The
+    /// list is longer than those that an unstable sort leaves in order too.
+    #[test]
+    fn the_records_of_an_identifier_keep_their_order() {
+        let candidates: Vec<_> = (0..60u32)
+            .map(|at| (i64::from(at % 3), 1, Va(0x1000 + u64::from(at))))
+            .collect();
+        let records = records_from_candidates(candidates, &mut Budget::default()).unwrap();
+        let expected: Vec<_> = (0..3)
+            .flat_map(|id| (0..20).map(move |at| (id, Va(0x1000 + 3 * at + id as u64))))
+            .collect();
+        assert_eq!(records, expected);
     }
 
     #[test]

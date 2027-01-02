@@ -446,8 +446,9 @@ fn a_variable_pays_for_the_addresses_that_are_read() {
         (work - scan, section)
     };
     let [(none, section), (outside, _), (among, _)] = [None, Some(0), Some(1)].map(read);
-    assert_eq!(outside, none + COUNT * section);
-    let search = 2 * section + 2 * search_work(2);
+    // The four bytes, whose section comes with them.
+    assert_eq!(outside, none + COUNT * 4);
+    let search = section + 2 * search_work(2);
     assert_eq!(among, outside + COUNT * search);
 }
 

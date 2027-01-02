@@ -802,6 +802,9 @@ fn is_setcc(mnemonic: Mnemonic) -> bool {
     )
 }
 
+/// The most memory operands of one operation, those of `pushad` and `popad`.
+pub(crate) const MEMORY_OPERANDS: usize = 8;
+
 /// Calls `f` with every memory operand that `op` reads or writes, the stack
 /// accesses of pushes and pops included, with the state before it.
 pub(crate) fn memory_operands(op: &Op, mut f: impl FnMut(Mem)) {

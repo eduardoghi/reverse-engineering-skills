@@ -385,8 +385,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
     };
     let expected: Vec<_> = entries.collect();
     let mut seen = Vec::new();
-    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
-        seen.push(rva);
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, patched| {
+        seen.push(patched.rva);
         Ok(())
     })
     .unwrap()
@@ -397,8 +397,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
     put_u32(&mut d, RAW + 4, 14);
     let pe = PeView::parse(&d, &mut b).unwrap();
     let mut seen = Vec::new();
-    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
-        seen.push(rva);
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, patched| {
+        seen.push(patched.rva);
         Ok(())
     })
     .unwrap()
@@ -410,8 +410,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
     put_u16(&mut d, RAW + 14, 0x4080);
     let pe = PeView::parse(&d, &mut b).unwrap();
     let mut seen = Vec::new();
-    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
-        seen.push(rva);
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, patched| {
+        seen.push(patched.rva);
         Ok(())
     })
     .unwrap()
@@ -463,6 +463,55 @@ fn reference_index_uses_relocations_and_code_scan_fallbacks() {
             .references(&pe, &[Va(u64::from(second))], &mut b)
             .unwrap(),
         [(Va(0x401048), Va(u64::from(second)))]
+    );
+}
+
+/// A quota that ends anywhere leaves the cache in order, and the next question
+/// has the whole answer.
+#[test]
+fn a_refused_preparation_leaves_the_cache_in_order() {
+    let mut d = image(false, 0x400, 0x400);
+    let targets: Vec<Va> = (0..24u32)
+        .map(|index| {
+            let target = 0x402000 + (index * 7 % 24) * 0x10;
+            put_u32(&mut d, RAW + 0x40 + index as usize * 8, target);
+            Va(u64::from(target))
+        })
+        .collect();
+    let mut free = Budget::default();
+    let pe = PeView::parse(&d, &mut free).unwrap();
+    // The new targets go before, between and after those of the cache.
+    let (new, known) = targets.split_at(12);
+    let run = |limits: Limits| {
+        let mut free = Budget::default();
+        let mut index = ReferenceIndex::build(&pe, &mut free).unwrap();
+        index.prepare_targets(&pe, known, &mut free).unwrap();
+        let mut budget = Budget::new(limits);
+        let done = index.prepare_targets(&pe, new, &mut budget).is_ok();
+        assert!(index.cache_is_sorted());
+        assert!(new.iter().all(|&target| index.is_cached(target) == done));
+        assert_eq!(
+            index.references(&pe, &targets, &mut free).unwrap().len(),
+            24
+        );
+        (done, budget.used())
+    };
+    let (done, used) = run(Limits::default());
+    assert!(done);
+    for memory_bytes in 0..used.memory_bytes {
+        let limits = Limits {
+            memory_bytes,
+            ..Limits::default()
+        };
+        assert!(!run(limits).0, "{memory_bytes}");
+    }
+    let work = used.work - 1;
+    assert!(
+        !run(Limits {
+            work,
+            ..Limits::default()
+        })
+        .0
     );
 }
 

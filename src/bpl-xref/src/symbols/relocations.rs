@@ -6,7 +6,7 @@ use object::pe;
 use super::{TableIssue, TableState, TableStatus, advance};
 use crate::cfg::search_work;
 use crate::image::{head, table};
-use crate::{Budget, PeView, Result, Rva};
+use crate::{Budget, Error, PeView, Result, Rva, Va};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BaseRelocation {
@@ -34,7 +34,7 @@ pub struct Relocations {
 impl Relocations {
     pub fn parse(image: &PeView<'_>, budget: &mut Budget) -> Result<Self> {
         let mut entries = Vec::new();
-        let status = walk(image, budget, |budget, entry| {
+        let status = walk(image, budget, |budget, entry, _| {
             budget.push(&mut entries, entry)
         })?;
         Ok(Self { status, entries })
@@ -43,14 +43,17 @@ impl Relocations {
     /// Visits the HIGHLOW targets without materializing the whole table. A
     /// caller that only needs the patched addresses avoids one record per
     /// relocation in large packages.
-    pub fn scan_highlow(
-        image: &PeView<'_>,
+    pub fn scan_highlow<'a>(
+        image: &PeView<'a>,
         budget: &mut Budget,
-        mut callback: impl FnMut(&mut Budget, Rva) -> Result<()>,
+        mut callback: impl FnMut(&mut Budget, Patched<'_, 'a>) -> Result<()>,
     ) -> Result<TableStatus> {
-        Self::scan(image, budget, |budget, entry| match entry.is_highlow() {
-            true => callback(budget, entry.rva),
-            false => Ok(()),
+        walk(image, budget, |budget, entry, region| {
+            if !entry.is_highlow() {
+                return Ok(());
+            }
+            let rva = entry.rva;
+            callback(budget, Patched { image, rva, region })
         })
     }
 
@@ -58,9 +61,9 @@ impl Relocations {
     pub(crate) fn scan(
         image: &PeView<'_>,
         budget: &mut Budget,
-        callback: impl FnMut(&mut Budget, BaseRelocation) -> Result<()>,
+        mut callback: impl FnMut(&mut Budget, BaseRelocation) -> Result<()>,
     ) -> Result<TableStatus> {
-        walk(image, budget, callback)
+        walk(image, budget, |budget, entry, _| callback(budget, entry))
     }
 
     pub fn status(&self) -> &TableStatus {
@@ -102,10 +105,73 @@ impl Iterator for HighlowEntries<'_> {
     }
 }
 
-fn walk(
-    image: &PeView<'_>,
+/// The headers or a section, or nothing.
+#[derive(Default)]
+struct Region<'a> {
+    rvas: Range<u32>,
+    /// Those that the file has, from the first one.
+    bytes: &'a [u8],
+}
+
+/// The dword that a HIGHLOW relocation changes, whose region is known.
+pub struct Patched<'r, 'a> {
+    image: &'r PeView<'a>,
+    pub rva: Rva,
+    region: &'r Region<'a>,
+}
+
+impl<'a> Patched<'_, 'a> {
+    pub fn va(&self) -> Va {
+        Va(self.image.image_base().0 + u64::from(self.rva.0))
+    }
+
+    /// What the file has in the dword, for its four bytes of work.
+    pub fn value(&self, budget: &mut Budget) -> Result<Option<u32>> {
+        self.dword(self.rva, budget)
+    }
+
+    pub(crate) fn dword(&self, start: Rva, budget: &mut Budget) -> Result<Option<u32>> {
+        let bytes = self.read(start, 4, budget)?;
+        Ok(bytes.map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
+    }
+
+    /// The bytes that [`PeView::read`] gives, and none where it finds no file
+    /// bytes. Only a span that starts in another region searches for it, and
+    /// pays for that search.
+    pub(crate) fn read(
+        &self,
+        start: Rva,
+        len: u32,
+        budget: &mut Budget,
+    ) -> Result<Option<&'a [u8]>> {
+        if !self.region.rvas.contains(&start.0) {
+            budget.work(region_work(self.image))?;
+            return match self.image.read(start, len, budget) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(Error::Malformed(_)) => Ok(None),
+                Err(refusal) => Err(refusal),
+            };
+        }
+        let at = (start.0 - self.region.rvas.start) as usize;
+        let span = self.region.bytes.get(at..);
+        let Some(span) = span.and_then(|rest| rest.get(..len as usize)) else {
+            return Ok(None);
+        };
+        budget.work(u64::from(len))?;
+        Ok(Some(span))
+    }
+}
+
+/// The work of finding a region, the comparisons of the search and the look at
+/// the section found.
+fn region_work(image: &PeView<'_>) -> u64 {
+    search_work(image.sections().len()) + 1
+}
+
+fn walk<'a>(
+    image: &PeView<'a>,
     budget: &mut Budget,
-    mut callback: impl FnMut(&mut Budget, BaseRelocation) -> Result<()>,
+    mut callback: impl FnMut(&mut Budget, BaseRelocation, &Region<'a>) -> Result<()>,
 ) -> Result<TableStatus> {
     let mut status = TableStatus::new();
     let Some(dir) = status.directory(image, pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)? else {
@@ -130,10 +196,9 @@ fn walk(
     let mut accepted = false;
     // The region that held the last target. The targets of a table are
     // neighbours, so one search of the section table serves many of them. A
-    // target outside it pays a search, its comparisons and the look at the
-    // section found, before the search runs.
-    let mut region = 0..0;
-    let search = search_work(image.sections().len()) + 1;
+    // target outside it pays a search before it runs.
+    let mut region = Region::default();
+    let search = region_work(image);
     while !remaining.is_empty() {
         let Some(block) = status.recover(
             head::<pe::ImageBaseRelocation>(remaining, budget, "base relocation block header"),
@@ -192,11 +257,11 @@ fn walk(
                 // Keep other machine-specific relocation types as raw records.
                 _ => (1, 0),
             };
-            if !region.contains(&rva.0) {
+            if !region.rvas.contains(&rva.0) {
                 budget.work(search)?;
                 region = region_of(image, rva);
             }
-            if !region.contains(&rva.0) || width > region.end - rva.0 {
+            if !region.rvas.contains(&rva.0) || width > region.rvas.end - rva.0 {
                 status.damage(TableIssue::RelocationTarget);
                 continue;
             }
@@ -206,7 +271,7 @@ fn walk(
                 adjustment,
             };
             budget.work(1)?;
-            callback(budget, entry)?;
+            callback(budget, entry, &region)?;
             accepted = true;
         }
     }
@@ -214,16 +279,13 @@ fn walk(
     Ok(status)
 }
 
-/// The RVAs of the headers or of the section that holds `rva`, and none where
-/// no section does. A span that starts inside is mapped, as
+/// The headers or the section that holds `rva`, and nothing where no section
+/// does. A span that starts inside is mapped, as
 /// [`PeView::memory_span`] says, when it also ends inside.
-fn region_of(image: &PeView<'_>, rva: Rva) -> Range<u32> {
-    if rva.0 < image.headers_size() {
-        return 0..image.headers_size();
-    }
-    image.section_at(rva).map_or(0..0, |section| {
-        section.rva.0..section.rva.0 + section.mapped_size
-    })
+fn region_of<'a>(image: &PeView<'a>, rva: Rva) -> Region<'a> {
+    image
+        .mapped_region(rva)
+        .map_or_else(Region::default, |(rvas, bytes)| Region { rvas, bytes })
 }
 
 #[cfg(test)]
@@ -412,6 +474,65 @@ mod tests {
         }
     }
 
+    /// The index of relocations in any order pays for each comparison, and one
+    /// of relocations in order costs no more than their scan.
+    #[test]
+    fn the_index_of_the_relocations_pays_for_its_sort() {
+        for count in [40u32, 200] {
+            let part = count / 4;
+            let orders: [Vec<u32>; 5] = [
+                (0..count).collect(),
+                (0..count).rev().collect(),
+                (0..count).map(|at| at * 7 % count).collect(),
+                // The last quarter before the second one, and two runs of
+                // which each one has every other place.
+                (0..part)
+                    .chain(3 * part..count)
+                    .chain(part..3 * part)
+                    .collect(),
+                (0..count).step_by(2).chain((1..count).step_by(2)).collect(),
+            ];
+            for (at, order) in orders.iter().enumerate() {
+                let words = order.iter().map(|at| highlow(4 * *at as u16)).collect();
+                let data = image(3, &[(page(1), words)]);
+                let view = view(&data);
+                let mut scanning = Budget::default();
+                Relocations::scan(&view, &mut scanning, |_, _| Ok(())).unwrap();
+                let mut budget = Budget::default();
+                crate::LOOKED.set(0);
+                let index = crate::cfg::RelocationIndex::build(&view, &mut budget).unwrap();
+                assert!(crate::LOOKED.get() <= budget.used().work);
+                assert!((0..count).all(|at| index.relocated(page(1) + 4 * at)));
+                let sorted = budget.used().work - scanning.used().work;
+                match at {
+                    0 => assert_eq!(sorted, 0),
+                    // the search of the place of a run and of its end, three
+                    // quarters moved and the look for repeated entries
+                    3 => {
+                        let searches = 2 * search_work(2 * part as usize);
+                        assert_eq!(sorted, searches + u64::from(3 * part + count));
+                    }
+                    _ => assert!(sorted >= 2 * u64::from(count) - 1, "{sorted}"),
+                }
+                let mut short = Budget::new(Limits {
+                    work: budget.used().work - 1,
+                    ..Limits::default()
+                });
+                assert!(crate::cfg::RelocationIndex::build(&view, &mut short).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_relocation_is_once_in_the_index() {
+        for order in [[0, 0, 4, 8], [0, 4, 8, 4], [8, 0, 8, 4]] {
+            let data = image(3, &[(page(1), order.map(highlow).to_vec())]);
+            let index = crate::cfg::RelocationIndex::build(&view(&data), &mut Budget::default());
+            let index = index.unwrap();
+            assert_eq!((index.len(), index.is_exact()), (3, false), "{order:?}");
+        }
+    }
+
     /// A target without a section, or one that ends past its section, is
     /// damage, after a target of the same region too.
     #[test]
@@ -443,16 +564,65 @@ mod tests {
         let data = image(3, &[(page(0), vec![0; 2])]);
         let view = view(&data);
         for rva in 0..page(3) + PAGE {
-            let region = region_of(&view, Rva(rva));
+            let region = region_of(&view, Rva(rva)).rvas;
             for width in [1, 2, 4, 8] {
                 let inside = region.contains(&rva) && width <= region.end - rva;
                 assert_eq!(inside, view.memory_span(Rva(rva), width), "{rva:x} {width}");
             }
             if !region.is_empty() {
                 assert!(region.contains(&rva), "{rva:x}");
-                assert_eq!(region_of(&view, Rva(region.start)), region);
-                assert_eq!(region_of(&view, Rva(region.end - 1)), region);
+                assert_eq!(region_of(&view, Rva(region.start)).rvas, region);
+                assert_eq!(region_of(&view, Rva(region.end - 1)).rvas, region);
             }
+        }
+    }
+
+    /// A target has the bytes that a search of the image finds, before and
+    /// after it too, and pays for each search that it makes. Reading the dword
+    /// makes none.
+    #[test]
+    fn the_bytes_of_a_target_come_from_the_region_already_found() {
+        let first: Vec<u16> = [0u16, 1, 2, 0x1f8, 0x1fc, 0x1fe, 0x200, 0xffc]
+            .map(highlow)
+            .to_vec();
+        for sections in [3u16, 90] {
+            let blocks = [
+                (0, first.clone()),
+                (page(0), first.clone()),
+                (page(1), first.clone()),
+            ];
+            let mut data = image(sections, &blocks);
+            for (at, byte) in data[HEADERS + 0x100..].iter_mut().enumerate() {
+                *byte = at as u8;
+            }
+            let view = view(&data);
+            let mut budget = Budget::default();
+            let mut read = 0;
+            Relocations::scan_highlow(&view, &mut budget, |budget, patched| {
+                let before = budget.used().work;
+                crate::LOOKED.set(0);
+                let value = patched.value(budget)?;
+                assert_eq!(crate::LOOKED.get(), 0);
+                assert_eq!(budget.used().work - before, 4 * u64::from(value.is_some()));
+                let mut check = |start: Option<u32>, len: u32| {
+                    let Some(start) = start.map(Rva) else {
+                        return;
+                    };
+                    let before = budget.used().work;
+                    crate::LOOKED.set(0);
+                    let found = patched.read(start, len, budget).unwrap();
+                    assert!(crate::LOOKED.get() <= budget.used().work - before);
+                    let searched = view.read(start, len, &mut Budget::default()).ok();
+                    assert_eq!(found, searched, "{start:?} {len}");
+                    read += usize::from(found.is_some());
+                };
+                check(Some(patched.rva.0), 4);
+                check(patched.rva.0.checked_sub(2), 9);
+                check(patched.rva.0.checked_add(4), 4);
+                Ok(())
+            })
+            .unwrap();
+            assert!(read > 20, "{read}");
         }
     }
 }

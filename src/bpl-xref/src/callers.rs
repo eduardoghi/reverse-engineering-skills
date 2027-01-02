@@ -30,6 +30,7 @@ use crate::locate::{Coverage, Exhaustion, MAX_CANDIDATES};
 use crate::program::{ProgramSet, Supposition};
 use crate::rtti::read_u32_at;
 use crate::sites::{BranchForm, EntrySite, parent_exhaustion};
+use crate::sorting::sort_by_key;
 use crate::symbols::TableState;
 use crate::xref::ReferenceSource;
 use crate::{Budget, Error, PeView, Rva, Va};
@@ -231,7 +232,7 @@ impl Body {
             }
         }
         budget.sort(self.frames.len())?;
-        self.frames.sort_unstable();
+        sort_by_key(&mut self.frames, budget, |&item| item)?;
         Ok(())
     }
 
@@ -618,6 +619,19 @@ impl Analysis<'_, '_> {
         })?
     }
 
+    /// Sorts the ways from `first` on, which the caller paid for, or drops them.
+    fn order_inside<K: Ord>(
+        &mut self,
+        inside: &mut Vec<Inside>,
+        first: usize,
+        key: impl Fn(&Inside) -> K,
+    ) -> Result<(), Stop> {
+        sort_by_key(&mut inside[first..], self.budget(), key).map_err(|error| {
+            inside.truncate(first);
+            error.into()
+        })
+    }
+
     /// The ways into the middle of the function at `start`, whose flow is
     /// exact, as a part of `session.inside`.
     fn ways_inside(
@@ -645,7 +659,7 @@ impl Analysis<'_, '_> {
             return Err(stop);
         }
         // Each address once, with the first of its causes.
-        session.inside[first..].sort_unstable_by_key(|way| (way.at, way.cause));
+        self.order_inside(&mut session.inside, first, |way| (way.at, way.cause))?;
         let mut last = first;
         for at in first..session.inside.len() {
             if at == first || session.inside[last - 1].at != session.inside[at].at {
@@ -654,7 +668,7 @@ impl Analysis<'_, '_> {
             }
         }
         session.inside.truncate(last);
-        session.inside[first..].sort_unstable();
+        self.order_inside(&mut session.inside, first, |&way| way)?;
         let kept = (first as u32, last as u32);
         session.entered.insert(start, kept);
         Ok(first..last)

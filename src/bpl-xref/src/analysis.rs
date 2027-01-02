@@ -49,13 +49,13 @@ use crate::claim::{
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
 use crate::dataflow::DefinitionStats;
-use crate::events::safe_budgeted;
 use crate::locate::{
     Again, Exhaustion, ExportNeighbors, LEFT_OUT_WORK, Locator, LocatorTables, Place, Symbol,
 };
 use crate::program::ProgramSet;
 use crate::sites::{BranchIndex, parent_exhaustion};
-use crate::strings::{StringCatalog, catalog};
+use crate::sorting::{sort_by_key, sort_held, sort_room};
+use crate::strings::{StringCatalog, catalog, safe_budgeted};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::values::local::{LocalAnswer, LocalQuery, answer_locals};
 use crate::values::{
@@ -728,25 +728,8 @@ impl<'a, 'p> Analysis<'a, 'p> {
         locator.call_target_name(target, self.funds.budget())
     }
 
-    /// [`Analysis::call_target_name`] charged to `budget`, the trial or the
-    /// paid budget of a piece of writing.
-    pub(crate) fn call_target_name_on(
-        &mut self,
-        target: Va,
-        budget: &mut Budget,
-    ) -> Result<Option<Symbol<'_>>, Error> {
-        self.prepare_locator()?;
-        let locator = Locator::from_tables(
-            self.image,
-            self.imports.as_ref().unwrap(),
-            self.classes.as_ref().unwrap(),
-            self.code_index.as_ref().unwrap(),
-            self.tables.as_ref().unwrap(),
-        )?;
-        locator.call_target_name(target, budget)
-    }
-
-    /// The same as a text, for a target that has a name.
+    /// The same as a text, for a target that has a name. An import by ordinal
+    /// has none.
     pub(crate) fn call_target_text(&mut self, target: Va) -> Result<Option<String>, Error> {
         self.prepare_locator()?;
         let locator = Locator::from_tables(
@@ -756,16 +739,27 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.code_index.as_ref().unwrap(),
             self.tables.as_ref().unwrap(),
         )?;
-        let budget = self.funds.budget();
-        let name = match locator.call_target_name(target, budget)? {
-            Some(Symbol::Export(export)) => export.name,
-            Some(Symbol::ImportThunk {
-                target: ImportTarget::Name { name, .. },
-                ..
-            }) => name,
-            _ => return Ok(None),
-        };
-        safe_budgeted(name, budget).map(Some)
+        target_text(&locator, target, self.funds.budget(), |_| None)
+    }
+
+    /// [`Analysis::call_target_text`] charged to `budget`, the trial or the
+    /// paid budget of a piece of writing, with the text that `ordinal` gives to
+    /// an import without a name.
+    pub(crate) fn call_target_text_on(
+        &mut self,
+        target: Va,
+        budget: &mut Budget,
+        ordinal: impl FnOnce(u16) -> Option<String>,
+    ) -> Result<Option<String>, Error> {
+        self.prepare_locator()?;
+        let locator = Locator::from_tables(
+            self.image,
+            self.imports.as_ref().unwrap(),
+            self.classes.as_ref().unwrap(),
+            self.code_index.as_ref().unwrap(),
+            self.tables.as_ref().unwrap(),
+        )?;
+        target_text(&locator, target, budget, ordinal)
     }
 
     /// Claims of `vas`, sites where an instruction must start and whose
@@ -914,6 +908,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         let paid = budget
             .sort(asked)
             .and_then(|()| budget.allocate(&mut waiting, asked))
+            .and_then(|()| budget.reserve(sort_room::<(K, u32)>(asked)))
             .and_then(|()| budget.allocate(&mut sites, asked))
             .and_then(|()| budget.allocate(&mut answers, asked.min(CLAIM_BATCH)))
             .and_then(|()| budget.allocate(&mut changed, asked));
@@ -928,7 +923,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
                 waiting.push((key, at));
             }
         }
-        waiting.sort_unstable();
+        sort_held(&mut waiting);
         sites.extend(waiting.iter().map(|&(key, _)| key));
         sites.dedup();
         // The positions in `keys` of one address.
@@ -1016,7 +1011,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.sort(keys.len())?;
         budget.work((keys.len() as u64).saturating_mul(LINEAR_PASSES))?;
         order.extend(0..u32::try_from(keys.len()).map_err(|_| Error::Limit("addresses"))?);
-        order.sort_unstable_by_key(|&at| keys[at as usize]);
+        sort_by_key(&mut order, budget, |&at| keys[at as usize])?;
         let distinct = usize::from(!order.is_empty())
             + order
                 .windows(2)
@@ -1133,7 +1128,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget
             .work((queries.len() as u64).saturating_mul(self.values.search_work(queries.len())))?;
         order.extend(0..u32::try_from(queries.len()).map_err(|_| Error::Limit("queries"))?);
-        order.sort_unstable_by_key(|&at| queries[at as usize]);
+        sort_by_key(&mut order, budget, |&at| queries[at as usize])?;
         let distinct = usize::from(!order.is_empty())
             + order
                 .windows(2)
@@ -1274,7 +1269,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.work((count as u64).saturating_mul(VALUE_PASSES))?;
         budget.work((count as u64).saturating_mul(self.values.search_work(count)))?;
         sites.extend_from_slice(queries);
-        sites.sort_unstable();
+        sort_by_key(&mut sites, budget, |&item| item)?;
         sites.dedup();
 
         self.ensure_session();
@@ -1354,7 +1349,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.work((count as u64).saturating_mul(VALUE_PASSES))?;
         budget.work((count as u64).saturating_mul(self.values.search_work(count)))?;
         sites.extend_from_slice(queries);
-        sites.sort_unstable();
+        sort_by_key(&mut sites, budget, |&item| item)?;
         sites.dedup();
 
         self.ensure_session();
@@ -1413,7 +1408,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget
             .work((queries.len() as u64).saturating_mul(self.values.search_work(queries.len())))?;
         sites.extend_from_slice(queries);
-        sites.sort_unstable();
+        sort_by_key(&mut sites, budget, |&item| item)?;
         sites.dedup();
 
         self.ensure_session();
@@ -1515,7 +1510,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.sort(keys.len())?;
         budget.work((keys.len() as u64).saturating_mul(2))?;
         distinct.extend(keys.iter().map(K::va));
-        distinct.sort_unstable();
+        sort_by_key(&mut distinct, budget, |&item| item)?;
         distinct.dedup();
         let mut per_site: Vec<AddressClaim<K::Site>> = Vec::new();
         self.funds
@@ -1769,6 +1764,25 @@ impl WorkSummary {
         matches!(self.enumeration, Enumeration::Interrupted { .. })
             || self.attribution.first_refusal.is_some()
     }
+}
+
+/// The text of the name of a call or jump target, paid for as it is read and as
+/// it is shown.
+fn target_text(
+    locator: &Locator<'_>,
+    target: Va,
+    budget: &mut Budget,
+    ordinal: impl FnOnce(u16) -> Option<String>,
+) -> Result<Option<String>, Error> {
+    let name = match locator.call_target_name(target, budget)? {
+        Some(Symbol::Export(export)) => export.name,
+        Some(Symbol::ImportThunk { target, .. }) => match target {
+            ImportTarget::Name { name, .. } => name,
+            ImportTarget::Ordinal(number) => return Ok(ordinal(number)),
+        },
+        _ => return Ok(None),
+    };
+    safe_budgeted(name, budget).map(Some)
 }
 
 fn exhaustion_name(cause: Exhaustion) -> String {
@@ -2505,7 +2519,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(texts, 1, "{report:?}");
-            let Some(CaseOutcome::Map(map)) = report.outcomes.first() else {
+            let Some(CaseOutcome::Map(map)) = report.outcomes().next() else {
                 panic!("{report:?}");
             };
             let CaseEvidence::Unanchored { why } = map.evidence else {

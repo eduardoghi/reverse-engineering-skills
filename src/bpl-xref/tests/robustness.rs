@@ -11,7 +11,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::process::Command as Process;
 
 use bpl_xref::analysis::{Analysis, Enumeration};
-use bpl_xref::case::run_case;
+use bpl_xref::case::{CaseOutcome, case_maps, run_case};
 use bpl_xref::cfg::CfgLimits;
 use bpl_xref::values::{Location, Point, ValueQuery};
 use bpl_xref::vcall::{VcallOptions, run_vcall};
@@ -946,4 +946,43 @@ fn mutants_of_class_images_keep_vcall_honest() {
         faults.len(),
         &faults[..faults.len().min(20)]
     );
+}
+
+/// A site asked again and again has one map, which nothing copies.
+#[test]
+fn a_repeated_site_takes_the_memory_that_it_charges() {
+    const ENTRIES: u32 = 512;
+    const TIMES: usize = 10_000;
+    let (code, table) = (table_images::TEXT_RVA, 0x1400);
+    let mut text = table_images::Text::new();
+    // push ebp; mov ebp, esp; mov eax, [ebp+8]; cmp eax, 511; ja the end
+    text.at(code, &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x3d]);
+    text.dword(code + 7, ENTRIES - 1);
+    text.short(code + 11, 0x77, code + 0x40);
+    let jump = code + 13;
+    text.table_jump(jump, 0x85, table);
+    text.at(code + 0x40, &[0x5d, 0xc3, 0x5d, 0xc3]);
+    let targets: Vec<u32> = (0..ENTRIES).map(|at| code + 0x40 + 2 * (at % 2)).collect();
+    text.table(table, &targets);
+    let data = table_images::image(&text, None);
+    let site = Va(u64::from(table_images::BASE + jump));
+    let run = |times: usize| {
+        let sites = vec![site; times];
+        let mut budget = Budget::default();
+        let ((), heap) = heap::peak_of(|| {
+            let image = PeView::parse(&data, &mut budget).unwrap();
+            let report = case_maps(&mut Analysis::new(&image, &mut budget), &sites).unwrap();
+            assert_eq!((report.outcomes().len(), report.distinct), (times, 1));
+            for outcome in report.outcomes() {
+                let whole = |slots: usize| slots == ENTRIES as usize;
+                assert!(matches!(outcome, CaseOutcome::Map(map) if whole(map.slots.len())));
+            }
+        });
+        (heap as u64, budget.used().memory_bytes)
+    };
+    let ((_, once), (heap, charged)) = (run(1), run(TIMES));
+    assert!(heap <= charged + HEAP_SLACK as u64, "{heap} for {charged}");
+    // A copy of the map has 4 bytes or more for each entry.
+    let more = (charged - once) / TIMES as u64;
+    assert!(more < 4 * u64::from(ENTRIES), "{more}");
 }

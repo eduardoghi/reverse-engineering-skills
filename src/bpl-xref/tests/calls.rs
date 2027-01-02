@@ -7,7 +7,9 @@ use bpl_xref::analysis::{Analysis, BranchSite, Enumeration};
 use bpl_xref::cfg::{CfgLimits, CfgResource};
 use bpl_xref::claim::SiteClaim;
 use bpl_xref::locate::Exhaustion;
-use bpl_xref::sites::{BranchForm, DirectSite, SCAN_BLOCK, SCAN_UNITS_PER_BYTE, scan_direct_sites};
+use bpl_xref::sites::{
+    BranchForm, DirectSite, ORDER_WORK, SCAN_BLOCK, SCAN_UNITS_PER_BYTE, scan_direct_sites,
+};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CallsReport, Limits, PeView, StoppedScan, Va, calls_command,
     parse_hex_address, parse_hex_int,
@@ -1095,6 +1097,71 @@ fn an_interrupted_scan_tells_how_far_it_got() {
     let scan = scan_direct_sites(&view, &targets, &mut budget).unwrap();
     assert_eq!(scan.stopped.map(|stop| stop.reached), Some(None));
     assert!(scan.sites.is_empty());
+}
+
+/// Each site pays for its place in the order when it is found, so a scan that a
+/// quota ends anywhere tells the ones that it found in order.
+#[test]
+fn a_scan_pays_for_the_order_of_its_sites_as_it_finds_them() {
+    let mut pe = Pe::new();
+    pe.text = noise(3, TEXT_RAW);
+    // The pass of the calls comes before the one of the conditional jumps.
+    let pair = [
+        (TEXT_RVA + 0x100, &[0x0f, 0x84][..]),
+        (TEXT_RVA + 0x110, &[0xe8]),
+    ];
+    for (site, opcode) in pair {
+        let target = va(TEXT_RVA + 0x200).0 as u32;
+        pe.code(site, &rel32(opcode, va(site).0 as u32, target));
+    }
+    let data = pe.build();
+    let targets = |rva: u32| -> Vec<Va> { (0..512).map(|at| va(rva + at)).collect() };
+    let scan = |targets: &[Va], work| {
+        let mut budget = Budget::default();
+        PeView::parse(&data, &mut budget).unwrap();
+        let mut budget = Budget::new(Limits {
+            work: budget.used().work.saturating_add(work),
+            ..Limits::default()
+        });
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let before = budget.used();
+        let scan = scan_direct_sites(&view, targets, &mut budget).unwrap();
+        let used = budget.used();
+        let memory = used.memory_bytes - before.memory_bytes;
+        (scan, used.work - before.work, memory)
+    };
+    let inside = targets(TEXT_RVA + 0x200);
+    let (full, paid, memory) = scan(&inside, 1 << 40);
+    let (none, other, without) = scan(&targets(0x7000_0000), 1 << 40);
+    assert!(full.sites.len() > 64 && none.sites.is_empty());
+    let found = |rva| {
+        full.sites
+            .iter()
+            .position(|one| one.site == va(rva))
+            .unwrap()
+    };
+    assert!(found(pair[0].0) < found(pair[1].0));
+    assert_eq!(paid - other, ORDER_WORK * full.sites.len() as u64);
+    // The list doubles from 4 on, and half of a block waits in a merge.
+    let mut grown = 4;
+    let mut items = SCAN_BLOCK / 2 + grown;
+    while grown < full.sites.len() {
+        grown *= 2;
+        items += grown;
+    }
+    assert_eq!(
+        (without, memory),
+        (0, (items * size_of::<DirectSite>()) as u64)
+    );
+    let mut cut = 0;
+    for work in (0..paid).step_by(97) {
+        let (scan, _, _) = scan(&inside, work);
+        assert!(scan.stopped.is_some());
+        assert!(scan.sites.is_sorted_by_key(|site| site.site));
+        assert!(scan.sites.iter().all(|site| full.sites.contains(site)));
+        cut += usize::from(!scan.sites.is_empty() && scan.sites.len() < full.sites.len());
+    }
+    assert!(cut > 8, "{cut}");
 }
 
 #[test]

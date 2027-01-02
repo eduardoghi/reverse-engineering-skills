@@ -332,6 +332,21 @@ impl Sets {
         &atoms[..len]
     }
 
+    /// Whether `value` of these sets is `other` of `others`, whatever the
+    /// numbers of their sets.
+    pub(crate) fn same(&self, value: Value, other: Value, others: &Sets) -> bool {
+        match (value.tag, other.tag) {
+            (Tag::Set, Tag::Set) => {
+                Value {
+                    a: other.a,
+                    ..value
+                } == other
+                    && self.atoms(SetId(value.a)) == others.atoms(SetId(other.a))
+            }
+            _ => value == other,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -442,6 +457,9 @@ fn atom_leq(a: Value, b: Value) -> bool {
 
 /// The union of two lists of atoms, sorted, with one `Origin` per site and
 /// kind whose flag is the OR of the flags.
+///
+/// Each list has at most [`SET_ATOMS`], so the sort of the eight takes at most
+/// 28 comparisons, a constant of the unit that the join of two values costs.
 fn merge(a: &[Value], b: &[Value]) -> Vec<Value> {
     let mut all: Vec<Value> = a.iter().chain(b).copied().collect();
     all.sort_by_key(|atom| atom.order_key());

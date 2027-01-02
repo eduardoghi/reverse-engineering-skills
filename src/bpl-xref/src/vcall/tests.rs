@@ -1478,9 +1478,9 @@ fn a_copy_of_an_answer_costs_its_bytes_in_either_format() {
         assert_eq!(short, long);
         let bytes = text.max(object);
         // 512 bytes for what the lists decide, the name of the module not
-        // given and what sorting the copies takes.
+        // given and what sorting the copies and the rows takes.
         assert!(
-            (bytes..bytes + 200 * 900).contains(&short),
+            (bytes..bytes + 200 * 950).contains(&short),
             "{short} for {bytes}"
         );
     }
@@ -2252,8 +2252,9 @@ fn an_answer_is_paid_for_by_the_byte() {
         // The brackets of the JSON and the last line of the text are not of
         // any answer.
         // A closed list does not name the module, of 200 bytes, that it pays for.
+        // The order of the text takes 4 units or fewer for each of its rows.
         assert!(
-            (most..most + COPIES * 800).contains(&(paid + 64)),
+            (most..most + COPIES * (800 + 4 * 402)).contains(&(paid + 64)),
             "{paid} for {text} and {json}"
         );
         // Knowing the price takes as much again, once.
@@ -2401,12 +2402,67 @@ fn the_order_of_the_rows_has_its_memory() {
     // A list that grows by doubling is paid for at each size, from 4 on.
     let grown = 2 * CLASSES - 4;
     let kept = grown * (size_of::<lists::Row<'_, '_>>() + size_of::<crate::slots::SlotTarget>());
-    let sorting = write::sorting_memory(CLASSES);
+    // The rows are put in one order to join the equal ones, which takes half
+    // of them more, and in another for the text.
+    let half = CLASSES / 2 * size_of::<lists::Row<'_, '_>>();
+    let sorting = half as u64 + write::sorting_memory(CLASSES);
     let more = memory(listed) - memory(empty);
     assert!(
         more.abs_diff(kept as u64 + sorting) < 1024,
         "{more} for {kept} and {sorting}"
     );
+}
+
+/// The memory held to put the rows in order is the one of the widest list, also
+/// when the lists grow by one row at a time.
+#[test]
+fn the_order_of_lists_that_grow_a_row_at_a_time_has_its_memory() {
+    const LISTS: usize = 30;
+    const NARROWEST: usize = 5;
+    const WIDEST: usize = NARROWEST + LISTS - 1;
+    // One list for each slot, read in the order of the slots. The two images
+    // have the same rows, in lists that grow in one and that shrink in the
+    // other.
+    let memory = |growing: bool| {
+        let mut package = Package::new("app.bpl");
+        let method = package.method();
+        let root = package.class(Class {
+            name: b"TObject",
+            ..Class::default()
+        });
+        for class in 0..WIDEST {
+            let slots: [u32; LISTS] = std::array::from_fn(|slot| {
+                let rows = if growing {
+                    NARROWEST + slot
+                } else {
+                    WIDEST - slot
+                };
+                if class < rows { method } else { 0 }
+            });
+            package.class(Class {
+                name: b"T",
+                parent: root.cell,
+                methods: &slots,
+                ..Class::default()
+            });
+        }
+        let sites: [u32; LISTS] = std::array::from_fn(|slot| {
+            let call = [0xff, 0x52, 4 * slot as u8];
+            let (start, site) = put(&mut package, &[TABLE, Site(&call), RET]);
+            package.export(&format!("@App@F{start:x}$qqrv"), start);
+            site
+        });
+        let file = package.build();
+        let text = written(&file, &sites, false);
+        for rows in [NARROWEST, WIDEST] {
+            assert!(
+                text.contains(&format!("{rows} classes")),
+                "{rows} in {text}"
+            );
+        }
+        spent(&[&file], &sites, false, Budget::default().limits()).2
+    };
+    assert_eq!(memory(true), memory(false));
 }
 
 /// The rows of the tables that the code loads are put in order too.
@@ -2428,8 +2484,9 @@ fn the_order_of_the_known_rows_has_its_memory() {
         &mut budget,
     )
     .unwrap();
-    // The name of the only module and the rows, one for each definition.
-    let name = size_of::<Option<&[u8]>>() as u64;
+    // The name of the only module, its place among all, in two lists, and the
+    // rows, one for each definition.
+    let name = (size_of::<Option<&[u8]>>() + 2 * size_of::<u32>()) as u64;
     let sorting = write::sorting_memory(DEFINITIONS);
     assert_eq!(budget.used().memory_bytes - before, name + sorting);
 }
@@ -2444,11 +2501,11 @@ fn the_search_of_a_relocation_is_paid_for() {
     let mut budget = Budget::default();
     let image = PeView::parse(&file, &mut budget).unwrap();
     let mut entries = 0;
-    let count = |_: &mut Budget, _| {
+    Relocations::scan_highlow(&image, &mut budget, |_, _| {
         entries += 1;
         Ok(())
-    };
-    Relocations::scan_highlow(&image, &mut budget, count).unwrap();
+    })
+    .unwrap();
     let mut analysis = Analysis::new(&image, &mut budget);
     let at = Va(u64::from(start) + 1);
     let mut spent = [(); 2].map(|()| {
@@ -2512,5 +2569,245 @@ fn a_name_is_paid_for_before_it_is_written() {
         assert!(text.unwrap().len() as u64 <= 64 + names * shown);
         assert!(declared(record, by_name, paid).0.is_some());
         assert!(declared(record, by_name, paid - 1).0.is_none());
+    }
+}
+
+/// The rows of one method compare the names of their classes, by the byte.
+#[test]
+fn the_names_of_the_classes_are_compared_for_what_was_paid() {
+    const CLASSES: usize = 64;
+    let work = |length: usize, reversed: bool| {
+        let mut app = App::new();
+        for at in 0..CLASSES {
+            let last = if reversed { CLASSES - at } else { at };
+            let name = format!("{}{last:03}", "x".repeat(length - 3));
+            app.package.class(Class {
+                name: name.as_bytes(),
+                parent: app.base.cell,
+                methods: &app.methods[..2],
+                ..Class::default()
+            });
+        }
+        let (_, site) = app.function(&[Site(&[0xff, 0x50, 4]), RET]);
+        let file = app.package.build();
+        spent(&[&file], &[site], false, Budget::default().limits()).1
+    };
+    // The classes with short names are compared for the same in both.
+    let more = |length| work(length, true) - work(length, false);
+    let [first, second, third] = [50, 150, 250].map(more);
+    assert_eq!(second - first, third - second);
+    assert_eq!((second - first) % 100, 0);
+    assert!(
+        (second - first) / 100 > CLASSES as u64 / 2,
+        "{first} {second}"
+    );
+}
+
+/// The names of the modules are compared once and by the byte, and each image
+/// has the place of its name.
+#[test]
+fn the_names_of_the_modules_are_compared_for_what_was_paid() {
+    let read = |names: &[&str]| {
+        let files = names.iter().zip(1..).map(|(name, methods)| {
+            // Two equal files would be one image.
+            let mut package = Package::new(name);
+            for _ in 0..methods {
+                package.method();
+            }
+            package.build()
+        });
+        let files: Vec<_> = files.collect();
+        let mut free = Budget::default();
+        let images = files.iter().map(|file| PeView::parse(file, &mut free));
+        let images: Vec<_> = images.map(Result::unwrap).collect();
+        let views: Vec<_> = images.iter().collect();
+        let mut budget = Budget::default();
+        let set = ImageSet::build(&views, &mut budget).unwrap();
+        let classes = ClassWorld::build(&set, &mut budget).unwrap();
+        let before = budget.used().work;
+        let (traced, accepted) = (Trace::default(), Assumptions::ALL);
+        let lists = lists::read(&classes, None, &traced, &[], accepted, &mut budget).unwrap();
+        let ranks: Vec<_> = (0..names.len()).map(|image| lists.rank(image)).collect();
+        (ranks, budget.used().work - before)
+    };
+    assert_eq!(read(&["b.bpl", "a.bpl", "b.bpl", "c.bpl"]).0, [1, 0, 1, 2]);
+    let [short, long] = [40, 4000].map(|length| {
+        let name = "x".repeat(length);
+        read(&[&format!("{name}b"), &format!("{name}a")]).1
+    });
+    // Twice to sort the two and once to tell them apart.
+    assert_eq!(long - short, 3 * 3960);
+}
+
+/// The names of the modules that were not given are compared by the byte too.
+#[test]
+fn the_names_of_the_modules_not_given_are_compared_for_what_was_paid() {
+    let work = |length: usize| {
+        let mut app = App::new();
+        let name = "x".repeat(length);
+        for last in ["B", "a", "A"] {
+            app.package
+                .import(&format!("{name}{last}"), "@Unit@Name$qqrv");
+        }
+        let file = app.package.build();
+        let mut budget = Budget::default();
+        let image = PeView::parse(&file, &mut budget).unwrap();
+        let views = [&image];
+        let set = ImageSet::build(&views, &mut budget).unwrap();
+        let classes = ClassWorld::build(&set, &mut budget).unwrap();
+        let before = budget.used().work;
+        let (traced, accepted) = (Trace::default(), Assumptions::ALL);
+        let lists = lists::read(&classes, None, &traced, &[], accepted, &mut budget).unwrap();
+        assert_eq!(lists.missing.len(), 2);
+        budget.used().work - before
+    };
+    // Four comparisons sort them, another pass reads each one, and the two that
+    // are left are written in an answer.
+    assert_eq!(work(1040) - work(40), (4 + 3 + 2) * 1000);
+}
+
+/// What reading and paying for the lists of a query costs, to the unit, so that
+/// nothing of it is read or kept without its charge.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_costs_of_the_lists_of_a_query() {
+    let (file, sites) = wordy();
+    let mut free = Budget::default();
+    let image = PeView::parse(&file, &mut free).unwrap();
+    let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
+    let options = VcallOptions::default();
+    solve(
+        &[&image],
+        &sites,
+        &options,
+        &mut free,
+        |_, solved, places| {
+            let traced = solved.place(places[0]).traced;
+            let sites: Vec<_> = (0..traced.sites.len()).collect();
+            let mut budget = Budget::default();
+            let views = [&image];
+            let set = ImageSet::build(&views, &mut budget)?;
+            let classes = ClassWorld::build(&set, &mut budget)?;
+            let before = budget.used();
+            let read = lists::read(
+                &classes,
+                None,
+                traced,
+                &sites,
+                options.accepted,
+                &mut budget,
+            )?;
+            assert!(read.stop().is_none());
+            let used = budget.used();
+            let spent = [
+                used.work - before.work,
+                used.memory_bytes - before.memory_bytes,
+            ];
+            assert_eq!(spent, [758_185, 47_225]);
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+/// The classes of one address come by the name of their module before their own.
+#[test]
+fn the_classes_of_one_address_come_by_module_and_then_by_name() {
+    let made = [("b.bpl", b"TA"), ("a.bpl", b"TB")].map(|(module, name)| {
+        let mut package = Package::new(module);
+        let method = package.method();
+        package.class(Class {
+            name,
+            methods: &[method],
+            ..Class::default()
+        });
+        let (_, site) = put(&mut package, &[TABLE, Site(&[0xff, 0x12]), RET]);
+        package.export("@Unit@Run$qqrv", site - 2);
+        (package.build(), site, method)
+    });
+    let [(first, site, method), (second, _, same)] = &made;
+    assert_eq!(method, same);
+    let seen = one(&[first, second], *site, &VcallOptions::default());
+    let images: Vec<_> = seen.rows.iter().map(|row| row.0).collect();
+    assert_eq!(images, [1, 0]);
+}
+
+/// Writing the text compares no more than what the price of its lists has for
+/// it, and the parts of a site pay for the sorts of all its rows.
+#[test]
+fn the_order_of_the_text_takes_no_more_than_what_was_paid() {
+    const CLASSES: usize = 700;
+    let mut app = App::new();
+    // The text is the longer format when most methods are of one class.
+    for at in 0..CLASSES {
+        let own = app.package.method();
+        let method = if at % 20 == 0 { app.methods[1] } else { own };
+        app.package.class(Class {
+            name: b"T",
+            parent: app.base.cell,
+            methods: &[method, method],
+            ..Class::default()
+        });
+    }
+    let (_, site) = app.function(&[Site(&[0xff, 0x50, 4]), RET]);
+    let file = app.package.build();
+    let mut budget = Budget::default();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    let options = VcallOptions::default();
+    let sites = [Va(site.into())];
+    solve(
+        &[&image],
+        &sites,
+        &options,
+        &mut budget,
+        |_, solved, places| {
+            crate::LOOKED.set(0);
+            write::write(&mut Vec::new(), solved, places, false)?;
+            let looked = crate::LOOKED.get();
+            let rows = CLASSES as u64 + 2;
+            assert!(looked >= rows - 1, "{looked}");
+            // The price of the text has it, with three passes more.
+            let place = solved.place(places[0]);
+            let facts = place.traced.sites[place.at].1.facts.as_ref().unwrap();
+            let answer = Answer::of(place.traced, place.lists, place.at, facts);
+            let [list] = &answer.lists[..] else {
+                panic!("one list")
+            };
+            assert_eq!(list.classes as u64, rows);
+            let mut free = Budget::default();
+            let mut price = |most| write::list_price(place.lists, list, most, &mut free);
+            let (alone, paired) = (price(0)?.0, price(2 * rows as usize)?.0);
+            let bound = write::order_work(rows as usize, 2 * rows as usize);
+            assert_eq!(paired - alone, bound - looked - 3 * rows);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    // The most comparisons of one sort, which joins two halves with one for
+    // each item.
+    fn sort(rows: usize) -> u64 {
+        match rows {
+            0 | 1 => 0,
+            _ => sort(rows / 2) + sort(rows - rows / 2) + rows as u64,
+        }
+    }
+    let mut seed = 7usize;
+    for _ in 0..20_000 {
+        let mut random = |below: usize| {
+            seed = (seed * 1_664_525 + 1_013_904_223) & 0xffff_ffff;
+            (seed >> 8) % below
+        };
+        let lists = 1 + random(17);
+        let scale = 1 << random(12);
+        let parts: Vec<_> = (0..lists).map(|_| random(scale) + 1).collect();
+        let all: usize = parts.iter().sum();
+        let paid = parts
+            .iter()
+            .map(|&rows| write::order_work(rows, rows * lists));
+        assert!(
+            paid.sum::<u64>() >= 4 * (sort(all) + all as u64),
+            "{parts:?}"
+        );
     }
 }

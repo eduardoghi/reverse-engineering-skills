@@ -15,6 +15,7 @@ use super::rtl::Mark;
 use super::tables::TableSet;
 use super::*;
 use crate::code_index::sort_bound;
+use crate::strings::counted_sort_bound;
 
 /// Structural state of a round, with the recognized structures of every
 /// enabled family. Two states are equal when every family is equal.
@@ -772,8 +773,11 @@ impl Builder<'_, '_, '_> {
         let mut work = 0u64;
         let mut temp = 0u64;
         let mut points = 0;
+        let mut ranges = 0usize;
         for record in state.tables.active() {
             let targets = u64::from(record.count);
+            // The table, and the one of its indexes.
+            ranges += 2;
             work = work
                 .saturating_add(FINISH_WORK_PER_TABLE)
                 .saturating_add(EDGE_WORK.saturating_mul(targets));
@@ -784,6 +788,7 @@ impl Builder<'_, '_, '_> {
         for record in state.frames.active() {
             let targets = u64::from(record.count) + 1;
             points += record.points();
+            ranges += 1;
             work = work
                 .saturating_add(FINISH_WORK_PER_FRAME)
                 .saturating_add(EDGE_WORK.saturating_mul(targets));
@@ -796,6 +801,9 @@ impl Builder<'_, '_, '_> {
         // sorts them, which takes a pass over them and up to `sort_bound` more.
         let sort = sort_bound(points).map_err(CfgStop::Budget)?;
         work = work.saturating_add(3 * points as u64).saturating_add(sort);
+        // It sorts the data ranges too.
+        let sort = counted_sort_bound(ranges).map_err(CfgStop::Budget)?;
+        work = work.saturating_add(sort);
         self.budget.set_finish_reserve(
             self.finish_work.saturating_add(work),
             self.finish_temp.saturating_add(temp),

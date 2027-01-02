@@ -26,6 +26,8 @@ pub(crate) use build::{
 pub use cache::{CacheStats, FlowCache};
 pub use redecode::{BlockWalk, InstructionAt, RangeWalk, RedecodeKind, Visit};
 
+use std::cmp::{Ordering, Reverse};
+
 use crate::{ImageId, Rva, Va};
 
 pub const FLOW_LIMIT: u32 = 0x40000;
@@ -523,6 +525,20 @@ pub struct DataRange {
     pub start_rva: u32,
     pub len: u32,
     pub kind: DataKind,
+}
+
+/// By address and kind, the longest first.
+impl Ord for DataRange {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |range: &Self| (range.start_rva, range.kind as u8, Reverse(range.len));
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for DataRange {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Descriptor of a confirmed jump table. The value-to-target map is not

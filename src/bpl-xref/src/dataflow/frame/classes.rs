@@ -40,6 +40,7 @@ use crate::dataflow::state::spend;
 use crate::dataflow::transfer::{BinOp, NO_REG, Op, Src, View, thread_variables};
 use crate::locate::Exhaustion;
 use crate::semantics::notes::Note;
+use crate::sorting::sort_held;
 
 /// What a register or a position holds, in the order of what may be done with it.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -717,8 +718,9 @@ pub(crate) fn classes(
     let blocks = code.program.blocks.len();
     let mut size = measure(code, meter)?;
     meter.charge(size.reads as u64 + sort_work(size.reads))?;
-    let held =
-        code.events.heap_bytes() + space.heap_bytes() + (size.reads * size_of::<i32>()) as u64;
+    let held = code.events.heap_bytes()
+        + space.heap_bytes()
+        + ((size.reads + size.reads / 2) * size_of::<i32>()) as u64;
     meter.hold(held)?;
     let mut read = Vec::with_capacity(size.reads);
     for block in code.reached() {
@@ -728,7 +730,7 @@ pub(crate) fn classes(
             }
         }
     }
-    read.sort_unstable();
+    sort_held(&mut read);
     read.dedup();
     // The list and its copy.
     meter.hold(held + (read.len() * size_of::<i32>()) as u64)?;

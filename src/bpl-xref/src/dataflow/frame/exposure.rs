@@ -37,6 +37,7 @@ use crate::dataflow::hypotheses::HypothesisSet;
 use crate::dataflow::solve::Meter;
 use crate::dataflow::state::spend;
 use crate::locate::Exhaustion;
+use crate::sorting::sort_held;
 
 /// Most positions of one [`Pass::expose`], one bit each.
 pub(crate) const BATCH: usize = u64::BITS as usize;
@@ -167,7 +168,7 @@ impl<'a> Pass<'a> {
             }
         }
         meter.charge(events + 3 * known as u64 + sort_work(known) + sort_work(2 * known))?;
-        meter.hold(pass.held() + (3 * known * size_of::<i32>()) as u64)?;
+        meter.hold(pass.held() + (4 * known * size_of::<i32>()) as u64)?;
         pass.records.reserve_exact(known);
         pass.links.reserve_exact(2 * known);
         for event in code.reached().flat_map(|block| code.events.of(block)) {
@@ -187,8 +188,8 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        pass.records.sort_unstable();
-        pass.links.sort_unstable();
+        sort_held(&mut pass.records);
+        sort_held(&mut pass.links);
         Ok(pass)
     }
 

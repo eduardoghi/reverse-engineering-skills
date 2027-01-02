@@ -3,7 +3,7 @@
 //! The `case` maps of synthetic jumps, structural, read from the bytes, and
 //! refused, with the text the command prints.
 
-use bpl_xref::analysis::Analysis;
+use bpl_xref::analysis::{Analysis, AnalysisError};
 use bpl_xref::case::{
     Arithmetic, CaseEvidence, CaseOutcome, CaseReport, UnknownArithmetic, case_maps, parse_site,
     run_case,
@@ -85,11 +85,15 @@ fn printed(data: &[u8], sites: &[u32], limits: Option<CfgLimits>) -> String {
     String::from_utf8(out).unwrap()
 }
 
+fn answers(report: &CaseReport) -> Vec<CaseOutcome> {
+    report.outcomes().cloned().collect()
+}
+
 fn outcomes(data: &[u8], sites: &[Va]) -> Vec<CaseOutcome> {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    case_maps(&mut analysis, sites).unwrap().outcomes
+    answers(&case_maps(&mut analysis, sites).unwrap())
 }
 
 #[test]
@@ -537,15 +541,14 @@ fn outcomes_under(data: &[u8], sites: &[Va], set: impl Fn(&mut CfgLimits)) -> Ve
     let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
     let report = case_maps(&mut analysis, sites).unwrap();
     let missing = report
-        .outcomes
-        .iter()
+        .outcomes()
         .filter(|outcome| matches!(outcome, CaseOutcome::NotAnalyzed(_)))
         .count() as u64;
     assert_eq!(missing, report.not_analyzed, "{report:?}");
     assert_eq!(missing > 0, report.stopped_at.is_some(), "{report:?}");
     // The session quotas neither stop the check of a reading nor count it.
     assert_eq!((report.unchecked, report.unchecked_cause), (0, None));
-    report.outcomes
+    answers(&report)
 }
 
 /// Sets one quota of the session limits.
@@ -633,7 +636,7 @@ fn the_work_grows_with_the_entries_of_the_map() {
         let view = PeView::parse(&data, &mut budget).unwrap();
         let mut analysis = Analysis::new(&view, &mut budget);
         let report = case_maps(&mut analysis, &[va(0x110d)]).unwrap();
-        let CaseOutcome::Map(map) = &report.outcomes[0] else {
+        let CaseOutcome::Map(map) = &answers(&report)[0] else {
             panic!("no map {report:?}");
         };
         assert_eq!(map.slots.len(), entries as usize);
@@ -656,8 +659,7 @@ fn work_of_the_last(pe: &Pe, first: &[u32], last: u32) -> u64 {
         let report = case_maps(&mut analysis, &sites).unwrap();
         assert!(
             report
-                .outcomes
-                .iter()
+                .outcomes()
                 .all(|outcome| matches!(outcome, CaseOutcome::Map(_)))
         );
         drop(analysis);
@@ -1432,8 +1434,18 @@ fn a_session_quota_never_leaves_a_reading_unchecked() {
 
 #[test]
 fn checking_the_readings_leaves_the_work_that_printing_charges() {
+    for name in ["", &"\u{1}".repeat(200)] {
+        check_that_printing_is_left_its_work(name);
+    }
+}
+
+/// `name` is that of the target of two values of the first map, unless empty.
+fn check_that_printing_is_left_its_work(name: &str) {
     let (mut pe, first) = prologue_only(0x1100);
     let second = prologue_function(&mut pe, 0x1200);
+    if !name.is_empty() {
+        pe.export(name, 0x1150);
+    }
     let data = pe.build();
     let sites = [first, second].map(|rva| (format!("{:x}", va(rva).0), va(rva)));
     // The text under a parent with `work` units, when both maps are printed.
@@ -1470,7 +1482,7 @@ fn checking_the_readings_leaves_the_work_that_printing_charges() {
     // Every larger parent prints them too, as the check of the readings gets
     // the work that it needs, one reading and then the other.
     let mut checked = Vec::new();
-    for work in (high..high + 8_000).step_by(16) {
+    for work in (high..high + 16_000).step_by(16) {
         let text = print(work).unwrap_or_else(|| panic!("{work} prints no map"));
         checked.push(2 - text.matches(unchecked).count());
     }
@@ -2161,4 +2173,115 @@ fn a_false_start_that_engulfs_a_switch_denies_no_instruction() {
     let plain = printed(&image(false), &[0x1026], None);
     assert!(plain.starts_with("401026: no cmp and ja"), "{plain}");
     assert_eq!(printed(&image(true), &[0x1026], None), plain);
+}
+
+/// The name of a target is paid for as it is read and as it is shown, each
+/// time that a map shows it, and a map shows it once.
+#[test]
+fn the_name_of_a_target_is_paid_for_each_time_it_is_shown() {
+    let used = |name: &str, times: usize| {
+        let (mut pe, site) = prologue_only(0x1100);
+        pe.export(name, 0x1150);
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let mut out = Vec::new();
+        let sites = vec![(format!("{:x}", va(site).0), va(site)); times];
+        run_case(&mut out, &mut analysis, &sites).unwrap();
+        drop(analysis);
+        (budget.used(), String::from_utf8(out).unwrap())
+    };
+    let shown = |name: &str| {
+        let ((once, text), (twice, again)) = (used(name, 1), used(name, 2));
+        assert_eq!(again, text.repeat(2));
+        let length = text.lines().map(str::len).max().unwrap() as u64;
+        let work = twice.work - once.work;
+        (work, twice.memory_bytes - once.memory_bytes, length)
+    };
+    let short = shown("a");
+    for bytes in [1_000, 3_000u64] {
+        let long = shown(&"\u{1}".repeat(bytes as usize));
+        assert!(long.2 > 4 * bytes);
+        assert_eq!(long.0 - short.0, 5 * bytes - 2);
+        assert_eq!(long.1 - short.1, 4 * bytes - 1);
+    }
+}
+
+/// A quota that ends at the name of a target leaves no part of its line.
+#[test]
+fn a_quota_at_the_name_of_a_target_ends_at_a_line() {
+    let (mut pe, site) = prologue_only(0x1100);
+    pe.export(&"\u{1}".repeat(3_000), 0x1150);
+    let data = pe.build();
+    let sites = [(String::new(), va(site))];
+    let run = |work: u64| {
+        let mut budget = Budget::new(Limits {
+            work,
+            ..Budget::default().limits()
+        });
+        let view = PeView::parse(&data, &mut budget).ok()?;
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, CfgLimits::default());
+        let mut out = Vec::new();
+        let ended = run_case(&mut out, &mut analysis, &sites).is_err();
+        drop(analysis);
+        Some((ended, String::from_utf8(out).unwrap(), budget.used().work))
+    };
+    let whole = run(Budget::default().limits().work).unwrap().2;
+    let mut cut = 0;
+    for work in (whole - 16_000..whole).step_by(250) {
+        let (ended, text, _) = run(work).unwrap();
+        if ended {
+            assert!(text.ends_with('\n') && !text.contains(" -> "), "{text}");
+            cut += 1;
+        }
+    }
+    assert!(cut > 50, "{cut}");
+}
+
+/// The memory that ends when the sites are put by flow is a quota, as that of a
+/// flow is, and not a failure of the flows.
+#[test]
+fn the_memory_that_ends_at_the_order_of_the_flows_is_a_quota() {
+    // Many jumps of one flow, so that their order takes more memory than what
+    // reading the last of them needs for a while.
+    const JUMPS: u32 = 600;
+    let mut pe = Pe::new();
+    pe.code(0x1000, &[0x55, 0x8b, 0xec]);
+    let mut sites = Vec::new();
+    for at in 0..JUMPS {
+        // test al, 1; je the next one; jmp [eax*4+table]
+        let rva = 0x1003 + 11 * at;
+        pe.code(rva, &[0xa8, 0x01, 0x74, 0x07, 0xff, 0x24, 0x85]);
+        pe.code(rva + 7, &(va(0x2f00).0 as u32).to_le_bytes());
+        sites.push(va(rva + 4));
+    }
+    pe.code(0x1003 + 11 * JUMPS, &[0x5d, 0xc3]);
+    let data = pe.build();
+    let run = |memory_bytes| {
+        let mut budget = Budget::new(Limits {
+            memory_bytes,
+            ..Limits::default()
+        });
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, CfgLimits::default());
+        let stop = case_maps(&mut analysis, &sites).map(|report| report.stopped_at);
+        drop(analysis);
+        (stop, budget.used().memory_bytes)
+    };
+    let (stop, used) = run(Limits::default().memory_bytes);
+    assert_eq!(stop.unwrap(), None);
+    let mut cut = 0;
+    for memory_bytes in (used / 2..used).step_by(1_024) {
+        match run(memory_bytes).0 {
+            Ok(None) => {}
+            Ok(Some((site, cause))) => {
+                assert_eq!(site, sites[0]);
+                assert_eq!(cause, Exhaustion::Cfg(CfgResource::ParentMemory));
+                cut += 1;
+            }
+            Err(error) => assert!(!matches!(error, AnalysisError::Flow(_)), "{error:?}"),
+        }
+    }
+    assert!(cut > 0);
 }

@@ -1647,10 +1647,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             }
         };
         // A table shared by several sites keeps one range with the largest
-        // extent.
-        data_ranges.sort_unstable_by_key(|range| {
-            (range.start_rva, range.kind as u8, u32::MAX - range.len)
-        });
+        // extent, the first of them in this order.
+        if let Err(stop) = self.sort_counted(&mut data_ranges) {
+            drop((blocks, block_index, out_edges, calls, unresolved));
+            return self.empty_result(key, resource_reason(stop));
+        }
         data_ranges.dedup_by_key(|range| (range.start_rva, range.kind as u8));
         let mut flow = Flow {
             key,

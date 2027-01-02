@@ -50,6 +50,7 @@ use crate::dataflow::state::{defer, spend};
 use crate::dataflow::transfer::{Op, Src};
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
+use crate::sorting::{sort_held, sort_held_by_key, sort_room};
 use crate::x86::FlowControl;
 
 /// Where the four bytes that a store leaves come from.
@@ -713,7 +714,11 @@ impl Loads {
         }
         let entry = visit(program, &held, count, priority, meter)?;
         meter.charge(sort_work(reads) + reads as u64 * JOIN_WORK)?;
-        read.sort_unstable_by_key(|&(index, op, ..)| (index, op));
+        // In the room of the loads that go on to `all`.
+        const {
+            assert!(size_of::<(u32, u32, u32, Held)>() <= 4 * size_of::<Load>());
+        }
+        sort_held_by_key(&mut read, |&(index, op, ..)| (index, op));
         // One instruction may read the same position twice.
         read.dedup_by_key(|&mut (index, op, ..)| (index, op));
         self.all.reserve_exact(read.len());
@@ -734,7 +739,8 @@ impl Loads {
                 .push((position, start, self.all.len() as u32));
         }
         meter.charge(sort_work(self.positions.len()))?;
-        self.positions.sort_unstable();
+        // In the room of the copy that made it larger.
+        sort_held(&mut self.positions);
         Ok(())
     }
 }
@@ -765,10 +771,11 @@ impl Unsolved {
         let events = || frame.code.reached().flat_map(|at| frame.code.events.of(at));
         let count = events().filter_map(read).count();
         meter.charge(sort_work(count))?;
-        meter.hold(frame.held() + held_before + (count * size_of::<i32>()) as u64)?;
+        let bytes = (count * size_of::<i32>()) as u64 + sort_room::<i32>(count);
+        meter.hold(frame.held() + held_before + bytes)?;
         let mut all = Vec::with_capacity(count);
         all.extend(events().filter_map(read));
-        all.sort_unstable();
+        sort_held(&mut all);
         all.dedup();
         Ok(Unsolved { all, next: 0 })
     }
@@ -799,7 +806,7 @@ impl Unsolved {
             }
         }
         meter.charge(sort_work(batch.len()))?;
-        batch.sort_unstable();
+        sort_held(batch);
         Ok(())
     }
 
@@ -909,7 +916,8 @@ impl Stores {
         let mut asked: Vec<(u32, Gpr)> = Vec::with_capacity(count);
         asked.extend(loads.iter().map(|&op| (op, ESP)));
         asked.extend(events().filter_map(stores));
-        asked.sort_unstable();
+        // In the room of the answers, which come later.
+        sort_held(&mut asked);
         asked.dedup();
         let mut points = Vec::with_capacity(asked.len());
         let mut located: Vec<Located> = Vec::with_capacity(asked.len());
@@ -1139,7 +1147,9 @@ fn follow(
         }
         let waiting = search.waiting.len();
         meter.charge(sort_work(waiting) + waiting as u64)?;
-        search.waiting.sort_unstable();
+        let held = own + search.heap_bytes() + loads.heap_bytes();
+        meter.hold(frame.held() + held + sort_room::<(i32, u32, u32)>(waiting))?;
+        sort_held(&mut search.waiting);
         let mut positions: Vec<i32> = Vec::with_capacity(BATCH);
         for &(position, ..) in &search.waiting {
             if positions.last() != Some(&position) {
@@ -1186,14 +1196,16 @@ fn follow(
     meter.charge(sort_work(search.edges.len()) + search.nodes.len() as u64)?;
     let marks = search.nodes.len() * (size_of::<u32>() + size_of::<bool>());
     let rest = own + loads.heap_bytes() + search.heap_bytes();
-    meter.hold(frame.held() + rest + marks as u64)?;
+    // The room of the sort is free again before the marks.
+    let more = sort_room::<(u32, u32)>(search.edges.len()).max(marks as u64);
+    meter.hold(frame.held() + rest + more)?;
     let Search {
         mut nodes,
         place,
         mut edges,
         ..
     } = search;
-    edges.sort_unstable();
+    sort_held(&mut edges);
     edges.dedup();
     let mut queue: Vec<u32> = (0..nodes.len() as u32).collect();
     let mut queued = vec![true; nodes.len()];
@@ -1255,7 +1267,7 @@ pub(crate) fn locals(
     let blocks = frame.code.program.blocks.len();
     let own = stores.heap_bytes()
         + (asked.len() * size_of::<(Option<i32>, i32, Option<u32>, Few<Leaf>, Read)>()
-            + BATCH * size_of::<i32>()
+            + (BATCH + BATCH / 2) * size_of::<i32>()
             + blocks * size_of::<u64>()) as u64;
     // The marks, the order and the stack of the search that gives the priorities.
     let search = blocks * (3 * size_of::<bool>() + size_of::<u32>() + size_of::<(u32, u32)>());
@@ -1265,7 +1277,8 @@ pub(crate) fn locals(
     let reads: Vec<Option<i32>> = asked.iter().map(|&op| frame.read(op)).collect();
     let mut positions: Vec<i32> = Vec::with_capacity(asked.len());
     positions.extend(reads.iter().flatten());
-    positions.sort_unstable();
+    // In the room of the answers, which come later.
+    sort_held(&mut positions);
     positions.dedup();
     // The search of the load of each answer, and the names of its definitions.
     let answers = reads.iter().flatten().count() as u64;

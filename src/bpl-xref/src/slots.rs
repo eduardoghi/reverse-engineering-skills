@@ -536,10 +536,10 @@ fn forget_relocated(
     // between two ends.
     let mut between = 0..0;
     let search = search_work(stops.len());
-    Relocations::scan_highlow(view, budget, |budget, rva| {
+    Relocations::scan_highlow(view, budget, |budget, patched| {
         budget.work(1)?;
         crate::look();
-        let va = view.image_base().0 + u64::from(rva.0);
+        let va = patched.va().0;
         if between.contains(&va) {
             return Ok(());
         }
