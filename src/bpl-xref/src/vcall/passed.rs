@@ -18,9 +18,10 @@ use crate::abi::Target;
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::{CLOSED, Caller, CallerState, EdgeKind, Param};
 use crate::cfg::search_work;
-use crate::dataflow::Gpr;
+use crate::dataflow::{Gpr, HypothesisSet};
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
 use crate::sorting::sort_by_key;
 use crate::types::{
     Basis, Handed, Missing, ObjectReader, Passed, Through, Type, TypeAnswer, TypeEvidence, Unknown,
@@ -308,6 +309,10 @@ impl TraceReader for PassReader<'_, '_, '_, '_> {
         self.objects.wants(0, target, budget)
     }
 
+    fn past(&self) -> Option<(HypothesisSet, ProgramSet)> {
+        self.objects.past()
+    }
+
     fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()> {
         budget.work(traced.queries.len() as u64)?;
         let trace = match traced.list {
@@ -466,6 +471,10 @@ struct NeedReader<'r, 'w, 's, 'a> {
 impl TraceReader for NeedReader<'_, '_, '_, '_> {
     fn wants(&mut self, target: Target, budget: &mut Budget) -> Result<bool> {
         self.objects.wants(0, target, budget)
+    }
+
+    fn past(&self) -> Option<(HypothesisSet, ProgramSet)> {
+        self.objects.past()
     }
 
     fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()> {

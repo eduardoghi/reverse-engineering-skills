@@ -21,6 +21,7 @@ use locate_images::{BASE, Pe};
 mod exception_images;
 
 mod local;
+mod past;
 
 const CALLER: u32 = 0x1100;
 const LEAF: u32 = 0x1200;
@@ -1615,6 +1616,7 @@ fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
             &mut cfg,
             &[query],
             &mut |_, _| Ok(false),
+            None,
             buffers,
         );
         assert!(matches!(list, Ok(Ok(()))), "{list:?}");

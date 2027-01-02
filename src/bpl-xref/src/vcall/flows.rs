@@ -13,6 +13,7 @@ use crate::cfg::search_work;
 use crate::dataflow::{Definitions, EAX, HypothesisSet, Origin, Reaching};
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
 use crate::types::{
     Declaration, MissingSet, ObjectReader, Passed, Source, Sources, Type, TypeAnswer, TypeEvidence,
     Unknown,
@@ -64,7 +65,7 @@ pub(super) enum Register {
 }
 
 /// What may say the class of an object that the flow of its function does not.
-/// Both only narrow an answer, so neither is read before every call has one.
+/// They only narrow an answer, so none is read before every call has one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Open {
     /// The callers of the function, which declares nothing of what it received.
@@ -72,6 +73,9 @@ pub(super) enum Open {
     /// The calls that use a variable of another module. When the value may also
     /// be one that the function received undeclared, its callers too.
     Variable,
+    /// What was stored in a place of the frame that the dataflow lost. That can
+    /// be a value of the other two, and the value may also be one of them.
+    Place,
 }
 
 impl Open {
@@ -79,6 +83,7 @@ impl Open {
         match answer.evidence() {
             TypeEvidence::Unknown(Unknown::NoSignature) => Some(Open::Callers),
             TypeEvidence::Unknown(Unknown::ImportedVariable) => Some(Open::Variable),
+            TypeEvidence::Unknown(Unknown::LostPlace) => Some(Open::Place),
             _ => None,
         }
     }
@@ -166,6 +171,10 @@ impl<'r, 'w, 's, 'a> FlowReader<'r, 'w, 's, 'a> {
 impl TraceReader for FlowReader<'_, '_, '_, '_> {
     fn wants(&mut self, target: Target, budget: &mut Budget) -> Result<bool> {
         self.objects.wants(0, target, budget)
+    }
+
+    fn past(&self) -> Option<(HypothesisSet, ProgramSet)> {
+        self.objects.past()
     }
 
     fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()> {

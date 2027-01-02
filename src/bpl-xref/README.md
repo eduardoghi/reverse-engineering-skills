@@ -807,10 +807,15 @@ a call only because it defines EAX, and nothing yet from the field that some oth
   two.
 - A constant or a fixed address is that of a class only when it follows the image, by a relocation or
   because the image cannot move. In an image that has relocations, one without them is a number.
-- What the frame holds comes from the states of the dataflow right before the load, so a write that
-  the dataflow cannot place, or a routine that can write in the frame of its caller, leaves the load
-  without a type. So does any value that is not exactly the one of the entry, such as a constant, an
-  address or one with something added. A `pop` is not followed.
+- What the frame holds comes from the states of the dataflow right before the load. Whenever the
+  dataflow does not give the value there as the one of an entry or as a constant, the load has the
+  type of the registers that were stored in the place, by the pass over the frame (Stack positions),
+  and supposes `private-locals`. That is so after a write that the dataflow cannot place, and also
+  of the result of a constructor that is loaded right after it was stored. Only who asks for it has
+  it (`ObjectReader::with_places`). Zero stored there is `nil`. A place that may also have something
+  else has no type, nor has one with another constant, an address of the frame or the value of an
+  entry with something added. A `pop` is not followed.
+- A type that comes from such a place supposes `private-locals` at least, so it is never proven.
 - A constructor calls the `NewInstance` of the class, which can be any routine. The answer supposes
   `plain-new-instance` unless the slot of an exact class has the one of `TObject` or of
   `TInterfacedObject`, by name or because it is the one of the class at the top of the line.
@@ -2545,9 +2550,10 @@ interface of the files, so such a call has candidates and no target.
   with `more may exist (exported)`. Giving that module can add rows and change `open`, and the
   level stays. A class whose table is not known from the files, as when its module was not given or
   when two different files are that module, lists the ones below it in the files, which may be none.
-  A line of the text then says that what the class has at the slot is not known, and in the JSON
-  `open` has `class-not-given` and the alternative has the module. A method of the class is still
-  listed when a class below it inherits it.
+  A line of the text then says that what the class has at the slot is not known, with the module to
+  give with `--with` when no file is it, and in the JSON `open` has `class-not-given` and the
+  alternative has the module. A method of the class is still listed when a class below it inherits
+  it.
 - When a class that the object can be of has no such slot, or its slot cannot be told from
   what follows the table, the answer is a `candidate` that lacks `slot` or `table-end`. The text
   names the first class without the slot, before any below it, and `without_slot` in the JSON has
@@ -2607,6 +2613,14 @@ interface of the files, so such a call has candidates and no target.
   says that another caller may pass another class and that the target may then be missing from the
   list, in the line of the variable when it has one. The branches that it counts are the confirmed
   ones, and `calls` may show others with `?`.
+- An object that the function keeps in its frame has the class of what was stored there, even after
+  an address of the frame left the function, as when another local was passed by `var`. A place that
+  such an address can reach has no class from it. The answer then assumes `private-locals`, and
+  `upward-blocks` or `stack-below-locals` when it needs them (Stack positions). A step says which
+  load reads what each instruction stored, and whether some of it was in another place of the frame
+  before. A store of zero has no step, nor has one in the frame of a caller. A register that a
+  caller fills from its frame has its class in the same way, and so has an object whose field gives
+  the one of the call.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
   over it is not followed.
 - The slots of a class and of the ones below it are read as the files have them, whatever the
@@ -2636,11 +2650,12 @@ interface of the files, so such a call has candidates and no target.
   need it, so an answer does not depend on the order or the repetition of the sites. The
   functions with fewer bytes for each site asked go first, by the distance between the starts
   around it, so a large function with few sites does not leave the others without an answer.
-- The callers of a function and the calls that use a variable can only narrow an answer, so they are
-  read once every site of the run has its answer, in the same order. When a quota ends there, or
+- The callers of a function, the calls that use a variable and what was stored in a place that the
+  dataflow lost can only narrow an answer, so they are read once every site of the run has its
+  answer, in the same order. When a quota ends there, or
   before it, the answers that they could still narrow stay as they are, each one says that not all of
   it was read, and the exit status is 2. `--without known-addresses` and `--without indexed-owners`
-  leave the callers out.
+  leave the callers out, and `--without private-locals` leaves the lost places out.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
   only narrow it.
@@ -3133,7 +3148,12 @@ Each definition has what its instruction did (`dataflow::Origin`), such as a loa
 definitions of its base, a constant or a call with those of EAX and EDX. The reader says by its
 target which calls matter, so the arguments of the others are not followed and the engine knows no
 name. The list is closed, a definition in it once whatever the paths to it, and one that is not
-followed says why. A function without a proof has its refusal and no list. The buffers are kept from
+followed says why. A load from a place of the frame that the dataflow lost ends the list there,
+unless the reader accepts what the pass over the frame rests on (`TraceReader::past`). Then the list
+goes on through the registers that were stored there (`Origin::Stored`). A session runs that pass at
+most twice for one function, under one ceiling, and keeps what it found. The first time answers the
+loads that the list came to and the second one all the others of the function.
+A function without a proof has its refusal and no list. The buffers are kept from
 one function to the next. Each block is read once more at most, and the work, linear in the blocks
 read and in the list, is charged to the session and not to the ceiling of the pass.
 
@@ -3162,8 +3182,8 @@ with it.
 
 `dataflow::frame` is a pass of its own that says which operation last changed a stack position
 before a load of four bytes reads it, also after the frame escaped, where the dataflow forgets the
-position. No command asks for it yet, and only the tests call `Analysis::locals`. It gives no value,
-and nothing that it finds goes back to the dataflow.
+position. The lists of `Analysis::traces` go on through it, for `vcall`. It gives no value, and
+nothing that it finds goes back to the dataflow.
 
 An answer has up to four definitions, or says that there are more. A definition is what the position
 had at the entry of the function, an argument, the entry of a handler, a store of the four bytes

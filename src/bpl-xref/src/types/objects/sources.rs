@@ -1,9 +1,9 @@
 //! What gives the class of a value, on the way back from its definition.
 
 use super::{NOTHING, Node, Objects, Role, Through, UNDECLARED, Variable, needed};
-use crate::dataflow::{DefSite, Gpr, Origin};
+use crate::dataflow::{DefSite, Definitions, Gpr, Origin};
 use crate::images::ImageVa;
-use crate::types::{Basis, MAX_ALTS, Missing, TypeAnswer, TypeEvidence, Unknown};
+use crate::types::{Basis, MAX_ALTS, Missing, Type, TypeAnswer, TypeEvidence, Unknown};
 
 use crate::values::{AskedValue, Trace};
 use crate::{Budget, Result, Va};
@@ -36,6 +36,9 @@ pub struct Sources {
     pub found: Vec<(DefSite, Source)>,
     /// Whether there are others.
     pub more: bool,
+    /// The loads from places of the frame on the way to them, each with the
+    /// stores that it reads and whether some of it was in another place before.
+    pub stored: Vec<(DefSite, Definitions, bool)>,
 }
 
 /// What a value is when part of it is what the routine received and does not
@@ -92,6 +95,26 @@ impl Objects<'_> {
                         ..Basis::FILES
                     });
                     self.reach(&mut reached, entry.sites(), budget)?;
+                }
+                (
+                    _,
+                    &Origin::Stored {
+                        ref value,
+                        nil,
+                        reach,
+                        program,
+                        ..
+                    },
+                ) => {
+                    basis = basis.union(Basis {
+                        values: value.values,
+                        reach,
+                        program,
+                    });
+                    if nil {
+                        found = found.join(TypeAnswer::proven(Type::NIL, Basis::FILES));
+                    }
+                    self.reach(&mut reached, value.sites(), budget)?;
                 }
                 _ => return Ok(None),
             }
@@ -238,6 +261,9 @@ impl Objects<'_> {
             let place = trace.position(site, budget)?;
             let (_, origin) = &trace.origins()[place];
             let Node { role, .. } = self.nodes[place];
+            if let &Origin::Stored { stores, moved, .. } = origin {
+                budget.push(&mut sources.stored, (site, stores, moved))?;
+            }
             let source = match (origin, role) {
                 (Origin::Entry, _) => Some(Source::Received),
                 (Origin::Constant { value: 0, .. }, _) => None,
@@ -253,7 +279,13 @@ impl Objects<'_> {
                 (Origin::Load { disp, .. }, _) => (*disp != 0).then_some(Source::Field),
                 (Origin::Call { .. }, Role::Constructor(_)) => Some(Source::Constructor),
                 (Origin::Call { .. }, Role::AsClass(_)) => Some(Source::Cast),
-                (Origin::Held { .. } | Origin::Call { .. } | Origin::Unfollowed(_), _) => None,
+                (
+                    Origin::Held { .. }
+                    | Origin::Stored { .. }
+                    | Origin::Call { .. }
+                    | Origin::Unfollowed(_),
+                    _,
+                ) => None,
             };
             if let Some(source) = source {
                 if sources.found.len() == MAX_ALTS {

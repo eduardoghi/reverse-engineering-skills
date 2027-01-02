@@ -1011,6 +1011,9 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 object.read.sites()
             }
         };
+        for &(load, stores, moved) in origins.sources.map_or(&[][..], |sources| &sources.stored) {
+            self.stores(load, stores, moved, &mut texts, analysis.budget())?;
+        }
         for &(site, source) in origins.sources.map_or(&[][..], |sources| &sources.found) {
             let (DefSite::Entry(reg) | DefSite::HandlerEntry(_, reg) | DefSite::Operation(_, reg)) =
                 site;
@@ -1295,6 +1298,42 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         if !assumed.is_empty() {
             for text in &mut texts[first..] {
                 text.push_str(&format!(" (assumes {})", joined(assumed.names())));
+            }
+        }
+        Ok(())
+    }
+
+    /// Which instructions stored what `load` reads from a place of the frame.
+    fn stores(
+        &mut self,
+        load: DefSite,
+        stores: Definitions,
+        moved: bool,
+        texts: &mut Vec<String>,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        let mut text = |site, budget: &mut Budget| {
+            let DefSite::Operation(at, reg) = site else {
+                return Ok(None);
+            };
+            let ins = self.decode(at, budget)?;
+            Ok::<_, Error>(ins.map(|ins| (at, reg, format_instruction(&ins))))
+        };
+        let Some((at, _, load)) = text(load, budget)? else {
+            return Ok(());
+        };
+        let before = match moved {
+            true => ", some of it by way of another place of the frame",
+            false => "",
+        };
+        for &store in stores.sites() {
+            if let Some((from, reg, store)) = text(store, budget)? {
+                texts.push(format!(
+                    "{load} at 0x{:08x} reads the {} that {store} at 0x{:08x} stored{before}",
+                    at.0,
+                    name(reg),
+                    from.0
+                ));
             }
         }
         Ok(())

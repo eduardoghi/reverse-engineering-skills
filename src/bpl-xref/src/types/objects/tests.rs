@@ -1257,6 +1257,71 @@ fn a_place_of_the_frame_has_the_type_of_the_entry_in_it() {
     });
 }
 
+/// What was stored in a place that the dataflow lost has the types of the registers that it came
+/// from, `nil` when zero was stored too, and rests on what the place does. So does the part of it
+/// that the callers have to say.
+#[test]
+fn a_lost_place_has_the_type_of_what_was_stored_there() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    app.export("@Unit@TOne@", made.one.vmt);
+    let [run, bare] = [(); 2].map(|()| app.method());
+    app.export("@Unit@TOne@Run$qqrv", run);
+    let kept = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let returns = HypothesisSet::of(Hypothesis::Returns);
+    let private = ProgramSet::of(Supposition::PrivateLocals);
+    let stored = |value: Reaching, nil| Origin::Stored {
+        value: Reaching {
+            values: kept,
+            ..value
+        },
+        stores: Definitions::One(site(9, ECX)),
+        moved: false,
+        nil,
+        reach: returns,
+        program: private,
+    };
+    with_reader(&[app.build()], |mut reader| {
+        for nil in [false, true] {
+            let last = if nil { "TOne | nil" } else { "TOne" };
+            let origins = [(1, stored(entry(EAX), nil))];
+            let answer = reader.answers(&list(run, &[from(&[1])], &origins))[0];
+            let basis = answer.basis();
+            assert_eq!((basis.values, basis.reach), (kept, returns));
+            assert!(private.is_subset(basis.program));
+            assert!(reader.show(&answer).starts_with(last), "{answer:?}");
+
+            // What a method receives may be `nil` anyway. The address of a class is not.
+            let origins = [(1, constant(made.other.vmt)), (2, stored(from(&[1]), nil))];
+            let answer = reader.answers(&list(bare, &[from(&[2])], &origins))[0];
+            assert_eq!(answer.hint().unwrap().0.nil(), nil);
+
+            // The other part is a class whose address is a constant.
+            let origins = [
+                (1, constant(made.other.vmt)),
+                (2, stored(from(&[1]), false)),
+                (3, stored(entry(EAX), nil)),
+            ];
+            let mut budget = Budget::default();
+            let trace = list(bare, &[from(&[2, 3])], &origins);
+            let objects = reader.objects.read(0, &trace, &mut budget).unwrap();
+            assert_eq!(objects.undeclared(&trace, 0, &mut budget).unwrap(), [EAX]);
+            let asked = trace.asked()[0].as_ref().unwrap();
+            let handed = objects.handed(&trace, asked, &mut budget).unwrap().unwrap();
+            assert_eq!(handed.entries, [EAX]);
+            let basis = handed.found.basis();
+            assert_eq!((basis.values, basis.reach), (kept, returns));
+            assert!(private.is_subset(basis.program));
+            assert_eq!(handed.found.hint().unwrap().0.nil(), nil);
+        }
+        let quota = Exhaustion::Cfg(CfgResource::SessionWork);
+        let shown = reader.last(&[(1, Origin::Unfollowed(Unfollowed::Unread(quota)))]);
+        assert_eq!(shown, format!("{:?}", TypeEvidence::Incomplete(quota)));
+        let shown = reader.last(&[(1, Origin::Unfollowed(Unfollowed::Lost))]);
+        assert_eq!(shown, "LostPlace");
+    });
+}
+
 /// Of the reasons for having no type, the one that no order changes.
 #[test]
 fn the_farthest_reason_is_given() {
@@ -1784,10 +1849,21 @@ fn a_list_has_one_origin_for_each_definition() {
         let budget = &mut Budget::default();
         Trace::new(Va(1), reads, origins.to_vec(), budget)
     };
+    let stored = Origin::Stored {
+        value: from(&[1]),
+        stores: Definitions::One(site(9, ECX)),
+        moved: false,
+        nil: false,
+        reach: HypothesisSet::EMPTY,
+        program: ProgramSet::of(Supposition::PrivateLocals),
+    };
+    let stored = (site(2, EAX), stored);
     assert!(new(&[2], &[read, one]).is_ok());
+    assert!(new(&[2], &[stored, one]).is_ok());
     for (reads, origins) in [
         (&[1][..], &[one, one][..]),
         (&[], &[read]),
+        (&[], &[stored]),
         (&[3], &[one, read]),
     ] {
         assert!(matches!(

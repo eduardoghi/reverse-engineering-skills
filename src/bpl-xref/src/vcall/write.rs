@@ -84,6 +84,13 @@ pub(super) fn site_bytes(
     at: usize,
     budget: &mut Budget,
 ) -> Result<u64, Error> {
+    let facts = traced.sites[at].1.facts.iter();
+    let alternatives = facts.flat_map(|facts| traced.alternatives(facts));
+    let tables = alternatives.filter_map(|one| one.tables);
+    // Each line of `outside` looks for a module, here and in each copy.
+    let modules = tables.clone().filter_map(|one| lists.outside(one));
+    let searches = modules.map(|class| lists.search_work(class.module)).sum();
+    budget.work(searches)?;
     let bytes = measured(budget, |out| {
         let place = Place {
             traced,
@@ -93,14 +100,12 @@ pub(super) fn site_bytes(
             unread: None,
         };
         object(out, &place)?;
-        let facts = traced.sites[at].1.facts.iter();
-        let alternatives = facts.flat_map(|facts| traced.alternatives(facts));
-        outside(out, lists, alternatives.filter_map(|one| one.tables))
+        outside(out, lists, tables)
     })?;
     // [`Answer::of`] orders the lists, at most 17 of them, by insertion.
     let facts = traced.sites[at].1.facts.iter();
     let known: usize = facts.map(|facts| traced.alternatives(facts).len()).sum();
-    Ok(bytes + LISTED + (known * (known + 1) / 2) as u64)
+    Ok(bytes + searches + LISTED + (known * (known + 1) / 2) as u64)
 }
 
 /// What `step` costs in one answer, with what comes around it.
@@ -495,25 +500,27 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
 }
 
 /// Writes a line for each class of `tables` whose table is not known from the
-/// files. The list may have those of the ones below it, and a method that they
-/// inherit from it.
+/// files, and how to give its module when no file is it. The list may have those
+/// of the ones below it, and a method that they inherit from it.
 fn outside<W: Write>(
     out: &mut W,
     lists: &Lists<'_, '_>,
     tables: impl Iterator<Item = Tables>,
 ) -> io::Result<()> {
     for tables in tables {
-        let (Tables::BelowImport(class) | Tables::Import(class)) = tables else {
-            continue;
-        };
-        if let Some(class) = lists.import(class) {
-            writeln!(
+        if let Some(class) = lists.outside(tables) {
+            let module = safe_bytes(class.module);
+            write!(
                 out,
-                "      the table of {}, of {}, is not known from the files given, so neither is what \
-                 it has at the slot",
+                "      the table of {}, of {module}, is not known from the files given, so neither is \
+                 what it has at the slot",
                 safe_bytes(last_name(class.symbol)),
-                safe_bytes(class.module)
             )?;
+            // A module that two files are is not one to give.
+            match lists.lacks_module(class.module) {
+                true => writeln!(out, "; give {module} with --with")?,
+                false => writeln!(out)?,
+            }
         }
     }
     Ok(())

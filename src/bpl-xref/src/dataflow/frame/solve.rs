@@ -93,6 +93,8 @@ pub(crate) struct Rest {
     pub program: ProgramSet,
     /// Some point of it is reached only if a call that may not return returns.
     pub needs_return: bool,
+    /// Some part of it was in another position before.
+    pub moved: bool,
 }
 
 impl Rest {
@@ -100,6 +102,7 @@ impl Rest {
         hypotheses: HypothesisSet::EMPTY,
         program: ProgramSet::EMPTY,
         needs_return: false,
+        moved: false,
     };
 
     fn on(hypotheses: HypothesisSet) -> Rest {
@@ -128,6 +131,7 @@ impl Rest {
             hypotheses: self.hypotheses.union(other.hypotheses),
             program: self.program.union(other.program),
             needs_return: self.needs_return || other.needs_return,
+            moved: self.moved || other.moved,
         }
     }
 }
@@ -1123,6 +1127,10 @@ fn follow(
                         own.add(Leaf::Register(site));
                         continue;
                     };
+                    own = own.and(Rest {
+                        moved: true,
+                        ..Rest::NOTHING
+                    });
                     meter.charge(loads.search_work())?;
                     match loads.has(position) {
                         Err(_) => {

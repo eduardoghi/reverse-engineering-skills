@@ -5,22 +5,22 @@ use super::typed::cast_to;
 use super::*;
 
 /// An application with the cast of `as`.
-struct Passing {
-    app: App,
-    cast: u32,
+pub(super) struct Passing {
+    pub(super) app: App,
+    pub(super) cast: u32,
 }
 
 /// `mov edx, [eax]; call [edx+4]; ret`.
-const BODY: [Code<'static>; 3] = [TABLE, BY_EDX, RET];
+pub(super) const BODY: [Code<'static>; 3] = [TABLE, BY_EDX, RET];
 /// `mov ebx, eax` after `push ebx`, and `mov eax, ebx`.
 const KEEP: Code<'static> = Bytes(&[0x53, 0x8b, 0xd8]);
 const HAND: Code<'static> = Bytes(&[0x8b, 0xc3]);
 const LEAVE: Code<'static> = Bytes(&[0x5b, 0xc3]);
 
-const CLOSED: [&str; 2] = ["known-addresses", "indexed-owners"];
+pub(super) const CLOSED: [&str; 2] = ["known-addresses", "indexed-owners"];
 
 impl Passing {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut app = App::new();
         let cast = app.package.method();
         app.package.export("@System@@AsClass$qqrv", cast);
@@ -28,26 +28,26 @@ impl Passing {
     }
 
     /// A function that nothing names.
-    fn unnamed(&mut self, pieces: &[Code<'_>]) -> (u32, u32) {
+    pub(super) fn unnamed(&mut self, pieces: &[Code<'_>]) -> (u32, u32) {
         put(&mut self.app.package, pieces)
     }
 
     /// An exported function that casts an object to `class` and passes it.
-    fn passes(&mut self, class: Vmt, to: u32) -> u32 {
+    pub(super) fn passes(&mut self, class: Vmt, to: u32) -> u32 {
         let [load, of, cast, ..] = cast_to(class.cell, self.cast);
         self.app.function(&[load, of, cast, Call(to), RET]).0
     }
 
-    fn answer(&self, site: u32) -> Seen {
+    pub(super) fn answer(&self, site: u32) -> Seen {
         one(&[&self.app.package.build()], site, &VcallOptions::default())
     }
 
-    fn rows(&self) -> Vec<(usize, u64, u64)> {
+    pub(super) fn rows(&self) -> Vec<(usize, u64, u64)> {
         both(&self.app)
     }
 
     /// The answer when nothing says the class.
-    fn assert_any(&self, seen: &Seen) {
+    pub(super) fn assert_any(&self, seen: &Seen) {
         assert_eq!((seen.level, seen.form), ("candidate", "object"));
         assert_eq!(seen.missing, ["object-type"]);
         assert_eq!(seen.rows, self.rows());
@@ -993,7 +993,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [43_375, 109_274]);
+    assert_eq!(spent, [43_493, 109_370]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

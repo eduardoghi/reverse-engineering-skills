@@ -6,7 +6,7 @@ use super::super::defs::{
     self, Asked, DEFINITIONS, DefSite, Defined, Definitions, Effect, FUNCTION, definition_ceiling,
 };
 use super::super::domain::{
-    EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, Part, ShiftOp, Value,
+    EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, ShiftOp, Value,
 };
 use super::super::effects::{CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
@@ -848,4 +848,47 @@ fn the_ceiling_of_the_pass_saturates() {
         1000 * DEFINITION_WORK_PER_INSTRUCTION + DEFINITION_WORK_PER_FLOW
     );
     assert_eq!(definition_ceiling(u64::MAX), u64::MAX);
+}
+
+/// Where the dataflow says what gave the value, what was stored has to come from there.
+#[test]
+fn what_was_stored_has_to_be_what_the_dataflow_names() {
+    use crate::dataflow::defs::agrees;
+    let origin = |site| {
+        let kind = Kind::Origin {
+            site,
+            kind: OriginKind::Load,
+            frame: false,
+        };
+        Value::new(kind, HypothesisSet::EMPTY)
+    };
+    let stored = |sites: &[u64]| {
+        let sites: Vec<_> = sites
+            .iter()
+            .map(|&site| DefSite::Operation(Va(0x40_0000 + site), EAX))
+            .collect();
+        Definitions::of(&sites)
+    };
+    let entry = Definitions::One(DefSite::Entry(EAX));
+    let number = Value::new(Kind::Const(5), HypothesisSet::EMPTY);
+    let two = [origin(1), origin(2)];
+    for (atoms, from, nil, agree) in [
+        (&two[..1], stored(&[1]), false, Some(true)),
+        (&two[..1], stored(&[1]), true, Some(false)),
+        (&two[..1], stored(&[2]), false, Some(false)),
+        (&two[..1], stored(&[1, 2]), false, Some(false)),
+        (&two[..1], entry, false, Some(false)),
+        (&two, stored(&[1, 2]), false, Some(true)),
+        (&two, stored(&[2]), false, Some(true)),
+        (&two, stored(&[2, 3]), false, Some(false)),
+        (
+            &[Value::any(false, HypothesisSet::EMPTY)],
+            entry,
+            true,
+            None,
+        ),
+        (&[two[0], number], stored(&[3]), false, None),
+    ] {
+        assert_eq!(agrees(atoms, 0x40_0000, from, nil), agree, "{atoms:?}");
+    }
 }

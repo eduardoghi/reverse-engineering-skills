@@ -158,6 +158,27 @@ impl<'s, 'a> Lists<'s, 'a> {
         self.world.vmt(class)
     }
 
+    /// The class of a module that was not given that `tables` are of or below.
+    pub fn outside(&self, tables: Tables) -> Option<ClassSymbol<'a>> {
+        match tables {
+            Tables::BelowImport(class) | Tables::Import(class) => self.import(class),
+            _ => None,
+        }
+    }
+
+    /// Whether no file is `module`, which one of them imports. It costs
+    /// [`Self::search_work`].
+    pub fn lacks_module(&self, module: &[u8]) -> bool {
+        let module = lower(module).inspect(|_| crate::look());
+        let found = |other: &&[u8]| lower(other).cmp(module.clone());
+        self.missing.binary_search_by(found).is_ok()
+    }
+
+    /// The bytes of `module` that [`Self::lacks_module`] may read.
+    pub fn search_work(&self, module: &[u8]) -> u64 {
+        search_work(self.missing.len()) * module.len() as u64
+    }
+
     /// The rows of all the lists.
     #[cfg(test)]
     pub fn written(&self) -> usize {
@@ -561,7 +582,6 @@ impl<'s, 'a> Lists<'s, 'a> {
         }
         self.rank_modules(budget)?;
         let shared = |a: &&'a [u8], b: &&'a [u8]| a.len().min(b.len()) as u64;
-        let lower = |name: &&'a [u8]| name.iter().map(u8::to_ascii_lowercase);
         sort_paying(&mut self.missing, budget, shared, |a, b| {
             lower(a).lt(lower(b))
         })?;
@@ -571,6 +591,10 @@ impl<'s, 'a> Lists<'s, 'a> {
         self.missing.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         Ok(())
     }
+}
+
+fn lower(name: &[u8]) -> impl Iterator<Item = u8> + Clone {
+    name.iter().map(u8::to_ascii_lowercase)
 }
 
 /// Where a path comes among those that lead to one address from one class.

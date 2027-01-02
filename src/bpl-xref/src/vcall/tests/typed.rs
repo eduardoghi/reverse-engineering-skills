@@ -6,33 +6,33 @@ use crate::class_images::{BASE, Method};
 /// `TShape` below `TObject`, with a second method of its own, and `TSquare`
 /// below it with another one. `TOther`, not a shape, has a third one. `TShape`
 /// publishes a `TOther` at 8.
-struct Shapes {
-    package: Package,
-    shape: Vmt,
-    square: Vmt,
-    other: Vmt,
+pub(super) struct Shapes {
+    pub(super) package: Package,
+    pub(super) shape: Vmt,
+    pub(super) square: Vmt,
+    pub(super) other: Vmt,
     /// The second methods of the three.
-    draws: [u32; 3],
+    pub(super) draws: [u32; 3],
     /// The method whose code the tests write, with its call.
-    site: u32,
+    pub(super) site: u32,
 }
 
 #[derive(Clone, Copy, Default)]
-struct Kind {
+pub(super) struct Kind {
     /// The layout of the later compilers, whose names do not tell an instance
     /// method from another one.
-    modern: bool,
+    pub(super) modern: bool,
     /// `TShape` describes the method in its RTTI, and the package exports
     /// nothing of the class.
-    described: bool,
+    pub(super) described: bool,
     /// Methods that `TSquare` has besides the two, or fewer.
-    more: i32,
+    pub(super) more: i32,
 }
 
 /// The name of the method whose code the tests write.
 const NAME: &str = "@App@TShape@Paint$qqrv";
 
-fn shapes(kind: Kind, code: impl Fn(&Cells) -> Vec<Code<'static>>) -> Shapes {
+pub(super) fn shapes(kind: Kind, code: impl Fn(&Cells) -> Vec<Code<'static>>) -> Shapes {
     // The first layout only gives the addresses of the classes.
     let cells = layout(kind, &code, &Cells::default()).1;
     let (made, again) = layout(kind, &code, &cells);
@@ -42,12 +42,12 @@ fn shapes(kind: Kind, code: impl Fn(&Cells) -> Vec<Code<'static>>) -> Shapes {
 
 /// What a method can name.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Cells {
-    shape: u32,
-    square: u32,
-    other: u32,
-    create: u32,
-    cast: u32,
+pub(super) struct Cells {
+    pub(super) shape: u32,
+    pub(super) square: u32,
+    pub(super) other: u32,
+    pub(super) create: u32,
+    pub(super) cast: u32,
 }
 
 fn layout(
@@ -126,21 +126,21 @@ fn layout(
 
 impl Shapes {
     /// The row of the second method of a class.
-    fn row(&self, at: usize) -> (usize, u64, u64) {
+    pub(super) fn row(&self, at: usize) -> (usize, u64, u64) {
         let vmt = [self.shape, self.square, self.other][at].vmt;
         (0, self.draws[at].into(), vmt.into())
     }
 
-    fn answer(&self, options: &VcallOptions) -> Seen {
+    pub(super) fn answer(&self, options: &VcallOptions) -> Seen {
         one(&[&self.package.build()], self.site, options)
     }
 
-    fn text(&self, json: bool) -> String {
+    pub(super) fn text(&self, json: bool) -> String {
         written(&self.package.build(), &[self.site], json)
     }
 
     /// The answer and its text in a file that `change` changed.
-    fn with(&self, change: impl Fn(&Self, &mut [u8])) -> (Seen, String) {
+    pub(super) fn with(&self, change: impl Fn(&Self, &mut [u8])) -> (Seen, String) {
         let mut file = self.package.build();
         change(self, &mut file);
         let seen = one(&[&file], self.site, &VcallOptions::default());
@@ -149,7 +149,7 @@ impl Shapes {
 }
 
 /// `mov edx, [eax]; call [edx+4]`.
-fn by_self(_: &Cells) -> Vec<Code<'static>> {
+pub(super) fn by_self(_: &Cells) -> Vec<Code<'static>> {
     vec![TABLE, BY_EDX, RET]
 }
 
@@ -1094,8 +1094,7 @@ fn a_class_that_was_not_given_lists_those_below_it() {
         "    object: TFar of far.bpl or a class below it\n",
         "    targets at offset 0x4: 1 address, 1 class; more may exist (class-not-given; not \
          given far.bpl)\n      the table of TFar, of far.bpl, is not known from the files given, so neither is \
-         what it has at the slot\n      \
-         0x",
+         what it has at the slot; give far.bpl with --with\n      0x",
     ] {
         assert!(text.contains(line), "{line} in {text}");
     }
@@ -1114,7 +1113,7 @@ fn a_class_that_was_not_given_lists_those_below_it() {
         "{text}"
     );
     let line = "far.bpl)\n      the table of TFar, of far.bpl, is not known from the files given, so \
-                neither is what it has at the slot\n";
+                neither is what it has at the slot; give far.bpl with --with\n";
     assert!(text.contains(line), "{text}");
     let json = written(&file, &[exact], true);
     for part in [
@@ -1189,9 +1188,16 @@ fn a_class_without_a_table_may_have_its_method_listed() {
         &[&file, &twin, &known],
     ] {
         let text = told(files);
-        for part in [
+        let end = match files.len() {
+            1 => "; give far.bpl with --with",
+            _ => "",
+        };
+        let line = format!(
             "      the table of TFar, of far.bpl, is not known from the files given, so neither is \
-             what it has at the slot\n",
+             what it has at the slot{end}\n"
+        );
+        for part in [
+            &line[..],
             "far.bpl!@Far@TFar@Draw$qqrv, 1 class: TBelow at ",
         ] {
             assert!(text.contains(part), "{part} in {text}");
@@ -1289,6 +1295,45 @@ fn a_long_name_is_paid_for_each_time() {
         Ok(())
     };
     solve(&[&view], &sites, &options, &mut budget, then).unwrap();
+}
+
+/// Looking for the module of a class among those not given is paid for by the
+/// byte read, besides the text.
+#[test]
+fn the_search_for_a_module_not_given_is_paid_for() {
+    let name = |at: usize| format!("{}{at:02}.bpl", "m".repeat(230));
+    // What the text of the site costs without the names of those modules, and
+    // the bytes read by the search.
+    let spent = |first: usize| {
+        let mut app = App::new();
+        let far = (first..40).map(|at| app.package.import(&name(at), "@Far@TFar@"));
+        let far = far.last().unwrap();
+        let (_, site) = app.function(&[Address(EAX_CELL, far), Site(&[0xff, 0x50, 4]), RET]);
+        let file = app.package.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&file, &mut budget).unwrap();
+        let options = VcallOptions::default();
+        let then = |_, solved: &Solved<'_, '_>, places: &[usize]| {
+            let (traced, lists) = (&solved.traced, &solved.lists);
+            assert_eq!(lists.missing.len(), 40 - first);
+            let mut budget = Budget::default();
+            crate::LOOKED.set(0);
+            let bytes = write::site_bytes(traced, lists, places[0], &mut budget)?;
+            let work = budget.used().work;
+            let looked = crate::LOOKED.get();
+            let names = write::module_bytes(lists, &mut budget)?;
+            Ok([work - names, bytes - names, looked])
+        };
+        solve(&[&view], &[Va(site.into())], &options, &mut budget, then).unwrap()
+    };
+    let [one, all] = [39, 0].map(spent);
+    let search = |names| search_work(names) * name(39).len() as u64;
+    for ([_, _, looked], names) in [(one, 1), (all, 40)] {
+        assert!(looked > 0 && looked <= search(names), "{looked}");
+    }
+    for paid in 0..2 {
+        assert_eq!(all[paid] - one[paid], search(40) - search(1));
+    }
 }
 
 /// Nothing of a call goes out before it is paid for, whatever part of the

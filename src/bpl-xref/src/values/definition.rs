@@ -18,12 +18,14 @@ use super::{
 };
 use crate::Va;
 use crate::analysis::FlowTables;
-use crate::cfg::{CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowOptions, RelocationIndex};
+use crate::cfg::{
+    CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowOptions, RelocationIndex, search_work,
+};
 use crate::dataflow::points::Located;
 use crate::dataflow::{
     Asked, Closing, DataflowResult, Defined, DefinitionBuffers, Definitions, DegradeCause, EAX,
-    FlowEvidence, GPRS, Gpr, Hypothesis, HypothesisSet, Reaching, Solution, Unobserved, Wants,
-    most_loads,
+    FlowEvidence, GPRS, Gpr, Hypothesis, HypothesisSet, Listing, Past, Positions, Reaching,
+    Solution, Unobserved, Wants, most_loads,
 };
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -201,7 +203,7 @@ pub(crate) fn answer_definitions(
     points.follow = loads.is_some();
     let evidence = match solved(session, tables, cache, cfg, first.function, values)? {
         Ok(()) => match define(
-            session, tables, cache, cfg, queries, points, &mut loads, None,
+            session, tables, cache, cfg, queries, points, &mut loads, None, None,
         )? {
             Ok(program) => {
                 form(queries, points, program, out)?;
@@ -220,6 +222,10 @@ pub(crate) fn answer_definitions(
         _ => None,
     })
 }
+
+/// Bytes charged for one function whose places of the frame are kept, as for the entries of the
+/// effects.
+const POSITIONS_ENTRY: u64 = 2 * size_of::<(Va, Positions)>() as u64;
 
 /// The buffers of the lists, kept from one function to the next.
 pub(crate) struct TraceBuffers {
@@ -241,7 +247,9 @@ impl TraceBuffers {
 }
 
 /// Puts in the trace of `buffers` the list of `queries`, sorted, distinct and all of one
-/// function, or gives why there is none.
+/// function, or gives why there is none. With `past` it goes on through the places of the frame
+/// that the dataflow lost, under those hypotheses and suppositions.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn trace_function(
     session: &mut ValueSession,
     tables: &FlowTables<'_, '_>,
@@ -249,6 +257,7 @@ pub(crate) fn trace_function(
     cfg: &mut CfgBudget<'_>,
     queries: &[DefinitionQuery],
     wants: &mut Wants<'_>,
+    past: Option<(HypothesisSet, ProgramSet)>,
     buffers: &mut TraceBuffers,
 ) -> Result<Result<(), Refusal>, CfgError> {
     let Some(first) = queries.first() else {
@@ -260,15 +269,36 @@ pub(crate) fn trace_function(
     if let Err(evidence) = solved(session, tables, cache, cfg, first.function, values)? {
         return refused(evidence);
     }
+    if past.is_some() {
+        let work = search_work(session.positions.len());
+        if let Err(error) = cfg.parent_mut().work(2 * work) {
+            let cause = Exhaustion::Cfg(CfgStop::Budget(error).resource());
+            return Ok(Err(Refusal::Incomplete(cause)));
+        }
+    }
     let relocations = match cfg.take_relocations(tables.image) {
         Ok(relocations) => relocations,
         Err(stop) => return Ok(Err(Refusal::Incomplete(Exhaustion::Cfg(stop.resource())))),
     };
-    let closing = Some((&mut buffers.closing, &relocations, wants));
+    let list = Some((&mut buffers.closing, &relocations, wants));
+    let mut positions = match past {
+        Some(_) => session.positions.remove(&first.function),
+        None => None,
+    };
+    let kept = positions.is_some();
+    let found = positions.get_or_insert_default();
+    let past = past.map(|(values, program)| (values, program, found));
     let run = define(
-        session, tables, cache, cfg, queries, points, &mut None, closing,
+        session, tables, cache, cfg, queries, points, &mut None, list, past,
     );
     cfg.return_relocations(relocations);
+    if let Some(positions) = positions.filter(|positions| !positions.is_empty()) {
+        if !kept && let Err(error) = cfg.parent_mut().reserve(POSITIONS_ENTRY) {
+            let cause = Exhaustion::Cfg(CfgStop::Budget(error).resource());
+            return Ok(Err(Refusal::Incomplete(cause)));
+        }
+        session.positions.insert(first.function, positions);
+    }
     let program = match run? {
         Ok(program) => program,
         Err(evidence) => {
@@ -413,7 +443,8 @@ fn define(
     queries: &[DefinitionQuery],
     points: &mut DefinitionBuffers,
     loads: &mut Option<&mut Vec<Load>>,
-    closing: Option<(&mut Closing, &RelocationIndex, &mut Wants<'_>)>,
+    list: Option<(&mut Closing, &RelocationIndex, &mut Wants<'_>)>,
+    past: Option<(HypothesisSet, ProgramSet, &mut Positions)>,
 ) -> Result<Result<ProgramSet, DefEvidence>, CfgError> {
     let refused = |exhaustion| Ok(Err(DefEvidence::Incomplete(exhaustion)));
     if let Err(error) = place(cfg, queries, points) {
@@ -429,6 +460,19 @@ fn define(
     };
     let image = tables.image;
     let program = solution.program();
+    let stats = &mut session.locals;
+    let past = past.map(|(values, program, positions)| Past {
+        values,
+        program,
+        positions,
+        stats,
+    });
+    let closing = list.map(|(closing, relocations, wants)| Listing {
+        closing,
+        relocations,
+        wants,
+        past,
+    });
     let run =
         solution.definitions_at(cfg, image, flow, points, closing, &mut session.definitions)?;
     if let Err(exhaustion) = run {

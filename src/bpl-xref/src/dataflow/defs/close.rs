@@ -8,20 +8,30 @@
 //! What a load of the frame finds is not among the definitions, which are of registers. The states
 //! that the analysis solved say it, so a block with such a load is replayed from its state up to
 //! its last one, also once.
+//!
+//! Where the states know the position and not what it has, the list ends
+//! ([`Unfollowed::Lost`]) unless who asked for it lets it go on by the pass over the frame
+//! ([`crate::dataflow::frame`]). That pass costs much more than the rest, so a function gets it
+//! twice at most in a session ([`Positions`]). The first one answers the loads that the list
+//! came to. When what it finds leads to another one, the second one answers all the others that
+//! the function has, however long the chain is.
 
 use super::{
-    DefSite, Defined, Definitions, Effect, FUNCTION, Gpr, Held, Id, PLACES, Solved, handler,
-    operation, step_work,
+    DEFINITIONS, DefSite, Defined, Definitions, Effect, FUNCTION, Gpr, Held, Id, PLACES, Solved,
+    handler, operation, step_work,
 };
 use crate::abi::{Target, target_of};
-use crate::cfg::{CallRef, CfgError, RelocationIndex, search_work};
+use crate::cfg::{CallRef, CfgError, Flow, RelocationIndex, search_work};
 use crate::dataflow::domain::{Arena, EAX, EBP, EDX, ESP, Kind, Part};
-use crate::dataflow::hypotheses::HypothesisSet;
+use crate::dataflow::frame::{Decoded, Few, Leaf, LocalRead, LocalSite, LocalStats, StoredFrom};
+use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
 use crate::dataflow::solve::{Meter, Program, STEP_WORK};
 use crate::dataflow::state::{State, spend};
-use crate::dataflow::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Segment, Src};
-use crate::dataflow::{FaultSite, FlowMeter, Solution, Stop, Value};
+use crate::dataflow::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Segment, Src};
+use crate::dataflow::{FaultSite, FlowMeter, SET_ATOMS, Solution, Stop, Value};
 use crate::locate::Exhaustion;
+use crate::program::{ProgramSet, Supposition};
+use crate::semantics::notes::Note;
 use crate::{Budget, Va};
 
 /// The definitions of a register where an instruction reads it.
@@ -71,6 +81,21 @@ pub enum Origin {
         /// The hypotheses of the load being reached.
         reach: HypothesisSet,
     },
+    /// The dword of a place of the frame that the dataflow lost, by what was stored there.
+    Stored {
+        /// What was in the registers that were stored, with the hypotheses of the place.
+        value: Reaching,
+        /// The instructions that last stored a register there, each with that register.
+        stores: Definitions,
+        /// Whether some of it was in another place of the frame before.
+        moved: bool,
+        /// Whether zero was stored there too.
+        nil: bool,
+        /// The hypotheses of the load being reached.
+        reach: HypothesisSet,
+        /// What it supposes about the program, never nothing.
+        program: ProgramSet,
+    },
     /// EAX after a call, which may not have written it.
     Call {
         target: Target,
@@ -81,11 +106,22 @@ pub enum Origin {
     Unfollowed(Unfollowed),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether tests take a load from a place that the dataflow lost for one from any address.
+    pub(crate) static LOST_AS_LOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Why the list stops at a definition.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unfollowed {
     /// It came from the stack, or it is an address of it.
     Frame,
+    /// It came from a place of the frame whose value the dataflow does not know, as after an
+    /// address of the frame left the function.
+    Lost,
+    /// The same, and the quota ended the search for what was stored there.
+    Unread(Exhaustion),
     /// It was loaded through an index, a segment or an address of another size, or it is not a
     /// whole dword.
     Address,
@@ -103,13 +139,60 @@ struct Recorded {
     regs: [Held; 2],
 }
 
-/// The entry that a load of the frame reads.
+/// A load of the frame.
 #[derive(Clone, Copy, Debug)]
 struct Framed {
     op: u32,
-    reg: Gpr,
-    values: HypothesisSet,
-    reach: HypothesisSet,
+    finds: Finds,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Finds {
+    /// What a register had on the entry of the function.
+    Entry {
+        reg: Gpr,
+        values: HypothesisSet,
+        reach: HypothesisSet,
+    },
+    /// Something that has no definition here, with all that the dataflow says of it.
+    Lost(Value),
+}
+
+/// What the pass over the frame found of the lost loads of one function.
+#[derive(Debug, Default)]
+pub(crate) struct Positions {
+    /// How many times it ran, and its work, which has one ceiling.
+    runs: u8,
+    spent: u64,
+    /// In the order of the operations.
+    found: Vec<(u32, Position)>,
+}
+
+/// What one load finds.
+#[derive(Clone, Copy, Debug)]
+enum Position {
+    /// Only these definitions of registers, and zero.
+    Stored {
+        from: Definitions,
+        stores: Definitions,
+        moved: bool,
+        nil: bool,
+        values: HypothesisSet,
+        reach: HypothesisSet,
+        program: ProgramSet,
+    },
+    /// Something else too, or nothing says what.
+    Other,
+    Stopped(Exhaustion),
+}
+
+/// Lets a list go on through the lost loads.
+pub(crate) struct Past<'p> {
+    /// What the answers may rest on.
+    pub(crate) values: HypothesisSet,
+    pub(crate) program: ProgramSet,
+    pub(crate) positions: &'p mut Positions,
+    pub(crate) stats: &'p mut LocalStats,
 }
 
 /// The buffers of the list, kept from one function to the next.
@@ -129,6 +212,8 @@ pub(crate) struct Closing {
     /// each block there.
     framed: Vec<Framed>,
     replayed: Vec<(u32, u32)>,
+    /// The places in the list of the lost loads still to be asked, with their operations.
+    lost: Vec<(u32, u32)>,
 }
 
 const UNREAD: (u32, u32) = (u32::MAX, 0);
@@ -138,7 +223,10 @@ pub(crate) type Wants<'c> = dyn FnMut(Target, &mut Budget) -> crate::Result<bool
 
 /// The program of a flow whose definitions were solved.
 pub(super) struct Read<'c> {
+    pub(super) flow: &'c Flow,
     pub(super) program: &'c Program,
+    /// The note of each operation, none when the list has no [`Past`].
+    pub(super) notes: &'c [Note],
     pub(super) calls: &'c [CallRef],
     pub(super) relocations: &'c RelocationIndex,
     pub(super) base: u64,
@@ -160,6 +248,7 @@ impl Closing {
         self.parts.clear();
         self.framed.clear();
         self.replayed.clear();
+        self.lost.clear();
         budget.allocate(&mut self.seen, words)?;
         budget.allocate(&mut self.parts, program.blocks.len())?;
         budget.allocate(&mut self.replayed, program.blocks.len())?;
@@ -190,6 +279,7 @@ pub(super) fn close(
     found: &[Option<Defined>],
     closing: &mut Closing,
     wants: &mut Wants<'_>,
+    past: Option<&mut Past<'_>>,
     meter: &mut FlowMeter<'_, '_>,
 ) -> Result<(), Stop> {
     closing.start(read.program, meter.budget.parent_mut())?;
@@ -200,17 +290,30 @@ pub(super) fn close(
         }
     }
     let blocks = read.program.blocks.len();
+    let mut past = past;
     let mut at = 0;
-    while let Some(&id) = closing.ids.get(at) {
-        let reg = (id % PLACES) as Gpr;
-        let origin = match ((id / PLACES) as usize).checked_sub(2 + blocks) {
-            None => Origin::Entry,
-            Some(op) => read.origin(op, reg, closing, wants, meter)?,
-        };
-        closing.origins[at].1 = origin;
-        at += 1;
+    loop {
+        while let Some(&id) = closing.ids.get(at) {
+            let reg = (id % PLACES) as Gpr;
+            let op = ((id / PLACES) as usize).checked_sub(2 + blocks);
+            let origin = match op {
+                None => Origin::Entry,
+                Some(op) => read.origin(op, reg, closing, wants, meter)?,
+            };
+            closing.origins[at].1 = origin;
+            if past.is_some()
+                && let (Origin::Unfollowed(Unfollowed::Lost), Some(op)) = (origin, op)
+            {
+                let one = (at as u32, op as u32);
+                meter.budget.parent_mut().push(&mut closing.lost, one)?;
+            }
+            at += 1;
+        }
+        match &mut past {
+            Some(past) if !closing.lost.is_empty() => read.go_past(past, closing, meter)?,
+            _ => return Ok(()),
+        }
     }
-    Ok(())
 }
 
 impl Read<'_> {
@@ -257,10 +360,21 @@ impl Read<'_> {
         if reg == ESP {
             return unfollowed(Unfollowed::Frame);
         }
-        if of_frame(&self.program.ops[op]).is_some()
-            && let Some(held) = self.held(op, closing, meter)?
-        {
-            return Ok(held);
+        if of_frame(&self.program.ops[op]).is_some() {
+            match self.finds(op, closing, meter)? {
+                Some(Finds::Entry { reg, values, reach }) => {
+                    let site = DefSite::Entry(reg);
+                    let id = FUNCTION + Id::from(reg);
+                    closing.need(id, site, meter.budget.parent_mut())?;
+                    let from = Definitions::One(site);
+                    let entry = Reaching { from, values };
+                    return Ok(Origin::Held { entry, reach });
+                }
+                #[cfg(test)]
+                Some(Finds::Lost(_)) if LOST_AS_LOADS.get() => {}
+                Some(Finds::Lost(_)) => return unfollowed(Unfollowed::Lost),
+                None => {}
+            }
         }
         match self.program.ops[op] {
             Op::Move { dst, src } => match src {
@@ -328,13 +442,13 @@ impl Read<'_> {
         }
     }
 
-    /// What the load of the frame `op` reads, when it is an entry, which is then in the list.
-    fn held(
+    /// What the load of the frame `op` reads, when it is an entry or was lost.
+    fn finds(
         &self,
         op: usize,
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
-    ) -> Result<Option<Origin>, Stop> {
+    ) -> Result<Option<Finds>, Stop> {
         let at = self.block_of(op, meter)?;
         if closing.replayed[at] == UNREAD {
             self.replay(at, closing, meter)?;
@@ -346,23 +460,168 @@ impl Read<'_> {
             spend(1);
             framed.op.cmp(&(op as u32))
         });
-        let Ok(place) = found else {
-            return Ok(None);
-        };
-        let Framed {
-            reg, values, reach, ..
-        } = framed[place];
-        let site = DefSite::Entry(reg);
-        closing.need(FUNCTION + Id::from(reg), site, meter.budget.parent_mut())?;
-        let entry = Reaching {
-            from: Definitions::One(site),
-            values,
-        };
-        Ok(Some(Origin::Held { entry, reach }))
+        Ok(found.ok().map(|place| framed[place].finds))
     }
 
-    /// Replays the block at `at` and keeps the entries that its loads of the frame read, each in
-    /// the state right before the load. The steps are paid before they run.
+    /// Gives the lost loads that the list came to the origins that the pass over the frame finds
+    /// for them, with what was stored there now in the list.
+    fn go_past(
+        &self,
+        past: &mut Past<'_>,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        let mut lost = std::mem::take(&mut closing.lost);
+        for &(_, op) in &lost {
+            if past.positions.find(op, meter)?.is_none() {
+                self.ask(&lost, past, closing, meter)?;
+                break;
+            }
+        }
+        for &(at, op) in &lost {
+            let origin = match past.positions.find(op, meter)? {
+                Some(Position::Stopped(cause)) => Origin::Unfollowed(Unfollowed::Unread(cause)),
+                Some(Position::Stored {
+                    from,
+                    stores,
+                    moved,
+                    nil,
+                    values,
+                    reach,
+                    program,
+                }) if values.is_subset(past.values) && program.is_subset(past.program) => {
+                    let Some(Finds::Lost(value)) = self.finds(op as usize, closing, meter)? else {
+                        continue;
+                    };
+                    meter.charge((SET_ATOMS * from.sites().len()) as u64)?;
+                    let alone = [value];
+                    let atoms = match value.kind() {
+                        Kind::Set(set) => self.solution.sets.atoms(set),
+                        _ => &alone[..],
+                    };
+                    let agrees = agrees(atoms, self.base, from, nil);
+                    past.stats.named += u64::from(agrees.is_some());
+                    if agrees == Some(false) {
+                        past.stats.disagree += 1;
+                        continue;
+                    }
+                    for &site in from.sites() {
+                        let id = self.id_of(site, meter)?;
+                        closing.need(id, site, meter.budget.parent_mut())?;
+                    }
+                    let value = Reaching { from, values };
+                    Origin::Stored {
+                        value,
+                        stores,
+                        moved,
+                        nil,
+                        reach,
+                        program,
+                    }
+                }
+                _ => continue,
+            };
+            closing.origins[at as usize].1 = origin;
+        }
+        lost.clear();
+        closing.lost = lost;
+        Ok(())
+    }
+
+    /// Runs the pass over the frame, the first time for the loads of `lost` that have no answer
+    /// and the second one for all of those that the function has.
+    fn ask(
+        &self,
+        lost: &[(u32, u32)],
+        past: &mut Past<'_>,
+        closing: &mut Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        let first = past.positions.runs == 0;
+        if !first {
+            for at in 0..self.program.blocks.len() {
+                if closing.replayed[at] == UNREAD {
+                    self.replay(at, closing, meter)?;
+                }
+            }
+        }
+        let most = if first {
+            lost.len()
+        } else {
+            closing.framed.len()
+        };
+        let one = size_of::<u32>() + size_of::<LocalRead>();
+        let bytes = (most * one) as u64;
+        meter.charge(2 * most as u64)?;
+        meter
+            .budget
+            .reserve_temp(bytes)
+            .map_err(|stop| Stop::Exhausted(Exhaustion::Cfg(stop.resource())))?;
+        let run = self.answer(lost, first, most, past, closing, meter);
+        meter.budget.release_temp(bytes, FaultSite::DataflowTemp);
+        run
+    }
+
+    fn answer(
+        &self,
+        lost: &[(u32, u32)],
+        first: bool,
+        most: usize,
+        past: &mut Past<'_>,
+        closing: &Closing,
+        meter: &mut FlowMeter<'_, '_>,
+    ) -> Result<(), Stop> {
+        let mut asked: Vec<u32> = Vec::with_capacity(most);
+        if first {
+            asked.extend(lost.iter().map(|&(_, op)| op));
+        } else {
+            let all = closing.framed.iter();
+            let all = all.filter(|framed| matches!(framed.finds, Finds::Lost(_)));
+            for framed in all {
+                if past.positions.find(framed.op, meter)?.is_none() {
+                    asked.push(framed.op);
+                }
+            }
+        }
+        meter.budget.parent_mut().sort(asked.len())?;
+        asked.sort_unstable();
+        past.positions.runs += 1;
+        past.stats.runs += 1;
+        let decoded = Decoded {
+            flow: self.flow,
+            program: self.program,
+            notes: self.notes,
+            base: self.base,
+        };
+        let mut found = vec![LocalRead::Unreached; asked.len()];
+        let spent = &mut past.positions.spent;
+        let run = self
+            .solution
+            .locals_in(
+                meter.budget,
+                &decoded,
+                &asked,
+                &mut found,
+                spent,
+                past.stats,
+            )
+            .map_err(Stop::Error)?;
+        let budget = meter.budget.parent_mut();
+        budget.work(asked.len() as u64)?;
+        for (op, found) in asked.into_iter().zip(found) {
+            let position = match run {
+                Ok(_) => Position::of(&found),
+                Err(cause) => Position::Stopped(cause),
+            };
+            budget.push(&mut past.positions.found, (op, position))?;
+        }
+        budget.sort(past.positions.found.len())?;
+        past.positions.found.sort_unstable_by_key(|&(op, _)| op);
+        Ok(())
+    }
+
+    /// Replays the block at `at` and keeps what its loads of the frame find, each in the state
+    /// right before the load. The steps are paid before they run.
     fn replay(
         &self,
         at: usize,
@@ -429,16 +688,22 @@ impl Read<'_> {
             let (op, site) = (&self.program.ops[index], self.program.sites[index]);
             if let Some(mem) = of_frame(op) {
                 let value = transfer::load(&state, mem, site, &mut cx)?;
-                // An address of the frame is an entry of ESP, and is nothing that was passed.
-                if let Kind::Entry { reg, delta: 0 } = value.kind()
-                    && reg != ESP
-                {
-                    closing.framed.push(Framed {
-                        op: index as u32,
+                let finds = match value.kind() {
+                    // An address of the frame is an entry of ESP, and is nothing that was passed.
+                    Kind::Entry { reg, delta: 0 } if reg != ESP => Some(Finds::Entry {
                         reg,
                         values: value.hypotheses(),
                         reach: state.reach_hypotheses(),
-                    });
+                    }),
+                    Kind::Origin { .. } | Kind::Set(_) | Kind::Top | Kind::TopF => {
+                        let (place, _) = transfer::place(&state, mem, &self.solution.sets);
+                        matches!(place, Place::Frame(_)).then_some(Finds::Lost(value))
+                    }
+                    _ => None,
+                };
+                if let Some(finds) = finds {
+                    let op = index as u32;
+                    closing.framed.push(Framed { op, finds });
                 }
             }
             transfer::apply(&mut state, op, site, &mut cx)?;
@@ -541,6 +806,97 @@ impl Read<'_> {
                 self.relocations.relocated(end.wrapping_sub(4))
             }
         })
+    }
+}
+
+/// Whether what was stored can be a value that is one of `atoms`, all that the dataflow says of it.
+/// `None` when one of them names no instruction. Those named are the only ones that can have given
+/// what was stored. The addresses of the atoms are from `base`.
+pub(in crate::dataflow) fn agrees(
+    atoms: &[Value],
+    base: u64,
+    from: Definitions,
+    nil: bool,
+) -> Option<bool> {
+    let mut named = [Va(0); SET_ATOMS];
+    for (atom, named) in atoms.iter().zip(&mut named) {
+        let Kind::Origin { site, .. } = atom.kind() else {
+            return None;
+        };
+        *named = Va(base + u64::from(site));
+    }
+    let named = &named[..atoms.len()];
+    let own = |site: &DefSite| matches!(site, DefSite::Operation(va, _) if named.contains(va));
+    Some(!nil && from.sites().iter().all(own))
+}
+
+impl Positions {
+    /// Whether nothing was asked.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs == 0
+    }
+
+    fn find(&self, op: u32, meter: &mut FlowMeter<'_, '_>) -> Result<Option<Position>, Stop> {
+        meter.charge(search_work(self.found.len()))?;
+        let at = self.found.binary_search_by(|(other, _)| {
+            spend(1);
+            other.cmp(&op)
+        });
+        Ok(at.ok().map(|at| self.found[at].1))
+    }
+}
+
+impl Position {
+    fn of(read: &LocalRead) -> Self {
+        let (written, leaves): (&Few<LocalSite>, &Few<Leaf>) = match read {
+            LocalRead::Stopped(cause) => return Position::Stopped(*cause),
+            LocalRead::Found(local) => match &local.leaves {
+                Ok(leaves) if !leaves.is_unknown() => (&local.sites, leaves),
+                Ok(_) => return Position::Other,
+                Err(cause) => return Position::Stopped(*cause),
+            },
+            LocalRead::Unplaced | LocalRead::Unreached | LocalRead::Segments => {
+                return Position::Other;
+            }
+        };
+        let mut sites = [DefSite::Entry(0); DEFINITIONS];
+        let (mut count, mut nil) = (0, false);
+        for leaf in leaves.iter() {
+            match leaf {
+                Leaf::Register(site) => {
+                    sites[count] = site;
+                    count += 1;
+                }
+                Leaf::Local(LocalSite::Stored(_, StoredFrom::Constant(0))) => nil = true,
+                Leaf::Local(_) => return Position::Other,
+            }
+        }
+        if count == 0 {
+            return Position::Other;
+        }
+        let mut stores = [DefSite::Entry(0); DEFINITIONS];
+        let mut last = 0;
+        for site in written.iter() {
+            if let LocalSite::Stored(at, StoredFrom::Register(reg)) = site {
+                stores[last] = DefSite::Operation(at, reg);
+                last += 1;
+            }
+        }
+        // The dataflow lost the place because something else may write it, so what is found
+        // there supposes at least that nothing did.
+        let least = ProgramSet::of(Supposition::PrivateLocals);
+        Position::Stored {
+            from: Definitions::of(&sites[..count]),
+            stores: Definitions::of(&stores[..last]),
+            moved: leaves.rest.moved,
+            nil,
+            values: leaves.rest.hypotheses,
+            reach: match leaves.rest.needs_return {
+                true => HypothesisSet::of(Hypothesis::Returns),
+                false => HypothesisSet::EMPTY,
+            },
+            program: leaves.rest.program.union(least),
+        }
     }
 }
 

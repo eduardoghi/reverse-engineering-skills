@@ -22,6 +22,8 @@
 //! reads back from `fs:[0]` for the link of the next record, is followed only by the RTL, and only
 //! whole. No answer lists this.
 
+#[cfg(test)]
+mod alone;
 pub(super) mod classes;
 pub(super) mod events;
 pub(super) mod exposure;
@@ -29,23 +31,19 @@ pub(super) mod solve;
 pub(super) mod space;
 
 use classes::Code;
-use events::Noting;
 use exposure::Pass;
 use solve::Frame;
 use space::Space;
 
-use super::defs::Applied;
-use super::points::{Finder, Located, locate_work};
 use super::solve::Meter;
-use super::{FlowMeter, Solution, Stop};
-use crate::cfg::{CfgBudget, CfgError, FaultSite, Flow, WorkKind};
+use super::{FlowMeter, Solution};
+use crate::cfg::{CfgBudget, CfgError, FaultSite, Flow};
 use crate::locate::Exhaustion;
 use crate::semantics::notes::Note;
-use crate::{PeView, Va};
 
 #[cfg(test)]
-pub(crate) use solve::StoredFrom;
-pub(crate) use solve::{Few, Leaf, Local, LocalSite};
+pub(crate) use alone::LocalBuffers;
+pub(crate) use solve::{Few, Leaf, Local, LocalSite, StoredFrom};
 
 /// Work units of the ceiling of the pass per instruction, and once per flow. It bounds one flow
 /// only, apart from the ceiling of the dataflow and from that of the definitions.
@@ -57,6 +55,15 @@ pub(crate) fn local_ceiling(instructions: u64) -> u64 {
     instructions
         .saturating_mul(LOCAL_WORK_PER_INSTRUCTION)
         .saturating_add(LOCAL_WORK_PER_FLOW)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A lower ceiling that tests give every flow.
+    pub(crate) static PRETENDED_LOCAL_CEILING: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(u64::MAX) };
+    /// Times that a quota stopped the pass after it had some of the answers.
+    pub(crate) static PARTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What the queries of positions of a session did.
@@ -77,6 +84,12 @@ pub(crate) struct LocalStats {
     pub work: u64,
     /// Most temporary bytes that a pass reserved.
     pub bytes: u64,
+    /// Times that it ran for a list.
+    pub runs: u64,
+    /// Loads of a list whose value the dataflow says what instruction gave, and those where the
+    /// pass says that another one did. The latter would be a defect of one of the two.
+    pub named: u64,
+    pub disagree: u64,
 }
 
 /// What a load of a query finds.
@@ -90,16 +103,6 @@ pub(crate) enum LocalRead {
     Segments,
     Found(Local),
     Stopped(Exhaustion),
-}
-
-/// The loads of one query, their addresses sorted and distinct, with the place of each and what
-/// the pass found.
-#[derive(Default)]
-pub(crate) struct LocalBuffers {
-    pub(crate) vas: Vec<Va>,
-    pub(crate) located: Vec<Located>,
-    /// Nothing where no instruction starts.
-    pub(crate) found: Vec<Option<LocalRead>>,
 }
 
 /// Charges a flow and reserves what the pass holds at once.
@@ -124,102 +127,17 @@ impl Meter for Reserving<'_, '_, '_> {
     }
 }
 
-/// The program of a flow that a query decoded again, as [`Solution::locals_in`] takes it.
+/// The program of a flow that who asks decoded again, as [`Solution::locals_in`] takes it.
 pub(super) struct Decoded<'a> {
     pub flow: &'a Flow,
     pub program: &'a super::Program,
-    /// The note of each operation of the program, which [`Noting`] takes in the same decoding.
+    /// The note of each operation of the program, which [`events::Noting`] takes in the same decoding.
     pub notes: &'a [Note],
     /// Address of the image.
     pub base: u64,
 }
 
 impl Solution {
-    /// Locates the loads of `points` in `flow` and finds what last changed the position of each.
-    /// The flow is decoded again into the program that the dataflow solved, with the effects that
-    /// the solution applied, charged as a semantic re-decode.
-    pub(crate) fn locals_at(
-        &self,
-        budget: &mut CfgBudget<'_>,
-        image: &PeView<'_>,
-        flow: &Flow,
-        points: &mut LocalBuffers,
-        stats: &mut LocalStats,
-    ) -> Result<Result<Option<Exhaustion>, Exhaustion>, CfgError> {
-        if flow.key != self.key || flow.blocks.len() != self.states.len() {
-            return Err(CfgError::Internal("a solution of another flow"));
-        }
-        let quota = |stop: crate::cfg::CfgStop| Exhaustion::Cfg(stop.resource());
-        let counts = flow.blocks.iter().map(|block| block.instruction_count);
-        let instructions: u64 = counts.map(u64::from).sum();
-        let count = points.vas.len();
-        let work = locate_work(instructions, count)
-            .saturating_add(instructions)
-            .saturating_add(2 * count as u64);
-        if let Err(stop) = budget.charge_work(work, WorkKind::Query) {
-            return Ok(Err(quota(stop)));
-        }
-        let own = instructions
-            .saturating_mul(size_of::<Note>() as u64)
-            .saturating_add((count * size_of::<(u32, LocalRead)>()) as u64)
-            .saturating_add(super::program_bytes(flow, instructions));
-        if let Err(stop) = budget.reserve_temp(own) {
-            return Ok(Err(quota(stop)));
-        }
-        let mut meter = FlowMeter {
-            budget,
-            ceiling: u64::MAX,
-            spent: 0,
-            memory: u64::MAX,
-        };
-        let applied = Applied {
-            flow,
-            solution: self,
-        };
-        let mut finder = Finder::new(&points.vas, &mut points.located);
-        let mut noting = Noting {
-            notes: Vec::with_capacity(instructions as usize),
-            other: &mut finder,
-        };
-        let decoded = super::program(&mut meter, image, flow, &applied, instructions, &mut noting);
-        let notes = noting.notes;
-        let run = decoded.and_then(|program| {
-            let mut asked = Vec::with_capacity(count);
-            asked.extend(points.located.iter().filter_map(|located| match *located {
-                Located::Start { block, op, .. } => {
-                    Some(program.blocks[block as usize].first_op + op)
-                }
-                _ => None,
-            }));
-            let mut found = vec![LocalRead::Unreached; asked.len()];
-            let decoded = Decoded {
-                flow,
-                program: &program,
-                notes: &notes,
-                base: image.image_base().0,
-            };
-            let part = self
-                .locals_in(meter.budget, &decoded, &asked, &mut found, &mut 0, stats)
-                .map_err(Stop::Error)?
-                .map_err(Stop::Exhausted)?;
-            let starts = points.located.iter().zip(&mut points.found);
-            let starts = starts.filter(|(located, _)| matches!(located, Located::Start { .. }));
-            for ((_, out), found) in starts.zip(found) {
-                *out = Some(found);
-            }
-            Ok(part)
-        });
-        drop(notes);
-        budget.release_temp(own, FaultSite::DataflowTemp);
-        stats.instructions += instructions;
-        stats.blocks += flow.blocks.len() as u64;
-        match run {
-            Ok(part) => Ok(Ok(part)),
-            Err(Stop::Exhausted(exhaustion)) => Ok(Err(exhaustion)),
-            Err(Stop::Error(error)) => Err(error),
-        }
-    }
-
     /// Finds what last changed the position that each of the sorted operations `asked` reads,
     /// and leaves it at the same place of `found`.
     ///
@@ -250,17 +168,22 @@ impl Solution {
         {
             return Err(CfgError::Internal("a program of another solution"));
         }
+        let ceiling = local_ceiling(ops as u64);
+        #[cfg(test)]
+        let ceiling = ceiling.min(PRETENDED_LOCAL_CEILING.get());
         let mut reserved = 0;
         let mut meter = Reserving {
             meter: FlowMeter {
                 budget: &mut *budget,
-                ceiling: local_ceiling(ops as u64),
+                ceiling,
                 spent: *spent,
                 memory: u64::MAX,
             },
             reserved: &mut reserved,
         };
         let run = self.locals_of(decoded, asked, found, stats, &mut meter);
+        #[cfg(test)]
+        PARTS.set(PARTS.get() + u64::from(matches!(run, Ok(Some(_)))));
         stats.work += meter.meter.spent - *spent;
         *spent = meter.meter.spent;
         stats.bytes = stats.bytes.max(reserved);
