@@ -11,6 +11,7 @@
 
 use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::left::Left;
 use crate::cfg::{CallRef, ExceptionFrame, Flow};
 use crate::x86::GprMask;
 
@@ -49,6 +50,12 @@ impl Preservation {
 pub enum StackDelta {
     CalleePops(u16),
     Unknown,
+    /// The callee links an exception frame that it leaves in the stack of its
+    /// caller, so its address stays in the chain of frames. How many bytes it
+    /// removes is not taken from any source, and any position may change
+    /// there and later. Only the analysis gives it, to the call of
+    /// `ClassCreate` in a constructor.
+    LinksFrame,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -84,24 +91,51 @@ pub struct CallSummary {
     /// results, the destroyed registers and the memory. A delta measured in
     /// the RTL carries `RtlMeasured`, one proven by the body is empty, one
     /// assumed or proven under the convention carries `AbiAssumed` or
-    /// `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF` and does not use
-    /// the field, so `ConservativeEffects` leaves it empty.
+    /// `AbiBodyUnderAbi`. A delta that is not a count makes ESP `TopF` and does
+    /// not use the field, so `ConservativeEffects` leaves it empty.
     pub stack_hypotheses: HypothesisSet,
     /// The callee works in the frame of its caller, by the frame pointer that
     /// it receives in EBP, so it may write any stack position and keep the
     /// address of one. The convention does not hold there, whatever else
     /// says so.
     pub caller_frame: bool,
+    /// What the proof of the registers that the body of the callee keeps rests on besides the
+    /// convention ([`Hypothesis::PrivateFrame`]).
+    pub proof: HypothesisSet,
+    /// What the callee leaves for certain in what it receives.
+    pub left: Left,
+    /// The callee may leave ESP over the frame of its caller, since its body calls nothing and
+    /// does not show where its returns find it. Then nothing is supposed of where the caller
+    /// writes by the stack after the call.
+    pub moves_stack: bool,
+    /// Its body shows that it gives back in EAX what it received there, so a constructor made no
+    /// object.
+    pub gives_eax: bool,
 }
 
 impl CallSummary {
+    /// What a register kept on `preservation`, one of `preserved`, depends on.
+    pub fn keeping(&self, preservation: Preservation) -> HypothesisSet {
+        let own = preservation.hypotheses();
+        match preservation {
+            Preservation::BodyProven | Preservation::BodyProvenUnderAbi => own.union(self.proof),
+            Preservation::Measured | Preservation::Assumed => own,
+        }
+    }
+
     /// The effect of `call` when its target has this one, which the dataflow
     /// uses. `TryFinallyExit` runs a finally body of the caller, which works
-    /// in the frame of the caller and may write any register but EBP.
+    /// in the frame of the caller and may write any register but EBP. Nothing
+    /// comes back from a call to the next instruction, and the word that it
+    /// pushed is still there.
     pub fn at(mut self, call: &CallRef) -> Self {
         if call.runs_finally {
             self.caller_frame = true;
             self.clobbers.0 |= 1 << EBX | 1 << ESI | 1 << EDI;
+        }
+        if call.goes_to_the_next() {
+            self.stack = StackDelta::Unknown;
+            self.stack_hypotheses = HypothesisSet::EMPTY;
         }
         self
     }
@@ -113,9 +147,9 @@ pub trait CallEffects {
     /// tells ([`CallSummary::at`]).
     fn effect(&self, site: &CallRef) -> CallSummary;
 
-    /// Whether the RTL routine of the stub of `frame`, a try/finally frame
-    /// of `flow`, has the evidence of H-EBP-HANDLER, so its handler receives
-    /// the frame pointer that the frame saved. None by default.
+    /// Whether the RTL routine of the stub of `frame`, a frame of `flow`, has
+    /// the evidence of `EbpHandler`, so its handlers receive the frame
+    /// pointer that the frame saved. None by default.
     fn handler_ebp(&self, _flow: &Flow, _frame: &ExceptionFrame) -> bool {
         false
     }
@@ -142,6 +176,10 @@ impl ConservativeEffects {
         flow: CallFlow::MayNotReturn,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
+        left: Left::NOTHING,
+        moves_stack: false,
+        gives_eax: false,
     };
 }
 
@@ -163,4 +201,8 @@ pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     flow: CallFlow::MayNotReturn,
     stack_hypotheses: HypothesisSet::EMPTY,
     caller_frame: false,
+    proof: HypothesisSet::EMPTY,
+    left: Left::NOTHING,
+    moves_stack: false,
+    gives_eax: false,
 };

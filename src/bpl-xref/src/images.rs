@@ -165,11 +165,6 @@ impl<'a> ImageTables<'a> {
         6 + 6 * search_work(self.imports.slot_records()) + search_work(self.view.sections().len())
     }
 
-    /// Work of finding the target of one export by its ordinal.
-    fn ordinal_work(&self) -> u64 {
-        search_work(self.exports.slot_count())
-    }
-
     /// What the file has in the dword at `cell`, whose RVA is `rva`, `None`
     /// also when an import may fill a byte of it, since the loader replaces
     /// what the file has in the slot of an import. The caller pays for the
@@ -303,13 +298,13 @@ impl<'a> ImageSet<'a> {
         let mut ambiguous = false;
         match import.target {
             ImportTarget::Ordinal(ordinal) => {
-                budget.work(tables.ordinal_work())?;
+                budget.work(exports.ordinal_work())?;
                 target = exports.by_ordinal(u32::from(ordinal));
             }
             ImportTarget::Name { name, .. } => {
                 budget.work(search_work(exports.names().len()))?;
                 exports.visit_name(name, budget, |entry, budget| {
-                    budget.work(tables.ordinal_work())?;
+                    budget.work(exports.ordinal_work())?;
                     let other = exports.by_ordinal(entry.ordinal);
                     ambiguous |= match (target, other) {
                         (None, _) => false,
@@ -379,7 +374,7 @@ impl<'a> ImageSet<'a> {
         let rva = tables.view.va_to_rva(at.va);
         let mut found = false;
         exports.visit_name(name, budget, |entry, budget| {
-            budget.work(tables.ordinal_work())?;
+            budget.work(exports.ordinal_work())?;
             let target = exports.by_ordinal(entry.ordinal);
             found = rva.is_some_and(|rva| target == Some(ExportTarget::Address(rva)));
             Ok(!found)

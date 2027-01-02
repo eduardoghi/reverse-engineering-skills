@@ -10,6 +10,7 @@ use super::super::solve::xorshift;
 use super::super::state::{MAX_KEYS, State};
 use super::super::transfer::{self, Op, Place};
 use crate::Va;
+use crate::semantics::ops;
 use crate::x86::{GprMask, decode_bytes};
 
 pub(super) fn op(bytes: &[u8]) -> Op {
@@ -131,7 +132,7 @@ fn values_rise_at_most_their_height() {
         assert!(rises <= VALUE_HEIGHT, "{rises}");
     }
     // Bot, Const, sets of two to four numbers, 29 masks of Bits from 29 bits
-    // down to one, Top, TopF, and the six hypotheses one at a time.
+    // down to one, Top, TopF, and the seven hypotheses one at a time.
     let mut chain = vec![Value::BOT, Value::constant(0)];
     for count in 2..=4 {
         chain.push((1..count).fold(Value::constant(0), |set, c| set.join(Value::constant(c))));
@@ -274,6 +275,20 @@ pub(super) fn catalog() -> Vec<Vec<u8>> {
         vec![0xdf, 0xe0],                      // fnstsw ax
         vec![0x64, 0x8b, 0x05, 0, 0, 0, 0],    // mov eax, fs:[0]
         vec![0x64, 0x89, 0x20],                // mov fs:[eax], esp
+        vec![0x64, 0xa1, 0x2c, 0, 0, 0],       // mov eax, fs:[2Ch]
+        vec![0x64, 0x8b, 0x03],                // mov eax, fs:[ebx]
+        vec![0x64, 0x8b, 0x43, 0x2c],          // mov eax, fs:[ebx+2Ch]
+        vec![0x64, 0x0f, 0xb7, 0x43, 0x2c],    // movzx eax, word fs:[ebx+2Ch]
+        vec![0x67, 0x64, 0xa1, 0x04, 0x00],    // mov eax, fs:[4], 16 bits
+        vec![0x67, 0x64, 0xa3, 0x04, 0x00],    // mov fs:[4], eax, 16 bits
+        vec![0x64, 0x89, 0x83, 0, 0x10, 0, 0], // mov fs:[ebx+1000h], eax
+        vec![0x64, 0xff, 0x33],                // push dword fs:[ebx]
+        vec![0x64, 0x03, 0x03],                // add eax, fs:[ebx]
+        vec![0x64, 0xad],                      // lodsd fs:
+        vec![0x65, 0x8b, 0x03],                // mov eax, gs:[ebx]
+        vec![0x65, 0x89, 0x03],                // mov gs:[ebx], eax
+        vec![0x07],                            // pop es
+        vec![0x8e, 0xd8],                      // mov ds, eax
         vec![0x39, 0xd8],                      // cmp eax, ebx
         vec![0x85, 0xc0],                      // test eax, eax
         vec![0x90],                            // nop
@@ -320,6 +335,10 @@ pub(super) fn summaries() -> Vec<CallSummary> {
             flow: CallFlow::Returns,
             stack_hypotheses: HypothesisSet::of(Hypothesis::RtlMeasured),
             caller_frame: false,
+            proof: HypothesisSet::EMPTY,
+            left: crate::dataflow::Left::NOTHING,
+            moves_stack: false,
+            gives_eax: false,
         },
         CallSummary {
             stack: StackDelta::CalleePops(0),
@@ -551,11 +570,16 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
         caller_frame: false,
+        proof: HypothesisSet::EMPTY,
+        left: crate::dataflow::Left::NOTHING,
+        moves_stack: false,
+        gives_eax: false,
     };
     for (stack, caller_pops) in [
         (StackDelta::CalleePops(0), true),
         (StackDelta::CalleePops(4), false),
         (StackDelta::Unknown, false),
+        (StackDelta::LinksFrame, false),
     ] {
         let summaries = [callee(stack)];
         let mut out = state(&[(ESP, Value::entry(ESP, -8))]);
@@ -864,15 +888,16 @@ fn a_join_and_alpha_are_charged_at_least_the_work_they_do() {
 }
 
 /// A store through a pointer that is not a frame address. Before an escape
-/// every position keeps its value, the locals under the hypotheses of the
-/// address and the incoming arguments under `NoAlias` too. After one every
+/// every position keeps its value, the locals under `PrivateFrame` and the
+/// hypotheses of the address and the incoming arguments under `NoAlias` too. After one every
 /// position may change, the incoming arguments under `NoAlias` as well.
 #[test]
 fn a_store_outside_the_frame_keeps_or_smashes_the_positions_by_the_escape() {
     let keys = [-8, -4, 4];
     let summaries = summaries();
     let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
-    let alias = assumed.with(Hypothesis::NoAlias);
+    let private = assumed.with(Hypothesis::PrivateFrame);
+    let alias = private.with(Hypothesis::NoAlias);
     for escaped in [false, true] {
         let mut out = state(&[
             (ESP, Value::entry(ESP, -8)),
@@ -891,10 +916,10 @@ fn a_store_outside_the_frame_keeps_or_smashes_the_positions_by_the_escape() {
         );
         let (local, arg) = (out.slot(1, &keys), out.slot(2, &keys));
         if escaped {
-            assert_eq!(local, Value::new(Kind::Top, assumed));
+            assert_eq!(local, Value::new(Kind::Top, private));
             assert_eq!(arg, Value::new(Kind::Top, alias));
         } else {
-            assert_eq!(local, Value::new(Kind::Const(5), assumed));
+            assert_eq!(local, Value::new(Kind::Const(5), private));
             assert_eq!(arg, Value::new(Kind::Const(6), alias));
         }
     }
@@ -1256,7 +1281,7 @@ fn a_bit_offset_in_a_register_moves_the_access() {
         // bts fs:[0], edx
         (
             &[0x64, 0x0f, 0xab, 0x15, 0, 0, 0, 0],
-            (0, (Place::Segment, none)),
+            (0, (Place::Thread(None), none)),
         ),
     ] {
         assert_eq!(written(bytes), wanted, "{bytes:02x?}");
@@ -1492,7 +1517,7 @@ fn registers_outside_the_general_ones_give_any_value() {
 
 /// A `push` of any segment register gives a value that may be a frame address
 /// to a slot of 32 bits, which it does not fill, and a `pop` of one reads the
-/// slot and writes no memory.
+/// slot and writes no memory, in the operation that the flow reads.
 #[test]
 fn a_segment_register_fills_only_a_slot_of_a_word() {
     let push = |delta, src| transfer::Op::Push { delta, src };
@@ -1510,7 +1535,8 @@ fn a_segment_register_fills_only_a_slot_of_a_word() {
     assert_eq!(op(&[0x9c]), push(-4, None));
     for code in [&[0x07][..], &[0x17], &[0x1f], &[0x0f, 0xa1], &[0x0f, 0xa9]] {
         for (bytes, size) in [(code.to_vec(), 4), ([&[0x66], code].concat(), 2)] {
-            let found = op(&bytes);
+            let instruction = decode_bytes(&bytes, Va(0x40_1000)).unwrap();
+            let found = ops::lower(&instruction, || 0);
             assert!(
                 matches!(
                     found,

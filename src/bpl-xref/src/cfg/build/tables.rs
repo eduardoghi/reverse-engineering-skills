@@ -16,7 +16,7 @@ use super::rounds::{KeptAt, KeptScan, MAX_INSTRUCTION_BYTES, Resolution};
 use super::*;
 use crate::code_index::sort_bound;
 use crate::semantics::ops::{Gpr, gpr};
-use crate::strings::budgeted_sort;
+use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound, sort_counted};
 use crate::symbols::{Relocations, TableState as RelocationState};
 use crate::x86::{CodeSize, Instruction, OperandKind, Register};
 use crate::{AddressRegion, Budget, ImageId, PeView, Rva};
@@ -64,11 +64,75 @@ pub(crate) fn table_form(instruction: &Instruction) -> Option<TableForm> {
     })
 }
 
+/// The places of a list where an ascending run ends and another starts.
+#[derive(Default)]
+struct Breaks {
+    places: [usize; Breaks::MOST],
+    count: usize,
+}
+
+impl Breaks {
+    /// The most runs that are moved to their places. With more, a sort is
+    /// cheaper.
+    const MOST: usize = 16;
+
+    fn add(&mut self, place: usize) {
+        if let Some(free) = self.places.get_mut(self.count) {
+            *free = place;
+        }
+        self.count += 1;
+    }
+
+    /// Moves the runs of `list` to their places, and pays for the searches of
+    /// the places and for the items moved. Gives `false`, with every item
+    /// still there, when it takes more moves than [`Self::MOST`].
+    fn join(&self, list: &mut [u32], budget: &mut Budget) -> crate::Result<bool> {
+        let Some(places) = self.places.get(..self.count) else {
+            return Ok(false);
+        };
+        let ends = places.iter().skip(1).copied().chain([list.len()]);
+        let mut moves = 0;
+        for (&start, end) in places.iter().zip(ends) {
+            // Those before `at` are in order, and so are those from it on.
+            let mut at = start;
+            while at < end {
+                budget.work(search_work(at))?;
+                let next = list[at];
+                let place = list[..at].partition_point(|&item| {
+                    crate::look();
+                    item <= next
+                });
+                if place == at {
+                    break;
+                }
+                if moves == Self::MOST {
+                    return Ok(false);
+                }
+                moves += 1;
+                budget.work(search_work(end - at))?;
+                let above = list[place];
+                let taken = list[at..end].partition_point(|&item| {
+                    crate::look();
+                    item < above
+                });
+                budget.work((at + taken - place) as u64)?;
+                list[place..at + taken].rotate_right(taken);
+                at += taken;
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// HIGHLOW relocations of one image, sorted. Built once per session and image.
 pub(crate) struct RelocationIndex {
     image_id: ImageId,
     state: RelocationState,
     targets: Vec<u32>,
+    /// No dword of the image is changed twice or in part.
+    exact: bool,
+    /// The headers say that the image has no relocations.
+    stripped: bool,
 }
 
 impl RelocationIndex {
@@ -91,20 +155,44 @@ impl RelocationIndex {
         let bound = Self::reserve_bound(image) / 4;
         // Exact capacity, so the index never grows past its reservation.
         let mut targets = Vec::with_capacity(bound as usize);
-        let status = Relocations::scan_highlow(image, budget, |_, rva| {
-            if (targets.len() as u64) < bound {
-                targets.push(rva.0);
+        let mut exact = true;
+        // Where a dword does not start past the one before it, which almost no
+        // image has. The unit of work that the scan charged for the entry pays
+        // for this comparison too.
+        let mut breaks = Breaks::default();
+        let status = Relocations::scan(image, budget, |_, entry| {
+            if !entry.is_highlow() {
+                exact = false;
+            } else if (targets.len() as u64) < bound {
+                let rva = entry.rva.0;
+                if targets.last().is_some_and(|&last| {
+                    crate::look();
+                    rva.checked_sub(last).is_none_or(|gap| gap < 4)
+                }) {
+                    breaks.add(targets.len());
+                }
+                targets.push(rva);
             }
             Ok(())
         })?;
-        targets.sort_unstable();
-        targets.dedup();
+        if breaks.count > 0 {
+            if !breaks.join(&mut targets, budget)? {
+                sort_counted(&mut targets, budget)?;
+            }
+            budget.work(targets.len() as u64)?;
+            targets.dedup_by(|next, last| {
+                exact &= *next - *last >= 4;
+                next == last
+            });
+        }
         // The capacity stays at the reserved bound. Shrinking would copy the
         // index while both buffers are live.
         Ok(Self {
             image_id: image.id(),
             state: status.state(),
             targets,
+            exact,
+            stripped: image.relocations_stripped(),
         })
     }
 
@@ -118,7 +206,7 @@ impl RelocationIndex {
 
     /// Whether every absolute address must carry a relocation, or `None`
     /// when the relocation directory is damaged.
-    pub(super) fn required(&self) -> Option<bool> {
+    pub(crate) fn required(&self) -> Option<bool> {
         match self.state {
             RelocationState::Absent => Some(false),
             RelocationState::Complete => Some(true),
@@ -126,8 +214,29 @@ impl RelocationIndex {
         }
     }
 
-    pub(super) fn relocated(&self, rva: u32) -> bool {
+    pub(crate) fn relocated(&self, rva: u32) -> bool {
         self.targets.binary_search(&rva).is_ok()
+    }
+
+    /// Whether the address in the dword at `rva` stays right wherever the
+    /// image is loaded. No dword of a table that changes one twice or in part
+    /// is trusted, and an image without a table stays in place only when its
+    /// headers say so.
+    pub(crate) fn follows_image(&self, rva: u32) -> bool {
+        match self.state {
+            RelocationState::Complete => self.exact && self.relocated(rva),
+            RelocationState::Absent => self.stripped,
+            RelocationState::Partial | RelocationState::Invalid => false,
+        }
+    }
+
+    /// Whether no dword of the image is changed twice or in part.
+    pub(crate) fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.targets.len()
     }
 }
 
@@ -137,6 +246,9 @@ pub(super) struct TableRecord {
     pub site: u32,
     /// Why the site is not a table. Rejected records add no successor.
     pub reason: Option<UnresolvedReason>,
+    /// The limit that ended the search for the bound of a rejected one. It says
+    /// nothing of what the table is, so no comparison of records reads it.
+    pub limit: Option<CfgResource>,
     pub table_rva: u32,
     pub index_rva: u32,
     pub bound: u32,
@@ -165,6 +277,7 @@ impl TableRecord {
         Self {
             site,
             reason: Some(reason),
+            limit: None,
             table_rva: 0,
             index_rva: 0,
             bound: 0,
@@ -175,6 +288,15 @@ impl TableRecord {
             first: 0,
             count: 0,
             confirmed: false,
+        }
+    }
+
+    /// The record with only what two rounds compare.
+    fn compared(&self) -> Self {
+        Self {
+            first: 0,
+            limit: None,
+            ..*self
         }
     }
 
@@ -208,37 +330,48 @@ impl TableRecord {
     }
 }
 
+/// What table recognition reads in one round.
+#[derive(Clone, Copy)]
+pub(super) struct Round<'r> {
+    pub resolution: &'r Resolution,
+    /// Tables of the state the resolution used.
+    pub current: &'r TableSet,
+    pub scan: &'r KeptScan,
+}
+
 /// Jump tables of a round. Two sets are equal when every record (site,
-/// reason, descriptor, targets and confirmation) is equal.
+/// reason, descriptor, targets and confirmation) and every bound are equal.
 #[derive(Debug, Default)]
 pub(super) struct TableSet {
     pub records: Vec<TableRecord>,
     pub targets: Vec<u32>,
-    /// Temporary bytes charged for the two vectors.
+    /// What a region proved of the tables that no chain bounds, by site. Only
+    /// the second phase of an extended flow has them.
+    pub bounds: Vec<RegionBound>,
+    /// Temporary bytes charged for the vectors.
     bytes: u64,
 }
 
 impl PartialEq for TableSet {
     fn eq(&self, other: &Self) -> bool {
         self.records.len() == other.records.len()
+            && self.bounds == other.bounds
             && self
                 .records
                 .iter()
                 .zip(&other.records)
-                .all(|(left, right)| {
-                    same_record(left, right) && self.targets(left) == other.targets(right)
-                })
+                .all(|(left, right)| self.same(left, other, right))
     }
 }
 
 impl Eq for TableSet {}
 
-/// Records are compared without their offset into the target vector.
-fn same_record(left: &TableRecord, right: &TableRecord) -> bool {
-    TableRecord { first: 0, ..*left } == TableRecord { first: 0, ..*right }
-}
-
 impl TableSet {
+    /// Records are compared without their offset into the target vector.
+    pub(super) fn same(&self, left: &TableRecord, other: &Self, right: &TableRecord) -> bool {
+        left.compared() == right.compared() && self.targets(left) == other.targets(right)
+    }
+
     pub fn targets(&self, record: &TableRecord) -> &[u32] {
         let first = record.first as usize;
         self.targets
@@ -257,13 +390,17 @@ impl TableSet {
         self.records.iter().filter(|record| record.reason.is_none())
     }
 
+    /// The lowest value of the selector of `site`, which the first entry of
+    /// its table is for.
+    pub fn low(&self, site: u32) -> i32 {
+        self.bounds
+            .binary_search_by_key(&site, |bound| bound.site_rva)
+            .map_or(0, |index| self.bounds[index].low)
+    }
+
     pub(super) fn hash_into(&self, hasher: &mut impl Hasher) {
         for record in &self.records {
-            TableRecord {
-                first: 0,
-                ..*record
-            }
-            .hash(hasher);
+            record.compared().hash(hasher);
             self.targets(record).hash(hasher);
         }
     }
@@ -272,8 +409,7 @@ impl TableSet {
     fn intersect_into(&self, other: &Self, result: &mut Self) {
         for record in &self.records {
             if let Some(peer) = other.record(record.site)
-                && same_record(record, peer)
-                && self.targets(record) == other.targets(peer)
+                && self.same(record, other, peer)
             {
                 let first = result.targets.len() as u32;
                 result.targets.extend_from_slice(self.targets(record));
@@ -302,9 +438,9 @@ impl TableSet {
             .retain(|record| record.reason.is_some() || record.confirmed);
     }
 
-    /// Records and targets, one unit each to read or to compare.
+    /// Records, targets and bounds, one unit each to read or to compare.
     pub(super) fn items(&self) -> u64 {
-        (self.records.len() + self.targets.len()) as u64
+        (self.records.len() + self.targets.len() + self.bounds.len()) as u64
     }
 
     /// Temporary bytes charged for the set.
@@ -315,6 +451,7 @@ impl TableSet {
     fn data_bytes(&self) -> u64 {
         self.records.capacity() as u64 * size_of::<TableRecord>() as u64
             + self.targets.capacity() as u64 * 4
+            + self.bounds.capacity() as u64 * size_of::<RegionBound>() as u64
     }
 }
 
@@ -352,6 +489,8 @@ impl Builder<'_, '_, '_> {
         let mut result = TableSet {
             records: Vec::with_capacity(left.records.len()),
             targets: Vec::with_capacity(left.targets.len()),
+            // The states of the first phase have none.
+            bounds: Vec::new(),
             bytes,
         };
         left.intersect_into(right, &mut result);
@@ -370,24 +509,26 @@ impl Builder<'_, '_, '_> {
             return Ok(TableSet::default());
         }
         let mut set = TableSet::default();
+        let round = Round {
+            resolution,
+            current,
+            scan,
+        };
         let relocations = self.budget.take_relocations(self.image)?;
         let mut result = Ok(());
         for &index in &scan.tables {
             let site = resolution.keys[index];
             let first = set.targets.len();
-            let outcome = self.read_site(
-                resolution,
-                index,
-                scan,
-                &relocations,
-                decoder,
-                &mut set.targets,
-            );
+            self.table_limit = None;
+            let outcome = self.read_site(round, index, &relocations, decoder, &mut set);
             let record = match outcome {
                 Ok(Ok(record)) => record,
                 Ok(Err(reason)) => {
                     set.targets.truncate(first);
-                    TableRecord::rejected(site, reason)
+                    TableRecord {
+                        limit: self.table_limit,
+                        ..TableRecord::rejected(site, reason)
+                    }
                 }
                 Err(stop) => {
                     result = Err(stop);
@@ -416,7 +557,7 @@ impl Builder<'_, '_, '_> {
         Ok(set)
     }
 
-    fn redecode(
+    pub(super) fn redecode(
         &mut self,
         decoder: &mut Decoder<'_>,
         pc: u32,
@@ -436,25 +577,43 @@ impl Builder<'_, '_, '_> {
         }
     }
 
-    /// The bound chain and the table bytes of one site. Distinct targets are
-    /// appended to `out`. The outer error is a quota stop, the inner one the
-    /// reason the site is not a table, after which the caller truncates `out`.
+    /// The bound and the table bytes of one site. Distinct targets, and what a
+    /// region proved when no chain gives the bound, are appended to `set`. The
+    /// outer error is a quota stop, the inner one the reason the site is not a
+    /// table, after which the caller truncates the targets.
     fn read_site(
         &mut self,
-        resolution: &Resolution,
+        round: Round<'_>,
         index: usize,
-        scan: &KeptScan,
         relocations: &RelocationIndex,
         decoder: &mut Decoder<'_>,
-        out: &mut Vec<u32>,
+        set: &mut TableSet,
     ) -> Result<Result<TableRecord, UnresolvedReason>, CfgStop> {
+        let Round {
+            resolution, scan, ..
+        } = round;
         let site = resolution.keys[index];
         let Some(form) = resolution.records[index].table() else {
             return Ok(Err(UnresolvedReason::JumpTableNoBound));
         };
+        let mut region = None;
         let bound = match self.bound_chain(resolution, index, form, scan, decoder)? {
             Ok(bound) => bound,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => {
+                if let Some(transfers) = &scan.transfers {
+                    region = self.region_bound(round, transfers, index, form, decoder)?;
+                }
+                let Some((count, _)) = region else {
+                    return Ok(Err(reason));
+                };
+                Bound {
+                    count,
+                    default_rva: 0,
+                    index: None,
+                    chain_start: site,
+                    selector: form.index,
+                }
+            }
         };
         if bound.count == 0 {
             return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
@@ -502,7 +661,9 @@ impl Builder<'_, '_, '_> {
         };
         self.budget
             .charge_reserved_work(u64::from(entries).saturating_mul(TABLE_ENTRY_WORK))?;
-        let Some(table_rva) = self.data_rva(form.disp) else {
+        let low = region.map_or(0, |(_, bound)| bound.low as u32);
+        let first_entry = form.disp.wrapping_add(low.wrapping_mul(4));
+        let Some(table_rva) = self.data_rva(first_entry) else {
             return Ok(Err(UnresolvedReason::JumpTableUnbacked));
         };
         let Some(size) = entries.checked_mul(4) else {
@@ -512,6 +673,7 @@ impl Builder<'_, '_, '_> {
             Ok(bytes) => bytes,
             Err(reason) => return Ok(Err(reason)),
         };
+        let out = &mut set.targets;
         let first = out.len();
         for (entry, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
             if check_relocation && !relocations.relocated(table_rva + entry as u32 * 4) {
@@ -542,6 +704,9 @@ impl Builder<'_, '_, '_> {
             }
         }
         out.truncate(write);
+        if let Some((_, bound)) = region {
+            push_accounted(&mut set.bounds, bound, self.budget, &mut self.temp_bytes)?;
+        }
         let index_rva = match bound.index {
             Some((index_va, _)) => self.data_rva(index_va).unwrap_or(0),
             None => 0,
@@ -549,6 +714,7 @@ impl Builder<'_, '_, '_> {
         Ok(Ok(TableRecord {
             site,
             reason: None,
+            limit: None,
             table_rva,
             index_rva,
             bound: bound_count,
@@ -567,6 +733,19 @@ impl Builder<'_, '_, '_> {
         let units = sort_bound(items.len()).map_err(CfgStop::Budget)?;
         self.budget.charge_reserved_work(units)?;
         budgeted_sort(items, self.budget.parent_mut(), |_, _| 0, T::cmp).map_err(CfgStop::Budget)
+    }
+
+    /// Sorts `items` and charges the comparisons that it made, once the quotas cover the most
+    /// that it may make. The lists that `finish` orders are part of the work that it holds.
+    pub(super) fn sort_counted<T: Ord>(&mut self, items: &mut [T]) -> Result<(), CfgStop> {
+        let most = counted_sort_bound(items.len()).map_err(CfgStop::Budget)?;
+        self.budget.cover_construction(most)?;
+        let compared = counted_sort(items);
+        if self.budget.finishing() {
+            self.budget.charge_work(compared, WorkKind::Construction)
+        } else {
+            self.budget.charge_reserved_work(compared)
+        }
     }
 
     fn data_rva(&self, va: u32) -> Option<u32> {
@@ -640,6 +819,16 @@ impl Builder<'_, '_, '_> {
                 }
             }
         }
+        // The comparison may be further up, unless nothing falls into the last one.
+        let more = !scan.is_entry(resolution, current)
+            && resolution.previous_kept(current).is_some_and(|previous| {
+                let record = resolution.records[previous];
+                record.end(resolution.keys[previous]) == resolution.keys[current]
+                    && record.falls_through()
+            });
+        if more {
+            self.table_limit = Some(CfgResource::Edges);
+        }
         Ok(Err(UnresolvedReason::JumpTableNoBound))
     }
 
@@ -666,6 +855,7 @@ impl Builder<'_, '_, '_> {
                 return Ok(value.cuts_register());
             }
             if left == 0 {
+                self.table_limit = Some(CfgResource::Edges);
                 break;
             }
             let Some(previous) = resolution.previous_kept(current) else {
@@ -756,7 +946,7 @@ impl Builder<'_, '_, '_> {
     ) -> Result<(), CfgStop> {
         let records = set.records.len() as u64;
         // Two ranges, an overlap flag, two prefix entries and a verdict per record.
-        let per_record = 2 * size_of::<(u32, u8, u32, usize)>()
+        let per_record = 2 * size_of::<DataUse>()
             + 1
             + 2 * size_of::<(u32, u32)>()
             + size_of::<(Option<UnresolvedReason>, bool)>();
@@ -783,45 +973,42 @@ impl Builder<'_, '_, '_> {
         set: &mut TableSet,
     ) -> Result<(), CfgStop> {
         let key_search = search_work(resolution.keys.len());
-        let mut ranges: Vec<(u32, u8, u32, usize)> = Vec::with_capacity(set.records.len() * 2);
+        if !set.bounds.is_empty() {
+            let searches = set.records.len() as u64 * search_work(set.bounds.len());
+            self.budget.charge_reserved_work(searches)?;
+        }
+        let mut ranges: Vec<DataUse> = Vec::with_capacity(set.records.len() * 2);
         for (position, record) in set.records.iter().enumerate() {
             for (start, end, kind) in record.ranges().into_iter().flatten() {
-                ranges.push((start, kind as u8, end, position));
+                // The address that the jump adds its index to, which two sites
+                // that read one table share whatever their bounds.
+                let base = match kind {
+                    DataKind::AddressTable => {
+                        start.wrapping_sub((set.low(record.site) as u32).wrapping_mul(4))
+                    }
+                    _ => start,
+                };
+                ranges.push((start, kind as u8, end, base, position));
             }
         }
         self.sort_paid(&mut ranges)?;
-        // One pass over the ranges, and one more to the end of each group.
+        // One pass in each direction.
         self.budget.charge_reserved_work(2 * ranges.len() as u64)?;
         // Intersecting ranges reject both tables unless they have the same
         // base and kind, which is one shared table read with each site's
-        // bound. A range meets another group when an earlier group reaches
-        // past its start, or when the next group starts before its end.
+        // bound. A range meets another table when one that starts before it
+        // reaches past its start, or one that starts after it does so before
+        // its end.
         let mut overlap = vec![false; set.records.len()];
-        let mut earlier_end = 0u32;
-        let mut group_end = 0u32;
-        let mut group = None;
-        let mut next = 0;
-        for index in 0..ranges.len() {
-            let (start, kind, end, position) = ranges[index];
-            if group != Some((start, kind)) {
-                earlier_end = earlier_end.max(group_end);
-                group = Some((start, kind));
-                group_end = 0;
-                while ranges
-                    .get(next)
-                    .is_some_and(|&(other, other_kind, _, _)| (other, other_kind) == (start, kind))
-                {
-                    next += 1;
-                }
-            }
-            group_end = group_end.max(end);
-            if earlier_end > start
-                || ranges
-                    .get(next)
-                    .is_some_and(|&(other, _, _, _)| other < end)
-            {
-                overlap[position] = true;
-            }
+        let mut ends = Extremes::default();
+        for &(start, kind, end, base, position) in &ranges {
+            overlap[position] |= ends.of_others((base, kind)) > start;
+            ends.add((base, kind), end);
+        }
+        let mut starts = Extremes::default();
+        for &(start, kind, end, base, position) in ranges.iter().rev() {
+            overlap[position] |= starts.of_others((base, kind)) > u32::MAX - end;
+            starts.add((base, kind), u32::MAX - start);
         }
         for (position, record) in set.records.iter_mut().enumerate() {
             if record.reason.is_some() {
@@ -868,11 +1055,11 @@ impl Builder<'_, '_, '_> {
         }
         // Prefix maximum of range ends, to test whether a target falls in
         // the data of any table that is still active.
-        ranges.retain(|&(_, _, _, position)| set.records[position].reason.is_none());
+        ranges.retain(|&(_, _, _, _, position)| set.records[position].reason.is_none());
         let mut reach_end = 0u32;
         let prefix: Vec<(u32, u32)> = ranges
             .iter()
-            .map(|&(start, _, end, _)| {
+            .map(|&(start, _, end, _, _)| {
                 reach_end = reach_end.max(end);
                 (start, reach_end)
             })
@@ -936,8 +1123,43 @@ impl Builder<'_, '_, '_> {
     }
 }
 
+/// Start, kind and end of the data that a record reads, the base that its jump
+/// has written and the position of the record.
+type DataUse = (u32, u8, u32, u32, usize);
+
+/// The greatest value seen, with its group, and the greatest one of any other
+/// group. Zero for none.
+#[derive(Default)]
+struct Extremes {
+    group: (u32, u8),
+    most: u32,
+    of_others: u32,
+}
+
+impl Extremes {
+    fn add(&mut self, group: (u32, u8), value: u32) {
+        if group == self.group {
+            self.most = self.most.max(value);
+        } else if value > self.most {
+            self.of_others = self.most;
+            (self.group, self.most) = (group, value);
+        } else {
+            self.of_others = self.of_others.max(value);
+        }
+    }
+
+    /// The greatest value of a group other than `group`.
+    fn of_others(&self, group: (u32, u8)) -> u32 {
+        if group == self.group {
+            self.of_others
+        } else {
+            self.most
+        }
+    }
+}
+
 /// `len` file-backed bytes at `rva`, in the section of the jump.
-fn table_bytes<'a>(
+pub(super) fn table_bytes<'a>(
     image: &PeView<'a>,
     rva: u32,
     len: u32,
@@ -1247,4 +1469,49 @@ pub(crate) fn run_table(
         index_rva: index_range.map_or(0, |(start, _)| start),
         entries,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The runs that `starts` end and begin, joined, with the work paid.
+    fn join(list: &mut [u32], starts: &[usize]) -> (bool, u64) {
+        let mut breaks = Breaks::default();
+        starts.iter().for_each(|&start| breaks.add(start));
+        let mut budget = Budget::default();
+        crate::LOOKED.set(0);
+        let joined = breaks.join(list, &mut budget).unwrap();
+        assert!(crate::LOOKED.get() <= budget.used().work);
+        (joined, budget.used().work)
+    }
+
+    #[test]
+    fn a_run_pays_for_its_searches_and_for_what_it_moves() {
+        let mut list: Vec<u32> = (10..17).chain(0..7).collect();
+        assert_eq!(join(&mut list, &[7]), (true, 2 * search_work(7) + 14));
+        assert!(list.is_sorted());
+        // One that starts with the last value is already in its place.
+        let mut list = vec![1, 5, 5, 9];
+        assert_eq!(join(&mut list, &[2]), (true, search_work(2)));
+        // What is not below the item above stays, and is searched for again.
+        let mut list = vec![1, 5, 2, 5];
+        let paid = 2 * search_work(2) + 2 + search_work(3);
+        assert_eq!(join(&mut list, &[2]), (true, paid));
+        assert_eq!(list, [1, 2, 5, 5]);
+    }
+
+    #[test]
+    fn runs_that_take_too_many_moves_are_left_to_a_sort() {
+        // Every odd number but the last goes between two even ones.
+        let most = Breaks::MOST as u32;
+        for (evens, joins) in [(most + 1, true), (most + 2, false)] {
+            let mut list: Vec<u32> = (0..evens).map(|at| 2 * at).collect();
+            list.extend((0..evens).map(|at| 2 * at + 1));
+            assert_eq!(join(&mut list, &[evens as usize]).0, joins);
+            assert_eq!(list.is_sorted(), joins);
+            list.sort_unstable();
+            assert!(list.into_iter().eq(0..2 * evens));
+        }
+    }
 }

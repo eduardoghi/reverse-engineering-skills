@@ -1131,7 +1131,7 @@ fn overlap_resolution_never_empties_a_decoded_flow_for_lack_of_work() {
     assert!(meter.operations <= meter.paid, "{meter:?}");
 }
 
-/// The text of the review where the fallback keeps another instruction
+/// A text where the fallback keeps another instruction
 /// than the exact resolution. `je` at 0 skips to the `ret` at 8, inside the
 /// `mov` at 5, which only the long chain from the `jmp` at 36 reaches. The
 /// exact resolution keeps the `mov` at 5, the lower start that stays
@@ -1484,7 +1484,7 @@ fn measure_finish_margins() {
 fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
     use super::locate_images::Pe;
     use crate::claim::{OwnerClaim, SiteClaim, SiteDoubt, Stop, Weakness};
-    use crate::locate::{Coverage, DecodedAt, Locator, Owner};
+    use crate::locate::{Coverage, DecodedAt, Locator, Owner, Strength};
     warm_up();
     const START: u32 = 0x1100;
     let mut pe = Pe::new();
@@ -1541,7 +1541,9 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
         owner_claim,
         OwnerClaim::Probable {
             start: seen.via.flow.start,
+            strength: Strength::of(seen.via.evidence),
             weakness: open,
+            limit: None,
             examined: 1,
             stop: Stop::Span,
         }
@@ -1564,7 +1566,9 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
         owner_claim,
         OwnerClaim::Probable {
             start: seen.via.flow.start,
+            strength: Strength::of(seen.via.evidence),
             weakness: Weakness::Greedy,
+            limit: Weakness::Greedy.limit(),
             examined: 1,
             stop: Stop::Span,
         }
