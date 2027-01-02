@@ -149,7 +149,7 @@ fn case_alone_reads_them_as_addresses() {
         (
             2,
             String::new(),
-            "usage: bpl-xref case [-h] file addr [addr ...]\n\
+            "usage: bpl-xref case [-h] [--without NAME] file addr [addr ...]\n\
              bpl-xref: error: argument addr: invalid hex address: '-40'\n"
                 .to_owned()
         )

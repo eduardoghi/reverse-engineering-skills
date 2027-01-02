@@ -9,6 +9,8 @@ use std::io::Read;
 use std::io::{ErrorKind, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixDatagram;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,20 @@ use std::sync::Mutex;
 #[path = "support/locate_images.rs"]
 mod locate_images;
 use locate_images::*;
+
+#[path = "support/assembly.rs"]
+mod assembly;
+#[path = "support/class_images.rs"]
+mod class_images;
+
+#[path = "support/probe_image.rs"]
+mod probe_image;
+
+#[path = "cli_output/limits.rs"]
+mod limits;
+
+#[path = "cli_output/status.rs"]
+mod status;
 
 const CLOSED_PIPE: i32 = 141;
 
@@ -114,6 +130,8 @@ enum Sink {
     Read,
     /// A pipe whose reader has already closed it.
     Closed,
+    /// `/dev/null`, or `NUL`, open only for reading, which refuses a write.
+    ReadOnly,
     #[cfg(target_os = "linux")]
     Full,
 }
@@ -136,6 +154,9 @@ fn stdio(sink: Sink) -> Stdio {
             drop(reader);
             writer.into()
         }
+        Sink::ReadOnly => std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .unwrap()
+            .into(),
         #[cfg(target_os = "linux")]
         Sink::Full => std::fs::OpenOptions::new()
             .write(true)
@@ -387,30 +408,24 @@ fn a_full_output_is_an_error_about_the_output() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// Windows has no full device. A handle opened only for reading refuses the
-/// write with an error that is not about a pipe.
-#[cfg(windows)]
+/// A stream open only for reading refuses the write with an error that is not
+/// about a pipe, and `io::Stdout` hides it on Unix.
 #[test]
 fn a_refused_output_is_an_error_about_the_output() {
     let path = image("refused");
-    for args in outputs(&path) {
-        let child = {
-            let _spawn = SPAWN
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            command(&path, &args)
-                .stdout(std::fs::File::open(&path).unwrap())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
-        };
-        let output = child.wait_with_output().unwrap();
-        let stderr = text(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{args:?} {stderr}");
+    let mut long = vec!["case", "{file}"];
+    long.resize(2002, "0");
+    let mut all = outputs(&path);
+    all.push(long);
+    for args in all {
+        let ran = run(&path, &args, Sink::ReadOnly, Sink::Read);
+        let stderr = text(&ran.stderr);
+        assert_eq!(ran.status, Some(1), "{args:?} {stderr}");
         assert!(
             stderr.starts_with("bpl-xref: cannot write output: "),
             "{args:?} {stderr}"
         );
+        assert_eq!(stderr.lines().count(), 1, "{args:?} {stderr}");
     }
     std::fs::remove_file(path).unwrap();
 }
@@ -505,6 +520,71 @@ fn a_full_stderr_fails_a_run_that_loses_a_diagnostic() {
     }
     let ran = run(&path, &["strings", "{file}"], Sink::Full, Sink::Closed);
     assert_eq!(ran.status, Some(1));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// As a full disk, for a stream that refuses the write.
+#[test]
+fn a_refused_stderr_fails_a_run_that_loses_a_diagnostic() {
+    let path = image("stderr-refused");
+    for &(args, status) in DIAGNOSED {
+        let stdout = diagnosed(&path, args, status);
+        let ran = run(&path, args, Sink::Read, Sink::ReadOnly);
+        assert_eq!(
+            (ran.status, ran.stdout),
+            (Some(status.max(1)), stdout),
+            "{args:?}"
+        );
+        let ran = run(&path, args, Sink::ReadOnly, Sink::ReadOnly);
+        assert_eq!(ran.status, Some(status.max(1)), "{args:?}");
+    }
+    let ran = run(&path, &["strings", "{file}"], Sink::Read, Sink::ReadOnly);
+    assert_eq!(ran.status, Some(0));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Each write to a datagram socket arrives on its own, so a message written
+/// in pieces shows, as it would between the lines of another writer of a log.
+#[cfg(unix)]
+#[test]
+fn every_diagnostic_is_written_in_whole_lines() {
+    let path = image("whole-lines");
+    for &(args, status) in DIAGNOSED {
+        let (writer, reader) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut child = {
+            let _spawn = SPAWN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            command(&path, args)
+                .stdout(Stdio::null())
+                .stderr(std::os::fd::OwnedFd::from(writer))
+                .spawn()
+                .unwrap()
+        };
+        let mut writes = Vec::new();
+        let mut buffer = [0; 2048];
+        loop {
+            // Looked at before the read, so nothing sent before the end stays.
+            let ended = child.try_wait().unwrap();
+            match reader.recv(&mut buffer) {
+                Ok(length) => writes.push(text(&buffer[..length])),
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                    if let Some(ended) = ended {
+                        assert_eq!(ended.code(), Some(status), "{args:?}");
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+        assert!(!writes.is_empty(), "{args:?}");
+        assert!(
+            writes.iter().all(|write| write.ends_with('\n')),
+            "{args:?} {writes:?}"
+        );
+    }
     std::fs::remove_file(path).unwrap();
 }
 

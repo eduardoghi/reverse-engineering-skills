@@ -6,7 +6,7 @@
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::CfgLimits;
 use bpl_xref::claim::{AddressClaim, Link, OperandClaim, OperandSite, OwnerClaim};
-use bpl_xref::{Budget, Limits, PeView, Va, str_command};
+use bpl_xref::{Budget, Limits, PeView, ReferenceSummary, Va, str_command};
 
 #[path = "support/locate_images.rs"]
 mod locate_images;
@@ -42,6 +42,14 @@ struct Run {
     code_index_builds: u32,
 }
 
+/// The text of `summary`, which names a quota exactly when it is incomplete.
+fn told(summary: ReferenceSummary) -> String {
+    let text = summary.to_string();
+    let quota = text.contains("(budget ") || text.contains("not determined for");
+    assert_eq!(summary.incomplete(), quota, "{text}");
+    text
+}
+
 fn run(data: &[u8], needles: &[&str], limits: Option<CfgLimits>) -> Run {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
@@ -55,7 +63,7 @@ fn run(data: &[u8], needles: &[&str], limits: Option<CfgLimits>) -> Run {
     assert!(report.matched);
     Run {
         stdout: String::from_utf8(out).unwrap(),
-        summary: report.references.map(|summary| summary.to_string()),
+        summary: report.references.map(told),
         code_index_builds: analysis.builds().code_index,
     }
 }
@@ -260,7 +268,7 @@ fn run_with_work(data: &[u8], work: u64) -> Option<Run> {
     let report = str_command(&mut out, &mut analysis, &["Hello".to_owned()]).ok()?;
     Some(Run {
         stdout: String::from_utf8(out).unwrap(),
-        summary: report.references.map(|summary| summary.to_string()),
+        summary: report.references.map(told),
         code_index_builds: analysis.builds().code_index,
     })
 }
@@ -613,4 +621,27 @@ fn each_reference_prints_the_evidence_of_its_claim() {
     ] {
         assert_lines_follow_the_claims(&data);
     }
+}
+
+#[test]
+fn an_owner_that_only_a_call_gives_says_so_below_its_line() {
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    pe.export("Caller", 0x1100);
+    // call 0x1120; ret
+    pe.code(0x1100, &[0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3]);
+    // Constants that end as no function does.
+    pe.code(0x1115, b"\x0aABCDEFGHIJ");
+    pe.code(0x1120, &reader(va(LITERAL)));
+    let run = run(&pe.build(), &["Hello"], None);
+    assert_eq!(
+        run.stdout,
+        format!(
+            "'Hello' (cp1252, AnsiString literal) at 0x{:08x}\n    ref 0x{:08x}\n        function 0x{:08x}\n        only a call or a jump says a function starts there\n        prev export 0x{:08x} Caller\n",
+            va(LITERAL),
+            va(0x1124),
+            va(0x1120),
+            va(0x1100)
+        )
+    );
 }
