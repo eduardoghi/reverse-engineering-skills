@@ -14,6 +14,7 @@ use super::overlap;
 use super::rtl::Mark;
 use super::tables::TableSet;
 use super::*;
+use crate::code_index::sort_bound;
 
 /// Structural state of a round, with the recognized structures of every
 /// enabled family. Two states are equal when every family is equal.
@@ -176,8 +177,9 @@ pub(super) struct KeptScan {
     pub tables: Vec<usize>,
     /// Candidates that open a frame.
     pub frames: Vec<usize>,
-    /// `(target, site)` of every direct jump, sorted, which a finally body may
-    /// be entered from after its `push CONT`.
+    /// `(target, site)` of every direct jump, which a finally body may be
+    /// entered from after its `push CONT`. In the order of the sites until the
+    /// continuations of the finally frames sort them.
     pub jumps: Vec<(u32, u32)>,
     pub addresses: Addresses,
     bytes: u64,
@@ -530,7 +532,6 @@ impl Builder<'_, '_, '_> {
                 self.enter(scan, resolution, target)?;
             }
         }
-        scan.jumps.sort_unstable();
         Ok(())
     }
 
@@ -617,8 +618,8 @@ impl Builder<'_, '_, '_> {
         if self.candidates.structures() == 0 {
             return Ok(StructureState::default());
         }
-        let scan = self.scan_kept(resolution, current)?;
-        let recognized = self.recognize_scanned(resolution, current, &scan, decoder);
+        let mut scan = self.scan_kept(resolution, current)?;
+        let recognized = self.recognize_scanned(resolution, current, &mut scan, decoder);
         self.drop_scan(scan);
         let mut state = recognized?;
         if let Err(stop) = self.structure_conflicts(&mut state) {
@@ -632,7 +633,7 @@ impl Builder<'_, '_, '_> {
         &mut self,
         resolution: &Resolution,
         current: &StructureState,
-        scan: &KeptScan,
+        scan: &mut KeptScan,
         decoder: &mut Decoder<'_>,
     ) -> Result<StructureState, CfgStop> {
         let tables = self.recognize_tables(resolution, &current.tables, scan, decoder)?;
@@ -767,9 +768,10 @@ impl Builder<'_, '_, '_> {
 
     /// Finish work and bytes for the structures of `state`, kept aside like
     /// the per-instruction finish reserve.
-    fn set_structure_reserve(&mut self, state: &StructureState) -> Result<(), CfgStop> {
+    pub(super) fn set_structure_reserve(&mut self, state: &StructureState) -> Result<(), CfgStop> {
         let mut work = 0u64;
         let mut temp = 0u64;
+        let mut points = 0;
         for record in state.tables.active() {
             let targets = u64::from(record.count);
             work = work
@@ -781,6 +783,7 @@ impl Builder<'_, '_, '_> {
         }
         for record in state.frames.active() {
             let targets = u64::from(record.count) + 1;
+            points += record.points();
             work = work
                 .saturating_add(FINISH_WORK_PER_FRAME)
                 .saturating_add(EDGE_WORK.saturating_mul(targets));
@@ -789,6 +792,10 @@ impl Builder<'_, '_, '_> {
                 .saturating_add(FINISH_TEMP_PER_FRAME_TARGET.saturating_mul(targets))
                 .saturating_add(8 * u64::from(record.entry_count));
         }
+        // `finish` lists the points of the frames, walks them with the blocks and
+        // sorts them, which takes a pass over them and up to `sort_bound` more.
+        let sort = sort_bound(points).map_err(CfgStop::Budget)?;
+        work = work.saturating_add(3 * points as u64).saturating_add(sort);
         self.budget.set_finish_reserve(
             self.finish_work.saturating_add(work),
             self.finish_temp.saturating_add(temp),

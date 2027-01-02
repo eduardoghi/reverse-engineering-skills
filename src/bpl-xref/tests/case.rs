@@ -739,12 +739,12 @@ fn a_map_pays_for_the_targets_outside_the_span() {
     }
 }
 
-/// Every run of the window pays for the instructions that it joins and for
-/// the walk back from the jump.
+/// Every run of the window pays for the instructions that it joins, for the
+/// walk back from the jump and for the text of what is before the bound.
 #[test]
 fn a_run_without_a_flow_pays_for_each_of_its_instructions() {
     // Before the `steps` come prefixes, which no run crosses.
-    let work = |steps: usize| {
+    let work = |steps: usize, after: usize| {
         let mut code = vec![0xf0; 0x40];
         code.extend(vec![0x90; steps]);
         code.extend([0x83, 0xf8, 0x02]);
@@ -752,16 +752,21 @@ fn a_run_without_a_flow_pays_for_each_of_its_instructions() {
         pe.code(0x1200, &code);
         let ja = 0x1200 + code.len() as u32;
         short(&mut pe, ja, 0x77, 0x1290);
-        table_jump(&mut pe, ja + 2, 0x85, 0x1280);
+        pe.code(ja + 2, &vec![0x90; after]);
+        let jump = ja + 2 + after as u32;
+        table_jump(&mut pe, jump, 0x85, 0x1280);
         table(&mut pe, 0x1280, &[0x1290, 0x1292, 0x1290]);
         returns(&mut pe, &[0x1290, 0x1292]);
-        work_of_the_last(&pe, &[], ja + 2)
+        work_of_the_last(&pe, &[], jump)
     };
     // The step `i` starts a run of `i` steps and of the bound, which pays each
-    // of them twice. All else is the same for every step.
-    let runs = |steps: u64| steps * (steps + 1);
+    // of them three times. All else is the same for every step.
+    let runs = |steps: u64| 3 * steps * (steps + 1) / 2;
     let straight = runs(20) - 2 * runs(10);
-    assert_eq!(work(20) + work(0), 2 * work(10) + straight);
+    assert_eq!(work(20, 0) + work(0, 0), 2 * work(10, 0) + straight);
+    // What is after the bound has no text, so a run pays it only twice.
+    let (both, neither) = (work(10, 5), work(0, 0));
+    assert_eq!(both + neither, work(10, 0) + work(0, 5) + 2 * 10 * 5);
 }
 
 /// A run that is refused with evidence of a bound is read once more, to see

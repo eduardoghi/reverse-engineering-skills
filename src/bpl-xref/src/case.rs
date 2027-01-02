@@ -1331,6 +1331,9 @@ fn unanchored(
         if bound.chain == 0 {
             continue;
         }
+        // One text for each instruction before the comparison.
+        let texts = (bound.chain as u64).saturating_mul(RUN_STEP_WORK);
+        cfg.charge_work(texts, WorkKind::Query)?;
         let mut steps: Vec<String> = run.instructions[..bound.chain]
             .iter()
             .rev()
