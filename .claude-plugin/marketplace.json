@@ -13,7 +13,7 @@
                 "url": "https://github.com/eduardoghi/reverse-engineering-skills-dist.git",
                 "path": "plugin",
                 "ref": "main",
-                "sha": "229e692acf1eff413a7976ec080621795f8e5c32"
+                "sha": "f278cc03d029a6a8dea664a863659c4f2948ffaa"
             },
             "description": "Java, .NET, Delphi and Go binaries, Unreal Engine games, binary diffing and patching, installer triage, Wine debugging and memory tracing"
         }
