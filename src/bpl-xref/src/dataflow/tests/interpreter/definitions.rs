@@ -350,7 +350,7 @@ fn the_loads_have_the_definitions_asked_before_them() {
             let simple = dst.part == Part::Full
                 && mem.size == 4
                 && mem.index == transfer::NO_REG
-                && !mem.segment
+                && mem.segment == transfer::Segment::Flat
                 && usize::from(mem.base) < GPRS
                 && ![ESP, EBP].contains(&mem.base);
             if !simple || !defined.contains(&Va(site.into())) {

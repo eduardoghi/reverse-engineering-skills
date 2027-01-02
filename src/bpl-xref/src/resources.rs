@@ -51,7 +51,10 @@ impl Resources {
             return Ok(result);
         };
         if dir.size == 0 {
-            result.status.damage(TableIssue::ResourceDirectory);
+            // A linker leaves the address of a root without entries.
+            if !is_empty_root(image, dir.rva, budget)? {
+                result.status.damage(TableIssue::ResourceDirectory);
+            }
             return Ok(result);
         }
         let end = match dir.rva.checked_add(dir.size) {
@@ -174,6 +177,18 @@ impl Resources {
             Err(err) => Err(err),
         }
     }
+}
+
+/// Whether the directory at `root` can be read and has no entries.
+fn is_empty_root(image: &PeView<'_>, root: Rva, budget: &mut Budget) -> Result<bool> {
+    let bytes = match image.read(root, DIRECTORY_HEADER, budget) {
+        Ok(bytes) => bytes,
+        Err(Error::Malformed(_)) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let header = head::<pe::ImageResourceDirectory>(bytes, budget, "resource directory")?;
+    let counts = [header.number_of_named_entries, header.number_of_id_entries];
+    Ok(counts.iter().all(|count| count.get(LE) == 0))
 }
 
 struct Walker<'a, 'b> {

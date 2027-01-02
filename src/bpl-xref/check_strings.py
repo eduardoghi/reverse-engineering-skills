@@ -85,11 +85,10 @@ def main():
 
     # The candidate has every command it is compared on, so none may be pending.
     pending = []
-    selection = ("strings", "str", "flags", "dfm", "vmt", "enum", "calls", "case", "fingerprint")
-    count = bpl_xref_contracts.check(candidate, selection, pending=pending)
+    count = bpl_xref_contracts.check(candidate, bpl_xref_contracts.COMMANDS, pending=pending)
     if pending:
         raise AssertionError(f"contracts pending in the candidate: {pending}")
-    print(f"{count} string, reference, call, form, RTTI, case and fingerprint contracts matched Python")
+    print(f"{count} contracts of {len(bpl_xref_contracts.COMMANDS)} commands matched Python")
 
 
 if __name__ == "__main__":

@@ -2,10 +2,11 @@
 //! analysis against counts made apart, and two images with the same RVAs in
 //! one flow cache and one session. Names are synthetic.
 
+use super::definition::{TraceBuffers, trace_function};
 use super::*;
 use crate::abi::read_work;
-use crate::cfg::CfgLimits;
-use crate::dataflow::{EAX, EBX, ECX, ESP, Gpr};
+use crate::cfg::{CfgLimits, CfgResource};
+use crate::dataflow::{EAX, EBX, ECX, ESP, Gpr, Origin, Writes};
 use crate::x86::decode_bytes;
 use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView};
 
@@ -14,6 +15,13 @@ use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView};
 mod locate_images;
 
 use locate_images::{BASE, Pe};
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../tests/support/exception_images.rs"]
+mod exception_images;
+
+mod local;
+mod past;
 
 const CALLER: u32 = 0x1100;
 const LEAF: u32 = 0x1200;
@@ -178,24 +186,25 @@ fn caller_queries() -> Vec<ValueQuery> {
 
 /// The analysis of a function charges, beyond the dataflow of the same flow
 /// with the same effects, the merge of every instruction decoded apart and
-/// every point, the reading of its body, the dataflow that proves the
-/// registers it keeps and the replay of the steps up to the last point of
-/// each block.
+/// every point and the replay of the steps up to the last point of each block.
+/// One that calls nothing pays the reading of its body and the proof of the
+/// registers that it keeps too.
 #[test]
 fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
     let data = image(true);
     let instructions = caller_instructions();
-    for points in [
-        vec![0x1101u32],
-        vec![0x1100, 0x110b, 0x1110],
-        vec![0x1100, 0x1106, 0x1121, 0x1136, 0x1137],
+    for (function, points) in [
+        (CALLER, vec![0x1101u32]),
+        (CALLER, vec![0x1100, 0x110b, 0x1110]),
+        (CALLER, vec![0x1100, 0x1106, 0x1121, 0x1136, 0x1137]),
+        (LEAF, vec![LEAF]),
     ] {
         let mut parent = Budget::default();
         let indexed = indexed(&data, &mut parent);
         let mut cache = FlowCache::new();
         let mut cfg = CfgBudget::new(&mut parent, large());
         let mut session = ValueSession::new();
-        let flow = lease(&indexed, &mut cfg, CALLER);
+        let flow = lease(&indexed, &mut cfg, function);
         session
             .effects
             .prepare(
@@ -208,6 +217,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
                 &flow.calls,
             )
             .unwrap();
+        let is_kept = flow.calls.is_empty();
 
         // the dataflow alone
         let before = cfg.stats();
@@ -219,13 +229,14 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         drop(alone);
         let dataflow_alone = cfg.stats().dataflow_work - before.dataflow_work;
 
-        // the proof of the registers that the body keeps, the only dataflow
-        // work of reading a body
+        // the proof of the registers that the body keeps, which reads the same
+        // dataflow when the body calls nothing
         let before = cfg.stats();
         crate::abi::read_body(&mut cfg, &indexed.view, &flow)
             .unwrap()
             .unwrap();
-        let proof = cfg.stats().dataflow_work - before.dataflow_work;
+        let read = cfg.stats().dataflow_work - before.dataflow_work;
+        let proof = if is_kept { read - dataflow_alone } else { 0 };
 
         // the oracle
         let vas: Vec<Va> = points.iter().map(|&rva| va(rva)).collect();
@@ -242,8 +253,9 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             1,
             "one block, so the steps run from its start"
         );
-        let steps = last.map_or(0, |last| last as u64 + 1);
-        let merge = instructions.len() as u64 + vas.len() as u64;
+        // the only point of the leaf is its first instruction
+        let steps = last.map_or(1, |last| last as u64 + 1);
+        let merge = u64::from(flow.blocks[0].instruction_count) + vas.len() as u64;
 
         let mut buffers = Buffers {
             vas: vas.clone(),
@@ -258,6 +270,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             &mut session,
             &indexed.view,
             &flow,
+            None,
             &mut cfg,
             &mut buffers,
             |_, _, _| Ok(Ok(())),
@@ -266,10 +279,11 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         let positions = crate::dataflow::replayed() - replayed;
         let after = cfg.stats();
         assert!(analysed.is_ok());
-        assert_eq!(session.effects.stats().bodies_kept, 1);
+        assert_eq!(session.effects.stats().bodies_kept, u64::from(is_kept));
+        let body = if is_kept { read_work(&flow) } else { 0 };
         assert_eq!(
             after.query_work - before.query_work,
-            merge + read_work(&flow),
+            merge + body,
             "{points:x?}"
         );
         assert_eq!(
@@ -280,6 +294,57 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         drop(analysed);
         assert_eq!(cfg.temp_bytes(), 0);
     }
+}
+
+/// A session whose effects a quota stopped before the stub of a function. The function is refused
+/// with that quota, though the budget of the query pays for all of it.
+#[test]
+fn a_function_with_a_refused_stub_has_no_answer() {
+    use exception_images::{Code, Mode, Terminal, finally, nop};
+    const FRAMED: u32 = 0x1200;
+    let mut code = Code::new(Mode::Signature);
+    let open = code.at(FRAMED, &[0x55, 0x8b, 0xec]);
+    let layout = finally(&mut code, open, Terminal::Ret, nop);
+    code.at(layout.cont, &[0x5d, 0xc3]);
+    let data = exception_images::image(&code, None);
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let mut cache = FlowCache::new();
+    let mut cfg = CfgBudget::new(&mut parent, large());
+    let query = [reg(FRAMED, Point::Before(va(open)), EAX)];
+    let flow = lease(&indexed, &mut cfg, FRAMED);
+    let stubs: Vec<_> = EffectCache::handler_stubs(&flow).collect();
+    assert_eq!(stubs.len(), 1);
+
+    let mut session = ValueSession::new();
+    let limits = crate::Limits {
+        work: 4,
+        ..crate::Limits::default()
+    };
+    let mut spent = Budget::new(limits);
+    let mut spent = CfgBudget::new(&mut spent, large());
+    session
+        .effects
+        .prepare_handlers(&indexed.view, &mut spent, &stubs)
+        .unwrap();
+    let quota = session.effects.handler_refusal(&stubs).unwrap().unwrap();
+    let mut got = Vec::new();
+    let refused = answer_function(
+        &mut session,
+        &tables(&indexed),
+        &mut cache,
+        &mut cfg,
+        &query,
+        &mut Buffers::default(),
+        &mut got,
+        false,
+    );
+    assert_eq!(refused.unwrap(), Some(quota));
+    assert_eq!(got[0].evidence(), Evidence::Incomplete(quota));
+
+    let mut session = ValueSession::new();
+    let got = ask(&mut session, &indexed, &mut cache, &mut cfg, &query);
+    assert!(matches!(got[0].evidence(), Evidence::Proven { .. }));
 }
 
 /// Two images with the same RVAs and exports, whose leaf differs, share one
@@ -350,17 +415,17 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
 
     // the bodies kept by each session are those of its image, and the
     // proof that the analysis made on its own program (the leaf that writes
-    // EBX, the caller that saves it) gives what a new reading gives
+    // EBX) gives what a new reading gives
     let body = |session: &ValueSession| *session.effects.kept_body(LEAF).unwrap();
     assert_ne!(body(&session_a), body(&session_b));
     for (session, indexed) in [(&session_a, &a), (&session_b, &b)] {
-        for rva in [LEAF, CALLER] {
-            let flow = lease(indexed, &mut cfg, rva);
-            let read = crate::abi::read_body(&mut cfg, &indexed.view, &flow)
-                .unwrap()
-                .unwrap();
-            assert_eq!(*session.effects.kept_body(rva).unwrap(), read, "{rva:x}");
-        }
+        let flow = lease(indexed, &mut cfg, LEAF);
+        let read = crate::abi::read_body(&mut cfg, &indexed.view, &flow)
+            .unwrap()
+            .unwrap();
+        assert_eq!(body(session), read);
+        // what the calls of a body remove is not of its analysis
+        assert!(session.effects.kept_body(CALLER).is_none());
     }
     assert!(!body(&session_b).kept.contains(crate::x86::Register::EBX));
 
@@ -402,7 +467,11 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
             &[],
         )
         .unwrap();
-    assert!(!fresh.effects.keep_body(&b.view, &flow_b, facts, &mut cfg));
+    assert!(
+        !fresh
+            .effects
+            .keep_body(&b.view, &flow_b, facts, &Writes::default(), &mut cfg)
+    );
     let mut buffers = Buffers {
         vas: vec![va(CALLER)],
         located: vec![Located::Absent],
@@ -415,6 +484,7 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
             &mut fresh,
             &b.view,
             &flow_b,
+            None,
             &mut cfg,
             &mut buffers,
             |_, _, _| Ok(Ok(()))
@@ -984,7 +1054,8 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
     let before = cfg.session_work();
     let answers = ask(&mut session, &indexed, &mut cache, &mut cfg, &queries);
     let total = cfg.session_work() - before;
-    let mut expected = 0;
+    // the look at what the callee of the only call leaves
+    let mut expected = 1;
     let mut proven = 0;
     for (query, answer) in queries.iter().zip(&answers) {
         let Some(value) = answer.assert() else {
@@ -1025,8 +1096,8 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
         Some(&Value::Top(TopCause::Any))
     );
 
-    // a session that lacks the work of the last answer, which is paid before the proof of
-    // the body
+    // a session that lacks the work of the last answer, after which a function with calls
+    // has nothing to pay
     let mut parent = Budget::default();
     let indexed = self::indexed(&data, &mut parent);
     let within = |session_work| CfgLimits {
@@ -1042,9 +1113,8 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
             lacking = limit;
         }
     }
-    assert!(enough < total, "the proof is not paid after the answers");
-    // Whatever is left when the answers are refused, the proof takes none of it.
-    let analysis = full.analysis_work - (total - enough);
+    assert_eq!(enough, total);
+    let analysis = full.analysis_work;
     for limit in enough - full.answer_work..enough {
         let mut parent = Budget::default();
         let mut cfg = CfgBudget::new(&mut parent, within(limit));
@@ -1366,6 +1436,35 @@ fn an_answer_keeps_the_size_of_the_answers_of_registers() {
     assert_eq!(size_of::<ValueAnswer>(), 80);
 }
 
+/// That no execution reaches a point rests on what the analysis supposes, and an answer without a
+/// value has nowhere to say it. The other reasons are those of the bytes and of the query.
+#[test]
+fn a_point_that_a_supposition_leaves_unreached_keeps_the_doubt() {
+    let frame = ProgramSet::of(Supposition::ConstructorFrame);
+    let unreached = NotAnalyzed::Unreached;
+    assert_eq!(settled(unreached, ProgramSet::EMPTY), Ok(unreached));
+    assert_eq!(settled(unreached, frame), Err(DegradeCause::FrameOrphans));
+    for cause in [NotAnalyzed::NotInFlow, NotAnalyzed::NoFrame] {
+        assert_eq!(settled(cause, frame), Ok(cause));
+    }
+}
+
+/// A list has the reason of each point without definitions as the query of definitions gives it,
+/// the doubt of the flow of a constructor among them.
+#[test]
+fn a_list_keeps_why_a_point_of_a_constructor_has_no_definitions() {
+    let (doubt, why) = (DegradeCause::FrameOrphans, NotAnalyzed::Unreached);
+    let quota = Exhaustion::Cfg(CfgResource::Dataflow);
+    for (evidence, refusal) in [
+        (DefEvidence::Degraded(doubt), Refusal::Degraded(doubt)),
+        (DefEvidence::Incomplete(quota), Refusal::Incomplete(quota)),
+        (DefEvidence::NotAnalyzed(why), Refusal::NotAnalyzed(why)),
+    ] {
+        let answer = DefinitionAnswer::without(evidence);
+        assert_eq!(answer.listed(), Err(refusal));
+    }
+}
+
 /// How many of `answers` are proven.
 fn proven_in(answers: &[ValueAnswer]) -> usize {
     answers
@@ -1479,4 +1578,88 @@ fn a_larger_limit_never_takes_an_answer_back() {
             assert_eq!(last, full, "{quota}");
         }
     }
+}
+
+/// The entries that the loads of the frame read are paid for before they are kept, however many
+/// blocks have one.
+fn what_the_list_of_the_frame_pays(links: usize) -> u64 {
+    const PLAIN: u32 = 0x1100;
+    const FRAME: u32 = 0x1e00;
+    const LOADS: usize = 40;
+    const ENTER: [u8; 4] = [0x55, 0x89, 0xe5, 0x51];
+    // `test edx, edx; je NEXT; the loads; NEXT: mov eax, [eax]`
+    const LINK: usize = 6 + 3 * LOADS;
+    let mut pe = Pe::new();
+    // mov eax, [ebx]; nop, or mov eax, [ebp-4], which holds the ECX of the entry
+    for (function, name, load) in [
+        (PLAIN, "@Unit@Plain$qqrv", [0x8b, 0x03, 0x90]),
+        (FRAME, "@Unit@Frame$qqrv", [0x8b, 0x45, 0xfc]),
+    ] {
+        pe.export(name, function);
+        let test = [0x85, 0xd2, 0x74, 3 * LOADS as u8];
+        let link = [&test[..], &load.repeat(LOADS), &[0x8b, 0]].concat();
+        // The ceilings grow with the instructions, and these add nothing else.
+        let code = [&ENTER[..], &link.repeat(links), &[0x90; 400], &[0xc9, 0xc3]].concat();
+        pe.code(function, &code);
+    }
+    let data = pe.build();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let mut cache = FlowCache::new();
+    let mut cfg = CfgBudget::new(&mut parent, large());
+    let mut session = ValueSession::new();
+    let mut held = |function, buffers: &mut TraceBuffers| {
+        let end = function + (ENTER.len() + LINK * links) as u32;
+        let query = DefinitionQuery {
+            function: va(function),
+            point: Point::Before(va(end)),
+            reg: EAX,
+        };
+        let before = cfg.parent_mut().used().memory_bytes;
+        let list = trace_function(
+            &mut session,
+            &tables(&indexed),
+            &mut cache,
+            &mut cfg,
+            &[query],
+            &mut |_, _| Ok(false),
+            None,
+            buffers,
+        );
+        assert!(matches!(list, Ok(Ok(()))), "{list:?}");
+        let paid = cfg.parent_mut().used().memory_bytes - before;
+        let origins = buffers.trace.origins().iter();
+        let held = origins.filter(|(_, origin)| matches!(origin, Origin::Held { .. }));
+        (held.count(), paid)
+    };
+    // The first list pays for the flow, its solution and the most that the session has at once.
+    assert_eq!(held(FRAME, &mut TraceBuffers::new()).0, links);
+    // Then lists as long, without loads of the frame, leave only their buffer to grow. They are
+    // two because one list and the next one exchange buffers.
+    let mut buffers = TraceBuffers::new();
+    for _ in 0..2 {
+        assert_eq!(held(PLAIN, &mut buffers).0, 0);
+    }
+    let (found, paid) = held(FRAME, &mut buffers);
+    assert_eq!(found, links);
+    // Each one has the instruction, the register and two sets of hypotheses.
+    let least =
+        links * LOADS * (size_of::<u32>() + size_of::<Gpr>() + 2 * size_of::<HypothesisSet>());
+    assert!(paid >= least as u64, "{paid} {least}");
+    // The same list again finds room for all of them, so what it pays less is
+    // what their list paid.
+    held(FRAME, &mut buffers);
+    let (_, again) = held(FRAME, &mut buffers);
+    paid - again
+}
+
+#[test]
+fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
+    // A list that doubles pays about twice as much for twice the loads, and one
+    // that pays a new buffer at each block about four times.
+    let (short, long) = (
+        what_the_list_of_the_frame_pays(10),
+        what_the_list_of_the_frame_pays(20),
+    );
+    assert!(long < 3 * short, "{short} {long}");
 }

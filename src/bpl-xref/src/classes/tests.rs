@@ -58,6 +58,7 @@ fn each_question_about_a_class_pays_for_its_searches() {
             class(&mut lib, &format!("T{n:04}"), first.cell);
         }
         lib.export("TF", first.vmt);
+        lib.export("None", first.vmt);
         for n in 0..many("exports") {
             lib.export(&format!("E{n:04}"), BASE + 0x1000 + n as u32);
         }
@@ -129,7 +130,8 @@ fn looking_for_the_exported_cells_pays_for_its_searches() {
 }
 
 /// Looking for the classes that were not found pays before it runs for its
-/// searches and the bytes it reads, with and without relocations.
+/// searches and the bytes it reads, with and without relocations, and finds
+/// those of either layout.
 #[test]
 fn looking_for_classes_not_found_pays_for_its_searches() {
     for (sections, fixed) in [(0, false), (64, false), (0, true), (64, true)] {
@@ -140,9 +142,10 @@ fn looking_for_classes_not_found_pays_for_its_searches() {
             for n in 0..seen {
                 class(&mut app, &format!("T{n:04}"), 0);
             }
-            for _ in 0..unseen {
+            for n in 0..unseen {
                 app.class(Class {
                     name: b"\xff",
+                    modern: n % 2 == 1,
                     ..Class::default()
                 });
             }
