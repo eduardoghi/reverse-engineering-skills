@@ -10,7 +10,7 @@
 
 use super::budget::{DecoderLoan, LoanError};
 use super::*;
-use crate::x86::Instruction;
+use crate::x86::{DecodeError, Instruction};
 use crate::{Budget, Limits, PeView};
 
 /// Purpose of a re-decode, charged as `WorkKind::BoundaryQuery` or
@@ -108,6 +108,29 @@ impl<'a> CfgBudget<'_> {
     fn finish_prepaid(&mut self, prepaid: Prepaid<'_>, decoded: u64) {
         drop(prepaid);
         self.record_redecoded(decoded);
+    }
+
+    /// Decodes the instruction at `va` on the account of the parent budget,
+    /// for a reading that builds no flow. The session pays no work for it,
+    /// only the decoder scratch once. `None` when no valid instruction of
+    /// file-backed code decodes there.
+    pub(crate) fn decode_for_parent(
+        &mut self,
+        image: &'a PeView<'a>,
+        va: Va,
+    ) -> Result<Option<Instruction>, CfgError> {
+        let mut decoder = match self.lend_decoder(image) {
+            Ok(decoder) => decoder,
+            Err(LoanError::Stop(stop)) => return Err(stop.into()),
+            Err(LoanError::Image) => return Err(CfgError::Internal(MISMATCH)),
+        };
+        match decoder.decode(va, self.parent_mut()) {
+            Ok(instruction) => Ok(Some(instruction)),
+            Err(DecodeError::Budget(error)) => {
+                Err(CfgError::Exhausted(super::budget::parent_resource(&error)))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     /// Decodes again the instructions of `block` that belong to the flow of

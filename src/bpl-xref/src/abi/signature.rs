@@ -228,6 +228,25 @@ fn is_metaclass(param: &Param, name: &[u8]) -> bool {
         .is_some_and(|text| text.ends_with(b"TMetaClass"))
 }
 
+/// What `param` of `name` has after the template of an interface when it is one, given by value or
+/// as `const`. One by reference is the address of a variable.
+pub(crate) fn interface<'a>(param: &Param, name: &'a [u8]) -> Option<&'a [u8]> {
+    let mods = param.mods();
+    let other = [Mods::POINTER, Mods::REFERENCE, Mods::CLOSURE];
+    if other.into_iter().any(|other| mods.has(other)) {
+        return None;
+    }
+    param.named(name)?.strip_prefix(INTERFACE_TEMPLATE)
+}
+
+/// The parameter of `name`, a constructor of a class, that goes in the register after its object
+/// and the flag. Work is one unit per parameter, which the caller pays.
+pub(crate) fn after_flag<'p>(signature: &'p Signature, name: &[u8]) -> Option<&'p Param> {
+    let on_stack = |param: &&Param| matches!(class_of(param, name), Class::Stack(_));
+    let first = signature.params().iter().find(|param| !on_stack(param))?;
+    (class_of(first, name) == Class::Word).then_some(first)
+}
+
 fn class_of(param: &Param, name: &[u8]) -> Class {
     let mods = param.mods();
     // A method pointer passed by value is written `ynp` before its procedural type, and the

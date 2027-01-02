@@ -54,7 +54,10 @@ fn rtl_routines_place_parameters_in_eax_edx_ecx_then_the_stack() {
     let s = sig(b"@Sysutils@Format$qqrx17System@AnsiStringpx14System@TVarRecxi");
     assert_eq!(locs(&s), [EAX, EDX, ECX]);
     assert_eq!(s.stack(), StackKnowledge::Range { min: 0, max: 1 });
-    assert_eq!(s.params()[1].mods(), Mods(Mods::POINTER | Mods::CONST));
+    assert_eq!(
+        s.params()[1].mods(),
+        Mods::new(Mods::POINTER | Mods::CONST, 1)
+    );
 }
 
 #[test]
@@ -319,7 +322,7 @@ fn templates_can_be_inside_others() {
     }
 }
 
-// Adversarial names of the 4A plan, section 6.1.
+// Names made to look like complete ones.
 #[test]
 fn malformed_names_are_never_complete() {
     for name in [

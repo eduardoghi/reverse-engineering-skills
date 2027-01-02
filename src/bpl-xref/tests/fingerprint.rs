@@ -402,6 +402,65 @@ fn the_body_of_an_unnamed_callee_counts_only_with_depth() {
     }
 }
 
+/// A call to a thunk that jumps through an import takes the name of the import.
+#[test]
+fn a_call_to_an_import_thunk_names_the_import() {
+    let (thunk, slot) = (0x1200, 0x4700);
+    let mut pe = Pe::new();
+    pe.import = Some(("GetTickCount".to_owned(), slot));
+    pe.code(thunk, &[0xff, 0x25]);
+    pe.pointer(thunk + 2, slot);
+    pe.export("Caller", FIRST);
+    Function::new(FIRST).call(thunk).end().put(&mut pe);
+    let [(_, lines)] = lines_of(&pe.build(), 0, &[FIRST]).try_into().unwrap();
+    assert_eq!(
+        lines,
+        [
+            "push ebp",
+            "mov ebp, esp",
+            "call GetTickCount",
+            "pop ebp",
+            "ret ",
+        ]
+    );
+}
+
+/// The address where the code of a section ends is no code, so a call to it
+/// has no callee for the depth.
+#[test]
+fn a_call_past_the_code_has_no_callee() {
+    let size = 0x200;
+    let end = TEXT_RVA + size;
+    // The last byte of the code, the first one past it and the next.
+    for (target, callee) in [(end - 1, true), (end, false), (end + 1, false)] {
+        let mut pe = Pe::new();
+        pe.text_virtual = size;
+        pe.export("Caller", FIRST);
+        Function::new(FIRST).call(target).end().put(&mut pe);
+        pe.code(end - 1, &[0xc3]);
+        let file = pe.build();
+        let [flat, deep] = [0, 1].map(|depth| digest(digest_of(&file, depth, FIRST)));
+        assert_eq!(flat != deep, callee, "{target:#x}");
+    }
+}
+
+/// A call into the body of the function itself has no callee for the depth,
+/// also to bytes that its flow does not reach.
+#[test]
+fn a_call_into_its_own_function_has_no_callee() {
+    let mut pe = Pe::new();
+    pe.export("Caller", FIRST);
+    // jmp over `ff ff`, which decodes as no instruction, and a call to it.
+    Function::new(FIRST)
+        .raw(&[0xeb, 0x02, 0xff, 0xff])
+        .call(FIRST + 5)
+        .end()
+        .put(&mut pe);
+    let file = pe.build();
+    let [flat, deep] = [0, 1].map(|depth| digest(digest_of(&file, depth, FIRST)));
+    assert_eq!(deep, flat);
+}
+
 #[test]
 fn an_address_that_starts_no_function_gets_the_python_reason() {
     let (file, start) = sample(0, |_, _, _| {});
@@ -1022,4 +1081,48 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         chunk.copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+/// The name beside a digest is paid for as it is read and as it is shown, and
+/// a quota that ends there leaves no part of the line.
+#[test]
+fn the_name_beside_a_digest_is_paid_for_before_the_line() {
+    let run = |name: &str, times: usize, work: u64| {
+        let mut pe = Pe::new();
+        Function::new(0x1000).end().put(&mut pe);
+        pe.export(name, 0x1000);
+        let data = pe.build();
+        let mut budget = Budget::new(Limits {
+            work,
+            ..Budget::default().limits()
+        });
+        let image = PeView::parse(&data, &mut budget).unwrap();
+        let mut out = Vec::new();
+        let asked = vec![format!("{:x}", va(0x1000)); times];
+        let ended = fingerprint::run(&mut out, &image, &asked, 0, &mut budget).is_err();
+        (budget.used(), String::from_utf8(out).unwrap(), ended)
+    };
+    let all = Budget::default().limits().work;
+    let step = |name: &str| {
+        let ((once, text, _), (twice, again, _)) = (run(name, 1, all), run(name, 2, all));
+        assert_eq!(again, text.repeat(2));
+        assert!(text.starts_with("v2:"), "{text}");
+        (
+            twice.work - once.work,
+            twice.memory_bytes - once.memory_bytes,
+        )
+    };
+    let short = step("a");
+    for bytes in [1_000, 3_000u64] {
+        let long = step(&"\u{1}".repeat(bytes as usize));
+        assert_eq!(long.0 - short.0, 5 * bytes - 2);
+        assert_eq!(long.1 - short.1, 4 * bytes - 1);
+    }
+    let name = "\u{1}".repeat(3_000);
+    let whole = run(&name, 1, all).0.work;
+    for work in [whole - 1, whole - 7_000, whole - 14_000] {
+        let (_, text, ended) = run(&name, 1, work);
+        assert!(ended && text.is_empty(), "{work} {text}");
+    }
+    assert!(!run(&name, 1, whole).2);
 }

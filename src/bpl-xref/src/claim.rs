@@ -105,16 +105,22 @@
 //! larger budget it could be exact and say something else, so
 //! [`AddressClaim::weakened`] keeps the first such quota. The structural
 //! limits of a flow (instructions, blocks, edges, span, recovery rounds,
-//! exception depth) do not depend on the budget and do not count
-//! ([`budget_cause`]).
+//! overlap repairs, exception depth) and of its tables do not depend on the budget
+//! and do not count ([`budget_cause`]). The one that ended the search for the jump at
+//! the address, cut short a flow or refused its extension is in
+//! [`AddressClaim::limit`].
 
 use crate::Va;
 use crate::cfg::{
     CfgResource, DataKind, Flow, FlowFailure, FlowStatus, OverlapResolution, PartialReason,
-    UnresolvedReason,
+    UnresolvedEdge, UnresolvedReason,
 };
 use crate::code_index::{FunctionStart, StartEvidence};
-use crate::locate::{self, Coverage, Exhaustion, Place, Strength, Via};
+use crate::locate::{self, Coverage, Exhaustion, MAX_CANDIDATES, Place, Strength, Via};
+
+mod holders;
+pub(crate) use holders::HolderQuery;
+pub use holders::{Holder, Holders, Reading};
 
 /// Whether an unresolved reference leaves a path whose code the flow did
 /// not follow. A tail jump to another function, a far branch, a target
@@ -133,6 +139,11 @@ pub fn opens(reason: UnresolvedReason) -> bool {
             | UnresolvedReason::Indirect
             | UnresolvedReason::InvalidInstruction
     )
+}
+
+/// Whether a limit that no budget changes left the path of `edge` open.
+pub(crate) fn left_by_a_limit(edge: &UnresolvedEdge) -> bool {
+    edge.limit.is_some() || edge.reason == UnresolvedReason::Deferred
 }
 
 /// The quota of the budget that weakened a flow with this status and
@@ -154,6 +165,26 @@ pub fn budget_cause(status: FlowStatus, resolution: OverlapResolution) -> Option
     }
 }
 
+/// The limit of a single flow that no budget changes that ended one with `status`.
+/// The status names the span also for what is before the start or in another
+/// section, where a longer one would not go, so the references say whether it
+/// ended the flow ([`crate::cfg::UnresolvedEdge::limit`]).
+pub(crate) fn fixed_limit(status: FlowStatus) -> Option<CfgResource> {
+    match status {
+        FlowStatus::Partial(PartialReason::Resource(resource))
+            if !is_budget(resource) && resource != CfgResource::Span =>
+        {
+            Some(resource)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `cause` is a limit of a flow or of its tables that no budget changes.
+pub fn is_fixed(cause: Exhaustion) -> bool {
+    matches!(cause, Exhaustion::Cfg(resource) if !is_budget(resource))
+}
+
 /// Whether `resource` is a quota of the budget ([`crate::cfg::CfgLimits`] or
 /// the parent budget) rather than a fixed structural limit of a flow.
 fn is_budget(resource: CfgResource) -> bool {
@@ -173,7 +204,13 @@ fn is_budget(resource: CfgResource) -> bool {
         | CfgResource::Edges
         | CfgResource::Span
         | CfgResource::RecoveryRounds
-        | CfgResource::ExceptionDepth => false,
+        | CfgResource::ExceptionDepth
+        | CfgResource::BoundSearch
+        | CfgResource::TableEntries
+        | CfgResource::OverlapRepairs
+        | CfgResource::BlockInstructions
+        | CfgResource::OnEntries
+        | CfgResource::AddressSearch => false,
     }
 }
 
@@ -236,6 +273,21 @@ pub enum Weakness {
     Unreliable { status: FlowStatus },
 }
 
+impl Weakness {
+    /// The quota or the limit of a flow that the weakness comes from, `None`
+    /// when it comes from the code.
+    pub fn limit(&self) -> Option<Exhaustion> {
+        match *self {
+            Self::Greedy => Some(Exhaustion::Cfg(CfgResource::FlowWork)),
+            Self::Partial {
+                status: FlowStatus::Partial(PartialReason::Resource(resource)),
+            } => Some(Exhaustion::Cfg(resource)),
+            Self::Partial { status } => budget_cause(status, OverlapResolution::Exact),
+            Self::OpenPath { .. } | Self::Unreliable { .. } => None,
+        }
+    }
+}
+
 /// Why the search for candidates of an address ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
@@ -274,9 +326,9 @@ pub enum Exclusion {
 /// Why exclusivity, or the exclusion of every other reading of a site, is
 /// not proven. Only the window, an unsettled competitor and a competitor
 /// that a quota stopped can be closed by examining more flows. Every other
-/// reason (`NotExhaustive`, `StrongerCovers`, `WeakCover`, `Unexplored`,
-/// `TableEnd`) is known evidence against the claim, which no exclusion can
-/// remove.
+/// reason (`NotExhaustive`, `StrongerCovers`, `WeakCover`, `ExactCover`,
+/// `Unexplored`, `TableEnd`) is known evidence against the claim, which no
+/// exclusion can remove.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gap {
     /// A quota stopped the work for a competing candidate, so what it says
@@ -286,8 +338,8 @@ pub enum Gap {
     /// the address too.
     UnsettledCompetitor { competitor: Va, cause: Unsettled },
     /// The window left out another start of the section within the span,
-    /// whose flow could reach the address. `farthest` is the farthest
-    /// examined candidate, where the window ends.
+    /// whose flow could reach the address. `farthest` is where the window
+    /// ends, every start from it up to the address being examined.
     Window { farthest: Va },
     /// The flow of a competing candidate is settled and does not hold the
     /// address, but it is not exhaustive (a trap, a frame transition of a
@@ -297,8 +349,13 @@ pub enum Gap {
     NotExhaustive { competitor: Va },
     /// A stronger candidate holds the address with a weak flow. Owners only.
     StrongerCovers { other: Va },
-    /// Another candidate holds the site with a weak flow. Sites only.
+    /// Another candidate holds the site with a weak flow, or a jump with an
+    /// extended flow that was refused. Sites and owners of jumps only.
     WeakCover { other: Va },
+    /// Another start holds a jump with an exact flow. No claim gives it, since
+    /// it is the doubt that a map of `case` keeps from the answer whose place
+    /// it takes.
+    ExactCover { other: Va },
     /// Another candidate knows of code at the address that it does not
     /// explore, after a call that does not return, at an unreached
     /// continuation or, for a site, in a recognized stub.
@@ -342,19 +399,27 @@ pub enum OwnerClaim {
     /// Two examined candidates of the winning strength hold the address.
     /// `reached` counts how many of the two hold it with exact evidence,
     /// `first` being one of them when it is not zero.
-    Conflict { first: Va, second: Va, reached: u8 },
+    Conflict {
+        first: Va,
+        second: Va,
+        strength: Strength,
+        reached: u8,
+    },
     /// Only weak flows hold the address. `start` is the strongest, nearest
     /// one, `examined` the candidates and `stop` why the search ended.
     Probable {
         start: Va,
+        strength: Strength,
         weakness: Weakness,
         examined: u8,
         stop: Stop,
     },
     /// No examined candidate holds the address. `nearest` is the nearest
-    /// candidate start, not checked to reach it.
+    /// candidate start, not checked to reach it, and `limit` the first limit
+    /// that cut the flow of a candidate, which could hold it past the cut.
     NotRecovered {
         nearest: Option<Va>,
+        limit: Option<Exhaustion>,
         examined: u8,
         stop: Stop,
     },
@@ -392,6 +457,24 @@ impl OwnerClaim {
                 Some((start, link))
             }
             _ => None,
+        }
+    }
+
+    /// The starts that the claim names as holding the address, and whether
+    /// each one does with exact evidence.
+    pub(crate) fn holders(&self) -> [Option<(Va, bool)>; 2] {
+        match *self {
+            Self::Exclusive { start, .. } | Self::Reached { start, .. } => {
+                [Some((start, true)), None]
+            }
+            Self::Probable { start, .. } => [Some((start, false)), None],
+            Self::Conflict {
+                first,
+                second,
+                reached,
+                ..
+            } => [Some((first, reached > 0)), Some((second, reached > 1))],
+            Self::NotRecovered { .. } | Self::NotAnalyzed { .. } | Self::NotCode(_) => [None; 2],
         }
     }
 
@@ -636,6 +719,14 @@ pub trait SiteAxis: Copy {
     /// A site outside file-backed code.
     fn outside(place: Place) -> Self;
     fn level(&self) -> SiteLevel;
+    /// Whether the claim denies or disputes that an instruction starts at
+    /// the site. A second examination never answers with such a claim.
+    fn denies(&self) -> bool;
+    /// Whether all that the claim says is that no examined candidate holds
+    /// the site, which a quota that cuts a second examination takes back.
+    fn uncovered(&self) -> bool;
+    /// The quota that kept the site from being analyzed.
+    fn unread(&self) -> Option<Exhaustion>;
 }
 
 impl SiteAxis for SiteClaim {
@@ -661,6 +752,37 @@ impl SiteAxis for SiteClaim {
             Self::NotCode(_) => SiteLevel::NotCode,
         }
     }
+
+    fn denies(&self) -> bool {
+        match self {
+            Self::InsideInstruction { .. } | Self::InsideData { .. } => true,
+            Self::Unverified(doubt) => match doubt {
+                SiteDoubt::ProbablyInside { .. } | SiteDoubt::Conflict { .. } => true,
+                SiteDoubt::WeakOnly { start, .. } => !start,
+                SiteDoubt::Stub { check, .. } => match check {
+                    StubCheck::NotStubStart => true,
+                    StubCheck::WeakFlow(_)
+                    | StubCheck::NotDirectBranch
+                    | StubCheck::Undecoded(_)
+                    | StubCheck::TargetMismatch { .. }
+                    | StubCheck::TargetUnchecked { .. } => false,
+                },
+                SiteDoubt::NoCoverage { .. } => false,
+            },
+            Self::Confirmed { .. } | Self::NotAnalyzed { .. } | Self::NotCode(_) => false,
+        }
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::Unverified(SiteDoubt::NoCoverage { .. }))
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        match *self {
+            Self::NotAnalyzed { cause, .. } => Some(cause),
+            _ => None,
+        }
+    }
 }
 
 impl SiteAxis for OperandClaim {
@@ -683,6 +805,25 @@ impl SiteAxis for OperandClaim {
             Self::NotCode(_) => SiteLevel::NotCode,
         }
     }
+
+    /// A reference stays marked whatever the flows say of its operand, so a
+    /// second examination denies nothing and only names the owner. Turning
+    /// down a reading that does not encode the target would drop the right
+    /// owner of the entries of a table in a real function.
+    fn denies(&self) -> bool {
+        false
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::Unverified(OperandDoubt::NoCoverage { .. }))
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        match *self {
+            Self::NotAnalyzed { cause, .. } => Some(cause),
+            _ => None,
+        }
+    }
 }
 
 /// Both axes of one address, and the quota that refused any of its work.
@@ -701,9 +842,39 @@ pub struct AddressClaim<S = SiteClaim> {
     /// any weak flow, and a command that must not let the budget change its
     /// answer reads this.
     pub weakened: Option<Exhaustion>,
+    /// The flow of some examined candidate refused a table for its bound. When
+    /// none did, the claims over the extended flows are these ones. In a
+    /// session, the candidates of the second examination count even when it
+    /// gives no owner.
+    pub extendable: bool,
+    /// The limit that no budget changes ([`is_fixed`]) that ended the search for
+    /// the bound of the jump at the address, or the first one that cut short the
+    /// flow of an examined candidate or refused its extension. Under a higher
+    /// one that flow could hold the address, even when this one does not. A flow
+    /// that holds a jump that it finds no bound for keeps that whatever else it
+    /// would follow, so there only the limit of that jump counts.
+    pub limit: Option<Exhaustion>,
+    /// The first limit of [`Flow::first_limit`] that is all that keeps the flow of an
+    /// examined candidate from being exact.
+    pub cut: Option<Exhaustion>,
 }
 
 impl<S: SiteAxis> AddressClaim<S> {
+    /// Whether this claim, of a second examination, may take the place of one
+    /// that gave no owner. It may when it gives one, no quota touched it and it denies
+    /// nothing that was asked.
+    pub(crate) fn adds_an_owner(&self) -> bool {
+        matches!(
+            self.owner,
+            OwnerClaim::Exclusive { .. }
+                | OwnerClaim::Reached { .. }
+                | OwnerClaim::Conflict { .. }
+                | OwnerClaim::Probable { .. }
+        ) && self.refusal.is_none()
+            && self.weakened.is_none()
+            && !self.site.denies()
+    }
+
     /// An address that a quota stopped before any work.
     pub fn not_analyzed(cause: Exhaustion) -> Self {
         Self {
@@ -714,6 +885,9 @@ impl<S: SiteAxis> AddressClaim<S> {
             site: S::refused(cause),
             refusal: Some(cause),
             weakened: None,
+            extendable: false,
+            limit: None,
+            cut: None,
         }
     }
 
@@ -723,6 +897,78 @@ impl<S: SiteAxis> AddressClaim<S> {
             site: S::outside(place),
             refusal: None,
             weakened: None,
+            extendable: false,
+            limit: None,
+            cut: None,
+        }
+    }
+}
+
+/// A claim, or its owner axis alone, as the second examination changes one
+/// that has no owner.
+pub(crate) trait Reclaimable: Copy {
+    fn owner(&self) -> OwnerClaim;
+
+    /// The claim once a quota kept the second examination of its address
+    /// from being made whole, which no longer says that nothing covers it,
+    /// on either axis.
+    fn cut(self, cause: Exhaustion) -> Self;
+
+    /// Whether the claim gives no owner and says of its site only that
+    /// nothing covers it, so that a cut moves its site to not analyzed. An
+    /// owner alone counts as such, since it keeps no site.
+    fn uncovered(&self) -> bool;
+
+    /// The claim once that examination gives it no owner. `extendable` when it
+    /// read a flow that refused a table for its bound, `limit` is the first one that
+    /// cut a flow short and `cut` is [`AddressClaim::cut`]. One that keeps none stays
+    /// as it is.
+    fn read(self, _extendable: bool, _limit: Option<Exhaustion>, _cut: Option<Exhaustion>) -> Self {
+        self
+    }
+}
+
+impl Reclaimable for OwnerClaim {
+    fn owner(&self) -> OwnerClaim {
+        *self
+    }
+
+    fn cut(self, cause: Exhaustion) -> Self {
+        Self::NotAnalyzed {
+            cause,
+            covered_by: None,
+        }
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::NotRecovered { .. })
+    }
+}
+
+impl<S: SiteAxis> Reclaimable for AddressClaim<S> {
+    fn owner(&self) -> OwnerClaim {
+        self.owner
+    }
+
+    fn cut(mut self, cause: Exhaustion) -> Self {
+        if self.uncovered() {
+            self.site = S::refused(cause);
+        }
+        self.owner = self.owner.cut(cause);
+        self.refusal = Some(cause);
+        self
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self.owner, OwnerClaim::NotRecovered { .. }) && self.site.uncovered()
+    }
+
+    fn read(self, extendable: bool, limit: Option<Exhaustion>, cut: Option<Exhaustion>) -> Self {
+        Self {
+            extendable: self.extendable || extendable,
+            limit: self.limit.or(limit),
+            cut: self.cut.or(cut),
+            ..self
         }
     }
 }
@@ -732,6 +978,62 @@ impl<S: SiteAxis> AddressClaim<S> {
 pub struct BranchSite {
     pub site: Va,
     pub target: Va,
+}
+
+/// A jump through a table, asked for every start that reaches it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct JumpSite(pub Va);
+
+/// The site axis of a jump, and which candidates start an instruction there.
+/// The owner claim names one start, the strongest, and a bound that rests on
+/// the ways into the jump needs all of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JumpClaim {
+    pub site: SiteClaim,
+    /// The starts whose exact flows do, in the order of the candidates. Only the
+    /// ones of one examination hold an address, so there is room for them all.
+    pub exact: [Option<Va>; MAX_CANDIDATES],
+    /// The first start of which only a weak flow does.
+    pub weak: Option<Va>,
+    /// The first start whose refused extension does. It is a doubt of the
+    /// other starts, and gives no answer of its own.
+    pub contested: Option<Va>,
+}
+
+impl SiteAxis for JumpClaim {
+    fn refused(cause: Exhaustion) -> Self {
+        Self {
+            site: SiteClaim::refused(cause),
+            exact: [None; MAX_CANDIDATES],
+            weak: None,
+            contested: None,
+        }
+    }
+
+    fn outside(place: Place) -> Self {
+        Self {
+            site: SiteClaim::outside(place),
+            exact: [None; MAX_CANDIDATES],
+            weak: None,
+            contested: None,
+        }
+    }
+
+    fn level(&self) -> SiteLevel {
+        self.site.level()
+    }
+
+    fn denies(&self) -> bool {
+        self.site.denies()
+    }
+
+    fn uncovered(&self) -> bool {
+        self.site.uncovered()
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        self.site.unread()
+    }
 }
 
 /// The address of an operand that a reference scan found, and the target
@@ -772,6 +1074,18 @@ impl ClaimQuery for BranchSite {
 
     fn decide(&self, evidence: &Evidence<'_>) -> AddressClaim {
         decide(evidence, Some(self.target))
+    }
+}
+
+impl ClaimQuery for JumpSite {
+    type Site = JumpClaim;
+
+    fn va(&self) -> Va {
+        self.0
+    }
+
+    fn decide(&self, evidence: &Evidence<'_>) -> AddressClaim<JumpClaim> {
+        decide_jump(evidence)
     }
 }
 
@@ -835,6 +1149,19 @@ pub(crate) struct Candidate {
     pub reliable: bool,
     /// Reason of the first reference of its flow that leaves a path open.
     pub open: Option<UnresolvedReason>,
+    /// Its flow refused a table for its bound.
+    pub extendable: bool,
+    /// The refused extension of its flow holds the jump at the address.
+    pub contested: bool,
+    /// The limit that cut its flow short or refused its extension, when a higher
+    /// one could change what it says of the address.
+    pub limit: Option<CfgResource>,
+    /// The limit ended the search for the bound of the jump at the address.
+    pub of_the_jump: bool,
+    /// [`Flow::first_limit`], also behind another reason.
+    pub cut: Option<CfgResource>,
+    /// Something in the code leaves a path of its flow open whatever the limits are.
+    pub besides: bool,
     pub says: Says,
     /// The operand field of the instruction that holds the address inside
     /// it (`Coverage::Inside`) when that field starts at the address.
@@ -851,6 +1178,8 @@ pub(crate) struct Evidence<'c> {
     pub refused: Option<Exhaustion>,
     /// The window left another start of the section out within the span.
     pub cut: bool,
+    /// Where the window ends, when not at the farthest candidate.
+    pub limit: Option<Va>,
     /// The image has a relocation directory, so every entry of a recognized
     /// address table carries a relocation.
     pub relocated: bool,
@@ -1001,6 +1330,36 @@ impl Evidence<'_> {
         })
     }
 
+    fn extendable(&self) -> bool {
+        self.candidates.iter().any(|candidate| candidate.extendable)
+    }
+
+    /// The limit of the jump at the address, or the first one that cut a candidate
+    /// short.
+    fn limit(&self) -> Option<Exhaustion> {
+        let of_the_jump = |candidate: &&Candidate| candidate.of_the_jump;
+        let jump = self.candidates.iter().find(of_the_jump);
+        let mut candidates = jump.into_iter().chain(self.candidates);
+        candidates
+            .find_map(|candidate| candidate.limit)
+            .map(Exhaustion::Cfg)
+    }
+
+    /// [`AddressClaim::cut`].
+    fn cut_flow(&self) -> Option<Exhaustion> {
+        let mut candidates = self.candidates.iter();
+        candidates
+            .find_map(|candidate| candidate.cut.filter(|_| !candidate.besides))
+            .map(Exhaustion::Cfg)
+    }
+
+    /// The first start whose extended flow was refused and holds the jump.
+    fn contested(&self) -> Option<Va> {
+        let mut candidates = self.candidates.iter();
+        let first = candidates.find(|candidate| candidate.contested)?;
+        Some(first.start.va)
+    }
+
     /// How `candidate` holds the address, when its flow is exact.
     fn link(&self, candidate: &Candidate) -> Option<Link> {
         if !exact(candidate) {
@@ -1016,12 +1375,14 @@ impl Evidence<'_> {
     }
 
     /// The first obstacle to the exclusion of every competitor of `winner`
-    /// with evidence at least `floor`.
+    /// with evidence at least `floor`, or that needs its caller. The latter
+    /// are only examined the second time, and compete whatever their
+    /// evidence.
     fn gap(&self, winner: Va, floor: Strength) -> Option<Gap> {
-        let competitors = self
-            .candidates
-            .iter()
-            .filter(|candidate| candidate.start.va != winner && strength(candidate) >= floor);
+        let competitors = self.candidates.iter().filter(|candidate| {
+            candidate.start.va != winner
+                && (strength(candidate) >= floor || candidate.start.needs_its_caller())
+        });
         let mut open = None;
         for candidate in competitors {
             if let Says::Exhausted(resource) = candidate.says {
@@ -1039,9 +1400,9 @@ impl Evidence<'_> {
 
     fn window(&self, winner: Va) -> Option<Gap> {
         let farthest = self
-            .candidates
-            .last()
-            .map_or(winner, |candidate| candidate.start.va);
+            .limit
+            .or_else(|| self.candidates.last().map(|candidate| candidate.start.va))
+            .unwrap_or(winner);
         self.cut.then_some(Gap::Window { farthest })
     }
 
@@ -1073,6 +1434,7 @@ impl Evidence<'_> {
                 return OwnerClaim::Conflict {
                     first: start,
                     second: other.start.va,
+                    strength: top,
                     reached: 1 + u8::from(self.link(other).is_some()),
                 };
             }
@@ -1082,7 +1444,9 @@ impl Evidence<'_> {
                 Some(other) => Some(Gap::StrongerCovers {
                     other: other.start.va,
                 }),
-                None => self.gap(start, top).or_else(|| self.table_end(winner)),
+                None => (self.contested().map(|other| Gap::WeakCover { other }))
+                    .or_else(|| self.gap(start, top))
+                    .or_else(|| self.table_end(winner)),
             };
             return match gap {
                 Some(gap) => OwnerClaim::Reached {
@@ -1115,11 +1479,13 @@ impl Evidence<'_> {
                 return OwnerClaim::Conflict {
                     first: first.start.va,
                     second: second.start.va,
+                    strength: strength(first),
                     reached: 0,
                 };
             }
             return OwnerClaim::Probable {
                 start: first.start.va,
+                strength: strength(first),
                 weakness: weakness(first).expect("only weak flows hold the address"),
                 examined: self.examined(),
                 stop: self.stop(),
@@ -1127,6 +1493,7 @@ impl Evidence<'_> {
         }
         OwnerClaim::NotRecovered {
             nearest: self.candidates.first().map(|candidate| candidate.start.va),
+            limit: (self.candidates.iter()).find_map(|candidate| weakness(candidate)?.limit()),
             examined: self.examined(),
             stop: self.stop(),
         }
@@ -1529,6 +1896,55 @@ pub(crate) fn decide(evidence: &Evidence<'_>, target: Option<Va>) -> AddressClai
         site: evidence.site(target),
         refusal: evidence.refusal(),
         weakened: evidence.weakened(),
+        extendable: evidence.extendable(),
+        limit: evidence.limit(),
+        cut: evidence.cut_flow(),
+    }
+}
+
+/// The claim of a jump, with every start that reaches it.
+pub(crate) fn decide_jump(evidence: &Evidence<'_>) -> AddressClaim<JumpClaim> {
+    let AddressClaim {
+        owner,
+        site,
+        refusal,
+        weakened,
+        extendable,
+        limit,
+        cut,
+    } = decide(evidence, None);
+    let mut exact_starts = [None; MAX_CANDIDATES];
+    let mut weak = None;
+    if evidence.place.is_backed_code() {
+        let holding = || {
+            evidence
+                .candidates
+                .iter()
+                .filter(|candidate| matches!(candidate.says, Says::Covered(Coverage::Start { .. })))
+        };
+        for (slot, candidate) in exact_starts
+            .iter_mut()
+            .zip(holding().filter(|candidate| exact(candidate)))
+        {
+            *slot = Some(candidate.start.va);
+        }
+        weak = holding()
+            .find(|candidate| !exact(candidate))
+            .map(|candidate| candidate.start.va);
+    }
+    AddressClaim {
+        owner,
+        site: JumpClaim {
+            site,
+            exact: exact_starts,
+            weak,
+            contested: evidence.contested(),
+        },
+        refusal,
+        weakened,
+        extendable,
+        limit,
+        cut,
     }
 }
 
@@ -1543,6 +1959,9 @@ pub(crate) fn decide_operand(evidence: &Evidence<'_>, target: Va) -> AddressClai
         site: evidence.operand(target),
         refusal: evidence.refusal(),
         weakened: evidence.weakened(),
+        extendable: evidence.extendable(),
+        limit: evidence.limit(),
+        cut: evidence.cut_flow(),
     }
 }
 

@@ -21,15 +21,17 @@
 //!   A set never holds a possible frame address.
 //! - `Bits(m, v)`, the bits of mask `m` are those of `v`, the others are
 //!   unknown. It never holds a frame address.
+//! - `Byte`, any number below 2^8, which may be a part of a frame address but
+//!   not one.
 //! - `Top`, any value that is not derived from a frame address.
 //! - `TopF`, any value, the top of the lattice.
 //!
 //! A frame address is any value derived from the stack pointer of the
-//! function, and only `Entry(ESP, _)`, `Origin` with its flag and `TopF` may
-//! hold one. Every operation that the domain does not model exactly gives
-//! `TopF` when an operand may be a frame address, so `Top`, `Bits` and the
-//! sets stay free of them and the rules that depend on that (escape,
-//! aliasing) stay monotone.
+//! function, and only `Entry(ESP, _)`, `Origin` with its flag, `Byte` and
+//! `TopF` may hold one or a part of one. Every operation that the domain does
+//! not model exactly gives `TopF` when an operand may be a frame address, so
+//! `Top`, `Bits` and the sets stay free of them and the rules that depend on
+//! that (escape, aliasing) stay monotone.
 //!
 //! Join. Two atomic values join into the union of their atoms, with at most
 //! one `Origin` per site and kind whose flag is the OR of the flags. A union
@@ -46,13 +48,15 @@
 //!
 //! Height. The longest chain of kinds is `Bot`, one atom, sets of two, three
 //! and four numbers, `Bits` from the 29 bits that five distinct numbers can
-//! share down to one, `Top` and `TopF`, 35 rises. With the six hypotheses a
-//! location changes at most [`VALUE_HEIGHT`] times. At a loop head [`alpha`] takes sets and `Bits` to
-//! `Top`, so a head rises at most a few times per location.
+//! share down to one, `Top` and `TopF`, 35 rises. `Byte` is above `Bits` of 24
+//! or more bits and not below `Top`, so no chain with it is longer. With the
+//! seven hypotheses a location changes at most [`VALUE_HEIGHT`] times. At a
+//! loop head [`alpha`] takes sets and `Bits` to `Top` and `Byte` to `TopF`, so
+//! a head rises at most a few times per location.
 
 use std::collections::HashMap;
 
-use super::hypotheses::HypothesisSet;
+use super::hypotheses::{Hypothesis, HypothesisSet};
 use crate::hash_bytes::table_bytes;
 pub use crate::semantics::ops::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Part, ShiftOp};
 
@@ -60,7 +64,10 @@ pub use crate::semantics::ops::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gp
 pub const SET_ATOMS: usize = 4;
 
 /// Strict rises of one location value, kind and hypotheses together.
-pub const VALUE_HEIGHT: u32 = 35 + 6;
+pub const VALUE_HEIGHT: u32 = 35 + HYPOTHESES;
+
+/// How many hypotheses a value may list.
+pub(super) const HYPOTHESES: u32 = Hypothesis::ALL.len() as u32;
 
 /// What produced the value of an `Origin` atom.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -103,6 +110,10 @@ pub enum Kind {
         mask: u32,
         value: u32,
     },
+    /// A number below 2^8 that may be a part of a frame address. Its parts
+    /// may be put together again, so it counts as a possible frame address
+    /// but for where a number of its size leads.
+    Byte,
     Top,
     TopF,
 }
@@ -117,6 +128,7 @@ enum Tag {
     Origin,
     Set,
     Bits,
+    Byte,
     Top,
     TopF,
 }
@@ -190,6 +202,7 @@ impl Value {
                 Kind::Bits { mask, value } => Value::raw(Tag::Bits, hypotheses, 0, mask, value),
                 normal => Value::new(normal, hypotheses),
             },
+            Kind::Byte => Value::raw(Tag::Byte, hypotheses, 0, 0, 0),
             Kind::Top => Value::raw(Tag::Top, hypotheses, 0, 0, 0),
             Kind::TopF => Value::raw(Tag::TopF, hypotheses, 0, 0, 0),
         }
@@ -246,6 +259,7 @@ impl Value {
                 mask: self.a,
                 value: self.b,
             },
+            Tag::Byte => Kind::Byte,
             Tag::Top => Kind::Top,
             Tag::TopF => Kind::TopF,
         }
@@ -330,6 +344,21 @@ impl Sets {
         let atoms = &self.list[id.0 as usize];
         let len = atoms.iter().take_while(|atom| !atom.is_bot()).count();
         &atoms[..len]
+    }
+
+    /// Whether `value` of these sets is `other` of `others`, whatever the
+    /// numbers of their sets.
+    pub(crate) fn same(&self, value: Value, other: Value, others: &Sets) -> bool {
+        match (value.tag, other.tag) {
+            (Tag::Set, Tag::Set) => {
+                Value {
+                    a: other.a,
+                    ..value
+                } == other
+                    && self.atoms(SetId(value.a)) == others.atoms(SetId(other.a))
+            }
+            _ => value == other,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -442,6 +471,9 @@ fn atom_leq(a: Value, b: Value) -> bool {
 
 /// The union of two lists of atoms, sorted, with one `Origin` per site and
 /// kind whose flag is the OR of the flags.
+///
+/// Each list has at most [`SET_ATOMS`], so the sort of the eight takes at most
+/// 28 comparisons, a constant of the unit that the join of two values costs.
 fn merge(a: &[Value], b: &[Value]) -> Vec<Value> {
     let mut all: Vec<Value> = a.iter().chain(b).copied().collect();
     all.sort_by_key(|atom| atom.order_key());
@@ -573,6 +605,7 @@ fn leq_kind(a: Value, b: Value, sets: &Sets) -> bool {
     }
     match b.tag {
         Tag::Top => !a.may_be_frame(),
+        Tag::Byte => numeric(a, sets).is_some_and(is_byte),
         Tag::Bits => match numeric(a, sets) {
             Some((ma, va)) => b.a & !ma == 0 && va & b.a == b.b,
             None => false,
@@ -589,12 +622,13 @@ fn leq_kind(a: Value, b: Value, sets: &Sets) -> bool {
     }
 }
 
-/// The abstraction at the loop heads. A set and `Bits` become `Top`, any
-/// other value stays, with its hypotheses. It is monotone, extensive and
-/// idempotent.
+/// The abstraction at the loop heads. A set and `Bits` become `Top`, `Byte`
+/// becomes `TopF`, any other value stays, with its hypotheses. It is monotone,
+/// extensive and idempotent.
 pub(crate) fn alpha(value: Value) -> Value {
     match value.tag {
         Tag::Set | Tag::Bits => Value::top(value.hypotheses()),
+        Tag::Byte => Value::top_f(value.hypotheses()),
         _ => value,
     }
 }
@@ -602,7 +636,7 @@ pub(crate) fn alpha(value: Value) -> Value {
 pub(crate) fn is_frame(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Entry { reg: ESP, .. } | Kind::TopF | Kind::Origin { frame: true, .. }
+        Kind::Entry { reg: ESP, .. } | Kind::Byte | Kind::TopF | Kind::Origin { frame: true, .. }
     )
 }
 
@@ -620,7 +654,20 @@ pub(crate) fn known_bits(kind: Kind) -> Option<(u32, u32)> {
         | Kind::Set(_)
         | Kind::Top
         | Kind::Bot => Some((0, 0)),
-        Kind::TopF => None,
+        Kind::Byte | Kind::TopF => None,
+    }
+}
+
+/// Whether the known bits of a number, its mask and their value, put it below 2^8.
+fn is_byte((mask, value): (u32, u32)) -> bool {
+    (mask & !value) >> 8 == 0xff_ffff
+}
+
+/// A number whose bits are not known and that is at most `kind` when that is a byte.
+fn bounded(kind: Kind) -> Kind {
+    match kind == Kind::Byte || known_bits(kind).is_some_and(is_byte) {
+        true => Kind::Byte,
+        false => Kind::TopF,
     }
 }
 
@@ -703,7 +750,8 @@ pub(crate) fn and(a: Kind, b: Kind) -> Kind {
             let zeros = (ma & !va) | (mb & !vb);
             bits(ones | zeros, ones)
         }
-        _ => Kind::TopF,
+        _ if bounded(a) == Kind::Byte => Kind::Byte,
+        _ => bounded(b),
     }
 }
 
@@ -759,7 +807,8 @@ pub(crate) fn shift(op: ShiftOp, a: Kind, count: u32) -> Kind {
 }
 
 /// The field of `kind` read as a zero-extended number. A frame address
-/// gives `TopF`, since part of it is still derived from the frame.
+/// gives `TopF`, or `Byte` for a field of eight bits, since part of it is
+/// still derived from the frame.
 pub(crate) fn read_part(kind: Kind, part: Part) -> Kind {
     if part == Part::Full || kind == Kind::Bot {
         return kind;
@@ -768,13 +817,14 @@ pub(crate) fn read_part(kind: Kind, part: Part) -> Kind {
     let low = field >> shift;
     match known_bits(kind) {
         Some((m, v)) => bits(((m & field) >> shift) | !low, (v & field) >> shift),
-        None => Kind::TopF,
+        None if part == Part::Low16 => Kind::TopF,
+        None => Kind::Byte,
     }
 }
 
 /// `old` with the field of `part` replaced by the low bits of `new`. The
 /// bits outside the field keep their knowledge. A frame address on either
-/// side gives `TopF`.
+/// side gives `TopF`, or `Byte` in the low byte of a number that is one.
 pub(crate) fn write_part(old: Kind, part: Part, new: Kind) -> Kind {
     if part == Part::Full {
         return new;
@@ -788,6 +838,7 @@ pub(crate) fn write_part(old: Kind, part: Part, new: Kind) -> Kind {
             let (nm, nv) = ((mn << shift) & field, (vn << shift) & field);
             bits((mo & !field) | nm, (vo & mo & !field) | (nv & nm))
         }
+        _ if part == Part::Low8 => bounded(old),
         _ => Kind::TopF,
     }
 }

@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::io;
 
 use crate::analysis::{Analysis, AnalysisError, FlowRefusal, FlowTables};
@@ -32,11 +33,13 @@ use crate::cfg::{
 };
 use crate::claim::{FlowDoubt, Weakness};
 use crate::code_index::CodeIndex;
+use crate::hash_bytes::{charge_growth, table_bytes};
 use crate::sha256::Sha256;
-use crate::strings::{self, LiteralSpan};
+use crate::sorting::sort_by_key;
+use crate::strings::{self, LiteralSpan, safe_budgeted};
 use crate::symbols::{ExportKind, ImportTarget};
 use crate::x86::{Instruction, Mnemonic, OperandKind};
-use crate::{Budget, Error, PeView, Rva, Va};
+use crate::{Budget, Error, FileTables, PeView, Rva, Va};
 
 /// Version of the digest, printed before it.
 pub const VERSION: &str = "v2";
@@ -52,9 +55,6 @@ const CALL_WORK: u64 = 1;
 const HASH_BYTES_PER_WORK: u64 = 16;
 /// Bytes of the table that `bytes HEX` shows.
 const TABLE_BYTES: usize = 64;
-/// Bookkeeping of one entry of the memo, the summaries or the reach sets,
-/// besides its vectors.
-const ENTRY_BYTES: u64 = 96;
 
 /// Why a function has no digest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +112,17 @@ impl fmt::Display for Cause {
 pub struct Partial {
     pub callee: Option<Va>,
     pub cause: Cause,
+}
+
+impl Partial {
+    /// Whether a quota or a limit left the function without a digest, and
+    /// not its code.
+    pub fn limited(&self) -> bool {
+        match self.cause {
+            Cause::Flow(weakness) => weakness.limit().is_some(),
+            Cause::Budget(_) | Cause::Limit(_) => true,
+        }
+    }
 }
 
 impl fmt::Display for Partial {
@@ -431,10 +442,21 @@ impl<'a> Fingerprinter<'a> {
             }
             let mut frame = stack.pop().expect("a frame is open");
             let start = chain.pop().expect("a frame is in the chain");
+            if failed.is_none() {
+                let budget = analysis.budget();
+                let sorted = budget
+                    .sort(frame.tokens.len())
+                    .and_then(|()| sort_by_key(&mut frame.tokens, budget, |token| token.0));
+                if let Err(error) = sorted {
+                    failed = Some(Partial {
+                        callee: None,
+                        cause: budget_cause(&error)?,
+                    });
+                }
+            }
             let outcome = match failed {
                 Some(partial) => Err(partial),
                 None => {
-                    frame.tokens.sort_unstable_by_key(|&(callee, _)| callee);
                     let lines = if stack.is_empty() { lines.take() } else { None };
                     self.final_pass(analysis, &frame.key, &frame.tokens, lines)?
                 }
@@ -531,11 +553,10 @@ impl<'a> Fingerprinter<'a> {
         key: Key,
         outcome: Outcome,
     ) -> Result<(), AnalysisError> {
-        let bytes = ENTRY_BYTES + 16 * key.ancestors.len() as u64;
         // Without memory for the entry the result is still right, only not
-        // kept.
-        if analysis.budget().reserve(bytes).is_ok() {
-            self.memo.insert(key, outcome);
+        // kept. The ancestors were charged with the key.
+        if let Err(error) = keep(&mut self.memo, key, outcome, analysis.budget()) {
+            budget_cause(&error)?;
         }
         Ok(())
     }
@@ -557,20 +578,20 @@ impl<'a> Fingerprinter<'a> {
             Ok(flow) => collect(tables, exports, flow, cfg, scratch, start, &mut callees),
             Err(refusal) => refusal_cause(refusal).map(Some),
         })??;
-        // Each callee once, in the order of its first call.
-        let mut seen = HashSet::new();
-        callees.retain(|&callee| seen.insert(callee));
-        let bytes = ENTRY_BYTES + 8 * callees.len() as u64;
-        let cause = match (cause, analysis.budget().reserve(bytes)) {
-            (Some(cause), _) => Some(cause),
-            (None, Ok(())) => None,
-            (None, Err(error)) => Some(budget_cause(&error)?),
+        let cause = match cause {
+            Some(cause) => Some(cause),
+            None => match keep_first(&mut callees, analysis.budget()) {
+                Ok(()) => None,
+                Err(error) => Some(budget_cause(&error)?),
+            },
         };
         let summary = Summary {
             cause,
             callees: if cause.is_some() { Vec::new() } else { callees },
         };
-        self.summaries.insert(start, summary);
+        if let Err(error) = keep(&mut self.summaries, start, summary, analysis.budget()) {
+            return Ok(Err(budget_cause(&error)?));
+        }
         Ok(cause.map_or(Ok(()), Err))
     }
 
@@ -587,9 +608,11 @@ impl<'a> Fingerprinter<'a> {
         if self.reach.contains_key(&(start, depth)) {
             return Ok(Ok(()));
         }
-        let mut seen: HashSet<Va> = HashSet::new();
-        let mut found: Vec<Va> = Vec::new();
-        let mut level = vec![start];
+        let mut reached = Reached::default();
+        let mut level = Vec::new();
+        if let Err(error) = analysis.budget().push(&mut level, start) {
+            return Ok(Err(budget_cause(&error)?));
+        }
         for _ in 0..depth {
             let mut next = Vec::new();
             for &function in &level {
@@ -603,9 +626,8 @@ impl<'a> Fingerprinter<'a> {
                     return Ok(Err(budget_cause(&error)?));
                 }
                 for &callee in callees {
-                    if seen.insert(callee) {
-                        found.push(callee);
-                        next.push(callee);
+                    if let Err(error) = reached.add(callee, &mut next, analysis.budget()) {
+                        return Ok(Err(budget_cause(&error)?));
                     }
                 }
             }
@@ -614,16 +636,16 @@ impl<'a> Fingerprinter<'a> {
             }
             level = next;
         }
-        let charged = analysis
-            .budget()
-            .reserve(ENTRY_BYTES + 24 * found.len() as u64)
-            .and_then(|()| analysis.budget().sort(found.len()));
-        if let Err(error) = charged {
-            return Ok(Err(budget_cause(&error)?));
-        }
-        found.sort_unstable();
-        self.reach.insert((start, depth), found);
-        Ok(Ok(()))
+        let mut found = reached.found;
+        let budget = analysis.budget();
+        let charged = budget.sort(found.len()).and_then(|()| {
+            sort_by_key(&mut found, budget, |&item| item)?;
+            keep(&mut self.reach, (start, depth), found, budget)
+        });
+        Ok(match charged {
+            Ok(()) => Ok(()),
+            Err(error) => Err(budget_cause(&error)?),
+        })
     }
 
     /// The hashing pass of `key`, with the tokens of its callees.
@@ -666,6 +688,51 @@ impl<'a> Fingerprinter<'a> {
             Err(refusal) => refusal_cause(refusal).map(Some),
         })??;
         Ok((cause, sink.hasher))
+    }
+}
+
+/// Keeps `value` for `key`, whose table is charged before it grows.
+fn keep<K: Eq + Hash, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    if let Some(kept) = map.get_mut(&key) {
+        *kept = value;
+        return Ok(());
+    }
+    charge_growth::<(K, V)>(budget, map.len(), map.capacity())?;
+    map.insert(key, value);
+    Ok(())
+}
+
+/// Leaves each callee once, where its first call is.
+fn keep_first(callees: &mut Vec<Va>, budget: &mut Budget) -> Result<(), Error> {
+    budget.work(callees.len() as u64)?;
+    budget.reserve(table_bytes::<Va>(callees.len()))?;
+    let mut seen = HashSet::with_capacity(callees.len());
+    callees.retain(|&callee| seen.insert(callee));
+    Ok(())
+}
+
+/// The functions that a walk of the calls reached.
+#[derive(Default)]
+struct Reached {
+    seen: HashSet<Va>,
+    found: Vec<Va>,
+}
+
+impl Reached {
+    /// Takes `callee` into the result and into `next` the first time.
+    fn add(&mut self, callee: Va, next: &mut Vec<Va>, budget: &mut Budget) -> Result<(), Error> {
+        if self.seen.contains(&callee) {
+            return Ok(());
+        }
+        charge_growth::<Va>(budget, self.seen.len(), self.seen.capacity())?;
+        self.seen.insert(callee);
+        budget.push(&mut self.found, callee)?;
+        budget.push(next, callee)
     }
 }
 
@@ -981,7 +1048,7 @@ fn read_flow<'i>(
             .filter(|&rva| rva != 0),
     );
     budget.sort(scratch.handlers.len())?;
-    scratch.handlers.sort_unstable();
+    sort_by_key(&mut scratch.handlers, budget, |&item| item)?;
     scratch.handlers.dedup();
     scratch.stubs.clear();
     budget.allocate(&mut scratch.stubs, 2 * scratch.handlers.len())?;
@@ -1010,7 +1077,7 @@ fn read_flow<'i>(
     }
     let budget = cfg.parent_mut();
     budget.sort(scratch.stubs.len())?;
-    scratch.stubs.sort_unstable_by_key(|stub| stub.address);
+    sort_by_key(&mut scratch.stubs, budget, |stub| stub.address)?;
     scratch.stubs.dedup_by_key(|stub| stub.address);
     Ok(())
 }
@@ -1396,8 +1463,12 @@ impl<'a> Names<'_, 'a> {
 #[derive(Debug)]
 pub enum CommandError {
     /// The argument is neither a hex address nor an export name. The lines
-    /// of the arguments before it are already written.
-    Unknown(String),
+    /// of the arguments before it are already written, and `report` counts
+    /// them.
+    Unknown {
+        name: String,
+        report: Box<Report>,
+    },
     Analysis(AnalysisError),
     Io(io::Error),
 }
@@ -1405,7 +1476,7 @@ pub enum CommandError {
 impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unknown(name) => {
+            Self::Unknown { name, .. } => {
                 let mut quoted = String::new();
                 strings::push_py_repr(&mut quoted, name);
                 write!(f, "{quoted} is neither a hex address nor an export name")
@@ -1434,6 +1505,17 @@ impl From<io::Error> for CommandError {
     }
 }
 
+/// What `fingerprint` reports besides its output.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    /// The lines written, and those without a digest because of a quota or a
+    /// limit ([`Partial::limited`]), with the first of them.
+    pub functions: u64,
+    pub not_analyzed: u64,
+    pub first: Option<(Va, Partial)>,
+    pub tables: FileTables,
+}
+
 /// The `fingerprint` command. Each of `functions`, a hex address or an
 /// exact export name, gets one line, in order, as the Python command prints
 /// it, with `v2:` before the digest.
@@ -1443,9 +1525,10 @@ pub fn run<'a, W: io::Write>(
     functions: &[String],
     depth: u32,
     budget: &mut Budget,
-) -> Result<(), CommandError> {
+) -> Result<Report, CommandError> {
     let mut analysis = Analysis::new(image, budget);
     let mut fingerprinter = Fingerprinter::new(depth);
+    let mut report = Report::default();
     for function in functions {
         let va = match python_hex(function) {
             Some(va) => Va(va),
@@ -1453,28 +1536,43 @@ pub fn run<'a, W: io::Write>(
                 Some(va) => va,
                 None => {
                     out.flush()?;
-                    return Err(CommandError::Unknown(function.clone()));
+                    report.tables = analysis.tables_read();
+                    let name = function.clone();
+                    let report = Box::new(report);
+                    return Err(CommandError::Unknown { name, report });
                 }
             },
         };
         let (result, label) = fingerprinter.query(&mut analysis, va, None)?;
-        write_line(out, va, result, label)?;
+        write_line(out, va, result, label, analysis.budget())?;
+        report.functions += 1;
+        if let Fingerprint::Partial(partial) = result
+            && partial.limited()
+        {
+            report.not_analyzed += 1;
+            report.first.get_or_insert((va, partial));
+        }
     }
-    Ok(())
+    report.tables = analysis.tables_read();
+    Ok(report)
 }
 
-/// The output line of `va`.
+/// The output line of `va`. The name is paid for before any of it is written.
 pub fn write_line<W: io::Write>(
     out: &mut W,
     va: Va,
     result: Fingerprint,
     label: Option<&[u8]>,
-) -> io::Result<()> {
+    budget: &mut Budget,
+) -> Result<(), Error> {
     match result {
         Fingerprint::Digest(digest) => {
+            let label = label
+                .map(|label| safe_budgeted(label, budget))
+                .transpose()?;
             write!(out, "{VERSION}:{}  0x{:08x}", hex(&digest), va.0)?;
             if let Some(label) = label {
-                write!(out, " {}", strings::safe_bytes(label))?;
+                write!(out, " {label}")?;
             }
             writeln!(out)
         }
@@ -1489,7 +1587,8 @@ pub fn write_line<W: io::Write>(
             va.0
         ),
         Fingerprint::Partial(partial) => writeln!(out, "0x{:08x}: {partial}", va.0),
-    }
+    }?;
+    Ok(())
 }
 
 /// Address of the first export named `name` in the name table.
@@ -1504,8 +1603,11 @@ fn export_address(analysis: &mut Analysis<'_, '_>, name: &str) -> Result<Option<
     };
     let image = analysis.image();
     let target = analysis.with_tables(|tables, budget| {
-        let found = tables.exports.by_name(&bytes, budget)?;
-        Ok::<_, Error>(found.and_then(|export| tables.exports.by_ordinal(export.ordinal)))
+        let Some(found) = tables.exports.by_name(&bytes, budget)? else {
+            return Ok(None);
+        };
+        budget.work(tables.exports.ordinal_work())?;
+        Ok::<_, Error>(tables.exports.by_ordinal(found.ordinal))
     })??;
     Ok(match target {
         Some(crate::ExportTarget::Address(rva)) => image.rva_to_va(rva),
@@ -1547,6 +1649,23 @@ fn python_hex(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash_bytes::TESTED_ENTRIES;
+    use crate::test_alloc;
+
+    #[test]
+    fn a_digest_that_a_quota_refused_is_apart_from_one_that_the_code_refuses() {
+        for (cause, limited) in [
+            (Cause::Budget(CfgResource::ParentWork), true),
+            (Cause::Limit("read"), true),
+            (Cause::Flow(Weakness::Greedy), true),
+            (Cause::Flow(Weakness::OpenPath { edge: None }), false),
+        ] {
+            for callee in [None, Some(Va(0x40_1000))] {
+                let partial = Partial { callee, cause };
+                assert_eq!(partial.limited(), limited, "{partial}");
+            }
+        }
+    }
 
     #[test]
     fn hex_arguments_follow_python_int_base_16() {
@@ -1565,6 +1684,52 @@ mod tests {
             "", "_401000", "401000_", "40__10", "0x", "0x__1", "-1", "Name", "4 0",
         ] {
             assert_eq!(python_hex(text), None, "{text:?}");
+        }
+    }
+
+    /// What the walks keep, at the sizes around each growth of a table.
+    #[test]
+    fn what_the_walks_keep_is_charged_before_it_is() {
+        let entries = TESTED_ENTRIES as u64;
+        let mut budget = Budget::default();
+        let mut memo = HashMap::new();
+        let mut reach = HashMap::new();
+        let mut reached = Reached::default();
+        let mut next = Vec::new();
+        for at in 0..entries {
+            let key = Key {
+                start: Va(at),
+                depth: 1,
+                ancestors: Vec::new(),
+            };
+            test_alloc::start_following_budget();
+            keep(&mut memo, key.clone(), Ok([0; 32]), &mut budget).unwrap();
+            keep(&mut memo, key, Ok([1; 32]), &mut budget).unwrap();
+            keep(&mut reach, (Va(at), 1u32), Vec::<Va>::new(), &mut budget).unwrap();
+            reached.add(Va(at), &mut next, &mut budget).unwrap();
+            reached.add(Va(at), &mut next, &mut budget).unwrap();
+            let report = test_alloc::stop();
+            assert!(report.worst_excess <= 0, "{at} {report:?}");
+        }
+        assert_eq!(memo.len(), TESTED_ENTRIES);
+        assert!(
+            memo.values()
+                .all(|&outcome: &Outcome| outcome == Ok([1; 32]))
+        );
+        assert_eq!(reached.found.len(), TESTED_ENTRIES);
+        assert_eq!(next, reached.found);
+
+        for size in [0, 1, 3, 4, 7, 8, 14, 15, 1_000, entries] {
+            let mut callees: Vec<Va> = (0..2 * size).map(|at| Va(at * 7 % size.max(1))).collect();
+            let mut budget = Budget::default();
+            test_alloc::start_following_budget();
+            keep_first(&mut callees, &mut budget).unwrap();
+            let report = test_alloc::stop();
+            assert!(report.worst_excess <= 0, "{size} {report:?}");
+            assert_eq!(budget.used().work, 2 * size);
+            let mut seen = HashSet::new();
+            assert!(callees.iter().all(|&callee| seen.insert(callee)));
+            assert_eq!(callees.first(), (size > 0).then_some(&Va(0)));
         }
     }
 

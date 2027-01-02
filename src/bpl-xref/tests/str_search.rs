@@ -95,3 +95,24 @@ fn a_match_inside_a_string_table_is_the_resourcestring_only() {
     );
     assert!(!raw("Q", 0x1302));
 }
+
+/// `str` searches the file in slices of 64 KiB, and a text that starts in one
+/// and ends in the next is found like any other.
+#[test]
+fn a_text_across_two_slices_of_the_search_is_found() {
+    const SLICE: usize = 1 << 16;
+    let needle = "needle";
+    // From the text that ends where the second slice starts to the one that
+    // starts there.
+    for before in 0..=needle.len() {
+        let mut data = image(SLICE + 0x400);
+        let offset = SLICE - before;
+        data[offset..offset + needle.len()].copy_from_slice(needle.as_bytes());
+        let rva = RVA + (offset - RAW) as u32;
+        let out = run(&data, needle).0;
+        assert!(
+            out.contains(&format!("(cp1252) at 0x{:08x}\n", va(rva))),
+            "{before} bytes before the slice: {out}"
+        );
+    }
+}
