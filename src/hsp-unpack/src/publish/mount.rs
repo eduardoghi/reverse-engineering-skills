@@ -164,6 +164,12 @@ pub fn check_is_told(mount: Option<&Mount>, file: impl AsFd) -> io::Result<()> {
         return Ok(());
     }
     let place = match mount {
+        // The type alone is accepted.
+        Some(mount)
+            if mount.options == "noowners" && SHOWN_ON_MAC.contains(&mount.kind.as_str()) =>
+        {
+            "as on a mount with noowners".to_owned()
+        }
         Some(mount) => format!("as on a mount of the type {}", mount.kind.escape_debug()),
         None => "since the system doesn't tell what is mounted there".to_owned(),
     };
@@ -341,6 +347,22 @@ mod tests {
             }
         }
         assert_eq!(Mount::of_mac(Err(Errno::IO)), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refusal_names_noowners_only_where_the_type_is_accepted_without_it() {
+        let file = std::fs::File::open("/proc/self/status").unwrap();
+        for (kind, place) in [
+            ("apfs", "as on a mount with noowners, so"),
+            ("hfs", "as on a mount with noowners, so"),
+            ("smbfs", "as on a mount of the type smbfs, so"),
+            ("msdos_x", "as on a mount of the type msdos_x, so"),
+        ] {
+            let found = mount(kind, "noowners");
+            let message = check_is_told(Some(&found), &file).unwrap_err().to_string();
+            assert!(message.contains(place), "{message}");
+        }
     }
 
     #[test]
