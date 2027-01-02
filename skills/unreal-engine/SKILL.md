@@ -167,15 +167,24 @@ until `None`. Games may wrap them in their own header and compress them in Unrea
 block) with zlib or Oodle. `ue-save` reads both:
 
 ```sh
-ue-save props slot1.sav --oodle "$OODLE"              # header and top-level properties
-ue-save props slot1.sav --oodle "$OODLE" --depth 2    # fields of structs and struct arrays
-ue-save unpack slot1.sav slot1.gvas --oodle "$OODLE"  # the plain GVAS, for a hex editor
+ue-save props slot1.sav                               # header and top-level properties
+ue-save props slot1.sav --depth 2                     # fields of structs and struct arrays
+ue-save unpack slot1.sav slot1.gvas                   # the plain GVAS, for a hex editor
+ue-save props slot1.sav --oodle "$OODLE"              # when it says the blocks are compressed with Oodle
 ```
 
 `props` decodes numbers, booleans, texts, names, enums and the structs that Unreal writes as raw
 bytes, and counts the items of arrays. Object and soft object references, texts (`TextProperty`),
 maps, sets and delegates show only their type and size. Their values are in the save, so read their
 bytes in the output of `unpack` when one matters.
+
+`ue-save` is a compiled program on Linux and Windows on x86-64, and where there is no executable a version in
+Python runs. `ue-save --version` tells which one it is. A copy where nothing was built, or a system without
+an executable, says on stderr that Python runs only in its first call, which can have been in another
+session. A release whose executable is missing says it in every call, and with `UE_SAVE_BACKEND=python` no
+call says it. If it doesn't start, as on Alpine or on a Linux with a glibc older than 2.28, set that variable.
+A call with `--oodle` always runs the Python version, which is slower and needs Python 3, on Windows as
+`python.exe` or pyenv-win, so leave the option out for a save that doesn't need it.
 
 `OODLE` is the path of the library the exporter downloaded. Don't use one that came with the save, since
 its code runs. `ue-save` reads the custom version block from save
@@ -194,7 +203,9 @@ a list of fields that breaks after one of them. `(not a tagged property list: ..
 doesn't start as a list of fields, such as a `GameplayTagContainer`, and leaves the status at 0. A
 compressed save cut in the middle of a chunk is an error.
 One cut right between two chunks looks complete, since the format doesn't store the total.
-Property tags of UE 5.4 and newer use a different layout and are refused.
+Property tags of UE 5.4 and newer use a different layout, which the compiled program reads
+and the Python version refuses, so `props --oodle` refuses them too. For such a save with Oodle blocks, run
+`unpack` with `--oodle`, then `props` on the `.gvas` without it, where the compiled program runs.
 
 Work on copies. Before putting a save from elsewhere in the game's folder, back up the folder and
 turn off Steam Cloud for the game, or the swapped save can be uploaded over the real one.
