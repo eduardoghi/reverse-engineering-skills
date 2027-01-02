@@ -714,6 +714,7 @@ names the file in its message:
 - `.hsp-unpack-PID-N.part` is a new file that may be cut. Remove it and extract again. On Windows it has
   the owner and the ACL that the old file had when the writing began, so it can be open to someone who lost
   access after that.
+- `.hsp-unpack-PID-N.audit`, only on Windows, is the empty file that asks about audit entries. Remove it.
 
 Nothing is flushed to the disk, so a loss of power can also lose what was just written. macOS, OneDrive and
 folders of another machine weren't tested, and neither was an extraction killed at the very instant of a
