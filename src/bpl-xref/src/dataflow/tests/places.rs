@@ -858,6 +858,45 @@ fn a_record_without_a_place_is_near_what_goes_anywhere() {
     assert!(!of("OPEN"));
 }
 
+/// A write of 8 or 16 bits of a register leaves no known place in it.
+#[test]
+fn a_part_of_an_address_takes_its_place_away() {
+    // lea ecx, [ebp-24], which is of a local, before each
+    let of = |writes: &str| {
+        let of = |start: &str| while_linked(&format!("{start} 8d4de8 {writes} {BY_ECX}")).0;
+        assert_eq!(of("90"), of("lost"), "{writes}");
+        of("90")
+    };
+    for whole in ["90", "50 59", "50 6658"] {
+        assert!(!of(whole), "{whole}");
+    }
+    for part in [
+        // push eax; pop cx, and push ax; pop cx
+        "50 6659",
+        "6650 6659",
+        // mov cx, ax; mov cl, al; mov ch, al; mov cx, [eax] and lea cx, [eax]
+        "6689c1",
+        "88c1",
+        "88c5",
+        "668b08",
+        "668d08",
+        // xchg cx, ax; xchg cx, [eax]; xadd cx, ax and cmpxchg cx, ax
+        "6687c1",
+        "668708",
+        "660fc1c1",
+        "660fb1c1",
+        // sub cx, 84; inc cl; shl cx, 1; setz cl; cmovz cx, ax and movzx cx, al
+        "6683e954",
+        "fec1",
+        "66d1e1",
+        "0f94c1",
+        "660f44c8",
+        "660fb6c8",
+    ] {
+        assert!(of(part), "{part}");
+    }
+}
+
 /// A record that is opened or closed after a callee that loses ESP leaves the one outside linked, and
 /// only that one.
 #[test]

@@ -1333,10 +1333,14 @@ impl Pass<'_> {
             Op::Pop { dst, store, delta } => {
                 way = by(delta).filter(|_| dst.is_none_or(|dst| dst.reg != ESP));
                 let old = of(ESP);
+                let part = dst.map(|dst| of(dst.reg).in_part(dst.part));
                 let held = self.load(now, state, Mem::stack(0, 4), site, pay)?;
                 out.regs[usize::from(ESP)] = old.moved(by(delta));
-                if let Some(dst) = dst.filter(|dst| dst.part == Part::Full) {
-                    out.regs[usize::from(dst.reg)] = held;
+                if let Some((dst, part)) = dst.zip(part) {
+                    out.regs[usize::from(dst.reg)] = match dst.part {
+                        Part::Full => held,
+                        _ => part,
+                    };
                 }
                 if store.is_some() {
                     let mut to = None;
@@ -1424,7 +1428,7 @@ impl Pass<'_> {
                             low: 0,
                             high: i32::MAX,
                         })))
-                    } else if conditional & bit != 0 {
+                    } else if conditional & !partial & bit != 0 {
                         old
                     } else if (partial | reads) & bit != 0 {
                         old.moved(None)
