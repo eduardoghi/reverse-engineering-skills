@@ -217,7 +217,7 @@ fn main() {
             let scope = if exact { "exact" } else { "any" };
             let stack = match effect.fields.stack.value {
                 StackDelta::CalleePops(_) => source(effect.fields.stack.source),
-                StackDelta::Unknown => "unknown",
+                StackDelta::Unknown | StackDelta::LinksFrame => "unknown",
             };
             for scope in ["all", scope] {
                 if scope == "any" {

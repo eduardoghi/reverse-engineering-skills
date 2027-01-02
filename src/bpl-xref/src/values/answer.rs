@@ -4,6 +4,7 @@ use crate::Va;
 use crate::claim::Weakness;
 use crate::dataflow::{self, DegradeCause, ESP, Gpr, HypothesisSet, Kind, OriginKind};
 use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
 
 /// A value at a point.
 #[non_exhaustive]
@@ -342,11 +343,13 @@ pub enum NotAnalyzed {
 }
 
 /// The answer to one query. The value is read only through
-/// [`ValueAnswer::assert`] and [`ValueAnswer::hint`].
+/// [`ValueAnswer::assert`], [`ValueAnswer::assert_under`] and
+/// [`ValueAnswer::hint`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ValueAnswer {
     value: Option<Value>,
     evidence: Evidence,
+    program: ProgramSet,
 }
 
 impl ValueAnswer {
@@ -360,7 +363,13 @@ impl ValueAnswer {
         Self {
             value: Some(value),
             evidence: Evidence::Proven { hypotheses, reach },
+            program: ProgramSet::EMPTY,
         }
+    }
+
+    /// The answer, when all of it, its evidence included, supposes `program`.
+    pub(crate) fn supposing(self, program: ProgramSet) -> Self {
+        Self { program, ..self }
     }
 
     /// An answer without a value.
@@ -369,6 +378,7 @@ impl ValueAnswer {
         Self {
             value: None,
             evidence,
+            program: ProgramSet::EMPTY,
         }
     }
 
@@ -376,20 +386,33 @@ impl ValueAnswer {
         self.evidence
     }
 
-    /// The value, only when it is `Proven`. This is what a consumer may
-    /// state.
+    /// What the value and its evidence suppose about the program.
+    pub fn program(&self) -> ProgramSet {
+        self.program
+    }
+
+    /// The value, only when it is `Proven` and supposes nothing about the
+    /// program. This is what a consumer may state.
     pub fn assert(&self) -> Option<&Value> {
+        self.assert_under(ProgramSet::EMPTY)
+    }
+
+    /// The value, only when it is `Proven` and supposes nothing besides
+    /// `program`. A consumer that accepts a supposition says it with what it
+    /// states.
+    pub fn assert_under(&self, program: ProgramSet) -> Option<&Value> {
         match self.evidence {
-            Evidence::Proven { .. } => self.value.as_ref(),
+            Evidence::Proven { .. } if self.program.is_subset(program) => self.value.as_ref(),
             _ => None,
         }
     }
 
-    /// Any value the answer has, with its evidence, for a consumer that
-    /// reports a guess as one. A degraded flow carries no value yet, so only
-    /// a `Proven` answer has one.
-    pub fn hint(&self) -> Option<(&Value, Evidence)> {
-        self.value.as_ref().map(|value| (value, self.evidence))
+    /// Any value the answer has, with its evidence and what both suppose
+    /// about the program, for a consumer that reports a guess as one. A
+    /// degraded flow carries no value yet, so only a `Proven` answer has one.
+    pub fn hint(&self) -> Option<(&Value, Evidence, ProgramSet)> {
+        let value = self.value.as_ref()?;
+        Some((value, self.evidence, self.program))
     }
 
     /// The weakness of the flow, for a degraded answer of a weak flow.

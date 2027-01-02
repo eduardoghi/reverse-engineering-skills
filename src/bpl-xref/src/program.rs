@@ -35,14 +35,33 @@ pub enum Supposition {
     /// The `NewInstance` that a class overrides gives an object of that very
     /// class, as those of the RTL do.
     PlainNewInstance,
+    /// The exception frame that a class constructor unlinks at its end is the
+    /// one that `ClassCreate` linked at its start, so every handler of the
+    /// constructor is one that its code shows. That is as sure as in a
+    /// function whose flow has no orphan, and no more, since a flow does not
+    /// see every frame ([`crate::cfg::Flow::exhaustive`]). The flow shows
+    /// where both halves are, and each of these is taken for granted. The
+    /// routine imported under the name of `ClassCreate` is that of the RTL,
+    /// since the handler of its frame is in the other module. Another one
+    /// could give the frame a handler that is in the function. The function
+    /// gives back the chain of frames that it received, and no routine that it
+    /// calls unlinks a frame of its own. Without that a frame that a called
+    /// routine linked could be the one unlinked here, with a handler that the
+    /// flow does not show. And the constructor unlinks a frame only when
+    /// `ClassCreate` ran. The flow shows that a test decides it and not what
+    /// the test compares, so a function that has another frame linked for it
+    /// when it allocates no object, and unlinks either at the same place,
+    /// would have such a handler too.
+    ConstructorFrame,
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 4] = [
+    pub const ALL: [Supposition; 5] = [
         Supposition::GivenModules,
         Supposition::Declared,
         Supposition::PublishedField,
         Supposition::PlainNewInstance,
+        Supposition::ConstructorFrame,
     ];
 
     const fn bit(self) -> u16 {
@@ -55,6 +74,7 @@ impl Supposition {
             Supposition::Declared => "declared-types",
             Supposition::PublishedField => "published-field",
             Supposition::PlainNewInstance => "plain-new-instance",
+            Supposition::ConstructorFrame => "constructor-frame",
         }
     }
 }
@@ -158,6 +178,9 @@ mod tests {
         }
         assert!(given.is_subset(both) && !both.is_subset(given));
         assert_eq!(ProgramSet::EMPTY.iter().count(), 0);
+        let all = Supposition::ALL.map(ProgramSet::of);
+        let all = all.into_iter().fold(both, ProgramSet::union);
+        assert_eq!(all.iter().collect::<Vec<_>>(), Supposition::ALL);
         assert_eq!(format!("{given:?}"), "{GivenModules}");
         assert_eq!(Supposition::GivenModules.as_str(), "given-modules");
     }

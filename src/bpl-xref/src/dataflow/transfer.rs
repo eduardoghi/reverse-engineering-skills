@@ -939,6 +939,12 @@ fn shift(
 /// A callee that works in the frame of its caller
 /// (`CallSummary::caller_frame`) receives the frame address in EBP, against
 /// the convention, so it counts as one that receives it in an argument.
+///
+/// A callee that leaves an exception frame in the stack of its caller
+/// (`StackDelta::LinksFrame`) removes an unknown amount and keeps the address
+/// of that frame, whatever it receives. So the escape turns on and every
+/// position becomes unknown, while the registers follow what it receives, as
+/// after any other callee.
 pub(crate) fn call(
     state: &mut State,
     summary: &CallSummary,
@@ -957,8 +963,8 @@ pub(crate) fn call(
     // pointer.
     let end = offset.map(|at| match summary.stack {
         StackDelta::CalleePops(bytes) => at.saturating_add(i32::from(bytes)),
-        StackDelta::Unknown if at < 0 => 0,
-        StackDelta::Unknown => i32::MAX,
+        StackDelta::Unknown | StackDelta::LinksFrame if at < 0 => 0,
+        StackDelta::Unknown | StackDelta::LinksFrame => i32::MAX,
     });
     // What the callee receives, and the hypotheses that say it holds no
     // frame address.
@@ -982,7 +988,7 @@ pub(crate) fn call(
     // dwords that no position covers.
     let count = match summary.stack {
         StackDelta::CalleePops(_) => summary.stack_hypotheses,
-        StackDelta::Unknown => HypothesisSet::EMPTY,
+        StackDelta::Unknown | StackDelta::LinksFrame => HypothesisSet::EMPTY,
     };
     let mut received = state.memory.union(esp.hypotheses()).union(count);
     for reg in [EAX, ECX, EDX] {
@@ -1038,7 +1044,7 @@ pub(crate) fn call(
             domain::add(esp.kind(), Kind::Const(u32::from(bytes))),
             esp.hypotheses().union(summary.stack_hypotheses),
         ),
-        StackDelta::Unknown => Value::top_f(HypothesisSet::EMPTY),
+        StackDelta::Unknown | StackDelta::LinksFrame => Value::top_f(HypothesisSet::EMPTY),
     };
     let reaches_args = match end {
         Some(end) => end > 0,
@@ -1046,7 +1052,7 @@ pub(crate) fn call(
     };
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
     let alias = stack.with(Hypothesis::NoAlias);
-    if given {
+    if given || summary.stack == StackDelta::LinksFrame {
         state.forget_paid(keys, stack, alias, &mut cx.pay)?;
         state.escaped = true;
         state.memory = state.memory.union(abi);

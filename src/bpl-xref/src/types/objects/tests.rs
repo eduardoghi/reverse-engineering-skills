@@ -2094,7 +2094,6 @@ fn a_definition_has_the_type_of_what_it_leaves() {
         for at in 1..=4 {
             let objects = reader.objects.read(0, &trace, budget).unwrap();
             let left = objects.left(&trace, site(at, EAX), budget).unwrap();
-            let left = left.copied();
             found.push(left.map(|left| reader.show(&left)));
         }
         assert_eq!(
@@ -2106,6 +2105,111 @@ fn a_definition_has_the_type_of_what_it_leaves() {
                 None
             ]
         );
+    });
+}
+
+/// Every type of a list supposes what the analysis of its flow does, the one of a definition too.
+/// That no value enters a loop is said without a type, so a constructor keeps the doubt of its flow
+/// there, as in a point that the list refuses.
+#[test]
+fn a_type_inside_a_constructor_supposes_its_frame() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    let create = app.method();
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    let orphan = DegradeCause::FrameOrphans;
+    with_reader(&[app.build()], |mut reader| {
+        let [first, second] = new(2, create, made.one.cell);
+        let origins = [
+            first,
+            second,
+            (3, load(from(&[2]), 8)),
+            (4, load(from(&[4]), 8)),
+            (5, Origin::Unfollowed(Unfollowed::Calculated)),
+        ];
+        let budget = &mut Budget::default();
+        let mut shown = |program| {
+            let reads = [2, 3, 4, 5].map(|at| AskedValue {
+                program,
+                ..asked(from(&[at]))
+            });
+            let all = list(FUNCTION, &[], &origins).origins().to_vec();
+            let trace = Trace::new(Va(FUNCTION.into()), reads.to_vec(), all, budget).unwrap();
+            let answers = reader.answers(&trace);
+            let objects = reader.objects.read(0, &trace, budget).unwrap();
+            let left = [1, 2, 3, 4, 5].map(|at| objects.left(&trace, site(at, EAX), budget));
+            let left = left.map(|left| left.unwrap().map(|left| reader.show(&left)));
+            let answers = answers.iter().map(|answer| reader.show(answer));
+            let answers: Vec<_> = answers.collect();
+            // The point that the list refuses, and the others as before.
+            let refused = reader.answers(&trace.refusing(0, Refusal::Degraded(orphan)));
+            assert_eq!(refused[0].evidence(), TypeEvidence::Degraded(orphan));
+            let others = refused[1..].iter().map(|answer| reader.show(answer));
+            assert!(others.eq(answers[1..].iter().cloned()));
+            (answers, left)
+        };
+        let (plain, left) = shown(ProgramSet::EMPTY);
+        let two = "TTwo | nil +declared-types +published-field";
+        let made = "=TOne +declared-types";
+        assert_eq!(plain, [made, two, "NoValue", "Calculated"]);
+        let frame = "+constructor-frame";
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(left[1..3], [some(made), some(two)]);
+        let supposing = |text: &Option<String>| text.as_ref().map(|text| format!("{text} {frame}"));
+        let (inside, behind) = shown(ProgramSet::of(Supposition::ConstructorFrame));
+        assert_eq!(behind, left.each_ref().map(supposing));
+        assert_eq!(
+            inside[..2],
+            [made, two].map(|text| format!("{text} {frame}"))
+        );
+        assert_eq!(
+            inside[2..],
+            [format!("Degraded({orphan:?})"), plain[3].clone()]
+        );
+    });
+}
+
+/// Each side of a conflict supposes what the analysis of the flow does, as a type does.
+#[test]
+fn a_conflict_inside_a_constructor_supposes_its_frame() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    let fields = app.fields(&[(8, "Again", made.other.cell)]);
+    let below = app.class(ClassParts {
+        name: b"TBelow",
+        parent: made.one.cell,
+        fields,
+        ..ClassParts::default()
+    });
+    let run = app.method();
+    app.export("@Unit@TBelow@", below.vmt);
+    app.export("@Unit@TBelow@Run$qqrv", run);
+    with_reader(&[app.build()], |mut reader| {
+        let field = [(1, load(entry(EAX), 8))];
+        for program in [
+            ProgramSet::EMPTY,
+            ProgramSet::of(Supposition::ConstructorFrame),
+        ] {
+            let read = AskedValue {
+                program,
+                ..asked(from(&[1]))
+            };
+            let all = list(run, &[], &field).origins().to_vec();
+            let budget = &mut Budget::default();
+            let trace = Trace::new(Va(run.into()), vec![read], all, budget).unwrap();
+            let TypeEvidence::Conflict { first, second } = reader.answers(&trace)[0].evidence()
+            else {
+                panic!()
+            };
+            let own = ProgramSet::of(Supposition::Declared);
+            let own = own.union(ProgramSet::of(Supposition::PublishedField));
+            for side in [first, second] {
+                let ConflictSide::Typed { basis, .. } = side else {
+                    panic!("{side:?}")
+                };
+                assert_eq!(basis, Basis::on(own.union(program)));
+            }
+        }
     });
 }
 

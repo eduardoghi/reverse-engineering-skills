@@ -1778,6 +1778,91 @@ fn a_call_in_an_unexplained_flow_says_what_the_flow_lacks() {
     }
 }
 
+/// Adds a function with the form of a class constructor and `inner` between its halves. The
+/// routine that links its exception frame is an import.
+fn constructor(app: &mut App, inner: &[Code<'_>]) -> (u32, u32) {
+    let package = &mut app.package;
+    let slot = package.import("rtl.bpl", "@System@@ClassCreate$qqrv");
+    let create = package.put(&[0xff, 0x25]);
+    package.pointer(slot);
+    let after = package.method();
+    let start = [
+        // push ebx; push esi; test dl, dl; je over the call; add esp, -10h
+        Bytes(&[0x53, 0x56, 0x84, 0xd2, 0x74, 8, 0x83, 0xc4, 0xf0]),
+        Call(create),
+        // mov bl, dl; mov esi, eax
+        Bytes(&[0x8a, 0xda, 0x8b, 0xf0]),
+    ];
+    let end = [
+        // test bl, bl; je over the next four; mov eax, esi
+        Bytes(&[0x84, 0xdb, 0x74, 17, 0x8b, 0xc6]),
+        Call(after),
+        // pop dword fs:[0]; add esp, 0Ch; mov eax, esi; pop esi; pop ebx; ret
+        Bytes(&[0x64, 0x8f, 5, 0, 0, 0, 0, 0x83, 0xc4, 0x0c]),
+        Bytes(&[0x8b, 0xc6, 0x5e, 0x5b, 0xc3]),
+    ];
+    app.function(&[&start, inner, &end].concat())
+}
+
+/// What is said of a register inside a class constructor assumes that its end unlinks the frame
+/// that the RTL linked, so no answer there is proven. Refusing it leaves what the flow alone says.
+#[test]
+fn an_answer_inside_a_constructor_assumes_its_frame() {
+    let mut app = App::new();
+    let known = [Address(0xba, app.leaf.vmt), BY_EDX];
+    // mov eax, esi
+    let object = [Bytes(&[0x8b, 0xc6]), TABLE, BY_EDX];
+    let of_leaf = vec![app.row(2, app.leaf)];
+    let any = both(&app);
+    let asked = [
+        (constructor(&mut app, &known), "conditional", of_leaf),
+        (constructor(&mut app, &object), "candidate", any),
+    ];
+    let file = app.package.build();
+    let others: Vec<_> = Assumptions::ALL
+        .names()
+        .filter(|&name| name != "constructor-frame")
+        .collect();
+    for ((start, site), level, rows) in asked {
+        let seen = one(&[&file], site, &VcallOptions::default());
+        assert_eq!((seen.level, &seen.rows), (level, &rows));
+        assert_eq!(seen.assumed, ["constructor-frame"]);
+        assert_eq!(seen.function, Some(Va(start.into())));
+        assert_eq!(one(&[&file], site, &refusing(&others)), seen);
+        let refused = refusing(&["constructor-frame"]);
+        let without = one(&[&file], site, &refused);
+        assert_eq!((without.level, without.form), ("unknown", "unknown"));
+        assert_eq!(without.missing, ["exact-flow"]);
+        assert!(without.assumed.is_empty() && without.rows.is_empty());
+        let assumed = [
+            (false, "assumes constructor-frame"),
+            (true, "\"assumptions\": [\"constructor-frame\"]"),
+        ];
+        for (json, line) in assumed {
+            let text = written(&file, &[site], json);
+            assert!(text.contains(line), "{line} in {text}");
+        }
+    }
+}
+
+/// An answer that says nothing of the register assumes nothing, inside a class constructor too.
+#[test]
+fn an_answer_without_the_register_does_not_assume_the_frame_of_a_constructor() {
+    let mut app = App::new();
+    let inner = [UNKNOWN_CALL, Address(0xba, app.leaf.vmt), BY_EDX];
+    let (_, site) = constructor(&mut app, &inner);
+    let file = app.package.build();
+    let seen = one(&[&file], site, &VcallOptions::default());
+    assert!(seen.reach);
+    assert_eq!(seen.assumed, ["constructor-frame"]);
+    let refused = one(&[&file], site, &refusing(&["returns"]));
+    assert_eq!(
+        (refused.level, refused.missing),
+        ("unknown", vec!["returns"])
+    );
+    assert!(refused.assumed.is_empty(), "{:?}", refused.assumed);
+}
+
 /// The register of such a call may hold the table of an interface too, which
 /// the list does not have.
 #[test]

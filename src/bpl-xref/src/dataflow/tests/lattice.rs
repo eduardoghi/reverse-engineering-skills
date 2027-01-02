@@ -571,6 +571,7 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         (StackDelta::CalleePops(0), true),
         (StackDelta::CalleePops(4), false),
         (StackDelta::Unknown, false),
+        (StackDelta::LinksFrame, false),
     ] {
         let summaries = [callee(stack)];
         let mut out = state(&[(ESP, Value::entry(ESP, -8))]);

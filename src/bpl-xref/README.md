@@ -741,6 +741,10 @@ who calls the function.
   is large enough to reach memory in use.
 - An exact class has no field past the size of its objects, and two published fields with different
   classes at one offset contradict each other. Both are conflicts, and none is chosen.
+- Inside a class constructor every type supposes `constructor-frame` besides its own suppositions
+  (Local dataflow), and so does each side of a conflict. The object that the constructor makes has no
+  type, since one of the two ways to it is the result of `@ClassCreate`, a call that these rules say
+  nothing of.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
@@ -791,8 +795,9 @@ EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the s
 and may not return.
 
 - The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact depends
-  on another routine. Its normal `ret N` give the bytes removed when they agree and the body has
-  no tail and no other exit, such as a far return. The `ret` of a finally body goes to the
+  on another routine. The flow of a class constructor is not exact, so its callers take nothing
+  from its body. The normal `ret N` of a body give the bytes removed when they agree and the body
+  has no tail and no other exit, such as a far return. The `ret` of a finally body goes to the
   pushed continuation and is left out. That count rests on where those `ret` find ESP
   (`abi::ReturnStack`), which the dataflow of the body shows. It carries nothing when ESP is
   back where the call left it, `AbiBodyUnderAbi` when that needs the convention for the calls of
@@ -1525,8 +1530,9 @@ Nothing in the map tells about these, unless the flow also has one of the above:
 - code whose address the flow holds and does not explore, as with a `push` of it
   followed by `ret`, `retf` or `iretd`;
 - the handler of a frame that is linked without a write through `fs`, that is
-  linked inside a recognized frame, where the write looks like its unlinking, or
-  that a called routine opens and the flow does not unlink;
+  linked inside a recognized frame, where the write looks like its unlinking,
+  whose handler is replaced after it is linked, or that a called routine opens
+  and the flow does not unlink outside of the recognized frames;
 - the code after a call to a routine that is taken as one that does not return,
   and does;
 - the code after a fault that the handler of another function resumes.
@@ -1794,14 +1800,28 @@ recognized frame, and a call to `TryFinallyExit` outside every recognized
 finally frame count as frame orphans. An entry whose paths never leave such a
 region normally, because they all raise or exit through `TryFinallyExit`, shows
 no transition and is not told apart. A frame opened by a called routine counts
-as one the flow does not hold, so a Delphi constructor that unlinks the frame of
-`ClassCreate` with `pop fs:[0]` is never exhaustive. A finally body with no
+as one the flow does not hold where the function unlinks it outside of the
+recognized frames, so a Delphi constructor that unlinks the frame of
+`ClassCreate` with `pop fs:[0]` is never exhaustive. Only the dataflow explains
+that orphan (Local dataflow). A finally body with no
 `ret` or `pop r; jmp r` right before its stub leaves the continuation unknown
 (`FinallyContinuation`), which is not the unreached continuation of a body that
 always raises. An exhaustive flow therefore says nothing about other functions.
 It does not prove that an absent address is data, that no other function holds
 it, that every function of the image was recovered, or that exceptional
 execution is fully described.
+
+The flow does not show the handler of every frame. It may be exhaustive without
+one, and then what the dataflow says of the function may be false for an
+execution that comes back from that handler. The frames are these:
+
+- a frame that is linked without a write through `fs`;
+- one that is linked inside a recognized frame, where the write looks like its
+  unlinking;
+- one whose handler is replaced after it is linked;
+- one that a called routine opens, unless the function unlinks it outside of the
+  recognized frames. In the code of the Microsoft compiler another called routine
+  unlinks it.
 
 `FlowOptions::LOCATE` is the profile of the location queries, shared so they
 reuse the same cached flows. It has the default limits and recovers exception
@@ -2245,8 +2265,12 @@ interface of the files, so such a call has candidates and no target.
   its list has only VMTs, and `open` says `interface-tables` because the value may be the table of
   an interface.
 - When the flow of the function does not state what the registers hold, the answer is
-  `unknown` and a step says why. That is so inside a class constructor, where `@ClassCreate`
-  links an exception frame that the flow of the constructor does not have.
+  `unknown` and a step says why.
+- Inside a class constructor every answer that says something of the register assumes
+  `constructor-frame`, that the exception frame unlinked at the end is the one that
+  `@ClassCreate` linked at the start, so every handler of the constructor is one that its code
+  shows (Local dataflow). When it is refused, or when the constructor does not have both in the
+  form that the compilers give them, the answer is that of a flow that states nothing.
 - The tables and the code are read as the files have them, so a program that writes over its
   own, even in the function of the call, is not followed.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
@@ -2260,7 +2284,8 @@ interface of the files, so such a call has candidates and no target.
   refuses every one. What rests on it goes away and `missing` names it, so refusing only
   lowers an answer. `given-modules` is the one about the files, that a module given with `--with`
   is the one that will be loaded. `declared-types`, `published-field` and `plain-new-instance` are
-  about the class of an object (Types of values).
+  about the class of an object (Types of values). `constructor-frame` is about the flow of a class
+  constructor, so without it `missing` has `exact-flow`.
 - An answer is about the executions that enter at the start of the function that it names and
   reach the call. When every path to it has a call before that may not return, the answer says so
   there (`returns`). When another function may have the call too, the text says `reached from
@@ -2504,7 +2529,15 @@ frames and jump tables, without frame orphans or traps, and whose final
 states agree on the stack pointer; a weak flow is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
 rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,
-and does not list it. The work is charged to the
+and does not list it. One orphan does not stop the
+analysis that the value queries run, the `pop fs:[0]` of a class constructor
+that unlinks the frame of `ClassCreate`. The call that links it and the `pop`
+are found in the form that the compilers give them (`abi/constructor.rs`), and
+the solution then supposes that both are of one frame (`Solution::program`,
+`Supposition::ConstructorFrame`), which makes the function as sure as one whose
+flow has no orphan. That call leaves ESP and
+every position unknown and turns the escape on, since the chain of frames has
+the address of the frame. The work is charged to the
 session before it runs and is bounded per analysis of a flow, both phases together, by
 `72 * instructions + 4096` units (64 per instruction until the 4B-2, which charged the
 searches, copies and rebuilds of the positions, proportional to their number, and
@@ -2544,9 +2577,11 @@ instruction of a function, or after a call (`values::ValueQuery`). The
 location is a register, a part of one (`AL`, `AH`, `AX`), the dword at an
 offset from the entry stack pointer (`Stack`) or the dword at an offset from
 EBP (`Frame`). No command uses it yet. The answer is read only through
-`ValueAnswer::assert`, which gives the value of a `Proven` answer alone, and
-`ValueAnswer::hint`, which gives any value with its evidence. In this version
-only a `Proven` answer has a value.
+`ValueAnswer::assert`, which gives the value of a `Proven` answer that supposes
+nothing about the program, `ValueAnswer::assert_under`, which gives it to who
+accepts what it supposes, and `ValueAnswer::hint`, which gives any value with
+its evidence and what both suppose. In this version only a `Proven` answer has
+a value.
 
 - `Proven` comes from an exact flow and an exact dataflow that reached the
   point. Its value is a constant, a number that lands at an address the
@@ -2565,8 +2600,12 @@ only a `Proven` answer has a value.
   the point is reached only if a call returns. For the calls crossed it
   names every kind of evidence the value rests on, never which calls they
   are, which the answer leaves out on purpose to keep its size.
+  An answer about a class constructor supposes `constructor-frame` (Local
+  dataflow), and no other supposes anything about the program.
 - `Degraded` gives the cause of a weak flow or of a stack conflict, without a
-  value.
+  value. A constructor is `Degraded` in a session that does not accept what it
+  supposes (`Analysis::supposing`), and so is a point of one that the dataflow
+  does not reach, since that is said without a value to suppose anything of.
 - `Incomplete` gives the quota that stopped the flow, the effect of one of its
   calls, the analysis or the query, without a value.
 - `NotAnalyzed` is a start where no flow begins, a point outside the
@@ -2663,10 +2702,11 @@ handler starts with an instruction that writes the same register.
   in the answer. Who takes a type from it has to prove that from the signature or the body.
 - A register that a call keeps also keeps its definition, and the answer lists the hypothesis of
   that evidence (`AbiAssumed`, `AbiBodyUnderAbi` or `RtlMeasured`, none for a proof of the body
-  alone). `assert_under` gives the definitions only to who accepts every hypothesis listed. The
-  reach of the point (`Returns`) is listed apart. A proof by the code alone still supposes what an
-  exact flow does (`Flow::exhaustive`), and every answer is about the executions that start at the
-  entry of the function asked.
+  alone). `assert_under` gives the definitions only to who accepts every hypothesis listed and
+  what the answer supposes about the program, `constructor-frame` in a class constructor and
+  nothing elsewhere. The reach of the point (`Returns`) is listed apart. A proof by the code alone
+  still supposes what an exact flow does (`Flow::exhaustive`), and every answer is about the
+  executions that start at the entry of the function asked.
 - With a single definition the register holds what the last execution of that instruction left in
   this activation of the function, inside a loop too, so two registers with the same single
   definition at one point hold the same value there. With a few, the value is what some execution of one of them left, not always the
@@ -2693,7 +2733,8 @@ one function to the next. Each block is read once more at most, and the work, li
 read and in the list, is charged to the session and not to the ceiling of the pass.
 
 The evidence is the one of a value query. A function whose flow is weak is `Degraded`, one that
-a quota stopped is `Incomplete`, and a point that the dataflow does not reach is `NotAnalyzed`.
+a quota stopped is `Incomplete`, and a point that the dataflow does not reach is `NotAnalyzed`, or
+`Degraded` in a class constructor. A list has the same evidence for each register asked.
 The pass is apart from the dataflow and runs only for the functions of a query of definitions,
 over the flow and the call effects of the kept solution. It gives nothing back to the states, to
 the proof of a body or to the effect of a call. A function without a kept solution is analysed

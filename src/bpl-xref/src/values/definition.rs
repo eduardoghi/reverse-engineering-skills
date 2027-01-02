@@ -14,7 +14,7 @@
 use super::trace::{AskedValue, Refusal, Trace};
 use super::{
     Buffers, Location, NotAnalyzed, OPTIONS, Point, ValueQuery, ValueSession, answer_function,
-    follows, grow,
+    evidence, follows, grow, settled,
 };
 use crate::Va;
 use crate::analysis::FlowTables;
@@ -22,7 +22,8 @@ use crate::cfg::{CfgBudget, CfgError, CfgStop, FlowCache, FlowOptions, Relocatio
 use crate::dataflow::points::Located;
 use crate::dataflow::{
     Asked, Closing, DataflowResult, Defined, DefinitionBuffers, Definitions, DegradeCause, EAX,
-    GPRS, Gpr, Hypothesis, HypothesisSet, Reaching, Solution, Unobserved, Wants, most_loads,
+    FlowEvidence, GPRS, Gpr, Hypothesis, HypothesisSet, Reaching, Solution, Unobserved, Wants,
+    most_loads,
 };
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
@@ -66,7 +67,8 @@ pub enum DefEvidence {
         /// that may not return returns.
         reach: HypothesisSet,
         /// What the answer supposes about the program that will run. The registers of one flow
-        /// suppose nothing.
+        /// suppose nothing, but in a class constructor
+        /// ([`crate::program::Supposition::ConstructorFrame`]).
         program: ProgramSet,
     },
     /// The flow or its final states do not allow facts.
@@ -84,7 +86,44 @@ pub struct DefinitionAnswer {
 }
 
 impl DefinitionAnswer {
-    fn without(evidence: DefEvidence) -> Self {
+    /// What the pass found in a flow whose analysis supposes `program`.
+    fn proven(found: &Defined, program: ProgramSet) -> Self {
+        Self {
+            definitions: Some(found.definitions),
+            evidence: DefEvidence::Proven {
+                values: found.values,
+                reach: if found.needs_return {
+                    HypothesisSet::of(Hypothesis::Returns)
+                } else {
+                    HypothesisSet::EMPTY
+                },
+                program,
+            },
+        }
+    }
+
+    /// What a list has of the register asked, or why it has nothing.
+    pub(super) fn listed(&self) -> Result<AskedValue, Refusal> {
+        match self.evidence {
+            DefEvidence::Proven {
+                values,
+                reach,
+                program,
+            } => Ok(AskedValue {
+                read: Reaching {
+                    from: self.definitions.unwrap_or(Definitions::Unknown),
+                    values,
+                },
+                reach,
+                program,
+            }),
+            DefEvidence::Degraded(cause) => Err(Refusal::Degraded(cause)),
+            DefEvidence::Incomplete(cause) => Err(Refusal::Incomplete(cause)),
+            DefEvidence::NotAnalyzed(cause) => Err(Refusal::NotAnalyzed(cause)),
+        }
+    }
+
+    pub(super) fn without(evidence: DefEvidence) -> Self {
         Self {
             definitions: None,
             evidence,
@@ -126,23 +165,6 @@ pub struct Load {
     pub answer: DefinitionAnswer,
 }
 
-impl From<&Defined> for DefinitionAnswer {
-    fn from(found: &Defined) -> Self {
-        Self {
-            definitions: Some(found.definitions),
-            evidence: DefEvidence::Proven {
-                values: found.values,
-                reach: if found.needs_return {
-                    HypothesisSet::of(Hypothesis::Returns)
-                } else {
-                    HypothesisSet::EMPTY
-                },
-                program: ProgramSet::EMPTY,
-            },
-        }
-    }
-}
-
 /// The answer to `query` without definitions, unless its register alone settles it.
 fn without(query: &DefinitionQuery, evidence: DefEvidence) -> DefinitionAnswer {
     if usize::from(query.reg) < GPRS {
@@ -181,8 +203,8 @@ pub(crate) fn answer_definitions(
         Ok(()) => match define(
             session, tables, cache, cfg, queries, points, &mut loads, None,
         )? {
-            Ok(()) => {
-                form(queries, points, out)?;
+            Ok(program) => {
+                form(queries, points, program, out)?;
                 return Ok(None);
             }
             Err(evidence) => {
@@ -247,33 +269,20 @@ pub(crate) fn trace_function(
         session, tables, cache, cfg, queries, points, &mut None, closing,
     );
     cfg.return_relocations(relocations);
-    if let Err(evidence) = run? {
-        session.definitions.refused += 1;
-        return refused(evidence);
-    }
+    let program = match run? {
+        Ok(program) => program,
+        Err(evidence) => {
+            session.definitions.refused += 1;
+            return refused(evidence);
+        }
+    };
     let answers = &mut buffers.answers;
     answers.clear();
     let budget = cfg.parent_mut();
     let mut run = grow(budget, answers, queries.len());
     if run.is_ok() {
-        form(queries, points, answers)?;
-        let asked = answers.iter().map(|answer| match answer.evidence {
-            DefEvidence::Proven {
-                values,
-                reach,
-                program,
-            } => Ok(AskedValue {
-                read: Reaching {
-                    from: answer.definitions.unwrap_or(Definitions::Unknown),
-                    values,
-                },
-                reach,
-                program,
-            }),
-            DefEvidence::NotAnalyzed(cause) => Err(cause),
-            // A function with a proof refuses its points only by where they are.
-            DefEvidence::Degraded(_) | DefEvidence::Incomplete(_) => Err(NotAnalyzed::Unreached),
-        });
+        form(queries, points, program, answers)?;
+        let asked = answers.iter().map(DefinitionAnswer::listed);
         let origins = &mut buffers.closing.origins;
         run = buffers.trace.refill(first.function, asked, origins, budget);
     }
@@ -307,9 +316,11 @@ fn solved(
     }
     let (image, index, imports) = (tables.image, tables.index, tables.imports);
     match cache.get_with_fact(image, index, imports, function, FlowOptions::LOCATE, cfg) {
-        Ok((_, Some(_))) => return Ok(Ok(())),
+        Ok((_, Some(solution))) if solution.program().is_subset(session.accepted) => {
+            return Ok(Ok(()));
+        }
         // The query below gives the same refusal with its evidence.
-        Ok((_, None)) | Err(CfgError::Exhausted(_) | CfgError::InvalidStart) => {}
+        Ok(_) | Err(CfgError::Exhausted(_) | CfgError::InvalidStart) => {}
         Err(error) => return Err(error),
     }
     let entry = ValueQuery {
@@ -340,7 +351,8 @@ fn solved(
     })
 }
 
-/// Runs the pass for `queries` into `points`, over a function already solved.
+/// Runs the pass for `queries` into `points`, over a function already solved, and gives what the
+/// solution supposes about the program.
 #[allow(clippy::too_many_arguments)]
 fn define(
     session: &mut ValueSession,
@@ -351,7 +363,7 @@ fn define(
     points: &mut DefinitionBuffers,
     loads: &mut Option<&mut Vec<Load>>,
     closing: Option<(&mut Closing, &RelocationIndex, &mut Wants<'_>)>,
-) -> Result<Result<(), DefEvidence>, CfgError> {
+) -> Result<Result<ProgramSet, DefEvidence>, CfgError> {
     let refused = |exhaustion| Ok(Err(DefEvidence::Incomplete(exhaustion)));
     if let Err(error) = place(cfg, queries, points) {
         return refused(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
@@ -369,10 +381,17 @@ fn define(
         Some(solution) => solution,
         None => {
             session.definitions.analysed_again += 1;
+            // The frame of a constructor is not kept with its flow. Any other evidence is that of
+            // the analysis below.
+            let frame = match evidence(session.accepted, tables, cfg, flow)? {
+                (FlowEvidence::Incomplete(exhaustion), _) => return refused(exhaustion),
+                (_, frame) => frame,
+            };
             let (result, _) = session.effects.analyse_with(
                 cfg,
                 image,
                 flow,
+                frame,
                 OPTIONS,
                 &mut Unobserved,
                 |_, _, _, _| (),
@@ -389,13 +408,14 @@ fn define(
             &again
         }
     };
+    let program = solution.program();
     let run =
         solution.definitions_at(cfg, image, flow, points, closing, &mut session.definitions)?;
     if let Err(exhaustion) = run {
         return refused(exhaustion);
     }
     let Some(loads) = loads else {
-        return Ok(Ok(()));
+        return Ok(Ok(program));
     };
     let parent = cfg.parent_mut();
     if let Err(error) = parent
@@ -409,9 +429,9 @@ fn define(
         site: load.site,
         base: load.base,
         offset: load.offset,
-        answer: (&load.found).into(),
+        answer: DefinitionAnswer::proven(&load.found, program),
     }));
-    Ok(Ok(()))
+    Ok(Ok(program))
 }
 
 /// Lists in `points` the addresses and the registers of `queries`, the buffers grown and the
@@ -452,14 +472,19 @@ fn place(
     Ok(())
 }
 
-/// The answers of `queries` from what the pass found, whose forming the pass already charged.
+/// The answers of `queries` from what the pass found, whose forming the pass already charged, in a
+/// flow whose analysis supposes `program`.
 fn form(
     queries: &[DefinitionQuery],
     points: &DefinitionBuffers,
+    program: ProgramSet,
     out: &mut Vec<DefinitionAnswer>,
 ) -> Result<(), CfgError> {
     for ((query, asked), found) in queries.iter().zip(&points.asked).zip(&points.found) {
-        let not = |cause| without(query, DefEvidence::NotAnalyzed(cause));
+        let not = |cause| match settled(cause, program) {
+            Ok(cause) => without(query, DefEvidence::NotAnalyzed(cause)),
+            Err(cause) => without(query, DefEvidence::Degraded(cause)),
+        };
         out.push(match (points.located[asked.point as usize], found) {
             (Located::Inside, _) => not(NotAnalyzed::InsideInstruction),
             (Located::Absent, _) => not(NotAnalyzed::NotInFlow),
@@ -468,7 +493,7 @@ fn form(
             {
                 (Err(cause), _) => not(cause),
                 (Ok(_), None) => not(NotAnalyzed::Unreached),
-                (Ok(_), Some(found)) => found.into(),
+                (Ok(_), Some(found)) => DefinitionAnswer::proven(found, program),
             },
         });
     }

@@ -16,6 +16,7 @@ pub use budget::{
     AccountingFault, AccountingMonitor, BuildKind, CfgBudget, CfgError, CfgLimits, CfgResource,
     CfgStats, CfgStop, FaultPool, FaultSite, FlowLease, QuotaKind, WorkKind,
 };
+pub(crate) use build::routine_at;
 pub(crate) use build::{
     RelocationIndex, RunBound, build_flow_accounted, run_bound, run_table, table_form,
 };
@@ -634,8 +635,14 @@ impl Flow {
     /// opened before it. That last one is checked only through the frame
     /// transitions the flow reaches, so a flow whose paths never leave such a
     /// region normally is not told apart. A frame opened by a called routine
-    /// counts as one the flow does not hold, so a Delphi constructor that
-    /// unlinks the frame of `ClassCreate` is never exhaustive.
+    /// counts as one the flow does not hold where the function unlinks it
+    /// outside of the recognized frames, so a Delphi constructor that unlinks
+    /// the frame of `ClassCreate` is never exhaustive. The flow does not show
+    /// the handler of a frame that is linked without a write through `fs`, of
+    /// one that is linked inside a recognized frame, where the write looks
+    /// like its unlinking, of one whose handler is replaced after it is
+    /// linked, nor of one that a called routine opens, unless the function
+    /// unlinks it outside of the recognized frames.
     pub fn exhaustive(&self) -> bool {
         let options = self.key.options;
         options.include_exceptions

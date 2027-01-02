@@ -682,7 +682,7 @@ fn the_lists_come_by_function_with_the_cause_of_each_point() {
                 let answer = analysis.definitions(&[*query]).unwrap().answers[0];
                 match (list, answer.evidence()) {
                     (Ok(list), DefEvidence::NotAnalyzed(why)) => {
-                        assert_eq!(list.asked()[at], Err(why));
+                        assert_eq!(list.asked()[at], Err(Refusal::NotAnalyzed(why)));
                     }
                     (Ok(list), _) => same(list.asked()[at].unwrap().read, &answer),
                     (Err(Refusal::Degraded(cause)), DefEvidence::Degraded(own)) => {

@@ -5,7 +5,7 @@
 use super::definition::{TraceBuffers, trace_function};
 use super::*;
 use crate::abi::read_work;
-use crate::cfg::CfgLimits;
+use crate::cfg::{CfgLimits, CfgResource};
 use crate::dataflow::{EAX, EBX, ECX, ESP, Gpr, Origin};
 use crate::x86::decode_bytes;
 use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView};
@@ -263,6 +263,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             &mut session,
             &indexed.view,
             &flow,
+            None,
             &mut cfg,
             &mut buffers,
             |_, _, _| Ok(Ok(())),
@@ -471,6 +472,7 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
             &mut fresh,
             &b.view,
             &flow_b,
+            None,
             &mut cfg,
             &mut buffers,
             |_, _, _| Ok(Ok(()))
@@ -1420,6 +1422,35 @@ fn an_answer_keeps_the_size_of_the_answers_of_registers() {
     assert_eq!(size_of::<Atom>(), 16);
     assert_eq!(size_of::<Value>(), 72);
     assert_eq!(size_of::<ValueAnswer>(), 80);
+}
+
+/// That no execution reaches a point rests on what the analysis supposes, and an answer without a
+/// value has nowhere to say it. The other reasons are those of the bytes and of the query.
+#[test]
+fn a_point_that_a_supposition_leaves_unreached_keeps_the_doubt() {
+    let frame = ProgramSet::of(Supposition::ConstructorFrame);
+    let unreached = NotAnalyzed::Unreached;
+    assert_eq!(settled(unreached, ProgramSet::EMPTY), Ok(unreached));
+    assert_eq!(settled(unreached, frame), Err(DegradeCause::FrameOrphans));
+    for cause in [NotAnalyzed::NotInFlow, NotAnalyzed::NoFrame] {
+        assert_eq!(settled(cause, frame), Ok(cause));
+    }
+}
+
+/// A list has the reason of each point without definitions as the query of definitions gives it,
+/// the doubt of the flow of a constructor among them.
+#[test]
+fn a_list_keeps_why_a_point_of_a_constructor_has_no_definitions() {
+    let (doubt, why) = (DegradeCause::FrameOrphans, NotAnalyzed::Unreached);
+    let quota = Exhaustion::Cfg(CfgResource::Dataflow);
+    for (evidence, refusal) in [
+        (DefEvidence::Degraded(doubt), Refusal::Degraded(doubt)),
+        (DefEvidence::Incomplete(quota), Refusal::Incomplete(quota)),
+        (DefEvidence::NotAnalyzed(why), Refusal::NotAnalyzed(why)),
+    ] {
+        let answer = DefinitionAnswer::without(evidence);
+        assert_eq!(answer.listed(), Err(refusal));
+    }
 }
 
 /// How many of `answers` are proven.

@@ -585,10 +585,13 @@ fn solve<T>(
         Some(methods) => unless_spent(&mut stop, ObjectReader::new(&classes, methods, budget))?,
         None => None,
     };
-    let mut analysis = match options.session_limits {
+    let analysis = match options.session_limits {
         Some(limits) => Analysis::with_session_limits(image, budget, limits),
         None => Analysis::new(image, budget),
     };
+    // A refused supposition is not looked for, so its functions keep the
+    // answer of a flow that is not exact.
+    let mut analysis = analysis.supposing(options.accepted.program);
     let traced = trace::trace(
         &mut analysis,
         &classes,

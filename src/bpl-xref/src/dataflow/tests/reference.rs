@@ -632,6 +632,8 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
 /// removes may reach the incoming ones, or ESP is an unknown frame address.
+/// A callee that leaves an exception frame in the stack of its caller removes
+/// an unknown amount, turns the escape on and makes every position unknown.
 fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     let keys = cx.keys;
     let esp = state.reg(ESP);
@@ -643,8 +645,8 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     // pointer.
     let end = offset.map(|at| match summary.stack {
         StackDelta::CalleePops(bytes) => at.saturating_add(i32::from(bytes)),
-        StackDelta::Unknown if at < 0 => 0,
-        StackDelta::Unknown => i32::MAX,
+        StackDelta::Unknown | StackDelta::LinksFrame if at < 0 => 0,
+        StackDelta::Unknown | StackDelta::LinksFrame => i32::MAX,
     });
     // What the callee receives, and the hypotheses that say it holds no
     // frame address.
@@ -668,7 +670,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     // dwords that no position covers.
     let count = match summary.stack {
         StackDelta::CalleePops(_) => summary.stack_hypotheses,
-        StackDelta::Unknown => HypothesisSet::EMPTY,
+        StackDelta::Unknown | StackDelta::LinksFrame => HypothesisSet::EMPTY,
     };
     let mut received = state.memory.union(esp.hypotheses()).union(count);
     for reg in [EAX, ECX, EDX] {
@@ -726,7 +728,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
             domain::add(esp.kind(), Kind::Const(u32::from(bytes))),
             esp.hypotheses().union(summary.stack_hypotheses),
         ),
-        StackDelta::Unknown => Value::top_f(HypothesisSet::EMPTY),
+        StackDelta::Unknown | StackDelta::LinksFrame => Value::top_f(HypothesisSet::EMPTY),
     };
     let reaches_args = match end {
         Some(end) => end > 0,
@@ -734,7 +736,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     };
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
     let alias = stack.with(Hypothesis::NoAlias);
-    if given {
+    if given || summary.stack == StackDelta::LinksFrame {
         state.forget_reference(keys, stack, alias);
         state.escaped = true;
         state.memory = state.memory.union(abi);

@@ -49,6 +49,12 @@ impl Preservation {
 pub enum StackDelta {
     CalleePops(u16),
     Unknown,
+    /// The callee links an exception frame that it leaves in the stack of its
+    /// caller, so its address stays in the chain of frames. How many bytes it
+    /// removes is not taken from any source, and any position may change
+    /// there and later. Only the analysis gives it, to the call of
+    /// `ClassCreate` in a constructor.
+    LinksFrame,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -84,8 +90,8 @@ pub struct CallSummary {
     /// results, the destroyed registers and the memory. A delta measured in
     /// the RTL carries `RtlMeasured`, one proven by the body is empty, one
     /// assumed or proven under the convention carries `AbiAssumed` or
-    /// `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF` and does not use
-    /// the field, so `ConservativeEffects` leaves it empty.
+    /// `AbiBodyUnderAbi`. A delta that is not a count makes ESP `TopF` and does
+    /// not use the field, so `ConservativeEffects` leaves it empty.
     pub stack_hypotheses: HypothesisSet,
     /// The callee works in the frame of its caller, by the frame pointer that
     /// it receives in EBP, so it may write any stack position and keep the

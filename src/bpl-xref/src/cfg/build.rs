@@ -38,6 +38,7 @@ use address_map::AddressMap;
 use exceptions::{FramePoints, PointRole};
 use rounds::{Candidates, StructureState};
 use rtl::Mark;
+pub(crate) use rtl::routine_at;
 #[cfg(test)]
 pub(crate) use tables::table_record_size;
 pub(crate) use tables::{RelocationIndex, RunBound, run_bound, run_table, table_form};

@@ -366,10 +366,10 @@ fn summary(random: &mut Random) -> CallSummary {
         }),
         result: GprMask(if random.coin(2) { 1 } else { 0 }),
         preserved,
-        stack: if random.coin(3) {
-            StackDelta::Unknown
-        } else {
-            StackDelta::CalleePops(4 * random.below(4) as u16)
+        stack: match random.below(12) {
+            0..=2 => StackDelta::Unknown,
+            3 => StackDelta::LinksFrame,
+            _ => StackDelta::CalleePops(4 * random.below(4) as u16),
         },
         flow: [
             CallFlow::Returns,
@@ -1069,8 +1069,8 @@ impl Machine {
         };
         let pops = match summary.stack {
             StackDelta::CalleePops(bytes) => u32::from(bytes) + extra,
-            StackDelta::Unknown if self.below(esp) => self.entry_esp().wrapping_sub(esp),
-            StackDelta::Unknown => 4 * random.below(u64::from(ARGS / 4) + 1) as u32,
+            _ if self.below(esp) => self.entry_esp().wrapping_sub(esp),
+            _ => 4 * random.below(u64::from(ARGS / 4) + 1) as u32,
         }
         .min(ARGS + STACK);
         // What the callee receives.
@@ -1085,7 +1085,7 @@ impl Machine {
         // A callee that removes no bytes, or an unknown amount, has no
         // bound by the convention on what it reads above ESP. Under it, it
         // reads what the function wrote there and the incoming arguments.
-        if summary.stack == StackDelta::Unknown || pops == 0 {
+        if !matches!(summary.stack, StackDelta::CalleePops(_)) || pops == 0 {
             let start = esp.wrapping_add(pops);
             let end = self.entry_esp().wrapping_add(ARGS);
             let span = end.wrapping_sub(start);
@@ -1122,6 +1122,19 @@ impl Machine {
         let value = random.imm32();
         let mark = leak(random);
         self.write(own, 4, value, mark, false);
+        // An exception frame where ESP was, with the EBP of the caller, whose
+        // address the callee keeps whatever it received.
+        if summary.stack == StackDelta::LinksFrame {
+            let ebp = usize::from(EBP);
+            for at in 0..4 {
+                let (value, mark) = match at {
+                    2 => (self.regs[ebp], self.frame[ebp]),
+                    _ => (random.imm32(), false),
+                };
+                self.write(esp.wrapping_add(4 * at), 4, value, mark, stack);
+            }
+            self.write(own, 4, esp, stack, false);
+        }
         // A callee that works in the frame of its caller writes by EBP, or
         // where an address kept before leads it.
         if summary.caller_frame {
@@ -1195,7 +1208,7 @@ impl Machine {
             StackDelta::CalleePops(bytes) => {
                 self.regs[usize::from(ESP)] = esp.wrapping_add(u32::from(bytes) + extra);
             }
-            StackDelta::Unknown => {
+            StackDelta::Unknown | StackDelta::LinksFrame => {
                 self.regs[usize::from(ESP)] = esp.wrapping_add(4 * random.below(5) as u32);
                 self.frame[usize::from(ESP)] = random.coin(2);
             }

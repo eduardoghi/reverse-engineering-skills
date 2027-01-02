@@ -14,12 +14,14 @@ use super::reference;
 use crate::locate::Exhaustion;
 
 /// The summaries of the calls, those of the lattice, a callee that removes nothing, one that
-/// removes an unknown amount, and ones that remove some arguments.
+/// removes an unknown amount, one that links an exception frame, and ones that remove some
+/// arguments.
 pub(super) fn callees() -> Vec<CallSummary> {
     let mut callees = summaries();
     for (stack, flow) in [
         (StackDelta::CalleePops(0), CallFlow::Returns),
         (StackDelta::Unknown, CallFlow::MayNotReturn),
+        (StackDelta::LinksFrame, CallFlow::MayNotReturn),
         (StackDelta::CalleePops(4), CallFlow::Returns),
         (StackDelta::CalleePops(12), CallFlow::NoReturn),
         (StackDelta::CalleePops(64), CallFlow::Returns),
