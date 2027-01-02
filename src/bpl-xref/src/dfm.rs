@@ -562,10 +562,38 @@ pub fn currency_to_float(value: i64) -> f64 {
     scaled_significand(rounded as u64, -(shift as i32), negative)
 }
 
-pub fn python_float_repr(value: f64) -> String {
+#[cfg(test)]
+fn python_float_repr(value: f64) -> String {
     let mut out = String::new();
     write_float_repr(&mut out, value).expect("writing to String cannot fail");
     out
+}
+
+/// The longest text of a float, such as `-2.2250738585072014e-308`, and room
+/// to spare.
+const FLOAT_BYTES: usize = 32;
+/// The shortest digits, the exact ones and their reading back.
+const FLOAT_WORK: u64 = 3 * FLOAT_BYTES as u64;
+
+/// The last digit that Python gives to `value`. Of two shortest texts equally
+/// near, it takes the even one and `{:?}` may take the other. The exact digits
+/// take the even one too. Next to a power of two they may be another number,
+/// and then `None` keeps the shortest ones. Leaves `out` as it was.
+fn last_digit(out: &mut String, value: f64) -> std::result::Result<Option<char>, std::fmt::Error> {
+    use std::fmt::Write as _;
+    let start = out.len();
+    write!(out, "{value:e}")?;
+    let mantissa = out[start..].split('e').next().unwrap_or_default();
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    out.truncate(start);
+    write!(out, "{value:.*e}", digits.saturating_sub(1))?;
+    let exact = &out[start..];
+    let last = match exact.parse::<f64>() == Ok(value) {
+        true => exact.split('e').next().and_then(|text| text.chars().last()),
+        false => None,
+    };
+    out.truncate(start);
+    Ok(last)
 }
 
 fn write_float_repr(out: &mut String, value: f64) -> std::fmt::Result {
@@ -581,7 +609,15 @@ fn write_float_repr(out: &mut String, value: f64) -> std::fmt::Result {
         });
     }
     let start = out.len();
+    let last = last_digit(out, value)?;
     write!(out, "{value:?}")?;
+    let end = start + out[start..].find('e').unwrap_or(out.len() - start);
+    // A number that ends in `.0` is exact.
+    if let Some(last) = last
+        && !out[start..end].ends_with(".0")
+    {
+        out.replace_range(end - 1..end, last.encode_utf8(&mut [0; 4]));
+    }
     let text = &out[start..];
     let Some(index) = text.find('e') else {
         return Ok(());
@@ -735,6 +771,11 @@ fn format_line(
     Ok(line)
 }
 
+fn float_line(budget: &mut Budget, value: f64) -> Result<String> {
+    budget.work(FLOAT_WORK - FLOAT_BYTES as u64)?;
+    format_line(budget, FLOAT_BYTES, |out| write_float_repr(out, value))
+}
+
 fn push_line(lines: &mut Vec<String>, line: String, budget: &mut Budget) -> Result<()> {
     budget.work(line.len() as u64)?;
     budget.push(lines, line)
@@ -878,27 +919,17 @@ fn value_lines<'a>(
         }
         DfmValue::Float(value) => {
             let value = *value;
-            push_line(
-                &mut lines,
-                format_line(budget, 32, |out| write_float_repr(out, value))?,
-                budget,
-            )?;
+            push_line(&mut lines, float_line(budget, value)?, budget)?;
         }
         DfmValue::Extended { value, .. } => {
             let value = *value;
-            push_line(
-                &mut lines,
-                format_line(budget, 32, |out| write_float_repr(out, value))?,
-                budget,
-            )?;
+            push_line(&mut lines, float_line(budget, value)?, budget)?;
         }
         DfmValue::Currency(value) => {
             let value = *value;
             push_line(
                 &mut lines,
-                format_line(budget, 32, |out| {
-                    write_float_repr(out, currency_to_float(value))
-                })?,
+                float_line(budget, currency_to_float(value))?,
                 budget,
             )?;
         }
@@ -1147,10 +1178,9 @@ fn json_value<'a>(
 }
 
 fn push_json_float(out: &mut String, value: f64, budget: &mut Budget) -> Result<()> {
-    let rendered = python_float_repr(value);
+    let rendered = float_line(budget, value)?;
     if value.is_finite() {
         budget.work(rendered.len() as u64)?;
-        budget.reserve(rendered.len() as u64)?;
         push_str_budgeted(out, budget, &rendered)?;
     } else {
         push_json_string(out, &rendered, budget)?;
@@ -1323,6 +1353,37 @@ mod tests {
         assert_eq!(python_float_repr(f64::NAN), "nan");
     }
 
+    /// Values between two shortest texts equally near, and powers of two whose
+    /// exact digits are another number, with the `repr` of Python 3.
+    #[test]
+    fn the_last_digit_of_a_float_is_that_of_python() {
+        for (value, text) in [
+            (2f64.powi(-25), "2.9802322387695312e-08"),
+            (-(2f64.powi(-25)), "-2.9802322387695312e-08"),
+            (2f64.powi(-44), "5.684341886080802e-14"),
+            (2f64.powi(-24), "5.960464477539063e-08"),
+            (2f64.powi(89), "6.189700196426902e+26"),
+            (0.1, "0.1"),
+            (1.0 / 3.0, "0.3333333333333333"),
+            (0.0001, "0.0001"),
+            (123_456_789.125, "123456789.125"),
+            (9_007_199_254_740_993.0, "9007199254740992.0"),
+            (1e22, "1e+22"),
+            (5e-324, "5e-324"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (-f64::MIN_POSITIVE, "-2.2250738585072014e-308"),
+        ] {
+            assert_eq!(python_float_repr(value), text);
+        }
+        for exponent in -1074..=1023 {
+            for value in [2f64.powi(exponent), 3.0 * 2f64.powi(exponent)] {
+                let text = python_float_repr(value);
+                assert!(text.len() <= FLOAT_BYTES);
+                assert_eq!(text.parse(), Ok(value), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn reads_integer_float_string_and_binary_values() {
         assert!(matches!(value(&[2, 0xff]), Ok(DfmValue::Int(-1))));
@@ -1381,6 +1442,30 @@ mod tests {
         let mut budget = Budget::default();
         let mut reader = DfmReader::new(&lists, &mut budget);
         assert!(reader.read_value(0).is_err());
+    }
+
+    /// Objects, and lists, are read down to 64 levels under the first one.
+    #[test]
+    fn nesting_is_read_up_to_64_levels() {
+        for (deepest, read) in [(63, true), (64, true), (65, false)] {
+            // An object of class `A` with `deepest` more inside one another.
+            let mut objects = DFM_SIGNATURE.to_vec();
+            for _ in 0..=deepest {
+                objects.extend_from_slice(&[1, b'A', 0, 0]);
+            }
+            objects.extend(std::iter::repeat_n(0u8, deepest + 1));
+            let mut budget = Budget::default();
+            let mut reader = DfmReader::new(&objects, &mut budget);
+            assert_eq!(reader.read_object(0).is_ok(), read, "object {deepest}");
+
+            // A list with `deepest` more inside one another.
+            let mut lists = DFM_SIGNATURE.to_vec();
+            lists.extend(std::iter::repeat_n(1u8, deepest + 1));
+            lists.extend(std::iter::repeat_n(0u8, deepest + 1));
+            let mut budget = Budget::default();
+            let mut reader = DfmReader::new(&lists, &mut budget);
+            assert_eq!(reader.read_value(0).is_ok(), read, "list {deepest}");
+        }
     }
 
     #[test]

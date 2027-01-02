@@ -1,12 +1,14 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::mem::size_of;
+use std::ops::Range;
 use std::path::Path;
 
 use object::endian::{LittleEndian as LE, U16, U32};
 use object::{pe, pod};
 
 use crate::file_map::{self, FileMapping};
+use crate::sorting::sort_by_key;
 use crate::{Budget, Error, FileOffset, Result, Rva, Va};
 
 const MAX_SECTIONS: usize = 4096;
@@ -86,6 +88,7 @@ pub struct Section {
     pub file_offset: FileOffset,
     pub raw_size: u32,
     pub executable: bool,
+    pub writable: bool,
     available: u32,
     mapped_file_offset: FileOffset,
     mapped_raw: u32,
@@ -153,7 +156,9 @@ pub struct PeView<'a> {
     id: ImageId,
     kind: PeKind,
     machine: u16,
+    relocations_stripped: bool,
     base: Va,
+    entry: Rva,
     image_size: u32,
     declared_image_size: u32,
     headers: u32,
@@ -199,6 +204,7 @@ impl<'a> PeView<'a> {
             fixed_size,
             section_alignment,
             file_alignment,
+            entry,
         ) = match magic {
             pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
                 let h =
@@ -212,6 +218,7 @@ impl<'a> PeView<'a> {
                     size_of::<pe::ImageOptionalHeader32>(),
                     h.section_alignment.get(LE),
                     h.file_alignment.get(LE),
+                    Rva(h.address_of_entry_point.get(LE)),
                 )
             }
             pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
@@ -226,6 +233,7 @@ impl<'a> PeView<'a> {
                     size_of::<pe::ImageOptionalHeader64>(),
                     h.section_alignment.get(LE),
                     h.file_alignment.get(LE),
+                    Rva(h.address_of_entry_point.get(LE)),
                 )
             }
             _ => return Err(Error::Malformed("optional header magic")),
@@ -287,14 +295,18 @@ impl<'a> PeView<'a> {
             }
         }
         budget.sort(file_mappings.len())?;
-        file_mappings.sort_unstable_by_key(|entry| (entry.start, entry.rva));
+        sort_by_key(&mut file_mappings, budget, |entry| (entry.start, entry.rva))?;
         file_map::index(&mut file_mappings);
         Ok(Self {
             data,
             id,
             kind,
             machine: header.machine.get(LE).0,
+            relocations_stripped: header.characteristics.get(LE).0
+                & pe::IMAGE_FILE_RELOCS_STRIPPED.0
+                != 0,
             base,
+            entry,
             image_size,
             declared_image_size,
             headers,
@@ -316,6 +328,19 @@ impl<'a> PeView<'a> {
 
     pub fn machine(&self) -> u16 {
         self.machine
+    }
+
+    /// Whether the headers say that the image has no relocations, so that the
+    /// loader keeps it at its base.
+    pub(crate) fn relocations_stripped(&self) -> bool {
+        self.relocations_stripped
+    }
+
+    /// Where the loader enters the image, if the headers name an address.
+    pub(crate) fn entry_point(&self) -> Option<Va> {
+        (self.entry.0 != 0)
+            .then(|| self.base.checked_add_rva(self.entry))
+            .flatten()
     }
 
     pub fn image_base(&self) -> Va {
@@ -484,7 +509,7 @@ impl<'a> PeView<'a> {
         Err(Error::Malformed("RVA has no file bytes"))
     }
 
-    fn section_bytes(&self, section: &Section) -> &'a [u8] {
+    pub(crate) fn section_bytes(&self, section: &Section) -> &'a [u8] {
         let first = section.mapped_file_offset.0 as usize;
         self.data
             .get(first..first + section.mapped_available as usize)
@@ -501,7 +526,7 @@ impl<'a> PeView<'a> {
     }
 
     /// Whether the file ends before the bytes that a section declares.
-    pub(crate) fn is_cut(&self) -> bool {
+    pub fn is_cut(&self) -> bool {
         self.sections.iter().any(|section| {
             crate::look();
             section.mapped_available < section.mapped_raw
@@ -511,20 +536,45 @@ impl<'a> PeView<'a> {
     /// The bytes that the file has for the headers or the section that holds
     /// `rva`, with the address of the first one.
     pub(crate) fn mapped_part(&self, rva: Rva) -> Option<(Rva, &'a [u8])> {
-        if rva.0 < self.headers {
-            return Some((Rva(0), &self.data[..self.headers as usize]));
-        }
-        let (section, _) = self.section_at_inner(rva)?;
-        Some((section.rva, self.section_bytes(section)))
+        let (rvas, bytes) = self.mapped_region(rva)?;
+        Some((Rva(rvas.start), bytes))
     }
 
+    /// The addresses of the headers or of the section that holds `rva`, and
+    /// the bytes that the file has for them.
+    pub(crate) fn mapped_region(&self, rva: Rva) -> Option<(Range<u32>, &'a [u8])> {
+        if rva.0 < self.headers {
+            return Some((0..self.headers, &self.data[..self.headers as usize]));
+        }
+        let (section, _) = self.section_at_inner(rva)?;
+        let first = section.rva.0;
+        let rvas = first..first + section.mapped_size;
+        Some((rvas, self.section_bytes(section)))
+    }
+
+    /// The byte that the loader leaves at `rva`, zero after those of the file
+    /// until the end of the last page of a section. `None` where nothing is
+    /// mapped or the file ends before its bytes.
+    pub(crate) fn loaded_byte(&self, rva: Rva) -> Option<u8> {
+        if rva.0 < self.headers {
+            return self.data.get(rva.0 as usize).copied();
+        }
+        let (section, delta) = self.section_at_inner(rva)?;
+        match self.section_bytes(section).get(delta as usize) {
+            Some(&byte) => Some(byte),
+            None => (delta >= section.mapped_raw).then_some(0),
+        }
+    }
+
+    /// The data directory `index`, or `None` without one. Relocations of size
+    /// 0 are none, whatever their address, as the loader takes them.
     pub(crate) fn directory(&self, index: usize) -> Result<Option<Directory>> {
         let Some(dir) = self.directories.get(index) else {
             return Ok(None);
         };
         let rva = Rva(dir.virtual_address.get(LE));
         let size = dir.size.get(LE);
-        if rva.0 == 0 && size == 0 {
+        if size == 0 && (rva.0 == 0 || index == pe::IMAGE_DIRECTORY_ENTRY_BASERELOC) {
             Ok(None)
         } else if rva.0 == 0 {
             Err(Error::Malformed("directory size without an RVA"))
@@ -652,6 +702,7 @@ fn parse_sections(
             file_offset: FileOffset(offset),
             raw_size,
             executable: raw.characteristics.get(LE).0 & pe::IMAGE_SCN_MEM_EXECUTE.0 != 0,
+            writable: raw.characteristics.get(LE).0 & pe::IMAGE_SCN_MEM_WRITE.0 != 0,
             available: ((file_len as u64)
                 .saturating_sub(offset)
                 .min(u64::from(raw_size))) as u32,
@@ -663,7 +714,7 @@ fn parse_sections(
         });
     }
     budget.sort(sections.len())?;
-    sections.sort_unstable_by_key(|s| s.rva);
+    sort_by_key(&mut sections, budget, |s| s.rva)?;
     if sections
         .windows(2)
         .any(|pair| pair[0].rva.0 + pair[0].mapped_size > pair[1].rva.0)

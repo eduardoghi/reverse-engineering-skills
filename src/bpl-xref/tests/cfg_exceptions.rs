@@ -11,9 +11,9 @@ use bpl_xref::cfg::{
     CfgBudget, CfgLimits, CfgResource, DataKind, DataRange, EDGE_CONDITIONAL_FALSE,
     EDGE_CONDITIONAL_TRUE, EDGE_EXC_HANDLER, EDGE_EXC_RETURN, EDGE_FLAG_REGION_SUMMARY, EDGE_NEXT,
     EDGE_TABLE_CASE, EDGE_UNCONDITIONAL, Edge, ExceptionFrame, FRAME_CONT_UNREACHED,
-    FRAME_HAS_ELSE, FRAME_INDIRECT_TERMINAL, FRAME_REGION_APPROX, FRAME_STUB_BY_NAME,
-    FRAME_STUB_BY_SIGNATURE, FlowMetrics, FlowOptions, FlowStatus, FrameKind, JumpTable,
-    MAX_FRAME_DEPTH, MAX_ON_ENTRIES, NO_PARENT, OnEntry, PartialReason, UnresolvedEdge,
+    FRAME_HAS_ELSE, FRAME_INDIRECT_TERMINAL, FRAME_REGION_APPROX, FRAME_SHORT_BACK,
+    FRAME_STUB_BY_NAME, FRAME_STUB_BY_SIGNATURE, FlowMetrics, FlowOptions, FlowStatus, FrameKind,
+    JumpTable, MAX_FRAME_DEPTH, MAX_ON_ENTRIES, NO_PARENT, OnEntry, PartialReason, UnresolvedEdge,
     UnresolvedReason,
 };
 use bpl_xref::locate::{Coverage, DecodedAt, Exhaustion, Locator, Owner};
@@ -27,6 +27,7 @@ use exception_images::*;
 #[derive(Debug)]
 struct Out {
     start: u32,
+    limit: Option<CfgResource>,
     exhaustive: bool,
     call_sites: Vec<u32>,
     status: FlowStatus,
@@ -350,6 +351,7 @@ fn build_at(data: &[u8], start: u32, options: FlowOptions, limits: Option<CfgLim
     }
     let out = Out {
         start,
+        limit: lease.first_limit(),
         exhaustive: lease.exhaustive(),
         call_sites: lease.calls.iter().map(|call| call.site_rva).collect(),
         status: lease.status,
@@ -418,7 +420,7 @@ fn finally_adds_a_summary_edge_and_the_normal_exit() {
             parent: NO_PARENT,
             entries_len: 0,
             kind: FrameKind::Finally,
-            flags: FRAME_REGION_APPROX | FRAME_STUB_BY_SIGNATURE,
+            flags: FRAME_REGION_APPROX | FRAME_STUB_BY_SIGNATURE | FRAME_SHORT_BACK,
         }]
     );
     assert_eq!(
@@ -786,6 +788,42 @@ fn frames_deeper_than_the_limit_are_rejected() {
     assert_eq!(flow.reasons(), vec![UnresolvedReason::ExceptionDepth]);
 }
 
+/// `je` to below the start leaves the flow open first, and the status names that.
+/// The limit that left out a frame is told all the same.
+#[test]
+fn a_limit_behind_another_reason_is_told() {
+    let depth = CfgResource::ExceptionDepth;
+    for (more, limit) in [(0, None), (1, Some(depth))] {
+        let mut code = Code::new(Mode::Signature);
+        code.at(TEXT_RVA, &[0xc3]);
+        let start = TEXT_RVA + 0x10;
+        code.at(start, &[0x74, 0xee]);
+        let layout = nested_excepts(&mut code, start + 2, MAX_FRAME_DEPTH + more);
+        code.at(layout.cont, &[0xc3]);
+        let flow = build_at(&image(&code, None), start, on(), None);
+        assert_eq!(flow.limit, limit, "{:?}", flow.status);
+        assert_ne!(flow.status, FlowStatus::Complete);
+    }
+}
+
+/// Only a table that the file could hold whole is refused by its size.
+#[test]
+fn a_table_with_too_many_clauses_is_told_as_a_limit() {
+    let entries = CfgResource::OnEntries;
+    let sizes = [
+        (0, None),
+        (MAX_ON_ENTRIES + 1, Some(entries)),
+        (0x7fff_ffff, None),
+    ];
+    for (count, limit) in sizes {
+        let mut code = Code::new(Mode::Signature);
+        let (layout, _) = on_clauses(&mut code, TEXT_RVA, &[(0x1800, 1), (0x1804, 1)]);
+        code.at(layout.cont, &[0xc3]);
+        code.dword(layout.body, count);
+        assert_eq!(build(&code, true).limit, limit, "{count}");
+    }
+}
+
 #[test]
 fn unknown_stub_target_is_an_exception_stub() {
     let (mut code, layout) = simple_finally(Mode::Signature, Terminal::Ret);
@@ -863,6 +901,8 @@ fn implausible_on_tables_are_rejected() {
         code.at(layout.cont, &[0xc3]);
         mutate(&mut code, &layout, &handlers);
         let flow = build(&code, true);
+        let limit = (name == "count above the limit").then_some(CfgResource::OnEntries);
+        assert_eq!(flow.unresolved[0].limit, limit, "{name}");
         assert_eq!(
             flow.reasons(),
             vec![UnresolvedReason::ExceptionTable],
@@ -1912,27 +1952,34 @@ fn frame_transition_checks_grow_linearly_with_the_frames() {
 
 #[test]
 fn absent_needs_every_start_within_the_span_among_the_candidates() {
-    let mut code = Code::new(Mode::Signature);
     let target = TEXT_RVA + 0x100;
-    code.jmp(TEXT_RVA, target);
-    let weak: Vec<u32> = (0..4).map(|n| TEXT_RVA + 0x10 + 4 * n).collect();
-    for &start in &weak {
-        code.at(start, &[0x90, 0xc3]);
-    }
-    code.at(target, &[0x90, 0x90, 0xc3]);
-    code.call(0x1b00, TEXT_RVA);
-    for (n, &start) in weak.iter().enumerate() {
-        code.call(0x1b10 + 5 * n as u32, start);
-    }
-    let data = image(&code, None);
-    let whole = build_with(&data, locate_options(), None);
-    assert!(whole.exhaustive && whole.has_instruction(target));
-    // The four nearest starts leave the address out, the fifth holds it.
-    let (decoded, _) = locate_all(&data, &[target]);
-    assert!(
-        matches!(decoded[0], DecodedAt::NotRecovered { candidates: 4 }),
-        "{:?}",
+    let answer = |count: u32| {
+        let mut code = Code::new(Mode::Signature);
+        code.jmp(TEXT_RVA, target);
+        let weak: Vec<u32> = (0..count).map(|n| TEXT_RVA + 0x10 + 4 * n).collect();
+        for &start in &weak {
+            code.at(start, &[0x90, 0xc3]);
+        }
+        code.at(target, &[0x90, 0x90, 0xc3]);
+        code.call(0x1b00, TEXT_RVA);
+        for (n, &start) in weak.iter().enumerate() {
+            code.call(0x1b10 + 5 * n as u32, start);
+        }
+        let data = image(&code, None);
+        let whole = build_with(&data, locate_options(), None);
+        assert!(whole.exhaustive && whole.has_instruction(target));
+        let (decoded, _) = locate_all(&data, &[target]);
         decoded[0]
+    };
+    // The four nearest starts leave the address out, the fifth holds it, and
+    // the second examination looks at the next four.
+    let fifth = answer(4);
+    assert!(matches!(fifth, DecodedAt::Start { .. }), "{fifth:?}");
+    // The ninth is examined by neither.
+    let ninth = answer(8);
+    assert!(
+        matches!(ninth, DecodedAt::NotRecovered { candidates: 4 }),
+        "{ninth:?}"
     );
 }
 

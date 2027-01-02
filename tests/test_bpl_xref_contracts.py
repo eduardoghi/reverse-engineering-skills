@@ -30,6 +30,16 @@ class BplXrefContractsTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             observe(case, observed)
 
+    def test_an_incomplete_candidate_must_have_the_status_and_the_reason_of_the_case(self):
+        from bpl_xref_contracts import Case, incomplete_caveat
+
+        case = Case("damaged", (), "json", candidate_status=2, candidate_stderr="why\n")
+        self.assertEqual(incomplete_caveat(case, (2, "[]", "why\n")),
+                         ((0, "[]", ""), ["status 2: why"]))
+        for wrong in ((0, "[]", "why\n"), (2, "[]", ""), (2, "[]", "why\nmore\n")):
+            with self.assertRaises(AssertionError):
+                incomplete_caveat(case, wrong)
+
     def test_only_an_unknown_command_is_pending(self):
         from bpl_xref_contracts import supports
 

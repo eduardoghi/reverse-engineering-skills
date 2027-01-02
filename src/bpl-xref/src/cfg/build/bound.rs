@@ -148,17 +148,23 @@ impl Walk {
 
     /// Between the conditional branch and its comparison.
     fn step_above(&self, instruction: &Instruction, inclusive: bool, default: u32) -> Step {
-        let effect = flag_effect(instruction);
-        let FlagEffect::Compare { left, right } = effect else {
-            let transparent = instruction.flow == FlowControl::Next
-                && !instruction.hands_over()
-                && effect == FlagEffect::Keeps
-                && !self.written_by(&lower(instruction, || NO_SUMMARY));
-            return if transparent {
-                Step::Above
-            } else {
-                Step::Ambiguous
-            };
+        let op = lower(instruction, || NO_SUMMARY);
+        let (left, right) = match flag_effect(instruction, &op) {
+            FlagEffect::Compare { left, right } => (left, right),
+            FlagEffect::Keeps => {
+                let transparent = instruction.flow == FlowControl::Next
+                    && !instruction.hands_over()
+                    && !self.written_by(&op);
+                return if transparent {
+                    Step::Above
+                } else {
+                    Step::Ambiguous
+                };
+            }
+            FlagEffect::Test { .. }
+            | FlagEffect::Subtract { .. }
+            | FlagEffect::Result { .. }
+            | FlagEffect::Changes => return Step::Ambiguous,
         };
         let (Src::Reg(compared), Src::Imm(value)) = (left, right) else {
             return Step::Ambiguous;
@@ -308,14 +314,16 @@ pub(super) fn bounds_something(instruction: &Instruction, reg: Gpr) -> bool {
         return true;
     }
     let of_reg = |src: Src| matches!(src, Src::Reg(view) if view.reg == reg);
-    match flag_effect(instruction) {
-        FlagEffect::Compare { left, .. } | FlagEffect::Test { left } => of_reg(left),
-        FlagEffect::Keeps | FlagEffect::Changes => {
-            matches!(
-                lower(instruction, || NO_SUMMARY),
-                Op::Binary { op: BinOp::And, dst, src: Src::Imm(_) } if dst.reg == reg
-            )
-        }
+    let op = lower(instruction, || NO_SUMMARY);
+    match flag_effect(instruction, &op) {
+        FlagEffect::Compare { left, .. } | FlagEffect::Test { left, .. } => of_reg(left),
+        FlagEffect::Keeps
+        | FlagEffect::Subtract { .. }
+        | FlagEffect::Result { .. }
+        | FlagEffect::Changes => matches!(
+            op,
+            Op::Binary { op: BinOp::And, dst, src: Src::Imm(_) } if dst.reg == reg
+        ),
     }
 }
 

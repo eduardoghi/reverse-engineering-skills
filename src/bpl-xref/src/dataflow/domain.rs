@@ -46,13 +46,13 @@
 //!
 //! Height. The longest chain of kinds is `Bot`, one atom, sets of two, three
 //! and four numbers, `Bits` from the 29 bits that five distinct numbers can
-//! share down to one, `Top` and `TopF`, 35 rises. With the six hypotheses a
+//! share down to one, `Top` and `TopF`, 35 rises. With the seven hypotheses a
 //! location changes at most [`VALUE_HEIGHT`] times. At a loop head [`alpha`] takes sets and `Bits` to
 //! `Top`, so a head rises at most a few times per location.
 
 use std::collections::HashMap;
 
-use super::hypotheses::HypothesisSet;
+use super::hypotheses::{Hypothesis, HypothesisSet};
 use crate::hash_bytes::table_bytes;
 pub use crate::semantics::ops::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Part, ShiftOp};
 
@@ -60,7 +60,10 @@ pub use crate::semantics::ops::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gp
 pub const SET_ATOMS: usize = 4;
 
 /// Strict rises of one location value, kind and hypotheses together.
-pub const VALUE_HEIGHT: u32 = 35 + 6;
+pub const VALUE_HEIGHT: u32 = 35 + HYPOTHESES;
+
+/// How many hypotheses a value may list.
+pub(super) const HYPOTHESES: u32 = Hypothesis::ALL.len() as u32;
 
 /// What produced the value of an `Origin` atom.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -332,6 +335,21 @@ impl Sets {
         &atoms[..len]
     }
 
+    /// Whether `value` of these sets is `other` of `others`, whatever the
+    /// numbers of their sets.
+    pub(crate) fn same(&self, value: Value, other: Value, others: &Sets) -> bool {
+        match (value.tag, other.tag) {
+            (Tag::Set, Tag::Set) => {
+                Value {
+                    a: other.a,
+                    ..value
+                } == other
+                    && self.atoms(SetId(value.a)) == others.atoms(SetId(other.a))
+            }
+            _ => value == other,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -442,6 +460,9 @@ fn atom_leq(a: Value, b: Value) -> bool {
 
 /// The union of two lists of atoms, sorted, with one `Origin` per site and
 /// kind whose flag is the OR of the flags.
+///
+/// Each list has at most [`SET_ATOMS`], so the sort of the eight takes at most
+/// 28 comparisons, a constant of the unit that the join of two values costs.
 fn merge(a: &[Value], b: &[Value]) -> Vec<Value> {
     let mut all: Vec<Value> = a.iter().chain(b).copied().collect();
     all.sort_by_key(|atom| atom.order_key());

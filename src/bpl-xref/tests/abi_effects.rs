@@ -11,8 +11,9 @@ use bpl_xref::abi::{
 use bpl_xref::cfg::{BuildKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOptions};
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
-    self, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, EAX, EBP, EBX, ECX, EDI,
-    EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, Preservation, StackDelta, VisitOrder,
+    self, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause, EAX, EBP,
+    EBX, ECX, EDI, EDX, ESI, ESP, GivesBack, Hypothesis, HypothesisSet, Kind, MOST_LEFT,
+    Preservation, Put, Received, StackDelta, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::x86::GprMask;
@@ -71,6 +72,15 @@ fn effects_with(
     data: &[u8],
     limits: (Limits, Option<CfgLimits>),
 ) -> (Vec<CallEffect>, Option<Exhaustion>) {
+    let (list, refused, _) = effects_and_work(data, limits);
+    (list, refused)
+}
+
+/// [`effects_with`], with the work that they took.
+fn effects_and_work(
+    data: &[u8],
+    limits: (Limits, Option<CfgLimits>),
+) -> (Vec<CallEffect>, Option<Exhaustion>, u64) {
     let mut budget = Budget::default();
     let image = PeView::parse(data, &mut budget).unwrap();
     let exports = ExportTable::parse(&image, &mut budget).unwrap();
@@ -113,7 +123,8 @@ fn effects_with(
         .iter()
         .map(|call| effects.effect_of(flow, call).unwrap())
         .collect();
-    (list, effects.refused())
+    let work = effects_cfg.parent_mut().used().work;
+    (list, effects.refused(), work)
 }
 
 fn effects(data: &[u8]) -> Vec<CallEffect> {
@@ -175,12 +186,14 @@ type Sources = (
     Vec<Option<StackKnowledge>>,
 );
 
-const STACKS: [ReturnStack; 5] = [
+const STACKS: [ReturnStack; 7] = [
     ReturnStack::Proven,
     ReturnStack::UnderAbi,
     ReturnStack::Assumed,
     ReturnStack::Unknown,
+    ReturnStack::Moved,
     ReturnStack::Conflict,
+    ReturnStack::Elsewhere,
 ];
 
 fn sources() -> Sources {
@@ -286,8 +299,8 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                     && !conflicts.has(Conflicts::TABLE_BODY)
                 {
                     let stands = match facts.stack {
-                        ReturnStack::Conflict => false,
-                        ReturnStack::Unknown => {
+                        ReturnStack::Conflict | ReturnStack::Elsewhere => false,
+                        ReturnStack::Unknown | ReturnStack::Moved => {
                             row.is_some_and(|row| row.pops.is_some())
                                 || facts.stack_writes != StackWrites::Other
                                     && name == Some(StackKnowledge::Exact(proved / 4))
@@ -313,7 +326,9 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                 }
                 assert_eq!(
                     conflicts.has(Conflicts::BODY_STACK),
-                    body.is_some_and(|facts| facts.stack == ReturnStack::Conflict)
+                    body.is_some_and(|facts| {
+                        matches!(facts.stack, ReturnStack::Conflict | ReturnStack::Elsewhere)
+                    })
                 );
                 // a body that contradicts a count never lets it through
                 if let StackDelta::CalleePops(count) = summary.stack
@@ -425,12 +440,15 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         EffectEvidence::BodyUnderAbi,
         HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
     ));
+    // What the body takes back from its stack may be changed by the routine that it calls.
+    let under_abi_and_private =
+        under_abi.map(|(source, rests)| (source, rests.with(Hypothesis::PrivateFrame)));
     let assumed = Some((
         EffectEvidence::AbiAssumed,
         HypothesisSet::of(Hypothesis::AbiAssumed),
     ));
     // the call is at the fourth byte
-    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 33] = [
+    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 35] = [
         ("ret", ret.to_vec(), ReturnStack::Proven, proven),
         (
             "push eax; pop ecx; ret",
@@ -471,20 +489,20 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "push ebx, a call and pop ebx",
             [&[0x90, 0x90, 0x53], &call[..], &[0x5b], ret].concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi_and_private,
         ),
         (
             "a call in a frame",
             [frame, &call[..], leave].concat(),
             ReturnStack::UnderAbi,
-            under_abi,
+            under_abi_and_private,
         ),
         (
             "a frame after a call",
             [&[0x90, 0x90, 0x90], &call[..], &[0x55, 0x8b, 0xec], leave].concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         (
             "lea esp, [esp+8] after a call",
@@ -495,22 +513,22 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "a frame that a leave ends, after a call",
             [&[0x90; 3], &call[..], &[0x55, 0x8b, 0xec, 0xc9], ret].concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         // the call, push ebp; mov ebp, eax; pop ebp
         (
             "a call and another value of EBP that ESP does not take",
             [&[0x90; 3], &call[..], &[0x55, 0x8b, 0xe8, 0x5d], ret].concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         // test eax, eax; je +14, the frame with the call, then the short path
         (
             "a call in a frame on one path",
             [&[0x85, 0xc0, 0x74, 14], frame, &far[..], leave, ret].concat(),
             ReturnStack::UnderAbi,
-            under_abi,
+            under_abi_and_private,
         ),
         // the call, push ebp; mov ebp, esp; lea esp, [ebp+0]; pop ebp
         (
@@ -522,8 +540,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
                 ret,
             ]
             .concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         // the call, push ebp; lea ebp, [esp]; mov esp, ebp; pop ebp
         (
@@ -535,8 +553,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
                 ret,
             ]
             .concat(),
-            ReturnStack::Assumed,
-            assumed,
+            ReturnStack::UnderAbi,
+            under_abi,
         ),
         // out dx, al, whose accesses are not described
         (
@@ -548,7 +566,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "push eax; ret",
             [&[0x50], ret].concat(),
-            ReturnStack::Conflict,
+            ReturnStack::Elsewhere,
             None,
         ),
         (
@@ -581,7 +599,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "a stack kept in an argument across a store",
             [&[0x89, 0x64, 0x24, 4, 0x89, 0x10, 0x8b, 0x64, 0x24, 4], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         // mov eax, 4; add esp, -4092; push eax; dec eax; jne to the add, as a large frame is
@@ -595,32 +613,39 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "a block reserved in a loop and not given back",
             [reserve, ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         // push eax; dec ecx; jne to the push
         (
             "a loop of pushes",
             [&[0x50, 0x49, 0x75, 0xfc], ret].concat(),
+            ReturnStack::Moved,
+            None,
+        ),
+        // enter 8, 0; leave; ret 4
+        (
+            "an enter, which is not followed",
+            [&[0xc8, 8, 0, 0, 0xc9], ret].concat(),
             ReturnStack::Unknown,
             None,
         ),
         (
             "sub esp, eax; ret",
             [&[0x2b, 0xe0], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         (
             "and esp, -16; ret",
             [&[0x83, 0xe4, 0xf0], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         (
             "lea esp, [esp+edx*4]; ret",
             [&[0x8d, 0x24, 0x94], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
         (
@@ -635,6 +660,13 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
             ReturnStack::Unknown,
             None,
         ),
+        // push edx; push dword ptr [ecx]; ret 4
+        (
+            "a word from the memory over the return address",
+            [&[0x52, 0xff, 0x31], ret].concat(),
+            ReturnStack::Conflict,
+            None,
+        ),
         // the call, mov ebp, eax; mov esp, ebp
         (
             "a call and a stack from another value of EBP",
@@ -647,7 +679,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "a block for the caller",
             [&[0x59, 0x8b, 0xd4, 0x2b, 0xe0, 0x52, 0x51], ret].concat(),
-            ReturnStack::Unknown,
+            ReturnStack::Moved,
             None,
         ),
     ];
@@ -663,7 +695,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
             };
             assert_eq!((facts.pops, facts.stack), (Some(4), stack), "{name}");
             let conflict = effect.conflicts.has(Conflicts::BODY_STACK);
-            assert_eq!(conflict, stack == ReturnStack::Conflict, "{name}");
+            let differs = matches!(stack, ReturnStack::Conflict | ReturnStack::Elsewhere);
+            assert_eq!(conflict, differs, "{name}");
             let found = (effect.fields.stack.value != StackDelta::Unknown).then(|| {
                 assert_eq!(effect.fields.stack.value, pops(4), "{name}");
                 (
@@ -673,7 +706,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
             });
             // an exact name stands only beside a body that moves ESP by no value
             let named = signature.is_some()
-                && stack == ReturnStack::Unknown
+                && matches!(stack, ReturnStack::Unknown | ReturnStack::Moved)
                 && facts.stack_writes == StackWrites::Counted;
             let expected = if named {
                 Some((
@@ -684,7 +717,63 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
                 expected
             };
             assert_eq!(found, expected, "{name} {signature:?}");
+            assert_eq!(facts.uncounted, stack == ReturnStack::Conflict, "{name}");
+            let moves = (stack == ReturnStack::Moved || facts.uncounted) && expected.is_none();
+            assert_eq!(effect.summary().moves_stack, moves, "{name} {signature:?}");
         }
+    }
+}
+
+/// A routine that only pushes below its return address writes nothing that its caller can have.
+#[test]
+fn a_body_says_whether_it_writes_in_memory() {
+    let cases: [(&str, &[u8], bool); 13] = [
+        ("nothing", &[], true),
+        // push ebp; mov ebp, esp; push ebx; mov eax, [eax]; pop ebx; pop ebp
+        (
+            "a frame",
+            &[0x55, 0x8b, 0xec, 0x53, 0x8b, 0x00, 0x5b, 0x5d],
+            true,
+        ),
+        // cmp [eax], ecx
+        ("a comparison", &[0x39, 0x08], true),
+        // mov [eax], ecx
+        ("a store", &[0x89, 0x08], false),
+        // inc dword [eax]
+        ("a change in place", &[0xff, 0x00], false),
+        // push ecx; mov [esp], eax; pop ecx
+        (
+            "a store in its frame",
+            &[0x51, 0x89, 0x04, 0x24, 0x59],
+            false,
+        ),
+        // stosd
+        ("an implicit store", &[0xab], false),
+        // push ecx; pop dword [eax]
+        ("a pop", &[0x51, 0x8f, 0x00], false),
+        // pop ecx; push eax; mov eax, [esp]; pop edx; push ecx
+        (
+            "a push over the return address",
+            &[0x59, 0x50, 0x8b, 0x04, 0x24, 0x5a, 0x51],
+            false,
+        ),
+        // mov ecx, esp; mov esp, eax; push edx; mov esp, ecx
+        (
+            "a push elsewhere",
+            &[0x8b, 0xcc, 0x8b, 0xe0, 0x52, 0x8b, 0xe1],
+            false,
+        ),
+        // call eax
+        ("a call", &[0xff, 0xd0], false),
+        // bound eax, [ecx]
+        ("a trap that may run more", &[0x62, 0x01], false),
+        // int3
+        ("an interruption", &[0xcc], false),
+    ];
+    for (name, code, expected) in cases {
+        let mut pe = Pe::new();
+        let effect = one(&mut pe, CALLEE, &[code, &[0xc3]].concat());
+        assert_eq!(effect.summary().writes_nothing, expected, "{name}");
     }
 }
 
@@ -765,9 +854,10 @@ fn proofs_that_disagree_leave_the_stack_unknown() {
     );
     assert_eq!(summary.preserved.len(), 4);
     assert_eq!(summary.stack_hypotheses, HypothesisSet::EMPTY);
-    // and so does a body whose returns disagree
+    // and so does a body whose returns disagree, after which no count holds
     let (fields, conflicts) = combine(Some(kept), Some(&disagree), None);
     assert!(conflicts.has(Conflicts::BODY_RETURNS));
+    assert!(fields.summary().moves_stack);
     assert!(
         fields
             .preserved
@@ -1237,22 +1327,12 @@ fn a_body_that_writes_ebx_without_restoring_it_destroys_it() {
     assert_eq!(effect.conflicts, Conflicts(0));
 
     // add ebx, [eax]; ret reads EBX and loads from memory in one instruction. That is no proof
-    // of a restore, but without stack positions it is not one of destruction either, so EBX
-    // stays under the convention with its hypothesis, and never `BodyProven`.
+    // of a restore, and nothing else may give EBX back.
     let mut pe = Pe::new();
     let effect = one(&mut pe, CALLEE, &[0x03, 0x18, 0xc3]);
-    assert_eq!(
-        effect.fields.preserved[0].value,
-        Some(Preservation::Assumed)
-    );
-    assert_eq!(
-        effect.fields.preserved[0].source,
-        EffectEvidence::AbiAssumed
-    );
-    assert_eq!(effect.conflicts, Conflicts(0));
-    let summary = effect.summary();
-    assert!(summary.clobbers.0 & (1 << EBX) == 0);
-    assert!(summary.preserved.contains(&(EBX, Preservation::Assumed)));
+    assert_eq!(effect.fields.preserved[0].value, None);
+    assert!(effect.conflicts.has(Conflicts::BODY_REGISTERS));
+    assert!(effect.summary().clobbers.0 & (1 << EBX) != 0);
 }
 
 // A routine that calls itself is read at depth 1 and its `ret` stands.
@@ -1650,50 +1730,33 @@ fn a_body_that_ends_in_raise_except_does_not_return() {
     assert_eq!(effect.fields.stack.value, pops(0));
 }
 
-// A far return is an exit the reader does not model, so no count stands and the call may not
-// return, while the `ret` still contradicts another count.
+// The flow of a body with a far return is not exact, so the body proves nothing, and what runs in
+// the other code segment may link a frame. The name still gives its count under the convention.
 #[test]
-fn a_far_return_leaves_the_stack_unknown() {
+fn a_far_return_leaves_the_body_unread() {
+    let refused = BodyInfo::Refused(BodyRefusal::NotExact(DegradeCause::FarBranch));
     // test eax, eax; jz over a ret 8 to a retf 4
-    let mut pe = Pe::new();
-    pe.export("@Unit@Fn$qqrd", CALLEE);
-    let effect = one(
-        &mut pe,
-        CALLEE,
-        &[0x85, 0xc0, 0x74, 0x03, 0xc2, 0x08, 0x00, 0xca, 0x04, 0x00],
-    );
-    let BodyInfo::Facts(facts) = effect.body else {
-        panic!("{effect:?}");
-    };
-    assert_eq!(
-        (facts.other_exits, facts.pops, facts.ret_pops),
-        (1, None, Some(8))
-    );
-    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
-    // the name agrees with the `ret`, so it still gives its count under the convention
-    assert_eq!(effect.fields.stack.value, pops(8));
-    assert_eq!(
-        effect.summary().stack_hypotheses,
-        HypothesisSet::of(Hypothesis::AbiAssumed)
-    );
-
-    // a far return alone is no normal return and proves no count
-    let mut pe = Pe::new();
-    let effect = one(&mut pe, CALLEE, &[0xca, 0x04, 0x00]);
-    let BodyInfo::Facts(facts) = effect.body else {
-        panic!("{effect:?}");
-    };
-    assert_eq!(
-        (
-            facts.returns,
-            facts.other_exits,
-            facts.no_return,
-            facts.ret_pops
-        ),
-        (0, 1, false, None)
-    );
-    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
-    assert_eq!(effect.fields.stack.value, StackDelta::Unknown);
+    let both = [0x85, 0xc0, 0x74, 0x03, 0xc2, 0x08, 0x00, 0xca, 0x04, 0x00];
+    for (code, name, stack) in [
+        (&both[..], Some("@Unit@Fn$qqrd"), pops(8)),
+        (&both, None, StackDelta::Unknown),
+        (&both[7..], None, StackDelta::Unknown),
+    ] {
+        let mut pe = Pe::new();
+        if let Some(name) = name {
+            pe.export(name, CALLEE);
+        }
+        let effect = one(&mut pe, CALLEE, code);
+        assert_eq!(effect.body, refused);
+        assert!(effect.links_frame);
+        assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+        assert_eq!(effect.fields.stack.value, stack);
+        let expected = name.map(|_| Hypothesis::AbiAssumed);
+        assert_eq!(
+            effect.summary().stack_hypotheses,
+            expected.map_or(HypothesisSet::EMPTY, HypothesisSet::of)
+        );
+    }
 }
 
 // The terminal `ret` of a finally body returns to the continuation, not to the caller.
@@ -1850,8 +1913,10 @@ fn the_preparation_charges_what_it_spends() {
     // the bytes of a row are paid once read from the image and once hashed, and the evidence
     // of the version one unit per export plus one
     let version = index.exports().len() as u64 + 1;
-    // one unit per local target and one per name walked at it, `local` and `exit`
-    let own = 2 + 2 + names + 2 * u64::from(row.span) + version;
+    // one unit per local target and one per name walked at it, `local` and `exit`,
+    // and the search of each one among the exports
+    let searches = 2 * (u64::from(index.exports().len().ilog2()) + 2);
+    let own = 2 + 2 + names + 2 * u64::from(row.span) + version + searches;
     let session_work = effects_cfg.session_work();
     let charged = effects_cfg.parent_charged_bytes();
     assert!(session_work > 0);
@@ -1861,10 +1926,9 @@ fn the_preparation_charges_what_it_spends() {
         parent.used().memory_bytes,
         stats.bytes + names_memory + charged
     );
-    assert_eq!(
-        stats.bytes,
-        3 * 2 * size_of::<((u8, u32), CallEffect)>() as u64
-    );
+    // the entries of the targets, whether each of the two local ones links, and the buffers of
+    // the search for a linked frame and of the callees, 16 bytes in `exit`
+    assert_eq!(stats.bytes, 3 * ENTRY + 2 * LINK + 16);
 }
 
 /// The constructor of a record has the name form of the one of a class and removes 4 bytes less
@@ -2027,6 +2091,8 @@ fn temp_memory(bytes: u64) -> CfgLimits {
 const TEMP: Exhaustion = Exhaustion::Cfg(bpl_xref::cfg::CfgResource::TempMemory);
 /// Bytes of one entry of the cache in the parent, as the preparation reserves them.
 const ENTRY: u64 = 2 * size_of::<((u8, u32), CallEffect)>() as u64;
+/// Whether a local target links a frame, which is kept beside its entry.
+const LINK: u64 = 2 * size_of::<(u32, bool)>() as u64;
 
 /// A body refused by the temporary memory refuses its target alone, in either order. The target
 /// keeps the default with the quota as its cause, the other target is prepared as
@@ -2064,13 +2130,16 @@ fn a_body_refused_by_the_temporary_memory_refuses_its_target_alone() {
             assert_eq!(got.effects[small], generous.effects[small], "{bytes}");
             assert_eq!(got.stats.targets, 2);
             assert_eq!(got.stats.flows, 2);
-            assert_eq!(got.stats.bytes, 2 * ENTRY);
+            // the flow that the quota cut gives no answer about a link to keep
+            assert_eq!(got.stats.bytes, 2 * ENTRY + LINK);
             assert_eq!(
                 got.parent_memory,
                 got.stats.bytes + got.session_memory,
                 "{bytes}"
             );
-            assert_eq!(got.session_work, big_work + small_work, "{bytes}");
+            // and one unit for the unresolved reference of the cut flow, looked at for a
+            // finally body whose continuation it lacks
+            assert_eq!(got.session_work, big_work + small_work + 1, "{bytes}");
             assert_eq!(got.redecode_work, big_redecode + small_redecode, "{bytes}");
         }
     }
@@ -2350,17 +2419,1344 @@ const INNER: u32 = CALLEE + 0x80;
 
 /// The effect of a callee made of `before`, a call to [`INNER`] and `after`.
 fn with_call(before: &[u8], after: &[u8]) -> CallEffect {
+    with_call_of(&[0xc3], before, after)
+}
+
+/// A body that calls the routine with the code `inner` after `before`.
+fn with_call_of(inner: &[u8], before: &[u8], after: &[u8]) -> CallEffect {
     let mut pe = Pe::new();
-    pe.code(INNER, &[0xc3]);
+    pe.code(INNER, inner);
     let mut bytes = before.to_vec();
     bytes.extend(call(CALLEE + before.len() as u32, INNER));
     bytes.extend_from_slice(after);
     one(&mut pe, CALLEE, &bytes)
 }
 
+/// A jump to other code ends the body as a return does. A trap, a frame that it links or a jump that
+/// nothing tells where it goes leaves nothing told.
+#[test]
+fn a_body_tells_what_it_leaves_before_it_jumps_to_other_code() {
+    let five = [0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    let ends = |name: Option<&str>, target: u32, code: &[u8]| {
+        let mut pe = Pe::new();
+        pe.code(target, &[0xc3]);
+        if let Some(name) = name {
+            pe.export(name, target);
+        }
+        let mut bytes = [&five[..], code, &[0xe9]].concat();
+        let next = CALLEE + bytes.len() as u32 + 4;
+        bytes.extend(target.wrapping_sub(next).to_le_bytes());
+        let left = one(&mut pe, CALLEE, &bytes).summary().left;
+        left.writes().len()
+    };
+    let other = Some("@App@Other$qqrv");
+    assert_eq!(ends(None, CALLER - 0x10, &[]), 1);
+    assert_eq!(ends(other, INNER, &[]), 1);
+    // test ecx, ecx; je over the next one
+    let trap = [0x85, 0xc9, 0x74, 1, 0xcc];
+    let open = [0x85, 0xc9, 0x74, 2, 0xff, 0xe2]; // jmp edx
+    // mov fs:[0], esp
+    let link = [0x64, 0x89, 0x25, 0, 0, 0, 0];
+    for code in [&trap[..], &open, &link] {
+        assert_eq!(ends(None, CALLER - 0x10, code), 0, "{code:02x?}");
+        assert_eq!(ends(other, INNER, code), 0, "{code:02x?}");
+    }
+}
+
+/// A body that jumps to other code says too that the dataflow refuses it.
+#[test]
+fn a_body_that_keeps_its_return_address_says_so_before_a_jump() {
+    // mov ecx, [esp+disp]; mov [edx], ecx; jmp INNER
+    for (disp, elsewhere) in [(0, true), (4, false)] {
+        let mut pe = Pe::new();
+        pe.code(INNER, &[0xc3]);
+        pe.export("@App@Other$qqrv", INNER);
+        let mut bytes = vec![0x8b, 0x4c, 0x24, disp, 0x89, 0x0a, 0xe9];
+        bytes.extend(INNER.wrapping_sub(CALLEE + 11).to_le_bytes());
+        let BodyInfo::Facts(facts) = one(&mut pe, CALLEE, &bytes).body else {
+            panic!("no facts");
+        };
+        assert_eq!(facts.tails, 1);
+        assert_eq!(facts.stack == ReturnStack::Elsewhere, elsewhere, "{disp}");
+    }
+}
+
+/// A body that jumps to other code after a call, and one that is only a jump to such a routine, leave
+/// nothing when the routine called may return with a frame that it links, or is not in the code.
+#[test]
+fn a_body_that_calls_a_linker_leaves_nothing_before_a_jump() {
+    let leaves = |called: Option<&[u8]>, only: bool| {
+        let mut pe = Pe::new();
+        let (out, real) = (CALLER - 0x10, if only { CALLEE - 0x40 } else { CALLEE });
+        pe.code(out, &[0xc3]);
+        pe.code(INNER, called.unwrap_or(&[0xc3]));
+        let to = if called.is_some() { INNER } else { 0x10 };
+        // push ebx; mov ebx, eax; the call; mov dword [ebx+8], 5; pop ebx; and jmp or ret
+        let mut bytes = vec![0x53, 0x8b, 0xd8];
+        bytes.extend(call(real + 3, to));
+        bytes.extend([0xc7, 0x43, 8, 5, 0, 0, 0, 0x5b]);
+        let jump =
+            |at: u32, to: u32| [&[0xe9][..], &to.wrapping_sub(at + 5).to_le_bytes()].concat();
+        if only {
+            bytes.push(0xc3);
+            pe.code(real, &bytes);
+            bytes = jump(CALLEE, real);
+        } else {
+            bytes.extend(jump(real + bytes.len() as u32, out));
+        }
+        one(&mut pe, CALLEE, &bytes).summary().left.writes().len()
+    };
+    for only in [false, true] {
+        assert_eq!(leaves(Some(&[0xc3]), only), 1, "{only}");
+        // mov fs:[0], esp; ret
+        let link = [0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3];
+        assert_eq!(leaves(Some(&link), only), 0, "{only}");
+        assert_eq!(leaves(None, only), 0, "{only}");
+    }
+}
+
+/// The code where many routines only jump is read once, and what it leaves does not depend on
+/// whether a call goes to it before.
+#[test]
+fn the_code_that_many_routines_jump_to_is_read_once() {
+    const LONG: usize = 1_000;
+    let real = CALLEE + 0x200;
+    let asked = |body: &[u8], targets: &[u32]| {
+        let mut pe = Pe::new();
+        pe.export("@App@Real$qqrv", real);
+        pe.code(real, body);
+        for at in 0..8 {
+            let stub = CALLEE + 16 * at;
+            let to = real.wrapping_sub(stub + 5).to_le_bytes();
+            pe.code(stub, &[&[0xe9][..], &to].concat());
+        }
+        caller(&mut pe, targets);
+        let (effects, refused, work) = effects_and_work(&pe.build(), generous());
+        assert_eq!(refused, None);
+        (effects, work)
+    };
+    let five = [0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    let long = [&[0x90; LONG][..], &five, &[0xc3]].concat();
+    let stubs: Vec<_> = (0..8).map(|at| CALLEE + 16 * at).collect();
+    let (first, one) = asked(&long, &stubs[..1]);
+    let (all, eight) = asked(&long, &stubs);
+    assert!(one > LONG as u64, "{one}");
+    assert!((eight - one) / 7 < LONG as u64 / 2, "{one} {eight}");
+    for effect in &all {
+        assert_eq!(effect.summary().left, first[0].summary().left);
+        assert_eq!(effect.summary().left.writes().len(), 1);
+    }
+    // mov fs:[0], esp, which refuses what the code leaves
+    let link = [&[0x64, 0x89, 0x25, 0, 0, 0, 0][..], &five, &[0xc3]].concat();
+    for body in [&long, &link] {
+        let (stub, _) = asked(body, &[stubs[0], real, stubs[1]]);
+        let (direct, _) = asked(body, &[real, stubs[1], stubs[0]]);
+        let summaries = |list: &[CallEffect], order: [usize; 3]| {
+            order.map(|at| {
+                let mut summary = list[at].summary();
+                // where the list of the cache has its writes depends on what was read before
+                summary.may.first = 0;
+                summary
+            })
+        };
+        assert_eq!(summaries(&stub, [0, 1, 2]), summaries(&direct, [2, 0, 1]));
+    }
+}
+
+/// The writes of the callee `bytes` in what it received in EAX, each at its distance.
+fn left_by_eax(bytes: &[u8]) -> Vec<(i32, Option<u32>)> {
+    let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
+    let writes = left.writes().iter();
+    assert!(left.is_empty() || left.base() == Received::Register(EAX));
+    let number = |put: Put| match put {
+        Put::Number(number) => number,
+        Put::Received(..) => panic!("{put:?}"),
+    };
+    writes
+        .map(|one| (one.disp, one.value.map(number)))
+        .collect()
+}
+
+/// A value that comes from no memory and that the dataflow does not know is another one. One that a
+/// load may bring is told only when the dataflow knows it.
+#[test]
+fn a_body_tells_the_values_that_it_only_writes() {
+    /// The value told of a write, if any is.
+    type Written = Option<Option<u32>>;
+    let (five, other, nothing) = (Some(Some(5)), Some(None), None);
+    // mov ecx, 5; mov edx, 6; test eax, eax; and mov [eax+8], ecx
+    let numbers = [0xb9, 5, 0, 0, 0, 0xba, 6, 0, 0, 0, 0x85, 0xc0];
+    let store = [0x89, 0x48, 8];
+    // test edx, edx; je to the next instruction
+    let ways = [0x85, 0xd2, 0x74, 0];
+    let cases: [(&str, Vec<u8>, Written); 21] = [
+        // push 5; pop [eax+8]
+        ("a pop", vec![0x6a, 5, 0x8f, 0x40, 8], five),
+        (
+            "a pop in another block",
+            [&[0x6a, 5][..], &ways, &[0x8f, 0x40, 8]].concat(),
+            five,
+        ),
+        // lock xadd [eax+8], ecx
+        (
+            "an exchange that adds",
+            vec![0xf0, 0x0f, 0xc1, 0x48, 8],
+            nothing,
+        ),
+        // push [edx]; pop [eax+8]
+        ("a pop of a load", vec![0xff, 0x32, 0x8f, 0x40, 8], nothing),
+        // push edx; pop [eax+8]
+        ("a pop of a register", vec![0x52, 0x8f, 0x40, 8], nothing),
+        ("movd", vec![0x66, 0x0f, 0x7e, 0x40, 8], other),
+        ("fstp of 4 bytes", vec![0xd9, 0x58, 8], other),
+        // a write of another size than a dword is another value too
+        ("fstp of 8 bytes", vec![0xdd, 0x58, 8], other),
+        ("movq", vec![0x66, 0x0f, 0xd6, 0x40, 8], other),
+        ("a byte", vec![0xc6, 0x40, 8, 0], other),
+        ("a word", vec![0x66, 0xc7, 0x40, 8, 0, 0], other),
+        // mov ecx, 5; mov [eax+8], cl
+        (
+            "a part of a number",
+            vec![0xb9, 5, 0, 0, 0, 0x88, 0x48, 8],
+            other,
+        ),
+        // mov [eax+8], cl
+        ("a part of a register", vec![0x88, 0x48, 8], nothing),
+        // lea edi, [eax+8]
+        ("stosd", vec![0x8d, 0x78, 8, 0xab], other),
+        ("rep stosd", vec![0x8d, 0x78, 8, 0xf3, 0xab], nothing),
+        ("movsd", vec![0x8d, 0x78, 8, 0xa5], nothing),
+        // add [eax+8], ecx
+        ("a sum", vec![0x01, 0x48, 8], nothing),
+        // cmove ecx, edx
+        (
+            "one of two numbers",
+            [&numbers[..], &[0x0f, 0x44, 0xca], &store].concat(),
+            other,
+        ),
+        (
+            "one of two numbers in another block",
+            [&numbers[..], &[0x0f, 0x44, 0xca], &ways, &store].concat(),
+            other,
+        ),
+        // cmove ecx, ebx
+        (
+            "a number or a register",
+            [&numbers[..], &[0x0f, 0x44, 0xcb], &store].concat(),
+            nothing,
+        ),
+        // je over mov [eax+8], ecx; jmp over movd
+        (
+            "one of two writes",
+            [
+                &numbers[..],
+                &[0x74, 5],
+                &store,
+                &[0xeb, 5, 0x66, 0x0f, 0x7e, 0x40, 8],
+            ]
+            .concat(),
+            other,
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        let alone: Vec<_> = expected.into_iter().map(|value| (8, value)).collect();
+        assert_eq!(
+            left_by_eax(&[&bytes[..], &[0xc3]].concat()),
+            alone,
+            "{name}"
+        );
+        // a repeated one may write there too
+        if name == "rep stosd" {
+            continue;
+        }
+        // mov dword [eax+16], 9, so that the body is read whatever the other write is
+        let read = [&[0xc7, 0x40, 16, 9, 0, 0, 0][..], &bytes, &[0xc3]].concat();
+        let both = [alone, vec![(16, Some(9))]].concat();
+        assert_eq!(left_by_eax(&read), both, "{name}, after another write");
+    }
+}
+
+/// A write that only puts a value is told by the received ESP or EBP too, whatever the distance is
+/// from the register that has the address.
+#[test]
+fn a_body_tells_what_it_only_writes_by_esp_and_by_ebp() {
+    let left = |bytes: &[u8]| {
+        let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
+        let writes = left.writes().iter();
+        let writes: Vec<_> = writes
+            .map(|one| match one.value {
+                Some(Put::Received(..)) => panic!("{one:?}"),
+                Some(Put::Number(number)) => (one.disp, one.size, Some(number)),
+                None => (one.disp, one.size, None),
+            })
+            .collect();
+        (left.base(), writes)
+    };
+    let eight = |base| (base, vec![(8, 4, None)]);
+    let movd = |tail: &[u8]| [&[0x66, 0x0f, 0x7e][..], tail].concat();
+    // push ebp; push eax; pop ebp; movd [ebp-8], xmm0, with eax+16 in ebp; pop ebp; ret
+    let by_ebp = [
+        &[0x55, 0x8d, 0x40, 16, 0x50, 0x5d][..],
+        &movd(&[0x45, 0xf8]),
+        &[0x5d, 0xc3],
+    ];
+    assert_eq!(left(&by_ebp.concat()), eight(Received::Register(EAX)));
+    // push 5; pop [ebp-8] in the place of the movd
+    let popped = [
+        &[0x55, 0x8d, 0x40, 16, 0x50, 0x5d][..],
+        &[0x6a, 5, 0x8f, 0x45, 0xf8, 0x5d, 0xc3],
+    ];
+    let five = (Received::Register(EAX), vec![(8, 4, Some(5))]);
+    assert_eq!(left(&popped.concat()), five);
+    // mov ecx, 8; movd [esp+ecx], xmm0; ret
+    let by_index = [&[0xb9, 8, 0, 0, 0][..], &movd(&[0x04, 0x0c]), &[0xc3]];
+    assert_eq!(left(&by_index.concat()), eight(Received::Register(ESP)));
+    // add esp, 8; movd [esp], xmm0; sub esp, 8; ret
+    let by_sum = [
+        &[0x83, 0xc4, 8][..],
+        &movd(&[0x04, 0x24]),
+        &[0x83, 0xec, 8, 0xc3],
+    ];
+    assert_eq!(left(&by_sum.concat()), eight(Received::Register(ESP)));
+    // a local of the body is no place of the caller
+    let local = [
+        &[0x55, 0x8b, 0xec, 0x51][..],
+        &movd(&[0x45, 0xfc]),
+        &[0x59, 0x5d, 0xc3],
+    ];
+    assert_eq!(left(&local.concat()).1, []);
+    // movq [eax+8], xmm0; and mov byte [eax+8], 0, on one of two paths
+    let movq = [0x66, 0x0f, 0xd6, 0x40, 8];
+    let wide = (Received::Register(EAX), vec![(8, 8, None)]);
+    assert_eq!(left(&[&movq[..], &[0xc3]].concat()), wide);
+    let paths = [
+        &[0x85, 0xd2, 0x74, 6][..],
+        &[0xc6, 0x40, 8, 0, 0xeb, 5],
+        &movq,
+        &[0xc3],
+    ];
+    let least = (Received::Register(EAX), vec![(8, 1, None)]);
+    assert_eq!(left(&paths.concat()), least);
+}
+
+/// A write of more than a dword leaves each of its dwords, whatever another write does to the others,
+/// and the order of the paths says nothing.
+#[test]
+fn a_body_tells_each_dword_of_a_wider_write() {
+    let left = |bytes: &[&[u8]]| {
+        let left = one(&mut Pe::new(), CALLEE, &bytes.concat()).summary().left;
+        assert_eq!(left.cut(), None);
+        let writes = left.writes().iter();
+        writes
+            .map(|one| (one.disp, one.size, one.value))
+            .collect::<Vec<_>>()
+    };
+    let movq: &[u8] = &[0x66, 0x0f, 0xd6, 0x40, 8]; // movq [eax+8], xmm0
+    let dword: &[u8] = &[0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    let second: &[u8] = &[0xc7, 0x40, 12, 5, 0, 0, 0]; // mov dword [eax+12], 5
+    let ret: &[u8] = &[0xc3];
+    let cases: [(&str, &[&[u8]], Vec<_>); 6] = [
+        (
+            // Who asks what is at 6 takes the first one that starts there.
+            "a dword in two of them after a word",
+            // mov word [eax+6], 5; mov dword [eax+6], 5
+            &[
+                &[0x66, 0xc7, 0x40, 6, 5, 0],
+                &[0xc7, 0x40, 6, 5, 0, 0, 0],
+                ret,
+            ],
+            vec![(6, 4, Some(Put::Number(5))), (6, 2, None)],
+        ),
+        (
+            "a dword after it",
+            &[movq, dword, ret],
+            vec![(8, 4, Some(Put::Number(5))), (12, 4, None)],
+        ),
+        (
+            "a byte after it",
+            // mov byte [eax+8], 0
+            &[movq, &[0xc6, 0x40, 8, 0], ret],
+            vec![(8, 8, None)],
+        ),
+        (
+            "a load after it",
+            // mov ecx, [edx]; mov [eax+8], ecx
+            &[movq, &[0x8b, 0x0a, 0x89, 0x48, 8], ret],
+            vec![(12, 4, None)],
+        ),
+        (
+            "16 bytes",
+            // movups [eax+8], xmm0
+            &[&[0x0f, 0x11, 0x40, 8], ret],
+            vec![(8, 16, None)],
+        ),
+        (
+            "10 bytes",
+            // fstp tbyte [eax+8]
+            &[&[0xdb, 0x78, 8], ret],
+            vec![(8, 10, None)],
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        assert_eq!(left(bytes), expected, "{name}");
+    }
+    // test edx, edx; je over the first one and a jmp over the other
+    let either = |one: &[&[u8]], other: &[&[u8]]| {
+        let (one, other) = (one.concat(), other.concat());
+        let over = [0x85, 0xd2, 0x74, one.len() as u8 + 2];
+        left(&[&over, &one, &[0xeb, other.len() as u8], &other, ret])
+    };
+    for (other, expected) in [
+        (&[dword][..], vec![(8, 4, None)]),
+        (&[dword, second], vec![(8, 8, None)]),
+    ] {
+        assert_eq!(either(&[movq], other), expected);
+        assert_eq!(either(other, &[movq]), expected);
+    }
+    // A number next to it keeps its own size.
+    let after: &[u8] = &[0x66, 0x0f, 0xd6, 0x40, 12]; // movq [eax+12], xmm0
+    let number = (8, 4, Some(Put::Number(5)));
+    assert_eq!(left(&[dword, after, ret]), [number, (12, 8, None)]);
+    // movups [eax+disp], xmm0, over more dwords than a routine is told to leave
+    let store = |at: u32| [&[0x0f, 0x11, 0x80][..], &at.wrapping_mul(16).to_le_bytes()].concat();
+    let many: Vec<u8> = (0..15).flat_map(store).collect();
+    assert_eq!(left(&[&many, ret]), [(0, 240, None)]);
+    // The same below the pointer, across it, and by words, in both orders.
+    for from in [-15_i32, -5] {
+        let many: Vec<u8> = (from..from + 10).flat_map(|at| store(at as u32)).collect();
+        assert_eq!(left(&[&many, ret]), [(16 * from, 160, None)]);
+    }
+    // mov word [eax+disp], 5
+    let word = |at: u32| [&[0x66, 0xc7, 0x80][..], &(2 * at).to_le_bytes(), &[5, 0]].concat();
+    let up: Vec<u8> = (0..100).flat_map(word).collect();
+    let down: Vec<u8> = (0..100).rev().flat_map(word).collect();
+    assert_eq!(left(&[&up, ret]), [(0, 200, None)]);
+    assert_eq!(left(&[&down, ret]), [(0, 200, None)]);
+    // mov dword [eax+disp], 5, in every other dword of what was cleared, which is one write with them
+    let field = |at: u32| [&[0xc7, 0x80][..], &(8 * at).to_le_bytes(), &[5, 0, 0, 0]].concat();
+    let fields = |count: u32| (0..count).flat_map(field).collect::<Vec<_>>();
+    let cleared = left(&[&many, &fields(30), ret]);
+    assert_eq!(cleared.len(), 31);
+    for (at, one) in cleared.into_iter().enumerate() {
+        let expected = match at {
+            0 => (0, 4, Some(Put::Number(5))),
+            1 => (4, 236, None),
+            _ => (8 * (at as i32 - 1), 4, Some(Put::Number(5))),
+        };
+        assert_eq!(one, expected);
+    }
+    // One more than there is room for is a limit that the summary tells.
+    let few: Vec<u8> = (0..17).flat_map(store).collect();
+    for (count, cut) in [(31, false), (32, true)] {
+        let bytes = [&few[..15 * 7], &fields(30), &field(31)[..], &field(32)].concat();
+        let bytes = [&bytes[..bytes.len() - 10 * (32 - count)], ret].concat();
+        let left = one(&mut Pe::new(), CALLEE, &bytes).summary().left;
+        assert_eq!(left.cut().is_some(), cut, "{count}");
+    }
+}
+
+/// What the routine received and leaves over a part of a wider write is told, since no return has
+/// the number that was there before it. One that only some paths leave says that the others have it.
+#[test]
+fn a_body_tells_what_it_received_over_a_wider_write() {
+    let left = |bytes: &[&[u8]]| {
+        let left = one(&mut Pe::new(), CALLEE, &bytes.concat()).summary().left;
+        let writes = left.writes().iter();
+        writes
+            .map(|one| (one.disp, one.size, one.value, one.or_other))
+            .collect::<Vec<_>>()
+    };
+    let wide: &[u8] = &[0x0f, 0x11, 0x00]; // movups [eax], xmm0
+    let word: &[u8] = &[0x66, 0xc7, 0x40, 4, 5, 0]; // mov word [eax+4], 5
+    let dword: &[u8] = &[0xc7, 0x40, 4, 5, 0, 0, 0]; // mov dword [eax+4], 5
+    let given: &[u8] = &[0x89, 0x50, 4]; // mov [eax+4], edx
+    let over: &[u8] = &[0x85, 0xd2, 0x74, 3]; // test edx, edx; je past it
+    let ret: &[u8] = &[0xc3];
+    let value = Some(Put::Received(Received::Register(EDX), 0));
+    let edx = (4, 4, value, false);
+    let cleared = (0, 16, None, false);
+    assert_eq!(left(&[wide, given, ret]), [cleared, edx]);
+    assert_eq!(left(&[word, given, ret]), [edx]);
+    assert_eq!(left(&[dword, given, ret]), [edx]);
+    let edx = (4, 4, value, true);
+    assert_eq!(left(&[wide, over, given, ret]), [cleared, edx]);
+    assert_eq!(left(&[word, over, given, ret]), [edx]);
+    assert_eq!(left(&[wide, given, wide, ret]), [cleared]);
+    // mov [eax+4], ecx, which is another one
+    let other: &[u8] = &[0x89, 0x48, 4];
+    let ecx = (4, 4, Some(Put::Received(Received::Register(ECX), 0)), true);
+    assert_eq!(left(&[given, over, other, ret]), [ecx, edx]);
+    assert_eq!(left(&[wide, given, over, other, ret]), [cleared, ecx, edx]);
+    // Both, and the number of the paths that go over them.
+    let over_two = [0x85, 0xd2, 0x74, 10];
+    let two = [&over_two[..], given, over, other];
+    let all = [cleared, ecx, edx];
+    assert_eq!(left(&[wide, &two.concat(), ret]), all);
+}
+
+/// What a routine received keeps its value when there is no room, since it may be what was there.
+#[test]
+fn a_body_leaves_out_what_it_received_and_not_its_value() {
+    for (count, is_cut) in [(31, false), (32, true)] {
+        // movups [eax+at], xmm0 over 160 bytes
+        let clear = (0..10_u32).flat_map(|at| {
+            let code = [0x0f, 0x11, 0x80].into_iter();
+            code.chain((16 * at).to_le_bytes())
+        });
+        // mov [eax+at], edx
+        let given = (1..=count).flat_map(|at: u32| {
+            let code = [0x89, 0x90].into_iter();
+            code.chain((4 * at).to_le_bytes())
+        });
+        let code: Vec<u8> = clear.chain(given).chain([0xc3]).collect();
+        let left = one(&mut Pe::new(), CALLEE, &code).summary().left;
+        assert_eq!(left.cut().is_some(), is_cut);
+        let values = left.writes().iter().filter(|write| write.value.is_some());
+        let blocks = MOST_LEFT - values.count();
+        assert_eq!((left.writes().len(), blocks), (MOST_LEFT, 1));
+    }
+}
+
+/// What another write goes over on every way to a return is told by no path, also when that one is in
+/// another block. A number in a part of it is enough.
+#[test]
+fn a_body_tells_nothing_of_what_it_clears_later() {
+    let left = |bytes: &[&[u8]]| {
+        let left = one(&mut Pe::new(), CALLEE, &bytes.concat()).summary().left;
+        let writes = left.writes().iter();
+        writes
+            .map(|one| (one.disp, one.size, one.value))
+            .collect::<Vec<_>>()
+    };
+    let wide: &[u8] = &[0x0f, 0x11, 0x00]; // movups [eax], xmm0
+    let word: &[u8] = &[0x66, 0xc7, 0x40, 6, 5, 0]; // mov word [eax+6], 5
+    let dword: &[u8] = &[0xc7, 0x40, 4, 5, 0, 0, 0]; // mov dword [eax+4], 5
+    let given: &[u8] = &[0x89, 0x50, 4]; // mov [eax+4], edx
+    let some: &[u8] = &[0x85, 0xc9, 0x74, 1, 0x90]; // test ecx, ecx; je +1; nop
+    let ret: &[u8] = &[0xc3];
+    let five = Some(Put::Number(5));
+    for (last, expected) in [
+        (wide, (0, 16, None)),
+        (word, (6, 2, None)),
+        (dword, (4, 4, five)),
+    ] {
+        assert_eq!(left(&[given, some, last, ret]), [expected]);
+        // test ecx, ecx; je over it, so that some path has no other
+        let over = [0x85, 0xc9, 0x74, 3];
+        assert_eq!(left(&[&over, given, last, ret]), [expected]);
+        // dec ecx; jne back to it
+        let turn = [0x49, 0x75, 0xfa];
+        assert_eq!(left(&[given, &turn, last, ret]), [expected]);
+    }
+    // The two returns, one with what was received and the other with the number.
+    let over = [0x85, 0xc9, 0x74, 1];
+    let edx = Some(Put::Received(Received::Register(EDX), 0));
+    assert_eq!(left(&[given, &over, ret, dword, ret]), [(4, 4, edx)]);
+}
+
+/// A dword changes when each path writes a number in some part of it, whatever the size of each write
+/// is and whichever other dword it goes over too.
+#[test]
+fn a_body_tells_a_dword_that_each_path_changes_in_part() {
+    let left = |bytes: &[&[u8]]| {
+        let left = one(&mut Pe::new(), CALLEE, &bytes.concat()).summary().left;
+        let writes = left.writes().iter();
+        writes
+            .map(|one| (one.disp, one.size, one.value))
+            .collect::<Vec<_>>()
+    };
+    let either = |one: &[u8], other: &[u8]| {
+        // test edx, edx; je over the first one and a jmp over the other
+        let over = [0x85, 0xd2, 0x74, one.len() as u8 + 2];
+        left(&[&over, one, &[0xeb, other.len() as u8], other, &[0xc3]])
+    };
+    let dword = |at: u8| [0xc7, 0x40, at, 5, 0, 0, 0]; // mov dword [eax+at], 5
+    let word = |at: u8| [0x66, 0xc7, 0x40, at, 5, 0]; // mov word [eax+at], 5
+    let cases: [(&[u8], &[u8], &[_]); 6] = [
+        (&dword(4), &word(6), &[(6, 2, None)]),
+        // mov [eax+6], edx, which is in two dwords, and the other path changes only the first
+        (&[0x89, 0x50, 6], &word(6), &[]),
+        (&word(4), &word(6), &[(4, 4, None)]),
+        // The number of the dword that starts in the middle is not the one of a return.
+        (&dword(4), &dword(6), &[(6, 2, None)]),
+        (&word(2), &dword(4), &[]),
+        // mov word [eax+4], cx, which may be what was there
+        (&dword(4), &[0x66, 0x89, 0x48, 4], &[]),
+    ];
+    for (one, other, expected) in cases {
+        assert_eq!(either(one, other), expected, "{one:x?} {other:x?}");
+        assert_eq!(either(other, one), expected, "{other:x?} {one:x?}");
+    }
+    let five = Some(Put::Number(5));
+    let next = [(8, 4, five), (6, 2, None)];
+    assert_eq!(left(&[&word(6), &dword(8), &[0xc3]]), [next[1], next[0]]);
+    // A dword that starts in the middle of another keeps its number, and the other is told with it.
+    let middle = [(0, 4, None), (2, 4, five)];
+    assert_eq!(left(&[&word(0), &dword(2), &[0xc3]]), middle);
+    let middle = [(2, 4, five), (4, 4, None)];
+    assert_eq!(left(&[&word(6), &dword(2), &[0xc3]]), middle);
+    // mov [edx], ecx, and mov ecx, [edx]; mov [ecx], eax, which may go over what was there
+    for other in [&[0x89, 0x0a][..], &[0x8b, 0x0a, 0x89, 0x01]] {
+        assert_eq!(left(&[&word(4), other, &word(6), &[0xc3]]), [(6, 2, None)]);
+    }
+    // test edx, edx; je to the next one, which is of another block
+    let over = [0x85, 0xd2, 0x74, 0];
+    assert_eq!(
+        left(&[&word(6), &over, &dword(8), &[0xc3]]),
+        [next[1], next[0]]
+    );
+}
+
+/// The bytes of a dword of each path of random writes say when it changes, and with what.
+#[test]
+fn what_a_body_leaves_is_what_the_bytes_of_every_path_say() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Byte {
+        Kept,
+        Number(u8),
+        Some,
+        Given(u8),
+        Unknown,
+    }
+    /// What a path leaves in a dword.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Dword {
+        Number,
+        Given(u8),
+        Other,
+    }
+    /// The code of a block and what it writes, by the first byte.
+    type Block = (Vec<u8>, Vec<(usize, Vec<Byte>)>);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |count: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) % count
+    };
+    let mut seen = [0; 6];
+    for round in 0..12000 {
+        // The dwords of each write are the ones of the caller, so all that changes is told.
+        let aligned = round % 2 == 0;
+        let mut parts: [Block; 6] = Default::default();
+        for (code, writes) in &mut parts {
+            for _ in 0..below(4) {
+                let at = below(17) as u8;
+                let start = if aligned { at & !3 } else { at };
+                let number = below(3) as u8;
+                let known = |size: usize| {
+                    let zeros = (1..size).map(|_| Byte::Number(0));
+                    std::iter::once(Byte::Number(number)).chain(zeros).collect()
+                };
+                let (bytes, at, left): (Vec<u8>, _, _) = match below(9) {
+                    0 => (vec![0xc6, 0x40, at, number], at, known(1)),
+                    1 => (vec![0x66, 0xc7, 0x40, at, number, 0], at, known(2)),
+                    2 | 3 => (vec![0xc7, 0x40, start, number, 0, 0, 0], start, known(4)),
+                    4 => (vec![0x66, 0x0f, 0xd6, 0x40, at], at, vec![Byte::Some; 8]),
+                    5 => (vec![0x0f, 0x11, 0x40, at], at, vec![Byte::Some; 16]),
+                    // mov [eax+start], ecx, with what was read
+                    6 => (vec![0x89, 0x48, start], start, vec![Byte::Unknown; 4]),
+                    // mov [eax+start], edx or ebx
+                    7 => (vec![0x89, 0x50, start], start, vec![Byte::Given(EDX); 4]),
+                    _ => (vec![0x89, 0x58, start], start, vec![Byte::Given(EBX); 4]),
+                };
+                code.extend(bytes);
+                writes.push((at.into(), left));
+            }
+        }
+        let codes = parts.each_ref().map(|(code, _)| &code[..]);
+        // test edx, edx; je over the first one and a jmp over the other
+        let either = |one: &[u8], other: &[u8]| {
+            let over = [0x85, 0xd2, 0x74, one.len() as u8 + 2];
+            [&over, one, &[0xeb, other.len() as u8], other].concat()
+        };
+        let code = [
+            &[0x8b, 0x0a], // mov ecx, [edx]
+            codes[0],
+            &either(codes[1], codes[2]),
+            codes[3],
+            &either(codes[4], &[]),
+            codes[5],
+            &[0xc3],
+        ];
+        let left = one(&mut Pe::new(), CALLEE, &code.concat()).summary().left;
+        assert_eq!(left.cut(), None);
+        let ways: [&[usize]; 4] = [
+            &[0, 1, 3, 4, 5],
+            &[0, 1, 3, 5],
+            &[0, 2, 3, 4, 5],
+            &[0, 2, 3, 5],
+        ];
+        let paths = ways.map(|way| {
+            let mut bytes = [Byte::Kept; 40];
+            for (at, left) in way.iter().flat_map(|&part| &parts[part].1) {
+                bytes[*at..at + left.len()].copy_from_slice(left);
+            }
+            bytes
+        });
+        let leaves = |path: &[Byte; 40], at: usize| {
+            let bytes = &path[at..at + 4];
+            let is_number = |byte: &Byte| matches!(byte, Byte::Number(_) | Byte::Some);
+            match bytes[0] {
+                _ if bytes.iter().any(is_number) => Dword::Number,
+                Byte::Given(reg) if bytes == [Byte::Given(reg); 4] => Dword::Given(reg),
+                _ => Dword::Other,
+            }
+        };
+        let writes = left.writes();
+        // The registers that the summary tells of the dword at `at`, and whether it tells it whole.
+        let told = |at: usize| {
+            let own = writes.iter().filter(|write| write.disp as usize == at);
+            let own = own.filter_map(|write| match write.value? {
+                Put::Number(_) => None,
+                Put::Received(Received::Register(reg), 0) => Some((reg, write.or_other)),
+                value => panic!("{value:?}"),
+            });
+            own.collect::<Vec<_>>()
+        };
+        let has_value = |at: usize| {
+            let mut values = writes.iter().filter(|write| write.value.is_some());
+            values.any(|write| (at..at + 4).contains(&(write.disp as usize)))
+        };
+        for write in writes {
+            let at = write.disp as usize;
+            match write.value {
+                Some(Put::Number(number)) => {
+                    let expected = number.to_le_bytes().map(Byte::Number);
+                    for path in &paths {
+                        assert_eq!(path[at..at + 4], expected, "{write:?}");
+                    }
+                    seen[0] += 1;
+                }
+                Some(Put::Received(..)) => {
+                    let own = told(at);
+                    let is_told = |path: &[Byte; 40]| match leaves(path, at) {
+                        Dword::Number => own[0].1,
+                        Dword::Given(reg) => own.iter().any(|&(own, _)| own == reg),
+                        Dword::Other => false,
+                    };
+                    assert!(paths.iter().all(is_told), "{own:?} {paths:?}");
+                    seen[own.len().min(2)] += 1;
+                }
+                None => {
+                    let end = at + usize::from(write.size);
+                    for dword in (at / 4 * 4..end).step_by(4) {
+                        // The bytes of a value inside it are of that one.
+                        let near = dword.saturating_sub(3)..=dword;
+                        let changed = |path: &[Byte; 40]| leaves(path, dword) == Dword::Number;
+                        assert!(
+                            near.into_iter().any(has_value) || paths.iter().all(changed),
+                            "{write:?} {writes:?} {paths:?}"
+                        );
+                    }
+                    seen[3] += 1;
+                }
+            }
+        }
+        for dword in (0..40).step_by(4).filter(|_| aligned) {
+            let paths = paths.each_ref().map(|path| leaves(path, dword));
+            let own = told(dword);
+            if paths.contains(&Dword::Other) {
+                let is_over = |write: &dataflow::Write| {
+                    let at = write.disp as usize;
+                    at < dword + 4 && at + usize::from(write.size) > dword
+                };
+                assert!(!writes.iter().any(is_over), "{dword}: {writes:?} {paths:?}");
+                continue;
+            }
+            let given = [EBX, EDX].map(|reg| paths.contains(&Dword::Given(reg)));
+            let count = given.iter().filter(|&&given| given).count();
+            let or_other = count > 1 || paths.contains(&Dword::Number);
+            let expected = [EBX, EDX].iter().zip(given).filter(|(_, given)| *given);
+            let expected: Vec<_> = expected.map(|(&reg, _)| (reg, or_other)).collect();
+            assert_eq!(own, expected, "{dword}: {writes:?} {paths:?}");
+            let is_over = |write: &dataflow::Write| {
+                let at = write.disp as usize;
+                at < dword + 4 && at + usize::from(write.size) > dword
+            };
+            assert!(writes.iter().any(is_over), "{dword}: {writes:?} {paths:?}");
+            seen[4 + usize::from(or_other && count > 0)] += 1;
+        }
+    }
+    assert!(seen.iter().all(|&count| count > 200), "{seen:?}");
+}
+
+/// A write by `fs` that is of no exception frame of the flow keeps the body from being exact. What
+/// it leaves is told when it returns with no frame linked.
+#[test]
+fn a_body_that_writes_in_the_block_of_the_thread_tells_what_it_leaves() {
+    let five = [0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    // mov dword fs:[14h], 0; and the same with a trap that test ecx, ecx; je goes over
+    let field = [0x64, 0xc7, 0x05, 0x14, 0, 0, 0, 0, 0, 0, 0];
+    let trap = [0x85, 0xc9, 0x74, 1, 0xcc];
+    let link = [0x64, 0x89, 0x25, 0, 0, 0, 0]; // mov fs:[0], esp
+    let left = |code: &[&[u8]]| left_by_eax(&[&five[..], &code.concat(), &[0xc3]].concat());
+    assert_eq!(left(&[&field]), [(8, Some(5))]);
+    assert_eq!(left(&[&field, &trap]), []);
+    assert_eq!(left(&[&link]), []);
+}
+
+/// A body that ends in other code is read further only when it may leave a number, and the search
+/// of the block of each jump is paid for.
+#[test]
+fn the_costs_of_a_body_that_jumps_to_other_code() {
+    let work = |code: &[u8]| {
+        let mut pe = Pe::new();
+        let mut bytes = [code, &[0xe9]].concat();
+        let next = CALLEE + bytes.len() as u32 + 4;
+        bytes.extend((CALLER - 0x10).wrapping_sub(next).to_le_bytes());
+        pe.code(CALLER - 0x10, &[0xc3]);
+        pe.code(CALLEE, &bytes);
+        caller(&mut pe, &[CALLEE]);
+        effects_and_work(&pe.build(), generous()).2
+    };
+    let costs = [
+        work(&[0x8b, 0xc1]),                // mov eax, ecx
+        work(&[0xc7, 0x40, 8, 5, 0, 0, 0]), // mov dword [eax+8], 5
+    ];
+    assert_eq!(costs, [297, 526]);
+}
+
+/// The returns have in EAX what the body received there, or a number, only when each of them shows it.
+#[test]
+fn a_body_tells_what_it_gives_back_in_eax() {
+    use GivesBack::{Number, NumberOrReceived, Object, ObjectOrReceived, Received, Unshown};
+    let number = [0xb8, 5, 0, 0, 0]; // mov eax, 5
+    // push ebp; mov ebp, esp; the code; pop ebp; ret
+    let framed = |code: &[u8]| [&[0x55, 0x8b, 0xec][..], code, &[0x5d, 0xc3]].concat();
+    // test edx, edx; je over the number
+    let branch = [&[0x85, 0xd2, 0x74, 5][..], &number].concat();
+    let both = [&number[..], &branch].concat();
+    let cases: [(&str, &[u8], GivesBack); 18] = [
+        ("nothing", &[], Received),
+        ("a number", &number, Number(5)),
+        (
+            "a number by ecx",
+            &[0xb9, 5, 0, 0, 0, 0x8b, 0xc1],
+            Number(5),
+        ),
+        ("a number by the stack", &[0x6a, 5, 0x58], Number(5)),
+        ("an address", &[0x8d, 0x05, 5, 0, 0, 0], Number(5)),
+        ("on one path", &branch, NumberOrReceived(5)),
+        ("the same on both paths", &both, Number(5)),
+        // mov ecx, eax; xor eax, eax; mov eax, ecx
+        (
+            "kept in ecx",
+            &[0x8b, 0xc8, 0x33, 0xc0, 0x8b, 0xc1],
+            Received,
+        ),
+        // mov ecx, eax; xor eax, eax; and lea eax, [ecx]; add eax, ecx; or eax, eax
+        ("by lea", &[0x8b, 0xc8, 0x33, 0xc0, 0x8d, 0x01], Received),
+        ("by or", &[0x0b, 0xc0], Received),
+        ("by add", &[0x8b, 0xc8, 0x33, 0xc0, 0x03, 0xc1], Received),
+        // mov ecx, eax; cmove eax, ecx
+        ("by cmov", &[0x8b, 0xc8, 0x0f, 0x44, 0xc1], Received),
+        // push eax; mov al, 1; pop eax
+        ("kept in the stack", &[0x50, 0xb0, 1, 0x58], Received),
+        ("a part", &[0xb0, 1], Unshown),              // mov al, 1
+        ("a load", &[0x8b, 0x00], Unshown),           // mov eax, [eax]
+        ("another register", &[0x8b, 0xc2], Unshown), // mov eax, edx
+        ("a sum", &[0x83, 0xc0, 4], Unshown),         // add eax, 4
+        ("another number", &[0x83, 0xc8, 0xff], Number(u32::MAX)), // or eax, -1
+    ];
+    for (name, code, gives) in cases {
+        let plain = [code, &[0xc3]].concat();
+        for body in [plain, framed(code)] {
+            let found = one(&mut Pe::new(), CALLEE, &body).summary().gives_eax;
+            assert_eq!(found, gives, "{name}, {body:02x?}");
+        }
+    }
+    let around = |before: &[u8], after: &[u8]| with_call(before, after).summary().gives_eax;
+    assert_eq!(around(&[], &[0xc3]), Unshown);
+    assert_eq!(around(&[], &[&number[..], &[0xc3]].concat()), Number(5));
+    // push eax; the call, which may have it as an argument; pop eax; ret
+    assert_eq!(around(&[0x50], &[0x58, 0xc3]), Unshown);
+    // What the call leaves in EBX is supposed by the convention.
+    // push ebx; mov ebx, eax; the call; mov eax, ebx; pop ebx; ret
+    let kept = around(&[0x53, 0x8b, 0xd8], &[0x8b, 0xc3, 0x5b, 0xc3]);
+    assert_eq!(kept, Received);
+    // What a body puts in the dword whose address it gives back.
+    const AT: u32 = 0x0050_0000;
+    let put = [0xc7, 0x05, 0, 0, 0x50, 0, 5, 0, 0, 0]; // mov dword [AT], 5
+    let six = [0xc7, 0x05, 0, 0, 0x50, 0, 6, 0, 0, 0]; // mov dword [AT], 6
+    let give = [0xb8, 0, 0, 0x50, 0]; // mov eax, AT
+    let ret = [0xc3];
+    let cases: [(&str, &[&[u8]], GivesBack); 17] = [
+        ("a number", &[&put, &give], Object(5)),
+        ("the last one", &[&six, &put, &give], Object(5)),
+        // mov ecx, 5; mov [AT], ecx
+        (
+            "by ecx",
+            &[&[0xb9, 5, 0, 0, 0, 0x89, 0x0d, 0, 0, 0x50, 0], &give],
+            Object(5),
+        ),
+        // push ecx; pop ecx
+        (
+            "then one in the frame",
+            &[&put, &[0x51, 0x59], &give],
+            Object(5),
+        ),
+        // mov [edx], ecx
+        (
+            "then one anywhere",
+            &[&put, &[0x89, 0x0a], &give],
+            Number(AT),
+        ),
+        // mov [AT], ecx
+        (
+            "then an unknown one",
+            &[&put, &[0x89, 0x0d, 0, 0, 0x50, 0], &give],
+            Number(AT),
+        ),
+        // mov word [AT], 5
+        (
+            "half of it",
+            &[&[0x66, 0xc7, 0x05, 0, 0, 0x50, 0, 5, 0], &give],
+            Number(AT),
+        ),
+        // mov dword [AT+4], 5
+        (
+            "the next dword",
+            &[&[0xc7, 0x05, 4, 0, 0x50, 0, 5, 0, 0, 0], &give],
+            Number(AT),
+        ),
+        // test edx, edx; je past it
+        (
+            "on one path",
+            &[&[0x85, 0xd2, 0x74, 10], &put, &give],
+            Number(AT),
+        ),
+        ("nothing", &[&give], Number(AT)),
+        // test edx, edx; jne past the ret
+        (
+            "an object or what was received",
+            &[&[0x85, 0xd2, 0x75, 1], &ret, &put, &give],
+            ObjectOrReceived(5),
+        ),
+        // test edx, edx; je past the ret
+        (
+            "the same in the other order",
+            &[&[0x85, 0xd2, 0x74, 16], &put, &give, &ret],
+            ObjectOrReceived(5),
+        ),
+        (
+            "a number or what was received",
+            &[&[0x85, 0xd2, 0x75, 1], &ret, &number],
+            NumberOrReceived(5),
+        ),
+        // mov ecx, 5; cmove eax, ecx
+        (
+            "the same by cmov",
+            &[&[0xb9, 5, 0, 0, 0, 0x0f, 0x44, 0xc1]],
+            NumberOrReceived(5),
+        ),
+        // test edx, edx; jne to mov eax, 6; mov eax, 5; ret
+        (
+            "one of two numbers",
+            &[&[0x85, 0xd2, 0x75, 6], &number, &ret, &[0xb8, 6, 0, 0, 0]],
+            Unshown,
+        ),
+        // the same with add eax, 4 in the place of the last one
+        (
+            "a number or a sum",
+            &[&[0x85, 0xd2, 0x75, 6], &number, &ret, &[0x83, 0xc0, 4]],
+            Unshown,
+        ),
+        // two jumps, a number, what was received and the number again
+        (
+            "a number, what was received and the number",
+            &[
+                &[0x85, 0xd2, 0x75, 6],
+                &number,
+                &ret,
+                &[0x85, 0xc9, 0x75, 1],
+                &ret,
+                &number,
+            ],
+            NumberOrReceived(5),
+        ),
+    ];
+    for (name, code, gives) in cases {
+        let body = [&code.concat()[..], &ret].concat();
+        let found = one(&mut Pe::new(), CALLEE, &body).summary().gives_eax;
+        assert_eq!(found, gives, "{name}");
+    }
+    assert_eq!(around(&put, &[&give[..], &ret].concat()), Number(AT));
+}
+
+/// A body also leaves what it received, with a number added to it.
+#[test]
+fn a_body_tells_what_it_leaves_of_what_it_received() {
+    let of = |bytes: &[u8]| {
+        let left = one(&mut Pe::new(), CALLEE, bytes).summary().left;
+        let found = left.writes().iter().map(|one| (one.disp, one.value));
+        (left.base(), found.collect::<Vec<_>>())
+    };
+    let put = |from, more| Some(Put::Received(from, more));
+    let [eax, ecx, edx] = [EAX, ECX, EDX].map(Received::Register);
+    let (esp, record) = (Received::Register(ESP), Received::Record);
+    let nothing = (esp, vec![]);
+    // mov [eax+8], ecx; ret
+    assert_eq!(of(&[0x89, 0x48, 8, 0xc3]), (eax, vec![(8, put(ecx, 0))]));
+    // xchg [eax+8], ecx; ret
+    assert_eq!(of(&[0x87, 0x48, 8, 0xc3]), (eax, vec![(8, put(ecx, 0))]));
+    // mov edx, ecx; mov [eax+8], edx; ret
+    let copied = [0x8b, 0xd1, 0x89, 0x50, 8, 0xc3];
+    assert_eq!(of(&copied), (eax, vec![(8, put(ecx, 0))]));
+    // mov ecx, fs:[0]; mov [eax+8], ecx; ret
+    let of_fs = [0x64, 0x8b, 0x0d, 0, 0, 0, 0, 0x89, 0x48, 8, 0xc3];
+    assert_eq!(of(&of_fs), (eax, vec![(8, put(record, 0))]));
+    // mov [esp+4], ecx; ret
+    let argument = [0x89, 0x4c, 0x24, 4, 0xc3];
+    assert_eq!(of(&argument), (esp, vec![(4, put(ecx, 0))]));
+    // add esp, 12 or lea esp, [esp+12]; push ecx; sub esp, 8; ret
+    for up in [&[0x83, 0xc4, 12][..], &[0x8d, 0x64, 0x24, 12]] {
+        let pushed = [up, &[0x51, 0x83, 0xec, 8, 0xc3]].concat();
+        assert_eq!(of(&pushed), (esp, vec![(8, put(ecx, 0))]));
+    }
+    // push ebp; mov ebp, esp; leave; add esp, 12; push ecx; sub esp, 8; ret
+    let left = [
+        0x55, 0x8b, 0xec, 0xc9, 0x83, 0xc4, 12, 0x51, 0x83, 0xec, 8, 0xc3,
+    ];
+    assert_eq!(of(&left), (esp, vec![(8, put(ecx, 0))]));
+    // lea ecx, [esp+8]; mov [esp+12], ecx; ret
+    let by_esp = [0x8d, 0x4c, 0x24, 8, 0x89, 0x4c, 0x24, 12, 0xc3];
+    assert_eq!(of(&by_esp), (esp, vec![(12, put(esp, 8))]));
+    // push ebp; mov ebp, esp; lea ecx, [ebp+16]; mov [ebp+12], ecx; pop ebp; ret
+    let by_ebp = [0x55, 0x8b, 0xec, 0x8d, 0x4d, 16, 0x89, 0x4d, 12, 0x5d, 0xc3];
+    assert_eq!(of(&by_ebp), (esp, vec![(8, put(esp, 12))]));
+    // mov ecx, [esp+4]; add ecx, 4; mov [edx], ecx; ret
+    let argument = [0x8b, 0x4c, 0x24, 4, 0x83, 0xc1, 4, 0x89, 0x0a, 0xc3];
+    let given = put(Received::Argument(4), 4);
+    assert_eq!(of(&argument), (edx, vec![(0, given)]));
+    // mov ecx, [esp+4]; mov [edx], ecx; ret
+    let as_given = [0x8b, 0x4c, 0x24, 4, 0x89, 0x0a, 0xc3];
+    let given = put(Received::Argument(4), 0);
+    assert_eq!(of(&as_given), (edx, vec![(0, given)]));
+    // push ebp; mov ebp, esp; push ecx; mov ecx, [ebp-4]; mov [edx], ecx; mov esp, ebp; pop ebp; ret
+    let kept = [
+        0x55, 0x8b, 0xec, 0x51, 0x8b, 0x4d, 0xfc, 0x89, 0x0a, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    assert_eq!(of(&kept), (edx, vec![(0, put(ecx, 0))]));
+    // mov ecx, fs:[0]; lea edx, [ecx+4]; sub edx, 8; mov [ecx+8], edx; ret
+    let load = [0x64, 0x8b, 0x0d, 0, 0, 0, 0];
+    let of_record = [0x8d, 0x51, 4, 0x83, 0xea, 8, 0x89, 0x51, 8, 0xc3];
+    let by_record = [&load[..], &of_record].concat();
+    assert_eq!(of(&by_record), (record, vec![(8, put(record, -4))]));
+    // The same with mov dword fs:[0], 0 before it, so the load gives another record.
+    let written = [0x64, 0xc7, 0x05, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(of(&[&written[..], &by_record].concat()), nothing);
+    // mov ecx, fs:[0]; lea edx, [ecx+4]; movzx edx, byte [eax]; mov [ecx+8], edx; ret
+    let replaced = [0x8d, 0x51, 4, 0x0f, 0xb6, 0x10, 0x89, 0x51, 8, 0xc3];
+    assert_eq!(of(&[&load[..], &replaced].concat()), nothing);
+    // mov ecx, [esp+4]; mov [esp+4], ecx; ret, what was there
+    let same = [0x8b, 0x4c, 0x24, 4, 0x89, 0x4c, 0x24, 4, 0xc3];
+    assert_eq!(of(&same), nothing);
+    // mov byte [edx], 1; mov ecx, [esp+4]; mov [edx+8], ecx; ret, where the argument may be another
+    // and only the byte is told
+    let supposed = [0xc6, 0x02, 1, 0x8b, 0x4c, 0x24, 4, 0x89, 0x4a, 8, 0xc3];
+    assert_eq!(of(&supposed), (edx, vec![(0, None)]));
+    // mov ecx, [ecx]; mov [eax+8], ecx; ret, a value of the memory
+    assert_eq!(of(&[0x8b, 0x09, 0x89, 0x48, 8, 0xc3]), nothing);
+    // test edx, edx; je +4; mov [eax+8], ecx; ret; mov [eax+8], edx; ret, where the caller has to
+    // know both
+    let either = [
+        0x85, 0xd2, 0x74, 4, 0x89, 0x48, 8, 0xc3, 0x89, 0x50, 8, 0xc3,
+    ];
+    let both = vec![(8, put(ecx, 0)), (8, put(edx, 0))];
+    assert_eq!(of(&either), (eax, both));
+    // push ebp; mov ebp, esp; push ecx; mov [ebp-4], edx; mov esp, ebp; pop ebp; ret
+    let own = [
+        0x55, 0x8b, 0xec, 0x51, 0x89, 0x55, 0xfc, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    assert_eq!(of(&own), nothing);
+}
+
+/// What a body leaves for certain is told by what it received, and what may change it hides it.
+#[test]
+fn a_body_tells_the_numbers_that_it_leaves_in_what_it_received() {
+    let eax = [0xc7, 0x40, 8, 5, 0, 0, 0]; // mov dword [eax+8], 5
+    let other = [0xc7, 0x40, 8, 6, 0, 0, 0]; // mov dword [eax+8], 6
+    let load = [0x64, 0x8b, 0x0d, 0, 0, 0, 0]; // mov ecx, fs:[0]
+    let record = [0xc7, 0x41, 8, 5, 0, 0, 0]; // mov dword [ecx+8], 5
+    let ret = [0xc3];
+    // test edx, edx; je +8
+    let branch = [0x85, 0xd2, 0x74, 8];
+    let five = Some((8, Some(5)));
+    // the base, and the distance and the value of the only write
+    type Leaves = (Received, Option<(i32, Option<u32>)>);
+    let nothing: Leaves = (Received::Register(ESP), None);
+    let cases: [(&str, Vec<u8>, Leaves); 29] = [
+        (
+            "a register",
+            [&eax[..], &ret].concat(),
+            (Received::Register(EAX), five),
+        ),
+        // xor ecx, ecx; mov [eax+8], ecx
+        (
+            "a zero",
+            vec![0x31, 0xc9, 0x89, 0x48, 8, 0xc3],
+            (Received::Register(EAX), Some((8, Some(0)))),
+        ),
+        // mov dword [esp+4], 5; mov [edx], eax; mov ecx, [esp+4]; mov [eax+8], ecx, where the second
+        // store may be over the 5
+        (
+            "a number under a hypothesis",
+            vec![
+                0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0x89, 0x02, 0x8b, 0x4c, 0x24, 4, 0x89, 0x48, 8,
+                0xc3,
+            ],
+            nothing,
+        ),
+        // mov [esp+4], eax; mov [edx], ecx; mov ecx, [esp+4]; mov dword [ecx+8], 5, where the second
+        // store may be over the EAX
+        (
+            "an address under a hypothesis",
+            [
+                &[0x89, 0x44, 0x24, 4, 0x89, 0x0a, 0x8b, 0x4c, 0x24, 4][..],
+                &record,
+                &ret,
+            ]
+            .concat(),
+            nothing,
+        ),
+        // mov byte [eax+8], 5
+        (
+            "a byte",
+            vec![0xc6, 0x40, 8, 5, 0xc3],
+            (Received::Register(EAX), Some((8, None))),
+        ),
+        // mov [eax+4], ecx
+        (
+            "a value right before it",
+            [&eax[..], &[0x89, 0x48, 4], &ret].concat(),
+            (Received::Register(EAX), five),
+        ),
+        // mov dword [edi+8], 5; rep stosd
+        (
+            "a fill of any length before it",
+            vec![0xc7, 0x47, 8, 5, 0, 0, 0, 0xf3, 0xab, 0xc3],
+            nothing,
+        ),
+        // sub esp, 10h; mov edi, esp; rep stosd; add esp, 10h
+        (
+            "a fill of any length in the frame",
+            [
+                &eax[..],
+                &[0x83, 0xec, 16, 0x8b, 0xfc, 0xf3, 0xab, 0x83, 0xc4, 16],
+                &ret,
+            ]
+            .concat(),
+            nothing,
+        ),
+        // pop ecx; pop edx; push 5; push ecx
+        (
+            "a push over an argument",
+            vec![0x59, 0x5a, 0x6a, 5, 0x51, 0xc3],
+            (Received::Register(ESP), Some((4, Some(5)))),
+        ),
+        // push 5; pop ecx; mov [eax+8], ecx
+        (
+            "a register given back",
+            vec![0x6a, 5, 0x59, 0x89, 0x48, 8, 0xc3],
+            (Received::Register(EAX), five),
+        ),
+        // push 5; mov ecx, [esp]; pop edx; mov [eax+8], ecx
+        (
+            "a number of the frame",
+            vec![0x6a, 5, 0x8b, 0x0c, 0x24, 0x5a, 0x89, 0x48, 8, 0xc3],
+            (Received::Register(EAX), five),
+        ),
+        // push 5; mov edx, esp; mov ecx, [edx]; pop edx; mov [eax+8], ecx
+        (
+            "a number of the frame by another register",
+            vec![0x6a, 5, 0x8b, 0xd4, 0x8b, 0x0a, 0x5a, 0x89, 0x48, 8, 0xc3],
+            (Received::Register(EAX), five),
+        ),
+        // push 5; lea edx, [esp]; mov ecx, [edx]; pop edx; mov [eax+8], ecx
+        (
+            "a number of the frame by an address",
+            vec![
+                0x6a, 5, 0x8d, 0x14, 0x24, 0x8b, 0x0a, 0x5a, 0x89, 0x48, 8, 0xc3,
+            ],
+            (Received::Register(EAX), five),
+        ),
+        // mov ecx, 5; jmp +0; xchg [eax+8], ecx
+        (
+            "a number of another block",
+            vec![0xb9, 5, 0, 0, 0, 0xeb, 0, 0x87, 0x48, 8, 0xc3],
+            (Received::Register(EAX), five),
+        ),
+        // push 5; pop ecx; mov ecx, [edx]; mov [eax+8], ecx
+        (
+            "a value of the memory",
+            vec![0x6a, 5, 0x59, 0x8b, 0x0a, 0x89, 0x48, 8, 0xc3],
+            nothing,
+        ),
+        // push ebp; mov ebp, esp; push edx; push edx; push edx; mov esp, ebp; pop ebp; pop ecx;
+        // pop edx; push 5; push ecx
+        (
+            "a push after the frame",
+            vec![
+                0x55, 0x8b, 0xec, 0x52, 0x52, 0x52, 0x8b, 0xe5, 0x5d, 0x59, 0x5a, 0x6a, 5, 0x51,
+                0xc3,
+            ],
+            (Received::Register(ESP), Some((4, Some(5)))),
+        ),
+        // mov ecx, 5; pushad; mov edx, [esp+18h]; add esp, 20h; mov [eax+8], edx
+        (
+            "a number of a pushad",
+            vec![
+                0xb9, 5, 0, 0, 0, 0x60, 0x8b, 0x54, 0x24, 0x18, 0x83, 0xc4, 0x20, 0x89, 0x50, 8,
+                0xc3,
+            ],
+            (Received::Register(EAX), five),
+        ),
+        // pop ecx; pop edx; jmp +0; push 5; push ecx
+        (
+            "a push of another block",
+            vec![0x59, 0x5a, 0xeb, 0, 0x6a, 5, 0x51, 0xc3],
+            (Received::Register(ESP), Some((4, Some(5)))),
+        ),
+        // mov dword [esp+4], 5; ret 4
+        (
+            "an argument",
+            vec![0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0xc2, 4, 0],
+            (Received::Register(ESP), Some((4, Some(5)))),
+        ),
+        // mov eax, [esp+4]; mov dword [eax+8], 5; ret
+        (
+            "by an argument",
+            [&[0x8b, 0x44, 0x24, 4][..], &eax, &ret].concat(),
+            (Received::Argument(4), five),
+        ),
+        (
+            "one value or the other",
+            [&branch[..], &eax, &ret, &other, &ret].concat(),
+            (Received::Register(EAX), Some((8, None))),
+        ),
+        (
+            "on one path",
+            [&branch[..], &eax, &ret, &ret].concat(),
+            nothing,
+        ),
+        // mov byte [eax+0Bh], 1
+        (
+            "a part of it after",
+            [&eax[..], &[0xc6, 0x40, 0x0b, 1], &ret].concat(),
+            (Received::Register(EAX), Some((8, None))),
+        ),
+        // mov ecx, [ecx] before it and mov [edx], ecx, a value of the memory that may go to the same
+        // place
+        (
+            "another address after",
+            [&[0x8b, 0x09][..], &eax, &[0x89, 0x0a], &ret].concat(),
+            nothing,
+        ),
+        (
+            "another address before",
+            [&[0x89, 0x0a][..], &eax, &ret].concat(),
+            (Received::Register(EAX), five),
+        ),
+        (
+            "the record of the last frame",
+            [&load[..], &record, &ret].concat(),
+            (Received::Record, five),
+        ),
+        // xor eax, eax; mov ecx, fs:[eax]
+        (
+            "the record by a register",
+            [&[0x31, 0xc0, 0x64, 0x8b, 0x08][..], &record, &ret].concat(),
+            (Received::Record, five),
+        ),
+        // mov ecx, [edx]
+        (
+            "by another load",
+            [&[0x8b, 0x0a][..], &record, &ret].concat(),
+            nothing,
+        ),
+        // mov ecx, fs:[4], which is no record
+        (
+            "another field of the thread",
+            [&[0x64, 0x8b, 0x0d, 4, 0, 0, 0][..], &record, &ret].concat(),
+            nothing,
+        ),
+    ];
+    for (name, bytes, (base, write)) in cases {
+        let left = one(&mut Pe::new(), CALLEE, &bytes).summary().left;
+        let number = |one: &dataflow::Write| match one.value {
+            Some(Put::Number(number)) => Some((one.disp, Some(number))),
+            Some(Put::Received(..)) => None,
+            None => Some((one.disp, None)),
+        };
+        let found: Vec<_> = left.writes().iter().filter_map(number).collect();
+        assert_eq!(found, write.into_iter().collect::<Vec<_>>(), "{name}");
+        assert_eq!((left.base(), left.cut().is_some()), (base, false), "{name}");
+    }
+    let called = with_call(&eax, &ret).summary().left;
+    assert!(called.is_empty());
+    // push ebx; mov ebx, eax; the call; mov dword [ebx+8], 5; pop ebx; ret, where the address rests
+    // on the convention of the call, as every position of the caller does
+    let by_ebx = [0xc7, 0x43, 8, 5, 0, 0, 0, 0x5b, 0xc3];
+    let supposed = with_call(&[0x53, 0x8b, 0xd8], &by_ebx).summary().left;
+    assert_eq!(
+        (supposed.base(), supposed.writes().len()),
+        (Received::Register(EAX), 1)
+    );
+    // the routine called may leave another record there
+    let after = [&load[..], &record, &ret].concat();
+    assert!(with_call(&[], &after).summary().left.is_empty());
+    let writes = |places: std::ops::Range<u32>| -> Vec<u8> {
+        let one = |at: u32| {
+            let place = (4 * at).to_le_bytes();
+            // mov dword [eax+at], 5
+            [&[0xc7, 0x80][..], &place, &5u32.to_le_bytes()].concat()
+        };
+        places.flat_map(one).collect()
+    };
+    // je over all the places but the last one, which every path writes
+    for (count, cut) in [(512, false), (513, true)] {
+        let some = writes(0..count - 1);
+        let over = (some.len() as u32).to_le_bytes();
+        let last = writes(count - 1..count);
+        let body = [&[0x85, 0xd2, 0x0f, 0x84][..], &over, &some, &last, &ret].concat();
+        let left = one(&mut Pe::new(), CALLEE, &body).summary().left;
+        assert_eq!(
+            (left.writes().len(), left.cut().is_some()),
+            (usize::from(!cut), cut)
+        );
+    }
+    for count in [MOST_LEFT, MOST_LEFT + 1] {
+        let body = [writes(0..count as u32), ret.to_vec()].concat();
+        let left = one(&mut Pe::new(), CALLEE, &body);
+        let left = left.summary().left;
+        assert_eq!(
+            (left.writes().len(), left.cut().is_some()),
+            (MOST_LEFT, count > MOST_LEFT)
+        );
+    }
+    // on both sides of EAX, the nearest ones are told
+    let around = |at: i32| [&[0xc7, 0x80][..], &(8 * at).to_le_bytes(), &[5, 0, 0, 0]].concat();
+    let body = [(-20..20).flat_map(around).collect(), ret.to_vec()].concat();
+    let left = one(&mut Pe::new(), CALLEE, &body).summary().left;
+    let mut places: Vec<_> = left.writes().iter().map(|one| one.disp / 8).collect();
+    places.sort_unstable();
+    assert_eq!(places, (-16..16).collect::<Vec<_>>());
+    // The numbers that follow each other are told by where they are when their values do not fit.
+    let next = |at: i32| [&[0xc7, 0x80][..], &(4 * at).to_le_bytes(), &[5, 0, 0, 0]].concat();
+    let body = [(-20..20).flat_map(next).collect(), ret.to_vec()].concat();
+    let left = one(&mut Pe::new(), CALLEE, &body).summary().left;
+    let five = Some(Put::Number(5));
+    let ends = left.writes().iter().filter(|one| one.value != five);
+    let ends: Vec<_> = ends.map(|one| (one.disp, one.size, one.value)).collect();
+    assert_eq!(left.writes().len() - ends.len(), 31);
+    assert_eq!(ends, [(-80, 160, None)]);
+    assert!(left.cut().is_some());
+}
+
 // A restore needs the entry value at every normal return. The dataflow of the body proves it
-// from the stack or from another register, and a read followed by a reload that may bring
-// back another value proves nothing.
+// from the stack or from another register. In a body without calls, a read followed by a reload
+// that may bring back another value denies it.
 #[test]
 fn the_body_proves_a_register_kept_only_when_every_return_gives_it_back() {
     let proven = Some(Preservation::BodyProven);
@@ -2378,7 +3774,7 @@ fn the_body_proves_a_register_kept_only_when_every_return_gives_it_back() {
         (
             "saved position overwritten",
             &[0x53, 0x8b, 0xd8, 0x89, 0x04, 0x24, 0x5b, 0xc3],
-            assumed,
+            None,
         ),
         // push ebx; mov [ecx], esp; mov edx, [ecx]; mov [edx], eax; mov ebx, eax; pop ebx; ret
         (
@@ -2386,7 +3782,7 @@ fn the_body_proves_a_register_kept_only_when_every_return_gives_it_back() {
             &[
                 0x53, 0x89, 0x21, 0x8b, 0x11, 0x89, 0x02, 0x8b, 0xd8, 0x5b, 0xc3,
             ],
-            assumed,
+            None,
         ),
         // push ebx; test eax, eax; jz +2; pop ebx; ret; mov ebx, eax; add esp, 4; ret
         (
@@ -2394,10 +3790,10 @@ fn the_body_proves_a_register_kept_only_when_every_return_gives_it_back() {
             &[
                 0x53, 0x85, 0xc0, 0x74, 0x02, 0x5b, 0xc3, 0x8b, 0xd8, 0x83, 0xc4, 0x04, 0xc3,
             ],
-            assumed,
+            None,
         ),
         // add ebx, [eax]; ret reads and reloads in one instruction
-        ("read and reload at once", &[0x03, 0x18, 0xc3], assumed),
+        ("read and reload at once", &[0x03, 0x18, 0xc3], None),
         // mov [esp+4], ebx; mov [ecx], eax; mov ebx, eax; mov ebx, [esp+4]; ret 4. The
         // argument position holds the value only if ECX does not point to it.
         (
@@ -2418,13 +3814,530 @@ fn the_body_proves_a_register_kept_only_when_every_return_gives_it_back() {
     for (name, bytes, expected) in cases {
         assert_eq!(ebx_of(bytes), expected, "{name}");
     }
-    // push ebx; mov ebx, eax; call; pop ebx; ret. The calls of the body leave the stack
-    // unknown, so the reload proves nothing.
-    let effect = with_call(&[0x53, 0x8b, 0xd8], &[0x5b, 0xc3]);
-    assert_eq!(
-        effect.fields.preserved[0].value, assumed,
-        "save across a call"
+    // push ebx; mov ebx, eax; call; pop ebx; ret. The reload proves something only when the routine
+    // called tells what it takes out of the stack.
+    for (inner, expected) in [
+        (&[0xc3][..], Some(Preservation::BodyProvenUnderAbi)),
+        (&[0xff, 0xe1], assumed), // jmp ecx
+        (&[0xc2, 4, 0], assumed), // ret 4, past the save
+    ] {
+        let effect = with_call_of(inner, &[0x53, 0x8b, 0xd8], &[0x5b, 0xc3]);
+        let found = effect.fields.preserved[0].value;
+        assert_eq!(found, expected, "save across a call of {inner:x?}");
+    }
+}
+
+/// A cell of the image, out of every frame.
+const CELL: u32 = 0x3000;
+
+/// `opcode` with `modrm`, whose operand in memory is [`CELL`].
+fn with_cell(opcode: u8, modrm: u8) -> Vec<u8> {
+    let mut bytes = vec![opcode, modrm];
+    bytes.extend_from_slice(&(va(CELL).0 as u32).to_le_bytes());
+    bytes
+}
+
+/// A body that calls nothing gives EBX back only when each of its returns is shown to have it. Each
+/// case has a twin that gives it back.
+#[test]
+fn a_register_that_a_body_alone_is_not_shown_to_give_back_is_lost() {
+    let load = || with_cell(0x8b, 0x1d); // mov ebx, [CELL]
+    let save = || with_cell(0x89, 0x1d); // mov [CELL], ebx
+    let swap = || with_cell(0x87, 0x1d); // xchg ebx, [CELL]
+    let cases: [(&str, Vec<u8>, Vec<u8>); 20] = [
+        // push ebx; mov ebx, 1; mov [esp], ebx; pop ebx, and the same with mov ecx, ebx
+        (
+            "a number",
+            vec![0x53, 0xbb, 1, 0, 0, 0, 0x89, 0x1c, 0x24, 0x5b],
+            vec![0x53, 0xbb, 1, 0, 0, 0, 0x8b, 0xcb, 0x5b],
+        ),
+        // push ebx; mov ebx, [esp+8]; pop ecx, and pop ebx
+        (
+            "an argument",
+            vec![0x53, 0x8b, 0x5c, 0x24, 8, 0x59],
+            vec![0x53, 0x8b, 0x5c, 0x24, 8, 0x5b],
+        ),
+        // push ebx; mov ebx, eax; pop ecx, and pop ebx
+        (
+            "another register",
+            vec![0x53, 0x8b, 0xd8, 0x59],
+            vec![0x53, 0x8b, 0xd8, 0x5b],
+        ),
+        // push ebx; mov ebx, [ecx]; pop ecx, and pop ebx
+        (
+            "a load",
+            vec![0x53, 0x8b, 0x19, 0x59],
+            vec![0x53, 0x8b, 0x19, 0x5b],
+        ),
+        // push ebx; not ebx; pop ecx, and pop ebx
+        (
+            "a calculation",
+            vec![0x53, 0xf7, 0xd3, 0x59],
+            vec![0x53, 0xf7, 0xd3, 0x5b],
+        ),
+        // push ebx; pop ebx; and ebx, 1, and and ecx, 1
+        (
+            "its bits",
+            vec![0x53, 0x5b, 0x83, 0xe3, 1],
+            vec![0x53, 0x5b, 0x83, 0xe1, 1],
+        ),
+        // push ebx; pop ebx; mov bl, 1, and mov cl, 1
+        (
+            "a part of it",
+            vec![0x53, 0x5b, 0xb3, 1],
+            vec![0x53, 0x5b, 0xb1, 1],
+        ),
+        // push ebx; pop ebx; add ebx, 4, and then sub ebx, 4
+        (
+            "a sum",
+            vec![0x53, 0x5b, 0x83, 0xc3, 4],
+            vec![0x53, 0x5b, 0x83, 0xc3, 4, 0x83, 0xeb, 4],
+        ),
+        // push ebx; test ecx, ecx; je over mov [esp], edx; pop ebx, and over mov [ecx], edx
+        (
+            "one of two paths",
+            vec![0x53, 0x85, 0xc9, 0x74, 3, 0x89, 0x14, 0x24, 0x5b],
+            vec![0x53, 0x85, 0xc9, 0x74, 2, 0x89, 0x11, 0x5b],
+        ),
+        // push ebx; mov ebx, edx; test ecx, ecx; je +2; pop ebx; ret; pop ecx, and pop ebx
+        (
+            "one of two returns",
+            vec![0x53, 0x8b, 0xda, 0x85, 0xc9, 0x74, 2, 0x5b, 0xc3, 0x59],
+            vec![0x53, 0x8b, 0xda, 0x85, 0xc9, 0x74, 2, 0x5b, 0xc3, 0x5b],
+        ),
+        // push ebx; pop ebx; test ecx, ecx; cmove ebx, edx, and cmove eax, edx
+        (
+            "a move that may not happen",
+            vec![0x53, 0x5b, 0x85, 0xc9, 0x0f, 0x44, 0xda],
+            vec![0x53, 0x5b, 0x85, 0xc9, 0x0f, 0x44, 0xc2],
+        ),
+        // mov [CELL], ebx; mov ebx, [CELL], and mov ecx, ebx; mov ebx, ecx
+        (
+            "saved out of the stack",
+            [save(), load()].concat(),
+            vec![0x8b, 0xcb, 0x8b, 0xd9],
+        ),
+        // xchg ebx, [CELL] twice, and with ecx
+        (
+            "two swaps",
+            [swap(), swap()].concat(),
+            vec![0x87, 0xcb, 0x87, 0xcb],
+        ),
+        // push ebx; mov ebx, 1; mov [esp+4*eax], ecx; pop ebx, and mov [eax], ecx
+        (
+            "a write that may be over it",
+            vec![0x53, 0xbb, 1, 0, 0, 0, 0x89, 0x0c, 0x84, 0x5b],
+            vec![0x53, 0xbb, 1, 0, 0, 0, 0x89, 0x08, 0x5b],
+        ),
+        // push ebx; mov ebx, 1; mov ecx, 1; lea edi, [esp]; rep stosd; pop ebx, and with no lea
+        (
+            "a repeated write that may be over it",
+            vec![
+                0x53, 0xbb, 1, 0, 0, 0, 0xb9, 1, 0, 0, 0, 0x8d, 0x3c, 0x24, 0xf3, 0xab, 0x5b,
+            ],
+            vec![0x53, 0xbb, 1, 0, 0, 0, 0xb9, 1, 0, 0, 0, 0xf3, 0xab, 0x5b],
+        ),
+        // push ebx; mov [ecx], esp; mov edx, [ecx]; mov ebx, [edx]; pop eax, and pop ebx
+        (
+            "loaded by an address of the stack that left it",
+            vec![0x53, 0x89, 0x21, 0x8b, 0x11, 0x8b, 0x1a, 0x58],
+            vec![0x53, 0x89, 0x21, 0x8b, 0x11, 0x8b, 0x1a, 0x5b],
+        ),
+        // push ebx; pushad; mov ebx, 1; mov dword [esp+16], 1; popad; pop eax, and with no mov there
+        (
+            "a word of popad",
+            vec![
+                0x53, 0x60, 0xbb, 1, 0, 0, 0, 0xc7, 0x44, 0x24, 16, 1, 0, 0, 0, 0x61, 0x58,
+            ],
+            vec![0x53, 0x60, 0xbb, 1, 0, 0, 0, 0x61, 0x58],
+        ),
+        // movd xmm0, ebx; mov ebx, 1; movd ebx, xmm0, and movd ecx, xmm0 with no mov
+        (
+            "saved in another set of registers",
+            vec![
+                0x66, 0x0f, 0x6e, 0xc3, 0xbb, 1, 0, 0, 0, 0x66, 0x0f, 0x7e, 0xc3,
+            ],
+            vec![0x66, 0x0f, 0x6e, 0xc3, 0x66, 0x0f, 0x7e, 0xc1],
+        ),
+        // xchg ebx, ecx, and twice
+        (
+            "one exchange",
+            vec![0x87, 0xcb],
+            vec![0x87, 0xcb, 0x87, 0xcb],
+        ),
+        // push ebx; push esi; pop ebx; pop esi, and pop esi; pop ebx
+        (
+            "the word of another register",
+            vec![0x53, 0x56, 0x5b, 0x5e],
+            vec![0x53, 0x56, 0x5e, 0x5b],
+        ),
+    ];
+    for (name, code, twin) in cases {
+        let of = |code: Vec<u8>| ebx_of(&[code, vec![0xc3]].concat());
+        assert_eq!(of(code), None, "{name}");
+        assert_eq!(
+            of(twin),
+            Some(Preservation::BodyProven),
+            "the twin of {name}"
+        );
+    }
+}
+
+/// A routine that the body calls may have put the received EBX where the body takes it from, but not
+/// in a number or in its own result.
+#[test]
+fn a_register_that_a_body_takes_from_elsewhere_after_a_call_is_lost() {
+    let assumed = Some(Preservation::Assumed);
+    let load = || with_cell(0x8b, 0x1d); // mov ebx, [CELL]
+    let kept = |after: &[u8]| {
+        // push ebx; call; mov ebx, [esp], so that the body reads EBX and loads it; and add esp, 4; ret
+        let after = [&[0x8b, 0x1c, 0x24], after, &[0x83, 0xc4, 4, 0xc3]].concat();
+        with_call(&[0x53], &after).fields.preserved[0].value
+    };
+    for (name, after, expected) in [
+        ("a number", vec![0xbb, 1, 0, 0, 0], None),
+        // mov ebx, 1; test ecx, ecx; je over the next one; mov ebx, 2
+        (
+            "one of two numbers",
+            vec![0xbb, 1, 0, 0, 0, 0x85, 0xc9, 0x74, 5, 0xbb, 2, 0, 0, 0],
+            None,
+        ),
+        // mov ebx, eax
+        ("the result of the call", vec![0x8b, 0xd8], None),
+        // lea ebx, [2*eax]
+        ("a calculation", vec![0x8d, 0x1c, 0x45, 0, 0, 0, 0], assumed),
+        ("a load", load(), assumed),
+        // mov ebx, [eax+4]
+        ("a load through the result", vec![0x8b, 0x58, 4], assumed),
+        // mov ebx, [esp+8]
+        ("an argument", vec![0x8b, 0x5c, 0x24, 8], assumed),
+        // mov ebx, esi, which is another register only if the routine called keeps it
+        ("another register", vec![0x8b, 0xde], assumed),
+        // mov ebx, [esp+4*eax]
+        ("a place that is not known", vec![0x8b, 0x1c, 0x84], assumed),
+        // The returns of the routine called tell what they remove.
+        (
+            "the saved one",
+            vec![],
+            Some(Preservation::BodyProvenUnderAbi),
+        ),
+    ] {
+        assert_eq!(kept(&after), expected, "{name}");
+    }
+    // push ebx; test ecx, ecx; je +9; call; add esp, 4; ret; ...; pop eax; ret, where no call runs
+    // before the last part
+    let before = [0x53, 0x85, 0xc9, 0x74, 9];
+    let last = [
+        ("a load", load()),
+        // mov ebx, [esp]; lea ebx, [2*ecx]
+        (
+            "a calculation",
+            vec![0x8b, 0x1c, 0x24, 0x8d, 0x1c, 0x4d, 0, 0, 0, 0],
+        ),
+        // mov ebx, [esp]; mov ebx, edx
+        ("another register", vec![0x8b, 0x1c, 0x24, 0x8b, 0xda]),
+    ];
+    let alone = |last: &[u8]| {
+        let after = [&[0x83, 0xc4, 4, 0xc3][..], last, &[0x58, 0xc3]].concat();
+        with_call(&before, &after).fields.preserved[0].value
+    };
+    for (name, last) in last {
+        assert_eq!(alone(&last), None, "{name} on the path without the call");
+    }
+    // mov ebx, [esp+4*edx], which may be the saved one
+    assert_eq!(alone(&[0x8b, 0x1c, 0x94]), assumed);
+    // push ebx; test ecx, ecx; je +12; call; mov ebx, [esp+4*eax]; add esp, 4; ret; pop ebx; ret
+    let after = [0x8b, 0x1c, 0x84, 0x83, 0xc4, 4, 0xc3, 0x5b, 0xc3];
+    let value = with_call(&[0x53, 0x85, 0xc9, 0x74, 12], &after);
+    let value = value.fields.preserved[0].value;
+    assert_eq!(value, assumed, "given back by the return without the call");
+}
+
+/// The switch of a fiber saves the registers in one stack and leaves by the `ret` of another, and
+/// they come back only if the other one switches again. A `ret` that is not shown to find ESP where
+/// the call left it proves no register kept, and one of a body that calls nothing gives back none
+/// of those that the body writes.
+#[test]
+fn a_body_that_leaves_by_another_stack_gives_back_no_register_that_it_writes() {
+    let load = with_cell(0x8b, 0x05); // mov eax, [CELL]
+    let save = [vec![0xa3], (BASE as u32 + CELL).to_le_bytes().to_vec()].concat(); // mov [CELL], eax
+    // each one ends with mov [CELL], eax; ret
+    let cases: [(&str, &[u8], usize); 5] = [
+        // push ebx; xchg eax, esp; pop ebx
+        ("one register", &[0x53, 0x94, 0x5b], 0),
+        // push esi; xchg eax, esp; pop esi
+        ("another register", &[0x56, 0x94, 0x5e], 1),
+        // push ebp; xchg eax, esp; pop ebp
+        ("the frame pointer", &[0x55, 0x94, 0x5d], 3),
+        // push ebx; mov ebx, 1; xchg eax, esp
+        (
+            "a register of the other side",
+            &[0x53, 0xbb, 1, 0, 0, 0, 0x94],
+            0,
+        ),
+        // push ebx; mov ebx, [eax]; lea ecx, [eax+4]; mov eax, esp; mov esp, ecx
+        (
+            "a load",
+            &[0x53, 0x8b, 0x18, 0x8d, 0x48, 4, 0x8b, 0xc4, 0x8b, 0xe1],
+            0,
+        ),
+    ];
+    let assumed = Some(Preservation::Assumed);
+    for (name, bytes, written) in cases {
+        let bytes = [&load[..], bytes, &save, &[0xc3]].concat();
+        let effect = one(&mut Pe::new(), CALLEE, &bytes);
+        let values = effect.fields.preserved.map(|field| field.value);
+        let mut expected = [assumed; 4];
+        expected[written] = None;
+        assert_eq!(values, expected, "{name}");
+    }
+    // push ebx; mov ecx, 3; sub esp, 1000h; dec ecx; jne back; lea esp, [esp+3000h]; pop ebx; ret,
+    // which moves ESP only by amounts that it tells
+    let pages = [
+        0x53, 0xb9, 3, 0, 0, 0, 0x81, 0xec, 0, 0x10, 0, 0, 0x49, 0x75, 0xf7, 0x8d, 0xa4, 0x24, 0,
+        0x30, 0, 0, 0x5b, 0xc3,
+    ];
+    assert_eq!(ebx_of(&pages), assumed, "a frame reserved page by page");
+    // enter 8, 0; mov [ebp-4], ebx; mov ebx, 1; mov ebx, [ebp-4]; leave; ret
+    let enters = [
+        0xc8, 8, 0, 0, 0x89, 0x5d, 0xfc, 0xbb, 1, 0, 0, 0, 0x8b, 0x5d, 0xfc, 0xc9, 0xc3,
+    ];
+    assert_eq!(ebx_of(&enters), assumed, "an enter, which is not followed");
+    // push ebx; push esi; the call; sub esp, eax; pop esi; mov ebx, 1; mov edi, 2; ret, where what
+    // was saved may come back, and nothing reads EDI
+    let moved = [0x2b, 0xe0, 0x5e, 0xbb, 1, 0, 0, 0, 0xbf, 2, 0, 0, 0, 0xc3];
+    let effect = with_call(&[0x53, 0x56], &moved);
+    let values = effect.fields.preserved.map(|field| field.value);
+    assert_eq!(values, [assumed, assumed, None, assumed]);
+}
+
+/// ESP takes from EBP the frame of the body only when that is what EBP has there. A word that the body
+/// takes from the stack may be the address of another one, and so may a place that is known.
+#[test]
+fn a_body_that_changes_to_another_stack_by_ebp_or_by_a_known_place_gives_back_nothing() {
+    let push = with_cell(0xff, 0x35); // push dword [CELL]
+    let load = with_cell(0x8b, 0x0d); // mov ecx, [CELL]
+    let place = (BASE as u32 + CELL).to_le_bytes();
+    let (all, over) = ([0x53, 0x5d], [0x8b, 0xe5]); // push ebx; pop ebp; and mov esp, ebp
+    let back = [0x5b, 0x5d, 0xc3]; // pop ebx; pop ebp; ret
+    let ways = [0x85, 0xc9, 0x74, 1, 0x90]; // test ecx, ecx; je over a nop
+    // push ebp; mov ebp, esp; push ebx; ecx; mov [ebp], ecx; pop ebx; leave; leave; pop ebx; ret
+    let twice = [
+        &[0x55, 0x8b, 0xec, 0x53][..],
+        &load,
+        &[0x89, 0x4d, 0, 0x5b, 0xc9, 0xc9, 0x5b, 0xc3],
+    ];
+    let known = [&[0x68][..], &place].concat(); // push CELL
+    let direct = [&[0xbc][..], &place].concat(); // mov esp, CELL
+    // mov ecx, 3; push ecx; dec ecx; jnz to the push
+    let deep = [0xb9, 3, 0, 0, 0, 0x51, 0x49, 0x75, 0xfc];
+    // pop ecx; mov [ebp-24], ecx; mov [ebp-28], ebp; push ebx, so that the block of the caller has
+    // the address where the call returns
+    let moved = [0x59, 0x89, 0x4d, 0xe8, 0x89, 0x6d, 0xe4, 0x53];
+    let cases: [(&str, Vec<u8>); 15] = [
+        (
+            "a word after a loop",
+            [&all[..1], &deep, &push, &all[1..], &over, &back].concat(),
+        ),
+        // sub esp, 8; popad
+        (
+            "a word of popad after a loop",
+            [
+                &all[..1],
+                &deep,
+                &push,
+                &[0x83, 0xec, 8, 0x61],
+                &over,
+                &back,
+            ]
+            .concat(),
+        ),
+        // lea esp, [ebp-32]
+        (
+            "the value received in ebp, never saved",
+            [&moved[..], &[0x8d, 0x65, 0xe0], &back].concat(),
+        ),
+        // push ebp; pop ebp; lea esp, [ebp-32]
+        (
+            "a distance of the value received in ebp",
+            [&moved[..], &[0x55, 0x5d, 0x8d, 0x65, 0xe0], &back].concat(),
+        ),
+        // push ebp; pop ebp; lea esp, [ebp-36]; mov ecx, 1; add esp, 4; dec ecx; jnz to the add
+        (
+            "the value received in ebp before a loop",
+            [
+                &moved[..],
+                &[0x55, 0x5d, 0x8d, 0x65, 0xdc, 0xb9, 1, 0, 0, 0],
+                &[0x83, 0xc4, 4, 0x49, 0x75, 0xfa],
+                &back,
+            ]
+            .concat(),
+        ),
+        // sub ebp, 32; push ebp; pop ebp; mov esp, ebp
+        (
+            "a value calculated from the one received in ebp",
+            [&moved[..], &[0x83, 0xed, 32, 0x55, 0x5d], &over, &back].concat(),
+        ),
+        // lea eax, [ebp-32]; push eax; mov ebp, esp; leave; mov esp, ebp
+        (
+            "a word by leave",
+            [
+                &moved[..],
+                &[0x8d, 0x45, 0xe0, 0x50, 0x8b, 0xec, 0xc9],
+                &over,
+                &back,
+            ]
+            .concat(),
+        ),
+        // push ebp; pop ebp
+        (
+            "the value received in ebp",
+            [&all[..1], &[0x55], &all[1..], &over, &back].concat(),
+        ),
+        (
+            "a word",
+            [&all[..1], &push, &all[1..], &over, &back].concat(),
+        ),
+        (
+            "a word in another block",
+            [&all[..1], &push, &all[1..], &ways, &over, &back].concat(),
+        ),
+        ("leave twice", twice.concat()),
+        (
+            "a known word",
+            [&all[..1], &known, &all[1..], &over, &back].concat(),
+        ),
+        ("a known place", [&all[..1], &direct, &back].concat()),
+        // mov esp, [esp+8]
+        (
+            "an argument",
+            [&all[..1], &[0x8b, 0x64, 0x24, 8], &back].concat(),
+        ),
+        // mov ebp, [esp+8]
+        (
+            "an argument by ebp",
+            [&all[..1], &[0x8b, 0x6c, 0x24, 8], &over, &back].concat(),
+        ),
+    ];
+    for (name, bytes) in cases {
+        let effect = one(&mut Pe::new(), CALLEE, &bytes);
+        // One that puts its return address in the block of the caller refuses who calls it.
+        assert_eq!(effect.links_frame, bytes.starts_with(&moved), "{name}");
+        let kept = effect.fields.preserved[0].value;
+        assert!(effect.links_frame || kept.is_none(), "{name}");
+    }
+    let assumed = Some(Preservation::Assumed);
+    // push ebx; mov ebp, esp; push ebp; pop ebp; mov esp, ebp, which is the frame; and mov ecx, 3;
+    // sub esp, 1000h; dec ecx; jne back; lea esp, [esp+3000h]; pop ebx; ret
+    let own = [
+        0x53, 0x8b, 0xec, 0x55, 0x5d, 0x8b, 0xe5, 0xb9, 3, 0, 0, 0, 0x81, 0xec, 0, 0x10, 0, 0,
+        0x49, 0x75, 0xf7, 0x8d, 0xa4, 0x24, 0, 0x30, 0, 0, 0x5b, 0xc3,
+    ];
+    assert_eq!(ebx_of(&own), assumed, "its own frame");
+    // push ebx; test eax, eax; je over push eax; mov ebx, 1; pop ebx; ret
+    let depths = [
+        0x53, 0x85, 0xc0, 0x74, 1, 0x50, 0xbb, 1, 0, 0, 0, 0x5b, 0xc3,
+    ];
+    assert_eq!(ebx_of(&depths), assumed, "two depths of the same stack");
+    let after = with_call(&all[..1], &[&direct[..], &back].concat());
+    assert_eq!(after.fields.preserved[0].value, assumed, "after a call");
+    // What looks at ESP after each instruction is paid for.
+    let mut pe = Pe::new();
+    pe.code(CALLEE, &own);
+    caller(&mut pe, &[CALLEE]);
+    assert_eq!(effects_and_work(&pe.build(), generous()).2, 3145);
+}
+
+/// The other registers have the same rule, each by itself.
+#[test]
+fn each_register_that_the_returns_replace_is_told_alone() {
+    let proven = Some(Preservation::BodyProven);
+    // push REG; mov REG, [ecx]; pop eax; ret
+    for (at, (push, modrm)) in [(0x53, 0x19), (0x56, 0x31), (0x57, 0x39), (0x55, 0x29)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut pe = Pe::new();
+        let effect = one(&mut pe, CALLEE, &[push, 0x8b, modrm, 0x58, 0xc3]);
+        for (which, field) in effect.fields.preserved.iter().enumerate() {
+            let expected = if which == at { None } else { proven };
+            assert_eq!(field.value, expected, "{push:02x} {which}");
+        }
+        assert!(effect.conflicts.has(Conflicts::BODY_REGISTERS));
+    }
+    // push esi; mov [ecx], ebx; mov ebx, [ecx]; mov ebx, eax; mov esi, [ecx+4]; pop eax; ret. EBX may be saved where
+    // ESI is loaded from, and has another value.
+    let mut pe = Pe::new();
+    let effect = one(
+        &mut pe,
+        CALLEE,
+        &[
+            0x56, 0x89, 0x19, 0x8b, 0x19, 0x8b, 0xd8, 0x8b, 0x71, 4, 0x58, 0xc3,
+        ],
     );
+    let values = effect.fields.preserved.map(|field| field.value);
+    assert_eq!(values, [None, None, proven, proven]);
+    // mov [edx], esi; mov ebx, [ecx]; mov esi, [ecx+4]; ret. ESI may be saved there.
+    let mut pe = Pe::new();
+    let effect = one(
+        &mut pe,
+        CALLEE,
+        &[0x53, 0x89, 0x32, 0x8b, 0x19, 0x8b, 0x71, 4, 0x58, 0xc3],
+    );
+    let values = effect.fields.preserved.map(|field| field.value);
+    assert_eq!(values, [None, None, proven, proven]);
+}
+
+/// The eight words of a `pushad` and a `popad` are followed one by one.
+#[test]
+fn a_body_that_saves_all_the_registers_keeps_what_it_gives_back() {
+    let proven = Some(Preservation::BodyProven);
+    let mut elsewhere = vec![0x8b, 0xc4, 0xbc];
+    elsewhere.extend_from_slice(&(BASE as u32 + CELL + 32).to_le_bytes());
+    elsewhere.extend([0x60, 0x8b, 0xe0]);
+    elsewhere.extend(with_cell(0x8b, 0x1d));
+    elsewhere.push(0xc3);
+    type Kept = [Option<Preservation>; 4];
+    let cases: [(&str, &[u8], Kept); 6] = [
+        // pushad; mov ebx, 1; xor esi, esi; popad; ret
+        (
+            "given back",
+            &[0x60, 0xbb, 1, 0, 0, 0, 0x33, 0xf6, 0x61, 0xc3],
+            [proven; 4],
+        ),
+        // pushad; mov dword [esp+16], 1; popad; ret
+        (
+            "one word changed",
+            &[0x60, 0xc7, 0x44, 0x24, 16, 1, 0, 0, 0, 0x61, 0xc3],
+            [None, proven, proven, proven],
+        ),
+        // pushad; push eax; popad; pop ecx; ret, where each register gets the word of another
+        ("one word more", &[0x60, 0x50, 0x61, 0x59, 0xc3], [None; 4]),
+        // pushad; sub esp, eax; popad; add esp, eax; ret, which nobody shows to find ESP
+        (
+            "moved by a value",
+            &[0x60, 0x2b, 0xe0, 0x61, 0x03, 0xe0, 0xc3],
+            [None; 4],
+        ),
+        // pushad; mov [esp+eax], ecx; popad; ret
+        (
+            "a word that is not known changed",
+            &[0x60, 0x89, 0x0c, 0x04, 0x61, 0xc3],
+            [None; 4],
+        ),
+        // mov eax, esp; mov esp, CELL+32; pushad; mov esp, eax; mov ebx, [CELL]; ret
+        (
+            "saved over another stack",
+            &elsewhere,
+            [None, proven, proven, proven],
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        let mut pe = Pe::new();
+        let effect = one(&mut pe, CALLEE, bytes);
+        let values = effect.fields.preserved.map(|field| field.value);
+        assert_eq!(values, expected, "{name}");
+    }
 }
 
 /// Other code that runs in the middle of a body may change the registers that the body saves
@@ -2602,7 +4515,7 @@ fn saved_mask() -> GprMask {
     mask
 }
 
-/// Effects that give every try/finally frame the evidence of H-EBP-HANDLER,
+/// Effects that give every try/finally frame the evidence of `EbpHandler`,
 /// or none, with the conservative effect for each call.
 struct HandlerEbp(bool);
 
@@ -2944,6 +4857,41 @@ fn a_body_that_uses_the_received_frame_pointer_works_in_the_frame_of_its_caller(
     }
 }
 
+/// A body uses what its first block reads before it writes it and before it calls. The bits are the
+/// ones of the registers, 1 for EAX, 4 for ECX and 8 for EDX.
+#[test]
+fn a_body_says_which_registers_it_uses_as_it_receives_them() {
+    let cases: [(&str, &[u8], u16); 7] = [
+        ("ret", &[0xc3], 0),
+        ("test ecx, edx; ret", &[0x85, 0xd1, 0xc3], 12),
+        ("push ecx; pop ecx; ret", &[0x51, 0x59, 0xc3], 0),
+        (
+            "mov ecx, 1; test ecx, ecx; ret",
+            &[0xb9, 1, 0, 0, 0, 0x85, 0xc9, 0xc3],
+            0,
+        ),
+        (
+            "test eax, eax; je over the next one; mov eax, 1; ret",
+            &[0x85, 0xc0, 0x74, 5, 0xb8, 1, 0, 0, 0, 0xc3],
+            1,
+        ),
+        (
+            "jmp to the next one; test edx, edx; ret",
+            &[0xeb, 0, 0x85, 0xd2, 0xc3],
+            0,
+        ),
+        (
+            "test ecx, ecx; call itself; test edx, edx; ret",
+            &[0x85, 0xc9, 0xe8, 0xf9, 0xff, 0xff, 0xff, 0x85, 0xd2, 0xc3],
+            4,
+        ),
+    ];
+    for (name, bytes, uses) in cases {
+        let effect = one(&mut Pe::new(), CALLEE, bytes);
+        assert_eq!(effect.summary().uses.0, uses, "{name}");
+    }
+}
+
 /// An except body runs with the frame pointer that its frame saved, which is the one of the
 /// caller in a routine that has no frame of its own. Only the edge to the handler reaches it.
 #[test]
@@ -3070,7 +5018,7 @@ fn the_search_for_a_use_of_the_received_frame_pointer_is_paid() {
 }
 
 /// The finally body of a try/finally receives the frame pointer that the
-/// frame saved only under the evidence of H-EBP-HANDLER, and then lists the
+/// frame saved only under the evidence of `EbpHandler`, and then lists the
 /// hypothesis. Without it EBP is any value there.
 #[test]
 fn a_finally_body_keeps_the_frame_pointer_only_under_its_hypothesis() {
