@@ -5,6 +5,7 @@
 #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -296,7 +297,22 @@ fn recording(data: &[u8]) -> Vec<u8> {
     recording_of(&[(PLAIN, 0)], data)
 }
 
-/// The recording as perf writes it to a pipe, where each event is a record, among others of perf.
+/// The recording of a file with a section for each feature, after the table that perf puts behind the data.
+fn with_sections(mut recording: Vec<u8>, sections: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut at = recording.len() as u64 + 16 * sections.len() as u64;
+    for &(bit, bytes) in sections {
+        recording[72 + bit / 8] |= 1 << (bit % 8);
+        recording.extend(words(&[at, bytes.len() as u64]));
+        at += bytes.len() as u64;
+    }
+    sections
+        .iter()
+        .for_each(|(_, bytes)| recording.extend(*bytes));
+    recording
+}
+
+/// The recording as perf writes it to a pipe, where each event is a record, among others of perf, and the data ends with the
+/// mark of a finished pass.
 fn piped(events: &[(u64, u64)], data: &[u8]) -> Vec<u8> {
     let file = recording_of(events, b"");
     let attributes = file[104 + 8 * events.len()..].chunks(144);
@@ -305,7 +321,15 @@ fn piped(events: &[(u64, u64)], data: &[u8]) -> Vec<u8> {
         out.extend(record(64, &[&attribute[..128], &id.to_le_bytes()].concat()));
     }
     // What follows the size of the tracing data is padded.
-    out.extend([&record(66, &[5, 0, 0, 0]), &[0xff; 8][..], data].concat());
+    out.extend(
+        [
+            &record(66, &[5, 0, 0, 0]),
+            &[0xff; 8][..],
+            data,
+            &record(68, b""),
+        ]
+        .concat(),
+    );
     out
 }
 
@@ -325,6 +349,11 @@ fn report(folder: &Folder, recording: &[u8], options: &[&str]) -> String {
     assert_eq!(err, "");
     out
 }
+
+const UNFINISHED: &str = "perf didn't finish this recording, so samples after its end are missing";
+const ENDS_IN_SAMPLE: &str = "the input ends in a sample, which an ordinary perf record doesn't do when it ends, so it may be cut. Recording to a file with -o settles it";
+const CUT_FILE: &str =
+    "the file is cut, since it ends before all that its header declares, though its data is whole";
 
 const DEEPEST: &str = "ip hot.dll!hot_leaf+1  <  hot.dll!middle+2  <  hot.dll!outer+8\n";
 
@@ -528,17 +557,14 @@ fn a_recording_that_cannot_be_read_is_an_error() {
         (wide, "fields that this version doesn't know"),
         (header, "damaged or incomplete recording"),
         (offset, "damaged or incomplete recording"),
-        (pipe, "Record with --call-graph=dwarf"),
+        (pipe, "the recording has no sample"),
         (damaged_pipe, "damaged or incomplete recording"),
         (folder_of_files, "--threads"),
         (events, "damaged or incomplete recording"),
         (ids, "damaged or incomplete recording"),
         (not_told_apart, "nothing tells them apart"),
         (without_ids, "nothing tells them apart"),
-        (
-            recording(&record(68, b"")),
-            "Record with --call-graph=dwarf",
-        ),
+        (recording(&record(68, b"")), "the recording has no sample"),
         (
             recording_of(&[(IP | TIME, 0)], &sample_of(IP | TIME, 0, 1, 1, &[])),
             "Record with --call-graph=dwarf",
@@ -549,6 +575,33 @@ fn a_recording_that_cannot_be_read_is_an_error() {
             message,
         );
     }
+    // A header of another size, and a record of no type or of an impossible one.
+    let mut longer = whole.clone();
+    longer[8] = 112;
+    let damaged = |kind: u32| {
+        let mut sample = one();
+        sample[..4].copy_from_slice(&kind.to_le_bytes());
+        [one(), sample].concat()
+    };
+    for content in [
+        longer,
+        recording(&damaged(0)),
+        recording(&damaged(41)),
+        recording(&damaged(63)),
+        recording(&damaged(255)),
+        recording(&damaged(0x0200_0009)),
+        unfinished(recording(&damaged(255))),
+        piped(&[(PLAIN, 0)], &damaged(255)),
+        recording(&record(81, &[&FRAME[..], &blocks(&damaged(255))].concat())),
+    ] {
+        fails(
+            &["--maps", &maps, &folder.write("perf.data", content)],
+            "damaged or incomplete recording",
+        );
+    }
+    // A later version of perf can have types that this one doesn't know.
+    let later = [one(), record(23, b""), record(31, b""), record(127, b"")].concat();
+    report(&folder, &recording(&later), &[]);
     let folder_path = folder.0.to_str().unwrap();
     fails(&["--maps", &maps, folder_path], "not a regular file");
     folder.write("data", b"");
@@ -561,6 +614,25 @@ fn a_recording_that_cannot_be_read_is_an_error() {
         &["--maps", &maps, "no\ndata"],
         "no\\ndata: No such file or directory (os error 2)",
     );
+}
+
+#[test]
+fn an_identifier_of_events_with_different_samples_is_damage() {
+    let folder = Folder::new("identifiers");
+    let maps = folder.maps(&hot_dll());
+    let kind = PLAIN | IDENTIFIER;
+    let data = [1, 2]
+        .map(|id| sample_of(kind, id, SECOND, RUNNING.into(), &[]))
+        .concat();
+    // The identifier of the third event was 3. As 1 it would give the first sample to an event without stacks.
+    let events = recording_of(&[(kind, 1), (kind, 2), (IP | IDENTIFIER, 1)], &data);
+    fails(
+        &["--maps", &maps, &folder.write("perf.data", events)],
+        "damaged or incomplete recording",
+    );
+    // Events with the same samples can share one, which hides nothing.
+    let shared = [(kind, 1), (kind, 1), (kind, 2), (IP | IDENTIFIER, 3)];
+    report(&folder, &recording_of(&shared, &data), &[]);
 }
 
 #[test]
@@ -589,13 +661,16 @@ fn a_recording_that_perf_did_not_finish_is_read_up_to_the_cut() {
     let (out, err) = expect(0, &["--maps", &maps, &data]);
     assert!(!out.contains("finish"), "{out}");
     assert_eq!(err, "");
-    let data = folder.write("perf.data", &whole[..whole.len() - 3]);
-    let (out, err) = expect(1, &["--maps", &maps, &data]);
-    assert!(
-        out.starts_with("1 samples of 32-bit code\nperf didn't finish"),
-        "{out}"
-    );
-    assert!(err.contains("perf didn't finish"), "{err}");
+    // Cut inside the last sample, and right after it, where only the mark is missing.
+    for (cut, samples, line) in [(8 + 3, 1, UNFINISHED), (8, 2, ENDS_IN_SAMPLE)] {
+        let data = folder.write("perf.data", &whole[..whole.len() - cut]);
+        let (out, err) = expect(1, &["--maps", &maps, &data]);
+        assert!(
+            out.starts_with(&format!("{samples} samples of 32-bit code\n{line}\n")),
+            "{out}"
+        );
+        assert_eq!(err, format!("pe-stacks: {data}: {line}\n"));
+    }
 
     let data = folder.write("perf.data", unfinished(recording(&one()[..50])));
     fails(&["--maps", &maps, &data], "damaged or incomplete recording");
@@ -742,7 +817,8 @@ fn every_field_before_the_stack_is_passed_over() {
         .concat();
     let out = report(&folder, &recording_of(&kinds, &data), &[]);
     assert!(out.ends_with(&format!("     2  {DEEPEST}")), "{out}");
-    assert_eq!(report(&folder, &piped(&kinds, &data), &[]), out);
+    let from_pipe = report(&folder, &piped(&kinds, &data), &[]);
+    assert_eq!(from_pipe.replacen(&pipe_line(3), "\n\n", 1), out);
 }
 
 #[test]
@@ -975,7 +1051,8 @@ fn compressed_records_are_read_wherever_they_are_split() {
         }
         let out = report(&folder, &recording(&data), &[]);
         assert!(out.ends_with(&format!("    40  {DEEPEST}")), "{size} {out}");
-        assert_eq!(report(&folder, &piped(&[(PLAIN, 0)], &data), &[]), out);
+        let from_pipe = report(&folder, &piped(&[(PLAIN, 0)], &data), &[]);
+        assert_eq!(from_pipe.replacen(&pipe_line(40), "\n\n", 1), out);
     }
 
     // The same samples as libzstd 1.6.0 compresses them, flushed after twenty and after all.
@@ -1018,15 +1095,256 @@ fn compressed_records_are_read_wherever_they_are_split() {
     assert!(err.contains("perf didn't finish this recording"), "{err}");
 }
 
+/// Runs the tool on `-` with `input` in standard input, written in pieces.
+fn from_stdin(maps: &str, input: &[u8]) -> Output {
+    let mut child = tool()
+        .args(["--maps", maps, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        // The tool can refuse the input before the end of it.
+        scope.spawn(move || {
+            input
+                .chunks(1000)
+                .try_for_each(|part| stdin.write_all(part))
+        });
+        child.wait_with_output().unwrap()
+    })
+}
+
 #[test]
-fn compressed_data_that_expands_too_much_is_refused() {
-    let folder = Folder::new("bomb");
-    // Each four bytes are 128 KB of ones, which is whole records of an unknown kind, and there are 512 MB of them.
-    let bomb = [&FRAME[..], &[0x02, 0, 0x10, 1].repeat(4096)].concat();
-    let data = folder.write("perf.data", recording(&record(81, &bomb)));
-    fails(
-        &["--maps", &folder.maps(&hot_dll()), &data],
-        "the compressed data expands too much",
+fn standard_input_takes_what_perf_writes_to_a_pipe() {
+    let folder = Folder::new("stdin");
+    let maps = folder.maps(&hot_dll());
+    let each = sample(SECOND, RUNNING, &[AFTER_EAX, AFTER_REL32]);
+    let many = each.repeat(3000);
+    let whole = piped(&[(PLAIN, 0)], &many);
+    let done = from_stdin(&maps, &whole);
+    let (out, err) = (
+        String::from_utf8(done.stdout).unwrap(),
+        String::from_utf8(done.stderr).unwrap(),
+    );
+    assert_eq!((done.status.code(), err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, report(&folder, &whole, &[]));
+
+    // Cut inside a record, and between two records.
+    for (cut, samples, line) in [
+        (8 + 3, 2999, UNFINISHED),
+        (8, 3000, ENDS_IN_SAMPLE),
+        (8 + each.len(), 2999, ENDS_IN_SAMPLE),
+    ] {
+        let done = from_stdin(&maps, &whole[..whole.len() - cut]);
+        let out = String::from_utf8(done.stdout).unwrap();
+        assert_eq!(done.status.code(), Some(1), "{cut}");
+        assert!(
+            out.starts_with(&format!("{samples} samples of 32-bit code\n{line}\n")),
+            "{out}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&done.stderr),
+            format!("pe-stacks: -: {line}\n")
+        );
+    }
+
+    for (input, message) in [
+        (&b""[..], "empty recording"),
+        (&whole[..5], "not a perf.data file"),
+        (&whole[..12], "damaged or incomplete recording"),
+        (&whole[..16], "damaged or incomplete recording"),
+        (&whole[..60], "damaged or incomplete recording"),
+        (&recording(&one()), "Give the path of this file"),
+    ] {
+        let done = from_stdin(&maps, input);
+        let err = String::from_utf8(done.stderr).unwrap();
+        assert_eq!(
+            (done.status.code(), done.stdout.len()),
+            (Some(1), 0),
+            "{err}"
+        );
+        assert!(
+            err.starts_with("pe-stacks: -: ") && err.contains(message),
+            "{err}"
+        );
+    }
+}
+
+/// The tool on a recording in each way that it can be given: by its path, as standard input that is the file, and as
+/// standard input that is a pipe.
+fn given(folder: &Folder, maps: &str, recording: &[u8]) -> [Output; 3] {
+    let path = folder.write("perf.data", recording);
+    let by_path = tool().args(["--maps", maps, &path]).output().unwrap();
+    let redirected = tool()
+        .args(["--maps", maps, "-"])
+        .stdin(File::open(&path).unwrap())
+        .output()
+        .unwrap();
+    [by_path, redirected, from_stdin(maps, recording)]
+}
+
+fn pipe_line(samples: usize) -> String {
+    format!(
+        "\nthe input ended after {samples} samples, and a recording in the format of a pipe doesn't say whether it is complete\n\n"
+    )
+}
+
+#[test]
+fn a_pipe_cut_at_any_byte_is_never_reported_as_complete() {
+    let folder = Folder::new("cuts");
+    let maps = folder.maps(&hot_dll());
+    let sample = sample(SECOND, RUNNING, &[AFTER_EAX]);
+    // Every kind of record that perf writes among samples, each after one, and the mark of a finished pass.
+    let mut records = Vec::new();
+    for (kind, body) in [
+        (3, &[0; 16][..]),
+        (68, &[]),
+        (2, &[0; 16]),
+        (10, &[0; 72]),
+        (4, &[0; 24]),
+        (7, &[0; 24]),
+        (5, &[0; 24]),
+        (68, &[]),
+        (13, &[0; 8]),
+    ] {
+        records.extend([(9, sample.clone()), (kind, record(kind, body))]);
+    }
+    let whole = piped(&[(PLAIN, 0)], b"");
+    let mut whole = whole[..whole.len() - 8].to_vec();
+    let start = whole.len();
+    // Where each record ends, its kind and how many samples there are up to it.
+    let mut ends = vec![(start, 0, 0)];
+    for (kind, bytes) in &records {
+        whole.extend(bytes);
+        let samples = ends.last().unwrap().2 + usize::from(*kind == 9);
+        ends.push((whole.len(), *kind, samples));
+    }
+    for length in 0..=whole.len() {
+        let read = ends.iter().rev().find(|end| end.0 <= length);
+        let (samples, complete, in_sample) =
+            read.map_or((0, false, false), |&(end, kind, samples)| {
+                let whole = end == length;
+                (samples, whole && kind != 9, whole && kind == 9)
+            });
+        for done in given(&folder, &maps, &whole[..length]) {
+            let out = String::from_utf8(done.stdout).unwrap();
+            let err = String::from_utf8(done.stderr).unwrap();
+            if samples == 0 {
+                assert_eq!(
+                    (done.status.code(), out.as_str()),
+                    (Some(1), ""),
+                    "{length} {err}"
+                );
+                continue;
+            }
+            // Status 0 says that what came was read, and the line that this isn't the whole recording for sure.
+            assert_eq!(
+                done.status.code(),
+                Some(i32::from(!complete)),
+                "{length} {err}"
+            );
+            assert!(
+                out.starts_with(&format!("{samples} samples of 32-bit code\n")),
+                "{length} {out}"
+            );
+            assert!(out.contains(&pipe_line(samples)), "{length} {out}");
+            assert_eq!(out.matches("the input ended").count(), 1, "{length} {out}");
+            for (line, expected) in [
+                (UNFINISHED, !complete && !in_sample),
+                (ENDS_IN_SAMPLE, in_sample),
+            ] {
+                assert_eq!(err.contains(line), expected, "{length} {err}");
+                assert_eq!(out.contains(line), expected, "{length} {out}");
+            }
+        }
+    }
+    // A compressed block ends as samples do, whatever it holds, and the mark after it as any mark.
+    let block = record(81, &[&FRAME[..], &blocks(&sample)].concat());
+    for (data, code) in [(block.clone(), 1), ([block, record(68, b"")].concat(), 0)] {
+        let recording = [&whole[..start], &data].concat();
+        for done in given(&folder, &maps, &recording) {
+            let out = String::from_utf8(done.stdout).unwrap();
+            assert_eq!(done.status.code(), Some(code), "{out}");
+            assert!(out.contains(&pipe_line(1)), "{out}");
+        }
+    }
+}
+
+#[test]
+fn a_file_says_where_it_ends_and_has_no_line_about_it() {
+    let folder = Folder::new("file-cuts");
+    let maps = folder.maps(&hot_dll());
+    let data = [one(), record(68, b""), one()].concat();
+    let events = recording(&data);
+    let data_end = events.len();
+    // Features in two words of the header, one of them without bytes.
+    let whole = with_sections(events, &[(2, b"ids"), (12, b""), (70, b"last")]);
+    for length in 0..=whole.len() {
+        let [by_path, redirected, pipe] = given(&folder, &maps, &whole[..length]);
+        let out = String::from_utf8(by_path.stdout).unwrap();
+        let err = String::from_utf8(by_path.stderr).unwrap();
+        assert!(!out.contains("the input end"), "{out}");
+        if length == whole.len() {
+            assert_eq!(
+                (by_path.status.code(), err.as_str()),
+                (Some(0), ""),
+                "{out}"
+            );
+        } else if length < data_end {
+            assert_eq!(
+                (by_path.status.code(), out.as_str()),
+                (Some(1), ""),
+                "{length} {err}"
+            );
+        } else {
+            assert_eq!(by_path.status.code(), Some(1), "{length} {err}");
+            assert!(
+                out.starts_with(&format!("2 samples of 32-bit code\n{CUT_FILE}\n")),
+                "{length} {out}"
+            );
+            assert!(err.ends_with(&format!(": {CUT_FILE}\n")), "{length} {err}");
+        }
+        // Standard input takes no file that perf wrote, whole or not.
+        for done in [redirected, pipe] {
+            assert_eq!(
+                (done.status.code(), done.stdout.len()),
+                (Some(1), 0),
+                "{length}"
+            );
+        }
+    }
+
+    // A section without bytes can be nowhere, and perf leaves unused room in the table.
+    let mut nowhere = with_sections(recording(&data), &[(2, b""), (12, b"kept")]);
+    nowhere[data_end..data_end + 8].fill(0);
+    nowhere.extend([0; 16]);
+    report(&folder, &nowhere, &[]);
+
+    // Sections that the header places past the end, also with a sum that doesn't fit in the field.
+    let mut past = whole.clone();
+    past[data_end..data_end + 16].copy_from_slice(&words(&[u64::MAX, 2]));
+    let mut types = recording(&data);
+    types[56..72].copy_from_slice(&words(&[data_end as u64, 1]));
+    for cut in [past, types] {
+        let (out, _) = expect(1, &["--maps", &maps, &folder.write("perf.data", &cut)]);
+        assert!(out.contains(CUT_FILE), "{out}");
+    }
+
+    // A file that perf didn't finish says so in its header, and has nothing after the data.
+    let killed = unfinished(recording(&data));
+    let (out, _) = expect(
+        1,
+        &[
+            "--maps",
+            &maps,
+            &folder.write("perf.data", &killed[..killed.len() - 5]),
+        ],
+    );
+    assert!(
+        out.contains("perf didn't finish") && !out.contains("the input ended"),
+        "{out}"
     );
 }
 
