@@ -468,3 +468,91 @@ fn a_write_of_a_routine_past_a_size_names_the_limit() {
     let gone = vec![Bytes(&[0xc7, 0x00, 5, 0, 0, 0])];
     assert_eq!(called(false, &indexed(0x3f, 16), gone), GONE);
 }
+
+/// What takes the class without the limit takes it with the limit too, and from all that is read
+/// through it. Here what is written past the limit denies nothing of the object of the field, so only
+/// the field says that it is another one.
+#[test]
+fn a_write_past_a_limit_leaves_the_refusal_of_another_one() {
+    // mov [eax+8], eax, which puts an object of another class, and the same past test edx, edx; je
+    const OTHER: &[u8] = &[0x89, 0x40, 8];
+    const MAYBE: &[u8] = &[0x85, 0xd2, 0x74, 3, 0x89, 0x40, 8];
+    let refused = |name: &str, hides: bool, past: &dyn Fn(&Cells) -> Part| {
+        assert_ne!(told(true, past), GONE, "{name}");
+        for other in [OTHER, MAYBE] {
+            let other = || times(other, 1);
+            let before = |cells: &Cells| [other(), past(cells)].concat();
+            let after = |cells: &Cells| [past(cells), other()].concat();
+            let hidden = if hides { LIMITED } else { GONE };
+            assert_eq!(told(true, &before), hidden, "before, {name}");
+            assert_eq!(told(true, &after), GONE, "after, {name}");
+        }
+    };
+    for (name, last, each) in LIMITS {
+        for count in [last, last + 1] {
+            // Where ESP is not known, a table in the frame may be in any object.
+            let table = |cells: &Cells| if name == "pushed" { 5 } else { cells.vmts[2] };
+            let past = |cells: &Cells| [each(count), by_ecx(table(cells))].concat();
+            // An address past the limit that no other name tells may be the field, over what it had.
+            let hides = matches!(name, "followed" | "defined") && count > last;
+            refused(&format!("{name} {count}"), hides, &past);
+        }
+    }
+    // cmp dword [eax], its table; jne to what comes next
+    for count in [16, 17] {
+        refused(&format!("comparisons {count}"), false, &|cells| {
+            let one = [
+                Bytes(&[0x81]),
+                Address(0x38, cells.vmts[0]),
+                Bytes(&[0x75, 0]),
+            ];
+            (0..count).flat_map(|_| one).collect()
+        });
+    }
+    // inc ecx; dec ecx, some times, and mov [eax+8], ecx, which the other write hides or not
+    for count in [16, 17] {
+        let value = times(&[0x41, 0x49], count);
+        let maybe = [value, times(&[0x89, 0x48, 8], 1), times(MAYBE, 1)].concat();
+        assert_eq!(told(true, &|_| maybe.clone()), GONE, "value {count}");
+    }
+}
+
+/// So does a routine that may write past a size, whatever it writes there.
+#[test]
+fn a_routine_past_a_size_leaves_the_refusal_of_a_write() {
+    let called = |routine: &[u8], other: &'static [u8]| {
+        let kind = Kind {
+            create: Some(routine.to_vec().leak()),
+            ..Kind::default()
+        };
+        // mov ebx, eax; mov ecx, edx, and mov eax, ebx
+        told_of(kind, true, &|cells| {
+            let keep = Bytes(&[0x8b, 0xd8, 0x8b, 0xca]);
+            vec![keep, Call(cells.create), Bytes(&[0x8b, 0xc3]), Bytes(other)]
+        })
+    };
+    // and ecx, mask; mov dword [eax+ecx*4+16], 5; ret
+    let indexed = |mask: u8| vec![0x83, 0xe1, mask, 0xc7, 0x44, 0x88, 16, 5, 0, 0, 0, 0xc3];
+    // push edi; lea edi, [eax+16]; mov ecx, count; rep stosd; pop edi; ret
+    let filled = |count: u8| {
+        let count = [0xb9, count, 0, 0, 0];
+        [
+            &[0x57, 0x8d, 0x78, 16][..],
+            &count,
+            &[0xf3, 0xab, 0x5f, 0xc3],
+        ]
+        .concat()
+    };
+    for (name, routine, alone) in [
+        ("252 bytes", indexed(0x3e), KEPT),
+        ("256 bytes", indexed(0x3f), LIMITED),
+        ("a fill of 252 bytes", filled(63), KEPT),
+        ("a fill of 300 bytes", filled(75), LIMITED),
+    ] {
+        assert_eq!(called(&routine, &[]), alone, "{name}");
+        // mov [eax+8], eax, and the same past test edx, edx; je
+        for other in [&[0x89, 0x40, 8][..], &[0x85, 0xd2, 0x74, 3, 0x89, 0x40, 8]] {
+            assert_eq!(called(&routine, other), GONE, "{name} {other:x?}");
+        }
+    }
+}

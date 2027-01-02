@@ -304,7 +304,7 @@ impl ObjectReader<'_, '_, '_> {
             Alt::Meta { class, exact } => alts.iter().any(|alt| self.is_of(class, exact, alt)),
             _ => false,
         };
-        Ok(node.reason.is_none() && !found.is_empty() && found.iter().all(is_one))
+        Ok(self.reasons.of[at].is_none() && !found.is_empty() && found.iter().all(is_one))
     }
 
     /// Whether a place that has objects of `alts` can have the address `number`. That is of an
@@ -372,7 +372,7 @@ impl ObjectReader<'_, '_, '_> {
         let TypeEvidence::Proven(_) = answer.evidence() else {
             return Ok(true);
         };
-        let (None, Some((found, _))) = (node.reason, answer.hint()) else {
+        let (None, Some((found, _))) = (self.reasons.of[at], answer.hint()) else {
             return Ok(true);
         };
         budget.work((found.alts().len() * alts.len()) as u64 * 2 * JOIN_WORK)?;
@@ -404,13 +404,14 @@ impl ObjectReader<'_, '_, '_> {
     /// and does not give the object that it should.
     fn is_refused(&self, trace: &Trace, at: usize, budget: &mut Budget) -> Result<bool> {
         let node = &self.nodes[at];
-        let (Some(reason), Some(from)) = (
-            node.reason.filter(|_| !matches!(node.role, Role::Other)),
+        let (Some((why, own)), Some(from)) = (
+            self.reasons
+                .get(at)
+                .filter(|_| !matches!(node.role, Role::Other)),
             needed(&trace.origins()[at].1, node.role),
         ) else {
             return Ok(false);
         };
-        let (why, own) = self.stopped[reason as usize];
         let is_own =
             own as usize == at && *self.answers.get(why) == TypeAnswer::unknown(Unknown::NoResult);
         // Without a class to make or to ask about, nothing says what it should give.
@@ -536,7 +537,7 @@ impl ObjectReader<'_, '_, '_> {
             let at = trace.position(site, budget)?;
             // A class reference has the address of the table, as what was read from an object.
             let node = &self.nodes[at];
-            if node.reason.is_none()
+            if self.reasons.of[at].is_none()
                 && let Some((found, _)) = self.answers.get(node.found).hint()
             {
                 budget.work((found.alts().len() * alts.len()) as u64 * JOIN_WORK)?;
@@ -572,10 +573,7 @@ impl ObjectReader<'_, '_, '_> {
 
     /// Whether the load at `at` in the list read what the function wrote over the table.
     fn is_replaced(&self, at: usize) -> bool {
-        let reason = self.nodes[at]
-            .reason
-            .map(|reason| self.stopped[reason as usize]);
-        reason.is_some_and(|(id, first)| {
+        self.reasons.get(at).is_some_and(|(id, first)| {
             first as usize == at
                 && *self.answers.get(id) == TypeAnswer::unknown(Unknown::Overwritten)
         })

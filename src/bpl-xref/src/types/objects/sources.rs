@@ -82,13 +82,12 @@ impl Objects<'_> {
             budget.work(super::JOIN_WORK)?;
             let place = trace.position(site, budget)?;
             let node = &self.nodes[place];
-            let Some(reason) = node.reason else {
+            let Some((why, _)) = self.reasons.get(place) else {
                 found = found.join(*self.answers.get(node.found));
                 continue;
             };
             match (site, &trace.origins()[place].1) {
                 (DefSite::Entry(reg), Origin::Entry) => {
-                    let (why, _) = self.stopped[reason as usize];
                     if self.answers.get(why).evidence() != UNDECLARED {
                         return Ok(None);
                     }
@@ -148,16 +147,16 @@ impl Objects<'_> {
         while let Some(&site) = reached.get(at) {
             at += 1;
             let place = trace.position(site, budget)?;
-            let Node { role, reason, .. } = self.nodes[place];
             // Nothing that has a type leads to one that has none.
-            if reason.is_none() {
+            if self.reasons.of[place].is_none() {
                 continue;
             }
             let origin = &trace.origins()[place].1;
             if let (DefSite::Entry(reg), Origin::Entry) = (site, origin) {
                 budget.push(&mut entries, reg)?;
             }
-            let read = needed(origin, role).map_or(&[][..], |read| read.sites());
+            let read = needed(origin, self.nodes[place].role);
+            let read = read.map_or(&[][..], |read| read.sites());
             self.reach(&mut reached, read, budget)?;
         }
         Ok(entries)
@@ -321,7 +320,7 @@ impl Objects<'_> {
             at += 1;
             let place = trace.position(site, budget)?;
             let node = &self.nodes[place];
-            if let Some(one) = self.denied_at(place) {
+            if let Some(one) = self.reasons.denial(place) {
                 denial = Some(denial.map_or(one, |denial| denial.or(one)));
                 continue;
             }
@@ -348,17 +347,6 @@ impl Objects<'_> {
         budget.work(search_work(self.held.len()))?;
         let why = TypeEvidence::Unknown(Unknown::Overwritten);
         Ok(self.get(asked).evidence() == why && self.held.binary_search(&asked).is_ok())
-    }
-
-    /// What denies the definition at `place` itself, and not one that it needs.
-    fn denied_at(&self, place: usize) -> Option<Denial> {
-        let reason = self.nodes[place].reason? as usize;
-        let first = self.stopped.len() - self.denied.len();
-        let own = self.stopped[reason].1 as usize == place;
-        reason
-            .checked_sub(first)
-            .filter(|_| own)
-            .map(|at| self.denied[at])
     }
 
     /// Adds to `reached` those of `sites` that it does not have.

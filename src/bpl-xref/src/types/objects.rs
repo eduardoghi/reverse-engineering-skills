@@ -32,6 +32,7 @@ mod allocators;
 mod answers;
 mod calls;
 mod kept;
+mod reasons;
 mod sources;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,7 @@ use answers::{Answers, Id};
 pub(super) use calls::Role;
 pub use kept::Passed;
 use kept::Routines;
+use reasons::Reasons;
 pub use sources::{Handed, Source, Sources};
 use variables::Variables;
 pub use variables::{Through, Uses, Variable};
@@ -66,12 +68,11 @@ pub struct ObjectReader<'w, 's, 'a> {
     users: Vec<(u32, u32)>,
     /// Those to look at again, or where a reason goes on from.
     pending: Vec<u32>,
-    /// The definitions with a reason of their own.
-    stopped: Vec<(Id, u32)>,
+    reasons: Reasons,
+    /// Those of the look that leaves out what only a limit says.
+    past_limits: Reasons,
     /// What the loads rest on by a write that is only supposed, by the definition.
     supposed: Vec<(u32, HypothesisSet)>,
-    /// What the code shows against each of the last ones of `stopped`, in their order.
-    denied: Vec<Denial>,
     asked: Vec<Id>,
     /// The same against the questions themselves, by their places, in order.
     denied_asked: Vec<(usize, Denial)>,
@@ -90,8 +91,6 @@ struct Node {
     role: Role,
     /// Its type so far.
     found: Id,
-    /// Its place in `stopped`, or that of a definition that it needs.
-    reason: Option<u32>,
     pending: bool,
     /// Whether what it leaves can come from the [`Origin::Created`] of the list.
     created: bool,
@@ -107,8 +106,7 @@ pub struct Objects<'r> {
     nodes: &'r [Node],
     /// What the flow of the list supposes about the program.
     program: ProgramSet,
-    stopped: &'r [(Id, u32)],
-    denied: &'r [Denial],
+    reasons: &'r Reasons,
     denied_asked: &'r [(usize, Denial)],
     held: &'r [usize],
     created: Option<DefSite>,
@@ -136,9 +134,9 @@ impl Objects<'_> {
         site: DefSite,
         budget: &mut Budget,
     ) -> Result<Option<TypeAnswer>> {
-        let node = &self.nodes[trace.position(site, budget)?];
-        let found = self.answers.get(node.found);
-        let typed = node.reason.is_none();
+        let at = trace.position(site, budget)?;
+        let found = self.answers.get(self.nodes[at].found);
+        let typed = self.reasons.of[at].is_none();
         Ok(typed.then(|| found.under(Basis::on(self.program))))
     }
 }
@@ -206,9 +204,9 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             nodes: Vec::new(),
             users: Vec::new(),
             pending: Vec::new(),
-            stopped: Vec::new(),
+            reasons: Reasons::default(),
+            past_limits: Reasons::default(),
             supposed: Vec::new(),
-            denied: Vec::new(),
             asked: Vec::new(),
             denied_asked: Vec::new(),
             is_past_limits: false,
@@ -300,6 +298,13 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                             budget.push(&mut self.denied_asked, (at, denial))?;
                             TypeAnswer::unknown(Unknown::Overwritten)
                         }
+                        None if trace.is_cut()
+                            && answer.hint().is_some()
+                            && !self.has_past_limits(at, budget)? =>
+                        {
+                            debug_assert!(false, "a limit gives a class that is denied without it");
+                            TypeAnswer::unknown(Unknown::Overwritten)
+                        }
                         None => {
                             let to = Reader::Asked(at as u32);
                             answer.under(Basis {
@@ -322,12 +327,18 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             asked: &self.asked,
             nodes: &self.nodes,
             program,
-            stopped: &self.stopped,
-            denied: &self.denied,
+            reasons: &self.reasons,
             denied_asked: &self.denied_asked,
             held: &self.held,
             created: self.created,
         })
+    }
+
+    /// Whether the question at `at` has a class when no limit of the search for the writes denies
+    /// it. What a limit says only takes classes, so one that has none then has none at all.
+    fn has_past_limits(&self, at: usize, budget: &mut Budget) -> Result<bool> {
+        budget.work(crate::cfg::search_work(self.held.len()))?;
+        Ok(self.held.binary_search(&at).is_ok())
     }
 
     /// The type of the value of `asked`, at `at` in [`Trace::asked`], and what denies it there.
@@ -354,14 +365,13 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         let nothing = self.answers.keep(NOTHING, budget)?;
         self.nodes.clear();
         self.users.clear();
-        self.stopped.clear();
-        self.denied.clear();
         self.is_past_limits = false;
         self.held.clear();
         self.supposed.clear();
         self.pending.clear();
         self.created = None;
         budget.work(origins.len() as u64)?;
+        self.reasons.start(origins.len(), budget)?;
         budget.allocate(&mut self.nodes, origins.len())?;
         budget.allocate(&mut self.pending, origins.len())?;
         for (at, (site, origin)) in origins.iter().enumerate() {
@@ -377,7 +387,6 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             self.nodes.push(Node {
                 role,
                 found: nothing,
-                reason: None,
                 pending: true,
                 created,
             });
@@ -449,15 +458,15 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             let stop = step.stop.or(found.hint().is_none().then_some(found));
             if let Some(stop) = stop {
                 let id = self.answers.keep(stop, budget)?;
-                budget.push(&mut self.stopped, (id, at as u32))?;
+                budget.push(&mut self.reasons.stopped, (id, at as u32))?;
             }
         }
-        budget.sort(self.stopped.len())?;
+        budget.sort(self.reasons.stopped.len())?;
         let answers = &self.answers;
-        sort_by_key(&mut self.stopped, budget, |&(id, at)| {
+        sort_by_key(&mut self.reasons.stopped, budget, |&(id, at)| {
             (std::cmp::Reverse(answers.get(id).distance()), at)
         })?;
-        for reason in 0..self.stopped.len() {
+        for reason in 0..self.reasons.stopped.len() {
             self.spread(reason, budget)?;
         }
         // Only now does each object have every type that it can have. A table that was read from an
@@ -475,10 +484,11 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         Ok(())
     }
 
-    /// Notes which questions have a class when no limit of the search for the writes denies it, and
-    /// leaves the rest as it was.
+    /// Notes which questions have a class when no limit of the search for the writes denies it. The
+    /// reasons that it finds are its own.
     fn look_past_limits(&mut self, image: usize, trace: &Trace, budget: &mut Budget) -> Result<()> {
-        let (stopped, denied) = (self.stopped.len(), self.denied.len());
+        self.past_limits.copy(&self.reasons, budget)?;
+        std::mem::swap(&mut self.reasons, &mut self.past_limits);
         self.is_past_limits = true;
         self.look(image, trace, true, budget)?;
         for (at, asked) in trace.asked().iter().enumerate() {
@@ -490,12 +500,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             }
         }
         self.is_past_limits = false;
-        self.stopped.truncate(stopped);
-        self.denied.truncate(denied);
-        budget.work(self.nodes.len() as u64)?;
-        for node in &mut self.nodes {
-            node.reason = node.reason.filter(|&reason| (reason as usize) < stopped);
-        }
+        std::mem::swap(&mut self.reasons, &mut self.past_limits);
         Ok(())
     }
 
@@ -515,7 +520,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                 let Origin::Load { base, .. } = origin else {
                     continue;
                 };
-                if self.nodes[at].reason.is_some() {
+                if self.reasons.of[at].is_some() {
                     continue;
                 }
                 let object = self.found(trace, &base, budget)?;
@@ -533,11 +538,11 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     denial = self.denied(image, trace, to, &field, &object, budget)?;
                 }
                 if let Some(denial) = denial {
-                    budget.push(&mut self.denied, denial)?;
+                    budget.push(&mut self.reasons.denied, denial)?;
                     let stop = TypeAnswer::unknown(Unknown::Overwritten);
                     let id = self.answers.keep(stop, budget)?;
-                    budget.push(&mut self.stopped, (id, at as u32))?;
-                    self.spread(self.stopped.len() - 1, budget)?;
+                    budget.push(&mut self.reasons.stopped, (id, at as u32))?;
+                    self.spread(self.reasons.stopped.len() - 1, budget)?;
                     looks = true;
                 }
             }
@@ -549,19 +554,21 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
     /// definition is the one that it has.
     fn spread(&mut self, reason: usize, budget: &mut Budget) -> Result<()> {
         budget.work(1)?;
-        let mut next = Some(self.stopped[reason].1);
-        while let Some(at) = next {
-            let node = &mut self.nodes[at as usize];
-            if node.reason.is_none() {
-                node.reason = Some(reason as u32);
-                self.visit_users(at, budget, |reader, user| {
-                    let node = &mut reader.nodes[user as usize];
-                    if node.reason.is_none() && !std::mem::replace(&mut node.pending, true) {
-                        reader.pending.push(user);
-                    }
-                })?;
-            }
-            next = self.pending.pop();
+        let first = self.reasons.stopped[reason].1;
+        let reason = reason as u32;
+        if self.reasons.of[first as usize].is_some() {
+            return Ok(());
+        }
+        self.reasons.of[first as usize] = Some(reason);
+        budget.push(&mut self.pending, first)?;
+        while let Some(at) = self.pending.pop() {
+            self.visit_users(at, budget, |reader, user| {
+                let own = &mut reader.reasons.of[user as usize];
+                if own.is_none() {
+                    *own = Some(reason);
+                    reader.pending.push(user);
+                }
+            })?;
         }
         Ok(())
     }
@@ -610,14 +617,14 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         }
         let mut reason = None;
         for &site in read.sites() {
-            let own = self.nodes[trace.position(site, budget)?].reason;
+            let own = self.reasons.of[trace.position(site, budget)?];
             reason = match (reason, own) {
                 (Some(one), Some(two)) => Some(u32::min(one, two)),
                 (one, two) => one.or(two),
             };
         }
         if let Some(reason) = reason {
-            let stop = self.answers.get(self.stopped[reason as usize].0);
+            let stop = self.answers.get(self.reasons.stopped[reason as usize].0);
             // Each side of a conflict rests on the flow of the list too.
             return Ok(stop.under(Basis::on(asked.program)));
         }
