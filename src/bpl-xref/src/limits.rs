@@ -71,6 +71,14 @@ pub struct Counters {
     pub work: u64,
 }
 
+impl Counters {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.read_bytes = self.read_bytes.saturating_add(other.read_bytes);
+        self.memory_bytes = self.memory_bytes.saturating_add(other.memory_bytes);
+        self.work = self.work.saturating_add(other.work);
+    }
+}
+
 /// A cumulative budget for one analysis. Charges are retained after failures and
 /// after a buffer is released. Memory counts requested application-owned capacity.
 pub struct Budget {
@@ -102,6 +110,33 @@ impl Budget {
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// A budget with what is left of this one, to count what a piece of work
+    /// charges before this one pays it ([`Budget::charge_trial`]).
+    pub(crate) fn trial(&self) -> Self {
+        Self::of(Counters {
+            read_bytes: 0,
+            memory_bytes: self.remaining_memory(),
+            work: self.remaining_work(),
+        })
+    }
+
+    /// A budget with exactly `paid`, for work that was paid before.
+    pub(crate) fn of(paid: Counters) -> Self {
+        Self::new(Limits {
+            file_bytes: u64::MAX,
+            read_bytes: u64::MAX,
+            memory_bytes: paid.memory_bytes,
+            work: paid.work,
+        })
+    }
+
+    /// Charges what `trial` counted, which fits since it was counted within
+    /// what was left.
+    pub(crate) fn charge_trial(&mut self, trial: &Self) -> Result<()> {
+        self.work(trial.used.work)?;
+        self.reserve(trial.used.memory_bytes)
     }
 
     pub(crate) fn check_file(&self, size: u64) -> Result<()> {

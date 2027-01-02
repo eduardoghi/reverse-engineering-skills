@@ -279,7 +279,7 @@ impl Parser<'_, '_> {
         }
         self.budget.work(1)?;
         let mut mods = 0u8;
-        // pointers before and after `y`, which the bits of `Mods` cannot count
+        // pointers before and after `y`
         let (mut outer_pointers, mut inner_pointers) = (0u8, 0u8);
         let byte = loop {
             let Some(byte) = self.peek(0) else {
@@ -315,6 +315,7 @@ impl Parser<'_, '_> {
         if mods & Mods::CLOSURE != 0 && (outer_pointers > 0 || inner_pointers > 1) {
             return Err(Fail::Invalid);
         }
+        let mut pointers = outer_pointers.saturating_add(inner_pointers);
         let ty = match byte {
             b'0'..=b'9' => self.named()?,
             b't' => {
@@ -336,7 +337,8 @@ impl Parser<'_, '_> {
                 else {
                     return Err(Fail::Invalid);
                 };
-                mods |= previous.mods.0;
+                mods |= previous.mods.bits;
+                pointers = pointers.saturating_add(previous.mods.pointers);
                 previous.ty
             }
             b'a' => {
@@ -404,7 +406,7 @@ impl Parser<'_, '_> {
             _ => return Err(Fail::Invalid),
         };
         Ok(Param {
-            mods: Mods(mods),
+            mods: Mods::new(mods, pointers),
             ty,
             loc: super::Loc::Unknown,
         })

@@ -6,6 +6,7 @@
 pub mod abi;
 mod address;
 pub mod analysis;
+pub mod callers;
 mod calls;
 pub mod case;
 pub mod cfg;
@@ -14,6 +15,7 @@ pub mod classes;
 pub mod code_index;
 mod commands;
 pub mod dataflow;
+pub mod denial;
 mod dfm;
 mod events;
 mod file_map;
@@ -23,6 +25,7 @@ mod image;
 pub mod images;
 pub mod interfaces;
 mod limits;
+mod listed;
 pub mod locate;
 pub mod methods;
 pub mod program;
@@ -32,6 +35,7 @@ mod semantics;
 mod sha256;
 pub mod sites;
 pub mod slots;
+mod sorting;
 mod strings;
 mod symbols;
 #[cfg(test)]
@@ -56,6 +60,7 @@ pub(crate) fn look() {
 pub mod types;
 mod unicode_printable;
 pub mod values;
+pub mod vcall;
 pub mod x86;
 mod xref;
 
@@ -70,9 +75,9 @@ pub use code_index::{
 };
 pub use commands::{
     CommandError, CommandReport, DfmCommandError, DfmOptions, DfmReport, EnumCommandError,
-    EnumReport, FlagsReport, ReferenceSummary, TableSummary, VmtCommandError, VmtOptions,
-    VmtReport, run_dfm as dfm_command, run_enum as enum_command, run_flags as flags_command,
-    run_str as str_command, run_vmt as vmt_command,
+    EnumReport, FileTables, FlagsReport, ReferenceSummary, TableSummary, VmtCommandError,
+    VmtOptions, VmtReport, run_dfm as dfm_command, run_enum as enum_command,
+    run_flags as flags_command, run_str as str_command, run_vmt as vmt_command,
 };
 pub use events::{DfmEvent, EventReport};
 pub use image::{AddressRegion, CodeClass, ImageBytes, ImageId, PeKind, PeView, Section};
@@ -86,7 +91,7 @@ pub use rtti::{
 pub use strings::{StringReport, analyze as string_analysis};
 pub use symbols::{
     BaseRelocation, ExportKind, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget,
-    Highlow, HighlowEntries, Import, ImportSlot, ImportTable, ImportTarget, Relocations,
+    Highlow, HighlowEntries, Import, ImportSlot, ImportTable, ImportTarget, Patched, Relocations,
     TableIssue, TableState, TableStatus, classify_export_name,
 };
 pub use xref::{ReferenceIndex, ReferenceSource};
@@ -116,6 +121,14 @@ impl fmt::Display for Error {
             Self::Overflow(where_) => write!(f, "PE arithmetic overflow ({where_})"),
             Self::Malformed(reason) => write!(f, "invalid PE ({reason})"),
         }
+    }
+}
+
+impl Error {
+    /// Whether a quota or a limit ended the work, so a larger one or a smaller
+    /// question may have the answer. The other errors are of the file.
+    pub fn is_limit(&self) -> bool {
+        matches!(self, Self::Limit(_) | Self::Allocation)
     }
 }
 

@@ -47,7 +47,14 @@ fn cause_name(cause: DegradeCause) -> String {
         DegradeCause::Profile => "profile".into(),
         DegradeCause::FrameOrphans => "frame-orphans".into(),
         DegradeCause::Traps => "traps".into(),
+        DegradeCause::FarBranch => "far-branch".into(),
+        DegradeCause::FrameLinkedByCall => "frame-linked-by-call".into(),
         DegradeCause::StackConflict => "stack-conflict".into(),
+        DegradeCause::ReturnsElsewhere => "returns-elsewhere".into(),
+        DegradeCause::ReturnKept => "return-kept".into(),
+        DegradeCause::FrameLost => "frame-lost".into(),
+        DegradeCause::CalledByRegister => "called-by-register".into(),
+        DegradeCause::HandlerReplaced(_) => "handler-replaced".into(),
     }
 }
 
@@ -164,7 +171,7 @@ fn main() {
     }
     let starts: Vec<Va> = index.starts().iter().map(|start| start.va).collect();
     let mut classes: BTreeMap<String, u64> = BTreeMap::new();
-    let mut hypotheses = [0u64; 6];
+    let mut hypotheses = [0u64; Hypothesis::ALL.len()];
     let mut needs_return = 0u64;
     let mut flows = 0u64;
     let mut failed = 0u64;
@@ -218,17 +225,9 @@ fn main() {
                     &flow.calls,
                 )
                 .unwrap();
-            let stubs: Vec<u32> = EffectCache::finally_stubs(flow).collect();
+            let stubs: Vec<_> = EffectCache::handler_stubs(flow).collect();
             effects
-                .prepare_handlers(
-                    &image,
-                    &index,
-                    &exports,
-                    &imports,
-                    &mut effects_flows,
-                    &mut effects_cfg,
-                    &stubs,
-                )
+                .prepare_handlers(&image, &mut effects_cfg, &stubs)
                 .unwrap();
         }
         let before = (free.stats().dataflow_work, free.redecode_work());
@@ -397,13 +396,17 @@ fn main() {
         .iter()
         .map(|(class, count)| format!("\"{class}\":{count}"))
         .collect();
+    let hypotheses = Hypothesis::ALL.iter().zip(hypotheses);
+    let hypotheses: Vec<String> = hypotheses
+        .map(|(hypothesis, count)| format!("\"{}\":{count}", hypothesis.as_str()))
+        .collect();
     println!(
         "{{\"file\":\"{label}\",\"sample\":{sample},\"starts\":{},\"flows\":{flows},\
          \"failed\":{failed},\"classes\":{{{}}},\"audited\":{audited},\
          \"order_divergences\":{order_divergences},\"monotone_violations\":{monotone_violations},\
          \"not_idempotent\":{not_idempotent},\"sound_flows\":{sound_flows},\
          \"frame_orphan_flows\":{orphan_flows},\"trap_flows\":{trap_flows},\
-         \"hypotheses\":{{\"abi-assumed\":{},\"abi-body\":{},\"rtl-measured\":{},\"returns\":{},\"no-alias\":{},\"ebp-handler\":{}}},\"needs_return\":{needs_return},\
+         \"hypotheses\":{{{}}},\"needs_return\":{needs_return},\
          \"dataflow_work\":{dataflow_work},\"decode_work\":{decode_work},\
          \"construction_session_work\":{},\"session_limit\":{session_limit},\
          \"construction_work\":{},\"effects\":\"{}\",\"effect_targets\":{},\
@@ -413,12 +416,7 @@ fn main() {
          \"measured_body\":{{\"proven\":{},\"unproven\":{},\"disagree\":{},         \"without_body\":{},\"exhausted\":{}}}}}",
         starts.len(),
         classes.join(","),
-        hypotheses[0],
-        hypotheses[1],
-        hypotheses[2],
-        hypotheses[3],
-        hypotheses[4],
-        hypotheses[5],
+        hypotheses.join(","),
         cfg.session_work(),
         stats.construction_work,
         if limited {
