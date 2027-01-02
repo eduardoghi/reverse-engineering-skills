@@ -303,6 +303,7 @@ fn an_import_jump_pays_for_its_searches() {
                     class: classes.classes().next().unwrap(),
                     path: Path::Vmt,
                     bounded: true,
+                    program: ProgramSet::EMPTY,
                 };
                 let (marked, looked, _) =
                     counted(|budget| reader.is_known_abstract(&target, budget).unwrap());

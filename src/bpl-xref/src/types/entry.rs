@@ -23,6 +23,7 @@ use crate::cfg::search_work;
 use crate::classes::{ClassId, ClassWorld};
 use crate::dataflow::HypothesisSet;
 use crate::images::{CellTarget, External, ImageTables, ImageVa};
+use crate::interfaces::{InterfaceKey, Interfaces, Named as Interface};
 use crate::methods::{
     Described, MethodEntry, MethodKind, MethodParam, MethodWorld, Place, bytes_at,
 };
@@ -261,6 +262,8 @@ pub struct EntryReader<'w, 's, 'a> {
     imported: Vec<Vec<(&'a [u8], Rva)>>,
     /// The names of the routine asked, kept for its memory.
     read: Vec<Exported<'a>>,
+    /// Those that give the interface of a parameter, when somebody asks for it.
+    pub(super) interfaces: Option<&'w Interfaces<'a>>,
 }
 
 impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
@@ -313,6 +316,7 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
             symbols,
             imported,
             read: Vec::new(),
+            interfaces: None,
         })
     }
 

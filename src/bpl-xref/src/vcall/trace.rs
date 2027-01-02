@@ -953,6 +953,17 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         if !ways.iter().all(table) {
             return false;
         }
+        // Nothing tells the rows of an interface from those of another list.
+        let found = ways.iter().filter_map(|way| way.typed);
+        let all = found.flat_map(|(found, _)| found.alts()).filter_map(tables);
+        let mut interfaces = all
+            .clone()
+            .filter(|one| matches!(one, Tables::Interface(_)));
+        if let Some(one) = interfaces.next()
+            && all.clone().any(|other| other != one)
+        {
+            return false;
+        }
         let refused = typed.rests.refused(self.options.accepted);
         if refused.is_empty() {
             facts.assumed = facts.assumed.union(typed.rests.assumed);
@@ -1639,6 +1650,7 @@ fn tables(alt: &Alt) -> Option<Tables> {
             (Class::External(class), true) => Tables::Import(class),
             (Class::External(class), false) => Tables::BelowImport(class),
         }),
+        Alt::Table(kind) => Some(Tables::Interface(kind)),
         Alt::Instance { .. } | Alt::Interface(_) | Alt::Variable(_) => None,
     }
 }

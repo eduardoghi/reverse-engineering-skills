@@ -12,6 +12,7 @@ use crate::values::DefEvidence;
 use crate::values::local::LocalQuery;
 
 mod called;
+mod interfaces;
 mod places;
 mod received;
 mod typed;
@@ -2498,10 +2499,12 @@ fn the_order_of_the_known_rows_has_its_memory() {
     let views = [&image];
     let set = ImageSet::build(&views, &mut budget).unwrap();
     let classes = ClassWorld::build(&set, &mut budget).unwrap();
+    let interfaces = Interfaces::default();
     let before = budget.used().memory_bytes;
     lists::read(
         &classes,
         None,
+        &interfaces,
         &Trace::default(),
         &[],
         Assumptions::ALL,
@@ -2648,9 +2651,19 @@ fn the_names_of_the_modules_are_compared_for_what_was_paid() {
         let mut budget = Budget::default();
         let set = ImageSet::build(&views, &mut budget).unwrap();
         let classes = ClassWorld::build(&set, &mut budget).unwrap();
+        let interfaces = Interfaces::default();
         let before = budget.used().work;
         let (traced, accepted) = (Trace::default(), Assumptions::ALL);
-        let lists = lists::read(&classes, None, &traced, &[], accepted, &mut budget).unwrap();
+        let lists = lists::read(
+            &classes,
+            None,
+            &interfaces,
+            &traced,
+            &[],
+            accepted,
+            &mut budget,
+        )
+        .unwrap();
         let ranks: Vec<_> = (0..names.len()).map(|image| lists.rank(image)).collect();
         (ranks, budget.used().work - before)
     };
@@ -2679,9 +2692,19 @@ fn the_names_of_the_modules_not_given_are_compared_for_what_was_paid() {
         let views = [&image];
         let set = ImageSet::build(&views, &mut budget).unwrap();
         let classes = ClassWorld::build(&set, &mut budget).unwrap();
+        let interfaces = Interfaces::default();
         let before = budget.used().work;
         let (traced, accepted) = (Trace::default(), Assumptions::ALL);
-        let lists = lists::read(&classes, None, &traced, &[], accepted, &mut budget).unwrap();
+        let lists = lists::read(
+            &classes,
+            None,
+            &interfaces,
+            &traced,
+            &[],
+            accepted,
+            &mut budget,
+        )
+        .unwrap();
         assert_eq!(lists.missing.len(), 2);
         budget.used().work - before
     };
@@ -2712,10 +2735,12 @@ fn the_costs_of_the_lists_of_a_query() {
             let views = [&image];
             let set = ImageSet::build(&views, &mut budget)?;
             let classes = ClassWorld::build(&set, &mut budget)?;
+            let interfaces = Interfaces::default();
             let before = budget.used();
             let read = lists::read(
                 &classes,
                 None,
+                &interfaces,
                 traced,
                 &sites,
                 options.accepted,

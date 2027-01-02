@@ -20,16 +20,16 @@ listed! {
         /// name, and not another version of it.
         GivenModules = "given-modules",
         /// A routine is what its name and its record in the RTTI say, and each
-        /// value is of the class that they declare. In the old compilers the name
-        /// of a static method is that of an instance method, and the routine is
-        /// not static. A class helper declares no data and no other class descends
-        /// from one, so a class with data is not one and neither is any above it.
-        /// The record of a generic method can have the address of another routine,
-        /// and it does not when neither a name nor another record of the routine
-        /// shows it. A constructor gives back the object that it received or
-        /// created, and not another one that it put in `Self`. An object keeps the
-        /// class that it was created with. Code that writes the address of another
-        /// VMT over it is not followed.
+        /// value is of the class or the interface that they declare. In the old
+        /// compilers the name of a static method is that of an instance method,
+        /// and the routine is not static. A class helper declares no data and no
+        /// other class descends from one, so a class with data is not one and
+        /// neither is any above it. The record of a generic method can have the
+        /// address of another routine, and it does not when neither a name nor
+        /// another record of the routine shows it. A constructor gives back the
+        /// object that it received or created, and not another one that it put in
+        /// `Self`. An object keeps the class that it was created with. Code that
+        /// writes the address of another VMT over it is not followed.
         Declared = "declared-types",
         /// A published field has `nil` or an object of the class that the RTTI
         /// gives. The library writes the ones of a form by name, and does not

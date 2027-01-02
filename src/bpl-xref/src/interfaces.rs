@@ -11,14 +11,18 @@
 //! its own for it. Without a GUID nothing here ties one to the other, so who
 //! asks about such an interface asks about each one of the same unit and name.
 
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+
 use crate::cfg::search_work;
 use crate::classes::{ClassId, ClassWorld};
 use crate::images::{CellTarget, External, ImageSet, ImageVa};
+use crate::methods::bytes_at;
 use crate::program::{ProgramSet, Supposing};
-use crate::rtti::{InterfaceType, interface_table, interface_types};
-use crate::sorting::sort_by_key;
+use crate::rtti::{InterfaceType, interface_table, interface_types, section_work};
+use crate::sorting::{sort_by_key, sort_paying};
 use crate::symbols::{ImportTarget, TableState};
-use crate::{Budget, Error, Result, Va};
+use crate::{Budget, Error, PeView, Result, Va};
 
 #[cfg(test)]
 mod tests;
@@ -122,6 +126,19 @@ pub(crate) struct Methods {
     pub ioffset: u32,
 }
 
+impl Interface<'_> {
+    /// The unit that declares it, a string after the GUID of its type info, in
+    /// the image of `view`.
+    fn unit<'a>(&self, view: &PeView<'a>) -> Option<&'a [u8]> {
+        // The kind, the length of the name, the cell of the parent, the flags
+        // and the GUID.
+        let before = 2 + self.name.len() + 4 + 1 + 16;
+        let info = bytes_at(view, self.info)?;
+        let (&length, rest) = info.get(before..)?.split_first()?;
+        rest.get(..usize::from(length))
+    }
+}
+
 /// The interface types of the images of a set, by image and address, and the
 /// entries of the classes, by class.
 #[derive(Default)]
@@ -134,6 +151,99 @@ pub struct InterfaceWorld<'a> {
     entries: Vec<Entry>,
     /// Whether the interface table of some class cannot be read.
     unread: bool,
+}
+
+/// The [`InterfaceWorld`] of a set and its types by name, each one read when
+/// something first needs it.
+#[derive(Default)]
+pub(crate) struct Interfaces<'a> {
+    world: OnceCell<InterfaceWorld<'a>>,
+    names: OnceCell<Vec<Declared<'a>>>,
+}
+
+/// A unit and a name that the images declare an interface with.
+#[derive(Clone, Copy)]
+struct Declared<'a> {
+    name: &'a [u8],
+    unit: &'a [u8],
+    /// The first of the types with both, `None` when they have more than one GUID
+    /// or one has none, since nothing says that they are one interface.
+    found: Option<InterfaceId>,
+}
+
+/// What the images have for the unit and the name of an interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Named {
+    One(InterfaceId),
+    None,
+    /// Types that nothing says to be one interface.
+    Several,
+}
+
+impl Declared<'_> {
+    /// A decorated name has `@` for each dot of a unit, and the case that the
+    /// source that uses the unit gave it.
+    fn order(&self, name: &[u8], unit: &[u8]) -> Ordering {
+        crate::look();
+        let plain = |&byte: &u8| match byte {
+            b'.' => b'@',
+            _ => byte.to_ascii_lowercase(),
+        };
+        let units = || self.unit.iter().map(plain).cmp(unit.iter().map(plain));
+        self.name.cmp(name).then_with(units)
+    }
+
+    /// The bytes that [`Declared::order`] looks at, at most.
+    fn width(&self, other: &Self) -> u64 {
+        (self.name.len().min(other.name.len()) + self.unit.len().min(other.unit.len())) as u64
+    }
+}
+
+impl<'a> Interfaces<'a> {
+    pub fn get(
+        &self,
+        classes: &ClassWorld<'_, 'a>,
+        budget: &mut Budget,
+    ) -> Result<&InterfaceWorld<'a>> {
+        if let Some(world) = self.world.get() {
+            return Ok(world);
+        }
+        let world = InterfaceWorld::build(classes, budget)?;
+        Ok(self.world.get_or_init(|| world))
+    }
+
+    /// `None` when nothing needed it so far.
+    pub fn read(&self) -> Option<&InterfaceWorld<'a>> {
+        self.world.get()
+    }
+
+    /// The interface that `unit` declares as `name`, both as a decorated name
+    /// has them.
+    ///
+    /// The first question sorts the `n` types, in `n * (log2(n) + 1)`
+    /// comparisons at most, and each one is a binary search. So `q` questions
+    /// take `(n + q) * log(n)` and never `n * q`.
+    pub fn named(
+        &self,
+        classes: &ClassWorld<'_, 'a>,
+        (unit, name): (&[u8], &[u8]),
+        budget: &mut Budget,
+    ) -> Result<Named> {
+        let names = match self.names.get() {
+            Some(names) => names,
+            None => {
+                let names = self.get(classes, budget)?.names(classes.set(), budget)?;
+                self.names.get_or_init(|| names)
+            }
+        };
+        budget.work(search_work(names.len()) * (1 + unit.len() + name.len()) as u64)?;
+        let found = names.binary_search_by(|one| one.order(name, unit));
+        Ok(match found.map(|at| names[at].found) {
+            Ok(Some(found)) => Named::One(found),
+            Ok(None) => Named::Several,
+            Err(_) => Named::None,
+        })
+    }
 }
 
 impl<'a> InterfaceWorld<'a> {
@@ -219,6 +329,41 @@ impl<'a> InterfaceWorld<'a> {
             })
             .ok()
             .map(|at| InterfaceId((first + at) as u32)))
+    }
+
+    /// Each unit and name of the types once, in the order of
+    /// [`Declared::order`].
+    fn names(&self, set: &ImageSet<'a>, budget: &mut Budget) -> Result<Vec<Declared<'a>>> {
+        let mut names: Vec<Declared<'a>> = Vec::new();
+        budget.allocate(&mut names, self.types.len())?;
+        for one in self.types() {
+            let kind = &self.types[one.index()];
+            let view = set.images()[kind.image as usize].view();
+            budget.work(section_work(view))?;
+            if let Some(unit) = kind.unit(view) {
+                names.push(Declared {
+                    name: kind.name,
+                    unit,
+                    found: Some(one),
+                });
+            }
+        }
+        let less = |one: &Declared<'_>, other: &Declared<'_>| {
+            one.order(other.name, other.unit) == Ordering::Less
+        };
+        sort_paying(&mut names, budget, Declared::width, less)?;
+        for pair in names.windows(2) {
+            budget.work(1 + pair[0].width(&pair[1]))?;
+        }
+        let guid = |one: &Declared<'_>| one.found.and_then(|one| self.guid(one));
+        names.dedup_by(|next, first| {
+            let same = first.order(next.name, next.unit) == Ordering::Equal;
+            if same && (guid(first).is_none() || guid(first) != guid(next)) {
+                first.found = None;
+            }
+            same
+        });
+        Ok(names)
     }
 
     pub(crate) fn entries(&self) -> &[Entry] {

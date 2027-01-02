@@ -604,7 +604,9 @@ image, so the end of a shorter table is not known.
 ### Slots of an interface
 
 `InterfaceWorld` reads the interface types of the images, by address and never by name, with the line
-of each one up to the root, and the entries of the interface table of every class. With it a
+of each one up to the root, and the entries of the interface table of every class. A decorated name
+has only the unit and the name of an interface, which `named` looks for among those types. Several
+types with one GUID are one interface, and any others leave the name without one. With the world a
 `SlotReader` also answers for a call through an interface, by its type or its GUID, or through any
 interface. Such a list is never closed, since any module can implement an interface.
 
@@ -622,7 +624,9 @@ An entry has the interface of its GUID, whatever type the table names for it, as
 looks it up. A `dispinterface` with that GUID has a line of its own, and counts only when no other
 type of the images declares the GUID. The type counts only for an entry without a GUID. A generic
 interface without a GUID has one type in each module that uses it, and a question about one does not
-list the entries of the other. Three reasons open the list besides those above:
+list the entries of the other. `Receiver::Untied` lists the entries that may be of the interface or
+not, which the answer about the interface only counts. Three reasons open the list besides those
+above:
 
 - `unknown-interface`, an entry may be of the interface asked about, but the images do not have its
   type or a type of its line, or have only a `dispinterface` with its GUID, whose line is another
@@ -2642,13 +2646,13 @@ that offset (`vcall` module). The class of the object that the table was loaded 
 of `ObjectReader` (Objects of a function). Without a class the table may be of any class or
 interface of the files, so such a call has candidates and no target.
 
-- Each answer has one level. `proven` and `conditional` prove the class of the object and name
-  the targets, the second under the assumptions listed beside it. The call goes to one of them for
-  sure only when `open` is empty. `candidate` lists what the call may reach, and `incomplete` ran
-  out of a quota before the answer. `unknown` has no table to look at, or only tables without the
-  slot, which are those of a known class and of the ones below it in the files. The files may not
-  have the table of the known class. It is also the level of an exact class whose slot does not
-  hold the address of code.
+- Each answer has one level. `proven` and `conditional` prove the class or the interface of the
+  object and list the targets that the files have, which may be none, the second under the
+  assumptions listed beside it. The call goes to one of them for sure only when `open` is empty.
+  `candidate` lists what the call may reach, and `incomplete` ran out of a quota before the answer.
+  `unknown` has no table to look at, or only tables without the slot, which are those of a known
+  class and of the ones below it in the files. The files may not have the table of the known class.
+  It is also the level of an exact class whose slot does not hold the address of code.
 - The level speaks of the class and `open` of the list. An object of a class or of one below it can
   be of a class of another module when the class is exported, so the line of its targets ends
   with `more may exist (exported)`. Giving that module can add rows and change `open`, and the
@@ -2661,7 +2665,8 @@ interface of the files, so such a call has candidates and no target.
 - When a class that the object can be of has no such slot, or its slot cannot be told from
   what follows the table, the answer is a `candidate` that lacks `slot` or `table-end`. The text
   names the first class without the slot, before any below it, and `without_slot` in the JSON has
-  how many there are.
+  how many there are. An interface that a class gives by a property has no table there, and is not
+  one of them.
 - `maybe` before the class says that something lacks to prove it, which `missing` names
   (`instance-method`, `not-a-helper`, `every-caller`, `variable-type`). When that is
   `instance-method`, the function can also be a class method, a static one or one of a record, and
@@ -2671,6 +2676,26 @@ interface of the files, so such a call has candidates and no target.
   name or the RTTI of the function for what it receives, or the branches to it, a published field, a
   constructor, the cast of `as` or the reference of a class. After four places it says that there
   are others.
+- A parameter that the name of the function says to be an interface, given by value or as `const`,
+  gives the interface, under `declared-types`. The targets are what the classes of the files have in
+  the tables of that interface and of the ones that descend from it. `open` always has
+  `other-modules`, since any module can implement it. The JSON has `interface` as the `kind`. The
+  type info that gives it has to have the unit and the name that the function names, and it is under
+  `given-modules` when another file has it. When no file has one, or when they have several that no
+  GUID ties, a line says so and the list has every class with the slot. An interface by `var` or
+  `out`, in a field or given back by a call has no type, and neither has a value that can be of an
+  interface or of something else.
+- The files do not always say of what interface the entry of a class is, as for one without a GUID
+  up to Delphi 2010 ([Slots of an interface](#slots-of-an-interface)). When some entry is known to
+  be of the interface and has the slot, the list has only the known ones, and a line says how many
+  classes have an unlisted entry that may be of it. One of those can be in the list by another
+  entry. When none is known, the answer is a `candidate` that lacks `entry-type`, with the ones that
+  may be. With neither, the list is empty and the level stays. A line then says that no class that
+  the files show has an entry for the interface, that one gives it by a property or that the
+  interfaces of some class cannot be read. The method can still be of the files, when a class of
+  theirs has the interface from one above it, in a module that was not given. No table of an
+  interface has a slot at a negative offset or at one that is not a multiple of 4, so the answer
+  there is `unknown` and lacks `slot`.
 - An object that a variable of another module holds has the class of the methods that the file of
   the call calls on it. That is never proven, so the answer is a `candidate` that lacks
   `variable-type`, and a line says how many calls there are, where the first one is and that the
@@ -2682,8 +2707,9 @@ interface of the files, so such a call has candidates and no target.
   another one says when there are others.
 - What the class of the object rests on is part of the answer. With `--without` of any of it, the
   whole class goes away. The answer is then the one with every class, and `missing` has what was
-  refused. When the class would come from the callers or from a variable, `missing` has `object-type`
-  or `class-value` instead, as if they had not been read.
+  refused. When the class would come from the callers or from a variable, or the interface from the
+  name of the function, `missing` has `object-type` or `class-value` instead, as if they had not
+  been read.
 - The class of a VMT is also known when every instruction that gives the register its value is a
   `mov` of the address of a VMT that the image relocates, or of any in an image whose headers say
   that it has no relocations and that has no table. A table of relocations with a repeated entry,
@@ -2778,6 +2804,10 @@ interface of the files, so such a call has candidates and no target.
   it was read, and the exit status is 2. `--without known-addresses` and `--without indexed-owners`
   leave the callers out, `--without declared-types` leaves out the calls that use a variable, and
   `--without private-locals` leaves the lost places out.
+- The interface that the name of a function gives is looked for last, after the second examination
+  below too. Reading the types of the files can take most of a quota, and a quota that ends there
+  also leaves the answers as they are, with the same line and the exit status 2. `--without
+  declared-types` leaves the interfaces out.
 - An object that the caller keeps in a field of a record of its own stack, or in a variable there,
   and whose address it passes is not followed. The call then has every class with the slot, and
   `missing` says that the type of the object is not known.

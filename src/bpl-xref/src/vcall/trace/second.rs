@@ -1,9 +1,11 @@
-//! The calls whose class only the callers of their function or the calls that
-//! use a variable can say ([`Open`]), asked again when every call already has
-//! its answer.
+//! The calls whose class or interface only something that no first answer reads
+//! can say, as the callers of their function ([`Open`]), asked again when every
+//! call already has its answer.
 //!
 //! What this spends, no first answer needed. A quota that ends here leaves
-//! those as they are ([`Outcome::Unread`]).
+//! those as they are ([`Outcome::Unread`]). What needs the type info of an
+//! interface has a pass of its own after all the others ([`Pass`]), so it takes
+//! nothing from them either.
 
 use super::{Asked, CALLED, Open, Trace, Traced, Tracer, Turn};
 use crate::analysis::{Analysis, AnalysisError};
@@ -20,11 +22,25 @@ use crate::vcall::write::step_bytes;
 use crate::vcall::{VcallOptions, analysis_quota};
 use crate::{Budget, Error, Va};
 
+// The searches for the answer of a call, to be compared with what is paid.
+#[cfg(test)]
+thread_local! {
+    pub(in crate::vcall) static SEARCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+pub(in crate::vcall) fn searched() {
+    #[cfg(test)]
+    SEARCHED.with(|searched| searched.set(searched.get() + 1));
+}
+
 /// What came of asking a call again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::vcall) enum Outcome {
     /// Not asked yet, or cut by the quota that ended the rest.
     Waiting,
+    /// Only the last pass can say.
+    Later,
     /// Nothing says the class.
     Same,
     /// Nothing does, and this piece of the text of the second trace says why.
@@ -35,6 +51,41 @@ pub(in crate::vcall) enum Outcome {
     Unread(Exhaustion),
 }
 
+/// Which calls to ask again.
+#[derive(Clone, Copy)]
+pub(in crate::vcall) enum Pass<'p> {
+    /// Those that something other than the type info of an interface can say.
+    Others,
+    /// Those that it can say, by the first trace or by the pass before.
+    Interfaces(Option<&'p Second>),
+}
+
+impl Pass<'_> {
+    fn takes(self, trace: &Trace, at: usize) -> bool {
+        let open = trace.sites[at].1.facts.and_then(|facts| facts.open);
+        match (open, self) {
+            (None, _) => false,
+            (Some(open), Pass::Others) => open != Open::Interface,
+            (Some(Open::Interface), _) => true,
+            (_, Pass::Interfaces(before)) => {
+                before.is_some_and(|before| before.outcome(at).1 == Outcome::Later)
+            }
+        }
+    }
+
+    /// Whether there is any in `trace`.
+    pub fn is_wanted(self, trace: &Trace) -> bool {
+        let mut facts = trace.sites.iter().filter_map(|(_, one)| one.facts.as_ref());
+        match self {
+            Pass::Interfaces(Some(before)) if before.later => true,
+            Pass::Interfaces(_) => facts.any(|facts| facts.open == Some(Open::Interface)),
+            Pass::Others => {
+                facts.any(|facts| facts.open.is_some_and(|open| open != Open::Interface))
+            }
+        }
+    }
+}
+
 /// The calls asked again.
 #[derive(Default)]
 pub(in crate::vcall) struct Second {
@@ -43,6 +94,8 @@ pub(in crate::vcall) struct Second {
     /// The position in the first trace of each site of this one, in ascending
     /// order, with what came of it.
     sites: Vec<(usize, Outcome)>,
+    /// Whether one of them is [`Outcome::Later`].
+    later: bool,
     /// The quota that ended the questions.
     pub stop: Option<Exhaustion>,
 }
@@ -59,6 +112,7 @@ impl Second {
     /// What came of the site at `at` of the first trace, one that is [`Open`],
     /// and its position here.
     pub fn outcome(&self, at: usize) -> (usize, Outcome) {
+        searched();
         let found = self.sites.binary_search_by_key(&at, |&(first, _)| first);
         let (here, outcome) = match found {
             Ok(here) => (here, self.sites[here].1),
@@ -92,26 +146,21 @@ impl Second {
     }
 }
 
-/// Asks again the calls of `first` that are [`Open`], in the order in which
+/// Asks again the calls of `first` that `pass` takes, in the order in which
 /// those were asked. `objects` reads the variables.
 pub(in crate::vcall) fn ask<'w, 's, 'a>(
     analysis: &mut Analysis<'a, '_>,
     classes: &'w ClassWorld<'s, 'a>,
     objects: &mut ObjectReader<'w, 's, 'a>,
     first: &Trace,
+    pass: Pass<'_>,
     options: &VcallOptions,
 ) -> Result<Second, AnalysisError> {
     let mut second = Second::default();
-    if let Err(error) = second.fill(analysis, classes, objects, first, options) {
+    if let Err(error) = second.fill(analysis, classes, objects, first, pass, options) {
         second.stop = Some(analysis_quota(error)?);
     }
     Ok(second)
-}
-
-/// Whether a call of `trace` is [`Open`].
-pub(in crate::vcall) fn is_wanted(trace: &Trace) -> bool {
-    let mut facts = trace.sites.iter().filter_map(|(_, one)| one.facts.as_ref());
-    facts.any(|facts| facts.open.is_some())
 }
 
 /// Whether `options` accept what every class that `open` gives rests on. What
@@ -119,7 +168,7 @@ pub(in crate::vcall) fn is_wanted(trace: &Trace) -> bool {
 pub(in crate::vcall) fn may_read(open: Open, options: &VcallOptions) -> bool {
     let needed = match open {
         Open::Callers => CLOSED,
-        Open::Variable => ProgramSet::of(Supposition::Declared),
+        Open::Variable | Open::Interface => ProgramSet::of(Supposition::Declared),
         Open::Place => ProgramSet::of(Supposition::PrivateLocals),
     };
     needed.is_subset(options.accepted.program)
@@ -149,19 +198,20 @@ impl Second {
         classes: &'w ClassWorld<'s, 'a>,
         objects: &mut ObjectReader<'w, 's, 'a>,
         first: &Trace,
+        pass: Pass<'_>,
         options: &VcallOptions,
     ) -> Result<(), AnalysisError> {
         let budget = analysis.budget();
-        budget.work(first.sites.len() as u64)?;
-        let is_open = |at: usize| {
-            let facts = first.sites[at].1.facts.as_ref();
-            facts.is_some_and(|facts| facts.open.is_some())
+        let search = match pass {
+            Pass::Interfaces(Some(before)) => search_work(before.sites.len()),
+            Pass::Interfaces(None) | Pass::Others => 0,
         };
+        budget.work(first.sites.len() as u64 * (1 + search))?;
         let unanswered = Traced {
             text: (0, 0),
             facts: None,
         };
-        for at in (0..first.sites.len()).filter(|&at| is_open(at)) {
+        for at in (0..first.sites.len()).filter(|&at| pass.takes(first, at)) {
             budget.push(&mut self.sites, (at, Outcome::Waiting))?;
             budget.push(&mut self.trace.sites, (first.sites[at].0, unanswered))?;
         }
@@ -285,11 +335,29 @@ impl Second {
                     analysis.budget().push(&mut divided, (one.at, cell))?;
                     continue;
                 }
+                Needs::Interface(why) => {
+                    let budget = analysis.budget();
+                    let code = passed::code(one.function);
+                    let name = objects.declaration(code, budget)?;
+                    let name = super::declared(None, name.name, name.others, budget)?;
+                    let trace = &mut tracer.trace;
+                    let (start, _) =
+                        trace.push_text("the function receives an interface", budget)?;
+                    trace.push_text(&name, budget)?;
+                    let (_, end) = trace.push_text(why, budget)?;
+                    self.sites[one.at].1 = Outcome::Told((start, end));
+                    continue;
+                }
+                Needs::Later => Said::Later,
                 Needs::Stopped(cause) => Said::Stopped(cause),
             };
             match said {
                 Said::Type => better.push(*one),
                 Said::Nothing => self.sites[one.at].1 = Outcome::Same,
+                Said::Later => {
+                    self.sites[one.at].1 = Outcome::Later;
+                    self.later = true;
+                }
                 Said::Stopped(cause) if cause.spent() => {
                     self.stop = Some(cause);
                     return Ok(());

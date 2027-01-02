@@ -37,7 +37,14 @@ const FUNCTION_LOT: usize = 8;
 /// the effects.
 const SEEN_ENTRY: u64 = 2 * size_of::<((Va, Param), u32)>() as u64;
 
+/// Why the name of a function does not give the interface that it receives.
+const NOT_GIVEN: &str = ", and no file given has its type by the unit and the name";
+const SEVERAL: &str = ", and the files given have more than one type of that unit and name";
+
 const UNDECLARED: TypeAnswer = TypeAnswer::unknown(Unknown::NoSignature);
+
+/// Of a value that only the last pass can say.
+const LATER: TypeEvidence = TypeEvidence::Unknown(Unknown::Interface);
 
 /// What one function receives in one register.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -271,6 +278,7 @@ pub(super) fn read(
     for pair in search.pairs.iter().filter(|pair| pair.asked) {
         let Pair { found, stopped, .. } = *pair;
         let answer = match (found.hint(), stopped) {
+            (None, _) if found.evidence() == LATER => found,
             (None, _) => UNDECLARED,
             (Some(_), Some(cause)) => TypeAnswer::incomplete(cause),
             // It has no callers, or they only call one another.
@@ -342,6 +350,7 @@ impl TraceReader for PassReader<'_, '_, '_, '_> {
                     let through = objects.through(trace, from, asked, answer, budget)?;
                     Passes::Type(*answer, through)
                 }
+                (LATER, Ok(_)) => Passes::Type(*answer, None),
                 (_, Ok(asked)) => match objects.handed(trace, asked, budget)? {
                     Some(handed) => {
                         let found = &handed.found;
@@ -402,6 +411,8 @@ pub(super) enum Said {
     Type,
     /// The callers leave it without one.
     Nothing,
+    /// One of them received an interface that nobody asked about.
+    Later,
     /// The quota that ended what it needs.
     Stopped(Exhaustion),
 }
@@ -423,6 +434,7 @@ pub(super) fn say(
             (Said::Stopped(cause), _) | (_, TypeEvidence::Incomplete(cause)) => {
                 Said::Stopped(cause)
             }
+            (Said::Later, _) | (_, LATER) => Said::Later,
             _ => Said::Type,
         };
     }
@@ -452,6 +464,11 @@ pub(super) enum Needs {
     /// The calls that use the variable of this cell are not of one class, so
     /// nothing gives it one.
     Divided(ImageVa),
+    /// The interface that the function says to receive, which the files do not
+    /// give for this reason.
+    Interface(&'static str),
+    /// The type info of an interface, which only the last pass reads.
+    Later,
     /// A quota left it unread.
     Stopped(Exhaustion),
 }
@@ -504,6 +521,13 @@ impl TraceReader for NeedReader<'_, '_, '_, '_> {
                 .push(match (objects.get(at).evidence(), divided) {
                     (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, _) => Needs::Nothing,
                     (TypeEvidence::Incomplete(cause), _) => Needs::Stopped(cause),
+                    (LATER, _) => Needs::Later,
+                    (TypeEvidence::Unknown(Unknown::InterfaceNotGiven), _) => {
+                        Needs::Interface(NOT_GIVEN)
+                    }
+                    (TypeEvidence::Unknown(Unknown::SeveralInterfaces), _) => {
+                        Needs::Interface(SEVERAL)
+                    }
                     (_, Some(cell)) => Needs::Divided(cell),
                     (_, None) => Needs::Callers(params),
                 });
@@ -536,7 +560,7 @@ pub(super) fn needs(
     Ok(reader.found)
 }
 
-fn code(function: Va) -> ImageVa {
+pub(super) fn code(function: Va) -> ImageVa {
     ImageVa {
         image: 0,
         va: function,

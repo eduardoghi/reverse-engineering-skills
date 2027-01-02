@@ -211,6 +211,7 @@ impl Ready<'_, '_, '_> {
                     Alt::Instance { class, exact } => ("", class, exact),
                     Alt::Meta { class, exact } => ("class ", class, exact),
                     Alt::Interface(_) => return "interface".to_owned(),
+                    Alt::Table(_) => return "table".to_owned(),
                     Alt::Variable(class) => ("variable ", class, false),
                 };
                 let name = match class {
@@ -281,6 +282,44 @@ fn classes(app: &mut Package) -> Classes {
         other,
         plain,
     }
+}
+
+/// The table of an interface is what its pointer points at, and nothing past
+/// it is one.
+#[test]
+fn only_the_start_of_an_interface_is_its_table() {
+    let mut app = Package::new("app.bpl");
+    classes(&mut app);
+    app.interface_type("IOne", 0, [7; 16]);
+    app.put(b"Unit");
+    let method = app.method();
+    let name = "@Unit@Run$qqr36System@%DelphiInterface$t9Unit@IOne%";
+    app.export(name, method);
+    with_reader(&[app.build()], |reader| {
+        let interfaces = Interfaces::default();
+        let methods = MethodWorld::build(reader.classes, &mut Budget::default()).unwrap();
+        let asked = |given, origins: &[(u32, Origin)], read| {
+            let objects = ObjectReader::new(reader.classes, &methods, &mut Budget::default());
+            let mut reader = Ready {
+                objects: objects.unwrap().with_interfaces(given),
+                classes: reader.classes,
+            };
+            reader.answer(&list(method, &[read], origins))
+        };
+        let start = [(1, load(entry(EAX), 0))];
+        let given = Some(&interfaces);
+        assert_eq!(
+            asked(given, &[], entry(EAX)),
+            "interface | nil +declared-types"
+        );
+        assert_eq!(asked(given, &start, from(&[1])), "table +declared-types");
+        assert_eq!(asked(None, &start, from(&[1])), "Interface");
+        for past in [4, -4] {
+            let table = [(1, load(entry(EAX), past))];
+            let seen = asked(given, &table, from(&[1]));
+            assert!(!seen.contains("table"), "{past} {seen}");
+        }
+    });
 }
 
 #[test]

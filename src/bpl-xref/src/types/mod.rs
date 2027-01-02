@@ -11,7 +11,7 @@
 //! [`MAX_ALTS`] stops a join or not whatever its order.
 
 use crate::classes::{ClassId, ClassWorld};
-use crate::interfaces::{InterfaceKey, InterfaceWorld};
+use crate::interfaces::{InterfaceId, InterfaceKey, InterfaceWorld};
 use crate::program::{ProgramSet, Supposing};
 
 mod answer;
@@ -58,6 +58,9 @@ pub enum Alt {
     },
     /// A pointer to an interface, `None` for one that is not known.
     Interface(Option<InterfaceKey>),
+    /// What a pointer to the interface has at offset 0, the address of a table
+    /// of methods.
+    Table(InterfaceId),
     /// The address of a variable with an object of the class or of one below
     /// it. Only what is read from there is an object.
     Variable(Class),
