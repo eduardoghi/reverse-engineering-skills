@@ -156,6 +156,11 @@ impl RelocationIndex {
         }
     }
 
+    /// Whether no dword of the image is changed twice or in part.
+    pub(crate) fn is_exact(&self) -> bool {
+        self.exact
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.targets.len()
     }

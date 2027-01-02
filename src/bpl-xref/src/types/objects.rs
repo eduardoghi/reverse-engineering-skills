@@ -34,8 +34,9 @@ mod tests;
 
 use answers::{Answers, Id};
 pub(super) use calls::Role;
+pub use kept::Passed;
 use kept::Routines;
-pub use sources::{Source, Sources};
+pub use sources::{Handed, Source, Sources};
 
 /// Work of joining two answers, with the search of the result among those
 /// that are kept.
@@ -76,6 +77,7 @@ pub struct Objects<'r> {
     nodes: &'r [Node],
     /// What the flow of the list supposes about the program.
     program: ProgramSet,
+    stopped: &'r [(Id, u32)],
 }
 
 impl Objects<'_> {
@@ -114,6 +116,9 @@ struct Step {
     /// Why the rest has none.
     stop: Option<TypeAnswer>,
 }
+
+/// The evidence of what a routine receives when nothing says it.
+const UNDECLARED: TypeEvidence = TypeEvidence::Unknown(Unknown::NoSignature);
 
 /// No value so far.
 const NOTHING: TypeAnswer = TypeAnswer::nothing();
@@ -215,6 +220,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             asked: &self.asked,
             nodes: &self.nodes,
             program,
+            stopped: &self.stopped,
         })
     }
 
@@ -474,14 +480,42 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         self.entries.classes()
     }
 
-    /// What `reg` has as the routine at `code` starts.
+    /// What `reg` has as the routine at `code` starts, by what the routine
+    /// declares. When it declares nothing, by its callers once they were read.
     fn entry(&mut self, code: ImageVa, reg: Gpr, budget: &mut Budget) -> Result<TypeAnswer> {
-        if let Some(answer) = self.routines.entry((code, reg), budget)? {
-            return Ok(answer);
+        let declared = match self.routines.entry((code, reg), budget)? {
+            Some(answer) => answer,
+            None => {
+                let answer = self.read_entry(code, reg, budget)?;
+                self.routines.keep_entry((code, reg), answer, budget)?;
+                answer
+            }
+        };
+        if declared.evidence() == UNDECLARED
+            && let Some(passed) = self.routines.passed((code, reg), budget)?
+        {
+            return Ok(passed.answer);
         }
-        let answer = self.read_entry(code, reg, budget)?;
-        self.routines.keep_entry((code, reg), answer, budget)?;
-        Ok(answer)
+        Ok(declared)
+    }
+
+    /// What the callers of the routine at `code` pass in `reg`, `None` when
+    /// nobody read them.
+    pub fn passed(&self, code: ImageVa, reg: Gpr, budget: &mut Budget) -> Result<Option<Passed>> {
+        Ok(self.routines.passed((code, reg), budget)?.copied())
+    }
+
+    /// Keeps what the callers of a routine pass, once for each register, for
+    /// the lists that are read from here on. It counts only when the routine
+    /// declares nothing of the register ([`Objects::handed`]).
+    pub fn keep_passed(
+        &mut self,
+        code: ImageVa,
+        reg: Gpr,
+        passed: Passed,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        self.routines.keep_passed((code, reg), passed, budget)
     }
 
     fn read_entry(&mut self, code: ImageVa, reg: Gpr, budget: &mut Budget) -> Result<TypeAnswer> {

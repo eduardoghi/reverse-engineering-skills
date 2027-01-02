@@ -190,6 +190,11 @@ impl<'s, 'a> Lists<'s, 'a> {
         }
     }
 
+    /// The quota that left some of the lists unread.
+    pub fn stop(&self) -> Option<Exhaustion> {
+        self.stop
+    }
+
     /// Whether the text of the site at `at` is not paid for, so that only a
     /// line that says it may be written.
     pub fn is_unpaid(&self, at: usize) -> bool {

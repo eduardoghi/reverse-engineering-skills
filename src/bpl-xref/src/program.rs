@@ -72,10 +72,24 @@ pub enum Supposition {
     /// got one does not use it after the stack goes above it. The record that `ClassCreate`
     /// links for a constructor is one of the function.
     StackBelowLocals,
+    /// Only the code of the executable sections runs, and it enters a
+    /// function, at its start or past it, only by a near direct branch
+    /// (`call`, `jmp`, one with a condition, `loop` or `jecxz`) or through a
+    /// relocated address. Code in a section of data or in the headers, a far
+    /// branch, `xbegin`, an address that is computed or that no relocation
+    /// shows, as one that `push` and `ret` go to, or one that code outside
+    /// the image finds by itself would enter it unseen.
+    KnownAddresses,
+    /// No code outside of the examined flows runs into a function or into one
+    /// of its callers, whether it falls into them, jumps past their start or
+    /// begins to decode inside an instruction. A flow is examined when its
+    /// start is in the index of the starts and near enough before the
+    /// address, so code that the index does not have is never examined.
+    IndexedOwners,
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 8] = [
+    pub const ALL: [Supposition; 10] = [
         Supposition::GivenModules,
         Supposition::Declared,
         Supposition::PublishedField,
@@ -84,6 +98,8 @@ impl Supposition {
         Supposition::PrivateLocals,
         Supposition::UpwardBlocks,
         Supposition::StackBelowLocals,
+        Supposition::KnownAddresses,
+        Supposition::IndexedOwners,
     ];
 
     const fn bit(self) -> u16 {
@@ -100,6 +116,8 @@ impl Supposition {
             Supposition::PrivateLocals => "private-locals",
             Supposition::UpwardBlocks => "upward-blocks",
             Supposition::StackBelowLocals => "stack-below-locals",
+            Supposition::KnownAddresses => "known-addresses",
+            Supposition::IndexedOwners => "indexed-owners",
         }
     }
 }

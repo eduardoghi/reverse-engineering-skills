@@ -24,13 +24,17 @@ pub enum Missing {
     /// The position where a function keeps a register that it received is a
     /// variable of its own, which no block that starts below it reaches.
     ParameterHome,
+    /// The callers found are all that the routine has. They say what it
+    /// receives when nothing declares it.
+    EveryCaller,
 }
 
 impl Missing {
-    pub const ALL: [Missing; 3] = [
+    pub const ALL: [Missing; 4] = [
         Missing::InstanceMethod,
         Missing::NotHelper,
         Missing::ParameterHome,
+        Missing::EveryCaller,
     ];
 
     const fn bit(self) -> u8 {
@@ -42,6 +46,7 @@ impl Missing {
             Missing::InstanceMethod => "instance-method",
             Missing::NotHelper => "not-a-helper",
             Missing::ParameterHome => "parameter-home",
+            Missing::EveryCaller => "every-caller",
         }
     }
 }
@@ -285,14 +290,14 @@ impl TypeAnswer {
     }
 
     /// The answer for no value at all, which any other one adds to.
-    pub(super) const fn nothing() -> Self {
+    pub(crate) const fn nothing() -> Self {
         Self {
             found: Some(Type::NONE),
             evidence: TypeEvidence::Proven(Basis::FILES),
         }
     }
 
-    pub fn unknown(why: Unknown) -> Self {
+    pub const fn unknown(why: Unknown) -> Self {
         Self::without(TypeEvidence::Unknown(why))
     }
 
@@ -325,7 +330,7 @@ impl TypeAnswer {
         Self::without(TypeEvidence::TooMany)
     }
 
-    fn without(evidence: TypeEvidence) -> Self {
+    const fn without(evidence: TypeEvidence) -> Self {
         Self {
             found: None,
             evidence,

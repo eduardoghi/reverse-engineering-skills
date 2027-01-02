@@ -8,12 +8,14 @@
 use super::Assumptions;
 use super::trace::span;
 use crate::abi::Target;
+use crate::callers::Param;
 use crate::cfg::search_work;
 use crate::dataflow::{Definitions, EAX, HypothesisSet, Origin, Reaching};
 use crate::images::ImageVa;
 use crate::locate::Exhaustion;
 use crate::types::{
-    Declaration, MissingSet, ObjectReader, Source, Sources, Type, TypeAnswer, TypeEvidence,
+    Declaration, MissingSet, ObjectReader, Passed, Source, Sources, Type, TypeAnswer, TypeEvidence,
+    Unknown,
 };
 use crate::values::{AskedValue, DefEvidence, DefinitionQuery, Refusal, TraceReader, Traced};
 use crate::{Budget, Error, Result, Va};
@@ -53,6 +55,9 @@ pub(super) enum Register {
         typed: Option<Typed>,
         /// Positions in [`Flows::left`], one for each definition.
         left: (u32, u32),
+        /// Whether it has no type because the function does not declare what it
+        /// received.
+        undeclared: bool,
     },
     Stopped(Exhaustion),
     /// The flow does not prove it, for what the evidence says.
@@ -84,6 +89,9 @@ pub(super) struct Flows<'a> {
     /// What each function with a source in what it receives declares of it, by
     /// address.
     declarations: Vec<(Va, Declaration<'a>)>,
+    /// What the callers of each function that declares nothing pass, by address
+    /// and register, for those with a source in it.
+    passed: Vec<((Va, Param), Passed)>,
 }
 
 impl<'a> Flows<'a> {
@@ -106,6 +114,14 @@ impl<'a> Flows<'a> {
             .declarations
             .binary_search_by_key(&function, |&(start, _)| start);
         at.ok().map(|at| &self.declarations[at].1)
+    }
+
+    /// Those of `function`.
+    pub fn passed(&self, function: Va) -> &[((Va, Param), Passed)] {
+        let first = self.passed.partition_point(|&((of, _), _)| of < function);
+        let rest = &self.passed[first..];
+        let own = rest.partition_point(|&((of, _), _)| of == function);
+        &rest[..own]
     }
 }
 
@@ -158,8 +174,12 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                     let other = |at: usize| queries.get(at).map(|other| other.point);
                     let alone = other(at + 1) != Some(query.point)
                         && at.checked_sub(1).and_then(other) != Some(query.point);
+                    let mut undeclared = false;
                     let typed = if query.reg != EAX || alone {
-                        typed(objects.get(at))
+                        let answer = objects.get(at);
+                        undeclared =
+                            answer.evidence() == TypeEvidence::Unknown(Unknown::NoSignature);
+                        typed(answer)
                     } else {
                         None
                     };
@@ -187,7 +207,7 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                         }
                         budget.push(left, Left { load, typed })?;
                     }
-                    defined(asked, typed, (first, left.len() as u32))
+                    defined(asked, typed, (first, left.len() as u32), undeclared)
                 }
             };
             self.flows.registers.push((*query, register));
@@ -199,6 +219,13 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
             };
             let declared = self.objects.declaration(code, budget)?;
             budget.push(&mut self.flows.declarations, (function, declared))?;
+            if declared == Declaration::default() {
+                for param in Param::ALL {
+                    if let Some(passed) = self.objects.passed(code, param.reg(), budget)? {
+                        budget.push(&mut self.flows.passed, ((function, param), passed))?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -213,7 +240,12 @@ fn refused(refusal: Refusal) -> Register {
     }
 }
 
-fn defined(asked: &AskedValue, typed: Option<Typed>, left: (u32, u32)) -> Register {
+fn defined(
+    asked: &AskedValue,
+    typed: Option<Typed>,
+    left: (u32, u32),
+    undeclared: bool,
+) -> Register {
     Register::Defined {
         definitions: asked.read.from,
         rests: Rests {
@@ -225,6 +257,7 @@ fn defined(asked: &AskedValue, typed: Option<Typed>, left: (u32, u32)) -> Regist
         },
         typed,
         left,
+        undeclared,
     }
 }
 
@@ -268,7 +301,7 @@ mod tests {
             reach,
             program,
         };
-        let Register::Defined { rests, .. } = defined(&asked, None, (0, 0)) else {
+        let Register::Defined { rests, .. } = defined(&asked, None, (0, 0), false) else {
             panic!()
         };
         assert_eq!(rests.assumed, Assumptions { values, program });

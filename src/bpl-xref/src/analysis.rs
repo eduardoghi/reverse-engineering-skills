@@ -37,6 +37,7 @@
 
 use std::fmt;
 
+use crate::callers::CallerSession;
 use crate::cfg::{
     CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, Flow, FlowCache,
     FlowOptions, search_work,
@@ -50,6 +51,7 @@ use crate::dataflow::DefinitionStats;
 use crate::events::safe_budgeted;
 use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
 use crate::program::ProgramSet;
+use crate::sites::BranchIndex;
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::values::local::{LocalAnswer, LocalQuery, answer_locals};
@@ -81,6 +83,7 @@ pub struct Builds {
     pub classes: u32,
     pub code_index: u32,
     pub references: u32,
+    pub branches: u32,
     pub catalog: u32,
     pub locator_tables: u32,
     /// CFG sessions, each with its flow cache.
@@ -165,9 +168,11 @@ pub struct Analysis<'a, 'p> {
     classes: Option<ClassIndex>,
     code_index: Option<CodeIndex<'a>>,
     references: Option<ReferenceIndex>,
+    branches: Option<BranchIndex>,
     catalog: Option<StringCatalog<'a>>,
     tables: Option<LocatorTables>,
     values: ValueSession,
+    pub(crate) callers: CallerSession,
     builds: Builds,
 }
 
@@ -185,9 +190,11 @@ impl<'a, 'p> Analysis<'a, 'p> {
             classes: None,
             code_index: None,
             references: None,
+            branches: None,
             catalog: None,
             tables: None,
             values: ValueSession::new(),
+            callers: CallerSession::default(),
             builds: Builds::default(),
         }
     }
@@ -211,6 +218,11 @@ impl<'a, 'p> Analysis<'a, 'p> {
     pub fn supposing(mut self, accepted: ProgramSet) -> Self {
         self.values.accepted = accepted;
         self
+    }
+
+    /// What the answers of the session may suppose about the program.
+    pub(crate) fn accepted(&self) -> ProgramSet {
+        self.values.accepted
     }
 
     pub fn image(&self) -> &'a PeView<'a> {
@@ -269,6 +281,26 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.builds.references += 1;
         }
         Ok((self.references.as_mut().unwrap(), self.funds.budget()))
+    }
+
+    /// The direct branches of the image to every start of its code index,
+    /// from one scan. One that a quota stopped stays stopped.
+    pub fn branches(&mut self) -> Result<&BranchIndex, Error> {
+        if self.branches.is_none() {
+            self.ensure_code_index()?;
+            let starts = self.code_index.as_ref().unwrap().starts();
+            let index = BranchIndex::build(self.image, starts, self.funds.budget())?;
+            self.branches = Some(index);
+            self.builds.branches += 1;
+        }
+        Ok(self.branches.as_ref().unwrap())
+    }
+
+    /// [`Analysis::branches`] with the budget, for a query that charges as it
+    /// reads.
+    pub(crate) fn branches_and_budget(&mut self) -> Result<(&BranchIndex, &mut Budget), Error> {
+        self.branches()?;
+        Ok((self.branches.as_ref().unwrap(), self.funds.budget()))
     }
 
     /// The string literal catalog of `str`.
@@ -387,6 +419,15 @@ impl<'a, 'p> Analysis<'a, 'p> {
             cfg: CfgBudget::new(parent, limits),
         };
         self.builds.sessions += 1;
+    }
+
+    /// Runs `query` with the CFG session, building no index.
+    pub(crate) fn with_session<R>(&mut self, query: impl FnOnce(&mut CfgBudget<'p>) -> R) -> R {
+        self.ensure_session();
+        let Funds::Session { cfg, .. } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        query(cfg)
     }
 
     /// Runs `query` with the Locator, the flow cache and the CFG session,

@@ -14,7 +14,7 @@ use std::io::{self, Write};
 
 use super::lists::{List, Lists, Row, Tables};
 use super::trace::{Alternative, Form, Function, Trace, Typing};
-use super::{Answer, Level};
+use super::{Answer, Level, Place, Solved};
 use crate::case::{exhaustion_text, gap_text};
 use crate::dataflow::Hypothesis;
 use crate::images::ImageVa;
@@ -28,7 +28,8 @@ const NO_END: &str = ", end of the table unknown";
 /// Classes that the text names for an address.
 const SHOWN: usize = 3;
 /// Bytes of an answer that its lists decide, but for its rows and the names of
-/// the modules not given. They are numbers and words of this module.
+/// the modules not given, and the line that says that a quota left the callers
+/// unread. They are numbers and words of this module.
 const LISTED: u64 = 512;
 
 /// Counts what is written to it and pays for it.
@@ -82,7 +83,13 @@ pub(super) fn site_bytes(
     budget: &mut Budget,
 ) -> Result<u64, Error> {
     let bytes = measured(budget, |out| {
-        object(out, traced, lists, at)?;
+        let place = Place {
+            traced,
+            lists,
+            at,
+            unread: None,
+        };
+        object(out, &place)?;
         let facts = traced.sites[at].1.facts.iter();
         let alternatives = facts.flat_map(|facts| traced.alternatives(facts));
         outside(out, lists, alternatives.filter_map(|one| one.tables))
@@ -125,18 +132,17 @@ pub(super) fn sorting_memory(rows: usize) -> u64 {
     (rows as u64).saturating_mul(row as u64)
 }
 
-/// Writes the answers at `places` of `traced`, in that order.
+/// Writes the answers at `places` of `solved`, in that order.
 pub(super) fn write<W: Write>(
     out: &mut W,
-    traced: &Trace,
-    lists: &Lists<'_, '_>,
+    solved: &Solved<'_, '_>,
     places: &[usize],
     json: bool,
 ) -> io::Result<()> {
     if !json {
         let mut cut = false;
         for &at in places {
-            cut |= text(out, traced, lists, at)?;
+            cut |= text(out, &solved.place(at))?;
         }
         if cut {
             writeln!(out, "Some classes were left out. --json lists all of them.")?;
@@ -145,7 +151,7 @@ pub(super) fn write<W: Write>(
     }
     writeln!(out, "[")?;
     for (count, &at) in places.iter().enumerate() {
-        object(out, traced, lists, at)?;
+        object(out, &solved.place(at))?;
         writeln!(out, "{}", if count + 1 < places.len() { "," } else { "" })?;
     }
     writeln!(out, "]")
@@ -305,12 +311,13 @@ fn list(names: impl Iterator<Item = impl AsRef<str>>) -> String {
 }
 
 /// Writes one answer, and returns whether it left classes out.
-fn text<W: Write>(
-    out: &mut W,
-    traced: &Trace,
-    lists: &Lists<'_, '_>,
-    at: usize,
-) -> io::Result<bool> {
+fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
+    let &Place {
+        traced,
+        lists,
+        at,
+        unread,
+    } = place;
     let (site, one) = &traced.sites[at];
     let Some(facts) = &one.facts else {
         writeln!(out, "0x{:08x}: {}", site.0, traced.text(one.text))?;
@@ -335,7 +342,7 @@ fn text<W: Write>(
     if !missing.is_empty() {
         write!(out, "; missing {missing}")?;
     }
-    if let Some(cause) = answer.stopped {
+    if let Some(cause) = answer.stopped.or(unread) {
         write!(out, "; quota {}", exhaustion_text(cause))?;
     }
     writeln!(out)?;
@@ -351,6 +358,9 @@ fn text<W: Write>(
             start.0,
             gap_text(gap)
         )?,
+    }
+    if unread.is_some() {
+        writeln!(out, "    the callers of the function were not read")?;
     }
     if lists.is_unpaid(at) {
         writeln!(out, "    the methods were not listed")?;
@@ -666,12 +676,13 @@ fn key<W: Write>(out: &mut W, name: &str) -> io::Result<()> {
     write!(out, ",\n  \"{name}\": ")
 }
 
-fn object<W: Write>(
-    out: &mut W,
-    traced: &Trace,
-    lists: &Lists<'_, '_>,
-    at: usize,
-) -> io::Result<()> {
+fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
+    let &Place {
+        traced,
+        lists,
+        at,
+        unread,
+    } = place;
     let (site, one) = &traced.sites[at];
     let text = traced.text(one.text);
     write!(out, " {{\n  \"site\": \"0x{:08x}\"", site.0)?;
@@ -757,7 +768,7 @@ fn object<W: Write>(
     key(out, "without_slot")?;
     write!(out, "{}", answer.lacking())?;
     key(out, "quota")?;
-    match answer.stopped {
+    match answer.stopped.or(unread) {
         None => write!(out, "null")?,
         Some(cause) => quoted(out, &exhaustion_text(cause))?,
     }

@@ -697,7 +697,7 @@ at the function:
 
 | definition | type |
 |---|---|
-| entry of the function | what `EntryReader` says of EAX, and the declared class or `nil` for a parameter passed by value in EAX, EDX or ECX |
+| entry of the function | what `EntryReader` says of EAX, and the declared class or `nil` for a parameter passed by value in EAX, EDX or ECX. When nothing declares it, what the callers pass, for whoever gave that to the reader (`ObjectReader::keep_passed`) |
 | zero | `nil` |
 | a constant that is the address of a VMT | a reference to exactly that class |
 | a load from the slot of the import of a class, or from the pointer that a VMT has to itself | the same. Any other cell can be a variable, whatever it has in the file |
@@ -709,8 +709,7 @@ at the function:
 | a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
 
 Any other definition has no type, and the answer has the reason. Nothing is taken from the result of
-a call only because it defines EAX, and nothing yet from the field that some other code writes or from
-who calls the function.
+a call only because it defines EAX, and nothing yet from the field that some other code writes.
 
 `Objects::sources` says which definitions gave the class, from the nearest one back, and
 `EntryReader::declaration` whether what a function receives is declared by a record or by a name.
@@ -745,6 +744,9 @@ who calls the function.
   (Local dataflow), and so does each side of a conflict. The object that the constructor makes has no
   type, since one of the two ways to it is the result of `@ClassCreate`, a call that these rules say
   nothing of.
+- The reader does not look for callers. `Objects::undeclared` gives the registers for which only they
+  can say the type of an answer, and `Objects::handed` splits a value in what the function received
+  undeclared, unchanged, and the rest. `vcall` asks them.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
@@ -2144,6 +2146,97 @@ scan candidates, the site line.
 `str` is the first command on the session (see "Reference index, str and
 flags"). The commands that need flows start on it, as `calls` and `case` do.
 
+### Callers
+
+`Analysis::branches` gives the direct branches of the executable sections to every start of
+the code index, by target and then by address (`sites::BranchIndex`). It scans the image once,
+at the first question, and keeps 12 bytes for each branch. A quota that stops the scan leaves
+no part of a list, and the later questions get the same quota without another scan.
+
+The index has more than `calls` lists, which stays as it is.
+
+- `loop`, `loope`, `loopne` and `jecxz` (`E0..E3 rel8`).
+- The branches with a 16-bit operand size (`66`), whose target is the low half of the address,
+  so that only an image loaded below 64 KiB has any to a start.
+- The branches past the declared size of an executable section, in the bytes that the file has
+  for the rest of its last page. The loader maps them, and code added to a finished file often
+  goes there. One whose bytes go on past those of the section is read as it is mapped, with the
+  zeros that complete the page and the start of the next section.
+- Every other `call rel32` to an address of an executable section, which may enter the middle of
+  a function.
+
+A branch is listed at its opcode, after any prefix, and `EntrySite::is` tells whether an
+instruction that starts before it is that branch. The bytes alone do not say that an
+instruction starts there, as in `calls`.
+
+`Analysis::callers` lists the callers of a function, each one with the start of an exact flow
+that has the branch, and says whether they are all of them (`callers` module). A branch that
+two flows have gives two callers, since an owner claim would name only the strongest one. The
+list is closed only when all of these hold.
+
+- The address is a start of the code index.
+- The image does not export it, by name or by ordinal, and its export table is not damaged.
+- It is not the entry point nor a TLS callback, and the TLS directory can be read.
+- The table of relocations is complete and changes no dword twice or in part, and no relocated
+  dword has the address.
+- No flow of another start holds the first instruction of the function, not even a weak one. A
+  jump to a start of weak evidence, such as a prologue, is followed, so the flow of a jump to
+  the function leaves the list open when its start is one of those examined for the function.
+- Every branch of the index to the function either is an instruction of an exact flow, and in no
+  other flow otherwise, or may be omitted under the rule of the claims. A branch with prefixes
+  is the instruction that starts at the first of them.
+- No start examined for the function or for one of the branches has a flow with an open path.
+- There is at least one caller.
+- Nothing enters a caller past its start and goes on to the branch, because a register would then
+  have another value there than the one read from the start. An export or a published method there, the
+  entry point or a TLS callback, a relocated dword with such an address or a `call` to it leaves
+  the list open (`inside-named`, `inside-loader`, `inside-pointed` and `inside-called`). The
+  dwords of a jump table or of an exception frame that the flow of the caller recognizes do not
+  count, nor does an address that is another caller by the same branch, nor the start of a block
+  from which the edges of the flow do not lead to the branch. The function itself is held to this
+  when it goes back to its own start. The bytes of a `call` to the middle do not count inside
+  another instruction of an exact flow, which `indexed-owners` says that nothing decodes
+  otherwise.
+
+A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads
+it to accept that. `known-addresses` is that only the code of the executable sections runs, and
+that it enters a function, at its start or past it, only by a near direct branch (`call`, `jmp`,
+one with a condition, `loop` or `jecxz`) or a relocated address. Code in a section of data or in
+the headers, a far branch, `xbegin` and an address that the code computes or that no relocation
+shows, as one that `push` and `ret` go to, are not looked for. `indexed-owners` is that no code
+outside of the examined flows, which code that the index does not have never is, runs into the
+function or into one of its callers, whether it falls into them, jumps past their start or begins
+to decode inside an instruction.
+
+The reasons are looked for in that order, from the cheapest, and the first one ends the search,
+with the branches asked by lots of 128. So an open list has some callers, or none that were
+looked for. A quota gives `Refused` and never a shorter list, closed or open, also when it only
+weakened a flow or when another branch of the lot has a reason. An answer is kept for the
+session, unless a quota shared by the session refused it.
+
+`Analysis::received` says what a function receives in EAX, EDX or ECX, by the value of the
+register before each branch of its closed list of callers. Each part names the caller and the
+branch, and its value is in the terms of that caller.
+
+- A caller that hands on what it received, unchanged, is asked the same of its own callers, also
+  when that is one value of a set. Each function is asked once for each register, so callers
+  that call one another end, and a cycle adds nothing by itself.
+- A caller whose own list is open is named apart, with the register that it hands on and the
+  reason. No part says what it received, so whoever reads the answer has to look at both lists.
+- A value without a name ends the answer (`Unnamed`). That is any value, some known bits, what
+  another register or a changed entry had, and what a flow that states no facts gives or that no
+  known path reaches. A load and the result of a call count, by where they come from.
+- `loop`, `loope` and `loopne` take one from ECX when they jump, so ECX has no name there.
+- A function whose callers are all in a cycle that nothing enters receives `Nothing`.
+- When the list of the function asked is open, the parts are what its known callers pass, and
+  `Received::every` never gives them.
+- The hypotheses are those of every value read, also of the callers that only handed the
+  register on, and so is what the values suppose about the program (`Received::program`), as
+  `constructor-frame` when a caller is a class constructor. `Received::every` asks who reads it
+  to accept them and the two suppositions of a closed list. It does not ask for those of
+  `Received::reach`, which say that some branch is reached only if a call returns. Without them
+  a caller may not be one, so the answer may have more than the function receives and never less.
+
 ### case
 
 `case FILE ADDR...` prints the value to target map of each `jmp dword
@@ -2275,15 +2368,17 @@ interface of the files, so such a call has candidates and no target.
   names the first class without the slot, before any below it, and `without_slot` in the JSON has
   how many there are.
 - `maybe` before the class says that something lacks to prove it, which `missing` names
-  (`instance-method`, `not-a-helper`). When that is `instance-method`, the function can also be
-  a class method, a static one or one of a record, and what it receives can be one register before.
-  The candidates are those of that class only, and not every one that has the slot.
+  (`instance-method`, `not-a-helper`, `every-caller`). When that is `instance-method`, the function
+  can also be a class method, a static one or one of a record, and what it receives can be one
+  register before. The candidates are those of that class only, and not every one that has the slot.
 - The class of an object is shown with where it comes from, a line for each place. That is the
-  name or the RTTI of the function for what it receives, a published field, a constructor, the
-  cast of `as` or the reference of a class. After four places it says that there are others.
+  name or the RTTI of the function for what it receives, or the branches to it, a published field, a
+  constructor, the cast of `as` or the reference of a class. After four places it says that there
+  are others.
 - What the class of the object rests on is part of the answer. With `--without` of any of it, the
   whole class goes away. The answer is then the one with every class, and `missing` has what was
-  refused.
+  refused. When the class would come from the callers, `missing` has `object-type` instead, as if
+  they had not been read.
 - The class of a VMT is also known when every instruction that gives the register its value is a
   `mov` of the address of a VMT that the image relocates, or of any in an image whose headers say
   that it has no relocations and that has no table. A table of relocations with a repeated entry,
@@ -2306,6 +2401,14 @@ interface of the files, so such a call has candidates and no target.
   form that the compilers give them, the answer is that of a flow that states nothing.
 - The tables and the code are read as the files have them, so a program that writes over its
   own, even in the function of the call, is not followed.
+- What a function that declares nothing received in EAX, EDX or ECX is of the classes that its
+  callers pass (Callers), by the type of the register right before each branch. A caller that only
+  hands on what it received undeclared, in a register or through its frame, is asked for its own
+  callers. The class rests on all that was read there and on `known-addresses` and `indexed-owners`.
+  A caller that passes something without a type leaves the call without a class, whatever the others
+  pass, and so does a field read from an object that the caller itself received undeclared. When the
+  list of callers is open, the classes that those found pass are candidates that lack
+  `every-caller`, and without any found there is no class.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
   over it is not followed.
 - The slots of a class and of the ones below it are read as the files have them, whatever the
@@ -2335,6 +2438,13 @@ interface of the files, so such a call has candidates and no target.
   need it, so an answer does not depend on the order or the repetition of the sites. The
   functions with fewer bytes for each site asked go first, by the distance between the starts
   around it, so a large function with few sites does not leave the others without an answer.
+- The callers of a function can only narrow an answer, so they are read once every site of the run
+  has its answer, in the same order. When a quota ends there, or before it, the answers that they
+  could still narrow stay as they are, each one says that the callers were not read, and the exit
+  status is 2. `--without known-addresses` and `--without indexed-owners` leave the callers out.
+- `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
+  `incomplete` there is no list. With any other, the answer holds as it is, and more work could
+  only narrow it.
 - The first quota that stands for the rest of the session ends the questions. The sites left
   are `incomplete`, never with a shorter list, and the exit status is 2. One quota serves all
   the sites of a run, so ask for those left again in more runs with fewer sites in each. In a

@@ -13,13 +13,28 @@
 //! it runs. A quota that refuses a block or a candidate stops the scan, and
 //! [`SiteScan::stopped`] keeps the last address of the last block scanned in
 //! full, so a caller never reads an interrupted scan as complete.
+//!
+//! [`BranchIndex`] holds the branches of an image to every start of its code
+//! index, from one scan. It also has the forms that `calls` does not list,
+//! `loop`, `loope`, `loopne` and `jecxz` (`E0..E3 rel8`) and the branches with
+//! a 16-bit operand size, and it reads the executable sections to the end of
+//! the bytes that the loader maps, past the size that they declare, where code
+//! added to a finished file goes. A branch there may end in the zeros that
+//! complete the page or in the next section. Each `call` to any other address
+//! of an executable section is in it too, since it may enter a function past
+//! its start. Its scan pays one more unit per byte, for a fourth pass, when the
+//! image has a start that a branch of 16 bits can reach, [`MAX_PREFIXES`] more
+//! for each branch that may have the prefix, and the last bytes of each
+//! section again with the few that follow them. It pays for bytes that it
+//! reads and never for the size that a section declares.
 
 use memchr::{memchr_iter, memchr2_iter};
 
-use crate::cfg::CfgResource;
+use crate::cfg::{CfgResource, search_work};
+use crate::code_index::FunctionStart;
 use crate::locate::Exhaustion;
 use crate::strings::for_each_section_bytes;
-use crate::{Budget, Error, PeView, Result, Va};
+use crate::{Budget, Error, PeView, Result, Rva, Va};
 
 /// Work units per scanned byte, one for each pass over a block.
 pub const SCAN_UNITS_PER_BYTE: u64 = 3;
@@ -31,6 +46,9 @@ const CALL: u8 = 0xe8;
 const JMP: u8 = 0xe9;
 const TWO_BYTE: u8 = 0x0f;
 const SHORT_JMP: u8 = 0xeb;
+const OPERAND_SIZE: u8 = 0x66;
+/// An instruction has at most 15 bytes, the last ones not prefixes.
+pub(crate) const MAX_PREFIXES: usize = 14;
 
 /// Each rel32 branch whose opcode, `opsize` bytes long, is at one of
 /// `positions` in `chunk`, with its target, when the displacement fits in
@@ -68,6 +86,9 @@ pub enum BranchForm {
     Jmp8,
     /// `7x rel8`, with the condition in the low nibble.
     Jcc8 { condition: u8 },
+    /// `E0..E3 rel8`, `loopne`, `loope`, `loop` and `jecxz`, with the opcode
+    /// in the low bits. Only a [`BranchIndex`] has it.
+    Loop8 { opcode: u8 },
 }
 
 const CONDITIONS: [&str; 16] = [
@@ -85,6 +106,7 @@ impl BranchForm {
             Self::Jcc32 { condition } | Self::Jcc8 { condition } => {
                 CONDITIONS[usize::from(condition & 0xf)]
             }
+            Self::Loop8 { opcode } => ["loopne", "loope", "loop", "jecxz"][usize::from(opcode & 3)],
         }
     }
 
@@ -99,7 +121,15 @@ impl BranchForm {
         match self {
             Self::Call | Self::Jmp32 => 5,
             Self::Jcc32 { .. } => 6,
-            Self::Jmp8 | Self::Jcc8 { .. } => 2,
+            Self::Jmp8 | Self::Jcc8 { .. } | Self::Loop8 { .. } => 2,
+        }
+    }
+
+    /// Bytes from the opcode on, `word` with a 16-bit operand size.
+    fn size_as(self, word: bool) -> u8 {
+        match self {
+            Self::Call | Self::Jmp32 | Self::Jcc32 { .. } if word => self.size() - 2,
+            _ => self.size(),
         }
     }
 }
@@ -150,23 +180,28 @@ pub fn scan_direct_sites(
     budget: &mut Budget,
 ) -> Result<SiteScan> {
     debug_assert!(targets.windows(2).all(|pair| pair[0] <= pair[1]));
-    let lookup = u64::from((targets.len().max(1) as u64).ilog2() + 1);
     let mut sites = Vec::new();
     let mut reached = None;
     let mut stopped = None;
+    let scan = Scan {
+        wanted: |target: Va, _| targets.binary_search(&target).is_ok(),
+        lookup: u64::from((targets.len().max(1) as u64).ilog2() + 1),
+        every: false,
+        words: false,
+    };
     for_each_section_bytes(image, true, budget, |budget, base, chunk| {
         if stopped.is_some() {
             return Ok(());
         }
-        match scan_section(
-            base,
-            chunk,
-            targets,
-            lookup,
-            budget,
-            &mut sites,
-            &mut reached,
-        ) {
+        let found = scan.section(base, chunk, budget, &mut reached, |budget, found| {
+            let site = DirectSite {
+                site: found.site,
+                target: found.target,
+                form: found.form,
+            };
+            budget.push(&mut sites, site)
+        });
+        match found {
             Ok(()) => Ok(()),
             Err(error) => match parent_exhaustion(&error) {
                 Some(cause) => {
@@ -187,96 +222,346 @@ pub fn scan_direct_sites(
     Ok(SiteScan { sites, stopped })
 }
 
-fn scan_section(
-    base: Va,
-    chunk: &[u8],
-    targets: &[Va],
+/// What a scan looks for.
+struct Scan<W> {
+    wanted: W,
+    /// Work of one question to `wanted`.
     lookup: u64,
-    budget: &mut Budget,
-    sites: &mut Vec<DirectSite>,
-    reached: &mut Option<Va>,
-) -> Result<()> {
-    let wanted = |target: Va| targets.binary_search(&target).is_ok();
-    let mut from = 0;
-    while from < chunk.len() {
-        let to = chunk.len().min(from + SCAN_BLOCK);
-        budget.work(((to - from) as u64).saturating_mul(SCAN_UNITS_PER_BYTE))?;
-        let block = &chunk[from..to];
-        let at = |position: usize| Va(base.0 + position as u64);
-        let rel32 = rel32_branches(
-            chunk,
-            base,
-            1,
-            memchr2_iter(CALL, JMP, block).map(|position| position + from),
-        );
-        for (position, target) in rel32 {
-            budget.work(lookup)?;
-            if wanted(target) {
+    /// Whether the forms that only a [`BranchIndex`] has count.
+    every: bool,
+    /// Whether an operand size of 16 bits can reach a target, which has to be
+    /// below 64 KiB.
+    words: bool,
+}
+
+/// A branch that a scan found, `site` where its opcode is.
+#[derive(Clone, Copy)]
+struct Found {
+    site: Va,
+    target: Va,
+    form: BranchForm,
+    word: bool,
+}
+
+impl<W: Fn(Va, BranchForm) -> bool> Scan<W> {
+    fn section(
+        &self,
+        base: Va,
+        chunk: &[u8],
+        budget: &mut Budget,
+        reached: &mut Option<Va>,
+        mut found: impl FnMut(&mut Budget, Found) -> Result<()>,
+    ) -> Result<()> {
+        let mut from = 0;
+        while from < chunk.len() {
+            let to = chunk.len().min(from + SCAN_BLOCK);
+            budget.work(((to - from) as u64).saturating_mul(SCAN_UNITS_PER_BYTE))?;
+            let block = &chunk[from..to];
+            let at = |position: usize| Va(base.0 + position as u64);
+            let mut take = |budget: &mut Budget, position, target, form, word| {
+                budget.work(self.lookup)?;
+                if !(self.wanted)(target, form) {
+                    return Ok(());
+                }
+                let site = at(position);
+                found(
+                    budget,
+                    Found {
+                        site,
+                        target,
+                        form,
+                        word,
+                    },
+                )
+            };
+            let rel32 = memchr2_iter(CALL, JMP, block).map(|position| position + from);
+            for (position, target) in rel32_branches(chunk, base, 1, rel32) {
                 let form = if chunk[position] == CALL {
                     BranchForm::Call
                 } else {
                     BranchForm::Jmp32
                 };
-                let site = DirectSite {
-                    site: at(position),
-                    target,
-                    form,
-                };
-                budget.push(sites, site)?;
+                take(budget, position, target, form, false)?;
             }
-        }
-        let jcc32 = memchr_iter(TWO_BYTE, block)
-            .map(|position| position + from)
-            .filter(|&position| {
+            let jcc32 = |position: &usize| {
                 chunk
                     .get(position + 1)
                     .is_some_and(|&opcode| opcode & 0xf0 == 0x80)
-            });
-        for (position, target) in rel32_branches(chunk, base, 2, jcc32) {
-            budget.work(lookup)?;
-            if wanted(target) {
-                let site = DirectSite {
-                    site: at(position),
-                    target,
-                    form: BranchForm::Jcc32 {
-                        condition: chunk[position + 1] & 0xf,
-                    },
-                };
-                budget.push(sites, site)?;
-            }
-        }
-        for position in from..to {
-            let opcode = chunk[position];
-            if opcode & 0xf0 != 0x70 && opcode != SHORT_JMP {
-                continue;
-            }
-            let Some(&relative) = chunk.get(position + 1) else {
-                continue;
             };
-            budget.work(lookup)?;
-            let next = (base.0 + position as u64 + 2) & u64::from(u32::MAX);
-            let target =
-                Va(next.wrapping_add_signed(i64::from(relative as i8)) & u64::from(u32::MAX));
-            if wanted(target) {
-                let form = if opcode == SHORT_JMP {
-                    BranchForm::Jmp8
-                } else {
-                    BranchForm::Jcc8 {
-                        condition: opcode & 0xf,
-                    }
-                };
-                let site = DirectSite {
-                    site: at(position),
+            let conditional = memchr_iter(TWO_BYTE, block)
+                .map(|position| position + from)
+                .filter(jcc32);
+            for (position, target) in rel32_branches(chunk, base, 2, conditional) {
+                let condition = chunk[position + 1] & 0xf;
+                take(
+                    budget,
+                    position,
                     target,
-                    form,
-                };
-                budget.push(sites, site)?;
+                    BranchForm::Jcc32 { condition },
+                    false,
+                )?;
             }
+            for position in from..to {
+                let opcode = chunk[position];
+                let form = match opcode {
+                    SHORT_JMP => BranchForm::Jmp8,
+                    0x70..=0x7f => BranchForm::Jcc8 {
+                        condition: opcode & 0xf,
+                    },
+                    0xe0..=0xe3 if self.every => BranchForm::Loop8 { opcode: opcode & 3 },
+                    _ => continue,
+                };
+                let Some(&relative) = chunk.get(position + 1) else {
+                    continue;
+                };
+                let next = base.0 + position as u64 + 2;
+                let target = next.wrapping_add_signed(i64::from(relative as i8));
+                let target = Va(target & u64::from(u32::MAX));
+                take(budget, position, target, form, false)?;
+                if self.words && has_word_prefix(chunk, position, budget)? {
+                    take(budget, position, Va(target.0 & 0xffff), form, true)?;
+                }
+            }
+            if self.words {
+                budget.work((to - from) as u64)?;
+                for position in from..to {
+                    let form = match chunk[position] {
+                        CALL => BranchForm::Call,
+                        JMP => BranchForm::Jmp32,
+                        TWO_BYTE if jcc32(&position) => BranchForm::Jcc32 {
+                            condition: chunk[position + 1] & 0xf,
+                        },
+                        _ => continue,
+                    };
+                    let end = position + usize::from(form.size_as(true));
+                    let Some(&[low, high]) = chunk.get(end - 2..end) else {
+                        continue;
+                    };
+                    if has_word_prefix(chunk, position, budget)? {
+                        let relative = u64::from(u16::from_le_bytes([low, high]));
+                        let target = Va((base.0 + end as u64 + relative) & 0xffff);
+                        take(budget, position, target, form, true)?;
+                    }
+                }
+            }
+            *reached = Some(at(to - 1));
+            from = to;
         }
-        *reached = Some(at(to - 1));
-        from = to;
+        Ok(())
     }
-    Ok(())
+}
+
+/// Bytes of the last branch that can start in a section, but for its opcode.
+const PAST_END: usize = 5;
+
+/// The last bytes of `bytes`, which are at `rva`, with those that the loader
+/// leaves after them, so that a branch that goes on past the end is whole.
+/// Gives the bytes used and the place of the first one in `bytes`.
+fn joined(
+    image: &PeView<'_>,
+    rva: u32,
+    bytes: &[u8],
+    seam: &mut [u8; MAX_PREFIXES + 2 * PAST_END],
+) -> (usize, usize) {
+    let from = bytes.len().saturating_sub(MAX_PREFIXES + PAST_END);
+    let kept = &bytes[from..];
+    seam[..kept.len()].copy_from_slice(kept);
+    let mut len = kept.len();
+    for past in 0..PAST_END as u32 {
+        let at = rva
+            .checked_add(bytes.len() as u32)
+            .and_then(|end| end.checked_add(past));
+        let Some(byte) = at.and_then(|at| image.loaded_byte(Rva(at))) else {
+            break;
+        };
+        seam[len] = byte;
+        len += 1;
+    }
+    (len, from)
+}
+
+/// Whether `byte` changes an instruction that starts after it.
+fn is_prefix(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | OPERAND_SIZE | 0x67 | 0xf0 | 0xf2 | 0xf3
+    )
+}
+
+/// Whether the prefixes right before the opcode at `position` may give it an
+/// operand size of 16 bits.
+fn has_word_prefix(chunk: &[u8], position: usize, budget: &mut Budget) -> Result<bool> {
+    budget.work(MAX_PREFIXES as u64)?;
+    Ok(chunk[position.saturating_sub(MAX_PREFIXES)..position]
+        .iter()
+        .rev()
+        .take_while(|&&byte| is_prefix(byte))
+        .any(|&byte| byte == OPERAND_SIZE))
+}
+
+/// A branch of a [`BranchIndex`], which may lie inside another instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntrySite {
+    target: u32,
+    site: u32,
+    /// The opcode, whose displacement has 32 or 8 bits without `word`.
+    pub form: BranchForm,
+    /// Whether the operand size is of 16 bits, so that the target is the low
+    /// half of the address.
+    pub word: bool,
+}
+
+impl EntrySite {
+    pub fn target(&self) -> Va {
+        Va(u64::from(self.target))
+    }
+
+    /// Where the opcode is, after any prefix.
+    pub fn site(&self) -> Va {
+        Va(u64::from(self.site))
+    }
+
+    /// `jecxz` reads ECX, and the other forms of its group change it.
+    pub(crate) fn is_jecxz(&self) -> bool {
+        self.form == BranchForm::Loop8 { opcode: 3 }
+    }
+
+    /// Whether an instruction of `len` bytes is this branch, `before` its
+    /// bytes until the opcode. A segment or a repeat prefix changes nothing in
+    /// a branch, and an operand size prefix changes its target.
+    pub fn is(&self, before: &[u8], len: u8) -> bool {
+        usize::from(len) == before.len() + usize::from(self.form.size_as(self.word))
+            && before.iter().all(|&byte| is_prefix(byte))
+            && before.contains(&OPERAND_SIZE) == self.word
+    }
+}
+
+/// Every direct branch of the executable sections of an image to a start of
+/// its code index, and every other `call` to an address of those sections, by
+/// target and then by address.
+#[derive(Clone, Debug)]
+pub struct BranchIndex {
+    sites: Vec<EntrySite>,
+    stopped: Option<ScanStop>,
+}
+
+impl BranchIndex {
+    /// Scans `image` once for `starts`, which must be sorted. A quota that
+    /// stops the scan leaves an index without sites that names it.
+    pub(crate) fn build(
+        image: &PeView<'_>,
+        starts: &[FunctionStart],
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let mut sites: Vec<EntrySite> = Vec::new();
+        let mut reached = None;
+        let scan = Scan {
+            wanted: |target: Va, form| {
+                let start = starts.binary_search_by_key(&target, |start| start.va);
+                let code = || {
+                    let section = image
+                        .va_to_rva(target)
+                        .and_then(|rva| image.section_at(rva));
+                    section.is_some_and(|section| section.executable)
+                };
+                start.is_ok() || form == BranchForm::Call && code()
+            },
+            lookup: search_work(starts.len()) + search_work(image.sections().len()),
+            every: true,
+            words: starts.first().is_some_and(|start| start.va.0 <= 0xffff),
+        };
+        let mut read = || {
+            let search = search_work(image.sections().len()) + 1;
+            for section in image.sections() {
+                budget.work(search)?;
+                let bytes = image.mapped_part(section.rva);
+                let Some((rva, bytes)) = bytes.filter(|_| section.executable) else {
+                    continue;
+                };
+                let base = Va(image.image_base().0 + u64::from(rva.0));
+                let mut add = |budget: &mut Budget, found: Found| {
+                    let site = EntrySite {
+                        target: found.target.0 as u32,
+                        site: found.site.0 as u32,
+                        form: found.form,
+                        word: found.word,
+                    };
+                    budget.push(&mut sites, site)
+                };
+                scan.section(base, bytes, budget, &mut reached, &mut add)?;
+                budget.work(PAST_END as u64 * search)?;
+                let mut seam = [0; MAX_PREFIXES + 2 * PAST_END];
+                let (len, from) = joined(image, rva.0, bytes, &mut seam);
+                let end = base.0 + bytes.len() as u64;
+                let start = Va(base.0 + from as u64);
+                scan.section(
+                    start,
+                    &seam[..len],
+                    budget,
+                    &mut reached,
+                    |budget, found| {
+                        // The others were found above.
+                        let size = u64::from(found.form.size_as(found.word));
+                        if found.site.0 < end && found.site.0 + size > end {
+                            add(budget, found)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )?;
+            }
+            budget.sort(sites.len())
+        };
+        if let Err(error) = read() {
+            let cause = parent_exhaustion(&error).ok_or(error)?;
+            return Ok(Self {
+                sites: Vec::new(),
+                stopped: Some(ScanStop { reached, cause }),
+            });
+        }
+        sites.sort_unstable_by_key(|site| (site.target, site.site, site.word));
+        Ok(Self {
+            sites,
+            stopped: None,
+        })
+    }
+
+    /// Where a quota stopped the scan. The index then has no site of any
+    /// target.
+    pub fn stopped(&self) -> Option<ScanStop> {
+        self.stopped
+    }
+
+    /// The branches to `target`, by address, or the quota that stopped the
+    /// scan. The search is not charged.
+    pub fn of(&self, target: Va) -> std::result::Result<&[EntrySite], Exhaustion> {
+        if let Some(stop) = self.stopped {
+            return Err(stop.cause);
+        }
+        let first = self.sites.partition_point(|site| site.target() < target);
+        let last = self.sites.partition_point(|site| site.target() <= target);
+        Ok(&self.sites[first..last])
+    }
+
+    /// The branches whose target is from `from` up to `to`, as
+    /// [`BranchIndex::of`] gives them.
+    pub(crate) fn between(
+        &self,
+        from: Va,
+        to: Va,
+    ) -> std::result::Result<&[EntrySite], Exhaustion> {
+        if let Some(stop) = self.stopped {
+            return Err(stop.cause);
+        }
+        let first = self.sites.partition_point(|site| site.target() < from);
+        let last = self.sites.partition_point(|site| site.target() < to);
+        Ok(&self.sites[first..last.max(first)])
+    }
+
+    /// Every branch, by target and then by address.
+    pub fn sites(&self) -> &[EntrySite] {
+        &self.sites
+    }
 }
 
 #[cfg(test)]

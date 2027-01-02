@@ -732,7 +732,7 @@ fn every_class_of_the_object_is_listed() {
 }
 
 /// `mov edx, [class]; call cast; mov edx, [eax]; call [edx+4]`.
-fn cast_to(class: u32, cast: u32) -> [Code<'static>; 6] {
+pub(super) fn cast_to(class: u32, cast: u32) -> [Code<'static>; 6] {
     [
         Bytes(&[0x8b]),
         Address(0x15, class),
@@ -1261,9 +1261,10 @@ fn a_long_name_is_paid_for_each_time() {
     let mut budget = Budget::default();
     let view = PeView::parse(&file, &mut budget).unwrap();
     let options = VcallOptions::default();
-    let then = |_, traced: &Trace, lists: &Lists<'_, '_>, places: &[usize]| {
+    let then = |_, solved: &Solved<'_, '_>, places: &[usize]| {
+        let (traced, lists) = (&solved.traced, &solved.lists);
         let mut out = Vec::new();
-        write::write(&mut out, traced, lists, places, false)?;
+        write::write(&mut out, solved, places, false)?;
         let text = String::from_utf8(out).unwrap();
         assert!(text.len() > 12000, "{text}");
         assert!(
@@ -1315,13 +1316,13 @@ fn a_quota_in_the_lists_writes_nothing_that_is_not_paid_for() {
     let run = |limits| {
         let mut budget = Budget::new(limits);
         let sites = [Va(site.into())];
-        let then = |_, traced: &Trace, lists: &Lists<'_, '_>, places: &[usize]| {
+        let then = |_, solved: &Solved<'_, '_>, places: &[usize]| {
             let mut formats = [Vec::new(), Vec::new()];
             for (out, json) in formats.iter_mut().zip([false, true]) {
-                write::write(out, traced, lists, places, json)?;
+                write::write(out, solved, places, json)?;
             }
             let formats = formats.map(|out| String::from_utf8(out).unwrap());
-            Ok((formats, lists.paid))
+            Ok((formats, solved.paid()))
         };
         let (out, paid) = solve(&views, &sites, &options, &mut budget, then).unwrap();
         (out, paid, budget.used())

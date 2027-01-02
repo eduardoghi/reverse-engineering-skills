@@ -718,6 +718,9 @@ struct Answer {
     text: String,
     rank: u8,
     rows: BTreeSet<String>,
+    /// Whether it has a level and still names a quota, which left the callers
+    /// of the function unread.
+    unread: bool,
 }
 
 impl Answer {
@@ -730,6 +733,7 @@ impl Answer {
                     text: String::new(),
                     rank: 1,
                     rows: BTreeSet::new(),
+                    unread: false,
                 });
             }
             let answer = answers.last_mut().expect("a site before its lines");
@@ -747,6 +751,7 @@ impl Answer {
                 let word = level.split(|c: char| !c.is_ascii_lowercase()).next();
                 let found = levels.iter().position(|&l| Some(l) == word);
                 answer.rank = found.expect("a level") as u8;
+                answer.unread = answer.rank != 0 && level.contains("; quota ");
             } else if let Some(row) = line.strip_prefix("      0x") {
                 answer.rows.insert(row.to_owned());
             }
@@ -841,10 +846,18 @@ fn mutants_of_class_images_keep_vcall_honest() {
                     broken.push(format!("heap of {heap} bytes over {charged} charged"));
                 }
                 let report = result.ok().flatten();
-                if let Some(report) = &report
-                    && report.stopped_at.is_some() != (report.incomplete > 0)
-                {
-                    broken.push("a status that the sites do not give".to_owned());
+                if let Some(report) = &report {
+                    let answers = Answer::all(&String::from_utf8_lossy(&out));
+                    let cuts = [
+                        (&report.incomplete, answers.iter().any(|a| a.rank == 0)),
+                        (&report.unread, answers.iter().any(|a| a.unread)),
+                    ];
+                    if cuts
+                        .iter()
+                        .any(|&(cut, told)| [cut.sites > 0, cut.lowest.is_some()] != [told; 2])
+                    {
+                        broken.push("a status that the sites do not give".to_owned());
+                    }
                 }
                 (
                     report.is_some(),
@@ -885,9 +898,13 @@ fn mutants_of_class_images_keep_vcall_honest() {
                     found.push(format!("another count of answers under {caps:?}"));
                 }
                 for (full, limited) in full.iter().zip(&limited) {
-                    if full.text != limited.text && limited.rank != 0 {
+                    // Callers left unread only leave an answer as wide as it was.
+                    let wider = limited.unread
+                        && limited.rank <= full.rank
+                        && limited.rows.is_superset(&full.rows);
+                    if full.text != limited.text && limited.rank != 0 && !wider {
                         found.push(format!(
-                            "another answer without incomplete under {caps:?}: \
+                            "another answer that names no quota under {caps:?}: \
                              {full:?} and {limited:?}"
                         ));
                     }

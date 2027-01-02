@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 use bpl_xref::analysis::Analysis;
 use bpl_xref::case::{exhaustion_text, parse_site, run_case};
-use bpl_xref::vcall::{Assumptions, VcallOptions, VcallReport, run_vcall};
+use bpl_xref::vcall::{Assumptions, Cut, VcallOptions, VcallReport, run_vcall};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CommandError, DfmCommandError, DfmOptions, EnumCommandError,
     EventReport, ExportTable, ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue,
@@ -434,9 +434,9 @@ usage: bpl-xref vcall [-h] [--with FILE] [--without NAME] [--json] file addr [ad
 
 For each `call dword [reg + offset]`, say what the register holds and list the
 methods that the tables of the files have at that offset. The class of the
-object comes from what the function declares, from a constructor or from a
-published field, and the answer says from which. Without one, the table may be
-of any class or interface.
+object comes from what the function declares, from its callers, from a
+constructor or from a published field, and the answer says from which. Without
+one, the table may be of any class or interface.
 
 Each answer has one level of evidence. `proven` and `conditional` prove the
 class of the object and name the targets, the second under what it assumes. The
@@ -472,9 +472,11 @@ options:
   --json          print the answers as JSON
 
 One quota serves all the sites and what is written of them, and those that look
-cheaper are answered first. When it runs out, the sites left are `incomplete`
-and the status is 2. Ask for those again in more runs, with fewer sites in each.
-A large file may need it with 100 sites or less.
+cheaper are answered first. The callers are read after the last answer, and only
+to narrow the answers. When the quota runs out, the sites left are `incomplete`,
+or say that the callers were not read, and the status is 2. Ask for those again
+in more runs, with fewer sites in each. A large file may need it with 100 sites
+or less.
 ";
 
 const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";
@@ -1215,20 +1217,33 @@ fn run_vcall_command<'p>(
     })
 }
 
-/// What the quotas of a run left without an answer.
+/// What the quotas of a run left without an answer, or with one that the
+/// callers of the function could have narrowed.
 fn unanswered(report: &VcallReport) -> Option<String> {
-    let (site, _) = report.stopped_at?;
-    let stops = report.stops.iter();
-    let quotas: Vec<_> = stops
-        .map(|&(cause, sites)| format!("{} for {sites}", exhaustion_text(cause)))
-        .collect();
-    Some(format!(
-        "{} of {} sites without an answer (quota {}, lowest address 0x{:08x}). Ask for fewer sites in each run",
-        report.incomplete,
-        report.distinct,
-        quotas.join(", "),
-        site.0
-    ))
+    let told = |cut: &Cut, what: &str| {
+        let (site, _) = cut.lowest?;
+        let quotas = cut.quotas.iter();
+        let quotas: Vec<_> = quotas
+            .map(|&(cause, sites)| format!("{} for {sites}", exhaustion_text(cause)))
+            .collect();
+        Some(format!(
+            "{} of {} sites {what} (quota {}, lowest address 0x{:08x})",
+            cut.sites,
+            report.distinct,
+            quotas.join(", "),
+            site.0
+        ))
+    };
+    let cuts = [
+        told(&report.incomplete, "without an answer"),
+        told(
+            &report.unread,
+            "answered without the callers of their function",
+        ),
+    ];
+    let cuts: Vec<_> = cuts.into_iter().flatten().collect();
+    let all = cuts.join(" and ");
+    (!cuts.is_empty()).then(|| format!("{all}. Ask for fewer sites in each run"))
 }
 
 fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, Failure> {
@@ -1555,7 +1570,7 @@ mod tests {
     use bpl_xref::Va;
     use bpl_xref::cfg::CfgResource;
     use bpl_xref::locate::Exhaustion;
-    use bpl_xref::vcall::VcallReport;
+    use bpl_xref::vcall::{Cut, VcallReport};
 
     use super::{Tracked, hidden, parse_depth, reader_left, shown, unanswered, write_through};
 
@@ -1565,14 +1580,28 @@ mod tests {
         let mut report = VcallReport {
             distinct: 9,
             functions: 1,
-            incomplete: 5,
-            stopped_at: Some((Va(0x40_1000), work)),
-            stops: vec![(work, 3), (Exhaustion::Cfg(CfgResource::Redecode), 2)],
+            incomplete: Cut {
+                sites: 5,
+                lowest: Some((Va(0x40_1000), work)),
+                quotas: vec![(work, 3), (Exhaustion::Cfg(CfgResource::Redecode), 2)],
+            },
+            unread: Cut::default(),
         };
         let text = unanswered(&report).unwrap();
         let told = "5 of 9 sites without an answer (quota ParentWork for 3, Redecode for 2, lowest address 0x00401000).";
         assert!(text.starts_with(told), "{text}");
-        report.stopped_at = None;
+        report.unread = Cut {
+            sites: 1,
+            lowest: Some((Va(0x40_2000), work)),
+            quotas: vec![(work, 1)],
+        };
+        let both = unanswered(&report).unwrap();
+        let more = " and 1 of 9 sites answered without the callers of their function (quota ParentWork for 1, lowest address 0x00402000). Ask for fewer";
+        assert!(both.contains(more), "{both}");
+        report.incomplete = Cut::default();
+        let one = unanswered(&report).unwrap();
+        assert!(one.starts_with("1 of 9 sites answered without"), "{one}");
+        report.unread = Cut::default();
         assert_eq!(unanswered(&report), None);
     }
 

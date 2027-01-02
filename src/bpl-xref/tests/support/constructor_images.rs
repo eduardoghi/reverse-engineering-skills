@@ -85,6 +85,13 @@ impl Code {
         self
     }
 
+    /// Where the code has the address of a place.
+    pub fn addresses(&self) -> impl Iterator<Item = u32> {
+        let fields = self.fields.iter();
+        let addresses = fields.filter(|(_, field, _)| matches!(field, Field::Address));
+        addresses.map(|&(offset, ..)| TEXT_RVA + offset as u32)
+    }
+
     /// The code with every field filled.
     pub fn bytes(&self) -> Vec<u8> {
         let mut bytes = self.bytes.clone();

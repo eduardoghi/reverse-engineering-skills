@@ -43,6 +43,11 @@
 //! size of the lots while no quota runs out. Once one does, every site still
 //! to answer is `incomplete`, and which ones they are does not depend on the
 //! order or the repetition either.
+//!
+//! The callers of a function ([`passed`]) can only narrow the answer of a call
+//! in it, so they are read when every site has its answer and its text is paid
+//! for ([`second`]). A quota that ends there leaves the first answer as it is,
+//! and the answer names the quota.
 
 use std::io::{self, Write};
 
@@ -60,12 +65,14 @@ use crate::{Budget, Error, PeView, Va};
 
 mod flows;
 mod lists;
+mod passed;
 #[cfg(test)]
 mod tests;
 mod trace;
 mod write;
 
 use lists::{List, Lists};
+use trace::second::{self, Outcome, Second};
 use trace::{Facts, Form, Trace, Typing};
 
 /// Functions traced together. The owner of a site and the definitions of its
@@ -252,7 +259,7 @@ enum Missing {
 }
 
 impl Missing {
-    const ALL: [Missing; 12] = [
+    const ALL: [Missing; 13] = [
         Missing::ObjectType,
         Missing::ClassValue,
         Missing::BaseDefinition,
@@ -265,6 +272,7 @@ impl Missing {
         Missing::Type(types::Missing::InstanceMethod),
         Missing::Type(types::Missing::NotHelper),
         Missing::Type(types::Missing::ParameterHome),
+        Missing::Type(types::Missing::EveryCaller),
     ];
 
     fn bit(self) -> u16 {
@@ -328,16 +336,36 @@ impl Lacks {
 /// What a run answered.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VcallReport {
-    /// Distinct sites, and those that a quota left incomplete.
     pub distinct: u64,
     /// Functions whose flow was asked, one asked twice counted twice.
     pub functions: u64,
-    pub incomplete: u64,
-    /// The one with the lowest address of those, not the first that stopped,
-    /// and its quota.
-    pub stopped_at: Option<(Va, Exhaustion)>,
-    /// How many of those each quota left.
-    pub stops: Vec<(Exhaustion, u64)>,
+    /// The sites without an answer.
+    pub incomplete: Cut,
+    /// Those with one that the callers of the function could have narrowed.
+    pub unread: Cut,
+}
+
+/// The distinct sites that the quotas cut something of.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Cut {
+    pub sites: u64,
+    /// The one with the lowest address, not the first that stopped, and its
+    /// quota.
+    pub lowest: Option<(Va, Exhaustion)>,
+    /// How many each quota cut.
+    pub quotas: Vec<(Exhaustion, u64)>,
+}
+
+impl Cut {
+    /// Counts `site`, given in ascending order.
+    fn add(&mut self, site: Va, cause: Exhaustion) {
+        self.sites += 1;
+        self.lowest.get_or_insert((site, cause));
+        match self.quotas.iter_mut().find(|(other, _)| *other == cause) {
+            Some((_, sites)) => *sites += 1,
+            None => self.quotas.push((cause, 1)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -530,6 +558,74 @@ impl<'t> Answer<'t> {
     }
 }
 
+/// Where an answer is written from.
+struct Place<'t, 's, 'a> {
+    traced: &'t Trace,
+    lists: &'t Lists<'s, 'a>,
+    at: usize,
+    /// The quota that left the callers of the function unread.
+    unread: Option<Exhaustion>,
+}
+
+/// The answers of a run.
+struct Solved<'s, 'a> {
+    traced: Trace,
+    lists: Lists<'s, 'a>,
+    /// Those that the callers of the function narrowed, with their lists.
+    second: Option<(Second, Lists<'s, 'a>)>,
+}
+
+impl<'s, 'a> Solved<'s, 'a> {
+    /// The best answer for the site at `at` of the first trace.
+    fn place(&self, at: usize) -> Place<'_, 's, 'a> {
+        let first = Place {
+            traced: &self.traced,
+            lists: &self.lists,
+            at,
+            unread: None,
+        };
+        let (Some((second, lists)), Some(facts)) = (&self.second, self.traced.sites[at].1.facts)
+        else {
+            return first;
+        };
+        if !facts.undeclared || first.stopped().is_some() {
+            return first;
+        }
+        let unread = match second.outcome(at) {
+            (_, Outcome::Waiting | Outcome::Same) => None,
+            (_, Outcome::Unread(cause)) => Some(cause),
+            (here, Outcome::Better) => {
+                let better = Place {
+                    traced: &second.trace,
+                    lists,
+                    at: here,
+                    unread: None,
+                };
+                match better.stopped() {
+                    None => return better,
+                    cause => cause,
+                }
+            }
+        };
+        Place { unread, ..first }
+    }
+
+    /// The bytes paid for.
+    #[cfg(test)]
+    fn paid(&self) -> u64 {
+        let second = self.second.as_ref();
+        self.lists.paid + second.map_or(0, |(_, lists)| lists.paid)
+    }
+}
+
+impl Place<'_, '_, '_> {
+    /// The quota that left it without an answer.
+    fn stopped(&self) -> Option<Exhaustion> {
+        let facts = self.traced.sites[self.at].1.facts.as_ref()?;
+        Answer::of(self.traced, self.lists, self.at, facts).stopped
+    }
+}
+
 /// Writes the answer for each of `sites`, calls of the first of `views`, in
 /// their order. The classes of every view count.
 pub fn run_vcall<W: Write>(
@@ -539,26 +635,20 @@ pub fn run_vcall<W: Write>(
     options: &VcallOptions,
     budget: &mut Budget,
 ) -> Result<VcallReport, VcallError> {
-    solve(
-        views,
-        sites,
-        options,
-        budget,
-        |report, traced, lists, places| {
-            write::write(out, traced, lists, places, options.json)?;
-            Ok(report)
-        },
-    )
+    solve(views, sites, options, budget, |report, solved, places| {
+        write::write(out, solved, places, options.json)?;
+        Ok(report)
+    })
 }
 
-/// Traces the calls and reads the tables, and gives `then` what
-/// [`Answer::of`] needs, with the position of the answer of each site asked.
+/// Traces the calls and reads the tables, and gives `then` the answers, with
+/// the position in the first trace of each site asked.
 fn solve<T>(
     views: &[&PeView<'_>],
     sites: &[Va],
     options: &VcallOptions,
     budget: &mut Budget,
-    then: impl FnOnce(VcallReport, &Trace, &Lists<'_, '_>, &[usize]) -> Result<T, VcallError>,
+    then: impl FnOnce(VcallReport, &Solved<'_, '_>, &[usize]) -> Result<T, VcallError>,
 ) -> Result<T, VcallError> {
     let Some(&image) = views.first() else {
         return Err(Error::Malformed("no image").into());
@@ -616,24 +706,62 @@ fn solve<T>(
         options.accepted,
         analysis.budget(),
     )?;
+    let mut again = None;
+    let second = match methods.as_ref() {
+        Some(methods) if second::is_wanted(&traced, options) => {
+            let stop = traced.stop.or(lists.stop());
+            // Those of the first answers are still in use by their lists.
+            let objects = match stop {
+                Some(cause) => Err(cause),
+                None => match ObjectReader::new(&classes, methods, analysis.budget()) {
+                    Ok(objects) => Ok(again.insert(objects)),
+                    Err(error) => Err(quota(error)?),
+                },
+            };
+            Some(match objects {
+                Ok(objects) => second::ask(&mut analysis, &classes, objects, &traced, options)?,
+                Err(cause) => Second::stopped(cause),
+            })
+        }
+        _ => None,
+    };
+    let second = match second {
+        Some(mut second) => {
+            let budget = analysis.budget();
+            let better = match second.better(&asked.ascending, budget) {
+                Ok(better) => better,
+                Err(error) => {
+                    // None of them has a text to be written.
+                    second = Second::stopped(quota(error)?);
+                    Vec::new()
+                }
+            };
+            let symbols = again.as_ref().map(|objects| objects.entries().symbols());
+            let accepted = options.accepted;
+            let lists = lists::read(&classes, symbols, &second.trace, &better, accepted, budget)?;
+            Some((second, lists))
+        }
+        None => None,
+    };
     drop(analysis);
     let mut report = VcallReport {
         distinct: asked.distinct.len() as u64,
-        functions: traced.functions,
+        functions: traced.functions + second.as_ref().map_or(0, |one| one.0.trace.functions),
         ..VcallReport::default()
     };
-    for (at, (site, one)) in traced.sites.iter().enumerate() {
-        let Some(facts) = &one.facts else {
-            continue;
-        };
-        if let Some(cause) = Answer::of(&traced, &lists, at, facts).stopped {
-            report.incomplete += 1;
-            report.stopped_at.get_or_insert((*site, cause));
-            match report.stops.iter_mut().find(|(other, _)| *other == cause) {
-                Some((_, sites)) => *sites += 1,
-                None => report.stops.push((cause, 1)),
-            }
+    let solved = Solved {
+        traced,
+        lists,
+        second,
+    };
+    for (at, &(site, _)) in solved.traced.sites.iter().enumerate() {
+        let place = solved.place(at);
+        if let Some(cause) = place.stopped() {
+            report.incomplete.add(site, cause);
+        }
+        if let Some(cause) = place.unread {
+            report.unread.add(site, cause);
         }
     }
-    then(report, &traced, &lists, &asked.places)
+    then(report, &solved, &asked.places)
 }
