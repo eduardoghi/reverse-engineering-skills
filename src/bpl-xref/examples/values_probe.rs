@@ -85,6 +85,7 @@ fn cause_name(cause: DegradeCause) -> String {
         DegradeCause::Profile => "profile".into(),
         DegradeCause::FrameOrphans => "frame-orphans".into(),
         DegradeCause::Traps => "traps".into(),
+        DegradeCause::FrameLinkedByCall => "frame-linked-by-call".into(),
         DegradeCause::StackConflict => "stack-conflict".into(),
     }
 }
@@ -455,9 +456,10 @@ fn main() {
                     (FlowEvidence::Degraded(cause), Evidence::Degraded(found)) => cause == found,
                     (FlowEvidence::Degraded(_), _) => false,
                     (FlowEvidence::Incomplete(_), _) => false,
-                    (FlowEvidence::Exact, Evidence::Degraded(found)) => {
-                        found == DegradeCause::StackConflict
-                    }
+                    (FlowEvidence::Exact, Evidence::Degraded(found)) => matches!(
+                        found,
+                        DegradeCause::StackConflict | DegradeCause::FrameLinkedByCall
+                    ),
                     (FlowEvidence::Exact, _) => true,
                 };
                 totals.evidence_mismatch += u64::from(!follows);

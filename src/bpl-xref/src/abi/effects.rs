@@ -41,6 +41,13 @@
 //!   taken not to, under the convention.
 //! - result. Always EAX. No source states that a routine has no result.
 //!
+//! A local target that returns with an exception frame that it links (`linked_frame`) has
+//! `links_frame`, and the value queries refuse a function that calls it. A body that calls such
+//! a routine proves nothing, so the flow of each local callee of a body read is asked of the
+//! flow cache too, unless it is known already or a reading of its instructions shows that it
+//! returns with no frame linked (`linked_frame`). What a flow that a quota cut says of a link
+//! is not kept, and a cut flow that may return linked refuses the body with that quota.
+//!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
 //! is done by [`EffectCache::prepare`] under a budget, once per target, before the dataflow
 //! asks [`CallEffects::effect`], which takes no budget. A body that the analysis of the callee
@@ -72,6 +79,7 @@ use std::collections::BTreeMap;
 use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
 use super::constructor::ConstructorFrame;
 use super::handlers::gives_frame_pointer;
+use super::linked_frame::{Walk, cut_by_quota, may_link, returns_linked};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::signature::constructed_class;
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
@@ -82,7 +90,8 @@ use crate::cfg::{
 use crate::code_index::CodeIndex;
 use crate::dataflow::{
     self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
-    EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution, StackDelta,
+    DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution,
+    StackDelta,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
@@ -336,6 +345,9 @@ pub struct CallEffect {
     /// quota that refused the body of this target alone is in `body`
     /// (`BodyRefusal::Exhausted`).
     pub refused: Option<Exhaustion>,
+    /// The routine returns with an exception frame that it links (`linked_frame`), so the
+    /// dataflow states nothing of a function that calls it.
+    pub links_frame: bool,
 }
 
 impl CallEffect {
@@ -350,6 +362,7 @@ impl CallEffect {
             conflicts: Conflicts(0),
             self_kind: None,
             refused: None,
+            links_frame: false,
         }
     }
 
@@ -534,6 +547,22 @@ pub struct EffectCache {
     /// the RVA of the stub, `None` when its bytes are not the measured ones
     /// ([`EffectCache::prepare_handlers`]).
     stubs: BTreeMap<u32, Option<FrameKind>>,
+    /// What is known of the routine at an RVA about the frames that it returns with, for the
+    /// targets and the callees of the bodies read.
+    links: BTreeMap<u32, Link>,
+    /// The buffers of the search for such a frame.
+    walk: Walk,
+    /// The local callees of the body being read.
+    callees: Vec<u32>,
+}
+
+/// What the answers of a function owe to the routines that it calls, when they cannot be given.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Owed {
+    /// One returns with an exception frame that it links.
+    LinkedFrame,
+    /// A quota refused what one of them does.
+    Quota(Exhaustion),
 }
 
 /// Counters of [`EffectCache::prepare`].
@@ -551,7 +580,8 @@ pub struct EffectStats {
     pub rows_checked: u64,
     /// Readings of the evidence of the version, at most one.
     pub versions: u64,
-    /// Bytes reserved in the parent budget for the entries and the kept bodies.
+    /// Bytes reserved in the parent budget for the entries, the kept bodies and the buffers of
+    /// the search for linked frames.
     pub bytes: u64,
     /// Bodies kept from the analysis of their own flow ([`EffectCache::keep_body`]).
     pub bodies_kept: u64,
@@ -559,7 +589,8 @@ pub struct EffectStats {
     pub bodies_reused: u64,
     /// Semantic re-decode work of the bodies read here.
     pub body_redecode: u64,
-    /// Session work of asking the flows of local targets, built or found in the cache.
+    /// Session work of asking the flows of local targets, and of the callees of the bodies
+    /// read, built or found in the cache.
     pub flow_work: u64,
     /// Local targets whose body a quota of one flow or of the live memory refused, each kept
     /// with its quota.
@@ -716,29 +747,44 @@ impl EffectCache {
         )
     }
 
-    /// The quota that a call of `calls` owes its effect to, in the order of the calls. That is
-    /// the quota that stopped the preparation before its target, or the quota of the flow of a
-    /// local target that refused its body. With more budget either could give another effect,
-    /// so a value that crosses such a call is not a fact. A target that needs preparation and
-    /// has none is an error, since the caller prepares the calls first.
-    pub(crate) fn refusal_of(&self, calls: &[CallRef]) -> Result<Option<Exhaustion>, CfgError> {
-        for call in calls {
+    /// What the answers of the function that makes `calls` owe to them. A routine that returns
+    /// with a frame that it links comes first, since no budget changes that, apart from the call
+    /// at `explained`, the one of `ClassCreate` in a constructor. Then the quota that a call
+    /// owes its effect to, in the order of the calls. That is the quota that stopped the
+    /// preparation before its target, or the quota of the flow of a local target that refused
+    /// its body. With more budget either could give another effect, so a value that crosses
+    /// such a call is not a fact. A target that needs preparation and has none is an error,
+    /// since the caller prepares the calls first.
+    pub(crate) fn owed(
+        &self,
+        calls: &[CallRef],
+        explained: Option<usize>,
+    ) -> Result<Option<Owed>, CfgError> {
+        let mut quota = None;
+        for (at, call) in calls.iter().enumerate() {
             let Some(key) = key(target_of(call)) else {
                 continue;
             };
             match self.entries.get(&key) {
                 None => match self.refused {
-                    Some(exhaustion) => return Ok(Some(exhaustion)),
+                    Some(exhaustion) => {
+                        quota.get_or_insert(exhaustion);
+                    }
                     None => return Err(CfgError::Internal("a call target was not prepared")),
                 },
+                Some(effect) if effect.links_frame && explained != Some(at) => {
+                    return Ok(Some(Owed::LinkedFrame));
+                }
                 Some(CallEffect {
                     body: BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion)),
                     ..
-                }) => return Ok(Some(*exhaustion)),
+                }) => {
+                    quota.get_or_insert(*exhaustion);
+                }
                 Some(_) => {}
             }
         }
-        Ok(None)
+        Ok(quota.map(Owed::Quota))
     }
 
     /// Keeps the facts of the body of `flow`, read by the analysis of the flow itself, so that a
@@ -1097,11 +1143,48 @@ impl EffectCache {
             }
             Err(error) => return Err(error),
         };
+        match self.search_link(budget, image, flow) {
+            Ok(linked) => effect.links_frame = linked,
+            Err(CfgError::Exhausted(resource)) if Exhaustion::Cfg(resource).spent() => {
+                return Ok(Err(Exhaustion::Cfg(resource)));
+            }
+            Err(CfgError::Exhausted(resource)) => {
+                self.stats.bodies_refused += 1;
+                effect.body = BodyInfo::Refused(BodyRefusal::Exhausted(Exhaustion::Cfg(resource)));
+                return Ok(self.finish(effect, None, index, va, budget));
+            }
+            Err(error) => return Err(error),
+        }
+        // a flow that a quota cut does not show that the routine links nothing
+        let told = Link {
+            read: None,
+            flow: Some(effect.links_frame),
+        };
+        if cut_by_quota(flow).is_none()
+            && let Err(exhaustion) = self.keep_link(rva, told, budget)
+        {
+            return Ok(Err(exhaustion));
+        }
+        // the flow cache that gives the flows of the callees may evict this one
+        if let Err(exhaustion) = self.list_callees(flow, budget) {
+            return Ok(Err(exhaustion));
+        }
         self.stats.bodies += 1;
         let redecode = budget.redecode_work();
-        let body = read_body(budget, image, flow);
+        let mut body = read_body(budget, image, flow)?;
         self.stats.body_redecode += budget.redecode_work() - redecode;
-        effect.body = match body? {
+        // a body that calls a routine that returns with a frame linked proves nothing, as a
+        // flow of its own that the dataflow refuses
+        if body.is_ok() {
+            match self.calls_a_linker(image, index, imports, flows, budget)? {
+                Ok(false) => {}
+                Ok(true) => {
+                    body = Err(BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall));
+                }
+                Err(exhaustion) => body = Err(BodyRefusal::Exhausted(exhaustion)),
+            }
+        }
+        effect.body = match body {
             Ok(facts) => BodyInfo::Facts(facts),
             // a cumulative quota stops the preparation, any other refuses this body only
             Err(BodyRefusal::Exhausted(exhaustion)) if exhaustion.spent() => {
@@ -1119,6 +1202,162 @@ impl EffectCache {
             _ => None,
         };
         Ok(self.finish(effect, facts, index, va, budget))
+    }
+
+    fn search_link<'a>(
+        &mut self,
+        budget: &mut CfgBudget<'_>,
+        image: &'a PeView<'a>,
+        flow: &Flow,
+    ) -> Result<bool, CfgError> {
+        let linked = returns_linked(budget, image, flow, &mut self.walk);
+        self.stats.bytes += std::mem::take(&mut self.walk.charged);
+        linked
+    }
+
+    /// Adds `told` to what is known of the routine at `rva`. An answer kept before stays.
+    fn keep_link(
+        &mut self,
+        rva: u32,
+        told: Link,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<(), Exhaustion> {
+        if let Some(known) = self.links.get_mut(&rva) {
+            known.read = known.read.or(told.read);
+            known.flow = known.flow.or(told.flow);
+            return Ok(());
+        }
+        let entry = size_of::<(u32, Link)>() as u64 * 2;
+        budget
+            .parent_mut()
+            .reserve(entry)
+            .map_err(|error| Exhaustion::Cfg(CfgStop::Budget(error).resource()))?;
+        self.stats.bytes += entry;
+        self.links.insert(rva, told);
+        Ok(())
+    }
+
+    /// Lists in `callees` the local targets that `flow` calls.
+    fn list_callees(&mut self, flow: &Flow, budget: &mut CfgBudget<'_>) -> Result<(), Exhaustion> {
+        self.callees.clear();
+        budget
+            .charge_work(flow.calls.len() as u64, WorkKind::Query)
+            .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+        let parent = budget.parent_mut();
+        let held = parent.used().memory_bytes;
+        let grown = parent.allocate(&mut self.callees, flow.calls.len());
+        self.stats.bytes += parent.used().memory_bytes - held;
+        grown.map_err(|error| Exhaustion::Cfg(CfgStop::Budget(error).resource()))?;
+        self.callees
+            .extend(flow.calls.iter().filter_map(|call| match target_of(call) {
+                Target::Local(rva) => Some(rva),
+                _ => None,
+            }));
+        Ok(())
+    }
+
+    /// Whether one of `callees` returns with a frame that it links, which both the reading of
+    /// its instructions and its flow have to say, so that the answer of a body does not depend
+    /// on which of the two was asked for before. The quota that refused one of them is the
+    /// answer when no callee is known to do it.
+    fn calls_a_linker<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<Result<bool, Exhaustion>, CfgError> {
+        for at in 0..self.callees.len() {
+            let rva = self.callees[at];
+            let search = crate::values::search_work(self.links.len().max(self.bodies.len()));
+            if let Err(stop) = budget.charge_work(search, WorkKind::Query) {
+                return Ok(Err(Exhaustion::Cfg(stop.resource())));
+            }
+            let known = self.links.get(&rva).copied();
+            // a body is kept of an exact flow only
+            if known.is_none() && self.bodies.contains_key(&rva) {
+                continue;
+            }
+            let known = known.unwrap_or_default();
+            let linked = match (known.read, known.flow) {
+                (Some(false), _) | (_, Some(false)) => false,
+                (Some(true), Some(true)) => true,
+                _ => {
+                    let va = Va(image.image_base().0 + u64::from(rva));
+                    match self.link_of(image, index, imports, flows, budget, va, known) {
+                        Ok(Ok(linked)) => linked,
+                        Ok(Err(exhaustion)) => return Ok(Err(exhaustion)),
+                        Err(CfgError::InvalidStart) => {
+                            let none = Link {
+                                read: None,
+                                flow: Some(false),
+                            };
+                            if let Err(exhaustion) = self.keep_link(rva, none, budget) {
+                                return Ok(Err(exhaustion));
+                            }
+                            false
+                        }
+                        Err(CfgError::Exhausted(resource)) => {
+                            return Ok(Err(Exhaustion::Cfg(resource)));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            if linked {
+                return Ok(Ok(true));
+            }
+        }
+        Ok(Ok(false))
+    }
+
+    /// Whether the routine at `va` returns with a frame that it links, with what `known` lacks
+    /// asked for. Its flow is built only when its instructions say that it may link one. They
+    /// are read once, and what they say is kept before the flow is asked.
+    #[allow(clippy::too_many_arguments)]
+    fn link_of<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        va: Va,
+        known: Link,
+    ) -> Result<Result<bool, Exhaustion>, CfgError> {
+        let rva = (va.0 - image.image_base().0) as u32;
+        if known.read.is_none() {
+            let may = may_link(budget, image, index, imports, va, &mut self.walk);
+            self.stats.bytes += std::mem::take(&mut self.walk.charged);
+            let may = may?;
+            let read = Link {
+                read: Some(may),
+                flow: None,
+            };
+            if let Err(exhaustion) = self.keep_link(rva, read, budget) {
+                return Ok(Err(exhaustion));
+            }
+            if !may {
+                return Ok(Ok(false));
+            }
+        }
+        if let Some(linked) = known.flow {
+            return Ok(Ok(linked));
+        }
+        let work = budget.session_work();
+        let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        self.stats.flow_work += budget.session_work() - work;
+        let flow = flow?;
+        let linked = self.search_link(budget, image, flow)?;
+        if let Some(resource) = cut_by_quota(flow).filter(|_| !linked) {
+            return Ok(Err(Exhaustion::Cfg(resource)));
+        }
+        let told = Link {
+            read: None,
+            flow: Some(linked),
+        };
+        Ok(self.keep_link(rva, told, budget).map(|()| linked))
     }
 
     /// Combines the sources of a local target and settles its Self by the body.
@@ -1248,6 +1487,14 @@ impl CallEffects for Bound<'_> {
     fn handler_ebp(&self, _flow: &Flow, frame: &ExceptionFrame) -> bool {
         self.0.handler_evidence(frame)
     }
+}
+
+/// What is known of a routine about the frames that it returns with, by the reading of its
+/// instructions and by its flow (`linked_frame`). `None` for what was not asked for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Link {
+    read: Option<bool>,
+    flow: Option<bool>,
 }
 
 /// Key of a target that needs preparation.

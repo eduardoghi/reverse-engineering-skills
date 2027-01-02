@@ -29,6 +29,7 @@ use constructor_images::{Code, closes_a_frame, closing, constructor, opening, op
 
 const SUPPOSED: ProgramSet = ProgramSet::of(Supposition::ConstructorFrame);
 const ORPHAN: Evidence = Evidence::Degraded(DegradeCause::FrameOrphans);
+const LINKED: Evidence = Evidence::Degraded(DegradeCause::FrameLinkedByCall);
 
 /// A file, and the addresses that the tests ask about.
 struct World {
@@ -428,10 +429,10 @@ fn the_analysis_of_a_constructor_ends_with_its_answers() {
 }
 
 /// A program that the search takes for a constructor and that has another handler. In the mode
-/// that allocates nothing a routine links a frame with it, and the body turns the flag on. The
-/// answers rest on no program doing this, and say so.
+/// that allocates nothing a routine links a frame with it, so the constructor is refused, under
+/// the supposition too.
 #[test]
-fn a_frame_for_each_mode_is_what_the_supposition_leaves_out() {
+fn a_frame_that_a_called_routine_links_for_one_mode_refuses_the_constructor() {
     let mut code = Code::default();
     constructor(&mut code, |code| {
         // test bl, bl; jne linked; push 0; push 0; push H; call link; mov eax, [eax]; mov bl, 1
@@ -447,13 +448,69 @@ fn a_frame_for_each_mode_is_what_the_supposition_leaves_out() {
         code,
     };
     let query = [world.point("start", "end", ESI)];
-    for (program, proven) in [(SUPPOSED, true), (ProgramSet::EMPTY, false)] {
+    for (program, refused) in [(SUPPOSED, LINKED), (ProgramSet::EMPTY, ORPHAN)] {
         world.session(program, CfgLimits::default(), |mut analysis| {
-            let answer = values(&mut analysis, &query)[0];
-            assert_eq!(is_proven(&answer), proven);
-            assert_eq!(answer.program(), program);
-            assert_eq!(answer.assert(), None);
-            assert!(proven || answer.evidence() == ORPHAN);
+            assert_eq!(values(&mut analysis, &query)[0].evidence(), refused);
+        });
+    }
+}
+
+/// The function of the tests of handlers that the flow does not show, a constructor or one with
+/// the same body that is none.
+fn with_a_handler(constructor: bool, body: fn(&mut Code)) -> World {
+    let mut code = Code::default();
+    // push ebp; mov ebp, esp; push ebx; push esi; push edi
+    code.place("start");
+    code.put(&[0x55, 0x8b, 0xec, 0x53, 0x56, 0x57]);
+    if constructor {
+        opening(&mut code);
+        // mov bl, dl; mov esi, eax
+        code.put(&[0x8a, 0xda, 0x8b, 0xf0]);
+    }
+    // mov edi, 1
+    code.put(&[0xbf, 1, 0, 0, 0]);
+    body(&mut code);
+    if constructor {
+        closing(&mut code);
+    }
+    // lea esp, [ebp-0Ch]; pop edi; pop esi; pop ebx; pop ebp; ret
+    code.put(&[0x8d, 0x65, 0xf4, 0x5f, 0x5e, 0x5b, 0x5d, 0xc3]);
+    // mov edx, [esp+8]; mov eax, [edx]; mov fs:[0], eax; mov edi, 2
+    code.place("H").put(&[0x8b, 0x54, 0x24, 8, 0x8b, 2]);
+    code.put(&[0x64, 0xa3, 0, 0, 0, 0, 0xbf, 2, 0, 0, 0]);
+    // mov ebp, [edx+8]; mov esi, [edx+0Ch]; mov ebx, [edx+10h]; lea esp, [edx+14h]; jmp read
+    code.put(&[0x8b, 0x6a, 8, 0x8b, 0x72, 0x0c, 0x8b, 0x5a, 0x10]);
+    code.put(&[0x8d, 0x62, 0x14]).jump("read");
+    // mov edx, [esp+8]; mov edi, 2
+    code.place("S")
+        .put(&[0x8b, 0x54, 0x24, 8, 0xbf, 2, 0, 0, 0]);
+    // mov ebp, [edx+8]; mov esi, [edx+0Ch]; mov ebx, [edx+10h]; mov esp, edx; jmp read
+    code.put(&[0x8b, 0x6a, 8, 0x8b, 0x72, 0x0c, 0x8b, 0x5a, 0x10]);
+    code.put(&[0x8b, 0xe2]).jump("read");
+    // mov dword [esp+8], S; ret
+    code.align().place("replace it");
+    code.address(&[0xc7, 0x44, 0x24, 8], "S").put(&[0xc3]);
+    // pop ecx; pop dword fs:[0]; add esp, 10h; jmp ecx
+    code.align().place("unlink it");
+    code.put(&[
+        0x59, 0x64, 0x8f, 5, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xff, 0xe1,
+    ]);
+    code.runtime("handler", &[0xc3], &[0xc3]);
+    World {
+        file: code.image(true).build(),
+        code,
+    }
+}
+
+/// A routine that `body` calls links a frame and returns with it linked, so the function is
+/// refused, a constructor too, whose only explained call is the one of `ClassCreate`.
+fn refuses_the_link_in(forms: &[bool], body: fn(&mut Code)) {
+    for &constructor in forms {
+        let world = with_a_handler(constructor, body);
+        let queries = ["read", "H", "S"].map(|place| world.point("start", place, EDI));
+        world.session(SUPPOSED, CfgLimits::default(), |mut analysis| {
+            let answers = values(&mut analysis, &queries);
+            assert!(answers.iter().all(|answer| answer.evidence() == LINKED));
         });
     }
 }
@@ -475,48 +532,7 @@ fn does_not_see_the_handler_in(forms: &[bool], body: fn(&mut Code)) {
         } else {
             ProgramSet::EMPTY
         };
-        let mut code = Code::default();
-        // push ebp; mov ebp, esp; push ebx; push esi; push edi
-        code.place("start");
-        code.put(&[0x55, 0x8b, 0xec, 0x53, 0x56, 0x57]);
-        if constructor {
-            opening(&mut code);
-            // mov bl, dl; mov esi, eax
-            code.put(&[0x8a, 0xda, 0x8b, 0xf0]);
-        }
-        // mov edi, 1
-        code.put(&[0xbf, 1, 0, 0, 0]);
-        body(&mut code);
-        if constructor {
-            closing(&mut code);
-        }
-        // lea esp, [ebp-0Ch]; pop edi; pop esi; pop ebx; pop ebp; ret
-        code.put(&[0x8d, 0x65, 0xf4, 0x5f, 0x5e, 0x5b, 0x5d, 0xc3]);
-        // mov edx, [esp+8]; mov eax, [edx]; mov fs:[0], eax; mov edi, 2
-        code.place("H").put(&[0x8b, 0x54, 0x24, 8, 0x8b, 2]);
-        code.put(&[0x64, 0xa3, 0, 0, 0, 0, 0xbf, 2, 0, 0, 0]);
-        // mov ebp, [edx+8]; mov esi, [edx+0Ch]; mov ebx, [edx+10h]; lea esp, [edx+14h]; jmp read
-        code.put(&[0x8b, 0x6a, 8, 0x8b, 0x72, 0x0c, 0x8b, 0x5a, 0x10]);
-        code.put(&[0x8d, 0x62, 0x14]).jump("read");
-        // mov edx, [esp+8]; mov edi, 2
-        code.place("S")
-            .put(&[0x8b, 0x54, 0x24, 8, 0xbf, 2, 0, 0, 0]);
-        // mov ebp, [edx+8]; mov esi, [edx+0Ch]; mov ebx, [edx+10h]; mov esp, edx; jmp read
-        code.put(&[0x8b, 0x6a, 8, 0x8b, 0x72, 0x0c, 0x8b, 0x5a, 0x10]);
-        code.put(&[0x8b, 0xe2]).jump("read");
-        // mov dword [esp+8], S; ret
-        code.align().place("replace it");
-        code.address(&[0xc7, 0x44, 0x24, 8], "S").put(&[0xc3]);
-        // pop ecx; pop dword fs:[0]; add esp, 10h; jmp ecx
-        code.align().place("unlink it");
-        code.put(&[
-            0x59, 0x64, 0x8f, 5, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xff, 0xe1,
-        ]);
-        code.runtime("handler", &[0xc3], &[0xc3]);
-        let world = World {
-            file: code.image(true).build(),
-            code,
-        };
+        let world = with_a_handler(constructor, body);
         let queries = ["read", "H", "S"].map(|place| world.point("start", place, EDI));
         world.session(SUPPOSED, CfgLimits::default(), |mut analysis| {
             let answers = values(&mut analysis, &queries);
@@ -566,8 +582,8 @@ fn a_frame_that_shows_no_link_is_supposed_not_to_exist() {
 /// one that closes the `try`. The end of the constructor still unlinks the frame of `ClassCreate`,
 /// as `constructor-frame` says.
 #[test]
-fn a_frame_of_a_called_routine_that_a_try_hides_is_supposed_not_to_exist() {
-    does_not_see_the_handler(|code| {
+fn a_frame_of_a_called_routine_that_a_try_hides_refuses_the_function() {
+    refuses_the_link_in(&[true, false], |code| {
         opens_a_frame(code, "K");
         links_the_frame_of_h(code);
         // xor eax, eax; pop edx; pop ecx, 4 times; mov fs:[eax], edx
@@ -609,8 +625,8 @@ fn a_handler_that_replaces_another_is_supposed_not_to_exist() {
 /// `constructor-frame` says is true here too, or the function returns with it linked, and
 /// `constructor-frame` says that no constructor does so.
 #[test]
-fn a_frame_of_a_called_routine_that_is_never_unlinked_is_supposed_not_to_exist() {
-    does_not_see_the_handler(|code| {
+fn a_frame_of_a_called_routine_that_is_never_unlinked_refuses_the_function() {
+    refuses_the_link_in(&[true, false], |code| {
         // test ecx, ecx; jne next
         code.put(&[0x85, 0xc9]).short(0x75, "next");
         links_the_frame_of_h(code);
@@ -618,17 +634,17 @@ fn a_frame_of_a_called_routine_that_is_never_unlinked_is_supposed_not_to_exist()
         code.place("read").put(&[0x8b, 0xc7]).call("raise");
         code.place("next");
     });
-    does_not_see_the_handler_in(&[false], |code| {
+    refuses_the_link_in(&[false], |code| {
         links_the_frame_of_h(code);
         code.place("read");
     });
 }
 
-/// Another called routine unlinks the frame. `constructor-frame` says that none does so, and in a
-/// function that is no constructor nothing says it.
+/// Another called routine unlinks the frame. The one that links returns with it linked, so the
+/// function is refused all the same.
 #[test]
-fn a_frame_that_called_routines_link_and_unlink_is_supposed_not_to_exist() {
-    does_not_see_the_handler(|code| {
+fn a_frame_that_called_routines_link_and_unlink_refuses_the_function() {
+    refuses_the_link_in(&[true, false], |code| {
         links_the_frame_of_h(code);
         code.call("unlink it").place("read");
     });
@@ -756,9 +772,15 @@ fn a_quota_never_says_that_a_constructor_has_an_orphan() {
         let with_the_rest = |ask: &mut dyn FnMut(&mut Analysis<'_, '_>)| {
             world.session(ProgramSet::EMPTY, limits, |mut analysis| {
                 assert_eq!(values(&mut analysis, &query)[0].evidence(), ORPHAN);
-                while limits.session_work - analysis.session_budget().unwrap().session_work() > left
-                {
+                let spent =
+                    |analysis: &Analysis<'_, '_>| analysis.session_budget().unwrap().session_work();
+                while limits.session_work - spent(&analysis) > left {
+                    let before = spent(&analysis);
                     values(&mut analysis, &other);
+                    // a refused charge spends nothing, so the rest may stay above `left`
+                    if spent(&analysis) == before {
+                        break;
+                    }
                 }
                 ask(&mut analysis.supposing(SUPPOSED));
             });

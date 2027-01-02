@@ -97,6 +97,24 @@ fn the_callers_of_a_function_say_what_it_receives() {
     assert!(text.contains(", by the 2 branches to it"), "{text}");
 }
 
+/// A caller that calls a routine that returns with an exception frame that it links has no
+/// value, so it takes the type away, whatever it passes by its code.
+#[test]
+fn a_caller_refused_for_a_linked_frame_takes_the_type_away() {
+    let mut made = Passing::new();
+    let (start, site) = made.unnamed(&BODY);
+    let leaf = made.app.leaf;
+    made.passes(leaf, start);
+    // mov fs:[0], esp; ret
+    let (linker, _) = made.unnamed(&[Bytes(&[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3])]);
+    made.passes(leaf, start);
+    assert_eq!(made.answer(site).level, "conditional");
+    let [load, of, cast, ..] = cast_to(leaf.cell, made.cast);
+    made.app
+        .function(&[Call(linker), load, of, cast, Call(start), RET]);
+    made.assert_any(&made.answer(site));
+}
+
 /// A value without a type leaves the function without one, whatever the other
 /// callers pass, and so does a way in that is not a branch.
 #[test]
@@ -975,7 +993,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [43_396, 109_242]);
+    assert_eq!(spent, [43_396, 109_258]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

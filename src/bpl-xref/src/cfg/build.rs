@@ -36,6 +36,7 @@ mod work_tests;
 
 use address_map::AddressMap;
 use exceptions::{FramePoints, PointRole};
+pub(crate) use exceptions::{finally_body, is_finally_stub, opening_handler};
 use rounds::{Candidates, StructureState};
 use rtl::Mark;
 pub(crate) use rtl::routine_at;
@@ -89,15 +90,7 @@ impl Decoded {
     /// Whether the next instruction is a normal successor. A call that does
     /// not return has a dead fallthrough.
     fn falls_through(&self) -> bool {
-        self.mark != Mark::NoReturn
-            && matches!(
-                self.flow,
-                FlowControl::ConditionalBranch
-                    | FlowControl::Call
-                    | FlowControl::IndirectCall
-                    | FlowControl::Next
-                    | FlowControl::XbeginXabortXend
-            )
+        self.mark != Mark::NoReturn && goes_on(self.flow)
     }
 
     /// Branch target that exploration follows.
@@ -522,10 +515,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let class = self.image.code_class(va);
         if target != self.start_rva
             && matches!(class, crate::CodeClass::Code)
-            && self
-                .index
-                .start(va)
-                .is_some_and(|start| start.evidence.contains(STRONG_TRANSFER_EVIDENCE))
+            && starts_a_function(self.index, va)
         {
             return Some(UnresolvedReason::TargetFunction);
         }
@@ -2478,6 +2468,14 @@ fn clear_to_empty(flow: &mut Flow, reason: PartialReason) {
     flow.status = FlowStatus::Partial(reason);
 }
 
+/// Whether a function starts at `va` by evidence that makes a direct branch there leave the
+/// routine of the branch.
+pub(crate) fn starts_a_function(index: &CodeIndex<'_>, va: Va) -> bool {
+    index
+        .start(va)
+        .is_some_and(|start| start.evidence.contains(STRONG_TRANSFER_EVIDENCE))
+}
+
 /// Whether an instruction writes memory through the `fs` segment.
 fn writes_fs(instruction: &Instruction) -> bool {
     instruction.operands().iter().any(|operand| {
@@ -2490,6 +2488,19 @@ fn writes_fs(instruction: &Instruction) -> bool {
                     | OpAccess::ReadCondWrite
             )
     })
+}
+
+/// Whether a flow goes on to the next instruction after one of the kind `flow`, unless it is a
+/// call that does not return.
+pub(crate) fn goes_on(flow: FlowControl) -> bool {
+    matches!(
+        flow,
+        FlowControl::ConditionalBranch
+            | FlowControl::Call
+            | FlowControl::IndirectCall
+            | FlowControl::Next
+            | FlowControl::XbeginXabortXend
+    )
 }
 
 fn branch_target(

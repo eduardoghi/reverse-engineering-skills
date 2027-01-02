@@ -1883,6 +1883,9 @@ execution that comes back from that handler. The frames are these:
   recognized frames. In the code of the Microsoft compiler another called routine
   unlinks it.
 
+The value queries refuse a function that calls a routine that returns with its frame linked,
+whatever the flow of the function says of it (Local dataflow).
+
 `FlowOptions::LOCATE` is the profile of the location queries, shared so they
 reuse the same cached flows. It has the default limits and recovers exception
 handlers and jump tables. A function with more sequential finally frames than
@@ -2788,6 +2791,57 @@ of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,
 `StateView::is_fact`).
 
+The value queries also refuse a function that calls a routine that returns with an
+exception frame that it links, since the handler of that frame may come back into the
+function by a path that its flow does not have (`DegradeCause::FrameLinkedByCall`). The
+Microsoft compiler links its frames so, and the RTL of Delphi does at the start of a
+program and of a library. The routine is a local callee of a direct call whose flow has
+frame orphans and that leaves on some way with more links than unlinks
+(`abi/linked_frame.rs`). A write through `fs` may link, unless it stays away from the head
+of the chain, the four bytes at 0, at a fixed address, or it puts back there a link that a
+frame saved. A link is put back as a whole dword, by a `pop` or by a `mov` of a constant or
+of a register. That register has what every way to the write has read from memory, or made
+a constant, and since then it has not been computed nor used as the address of a write, for
+a saved link is no address to write at. ESP and EBP are taken to hold addresses of the
+stack, and what is read at the head of the chain while a frame of the routine may be linked
+is that frame. The address is 0 as it is written or by a base register that holds zero, and
+with any other register it is not known. Each link put back takes out the frame linked
+last. A constant takes one out too, and after one that is written while a frame is linked,
+what is put back may link a frame again. A routine that links more than three frames at a
+time, or whose flow does not know where a finally body goes on, is taken to return linked.
+The call of `ClassCreate` that the frame of a constructor explains does not count. A flow
+that a quota cut, and that may return linked, leaves the answer incomplete with that quota.
+
+The body of a routine that calls such a routine proves nothing either, so who calls it
+takes the default. For those callees, the flow is built only when a reading of the
+instructions of the routine does not show that every way out of it has unlinked the frames
+that it linked. The reading leaves the answer to the flow for a frame of the Delphi opening
+whose handler is not that of a `finally`, a link without that opening inside another frame,
+more than three frames linked at a time, what takes out the frame of an opening without the
+push of its closing, a link put back after a constant, a finally body whose `ret` goes
+where it did not see, a jump through a table and more than 1,024 readings of instructions.
+It takes a frame for one of a `finally` when its handler stub jumps to
+`@System@@HandleFinally` and back to code before it. The reading is made once for each
+routine in a session and is charged to the parent budget, 32 units for each look for that
+routine included, not to the quotas of the session.
+
+The rule does not see the forms below, and in them an answer may be `Proven` and wrong:
+
+- a routine that is imported or called through a register;
+- a link two calls below, or in a routine that the callee jumps to;
+- an address of the stack that is read from memory, which is taken for a saved link, as
+  after `push esp; pop eax`, `push esp; pop dword fs:[0]`, the head stored while a frame is
+  linked and loaded again, or a frame that the caller builds and whose address it passes on
+  the stack, unless the routine first writes the old link through the register that it then
+  links;
+- the same saved link put back twice;
+- writes and reads of the chain through the TEB (`fs:[18h]`);
+- a frame of a form that the flow holds, left linked at the return, as one that is built in
+  the form of a `finally` and returns from inside it;
+- a handler replaced after its frame is linked;
+- a frame that a routine links inside another of its own with a write of the form of that
+  frame's unlinking, as `mov ecx, esp; mov fs:[eax], ecx`.
+
 ### Value queries
 
 `Analysis::values` answers the value of a location before or after an
@@ -2820,10 +2874,11 @@ a value.
   are, which the answer leaves out on purpose to keep its size.
   An answer about a class constructor supposes `constructor-frame` (Local
   dataflow), and no other supposes anything about the program.
-- `Degraded` gives the cause of a weak flow or of a stack conflict, without a
-  value. A constructor is `Degraded` in a session that does not accept what it
-  supposes (`Analysis::supposing`), and so is a point of one that the dataflow
-  does not reach, since that is said without a value to suppose anything of.
+- `Degraded` gives the cause of a weak flow, of a stack conflict or of a routine that
+  returns with a frame linked, without a value. A constructor is `Degraded` in a session
+  that does not accept what it supposes (`Analysis::supposing`), and so is a point of one
+  that the dataflow does not reach, since that is said without a value to suppose anything
+  of.
 - `Incomplete` gives the quota that stopped the flow, the effect of one of its
   calls, the analysis or the query, without a value.
 - `NotAnalyzed` is a start where no flow begins, a point outside the

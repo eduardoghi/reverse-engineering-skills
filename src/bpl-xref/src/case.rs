@@ -1512,6 +1512,9 @@ pub fn degrade_text(cause: DegradeCause) -> String {
             "it links or unlinks an exception frame that it does not hold, as a class constructor does"
                 .to_owned()
         }
+        DegradeCause::FrameLinkedByCall => {
+            "a routine that it calls returns with an exception frame that it links".to_owned()
+        }
         DegradeCause::Traps => "it has a trap, and what runs after it is not known".to_owned(),
         DegradeCause::StackConflict => {
             "two of its paths leave different stack pointers".to_owned()

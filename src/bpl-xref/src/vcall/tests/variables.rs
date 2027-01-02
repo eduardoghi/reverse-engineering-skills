@@ -169,6 +169,26 @@ fn is_without_a_type(seen: &Seen, made: &Shapes) -> bool {
 }
 
 #[test]
+fn a_use_in_a_function_refused_for_a_linked_frame_still_counts() {
+    let (seen, _, made) = Shapes::new().ask(|made| {
+        // mov fs:[0], esp; ret
+        let (linker, _) = made.function(&[Bytes(&[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3])]);
+        let (slot, shape) = (made.slot, made.own[SHAPE]);
+        // the use is read from the code as it is written, not from the flow of this function
+        made.function(&[
+            Call(linker),
+            Address(EAX_CELL, slot),
+            VALUE,
+            Call(shape),
+            RET,
+        ]);
+    });
+    assert_eq!(seen.level, "candidate");
+    assert_eq!(seen.missing, ["variable-type"]);
+    assert_eq!(seen.rows, made.rows(&[SHAPE, SQUARE]));
+}
+
+#[test]
 fn only_a_straight_line_to_the_call_is_a_use() {
     let eax = |slot| Address(EAX_CELL, slot);
     let cases: [(&str, bool, Way<'_>); 19] = [

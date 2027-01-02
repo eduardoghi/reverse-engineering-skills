@@ -55,6 +55,51 @@ pub(super) fn opening(image: &PeView<'_>, rva: u32) -> Option<Opening> {
     })
 }
 
+/// The handler of the frame that the `mov fs:[r], esp` at `link` opens, when the bytes before it
+/// are those of an opening.
+pub(crate) fn opening_handler(image: &PeView<'_>, link: u32) -> Option<u32> {
+    [9, 13].into_iter().find_map(|offset| {
+        let form = opening(image, link.checked_sub(offset)?)?;
+        if form.link_offset != offset {
+            return None;
+        }
+        let handler = image.va_to_rva(Va(u64::from(form.handler_va)))?;
+        Some(handler.0)
+    })
+}
+
+/// Whether the bytes at `stub` jump to `@HandleFinally`, as the handler of a finally frame does.
+pub(crate) fn is_finally_stub(
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    stub: u32,
+) -> bool {
+    image
+        .tail(Rva(stub))
+        .ok()
+        .and_then(|bytes| direct_jump(bytes, stub))
+        .and_then(|target| rtl::identify(image, index, imports, target))
+        .is_some_and(|(routine, _)| routine == Routine::HandleFinally)
+}
+
+/// The body of the finally frame whose handler stub is at `handler`, which jumps to
+/// `@HandleFinally` and then back to the body.
+pub(crate) fn finally_body(
+    image: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    handler: u32,
+) -> Option<u32> {
+    if !matches!(image.tail(Rva(handler)).ok()?.first(), Some(0xe9))
+        || !is_finally_stub(image, index, imports, handler)
+    {
+        return None;
+    }
+    let after = handler.checked_add(5)?;
+    direct_jump(image.tail(Rva(after)).ok()?, after).filter(|&body| body < handler)
+}
+
 /// One recognized frame opening in a round.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct FrameRecord {

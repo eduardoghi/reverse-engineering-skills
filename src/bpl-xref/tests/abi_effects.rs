@@ -1861,10 +1861,9 @@ fn the_preparation_charges_what_it_spends() {
         parent.used().memory_bytes,
         stats.bytes + names_memory + charged
     );
-    assert_eq!(
-        stats.bytes,
-        3 * 2 * size_of::<((u8, u32), CallEffect)>() as u64
-    );
+    // the entries of the targets, whether each of the two local ones links, and the buffers of
+    // the search for a linked frame and of the callees, 16 bytes in `exit`
+    assert_eq!(stats.bytes, 3 * ENTRY + 2 * LINK + 16);
 }
 
 /// The constructor of a record has the name form of the one of a class and removes 4 bytes less
@@ -2027,6 +2026,8 @@ fn temp_memory(bytes: u64) -> CfgLimits {
 const TEMP: Exhaustion = Exhaustion::Cfg(bpl_xref::cfg::CfgResource::TempMemory);
 /// Bytes of one entry of the cache in the parent, as the preparation reserves them.
 const ENTRY: u64 = 2 * size_of::<((u8, u32), CallEffect)>() as u64;
+/// Whether a local target links a frame, which is kept beside its entry.
+const LINK: u64 = 2 * size_of::<(u32, bool)>() as u64;
 
 /// A body refused by the temporary memory refuses its target alone, in either order. The target
 /// keeps the default with the quota as its cause, the other target is prepared as
@@ -2064,13 +2065,16 @@ fn a_body_refused_by_the_temporary_memory_refuses_its_target_alone() {
             assert_eq!(got.effects[small], generous.effects[small], "{bytes}");
             assert_eq!(got.stats.targets, 2);
             assert_eq!(got.stats.flows, 2);
-            assert_eq!(got.stats.bytes, 2 * ENTRY);
+            // the flow that the quota cut gives no answer about a link to keep
+            assert_eq!(got.stats.bytes, 2 * ENTRY + LINK);
             assert_eq!(
                 got.parent_memory,
                 got.stats.bytes + got.session_memory,
                 "{bytes}"
             );
-            assert_eq!(got.session_work, big_work + small_work, "{bytes}");
+            // and one unit for the unresolved reference of the cut flow, looked at for a
+            // finally body whose continuation it lacks
+            assert_eq!(got.session_work, big_work + small_work + 1, "{bytes}");
             assert_eq!(got.redecode_work, big_redecode + small_redecode, "{bytes}");
         }
     }

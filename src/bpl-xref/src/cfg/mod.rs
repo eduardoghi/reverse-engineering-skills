@@ -20,6 +20,9 @@ pub(crate) use build::routine_at;
 pub(crate) use build::{
     RelocationIndex, RunBound, build_flow_accounted, run_bound, run_table, table_form,
 };
+pub(crate) use build::{
+    finally_body, goes_on, is_finally_stub, opening_handler, starts_a_function,
+};
 pub use cache::{CacheStats, FlowCache};
 pub use redecode::{BlockWalk, InstructionAt, RangeWalk, RedecodeKind, Visit};
 
