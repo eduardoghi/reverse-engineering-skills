@@ -292,6 +292,113 @@ fn ends_with(code: &mut Code, opcode: u8, before: &[u8], last: &[u8]) {
     code.place("end").put(&[0x5e, 0x5b, 0xc3]);
 }
 
+/// The call gives back the object of the constructor when it starts with the EAX and the EDX that
+/// the constructor received and no other place has that EAX. The frame is found without that too.
+#[test]
+fn self_is_known_past_the_call_when_nothing_touched_it_before() {
+    let kept = |write: &dyn Fn(&mut Code)| {
+        let code = assembled(write);
+        with_flow(&code.image(true), code.at("start"), |indexed, flow| {
+            indexed.search(flow).unwrap().keeps_self
+        })
+    };
+    for write in [compiled as Program, with_locals, with_a_finally] {
+        assert!(kept(&write));
+    }
+    let after = |before: &'static [u8]| {
+        kept(&move |code| {
+            starts_with(code, before);
+            ends_with(code, JE, &[], &END);
+        })
+    };
+    for (what, before) in [
+        ("xor ecx, ecx", &[0x33, 0xc9][..]),
+        ("mov esi, edx", &[0x8b, 0xf2]),
+        ("mov cl, dl; jmp next", &[0x8a, 0xca, JMP, 0]),
+    ] {
+        assert!(after(before), "{what}");
+    }
+    for (what, before) in [
+        ("mov esi, eax", &[0x8b, 0xf0][..]),
+        ("mov esi, eax; xor ecx, ecx", &[0x8b, 0xf0, 0x33, 0xc9]),
+        ("mov esi, eax; jmp next", &[0x8b, 0xf0, JMP, 0]),
+        ("push eax; pop ecx", &[0x50, 0x59]),
+        ("mov cl, ah", &[0x8a, 0xcc]),
+        ("mov eax, 5", &[0xb8, 5, 0, 0, 0]),
+        ("mov dl, 1", &[0xb2, 1]),
+        ("mov dh, 1", &[0xb6, 1]),
+        ("cmovne esi, eax", &[0x0f, 0x45, 0xf0]),
+        ("cmovne eax, ecx", &[0x0f, 0x45, 0xc1]),
+        ("cmovne edx, ecx", &[0x0f, 0x45, 0xd1]),
+        ("cli, whose changes are not listed", &[0xfa]),
+    ] {
+        assert!(!after(before), "{what}");
+    }
+}
+
+/// Another way out of the code before the test may get past the call with the class in EAX and any
+/// flag in DL. The frame is still found, and nothing is said of `Self` even when that way only
+/// leaves the function.
+#[test]
+fn self_is_not_known_when_a_way_around_the_test_leaves_from_before_it() {
+    let kept = |way: Program, exported: Option<&str>| {
+        let code = assembled(|code| {
+            // push ebx; push esi, and mov esi, eax in join, after mov bl, dl
+            code.place("start").put(&[0x53, 0x56]);
+            way(code);
+            opening(code);
+            code.put(&[0x8a, 0xda]).place("join").put(&[0x8b, 0xf0]);
+            closing(code);
+            // pop esi; pop ebx; ret, and xor ebx, ebx; jmp join in alone
+            code.place("out").put(&[0x5e, 0x5b, 0xc3]);
+            code.place("alone").put(&[0x33, 0xdb]).short(JMP, "join");
+            code.place("table")
+                .address(&[], "test")
+                .address(&[], "body");
+        });
+        let mut pe = code.image(true);
+        if let Some(place) = exported {
+            pe.export("@Unit1@Join$qqrv", code.at(place));
+        }
+        with_flow(&pe, code.at("start"), |indexed, flow| {
+            let orphan = FlowEvidence::Degraded(DegradeCause::FrameOrphans);
+            assert_eq!(dataflow::flow_evidence(flow), orphan);
+            indexed.search(flow).unwrap().keeps_self
+        })
+    };
+    // test ecx, ecx
+    const TEST_ECX: [u8; 2] = [0x85, 0xc9];
+    let ways: &[(&str, Program)] = &[
+        ("to the middle of the body, with zero in BL", |code| {
+            code.put(&TEST_ECX).short(JE, "alone");
+        }),
+        ("to the body", |code| {
+            code.put(&TEST_ECX).short(JE, "body");
+        }),
+        ("to a return", |code| {
+            code.put(&TEST_ECX).short(JE, "out");
+        }),
+        ("by another test of DL", |code| {
+            code.put(&[0x84, 0xd2]).short(JNE, "body");
+        }),
+        ("by jecxz", |code| {
+            code.short(0xe3, "body");
+        }),
+        ("by a table", |code| {
+            // and ecx, 1; jmp [ecx*4+table]
+            code.put(&[0x83, 0xe1, 1])
+                .address(&[0xff, 0x24, 0x8d], "table");
+        }),
+    ];
+    for &(what, way) in ways {
+        assert!(!kept(way, None), "{what}");
+    }
+    // The flow takes a branch to an exported place for one to another function, without an edge.
+    let (_, alone) = ways[0];
+    assert!(!kept(alone, Some("alone")));
+    assert!(kept(|_| {}, None) && kept(|_| {}, Some("alone")));
+}
+
 /// Each program lacks one condition of the search and has the others, so the search needs every
 /// one of them.
 #[test]

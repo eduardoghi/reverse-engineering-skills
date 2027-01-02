@@ -732,8 +732,10 @@ The layout of an image is the one that more of its classes fit. When as many fit
 image without classes, a name says only what it says in the later layout, and the body adds nothing.
 
 All of it supposes `declared-types`. The routine is what its name or its record says, and each value
-is of the declared class, which a cast or a routine in assembly can break. The names of Delphi 2005
-to 2007 do not tell a static method of a class from an instance one, and the supposition covers it.
+is of the declared class, which a cast or a routine in assembly can break. The flag that the
+constructor of a class receives in DL says whether EAX has a class or an object. The names of Delphi
+2005 to 2007 do not tell a static method of a class from an instance one, and the supposition covers
+it.
 A routine of a module that was not given is of a class only when some image imports the VMT of that
 class. Otherwise it can be of a record, and the answer is a candidate that lacks `instance-method`,
 even when the name tells the kind.
@@ -779,6 +781,7 @@ at the function:
 | a load at the offset of a published field | `nil` or an object of the class of the field, supposing `published-field` |
 | a constructor called with a class reference in EAX and 1 to 0x7F in DL | an object of that class, exact when the reference is |
 | the same with 0 in DL | what EAX had |
+| in a class constructor, its call of `@ClassCreate` | an object of the class of the constructor or of one below it, supposing `plain-new-instance` |
 | the cast of `as` | an object of the class in EDX, or `nil` |
 | a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
 
@@ -838,9 +841,16 @@ a call only because it defines EAX, nor from the field that some other code writ
 - An exact class has no field past the size of its objects, and two published fields with different
   classes at one offset contradict each other. Both are conflicts, and none is chosen.
 - Inside a class constructor every type supposes `constructor-frame` besides its own suppositions
-  (Local dataflow), and so does each side of a conflict. The object that the constructor makes has no
-  type, since one of the two ways to it is the result of `@ClassCreate`, a call that these rules say
-  nothing of.
+  (Local dataflow), and so does each side of a conflict.
+- What a class constructor receives in EAX is a class or an object, and past its call of
+  `@ClassCreate` it is an object on every way. The call creates the object when DL is above zero and
+  gives back the one that it received when DL is below, and with zero the constructor jumps over it.
+  The object is never of exactly one class, since the constructor also runs for the classes below
+  its own. It has no type when the code before the test of DL has another way out, reads the EAX
+  that the constructor received or writes EAX or EDX, nor when no name or record says that the
+  function is the constructor of a class. Who reads for something else can leave it without one too
+  (`ObjectReader::with_created`), and `Objects::has_created` says of a definition whether what it
+  leaves can come from it.
 - The reader does not look for callers. `Objects::undeclared` gives the registers for which only they
   can say the type of an answer, and `Objects::handed` splits a value in what the function received
   undeclared, unchanged, and the rest. `vcall` asks them.
@@ -2674,8 +2684,8 @@ interface of the files, so such a call has candidates and no target.
   every one that has the slot.
 - The class of an object is shown with where it comes from, a line for each place. That is the
   name or the RTTI of the function for what it receives, or the branches to it, a published field, a
-  constructor, the cast of `as` or the reference of a class. After four places it says that there
-  are others.
+  constructor, the call of `@ClassCreate` in a constructor, the cast of `as` or the reference of a
+  class. After four places it says that there are others.
 - A parameter that the name of the function says to be an interface, given by value or as `const`,
   gives the interface, under `declared-types`. The targets are what the classes of the files have in
   the tables of that interface and of the ones that descend from it. `open` always has
@@ -2707,9 +2717,9 @@ interface of the files, so such a call has candidates and no target.
   another one says when there are others.
 - What the class of the object rests on is part of the answer. With `--without` of any of it, the
   whole class goes away. The answer is then the one with every class, and `missing` has what was
-  refused. When the class would come from the callers or from a variable, or the interface from the
-  name of the function, `missing` has `object-type` or `class-value` instead, as if they had not
-  been read.
+  refused. When the class would come from the callers, from a variable or from a place of the frame
+  that the dataflow lost, or the interface from the name of the function, `missing` has
+  `object-type` or `class-value` instead, as if they had not been read.
 - The class of a VMT is also known when every instruction that gives the register its value is a
   `mov` of the address of a VMT that the image relocates, or of any in an image whose headers say
   that it has no relocations and that has no table. A table of relocations with a repeated entry,
@@ -2804,10 +2814,16 @@ interface of the files, so such a call has candidates and no target.
   it was read, and the exit status is 2. `--without known-addresses` and `--without indexed-owners`
   leave the callers out, `--without declared-types` leaves out the calls that use a variable, and
   `--without private-locals` leaves the lost places out.
-- The interface that the name of a function gives is looked for last, after the second examination
-  below too. Reading the types of the files can take most of a quota, and a quota that ends there
-  also leaves the answers as they are, with the same line and the exit status 2. `--without
-  declared-types` leaves the interfaces out.
+- The interface that the name of a function gives is looked for after all of that, and after the
+  second examination below too. Reading the types of the files can take most of a quota, and a quota
+  that ends there also leaves the answers as they are, with the same line and the exit status 2.
+  `--without declared-types` leaves the interfaces out.
+- The object of a class constructor is looked for last, after the interfaces, when the first reading
+  of the constructor does not get to it. That is when the constructor keeps it in a place that the
+  dataflow lost or passes it to a function that declares nothing, and when the object of the call
+  can also be something else that none of the readings above knew. A quota that ends there does the
+  same, so this takes nothing from any other answer. `--without declared-types` and `--without
+  plain-new-instance` leave it out.
 - An object that the caller keeps in a field of a record of its own stack, or in a variable there,
   and whose address it passes is not followed. The call then has every class with the slot, and
   `missing` says that the type of the object is not known.
@@ -3321,7 +3337,10 @@ list (`values::Trace`) with the registers asked and every definition that their 
 Each definition has what its instruction did (`dataflow::Origin`), such as a load with the
 definitions of its base, a constant or a call with those of EAX and EDX. The reader says by its
 target which calls matter, so the arguments of the others are not followed and the engine knows no
-name. The list is closed, a definition in it once whatever the paths to it, and one that is not
+name. It is not asked about the call that links the frame of a class constructor (Local dataflow),
+whose result is the object of the constructor (`Origin::Created`) as long as nothing before it reads
+the EAX that the constructor received or writes EAX or EDX, and only a zero in DL goes around it.
+The list is closed, a definition in it once whatever the paths to it, and one that is not
 followed says why. A load from a place of the frame that the dataflow lost ends the list there,
 unless the reader accepts what the pass over the frame rests on (`TraceReader::past`). Then the list
 goes on through the registers that were stored there (`Origin::Stored`). A session runs that pass at

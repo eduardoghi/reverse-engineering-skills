@@ -170,7 +170,8 @@ pub(in crate::vcall) fn ask<'t, 'w: 't, 's, 'a>(
         for (at, owner) in owners.iter().enumerate() {
             let site = tracer.trace.sites[at].0;
             let cause = owner.refusal.unwrap_or(cause);
-            tracer.trace.sites[at].1 = tracer.unasked(analysis, site, cause, true);
+            let answer = tracer.unasked(analysis, site, cause, true);
+            tracer.trace.put(at, answer);
         }
     }
     let mut trace = tracer.trace;

@@ -200,6 +200,11 @@ pub enum Unknown {
     /// No value gets there, as when all that could was `nil` and an
     /// instruction before read through it.
     NoValue,
+    /// The value can be the object of the constructor that the routine is, and
+    /// nobody asked of what class that one is
+    /// ([`super::ObjectReader::with_created`]). It comes last, so who did not
+    /// ask is told that before anything else.
+    Created,
 }
 
 /// How far a type may be trusted.

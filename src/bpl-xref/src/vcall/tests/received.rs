@@ -659,6 +659,7 @@ pub(super) fn each_of(
     let mut budget = Budget::new(limits);
     let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
     let then = |report: VcallReport, solved: &Solved<'_, '_>, places: &[usize]| {
+        assert_noted(solved);
         let each = places.iter().map(|&at| {
             let mut out = Vec::new();
             write::write(&mut out, solved, &[at], options.json).unwrap();

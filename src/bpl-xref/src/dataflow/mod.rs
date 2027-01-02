@@ -255,6 +255,9 @@ pub struct DataflowMetrics {
 pub struct Solution {
     key: FlowKey,
     exact: bool,
+    /// Whether the call that links the frame of a class constructor gives it its
+    /// object, as [`Origin::Created`] says.
+    makes_self: bool,
     program: ProgramSet,
     states: Vec<State>,
     summaries: Vec<CallSummary>,
@@ -1163,6 +1166,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     let solution = Solution {
         key: flow.key,
         exact: cause.is_none(),
+        makes_self: frame.is_some_and(|frame| frame.keeps_self),
         program: frame.map_or(ProgramSet::EMPTY, |_| {
             ProgramSet::of(Supposition::ConstructorFrame)
         }),

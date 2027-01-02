@@ -61,7 +61,7 @@ pub struct Traced<'t> {
 /// Receives the lists, one function at a time.
 pub trait TraceReader {
     /// Whether a list follows what the call to `target` receives. Each call that a list needs
-    /// asks once.
+    /// asks once, except the one of an [`Origin::Created`].
     fn wants(&mut self, target: Target, budget: &mut Budget) -> Result<bool>;
 
     /// The hypotheses and the suppositions under which the lists go on through the places of the

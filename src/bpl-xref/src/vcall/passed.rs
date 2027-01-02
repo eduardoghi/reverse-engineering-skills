@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use super::flows::Open;
 use crate::abi::Target;
 use crate::analysis::{Analysis, AnalysisError};
 use crate::callers::{CLOSED, Caller, CallerState, EdgeKind, Param};
@@ -43,8 +44,9 @@ const SEVERAL: &str = ", and the files given have more than one type of that uni
 
 const UNDECLARED: TypeAnswer = TypeAnswer::unknown(Unknown::NoSignature);
 
-/// Of a value that only the last pass can say.
-const LATER: TypeEvidence = TypeEvidence::Unknown(Unknown::Interface);
+/// The evidence of what only a pass of its own reads ([`LAST`](super::trace::second::LAST)).
+const INTERFACE: TypeEvidence = TypeEvidence::Unknown(Unknown::Interface);
+const CREATED: TypeEvidence = TypeEvidence::Unknown(Unknown::Created);
 
 /// What one function receives in one register.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -278,7 +280,7 @@ pub(super) fn read(
     for pair in search.pairs.iter().filter(|pair| pair.asked) {
         let Pair { found, stopped, .. } = *pair;
         let answer = match (found.hint(), stopped) {
-            (None, _) if found.evidence() == LATER => found,
+            (None, _) if matches!(found.evidence(), INTERFACE | CREATED) => found,
             (None, _) => UNDECLARED,
             (Some(_), Some(cause)) => TypeAnswer::incomplete(cause),
             // It has no callers, or they only call one another.
@@ -350,7 +352,7 @@ impl TraceReader for PassReader<'_, '_, '_, '_> {
                     let through = objects.through(trace, from, asked, answer, budget)?;
                     Passes::Type(*answer, through)
                 }
-                (LATER, Ok(_)) => Passes::Type(*answer, None),
+                (INTERFACE | CREATED, Ok(_)) => Passes::Type(*answer, None),
                 (_, Ok(asked)) => match objects.handed(trace, asked, budget)? {
                     Some(handed) => {
                         let found = &handed.found;
@@ -411,8 +413,8 @@ pub(super) enum Said {
     Type,
     /// The callers leave it without one.
     Nothing,
-    /// One of them received an interface that nobody asked about.
-    Later,
+    /// One of them passes this, which has a pass of its own.
+    Later(Open),
     /// The quota that ended what it needs.
     Stopped(Exhaustion),
 }
@@ -434,7 +436,9 @@ pub(super) fn say(
             (Said::Stopped(cause), _) | (_, TypeEvidence::Incomplete(cause)) => {
                 Said::Stopped(cause)
             }
-            (Said::Later, _) | (_, LATER) => Said::Later,
+            (_, CREATED) => Said::Later(Open::Created),
+            (Said::Later(open), _) => Said::Later(open),
+            (_, INTERFACE) => Said::Later(Open::Interface),
             _ => Said::Type,
         };
     }
@@ -467,8 +471,8 @@ pub(super) enum Needs {
     /// The interface that the function says to receive, which the files do not
     /// give for this reason.
     Interface(&'static str),
-    /// The type info of an interface, which only the last pass reads.
-    Later,
+    /// This, which has a pass of its own.
+    Later(Open),
     /// A quota left it unread.
     Stopped(Exhaustion),
 }
@@ -521,7 +525,8 @@ impl TraceReader for NeedReader<'_, '_, '_, '_> {
                 .push(match (objects.get(at).evidence(), divided) {
                     (TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. }, _) => Needs::Nothing,
                     (TypeEvidence::Incomplete(cause), _) => Needs::Stopped(cause),
-                    (LATER, _) => Needs::Later,
+                    (INTERFACE, _) => Needs::Later(Open::Interface),
+                    (CREATED, _) => Needs::Later(Open::Created),
                     (TypeEvidence::Unknown(Unknown::InterfaceNotGiven), _) => {
                         Needs::Interface(NOT_GIVEN)
                     }

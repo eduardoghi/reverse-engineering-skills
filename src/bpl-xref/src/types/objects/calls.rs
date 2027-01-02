@@ -1,10 +1,10 @@
 //! What the calls that give back an object give.
 
 use super::kept::Routine;
-use super::{Alt, Known, ObjectReader, Step, Target, Unknown, place};
+use super::{Alt, Basis, JOIN_WORK, Known, ObjectReader, Step, Target, Unknown, place};
 use crate::classes::ClassId;
 use crate::dataflow::Part;
-use crate::dataflow::{Arguments, Origin, Reaching};
+use crate::dataflow::{Arguments, EAX, Origin, Reaching};
 use crate::images::{CellTarget, ImageVa};
 use crate::program::{ProgramSet, Supposition};
 use crate::symbols::ImportTarget;
@@ -81,6 +81,44 @@ impl ObjectReader<'_, '_, '_> {
             }
         };
         Ok(role.under(program))
+    }
+
+    /// What `ClassCreate` gives back to the function at `va`. A constructor gets a new object of
+    /// the class that it received, or the object that it received. It also runs for the classes
+    /// below its own, so the object is never of exactly one class.
+    pub(super) fn created(&mut self, image: usize, va: Va, budget: &mut Budget) -> Result<Step> {
+        let mut step = Step::new();
+        let view = self.classes().set().images()[image].view();
+        let own = view.va_to_rva(va).map(|at| Target::Local(at.0));
+        let role = own.map_or(Ok(Role::Other), |own| self.role(image, own, budget))?;
+        let Role::Constructor(program) = role else {
+            step.stop(Unknown::NoResult);
+            return Ok(step);
+        };
+        let given = self.entry(ImageVa { image, va }, EAX, budget)?;
+        let Some((found, _)) = given.hint() else {
+            step.add(given);
+            return Ok(step);
+        };
+        budget.work(JOIN_WORK * found.alts().len() as u64)?;
+        let mut made = Step::new();
+        for alt in found.alts() {
+            match *alt {
+                Alt::Meta { class, .. } => {
+                    let exact = false;
+                    let supposed = self.new_instance(class, exact, budget)?;
+                    made.proven(Type::of(Alt::Instance { class, exact }), supposed);
+                }
+                Alt::Instance { .. } => made.proven(Type::of(*alt), ProgramSet::EMPTY),
+                _ => made.stop(Unknown::NotAnObject),
+            }
+        }
+        if found.nil() {
+            made.proven(Type::NIL, ProgramSet::EMPTY);
+        }
+        made.found = made.found.under(Basis::on(program));
+        step.through(&given, made);
+        Ok(step)
     }
 
     pub(super) fn call(

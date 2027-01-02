@@ -32,6 +32,12 @@
 //! With its orphan explained, the constructor is as sure as a function whose flow has none, and no
 //! more, since a flow does not see every frame ([`crate::cfg::Flow::exhaustive`]).
 //!
+//! The call also gives the constructor its object. With a flag in DL above zero `ClassCreate`
+//! creates one of the class in EAX, and below zero it gives back the EAX that it received, which is
+//! the object already. With zero nothing calls it and EAX has the object too. So `Self` is a class
+//! or an object before the call and an object past it, as long as nothing but that zero goes around
+//! the call ([`ConstructorFrame::keeps_self`]).
+//!
 //! The search reads the finished flow and changes nothing in it. Each step is charged to the
 //! dataflow work of the session before it runs, with at most a few units per block, edge, call,
 //! exception frame and byte of the flow. Only the blocks before the test and after the closing are
@@ -93,6 +99,11 @@ const IDENTITY_WORK: u64 = 512;
 pub(crate) struct ConstructorFrame {
     flow: FlowKey,
     call: usize,
+    /// Whether each instruction before the test of DL only goes on to it, and none reads the EAX
+    /// that the constructor received or writes it or EDX. What the call gives back is then the
+    /// object of the constructor. No other place has a copy of that EAX, and only a zero in DL goes
+    /// around the call. So past the call a value that is that EAX is the object too.
+    pub(crate) keeps_self: bool,
 }
 
 impl ConstructorFrame {
@@ -121,11 +132,13 @@ pub(crate) fn constructor_frame(
         imports,
         flow,
         section: search_work(image.sections().len()),
+        keeps_self: false,
     };
     let found = search.run()?;
     Ok(found.map(|call| ConstructorFrame {
         flow: flow.key,
         call,
+        keeps_self: search.keeps_self,
     }))
 }
 
@@ -139,6 +152,8 @@ struct Search<'s, 'p> {
     flow: &'s Flow,
     /// Work of finding the bytes of an address.
     section: u64,
+    /// [`ConstructorFrame::keeps_self`], which [`Search::lead`] finds.
+    keeps_self: bool,
 }
 
 impl<'s> Search<'s, '_> {
@@ -245,7 +260,8 @@ impl<'s> Search<'s, '_> {
     }
 
     /// Whether the blocks up to `link` follow each other and each is entered from the one before
-    /// alone, or from itself, and `unlink` is entered only past a `je` that goes to its end.
+    /// alone, or from itself, and `unlink` is entered only past a `je` that goes to its end. One of
+    /// the first blocks may still lead elsewhere, which [`goes_on`] tells.
     fn ways_in(&mut self, link: usize, unlink: usize) -> Result<bool, CfgError> {
         let flow = self.flow;
         let (blocks, starts) = (&flow.blocks, flow.block_starts());
@@ -310,16 +326,26 @@ impl<'s> Search<'s, '_> {
     }
 
     /// Whether the code from the entry to the test neither calls nor names the chain of frames, and
-    /// the test is an instruction of the flow.
+    /// the test is an instruction of the flow. The same instructions say whether the call gives the
+    /// constructor its object.
     fn lead(&mut self, link: usize) -> Result<bool, CfgError> {
         let blocks = &self.flow.blocks;
-        let test = self.image.image_base().0 + u64::from(blocks[link].start_rva - TEST);
-        let mut tested = false;
+        let base = self.image.image_base().0;
+        let test = base + u64::from(blocks[link].start_rva - TEST);
+        let (mut tested, mut kept) = (false, true);
         for block in &blocks[..link] {
-            if !self.quiet(block, |instruction| tested |= instruction.address.0 == test)? {
+            let start = base + u64::from(block.start_rva);
+            let quiet = self.quiet(block, |instruction| {
+                let at = instruction.address.0;
+                tested |= at == test;
+                // Past the test there is only its `je`.
+                kept &= leaves_alone(instruction) && (at > test || goes_on(instruction, start));
+            })?;
+            if !quiet {
                 return Ok(false);
             }
         }
+        self.keeps_self = kept;
         Ok(tested)
     }
 
@@ -376,6 +402,32 @@ fn follows(block: &BasicBlock, next: &BasicBlock) -> bool {
 fn calls(instruction: &Instruction) -> bool {
     use FlowControl::{Call, IndirectCall};
     matches!(instruction.flow, Call | IndirectCall)
+}
+
+/// Whether the instruction neither reads nor writes EAX and does not write EDX.
+fn leaves_alone(instruction: &Instruction) -> bool {
+    // These have the conditional accesses too.
+    let (read, written) = (instruction.access.read_gpr, instruction.access.write_gpr);
+    instruction.lists_its_changes()
+        && !read.contains(Register::EAX)
+        && !written.contains(Register::EAX)
+        && !written.contains(Register::EDX)
+}
+
+/// Whether the instruction leads only to the next one, or back to `start`, where its block starts,
+/// as in the loop that clears the locals. The edges of the flow would not say it, since a branch to
+/// where another function starts has none, even inside this one.
+fn goes_on(instruction: &Instruction, start: u64) -> bool {
+    use FlowControl::{ConditionalBranch, Next, UnconditionalBranch};
+    let next = instruction.address.0 + u64::from(instruction.len);
+    let to = instruction.operands().first().map(|operand| operand.kind);
+    match (instruction.flow, to) {
+        (Next, _) => true,
+        (ConditionalBranch | UnconditionalBranch, Some(OperandKind::NearBranch { target, .. })) => {
+            [start, next].contains(&target.into())
+        }
+        _ => false,
+    }
 }
 
 /// Whether the instruction reads or writes through `fs`, where the chain of frames starts.
