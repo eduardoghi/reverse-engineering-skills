@@ -7,11 +7,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::archive::{Archive, Entry, MAX_SCRIPT};
-use crate::common::{escape_os, is_device, write_file};
+use crate::common::{escape_os, is_device};
 use crate::error::{Failure, Result, not_written};
 use crate::interrupt::{self, Hold};
 use crate::output::Output;
 use crate::proof::{self, Proof, Stream, Tried};
+use crate::publish::Folder;
 use crate::scramble::{self, Table};
 use crate::source::Source;
 use crate::text::escape;
@@ -67,6 +68,7 @@ pub fn extract(
     // Without a handler, an interruption would leave a file cut in the middle.
     interrupt::listen(&INTERRUPTED);
     fs::create_dir_all(folder).map_err(not_written(folder))?;
+    let written = Folder::open(folder).map_err(not_written(folder))?;
     let (mut taken, mut tried) = (HashMap::new(), Tried::default());
     let (mut kept, mut moved) = (Vec::new(), Vec::new());
     let (mut renamed, mut decoded) = (0, 0);
@@ -108,11 +110,16 @@ pub fn extract(
         let suffix = mark.map_or("", |(suffix, _)| suffix);
         let name = unique_name(&(safe_name(&entry.name) + suffix), &mut taken);
         let is_renamed = name.strip_suffix(suffix) != Some(&entry.name);
-        write(source, input, entry, &content, &folder.join(&name), &held)?;
+        let target = Target {
+            folder: &written,
+            path: folder,
+            input,
+        };
+        write(source, &target, &name, entry, &content)?;
         let guess = guess
             .map(|guess| {
                 let name = unique_name(&(safe_name(&entry.name) + UNCONFIRMED), &mut taken);
-                write(source, input, entry, &guess, &folder.join(&name), &held).map(|()| name)
+                write(source, &target, &name, entry, &guess).map(|()| name)
             })
             .transpose()?;
         renamed += u64::from(is_renamed);
@@ -126,6 +133,9 @@ pub fn extract(
     if held.release() {
         return Err(Failure::Interrupted);
     }
+    written.check_place(folder).map_err(not_written(folder))?;
+    // What follows can wait for a reader, and DIR doesn't have to stay held for that.
+    drop(written);
     let folder = escape_os(folder.as_os_str());
     let (count, stored) = (entries.len(), kept.len() as u64);
     out.line(&format!("{count} files written to {folder}"))?;
@@ -151,30 +161,30 @@ pub fn extract(
     Ok(Extracted { stored, renamed })
 }
 
+/// Where the entries go.
+struct Target<'a> {
+    folder: &'a Folder,
+    /// DIR as it was asked for, which the messages name.
+    path: &'a Path,
+    input: &'a Path,
+}
+
 fn write(
     source: &mut Source,
-    input: &Path,
+    target: &Target,
+    name: &str,
     entry: &Entry,
     content: &Content,
-    path: &Path,
-    held: &Hold,
 ) -> Result<()> {
-    let failed = not_written(path);
-    // A pipe or a device that was already there isn't a file that would be left cut, and opening it
-    // or writing to it can wait forever.
-    let is_special = fs::metadata(path).is_ok_and(|info| !info.is_file());
-    if is_special && held.release() {
-        return Err(Failure::Interrupted);
-    }
-    write_file(path, input, failed, |mut file| match content {
-        Content::Script(data) => file.write_all(data).map_err(failed),
-        Content::Stored => copy(source, entry, None, file, failed),
-        Content::Decoded(table) => copy(source, entry, Some(table), file, failed),
-    })?;
-    if is_special {
-        held.again();
-    }
-    Ok(())
+    let path = target.path.join(name);
+    let failed = not_written(&path);
+    target
+        .folder
+        .publish(name, target.input, failed, |mut file| match content {
+            Content::Script(data) => file.write_all(data).map_err(failed),
+            Content::Stored => copy(source, entry, None, file, failed),
+            Content::Decoded(table) => copy(source, entry, Some(table), file, failed),
+        })
 }
 
 enum Decoded {
@@ -297,7 +307,7 @@ fn copy(
     source: &mut Source,
     entry: &Entry,
     table: Option<&Table>,
-    mut file: File,
+    mut file: &File,
     failed: impl Fn(io::Error) -> Failure,
 ) -> Result<()> {
     let end = entry.offset + entry.size;

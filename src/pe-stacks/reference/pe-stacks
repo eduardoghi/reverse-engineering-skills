@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Call stacks of 32-bit Windows code from a perf recording of a Wine process.
+
+  perf record --call-graph=dwarf,8192 --user-callchains -F 299 -p PID -o perf.data -- sleep 60
+  pe-stacks perf.data PID                     functions and the innermost frames of each sample
+  pe-stacks --maps maps.txt perf.data         same, with /proc/PID/maps saved while it ran
+
+Under the new wow64 mode of Wine a 32-bit program runs inside a 64-bit
+process. perf unwinds its frames as 64-bit ones, so --call-graph=fp gives
+garbage and the PE images show up as [JIT] or as DLLs without symbols. The
+dwarf mode still copies the raw user stack of every sample. This tool reads
+that copy, takes every 32-bit word that points into an executable section of
+a PE image right after the bytes of a call instruction, and lists it as a
+candidate for a return address. The words closer to the stack pointer are the
+deeper frames. The sampled instruction pointer, when it is in a PE image, is the
+innermost frame, the function that was running, and the only one that is known.
+
+A stack scan finds stale return addresses too, left by calls that already
+returned, and words after call bytes that are part of another instruction, since
+nothing tells where the instructions before them start. They repeat less than the
+real chain, so read the counts, not a single sample. Names come from the export table, so a nested or private
+function shows as the export before it plus an offset.
+
+The exit status is 0 with a report, 1 without one, when perf failed or when no
+path can start at the image of --module, because no image of that name has code
+that was read, and 2 for a wrong command line. The images
+of the maps that can't be read, because the file is gone or isn't a PE image,
+are left out with a line on stderr that counts them and names one, an .exe
+before any other, and the report says how many samples ran outside the images
+read. There is no report when none of the images can be read, or when no sample
+of 32-bit code is in the time asked for.
+"""
+import argparse
+import bisect
+import collections
+import os
+import re
+import struct
+import subprocess
+import sys
+
+try:
+    import pefile
+except ImportError:
+    sys.exit("pe-stacks: needs the pefile module (pacman -S python-pefile or pip install pefile)")
+
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
+PE_SUFFIXES = (".dll", ".exe", ".bpl", ".ocx", ".drv")
+
+
+class Image:
+    def __init__(self, path, base):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.base = base
+        # Delphi packages export tens of thousands of names, past the pefile default of 8192.
+        self.pe = pefile.PE(path, fast_load=True, max_symbol_exports=1 << 20)
+        self.pe.parse_data_directories([pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]])
+        # Without a virtual size, the loader takes the size of the data.
+        self.code = [(base + s.VirtualAddress, base + s.VirtualAddress + (s.Misc_VirtualSize or s.SizeOfRawData))
+                     for s in self.pe.sections if s.Characteristics & IMAGE_SCN_MEM_EXECUTE]
+        exports = getattr(self.pe, "DIRECTORY_ENTRY_EXPORT", None)
+        named = {}
+        for e in (exports.symbols if exports else []):
+            if e.address and (e.name or base + e.address not in named):
+                named[base + e.address] = (e.name or b"#%d" % e.ordinal).decode("latin1")
+        self.exports = sorted(named.items())
+        self.addrs = [a for a, _ in self.exports]
+
+    def in_code(self, addr):
+        return any(lo <= addr < hi for lo, hi in self.code)
+
+    def follows_call(self, addr):
+        """Whether a call instruction ends right at addr: call rel32 (E8) to code of this image, or
+        call r/m32 (FF /2) whose ModRM, SIB and displacement end there."""
+        try:
+            before = self.pe.get_data(addr - self.base - 7, 7)
+        except Exception:
+            return False
+        if len(before) < 7:
+            return False
+        if before[2] == 0xE8 and self.in_code((addr + struct.unpack_from("<i", before, 3)[0]) & 0xFFFFFFFF):
+            return True
+        for length in (2, 3, 4, 6, 7):
+            if before[7 - length] == 0xFF and call_length(before[8 - length:]) == length:
+                return True
+        return False
+
+    def symbol(self, addr):
+        i = bisect.bisect_right(self.addrs, addr) - 1
+        if i < 0:
+            return "%s+%x" % (self.name, addr - self.base)
+        return "%s+%x" % (self.exports[i][1], addr - self.exports[i][0])
+
+
+def printable(text):
+    """text with what isn't printable escaped, for a message."""
+    short = {"\t": "\\t", "\n": "\\n", "\r": "\\r"}
+    return "".join(c if c.isprintable() else short.get(c) or ("\\u%04x" if ord(c) < 0x10000 else "\\U%08x") % ord(c)
+                   for c in text)
+
+
+def call_length(rest):
+    """Length of call r/m32 (FF /2) from its ModRM byte on, or None when the ModRM isn't /2."""
+    modrm = rest[0]
+    mod, reg, rm = modrm >> 6, (modrm >> 3) & 7, modrm & 7
+    if reg != 2:
+        return None
+    if mod == 3:
+        return 2
+    sib = rm == 4
+    base_disp32 = sib and mod == 0 and len(rest) > 1 and rest[1] & 7 == 5
+    disp = {0: 4 if rm == 5 or base_disp32 else 0, 1: 1, 2: 4}[mod]
+    return 2 + sib + disp
+
+
+def load_images(maps_lines, unread=None):
+    """The code of each image, at the base of its lines. A program can also map a file as data, so of a
+    file with many lines only the ones whose first code section is in executable memory are images. That
+    is all memory in a program that isn't marked as compatible with NX. There, the line of the data holds
+    the whole file, and the one of an image stops where its memory differs from the file.
+
+    A file that can't be read as a PE image is left out. A line on stderr counts them, and their paths go
+    to the unread list when one is given."""
+    bases, executable, images, missing = {}, [], [], []
+    for line in maps_lines:
+        parts = line.split(None, 5)
+        # A saved copy can have other lines, such as a comment.
+        if len(parts) < 5 or not re.fullmatch("[0-9a-fA-F]+-[0-9a-fA-F]+", parts[0]):
+            continue
+        lo, hi = (int(address, 16) for address in parts[0].split("-"))
+        if "x" in parts[1]:
+            executable.append((lo, hi))
+        # The maps mark a file that was deleted or replaced since it was mapped. Only an image below 4 GB
+        # can hold 32-bit code.
+        if (len(parts) == 6 and int(parts[2], 16) == 0 and lo <= 0xFFFFFFFF
+                and parts[5].strip().removesuffix(" (deleted)").lower().endswith(PE_SUFFIXES)):
+            bases.setdefault(parts[5].strip(), {})[lo] = hi - lo
+    for path, places in bases.items():
+        try:
+            mapped = [Image(path, base) for base in places]
+        except (OSError, pefile.PEFormatError):
+            missing.append(path)
+            continue
+        mapped = [img for img in mapped if img.code and any(lo <= img.code[0][0] < hi for lo, hi in executable)
+                  ] or mapped[:1]
+        size = os.path.getsize(path)
+        images += [img for img in mapped if places[img.base] < size] or mapped
+    if missing:
+        # The file of a program says more than the ones of its libraries.
+        named = next((path for path in missing if path.removesuffix(" (deleted)").lower().endswith(".exe")),
+                     missing[0])
+        print("pe-stacks: couldn't read %d of the %d images in the maps, so their frames are missing, among them %s"
+              % (len(missing), len(bases), printable(named)), file=sys.stderr)
+    if unread is not None:
+        unread += missing
+    return sorted(((lo, hi, img) for img in images for lo, hi in img.code), key=lambda place: place[:2])
+
+
+def find(ranges, starts, addr):
+    i = bisect.bisect_right(starts, addr) - 1
+    if i >= 0 and addr < ranges[i][1]:
+        return ranges[i][2]
+    return None
+
+
+def frames_of(ranges, starts, ip, stack):
+    """The frames of one sample, innermost first, and whether the first is where ip was running."""
+    frames = []
+    running = find(ranges, starts, ip)
+    if running:
+        frames.append(running.name + "!" + running.symbol(ip))
+    for i in range(0, len(stack) - 3, 4):
+        addr = struct.unpack_from("<I", stack, i)[0]
+        img = find(ranges, starts, addr)
+        if img and img.follows_call(addr):
+            frames.append(img.name + "!" + img.symbol(addr))
+    return frames, running is not None
+
+
+def samples(perf_data):
+    """Yields (time, process, ip, raw stack bytes) for every sample, from perf script -D."""
+    proc = subprocess.Popen(["perf", "script", "-D", "-i", perf_data], stdout=subprocess.PIPE,
+                            text=True, errors="replace")
+    raw = bytearray()
+    current = None
+    seen = found = False
+    hexline = re.compile(r"^\.\s+[0-9a-f]{4}:\s+((?:[0-9a-f]{2} )+)")
+    sample = re.compile(r"^(?:\d+ )?(\d+) 0x[0-9a-f]+ \[0x[0-9a-f]+\]: PERF_RECORD_SAMPLE.*?: (-?\d+)/-?\d+: (0x[0-9a-f]+|0) period")
+    ustack = re.compile(r"^\.\.\. ustack: size (\d+), offset (0x[0-9a-f]+)")
+    for line in proc.stdout:
+        m = hexline.match(line)
+        if m:
+            raw += bytes.fromhex(m.group(1).replace(" ", ""))
+            continue
+        seen = seen or "PERF_RECORD_SAMPLE" in line
+        m = sample.match(line)
+        if m:
+            current = (int(m.group(1)) / 1e9, int(m.group(2)), int(m.group(3), 16), bytes(raw))
+            raw = bytearray()
+            continue
+        m = ustack.match(line)
+        if m and current:
+            size, offset = int(m.group(1)), int(m.group(2), 16)
+            yield *current[:3], current[3][offset:offset + size]
+            current, found = None, True
+            continue
+        if "PERF_RECORD_" in line or "raw event" in line:
+            raw = bytearray()
+    if proc.wait():
+        sys.exit("pe-stacks: no report, perf script failed")
+    if not seen:
+        sys.exit("pe-stacks: no report, the recording has no sample")
+    if not found:
+        sys.exit("pe-stacks: no report, no sample has a copy of the user stack (record with --call-graph=dwarf)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="pe-stacks (Python)", help="say which version runs and exit")
+    ap.add_argument("perf_data")
+    ap.add_argument("pid", nargs="?", help="process to read /proc/PID/maps from, while it still runs")
+    ap.add_argument("--maps", help="a saved copy of /proc/PID/maps instead of the PID")
+    ap.add_argument("--from", dest="t0", type=float, default=0, help="first sample time (perf seconds)")
+    ap.add_argument("--to", dest="t1", type=float, default=float("inf"), help="last sample time")
+    ap.add_argument("--depth", type=int, default=4, help="innermost frames per path (default 4)")
+    ap.add_argument("--module", help="start each path at the innermost frame of this image")
+    ap.add_argument("--top", type=int, default=25)
+    ap.add_argument("--all", action="store_true",
+                    help="also list the functions found in every sample (the message loop and the event)")
+    args = ap.parse_args()
+    name = args.maps or (args.pid and "/proc/%s/maps" % args.pid)
+    if not name:
+        ap.error("give the PID or --maps")
+    unread = []
+    # Only a line feed ends a line, since a path of the maps can hold any other character.
+    ranges = load_images(open(name, newline="").read().split("\n"), unread)
+    if not ranges:
+        sys.exit("pe-stacks: %s: no 32-bit PE image with code. Read the maps while the program is running. The stacks "
+                 "of a 64-bit program can't be read" % printable(name))
+    report(samples(args.perf_data), ranges, args, len(unread))
+    # No path can start at an image whose code wasn't read, whatever keeps it out.
+    if args.module and args.module not in {img.name for _, _, img in ranges}:
+        gone = {os.path.basename(path.removesuffix(" (deleted)")) for path in unread}
+        why = "it couldn't be read" if args.module in gone else "none of the images whose code was read has that name"
+        sys.exit("pe-stacks: no path starts at %s, the image of --module, since %s" % (printable(args.module), why))
+
+
+def area(frame):
+    """The summary key of a frame. Only its address is certain, and its name is the export at or
+    before it, so code past the start of an export, which can be another function that has no
+    export, counts as export+... and not as the export itself."""
+    name, offset = frame.rsplit("+", 1)
+    return name if offset == "0" else name + "+..."
+
+
+def report(sample_list, ranges, args, unread=0):
+    """Print the summary of (time, process, ip, stack) samples. Only the frame from the instruction pointer
+    is known, and the words of the stack are candidates for return addresses."""
+    starts = [r[0] for r in ranges]
+    running_counts = collections.Counter()
+    candidates = collections.Counter()
+    paths = collections.Counter()
+    per_second = collections.Counter()
+    processes = set()
+    total = wide = read = 0
+    for t, process, ip, stack in sample_list:
+        read += 1
+        if not args.t0 <= t < args.t1:
+            continue
+        if ip > 0xFFFFFFFF:
+            wide += 1
+            continue
+        frames, running = frames_of(ranges, starts, ip, stack)
+        if running:
+            running_counts[area(frames[0])] += 1
+            frames = ["ip " + frames[0]] + frames[1:]
+        total += 1
+        if process >= 0:  # a process that was ending has no number
+            processes.add(process)
+        per_second[int(t)] += 1
+        for f in set(area(f) for f in frames[1 if running else 0:]):
+            candidates[f] += 1
+        if args.module:
+            mine = [i for i, f in enumerate(frames) if f.removeprefix("ip ").startswith(args.module + "!")]
+            frames = frames[mine[0]:] if mine else []
+        paths[tuple(frames[:args.depth])] += 1
+
+    if read and not total:
+        sys.exit("pe-stacks: %s: none of the %d samples is of 32-bit code in the time asked for"
+                 % (printable(args.perf_data), read))
+    print("%d samples of 32-bit code" % total)
+    if wide:
+        print("%d samples of 64-bit code left out" % wide)
+    if len(processes) > 1:  # perf also records the children that a process starts
+        print("samples of %d processes, and the names come from the maps of one, so frames of the others can be wrong"
+              % len(processes))
+    if unread:
+        print("%d images couldn't be read, so their frames are missing. %d of the samples ran outside the images read"
+              % (unread, total - sum(running_counts.values())))
+    print("\nsamples per second:", " ".join("%d:%d" % kv for kv in sorted(per_second.items())))
+    print("\nnames are the export at or before each address, and name+... is code past its start, which can")
+    print("be another function without an export")
+    print("\nrunning code, from the instruction pointer:")
+    for f, n in running_counts.most_common(args.top):
+        print("%6d %5.1f%%  %s" % (n, 100.0 * n / max(total, 1), f))
+    # A candidate is a stack word right after the bytes of a call. It can be a stale return
+    # address, or a word that follows call bytes inside another instruction, such as the
+    # immediate of mov eax, 0xD0FF0000.
+    common = [f for f, n in candidates.items() if n == total]
+    print("\ncode on the stack, from return-address candidates (inclusive):")
+    if common and not args.all:
+        print("  %d functions found in every sample are hidden, --all lists them" % len(common))
+    for f, n in [kv for kv in candidates.most_common() if args.all or kv[0] not in common][:args.top]:
+        print("%6d %5.1f%%  %s" % (n, 100.0 * n / max(total, 1), f))
+    print("\ninnermost frames, deepest first (ip is where the sample ran, the rest are candidates):")
+    for p, n in paths.most_common(args.top):
+        print("%6d  %s" % (n, "  <  ".join(p) or "(none)"))
+
+
+def reader_stopped(error):
+    """Whether the reader of the output, such as head, stopped early. Windows can report it as EINVAL, without the
+    file name that a failed open has."""
+    return isinstance(error, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(error, OSError) and error.errno == 22 and error.filename is None)
+
+
+if __name__ == "__main__":
+    # The output is UTF-8 on every system, since a pipe on Windows would take the ANSI code page. The encoding and
+    # the error handler that PYTHONIOENCODING asks for are kept. A character that the encoding lacks prints as its
+    # escape unless a handler was asked for, and always in stderr, as in Python, so that no message is lost.
+    encoding, _, handler = os.environ.get("PYTHONIOENCODING", "").partition(":")
+    for name, errors in (("stdout", handler), ("stderr", "")):
+        if getattr(sys, name) is None:  # the caller closed it
+            setattr(sys, name, open(os.devnull, "w"))
+        getattr(sys, name).reconfigure(encoding=encoding or "utf-8", errors=errors or "backslashreplace")
+    try:
+        try:
+            status = main()
+        except SystemExit as stop:
+            status = stop.code
+        print(end="", flush=True)
+    except OSError as error:
+        if not reader_stopped(error):
+            raise
+        status = 141  # what a shell reports for a program that SIGPIPE ends
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(status)

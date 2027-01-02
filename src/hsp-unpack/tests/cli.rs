@@ -176,14 +176,15 @@ fn the_input_is_never_the_output() {
 }
 
 #[test]
-fn an_output_that_exists_is_written_over_and_keeps_its_other_names() {
+fn an_output_that_exists_is_replaced_and_its_other_names_keep_the_old_content() {
     let folder = folder("over");
     let (file, name, other) = (folder.join("a.dpm"), folder.join("b"), folder.join("other"));
     fs::write(&file, archive(&[("b", b"new")])).unwrap();
     fs::write(&name, b"something longer").unwrap();
     fs::hard_link(&name, &other).unwrap();
     assert_eq!(run(tool(&["extract"], &file).arg(&folder)).0, Some(0));
-    assert_eq!(fs::read(&other).unwrap(), b"new");
+    assert_eq!(fs::read(&name).unwrap(), b"new");
+    assert_eq!(fs::read(&other).unwrap(), b"something longer");
 }
 
 #[test]
@@ -238,29 +239,69 @@ fn a_script_that_the_program_may_not_read_keeps_its_bytes() {
 
 #[cfg(unix)]
 #[test]
-fn a_full_disk_is_an_error_that_names_the_output() {
+fn a_write_that_fails_names_the_output_and_leaves_the_old_file() {
     let folder = folder("full");
     let file = folder.join("a.dpm");
-    fs::write(&file, archive(&[("b", b"content")])).unwrap();
-    std::os::unix::fs::symlink("/dev/full", folder.join("b")).unwrap();
-    let (code, out, err) = run(tool(&["extract"], &file).arg(&folder));
-    let message = "/b: No space left on device (os error 28)\n";
-    assert_eq!((code, &*out), (Some(2), ""));
-    assert!(err.starts_with("hsp-unpack: can't write the output: ") && err.ends_with(message));
+    fs::write(&file, archive(&[("a", b"new"), ("b", &[7; 8192])])).unwrap();
+    let out = folder.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("a"), "old").unwrap();
+    fs::write(out.join("b"), "old").unwrap();
+    // No file grows past 512 bytes, or past 1024 where the shell counts in KiB, as when the disk
+    // is full.
+    let mut command = shell("trap '' XFSZ; ulimit -f 1;");
+    let (code, listed, err) = run(command.arg("extract").args([&file, &out]));
+    let message = "/b: File too large (os error 27)\n";
+    assert_eq!((code, &*listed), (Some(2), ""), "{err}");
+    let start = "hsp-unpack: can't write the output: ";
+    assert!(err.starts_with(start) && err.ends_with(message), "{err}");
+    // The complete files stay.
+    assert_eq!(fs::read(out.join("a")).unwrap(), b"new");
+    assert_eq!(fs::read(out.join("b")).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
 }
 
-#[cfg(unix)]
+/// A link would send the content outside of DIR, and a pipe would hold the tool until it is read.
+#[cfg(any(unix, windows))]
 #[test]
-fn an_interruption_ends_the_extraction_unless_it_is_ignored() {
-    let cases = [
-        ("", "-INT", Some(130)),
-        ("", "-TERM", Some(130)),
-        ("trap '' INT;", "-INT", Some(0)),
-    ];
-    for (trap, signal, expected) in cases {
-        let (code, err, is_whole) = interrupt(trap, signal);
-        assert_eq!((code, is_whole), (expected, expected == Some(0)), "{err}");
-        assert_eq!(err == "hsp-unpack: interrupted\n", !is_whole);
+fn what_is_in_the_output_and_is_not_a_file_is_refused() {
+    let folder = folder("refused");
+    let file = folder.join("a.dpm");
+    fs::write(&file, archive(&[("first", b"new"), ("b", b"content")])).unwrap();
+    let outside = folder.join("outside");
+    fs::create_dir(&outside).unwrap();
+    for case in ["link", "special"] {
+        let out = folder.join(case);
+        fs::create_dir(&out).unwrap();
+        let path = out.join("b");
+        #[cfg(unix)]
+        let kind = if case == "link" {
+            std::os::unix::fs::symlink(outside.join("target"), &path).unwrap();
+            "a symbolic link"
+        } else {
+            let made = Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            "a pipe"
+        };
+        #[cfg(windows)]
+        let kind = if case == "link" {
+            let made = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&path, &outside])
+                .output();
+            assert!(made.unwrap().status.success(), "mklink failed");
+            "a link to a folder or a junction"
+        } else {
+            fs::create_dir(&path).unwrap();
+            "a folder"
+        };
+        let (code, listed, err) = run(tool(&["extract"], &file).arg(&out));
+        assert_eq!((code, &*listed), (Some(2), ""), "{err}");
+        let message = format!("b: {kind} is there, which extract doesn't write over\n");
+        assert!(err.ends_with(&message), "{err}");
+        assert_eq!(fs::read(out.join("first")).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 }
 
@@ -285,66 +326,7 @@ fn shell(trap: &str) -> Command {
     command
 }
 
-/// Interrupts an extraction that the shell starts after `trap`. Returns its code, its stderr and
-/// whether it wrote everything.
-#[cfg(unix)]
-fn interrupt(trap: &str, signal: &str) -> (Option<i32>, String, bool) {
-    use std::io::Read;
-    let folder = folder("interrupted");
-    let file = folder.join("a.dpm");
-    let content = vec![0; 8 << 20];
-    fs::write(
-        &file,
-        archive(&[("first", b""), ("pipe", &content), ("last", b"")]),
-    )
-    .unwrap();
-    // The extraction waits at the pipe until something reads it.
-    let pipe = folder.join("pipe");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut child = shell(trap)
-        .arg("extract")
-        .args([&file, &folder])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    while !folder.join("first").exists() {
-        assert!(child.try_wait().unwrap().is_none());
-        std::thread::yield_now();
-    }
-    // Opened before the signal, since without a program at the other end it would wait forever.
-    let mut pipe = fs::File::open(&pipe).unwrap();
-    // `timeout` sends the signal twice.
-    for _ in 0..2 {
-        let interrupt = Command::new("kill")
-            .args([signal, &child.id().to_string()])
-            .status();
-        assert!(interrupt.unwrap().success());
-    }
-    // The tool can notice the signal in a thread of its own. Without the pauses, a busy machine can write
-    // the whole file before that thread runs.
-    let (mut read, mut part) = (0, vec![0; 1 << 16]);
-    loop {
-        match pipe.read(&mut part).unwrap() {
-            0 => break,
-            taken => read += taken,
-        }
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
-    let done = child.wait_with_output().unwrap();
-    let is_whole = read == content.len();
-    assert_eq!(folder.join("last").exists(), is_whole);
-    let err = String::from_utf8(done.stderr).unwrap();
-    (done.status.code(), err, is_whole)
-}
-
-/// The size of the file that is being written when the signals come, which is enough for the tool to
+/// The size of the large file, which the signals come in the middle of, which is enough for the tool to
 /// be still at it when it is stopped.
 #[cfg(target_os = "linux")]
 const BIG: u64 = 1 << 26;
@@ -449,7 +431,7 @@ fn signalled(
     trap: &str,
     signals: &[&str],
     unread: bool,
-    add: fn(&std::path::Path),
+    add: fn(&std::path::Path) -> Option<Lease>,
 ) -> Left {
     use std::io::Write;
     use std::os::unix::fs::FileExt;
@@ -470,8 +452,9 @@ fn signalled(
         let _ = fs::remove_dir_all(&out);
         fs::create_dir(&out).unwrap();
         fs::write(out.join("user.txt"), "mine").unwrap();
+        fs::write(out.join("big"), "old").unwrap();
         fs::write(out.join("last"), "old").unwrap();
-        add(&out);
+        let _lease = add(&out);
         let full = unread.then(full_pipe);
         let (reader, stderr) = match full {
             Some((reader, writer)) => (Some(reader), writer.into()),
@@ -484,8 +467,14 @@ fn signalled(
             .stderr(stderr)
             .spawn()
             .unwrap();
-        let big = out.join("big");
-        if wait_until(&mut child, || size(&big) > 0).is_some() {
+        let (first, big) = (out.join("first"), out.join("big"));
+        // The file that is being written has a temporary name.
+        let written = || {
+            let entries = fs::read_dir(&out).unwrap().flatten();
+            let parts = entries.filter(|entry| entry.path().extension() == Some("part".as_ref()));
+            parts.map(|entry| size(&entry.path())).sum::<u64>()
+        };
+        if wait_until(&mut child, || first.exists() && written() > 0).is_some() {
             continue;
         }
         let id = child.id();
@@ -493,7 +482,7 @@ fn signalled(
         if wait_until(&mut child, || is_stopped(id)).is_some() {
             continue;
         }
-        if size(&big) > BIG / 2 {
+        if size(&big) == BIG || written() > BIG / 2 {
             child.kill().unwrap();
             child.wait().unwrap();
             continue;
@@ -534,7 +523,7 @@ fn signalled(
 #[cfg(target_os = "linux")]
 fn expected(is_interrupted: bool) -> Left {
     let files = if is_interrupted {
-        vec![("first", 4), ("last", 3), ("user.txt", 4)]
+        vec![("big", 3), ("first", 4), ("last", 3), ("user.txt", 4)]
     } else {
         vec![("big", BIG), ("first", 4), ("last", 3), ("user.txt", 4)]
     };
@@ -563,7 +552,7 @@ fn an_interruption_that_the_caller_does_not_ignore_leaves_no_cut_file() {
         ("", &["-INT", "-TERM", "-HUP"]),
     ];
     let done = cases.map(|(trap, signals)| {
-        let left = signalled("cut", trap, signals, false, |_| {});
+        let left = signalled("cut", trap, signals, false, |_| None);
         (trap, signals, left)
     });
     assert_eq!(
@@ -578,7 +567,7 @@ fn an_interruption_that_the_caller_ignores_changes_nothing() {
     for signal in ["INT", "TERM", "HUP"] {
         let trap = format!("trap '' {signal};");
         let sent = format!("-{signal}");
-        let done = signalled("ignored", &trap, &[&sent], false, |_| {});
+        let done = signalled("ignored", &trap, &[&sent], false, |_| None);
         assert_eq!(done, expected(false), "{signal}");
     }
 }
@@ -587,22 +576,21 @@ fn an_interruption_that_the_caller_ignores_changes_nothing() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_interruption_ends_the_program_even_if_nothing_takes_its_message() {
-    let done = signalled("unread", "trap '' HUP;", &["-TERM"], true, |_| {});
+    let done = signalled("unread", "trap '' HUP;", &["-TERM"], true, |_| None);
     let (code, _, files) = expected(true);
     assert_eq!(done, (code, false, files));
 }
 
-/// The first file goes to a device, and the signals are held again for the one after it.
+/// The signals stay held after a file that the tool has to wait for before it replaces it, here one
+/// with a lease that is given up when asked.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_file_after_a_device_is_not_left_cut() {
-    let done = signalled("device", "trap '' HUP;", &["-TERM"], false, |out| {
-        std::os::unix::fs::symlink("/dev/null", out.join("first")).unwrap();
+fn a_file_after_one_that_was_waited_for_is_not_left_cut() {
+    let done = signalled("waited", "trap '' HUP;", &["-TERM"], false, |out| {
+        fs::write(out.join("first"), "old").unwrap();
+        Some(Lease::new(&out.join("first"), true))
     });
-    let (code, said, mut files) = expected(true);
-    // The size of the link itself.
-    files[0].1 = "/dev/null".len() as u64;
-    assert_eq!(done, (code, said, files));
+    assert_eq!(done, expected(true));
 }
 
 /// A read lease on a file, so that who opens it to write waits until this is dropped. Rust has no
@@ -612,14 +600,16 @@ struct Lease(Running);
 
 #[cfg(target_os = "linux")]
 impl Lease {
-    fn new(path: &std::path::Path) -> Self {
+    /// With `gives_up`, the lease ends as soon as someone waits for it.
+    fn new(path: &std::path::Path, gives_up: bool) -> Self {
         use std::io::BufRead;
         // The kernel sends SIGIO to the holder when someone waits. It can't give a lease while another
         // program has the file open to write, as a test that starts one can for a moment.
         const HOLD: &str = "
 import fcntl, os, signal, sys, time
-signal.signal(signal.SIGIO, signal.SIG_IGN)
 file = os.open(sys.argv[1], os.O_RDONLY)
+give_up = lambda *_: fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+signal.signal(signal.SIGIO, give_up if sys.argv[2:] == ['give up'] else signal.SIG_IGN)
 for attempt in range(1000):
     try:
         fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_RDLCK)
@@ -633,6 +623,9 @@ sys.stdin.read()
 ";
         let mut holder = Command::new("python3");
         holder.args(["-I", "-B", "-c", HOLD]).arg(path);
+        if gives_up {
+            holder.arg("give up");
+        }
         holder
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
@@ -667,7 +660,7 @@ fn an_interruption_during_the_last_file_is_not_forgotten() {
         let out = folder.join("out");
         fs::create_dir(&out).unwrap();
         fs::write(out.join("last"), "old").unwrap();
-        let lease = Lease::new(&out.join("last"));
+        let lease = Lease::new(&out.join("last"), false);
         let mut command = shell(trap);
         command.arg("extract").args([&file, &out]);
         command
@@ -707,8 +700,6 @@ enum Stuck {
     Stdout,
     /// At the warning after the last file.
     Stderr,
-    /// At a pipe that was in the output under the name of one of the files.
-    Pipe,
 }
 
 /// Runs an extraction after `trap` up to where it waits, sends it SIGTERM once, and checks that the
@@ -724,30 +715,21 @@ fn waiting(trap: &str, stuck: Stuck) {
     let files: &[(&str, &[u8])] = match stuck {
         Stuck::Stdout => &[("first", b"data"), ("second", b"data")],
         Stuck::Stderr => &[("a", b"data"), ("a", b"data")],
-        Stuck::Pipe => &[("first", b"data"), ("pipe", b"data"), ("last", b"data")],
     };
     fs::write(&file, archive(files)).unwrap();
     let out = folder.join("out");
     fs::create_dir(&out).unwrap();
     fs::write(out.join("user.txt"), "mine").unwrap();
-    let pipe = out.join("pipe");
     let mut command = shell(trap);
     command.arg("extract").args([&file, &out]);
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let mut reader = None;
-    if stuck == Stuck::Pipe {
-        let made = Command::new("mkfifo").arg(&pipe).status();
-        assert!(made.unwrap().success());
+    let (mut reader, write) = full_pipe();
+    if stuck == Stuck::Stdout {
+        command.stdout(write);
     } else {
-        let (read, write) = full_pipe();
-        reader = Some(read);
-        if stuck == Stuck::Stdout {
-            command.stdout(write);
-        } else {
-            command.stderr(write);
-        }
+        command.stderr(write);
     }
     let mut child = Running(command.spawn().unwrap());
     // It keeps the end of the pipe that writes until it is dropped.
@@ -755,9 +737,7 @@ fn waiting(trap: &str, stuck: Stuck) {
     let wchan = format!("/proc/{}/wchan", child.0.id());
     let is_waiting = || {
         let at = fs::read_to_string(&wchan).unwrap_or_default();
-        ["pipe_write", "partner", "fifo_open"]
-            .iter()
-            .any(|call| at.contains(call))
+        at.contains("pipe_write")
     };
     assert_eq!(wait_until(&mut child.0, is_waiting), None, "{case}");
     send("-TERM", child.0.id());
@@ -768,27 +748,18 @@ fn waiting(trap: &str, stuck: Stuck) {
     } else {
         Some(std::thread::spawn(move || {
             let mut taken = Vec::new();
-            match reader {
-                Some(mut reader) => reader.read_to_end(&mut taken).map(drop),
-                None => fs::File::open(pipe).and_then(|mut pipe| {
-                    let size = pipe.read_to_end(&mut taken);
-                    size.map(drop)
-                }),
-            }
-            .map(|()| taken)
+            reader.read_to_end(&mut taken).map(|_| taken)
         }))
     };
     let status = wait_until(&mut child.0, || false).unwrap();
     let ended = (status.code(), status.signal());
     if let Some(taken) = taken {
-        let code = if stuck == Stuck::Pipe { 130 } else { 0 };
-        assert_eq!(ended, (Some(code), None), "{case}");
+        assert_eq!(ended, (Some(0), None), "{case}");
         let taken = String::from_utf8(taken.join().unwrap().unwrap()).unwrap();
         let said = taken.trim_start_matches('x');
         match stuck {
             Stuck::Stdout => assert!(said.starts_with("2 files written to "), "{case} {said}"),
             Stuck::Stderr => assert!(said.contains("1 file got another name"), "{case} {said}"),
-            Stuck::Pipe => assert_eq!(said, "", "{case}"),
         }
     } else {
         assert_eq!(ended, (None, Some(15)), "{case}");
@@ -801,7 +772,6 @@ fn waiting(trap: &str, stuck: Stuck) {
     let expected: &[&str] = match stuck {
         Stuck::Stdout => &["first", "second", "user.txt"],
         Stuck::Stderr => &["a", "a~2", "user.txt"],
-        Stuck::Pipe => &["first", "pipe", "user.txt"],
     };
     assert_eq!(left, expected, "{case}");
     assert_eq!(fs::read(out.join("user.txt")).unwrap(), b"mine");
@@ -811,7 +781,7 @@ fn waiting(trap: &str, stuck: Stuck) {
 #[test]
 fn a_program_that_waits_for_a_reader_is_ended_as_without_a_handler() {
     for trap in ["", "trap '' HUP;", "trap '' INT;"] {
-        for stuck in [Stuck::Stdout, Stuck::Stderr, Stuck::Pipe] {
+        for stuck in [Stuck::Stdout, Stuck::Stderr] {
             waiting(trap, stuck);
         }
     }
@@ -908,5 +878,215 @@ fn a_warning_that_stderr_refuses_is_a_failure() {
         ]);
         let (code, out, _) = run(shell.arg("list").arg(&file));
         assert_eq!((code, out), (Some(0), list));
+    }
+}
+
+/// Runs a program of Windows, which has to work.
+#[cfg(windows)]
+fn windows(program: &str, path: &std::path::Path, args: &[&str]) {
+    let done = Command::new(program).arg(path).args(args).output().unwrap();
+    assert!(done.status.success(), "{program} {args:?} failed: {done:?}");
+}
+
+/// The temporary file of a restricted file has what the archive holds for it, so another person must
+/// not read what a program that was killed left of it.
+#[cfg(windows)]
+#[test]
+fn what_a_kill_leaves_is_as_closed_as_the_file_that_was_there() {
+    use std::io::{Read, Write};
+    use win_security::accounts::{self, Account};
+    // Large enough for the program to be still at it when it is killed.
+    const BIG: u64 = 1 << 28;
+    if !accounts::are_allowed() {
+        return;
+    }
+    // The other account can't reach the folder where the tests are built.
+    let drive = std::env::var("SystemDrive").unwrap();
+    let id = std::process::id();
+    // It goes away also when the test fails halfway, and the program, which holds it, before it.
+    struct Folder(PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let folder = PathBuf::from(format!(r"{drive}\hsp-unpack-tests-{id}-killed"));
+    fs::create_dir(&folder).unwrap();
+    let _removed = Folder(folder.clone());
+    let own = Command::new("whoami").output().unwrap().stdout;
+    let own = String::from_utf8(own).unwrap().trim().to_owned();
+    let (all, mine) = (format!("{own}:(OI)(CI)F"), format!("{own}:F"));
+    let everyone = "*S-1-1-0:(OI)(CI)(RX)";
+    windows(
+        "icacls",
+        &folder,
+        &["/inheritance:r", "/grant:r", &all, everyone],
+    );
+    let file = folder.join("a.dpm");
+    // The data of the only file is zeros that take no disk.
+    let mut data = archive(&[("restricted", b"")]);
+    data[16 + 28..16 + 32].copy_from_slice(&(BIG as u32).to_le_bytes());
+    let mut input = fs::File::create(&file).unwrap();
+    input.write_all(&data).unwrap();
+    input.set_len(data.len() as u64 + BIG).unwrap();
+    drop(input);
+    let out = folder.join("out");
+    fs::create_dir(&out).unwrap();
+    let (restricted, open) = (out.join("restricted"), out.join("open"));
+    fs::write(&open, "open").unwrap();
+
+    let temporary = || {
+        let entries = fs::read_dir(&out).unwrap().map(|entry| entry.unwrap());
+        let mut paths = entries.map(|entry| entry.path());
+        paths.find(|path| path.extension().is_some_and(|kind| kind == "part"))
+    };
+    let size = |path: &PathBuf| fs::metadata(path).map_or(0, |found| found.len());
+    // A program that ends before it is seen at work is started again.
+    let left = (0..20).find_map(|_| {
+        fs::write(&restricted, "old").unwrap();
+        windows(
+            "icacls",
+            &restricted,
+            &["/inheritance:r", "/grant:r", &mine],
+        );
+        let child = tool(&["extract"], &file).arg(&out).spawn().unwrap();
+        let mut child = Running(child);
+        while child.0.try_wait().unwrap().is_none() {
+            if temporary().is_some_and(|path| size(&path) > 0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(child);
+        temporary()
+    });
+    let left = left.unwrap();
+
+    let reader = Account::create(&format!("hspt-{id:x}-killed")).unwrap();
+    let read = |path: &PathBuf| {
+        let read = reader.run(|| {
+            let mut text = Vec::new();
+            fs::File::open(path).and_then(|file| file.take(4).read_to_end(&mut text))
+        });
+        read.unwrap().map_err(|error| error.raw_os_error())
+    };
+    // The account reads what it may in the same folder, and 5 is ERROR_ACCESS_DENIED.
+    assert_eq!(read(&open), Ok(4), "the open file");
+    assert_eq!(read(&restricted), Err(Some(5)), "the old file");
+    assert_eq!(read(&left), Err(Some(5)), "{}", left.display());
+    // Only its access list keeps it closed, since whoever ran the program reads it.
+    assert!(size(&left) > 0 && fs::File::open(&left).is_ok());
+    assert_eq!(fs::read(&restricted).unwrap(), b"old");
+}
+
+/// A volume in a virtual disk, which is taken away when this is dropped.
+#[cfg(windows)]
+struct Volume {
+    root: PathBuf,
+    disk: PathBuf,
+}
+
+#[cfg(windows)]
+impl Volume {
+    fn new(folder: &std::path::Path, kind: &str) -> Self {
+        let disk = folder.join(format!("{kind}.vhdx"));
+        // A drive without a disk in it gives another error than one that isn't there.
+        let letter = ('D'..='Z').rfind(|letter| {
+            let root = format!(r"{letter}:\");
+            fs::exists(root).is_ok_and(|exists| !exists)
+        });
+        let letter = letter.unwrap();
+        diskpart(&disk, "create", "maximum=300 type=expandable").unwrap();
+        // From here on the disk is detached even if the volume isn't made.
+        let volume = Self {
+            root: PathBuf::from(format!(r"{letter}:\")),
+            disk,
+        };
+        let steps = format!(
+            "attach vdisk\ncreate partition primary\nformat fs={kind} quick\nassign letter={letter}"
+        );
+        diskpart(&volume.disk, "select", &format!("\n{steps}")).unwrap();
+        volume
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = diskpart(&self.disk, "select", "\ndetach vdisk");
+    }
+}
+
+/// Runs a command of `diskpart` for a virtual disk, with what follows it.
+#[cfg(windows)]
+fn diskpart(disk: &std::path::Path, command: &str, rest: &str) -> Result<(), String> {
+    let script = disk.with_extension("txt");
+    let text = format!("{command} vdisk file=\"{}\" {rest}\n", disk.display());
+    fs::write(&script, text).unwrap();
+    let done = Command::new("diskpart").arg("/s").arg(&script).output();
+    let done = done.unwrap();
+    if done.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&done.stdout).into_owned())
+    }
+}
+
+/// These have no reparse points, no named streams and no renaming over a file that is open, and tell an
+/// access list that they don't hold.
+#[cfg(windows)]
+#[test]
+fn fat_and_exfat_get_new_files_and_keep_what_they_hold_of_a_replaced_one() {
+    use std::os::windows::fs::{FileTimesExt, MetadataExt};
+    use std::time::{Duration, SystemTime};
+    // It changes the machine, as the accounts of other tests do.
+    if !win_security::accounts::are_allowed() {
+        return;
+    }
+    let folder = folder("volumes");
+    let input = folder.join("a.dpm");
+    fs::write(&input, archive(&[("b", b"new")])).unwrap();
+    for kind in ["fat32", "exfat"] {
+        let volume = Volume::new(&folder, kind);
+        let out = volume.root.join("out");
+        fs::create_dir(&out).unwrap();
+        let file = out.join("b");
+        let extract = || run(tool(&["extract"], &input).arg(&out));
+        assert_eq!(extract().0, Some(0), "{kind}");
+        assert_eq!(fs::read(&file).unwrap(), b"new", "{kind}");
+
+        fs::write(&file, "old").unwrap();
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let opened = fs::File::options().write(true).open(&file).unwrap();
+        opened
+            .set_times(fs::FileTimes::new().set_created(when))
+            .unwrap();
+        drop(opened);
+        windows("attrib", "+H".as_ref(), &["+S", file.to_str().unwrap()]);
+        let created = fs::metadata(&file).unwrap().creation_time();
+        let (code, _, err) = extract();
+        assert_eq!(code, Some(0), "{kind}: {err}");
+        assert_eq!(fs::read(&file).unwrap(), b"new", "{kind}");
+        let found = fs::metadata(&file).unwrap();
+        assert_eq!(found.creation_time(), created, "{kind}");
+        assert_eq!(found.file_attributes() & 0x6, 0x6, "{kind}");
+        windows("attrib", "-H".as_ref(), &["-S", file.to_str().unwrap()]);
+
+        fs::write(&file, "old").unwrap();
+        let held = fs::File::open(&file).unwrap();
+        assert_eq!(extract().0, Some(2), "{kind}");
+        drop(held);
+        windows("attrib", "+R".as_ref(), &[file.to_str().unwrap()]);
+        assert_eq!(extract().0, Some(2), "{kind}");
+        assert_eq!(fs::read(&file).unwrap(), b"old", "{kind}");
+        let left = fs::read_dir(&out).unwrap().map(|entry| entry.unwrap());
+        assert_eq!(left.map(|entry| entry.path()).collect::<Vec<_>>(), [file]);
     }
 }

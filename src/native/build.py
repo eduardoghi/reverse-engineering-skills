@@ -201,7 +201,7 @@ def compile_tool(tool, target, work, offline, self_contained):
     common = ["--release", "--frozen" if offline else "--locked", "--target", triple, "--target-dir", str(work)]
     if work.exists():
         # Cargo goes by the dates of the files, and one that came back with an old date would not be compiled.
-        run(["cargo", channel, "clean", "--package", tool.name, *common], tool.crate, env)
+        run(["cargo", channel, "clean", "--workspace", *common], tool.crate, env)
     profile = PROFILE | tool.manifest.get("profile", {}).get("release", {})
     settings = [f"profile.release.{key}={json.dumps(value)}" for key, value in profile.items() if key in PROFILE]
     words = [("--config", setting) for setting in settings] + [("--bin", name) for name in tool.bins]

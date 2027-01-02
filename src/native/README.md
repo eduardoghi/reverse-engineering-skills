@@ -70,16 +70,21 @@ also builds it there, to test the launcher of the example with it.
 
 The crate has its own `Cargo.lock`, a `rust-toolchain.toml` with an exact version and an empty `[workspace]` table.
 The directory has the name of the executable. The shared code is included with a path, because a dependency by path
-would put the directory of the build into the executable:
+from another directory would put the directory of the build into the executable:
 
 ```rust
 #[path = "../../native/common/mod.rs"]
 mod common;
 ```
 
+What can't be a module, as code with `unsafe` for a tool that forbids it, is a crate inside the directory of the tool,
+as `src/hsp-unpack/win-security`. Cargo then names it by its path from the tool, the scripts here take it as part of
+the tool, and its tests and lints need `--workspace`.
+
 ```toml
 [package.metadata.native]
 tests = ["test_ue_data.LocresTest"]   # modules, classes or tests, from tests/
+windows-tests = ["test_ue_data.Drives"]  # the ones that are only there on Windows
 systems = ["linux"]                   # when it doesn't run on every one of linux, windows and darwin
 inputs = ["bin/table.tsv"]            # files outside of the crate that it includes, from the root
 
@@ -100,7 +105,7 @@ While `bin/<tool>` is the Python tool, nothing uses the executable but the tests
 the tool and `eol=lf`. It runs the executable, and `<TOOL>_BACKEND=python` or `rust` picks one side. `--version` of both
 says which one it is, `(Rust)` or `(Python)`. A tool that runs on Windows is also in `starts` of `src/entry/Cargo.toml`.
 
-No tool switches yet.
+Only `pe-stacks` has switched.
 
 The same pull request also carries what only that tool changes:
 
@@ -122,6 +127,18 @@ when its first bytes aren't the ones of an executable of the system. One that ha
 as on Alpine or with a glibc older than the one it was built for, is an error too, and `<TOOL>_BACKEND=python` picks the
 other side without a message. The same goes for a file cut short, and on Windows for one with only `MZ`. The status is
 then 126 on Windows, and on Linux it is the one of the system, such as 126 or 139.
+
+## Interruptions
+
+`extract` of `inno-unpack` and of `hsp-unpack` hears interruptions. It then ends with status 130, and the files that
+are complete stay. `inno-unpack` removes its temporary folder. `hsp-unpack` removes the file that it was writing, and
+one that it was to replace stays as it was. The other commands that write a file, such as `engine` of `inno-unpack`
+and `script --dump` of `hsp-unpack`, don't hear interruptions.
+
+When the caller ignores one of SIGINT, SIGTERM and SIGHUP on Linux, as `nohup` does, and another one comes while
+files are written, the tool cleans up first and then has five seconds to write its last messages. What isn't read in
+that time is lost, also with a reader that is only slow, and the status is still 130. Another signal in that time
+ends the tool by that signal. `interrupt.rs` has the reason, and both tools test this with a pipe that nobody reads.
 
 ## Tests
 
